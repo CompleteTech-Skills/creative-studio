@@ -32,7 +32,10 @@ def write_export_receipt(output_dir, profile):
 def browser_document(metadata):
     assets = Path(__file__).parents[1] / 'assets'
     encoded = json.dumps(metadata, separators=(',', ':')).replace('<', '\\u003c')
-    return (assets / 'playback.html').read_text(encoding='utf-8').replace('__METADATA__', encoded).replace('__PLAYBACK__', (assets / 'playback.js').read_text(encoding='utf-8'))
+    template = (assets / 'playback.html').read_text(encoding='utf-8')
+    playback = (assets / 'playback.js').read_text(encoding='utf-8')
+    before_metadata, after_metadata = template.split('__METADATA__', 1)
+    return before_metadata + encoded + after_metadata.replace('__PLAYBACK__', playback, 1)
 
 
 def export_assets(frames_root, output_dir, profile=None):
