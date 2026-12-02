@@ -1,0 +1,70 @@
+{
+ "outputs": {
+  "banner.png": {
+   "bytes": 56388,
+   "chips": [
+    {
+     "box": [
+      520,
+      243.0,
+      96.1,
+      38
+     ],
+     "kind": "key",
+     "source": "cli",
+     "text": "Python"
+    },
+    {
+     "box": [
+      628.1,
+      243.0,
+      122.8,
+      38
+     ],
+     "kind": "attr",
+     "source": "cli",
+     "text": "Runbooks"
+    },
+    {
+     "box": [
+      762.9,
+      243.0,
+      80.1,
+      38
+     ],
+     "kind": "attr",
+     "source": "cli",
+     "text": "Tests"
+    }
+   ],
+   "fingerprint": "e702a36c2753a52c7c92e097526810c026ef09539480581dd42b35bf6db15b52",
+   "icon_source": "cli",
+   "px": [
+    1280,
+    360
+   ],
+   "repository_id": 1425032192,
+   "scale": 1,
+   "sha256": "bb210386193e083b9ce8316631daf86f24ae9872b98770dbd3099edbdf1bc79c",
+   "staged_description": {
+    "live_description_sha256": "246d9234603ecde3b4811da0726c482c31950a9b0e6d5cc1996e7e78b76a9e57",
+    "sha256": "6032443dd16290fec6c89e9302b2d2f9e47c867c5e598b8722cc0c186eabc290",
+    "text": "Create reusable characters, sprite animations, and optional rigs with project provenance."
+   }
+  },
+  "card.svg": {
+   "bytes": 24095,
+   "fingerprint": "e702a36c2753a52c7c92e097526810c026ef09539480581dd42b35bf6db15b52",
+   "repository_id": 1425032192,
+   "sha256": "9b78a73e45c7395a702ba9f423d48f6c8b346c9266fd53f9ec0380ffe0d3eb19",
+   "staged_description": {
+    "live_description_sha256": "246d9234603ecde3b4811da0726c482c31950a9b0e6d5cc1996e7e78b76a9e57",
+    "sha256": "6032443dd16290fec6c89e9302b2d2f9e47c867c5e598b8722cc0c186eabc290",
+    "text": "Create reusable characters, sprite animations, and optional rigs with project provenance."
+   }
+  }
+ },
+ "schema": 1,
+ "skill_version": "1.0.0",
+ "standard": "ct-std-v1"
+}

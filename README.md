@@ -1,3 +1,15 @@
+<!-- showcase:banner:start -->
+<p align="center">
+  <img src="docs/images/banner.png" alt="creative-studio by CompleteTech LLC" width="100%">
+</p>
+<!-- showcase:banner:end -->
+
+<!-- showcase:nav:start -->
+**CompleteTech LLC Skills** · [Start here](ONBOARDING.md) · [Agent instructions](SKILL.md) · [Skill library](https://github.com/CompleteTech-Skills/agentic-services-orchestrator-skill/blob/main/references/skill-family.md) · [Contributing](CONTRIBUTING.md)
+<!-- showcase:nav:end -->
+
+# hatch-pet
+
 <div align="center">
 
 <img src="assets/art/hero.jpg" alt="A speckled egg cracks open on a moonlit workbench; Pip the hatchling peeks out while tiny sprite frames drift up like fireflies." width="100%">
@@ -17,7 +29,7 @@ Start with a concept, brand, sketch, or existing artwork. Generate through the i
 
 <br>
 
-## 🥚 The story of a hatch
+## The story of a hatch
 
 <table>
 <tr>
@@ -107,7 +119,7 @@ The [physics integration audit](references/physics-3d-audit.md) records current 
 
 <br>
 
-## 🎞️ Nine states, one personality
+## Nine states, one personality
 
 Codex reads one fixed atlas: **8 columns × 9 rows** of `192×208` cells. Each row is a mood the app can show.
 
@@ -132,7 +144,7 @@ Codex reads one fixed atlas: **8 columns × 9 rows** of `192×208` cells. Each r
 </div>
 
 <details>
-<summary><b>🧵 See the whole atlas Pip was stitched into</b></summary>
+<summary><b>See the whole atlas Pip was stitched into</b></summary>
 <br>
 <div align="center">
 <img src="assets/pet/contact-sheet.png" alt="Contact sheet of Pip's 9-row animation atlas" width="100%">
@@ -153,7 +165,7 @@ Codex reads one fixed atlas: **8 columns × 9 rows** of `192×208` cells. Each r
 Unused cells stay perfectly transparent. The final atlas is `1536×1872`.
 </details>
 
-### 🐣 Inspect Pip
+### Inspect Pip
 
 Pip is the bundled historical sample artwork. Check its atlas geometry locally:
 
@@ -194,7 +206,7 @@ The first command reports that artwork is unavailable unless you supply an exist
 
 <br>
 
-## 🎨 Any style, as long as it's pet-safe
+## Any style, as long as it's pet-safe
 
 <div align="center">
 <img src="assets/art/styles.jpg" alt="Pip drawn seven ways: pixel, plush, clay, sticker, flat vector, 3D toy, painterly" width="100%">
@@ -219,7 +231,7 @@ The [style validation record](references/style-validation.md) documents the styl
 
 <br>
 
-## 🚀 Hatch your own
+## Hatch your own
 
 This repository is **Creative Studio**. The installed skill remains **`hatch-pet`**
 for compatibility with existing invocations, profiles and local installations.
@@ -270,7 +282,7 @@ See [the local delivery validation report](references/validation-results.md) for
 
 <br>
 
-## 🎬 Reuse a cast across scenes
+## Reuse a cast across scenes
 
 ![Milo and Luma share a seed packet in the production pilot](assets/production-pilot.jpg)
 
@@ -352,13 +364,13 @@ This creates an authored nonhuman character, extracted layers, a portable export
 
 <br>
 
-## ⚙️ Under the shell
+## Under the shell
 
 ```mermaid
 flowchart LR
-    A([💡 idea · brand · reference]) --> B[hatch.py prepare<br/>profile + prompts + layout guides]
-    B --> C[[🎨 $imagegen<br/>canonical base]]
-    C --> D[[🎨 $imagegen ×9<br/>row strips]]
+    A([idea · brand · reference]) --> B[hatch.py prepare<br/>profile + prompts + layout guides]
+    B --> C[[$imagegen<br/>canonical base]]
+    C --> D[[$imagegen ×9<br/>row strips]]
     D -->|explicit approved mirror| E[hatch.py derive]
     D --> F[extract_strip_frames.py]
     E --> F
@@ -366,9 +378,9 @@ flowchart LR
     G --> H[compose_atlas.py]
     H --> I[validate_atlas.py]
     I --> J[make_contact_sheet.py<br/>render_animation_previews.py]
-    J --> K{👀 visual QA}
+    J --> K{visual QA}
     K -->|fail: repair one row| D
-    K -->|pass| L([🐣 pet.json + spritesheet.webp])
+    K -->|pass| L([pet.json + spritesheet.webp])
 ```
 
 | Script | Job |
@@ -403,10 +415,10 @@ flowchart LR
 
 **Design principles**
 
-- 🧠 **Models paint, scripts measure.** Image models never decide atlas geometry. Deterministic code does.
-- 🪶 **One claim per generated image** prevents duplicate generation. A reviewer sees all states and actual timed playback.
-- 🔒 **Identity evidence.** Every row retains canonical references and structured requirements. Visual review must reject drift even when automated checks pass.
-- 🩹 **Repair the row, not the sheet.** A failure regenerates only the smallest scope that broke.
+- **Models paint, scripts measure.** Image models never decide atlas geometry. Deterministic code does.
+- **One claim per generated image** prevents duplicate generation. A reviewer sees all states and actual timed playback.
+- **Identity evidence.** Every row retains canonical references and structured requirements. Visual review must reject drift even when automated checks pass.
+- **Repair the row, not the sheet.** A failure regenerates only the smallest scope that broke.
 
 More detail lives in [`SKILL.md`](SKILL.md), [`references/animation-rows.md`](references/animation-rows.md), [`references/codex-pet-contract.md`](references/codex-pet-contract.md) and [`references/qa-rubric.md`](references/qa-rubric.md).
 
@@ -439,3 +451,29 @@ closures for later consumption. Scene requests bind the frozen project, scene,
 shot and camera identities. It preserves existing 2D rendering; the planned
 production renderer remains separate unfinished work. See the guide for exact
 commands, ownership boundaries and remaining acceptance gates.
+
+## License
+
+<!-- showcase:license -->
+<!-- showcase:license:sha256=e25cdcf3faa46370249e606f3d50550adfe73d7a5bf437f9cba8a8c14349f4a8 -->
+<!-- showcase:license:body:start -->
+Licensed under the Apache-2.0. CompleteTech LLC names and logos are reserved and are not licensed for reuse except to identify this project.
+<!-- showcase:license:body:end -->
+
+<!-- showcase:credit:start -->
+<!-- generated-by: github-showcase-skill v=1.0.0 std=ct-std-v1 -->
+<p align="center"><sub>README styled with <a href="https://github.com/CompleteTech-Skills/github-showcase-skill">github-showcase-skill</a> by CompleteTech LLC · <a href="https://github.com/CompleteTech-Skills/github-showcase-skill#quick-start">Get the skill</a></sub></p>
+<!-- showcase:credit:end -->
+
+<!-- showcase:footer:start -->
+<p align="center">
+  <a href="https://www.complete.tech">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/CompleteTech-Skills/github-showcase-skill/main/assets/brand/logo-dark.png">
+      <img src="https://raw.githubusercontent.com/CompleteTech-Skills/github-showcase-skill/main/assets/brand/logo.png" alt="CompleteTech LLC" width="200">
+    </picture>
+  </a>
+  <br>
+  Built by <a href="https://www.complete.tech">CompleteTech LLC</a> · Innovation at Every Integration
+</p>
+<!-- showcase:footer:end -->
