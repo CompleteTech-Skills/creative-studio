@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ fromJSON('{"ubuntu-latest":["self-hosted","linux","x64","cs-linux"],"ubuntu-24.04":["self-hosted","linux","x64","cs-linux"],"windows-latest":["self-hosted","windows","x64","cs-windows"],"macos-latest":["self-hosted","macOS","ARM64","cs-macos"]}')[matrix.os] }}
+    runs-on: ${{ fromJSON('{"ubuntu-latest":["self-hosted","linux","x64","cs-linux"],"ubuntu-24.04":["self-hosted","linux","x64","cs-linux"],"windows-latest":["self-hosted","windows","x64","cs-windows"],"macos-latest":"macos-latest"}')[matrix.os] }}
     timeout-minutes: 45
     env:
       PYTHONUTF8: '1'
