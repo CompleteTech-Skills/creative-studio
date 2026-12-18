@@ -25,8 +25,10 @@ jobs:
     env:
       PYTHONUTF8: '1'
       HATCH_DECOMPOSITION_BROWSER_TEST: '1'
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
     steps:
+      - name: Configure Playwright browser cache path
+        shell: bash
+        run: echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/ms-playwright" >> "$GITHUB_ENV"
       - name: Fresh public checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
