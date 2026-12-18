@@ -26,6 +26,9 @@ jobs:
       PYTHONUTF8: '1'
       HATCH_DECOMPOSITION_BROWSER_TEST: '1'
     steps:
+      - name: Configure Playwright browser cache path
+        shell: bash
+        run: echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/ms-playwright" >> "$GITHUB_ENV"
       - name: Fresh public checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -35,10 +38,22 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
-      - name: Install declared dependencies and actual Chromium
-        run: |
-          python -m pip install -r requirements-delivery.txt
-          python -m playwright install --with-deps chromium
+          cache: pip
+          cache-dependency-path: requirements-delivery.txt
+      - name: Cache Playwright Chromium browser
+        id: playwright-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('requirements-delivery.txt') }}
+      - name: Install declared Python dependencies
+        run: python -m pip install -r requirements-delivery.txt
+      - name: Install actual Chromium (cache miss)
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: python -m playwright install --with-deps chromium
+      - name: Ensure Linux Chromium system dependencies (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true' && runner.os == 'Linux'
+        run: python -m playwright install-deps chromium
       - name: Install FFmpeg on Linux if absent
         if: runner.os == 'Linux'
         shell: bash
