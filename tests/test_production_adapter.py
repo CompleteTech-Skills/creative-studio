@@ -271,6 +271,19 @@ class ProductionAdapterTests(unittest.TestCase):
         self.assertTrue(report["layers_preserved"])
         self.assertEqual(report["timeline_integration"], "not-performed")
 
+    def test_xml_entities_and_malformed_stack_are_rejected(self):
+        source = self.home/"drawing.ora"
+        export_openraster(self.render, 0, source)
+        target = self.home/"entity.ora"
+        with zipfile.ZipFile(source) as archive, zipfile.ZipFile(target, "w") as edited:
+            for info in archive.infolist():
+                data = archive.read(info.filename)
+                if info.filename == "stack.xml":
+                    data = b"<?xml version='1.0'?><!DOCTYPE foo [<!ENTITY x '1'>]><image version='0.0.6' w='1' h='1'><stack/></image>"
+                edited.writestr(info, data)
+        with self.assertRaisesRegex(ValueError, "entities|invalid"):
+            read_openraster(target)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -913,3 +913,7 @@ with tempfile.TemporaryDirectory() as temp:
         with IdentityRegistry(alias/'second.sqlite',asset_root=self.assets) as registry:
             registry.create_identity(self.identity)
             self.assertEqual(registry.identity('robot')['document'],self.identity)
+
+    def test_limit_rejects_unknown_table_names(self):
+        with self.assertRaisesRegex(ValueError, 'unknown registry table'):
+            self.registry._limit('identities; DROP TABLE identities')
