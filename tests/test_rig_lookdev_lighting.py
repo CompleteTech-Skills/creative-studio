@@ -113,6 +113,15 @@ class LightAdmission(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(RigError):
                 _validated(actual)
 
+    def test_rehashed_edited_source_and_derived_values_cannot_keep_original_reference_sha(self):
+        from lookdev_contracts import content_hash
+        actual = plan()
+        actual['light']['intensity']['value'] *= 2
+        actual['energy'] *= 2
+        actual['sha256'] = content_hash({k: v for k, v in actual.items() if k != 'sha256'})
+        with self.assertRaises(RigError):
+            _validated(actual)
+
     def test_shadow_disabled_environment_is_rejected_without_rejecting_supported_worlds(self):
         import hashlib
         payload=b'#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n'+bytes([128,128,128,129])*2

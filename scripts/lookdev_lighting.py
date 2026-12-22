@@ -140,6 +140,8 @@ def light_plan(registry, reference, *, engine='CYCLES', options=None):
     opts = _options(options, kind)
     require(kind != 'environment' or light['casts_shadow'], 'LIGHT_UNSUPPORTED',
             'Shadow-disabled environment lighting is not supported by this adapter.')
+    require(content_hash(light) == reference['sha256'], 'LIGHT_PLAN',
+            'Light source must match its canonical reference digest.')
     from lookdev_contracts import check_compatibility
     features = LOCAL_FEATURES | ({'light-environment', 'indirect-lighting', 'light-linking'}
                                  if engine == 'CYCLES' else set())
@@ -166,6 +168,8 @@ def light_plan(registry, reference, *, engine='CYCLES', options=None):
                      'radiant-watt' if kind == 'area' else 'reference-mean-planar-watt-per-square-meter'}
     if kind == 'environment':
         texture = registry.get(light['environment'])
+        require(content_hash(texture) == light['environment']['sha256'], 'LIGHT_ENVIRONMENT',
+                'Environment texture must match its canonical reference digest.')
         require(texture['role'] == 'environment' and texture['encoding'] == 'linear-srgb',
                 'LIGHT_ENVIRONMENT', 'HDR environments require scene-linear RGB data.')
         require(texture['width'] == texture['height'] * 2,
@@ -207,7 +211,8 @@ def _validated(plan):
                     set(reference) == {'id', 'version', 'kind', 'path', 'sha256'} and
                     all(reference.get(k) == value[k] for k in ('id', 'version', 'kind')) and
                     isinstance(reference['sha256'], str) and
-                    re.fullmatch('[0-9a-f]{64}', reference['sha256']) is not None,
+                    re.fullmatch('[0-9a-f]{64}', reference['sha256']) is not None and
+                    content_hash(value) == reference['sha256'],
                     'LIGHT_PLAN', 'Plan reference must retain its exact source identity and digest.')
             portable_path(reference['path'])
             return deepcopy(value)
