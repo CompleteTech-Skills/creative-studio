@@ -9,7 +9,8 @@ import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as physics
 from physics_backend_example import build_inputs
-from physics_joints import measurements
+from physics_backend_evidence import EvidenceError
+from physics_joints import measurements, validate_native_report
 
 
 def fixture(kind='hinge'):
@@ -19,6 +20,8 @@ def fixture(kind='hinge'):
         anchor_a=dict(translation=[0,4.1,0],rotation=[0,0,0,1]),
         anchor_b=dict(translation=[0,1,0],rotation=[0,0,0,1]),axis=[0,0,1],
         limits=[-.5,.5],stiffness=0,damping=0,motor_velocity=0,motor_max_force=0,collide_connected=False)]
+    if kind=='generic-6dof':
+        world['joints'][0].update(limits=[0,0],linear_limits=[[0,0],[0,0],[0,0]],angular_limits=[[0,0],[0,0],[-.5,.5]])
     return world,payloads
 
 
@@ -26,15 +29,62 @@ class JointAdmissionTests(unittest.TestCase):
     def test_native_admission_and_explicit_gaps(self):
         for kind in ['fixed','hinge','slider','ball','point','spring','generic-6dof']:
             world,_=fixture(kind);physics.BlenderBackend('/missing').validate_scene(world)
-        for patch in [dict(motor_velocity=1,motor_max_force=1),dict(damping=.5),dict(break_force=10),dict(axis=[0,0,0]),dict(body_b='missing'),dict(limits=[1,-1])]:
+        for patch in [dict(motor_velocity=1,motor_max_force=1),dict(damping=.5),dict(break_force=10),dict(axis=[0,0,0]),dict(body_b='missing'),dict(limits=[1,-1]),dict(limits=[-4,4])]:
             world,_=fixture();world['joints'][0].update(patch)
             with self.assertRaises(Exception):physics.BlenderBackend('/missing').validate_scene(world)
+        for drop in ['linear_limits','angular_limits']:
+            world,_=fixture('generic-6dof');del world['joints'][0][drop]
+            with self.assertRaises(physics.BackendError):physics.BlenderBackend('/missing').validate_scene(world)
+        world,_=fixture('generic-6dof');world['joints'][0]['limits']=[-1,1]
+        with self.assertRaises(physics.BackendError):physics.BlenderBackend('/missing').validate_scene(world)
+        world,_=fixture('generic-6dof');world['joints'][0]['linear_limits'][0]=[-1001,1001]
+        with self.assertRaises(physics.BackendError):physics.BlenderBackend('/missing').validate_scene(world)
+        world,_=fixture('generic-6dof');world['joints'][0]['angular_limits'][2]=[-4,4]
+        with self.assertRaises(physics.BackendError):physics.BlenderBackend('/missing').validate_scene(world)
+        for kind in ('slider','spring'):
+            world,_=fixture(kind);world['joints'][0]['limits']=[-1001,1001]
+            with self.assertRaises(physics.BackendError):physics.BlenderBackend('/missing').validate_scene(world)
+        world,_=fixture('hinge');world['joints'][0]['linear_limits']=[[0,0],[0,0],[0,0]]
+        with self.assertRaises(physics.BackendError):physics.BlenderBackend('/missing').validate_scene(world)
         world,_=fixture('spring');world['joints'][0]['damping']=.5
         with self.assertRaises(physics.BackendError):physics.BlenderBackend('/missing').validate_scene(world)
         world,_=fixture();world['joints'][0]['anchor_b']['translation']=[0,0,0]
         with self.assertRaises(physics.BackendError):physics.BlenderBackend('/missing').validate_scene(world)
         world,_=fixture();world['solver']['backend']='pybullet'
         with self.assertRaises(physics.BackendError):physics.PyBulletBackend('/missing').validate_scene(world)
+
+    def test_measurements_and_native_report_validation(self):
+        world,_=fixture('hinge')
+        states=dict(samples=[dict(frame=0,bodies=[
+            dict(id='floor',translation=[0,0,0],rotation=[0,0,0,1]),
+            dict(id='ball',translation=[0.1,3.1,0.2],rotation=[0,0,0,1])])])
+        measured=measurements(world,states)['samples'][0]['joints'][0]
+        self.assertAlmostEqual(measured['axial_displacement'],0.2,places=6)
+        self.assertAlmostEqual(measured['perpendicular_separation'],0.1,places=6)
+        self.assertAlmostEqual(measured['anchor_separation'],(0.1**2+0.2**2)**0.5,places=6)
+        self.assertAlmostEqual(measured['hinge_angle'],0.0,places=6)
+
+        world_6dof,_=fixture('generic-6dof')
+        world_6dof['joints'][0].update(stiffness=10.0,damping=0.5)
+        valid_report=[dict(
+            id='connection',type='GENERIC_SPRING',body_a='floor',body_b='ball',
+            anchor=[0.0,4.0,0.0],axis=[0.0,0.0,1.0],
+            spring_enabled=[True,True,True],disable_collisions=True,enabled=True,
+            use_breaking=False,solver_iterations=world_6dof['solver']['iterations'],
+            linear_limits=[[True,0.0,0.0],[True,0.0,0.0],[True,0.0,0.0]],
+            angular_limits=[[True,0.0,0.0],[True,0.0,0.0],[True,-0.5,0.5]],
+            stiffness=[10.0,10.0,10.0],damping=[0.5,0.5,0.5])]
+        validate_native_report(valid_report,world_6dof)
+        for mutate in [
+            lambda r:r[0].__setitem__('spring_enabled',[False,True,True]),
+            lambda r:r[0]['linear_limits'][0].__setitem__(0,False),
+            lambda r:r[0]['angular_limits'][2].__setitem__(2,0.7),
+            lambda r:r[0].__setitem__('anchor',[0.0,4.1,0.0]),
+            lambda r:r[0].__setitem__('axis',[1.0,0.0,0.0]),
+            lambda r:r[0].__setitem__('stiffness',[10.0,0.0,10.0]),
+        ]:
+            tampered=deepcopy(valid_report);mutate(tampered)
+            with self.assertRaises(EvidenceError):validate_native_report(tampered,world_6dof)
 
 
 @unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Explicit actual solver gate required')

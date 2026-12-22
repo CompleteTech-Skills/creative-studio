@@ -46,6 +46,14 @@ def admit(world, backend):
             _error('Native break force conversion is not yet verified.')
         if kind == 'hinge' and any(abs(x)>math.pi for x in joint['limits']):
             _error('Angular limits must lie within -pi..pi.')
+        if kind in ('slider', 'spring') and any(abs(x)>1000 for x in joint['limits']):
+            _error('Linear limits must lie within -1000..1000 m.')
+        if kind == 'generic-6dof':
+            # Without explicit rows every axis would silently lock at [0, 0].
+            if 'linear_limits' not in joint or 'angular_limits' not in joint:
+                _error('Generic six-DOF joints require explicit linear_limits and angular_limits per axis.')
+            if list(joint['limits']) != [0, 0]:
+                _error('Generic six-DOF joints use per-axis limits; the scalar limits field must be [0, 0].')
         for key in ('linear_limits','angular_limits'):
             if key in joint and kind != 'generic-6dof':
                 _error('Per-axis limits apply only to generic-6dof constraints.')
@@ -69,7 +77,7 @@ def admit(world, backend):
 
 def measurements(world, states):
     """Measure native sampled body transforms with shared rig mathematics."""
-    from rig_math import compose, decompose, qmul, qinverse, qangle, signed_twist, qmatrix
+    from rig_math import compose, decompose, qmul, qinverse, qangle, signed_twist, qmatrix, unit
     import numpy as np
     records=[]
     for sample in states['samples']:
@@ -82,7 +90,7 @@ def measurements(world, states):
                 frames.append(compose(body['translation'],body['rotation']) @ compose(**joint['anchor_'+suffix]))
             a,b=map(decompose,frames)
             relative=qmul(qinverse(a['rotation']),b['rotation'])
-            axis=np.asarray(joint['axis'],dtype=float)
+            axis=unit(joint['axis'])
             offset=qmatrix(qinverse(a['rotation'])) @ (np.asarray(b['translation'])-a['translation'])
             axial=float(np.dot(offset,axis))
             perpendicular=float(np.linalg.norm(offset-axis*axial))
