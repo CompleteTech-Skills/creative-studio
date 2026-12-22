@@ -60,31 +60,50 @@ def validate_settings(value, frames):
 def admit(world, settings):
     world=core._world(world)
     frames=world['frame_range']['end']
-    core.require(world['frame_range']['start']==0 and 2<=frames<=64 and world['solver']['backend']=='blender' and
-        set(world['solver']['required_categories'])=={'rigid-body','liquid'},
+    solver,budgets=world['solver'],world['budgets']
+    core.require(solver['backend']=='blender' and solver['adapter_version']==core.ADAPTER_VERSION and
+        solver['reproducibility'] in ('not-guaranteed','verified-cache-replay'),
+        'PHYSICS_LIQUID_UNSUPPORTED','Liquid jobs require Blender adapter 1.0.0 and non-pinned reproducibility.')
+    core.require(world['frame_range']['start']==0 and 2<=frames<=64 and
+        set(solver['required_categories'])=={'rigid-body','liquid'},
         'PHYSICS_LIQUID_UNSUPPORTED','Liquid jobs require 2..64 zero-origin frames and explicit static/kinematic body plus liquid categories.')
+    fps=core._ratio(world['fps'])
+    core.require(1<=fps<=240 and world['fps']['numerator']<=32767,
+        'PHYSICS_LIQUID_UNSUPPORTED','Liquid frame rate must be 1..240 fps with numerator <=32767.')
     core.require(len(world['components'])==1 and world['components'][0]['category']=='liquid' and not world['joints'] and not world['events'] and not world['forces'],
         'PHYSICS_LIQUID_UNSUPPORTED','This adapter supports one liquid domain without rigid joints/events/force fields.')
     d=world['components'][0]
-    core.require(d['transform']['rotation']==[0,0,0,1] and len(set(d['size']))==1 and len(set(d['resolution']))==1 and
+    d['resolution']=[int(x) for x in d['resolution']]
+    d['max_secondary_particles']=int(d['max_secondary_particles'])
+    core.require(len(d['id'].encode())<=63 and d['transform']['rotation']==[0,0,0,1] and len(set(d['size']))==1 and len(set(d['resolution']))==1 and
         8<=d['resolution'][0]<=64 and .1<=d['size'][0]<=100 and all(abs(x)<=1000 for x in d['transform']['translation']),
-        'PHYSICS_LIQUID_UNSUPPORTED','Liquid domain must be an unrotated cube with bounded 8..64 resolution.')
+        'PHYSICS_LIQUID_UNSUPPORTED','Liquid domain must be an unrotated cube with <=63-byte id and bounded 8..64 resolution.')
     core.require(not d['combustion'] and d['max_secondary_particles']==0 and d['density']==1000 and d['temperature']==293.15 and 0<=d['viscosity']<=1,
         'PHYSICS_LIQUID_UNSUPPORTED','Only normalized incompressible water density, explicit viscosity and no secondary particles are supported.')
-    core.require(Fraction(**world['solver']['fixed_step'])==Fraction(world['fps']['denominator'],world['fps']['numerator']) and
-        world['solver']['substeps']==1 and world['solver']['iterations']==1 and 'stability' not in world['solver'],
+    core.require(Fraction(**solver['fixed_step'])==Fraction(world['fps']['denominator'],world['fps']['numerator']) and
+        solver['substeps']==1 and solver['iterations']==1 and 'stability' not in solver,
         'PHYSICS_LIQUID_UNSUPPORTED','Liquid timing uses the output interval and separately recorded adaptive CFL settings.')
+    core.require(max(map(abs,world['gravity']))<=1000,'PHYSICS_LIQUID_SETTINGS','Gravity exceeds documented native bound.')
     ids={b['id'] for b in world['bodies']};roles=d['emitters']+d['colliders']
-    core.require(1<=len(ids)<=16 and set(roles)==ids and len(roles)==len(set(roles)),
-        'PHYSICS_LIQUID_UNSUPPORTED','Each native source body needs exactly one emitter or obstacle role.')
+    core.require(1<=len(ids)<=16 and d['id'] not in ids and set(roles)==ids and len(roles)==len(set(roles)),
+        'PHYSICS_LIQUID_UNSUPPORTED','Each native source body needs a unique role and domain id must be distinct.')
+    cells=d['resolution'][0]**3
+    core.require(budgets['memory_bytes']>=512*1024**2 and budgets['cpu_workers']>=1 and
+        budgets['cache_bytes']<=core.MAX_CACHE_BYTES and budgets['temporary_bytes']<=core.MAX_CACHE_BYTES and
+        budgets['bodies']>=len(world['bodies']) and budgets['colliders']>=len(world['bodies']) and
+        budgets['volume_cells']>=cells and budgets['liquid_cells']>=cells and budgets['output_frames']>=frames,
+        'PHYSICS_RESOURCE_LIMIT','Liquid world budgets are below job demand or exceed 256MiB cache/temp limit.')
     for b in world['bodies']:
-        core.require(b['mode'] in ('static','kinematic') and b['parent'] is None and
+        core.require(len(b['id'].encode())<=63 and b['mode'] in ('static','kinematic') and b['parent'] is None and
             b['linear_velocity']==[0,0,0] and b['angular_velocity']==[0,0,0] and
+            max(map(abs,b['transform']['translation']))<=10000 and
             (b['mode']!='kinematic' or b['id'] in d['colliders']),
-            'PHYSICS_LIQUID_UNSUPPORTED','Only static sources and authored kinematic obstacles are supported; no rigid-fluid force feedback.')
+            'PHYSICS_LIQUID_UNSUPPORTED','Only bounded static sources and authored kinematic obstacles with <=63-byte ids are supported.')
         core.require(len(b['colliders'])==1 and b['colliders'][0]['shape']['type'] in ('sphere','box'),
             'PHYSICS_LIQUID_UNSUPPORTED','Liquid source admission currently supports actual sphere/box meshes.')
         c=b['colliders'][0]
+        dims=c['shape'].get('size',[c['shape'].get('radius',0)])
+        core.require(all(.001<=x<=1000 for x in dims),'PHYSICS_LIQUID_SETTINGS','Liquid source dimensions must be .001..1000 meters.')
         core.require(c['transform']==dict(translation=[0,0,0],rotation=[0,0,0,1]) and not c['sensor'] and c['group']==1 and c['mask']==2**32-1,
             'PHYSICS_LIQUID_UNSUPPORTED','Liquid sources require identity nonsensor unfiltered collider transforms.')
     return world,validate_settings(settings,frames)

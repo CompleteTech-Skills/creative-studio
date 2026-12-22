@@ -51,3 +51,29 @@ class LiquidSettingsTests(unittest.TestCase):
         self.assertFalse(schema['additionalProperties'])
         self.assertEqual(set(schema['required']),set(settings))
         self.assertEqual(admit(world,settings)[1],settings)
+
+    def test_integral_float_resolution_canonicalized_and_bounds_enforced(self):
+        world,_,settings=build_liquid_inputs()
+        integral=deepcopy(world)
+        integral['components'][0]['resolution']=[24.0,24.0,24.0]
+        integral['components'][0]['max_secondary_particles']=0.0
+        admitted,_=admit(integral,settings)
+        self.assertTrue(all(type(v) is int for v in admitted['components'][0]['resolution']))
+        self.assertIs(type(admitted['components'][0]['max_secondary_particles']),int)
+        self.assertIs(type(integral['components'][0]['resolution'][0]),float)
+        invalid_changes=[
+            lambda w:w['solver'].update(adapter_version='2.0.0'),
+            lambda w:w['solver'].update(reproducibility='pinned-numerical'),
+            lambda w:w['solver'].update(reproducibility='approximate'),
+            lambda w:w.update(fps=dict(numerator=241,denominator=1)) or w['solver'].update(fixed_step=dict(numerator=1,denominator=241)),
+            lambda w:w['budgets'].update(memory_bytes=64*1024**2),
+            lambda w:w['budgets'].update(liquid_cells=100),
+            lambda w:w['budgets'].update(output_frames=10),
+            lambda w:w['budgets'].update(bodies=1),
+            lambda w:w['components'][0].update(id='d'*64),
+            lambda w:w['components'][0].update(id='inlet'),
+            lambda w:w['components'][0].update(resolution=[24.5,24.5,24.5]),
+        ]
+        for change in invalid_changes:
+            w=deepcopy(world);change(w)
+            with self.assertRaises(core.BackendError):admit(w,settings)

@@ -6,6 +6,7 @@ certified. Cache hashes provide integrity, not authenticated provenance.
 """
 from pathlib import Path
 import io
+import os
 import shutil
 import tempfile
 import time
@@ -44,6 +45,14 @@ def verify_cache(root, *, expected_world_sha256=None):
         reader=Snapshot()
         world=core.parse(reader.read('world.json',1024*1024));settings=core.parse(reader.read('liquid-settings.json',1024*1024))
         world,settings=admit(world,settings)
+        core.require(total<=min(256*1024**2,world['budgets']['cache_bytes'],world['budgets']['temporary_bytes']) and
+            all(entry['bytes']<=world['budgets']['bake_file_bytes'] for entry in files),
+            'PHYSICS_CACHE_CORRUPT','Liquid cache exceeds admitted world storage limits.')
+        backend_info=manifest['backend']
+        core.require(type(backend_info) is dict and backend_info.get('id')=='blender' and
+            backend_info.get('adapter_version')==core.ADAPTER_VERSION and
+            type(backend_info.get('application_version')) is str,
+            'PHYSICS_CACHE_CORRUPT','Invalid liquid backend identity.')
         core.require(core.digest(core.canonical(world))==manifest['world_sha256'] and
             core.digest(core.canonical(settings))==manifest['settings_sha256'] and
             (expected_world_sha256 is None or expected_world_sha256==manifest['world_sha256']),
@@ -66,8 +75,9 @@ def verify_cache(root, *, expected_world_sha256=None):
             replay.get('blend_sha256')==job['expected_blend_sha256'] and replay.get('frames')==list(range(world['frame_range']['end'])),
             'PHYSICS_CACHE_CORRUPT','Liquid replay binding differs.')
         report=core.parse(reader.read('liquid-report.json',1024*1024))
-        core.require(report['world_sha256']==manifest['world_sha256'] and report['settings_sha256']==manifest['settings_sha256'] and
-            report['native_bake'] is True and 'Blender '+report['version']==manifest['backend']['application_version'],
+        core.require(type(report) is dict and report.get('world_sha256')==manifest['world_sha256'] and
+            report.get('settings_sha256')==manifest['settings_sha256'] and report.get('native_bake') is True and
+            type(report.get('version')) is str and 'Blender '+report['version']==backend_info['application_version'],
             'PHYSICS_CACHE_CORRUPT','Liquid worker report identity differs.')
         d=world['components'][0]
         observed=dict(resolution=d['resolution'][0],mesh_scale=settings['mesh_scale'],particle_radius=settings['particle_radius'],
@@ -103,9 +113,14 @@ def verify_cache(root, *, expected_world_sha256=None):
 
 def simulate(world, source_payloads, destination, *, settings, executable=None, project_manifest='project.json', cancel_token=None):
     world,settings=admit(world,settings)
+    core.require(os.name=='posix' and hasattr(os,'O_NOFOLLOW'),'PHYSICS_PLATFORM_UNSUPPORTED',
+        'Trusted cache admission currently supports POSIX; Windows native execution is not advertised.')
+    core.require(type(source_payloads) is dict and 1<=len(source_payloads)<=core.MAX_FILES-32 and
+        all(type(v) is bytes for v in source_payloads.values()) and sum(len(v) for v in source_payloads.values())<=core.MAX_INPUT_BYTES,
+        'PHYSICS_INPUTS','Liquid sources must be a bounded byte mapping.')
+    core._paths(source_payloads)
+    core.path_name(project_manifest)
     destination=core._new_destination(destination)
-    core.require(type(source_payloads) is dict and all(type(v) is bytes for v in source_payloads.values()) and sum(len(v) for v in source_payloads.values())<=core.MAX_INPUT_BYTES,
-        'PHYSICS_INPUTS','Liquid sources exceed input bound.')
     stage=Path(tempfile.mkdtemp(prefix='.'+destination.name+'.liquid-',dir=destination.parent))
     try:
         backend=core.BlenderBackend(executable);identity=backend._discover()

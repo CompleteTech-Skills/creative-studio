@@ -60,7 +60,10 @@ def main():
         if hashlib.sha256(canonical(job[key])).hexdigest()!=job[key+'_sha256']:raise ValueError('Liquid request bytes changed.')
     world,settings=job['world'],job['settings'];d=world['components'][0];frames=world['frame_range']['end']
     if not (len(world['components'])==1 and d['category']=='liquid' and 2<=frames<=64 and len(world['bodies'])<=16 and
-        8<=d['resolution'][0]<=64 and len(set(d['resolution']))==1 and d['max_secondary_particles']==0 and
+        type(d['resolution'][0]) is int and 8<=d['resolution'][0]<=64 and len(set(d['resolution']))==1 and
+        type(d['max_secondary_particles']) is int and d['max_secondary_particles']==0 and
+        world['solver'].get('adapter_version')=='1.0.0' and
+        world['solver'].get('reproducibility') in ('not-guaranteed','verified-cache-replay') and
         len(settings['render_frames'])<=8 and 64<=settings['render_size']<=256):raise ValueError('Liquid worker bounds exceeded.')
     if job['mode']=='reopen':
         path=root/'scene.blend'
@@ -77,7 +80,7 @@ def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     if not bpy.app.build_options.fluid or not bpy.app.build_options.openvdb:raise ValueError('Mantaflow/OpenVDB unavailable.')
     scene=bpy.context.scene;scene.frame_start=1;scene.frame_end=frames
-    scene.render.fps=world['fps']['numerator'];scene.render.fps_base=world['fps']['denominator']
+    scene.render.fps=int(world['fps']['numerator']);scene.render.fps_base=float(world['fps']['denominator'])
     scene.gravity=BASIS.to_3x3()@Vector(world['gravity'])
     objects={}
     for body in world['bodies']:
