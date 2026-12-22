@@ -15,7 +15,7 @@ defaults:
 jobs:
   native-acceptance:
     # Playwright 1.55 supports Ubuntu 24.04, not the new ubuntu-latest image.
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, cs-linux]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -41,7 +41,7 @@ jobs:
           git rev-parse HEAD | tee scene3d-evidence/head.txt
           python scripts/generate_schemas.py --check 2>&1 | tee scene3d-evidence/schemas.log
           python scripts/generate_rig_templates.py --check 2>&1 | tee scene3d-evidence/templates.log
-          PYTHONPATH=scripts:tests python -m unittest test_rig_scene3d_service test_rig_scene3d_environment test_rig_scene3d_materials test_rig_scene3d_catalog -v 2>&1 | tee scene3d-evidence/service.log
+          PYTHONPATH=scripts:tests python -m unittest test_rig_scene3d_service test_rig_scene3d_capture test_rig_scene3d_environment test_rig_scene3d_materials test_rig_scene3d_catalog -v 2>&1 | tee scene3d-evidence/service.log
           PYTHONPATH=scripts:tests python -m unittest test_rig_scene3d_snapshot_source -v 2>&1 | tee scene3d-evidence/snapshot-source.log
           PYTHONPATH=scripts:tests/optional python -m unittest test_scene3d_snapshot_publication_linux -v 2>&1 | tee scene3d-evidence/snapshot-publication.log
         env:
