@@ -6,6 +6,14 @@ render, cache and publication lifecycles remain owned by Render3D. Importing thi
 module does not import Blender, NumPy or Pillow. Plans retain exact resource hashes
 and do not mutate source documents or existing materials.
 
+The resource reference hashes the original JSON bytes returned by
+`Registry.source_bytes(reference)`. When a light or texture uses a different
+serialization from `canonical_bytes()`, the plan carries those original bytes
+in `source_bytes_b64` under `light` or `texture`. Execution checks the original
+digest and compares its decoded document with the planned resource before
+building any Blender data. Canonically serialized resources keep their existing
+plan format and digest.
+
 ## Mapping and units
 
 The canonical world is right-handed +Y up, +Z forward, in meters. Light optical

@@ -6,12 +6,14 @@ No optional dependency is imported merely by importing this module.
 """
 from __future__ import annotations
 
+import base64
 from copy import deepcopy
+import hashlib
 import math
 import re
 
-from lookdev_contracts import canonical_bytes, content_hash, portable_path, validate_resource
-from rig_errors import RigError, finite_json, require
+from lookdev_contracts import MAX_RESOURCE_BYTES, canonical_bytes, content_hash, portable_path, validate_resource
+from rig_errors import RigError, decode_json, finite_json, require
 
 VERSION = '1.0.0'
 ENGINES = ('CYCLES', 'BLENDER_EEVEE_NEXT')
@@ -130,6 +132,20 @@ def _color(light, options):
     return rgb
 
 
+def _bind_source(registry, reference, value, field, sources):
+    """Carry original JSON only when canonical serialization cannot reproduce it."""
+    if content_hash(value) == reference['sha256']:
+        return
+    read = getattr(registry, 'source_bytes', None)
+    require(callable(read), 'LIGHT_PLAN', 'Original resource bytes are required for this reference.')
+    raw = read(reference)
+    require(isinstance(raw, bytes) and len(raw) <= MAX_RESOURCE_BYTES and
+            hashlib.sha256(raw).hexdigest() == reference['sha256'] and
+            canonical_bytes(decode_json(raw)) == canonical_bytes(value),
+            'LIGHT_PLAN', 'Resource bytes must match both the reference and the resolved document.')
+    sources[field] = base64.b64encode(raw).decode('ascii')
+
+
 def light_plan(registry, reference, *, engine='CYCLES', options=None):
     """Resolve an exact canonical light into a bounded, hash-bound build plan."""
     require(engine in ENGINES, 'LIGHT_ENGINE', 'Choose Cycles or EEVEE.')
@@ -140,8 +156,8 @@ def light_plan(registry, reference, *, engine='CYCLES', options=None):
     opts = _options(options, kind)
     require(kind != 'environment' or light['casts_shadow'], 'LIGHT_UNSUPPORTED',
             'Shadow-disabled environment lighting is not supported by this adapter.')
-    require(content_hash(light) == reference['sha256'], 'LIGHT_PLAN',
-            'Light source must match its canonical reference digest.')
+    sources = {}
+    _bind_source(registry, reference, light, 'light', sources)
     from lookdev_contracts import check_compatibility
     features = LOCAL_FEATURES | ({'light-environment', 'indirect-lighting', 'light-linking'}
                                  if engine == 'CYCLES' else set())
@@ -168,22 +184,27 @@ def light_plan(registry, reference, *, engine='CYCLES', options=None):
                      'radiant-watt' if kind == 'area' else 'reference-mean-planar-watt-per-square-meter'}
     if kind == 'environment':
         texture = registry.get(light['environment'])
-        require(content_hash(texture) == light['environment']['sha256'], 'LIGHT_ENVIRONMENT',
-                'Environment texture must match its canonical reference digest.')
+        _bind_source(registry, light['environment'], texture, 'texture', sources)
         require(texture['role'] == 'environment' and texture['encoding'] == 'linear-srgb',
                 'LIGHT_ENVIRONMENT', 'HDR environments require scene-linear RGB data.')
         require(texture['width'] == texture['height'] * 2,
                 'LIGHT_ENVIRONMENT', 'The environment must be a 2:1 equirectangular image.')
         plan['texture'] = texture
+    if sources:
+        plan['source_bytes_b64'] = sources
     plan['sha256'] = content_hash(plan)
     return plan
 
 
 def _validated(plan):
-    require(isinstance(plan, dict) and set(plan) in (
+    require(isinstance(plan, dict) and set(plan) - {'source_bytes_b64'} in (
         {'adapter_version','engine','reference','light','options','linear_color','energy','units','sha256'},
         {'adapter_version','engine','reference','light','options','linear_color','energy','units','sha256','texture'}),
         'LIGHT_PLAN', 'Invalid light plan fields.')
+    sources = plan.get('source_bytes_b64', {})
+    require(isinstance(sources, dict) and set(sources) <= {'light', 'texture'} and
+            all(isinstance(raw, str) and 0 < len(raw) <= 4 * ((MAX_RESOURCE_BYTES + 2) // 3)
+                for raw in sources.values()), 'LIGHT_PLAN', 'Invalid original resource encoding or size.')
     finite_json(plan)
     require(plan['adapter_version'] == VERSION and plan['engine'] in ENGINES,
             'LIGHT_PLAN', 'Unsupported adapter version or engine.')
@@ -211,11 +232,18 @@ def _validated(plan):
                     set(reference) == {'id', 'version', 'kind', 'path', 'sha256'} and
                     all(reference.get(k) == value[k] for k in ('id', 'version', 'kind')) and
                     isinstance(reference['sha256'], str) and
-                    re.fullmatch('[0-9a-f]{64}', reference['sha256']) is not None and
-                    content_hash(value) == reference['sha256'],
+                    re.fullmatch('[0-9a-f]{64}', reference['sha256']) is not None,
                     'LIGHT_PLAN', 'Plan reference must retain its exact source identity and digest.')
             portable_path(reference['path'])
             return deepcopy(value)
+
+        def source_bytes(self, reference):
+            field = 'light' if reference == plan['reference'] else 'texture'
+            require(field in sources, 'LIGHT_PLAN', 'Resource differs from its reference digest.')
+            try:
+                return base64.b64decode(sources[field], validate=True)
+            except ValueError as exc:
+                raise RigError('LIGHT_PLAN', 'Invalid original resource encoding.') from exc
     expected = light_plan(PlanSources(), plan['reference'], engine=plan['engine'],
                           options=plan['options'])
     require(expected == plan, 'LIGHT_PLAN', 'Plan derived values disagree with source records.')
@@ -357,7 +385,6 @@ def build_environment(plan, *, payload):
     require(plan['light']['type'] == 'environment', 'LIGHT_KIND', 'Expected a world light plan.')
     bpy = _bpy(plan['engine'])
     require(isinstance(payload, bytes), 'LIGHT_ENVIRONMENT', 'Environment must be exact source bytes.')
-    import hashlib
     file = plan['texture']['file']
     require(len(payload) == file['bytes'] and hashlib.sha256(payload).hexdigest() == file['sha256'],
             'LIGHT_ENVIRONMENT', 'Environment payload no longer matches its immutable source.')

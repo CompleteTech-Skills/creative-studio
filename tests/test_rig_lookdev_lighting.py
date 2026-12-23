@@ -1,13 +1,16 @@
 """Pure admission and exact unit tests for the optional Blender light adapter."""
+import base64
 import copy
+import hashlib
+import json
 import math
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from lookdev_contracts import Registry, canonical_bytes
-from lookdev_lighting import (LUMINOUS_EFFICACY, _options, _validated, light_plan,
+from lookdev_contracts import Registry, canonical_bytes, content_hash
+from lookdev_lighting import (LUMINOUS_EFFICACY, _options, _validated, build_environment, light_plan,
                               lighting_preset, luminance, preset_names, temperature_color)
 from rig_errors import RigError
 
@@ -79,7 +82,6 @@ class LightAdmission(unittest.TestCase):
         self.assertIsInstance(plan(value, engine='CYCLES'), dict)
 
     def test_rehashed_incomplete_reference_rejected_before_execution(self):
-        from lookdev_contracts import content_hash
         for updates in ({'path': '../source.json'}, {'sha256': 'bad'},
                         {'sha256': 'A' * 64}):
             actual = plan()
@@ -104,7 +106,6 @@ class LightAdmission(unittest.TestCase):
         with self.assertRaises(RigError):_validated(actual)
 
     def test_rehashed_derived_values_cannot_bypass_source_validation(self):
-        from lookdev_contracts import content_hash
         for field, value in (('energy', 2.), ('linear_color', [1., 0., 0.]),
                              ('units', 'unrelated'), ('reference', {'id': 'wrong'})):
             actual = plan()
@@ -114,7 +115,6 @@ class LightAdmission(unittest.TestCase):
                 _validated(actual)
 
     def test_rehashed_edited_source_and_derived_values_cannot_keep_original_reference_sha(self):
-        from lookdev_contracts import content_hash
         actual = plan()
         actual['light']['intensity']['value'] *= 2
         actual['energy'] *= 2
@@ -122,8 +122,25 @@ class LightAdmission(unittest.TestCase):
         with self.assertRaises(RigError):
             _validated(actual)
 
-    def test_shadow_disabled_environment_is_rejected_without_rejecting_supported_worlds(self):
-        import hashlib
+    def test_original_json_spelling_survives_plan_roundtrip_and_revalidation(self):
+        value = source()
+        canonical_plan = plan(value)
+        self.assertNotIn('source_bytes_b64', canonical_plan)
+        for raw in (canonical_bytes(value).rstrip(), json.dumps(value, indent=2).encode()):
+            with self.subTest(length=len(raw)):
+                registry = Registry([('light.json', raw)])
+                pin = registry.reference('key', '1.0.0')
+                actual = json.loads(json.dumps(light_plan(registry, pin)))
+                self.assertEqual(_validated(actual)['energy'], canonical_plan['energy'])
+                self.assertEqual(actual['reference']['sha256'], hashlib.sha256(raw).hexdigest())
+                self.assertEqual(base64.b64decode(actual['source_bytes_b64']['light']), raw)
+                actual['light']['intensity']['value'] *= 2
+                actual['energy'] *= 2
+                actual['sha256'] = content_hash({k: v for k, v in actual.items() if k != 'sha256'})
+                with self.assertRaises(RigError):
+                    _validated(actual)
+
+    def environment(self, *, pretty_texture=False):
         payload=b'#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n'+bytes([128,128,128,129])*2
         value=source()
         texture=dict(schema_version=1,id='sky',version='1.0.0',kind='texture3d',dependencies=[],
@@ -131,15 +148,34 @@ class LightAdmission(unittest.TestCase):
                      file={'path':'sky.hdr','sha256':hashlib.sha256(payload).hexdigest(),'bytes':len(payload)},
                      role='environment',encoding='linear-srgb',width=2,height=1,channels=3,
                      bit_depth=32,wrap='repeat',filter='linear',normal_orientation='not-applicable')
+        raw = json.dumps(texture, indent=2).encode() if pretty_texture else canonical_bytes(texture)
         reference=dict(id='sky',version='1.0.0',kind='texture3d',path='texture.json',
-                       sha256=hashlib.sha256(canonical_bytes(texture)).hexdigest())
+                       sha256=hashlib.sha256(raw).hexdigest())
         value.pop('radius_meters')
         value.update(type='environment',environment=reference,dependencies=[reference],
                      intensity={'value':1.,'unit':'watt-per-square-meter'})
+        return value, raw, payload
+
+    def test_noncanonical_environment_texture_keeps_its_exact_source(self):
+        value, raw, payload = self.environment(pretty_texture=True)
+        registry = Registry([('texture.json', raw), ('environment.json', json.dumps(value).encode())],
+                            payloads={'sky.hdr': payload})
+        actual = light_plan(registry, registry.reference('key', '1.0.0'))
+        self.assertEqual(set(actual['source_bytes_b64']), {'light', 'texture'})
+        self.assertEqual(_validated(actual)['texture'], json.loads(raw))
+        for encoded in (base64.b64encode(raw + b' ').decode(), 'invalid!', ''):
+            with self.subTest(length=len(encoded)):
+                actual['source_bytes_b64']['texture'] = encoded
+                actual['sha256'] = content_hash({k: v for k, v in actual.items() if k != 'sha256'})
+                with self.assertRaises(RigError):
+                    _validated(actual)
+
+    def test_shadow_disabled_environment_is_rejected_without_rejecting_supported_worlds(self):
+        value, raw, payload = self.environment()
         for casts_shadow in (True,False):
             value['casts_shadow']=casts_shadow
             registry=Registry(
-                [('texture.json',canonical_bytes(texture)),('environment.json',canonical_bytes(value))],
+                [('texture.json',raw),('environment.json',canonical_bytes(value))],
                 payloads={'sky.hdr':payload})
             pin=registry.reference(value['id'],value['version'])
             if casts_shadow:
@@ -148,6 +184,18 @@ class LightAdmission(unittest.TestCase):
                 with self.assertRaises(RigError) as raised:light_plan(registry,pin)
                 self.assertEqual(raised.exception.report['code'],'LIGHT_UNSUPPORTED')
         self.assertFalse(plan(source(casts_shadow=False))['light']['casts_shadow'])
+
+    def test_execution_rejects_saved_shadow_disabled_world_before_blender(self):
+        value, raw, payload = self.environment()
+        registry = Registry([('texture.json', raw), ('environment.json', canonical_bytes(value))],
+                            payloads={'sky.hdr': payload})
+        old = light_plan(registry, registry.reference('key', '1.0.0'))
+        old['light']['casts_shadow'] = False
+        old['reference']['sha256'] = content_hash(old['light'])
+        old['sha256'] = content_hash({k: v for k, v in old.items() if k != 'sha256'})
+        with self.assertRaises(RigError) as raised:
+            build_environment(old, payload=payload)
+        self.assertEqual(raised.exception.report['code'], 'LIGHT_UNSUPPORTED')
 
     def test_required_features_are_not_invented(self):
         value=source();value['render_policy']['required_features']=['spectral-renderer']
@@ -198,7 +246,6 @@ class NativeLightRendering(unittest.TestCase):
     @unittest.skipUnless(__import__('os').environ.get('HATCH_LOOKDEV_LIGHTING_TEST') == '1',
                          'Explicit actual Blender lighting gate is not enabled.')
     def test_real_lighting_pixels(self):
-        import json
         import os
         import shutil
         import subprocess
