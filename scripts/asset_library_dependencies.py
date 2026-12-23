@@ -55,16 +55,22 @@ def location_key(value):
     return (value['library'], *key(value['reference']))
 
 
+def _classified_edges(manifest):
+    """Keep the link's source separate from its caller-supplied purpose."""
+    for d in manifest['dependencies']:
+        yield 'dependency', dict(target=deepcopy(d['target']), purpose=d['purpose'],
+                                 required=d['required'], origin=d['origin'])
+    for r in manifest['provenance']['parents']:
+        yield 'parent', dict(target=deepcopy(r), purpose='provenance-parent', required=True,
+                             origin='authored')
+    for r in manifest['metadata']['style_refs']:
+        yield 'style', dict(target=deepcopy(r), purpose='style-reference', required=True,
+                            origin='authored')
+
+
 def dependency_edges(manifest):
     """Declared asset links only; opaque source metadata is not a binding."""
-    edges = [dict(target=deepcopy(d['target']), purpose=d['purpose'],
-                  required=d['required'], origin=d['origin'])
-             for d in manifest['dependencies']]
-    edges += [dict(target=deepcopy(r), purpose='provenance-parent', required=True,
-                   origin='authored') for r in manifest['provenance']['parents']]
-    edges += [dict(target=deepcopy(r), purpose='style-reference', required=True,
-                   origin='authored') for r in manifest['metadata']['style_refs']]
-    return edges
+    return [edge for _,edge in _classified_edges(manifest)]
 
 
 class DependencyGraph:
@@ -113,6 +119,7 @@ class DependencyGraph:
         if len({location_key(r) for r in roots})!=len(roots):
             fail('DUPLICATE','Duplicate graph roots.')
         nodes={};edges=[];diagnostics=[];active=set();finished=set();identities={}
+        required_edges=[]
         # Enter/exit frames make traversal safe for long chains without Python recursion.
         pending=[('enter',root,None,True) for root in reversed(roots)]
         while pending:
@@ -136,7 +143,7 @@ class DependencyGraph:
                 files=[{k:f[k] for k in ('path','sha256','bytes')} for f in manifest['files']])
             active.add(token);pending.append(('exit',current,None,required))
             seen=set();children=[]
-            for d in dependency_edges(manifest):
+            for kind,d in _classified_edges(manifest):
                 duplicate=(key(d['target']),d['purpose'])
                 if duplicate in seen:
                     diagnostics.append(dict(code='DUPLICATE_EDGE',asset=current,required=required));continue
@@ -152,18 +159,21 @@ class DependencyGraph:
                 if cycle:
                     child=locator(current['library'],d['target'])
                     diagnostics.append(dict(code='CYCLE',asset=child,required=child_required))
+                    status='cycle'
                 else:
                     try:child=self.choose(d['target'],current['library'])
                     except RigError as exc:
                         child=locator(current['library'],d['target'])
                         diagnostics.append(dict(code='MISSING_OR_CORRUPT',asset=child,
                                                 required=child_required,cause=exc.report['code']))
-                        edges.append(dict(source=current,target=child,purpose=d['purpose'],
-                                          required=d['required'],status='unavailable'))
-                        continue
-                    children.append(('enter',child,current,child_required))
+                        status='unavailable'
+                    else:
+                        children.append(('enter',child,current,child_required))
+                        status='resolved'
+                if d['required']:
+                    required_edges.append((token,location_key(child),kind))
                 edges.append(dict(source=current,target=child,purpose=d['purpose'],
-                                  required=d['required'],status='cycle' if cycle else 'resolved'))
+                                  required=d['required'],status=status))
             pending.extend(reversed(children))
         # Requiredness is a graph property, not whichever DFS path arrives first.
         # Provenance is retained in locks, but historical versions are not active
@@ -173,11 +183,10 @@ class DependencyGraph:
         changed=True
         while changed:
             changed=False
-            for edge in edges:
-                source_token=location_key(edge['source']); target_token=location_key(edge['target'])
-                if edge['required'] and source_token in required_tokens and target_token not in required_tokens:
+            for source_token,target_token,kind in required_edges:
+                if source_token in required_tokens and target_token not in required_tokens:
                     required_tokens.add(target_token);changed=True
-                if edge['required'] and edge['purpose']!='provenance-parent' and source_token in runtime_tokens and target_token not in runtime_tokens:
+                if kind!='parent' and source_token in runtime_tokens and target_token not in runtime_tokens:
                     runtime_tokens.add(target_token);changed=True
         for diagnostic in diagnostics:
             diagnostic['required']=location_key(diagnostic['asset']) in required_tokens

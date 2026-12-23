@@ -77,6 +77,12 @@ class DependencyTests(unittest.TestCase):
         small=DependencyGraph({'local':self.library},max_nodes=1)
         with self.assertRaisesRegex(RigError,'node limit'):small.closure([self.at(root)])
 
+    def test_dependency_purpose_cannot_hide_a_required_runtime_version(self):
+        first=self.publish('mesh');second=self.publish('mesh',version='2.0.0')
+        root=self.publish('root',[(first,'body',True),(second,'provenance-parent',True)])
+        with self.assertRaisesRegex(RigError,'VERSION_CONFLICT'):
+            self.graph.lock([self.at(root)])
+
     def test_lock_rejects_mutation_and_missing_authorized_library(self):
         item=self.publish('mesh');lock=self.graph.lock([self.at(item)])
         bad=deepcopy(lock);bad['graph']['nodes'][0]['files'][0]['bytes']+=1
