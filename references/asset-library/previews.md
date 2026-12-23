@@ -14,8 +14,9 @@ python scripts/asset_library_preview.py verify /private/preview-cache/KEY
 ```
 
 The reference is the existing `{id, version, sha256}` contract. The default
-logical source is `runtime/asset.glb`; `--source-path` can select another exact
-registered GLB. Settings accept `mode`, `width`, `height`, `samples`, `direction`,
+logical source is `runtime/asset.glb`. For assets from the [native importer](import.md),
+pass `--source-path normalized.glb` to preview the verified payload.
+Settings accept `mode`, `width`, `height`, `samples`, `direction`,
 `times`, `clip`, `background`, and `material`. Unknown fields are errors.
 
 Modes are perspective, orthographic, idle, motion, material, environment,

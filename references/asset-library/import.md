@@ -1,115 +1,105 @@
-# Asset import and generation (issue #139)
+# Native GLB and glTF import
 
-`scripts/asset_library_import.py` implements the #138 canonical `AssetLibrary`
-contract. Import accepts a genuine GLB/glTF 2.0 resource closure, a limited OBJ
-profile (three-component positions/normals, two-component UVs, polygon faces;
-only v/vn/vt/f/o/g/s/mtllib/usemtl directives, one named MTL per declaration,
-plain `map_Kd`; freeform curves/surfaces are unsupported), or an explicitly trusted,
-packed Blender file. The initial Blender/OBJ conversion profile admits only a
-simple Principled-to-Output material graph (only Base Color, Metallic, Roughness,
-Alpha, and mapped glTF IOR may differ from Blender factory socket defaults) and armature modifiers; procedural
-shader graphs, material animation, other modifiers and constraints fail explicitly
-until a verified baking adapter exists. Native source objects are limited to
-MESH/ARMATURE/EMPTY; collection/particle instances, physics and pose constraints
-are unsupported. Positive animation admission covers object transforms, bound
-pose transforms and shape-key values, including actual layered action bags and
-NLA action bindings; non-finite values and out-of-range bound components fail.
-Absolute and vertex-group-masked shape keys are refused because the interchange
-exporter cannot preserve their evaluated deformation; a future verified baking
-adapter is required.
-Armature modifiers require local, unmasked linear vertex-group binding; envelopes,
-dual-quaternion preserve-volume, segmented Bendy Bones, envelope multiplication,
-nonstandard inheritance, weighted non-deforming bones and multiple modifier
-blending are unsupported. Canonical OBJ coordinates preserve source XYZ through
-the fixed Blender import/export basis adapter; requested normalization applies
-explicitly afterward.
-Every influence is exported. A separate decoded source/derivative comparison checks
-rest-space vertex/joint-weight associations at explicitly reported precision
-(1e-5m position, 1e-6 weights); unnamed/ambiguous joints require a separate
-correspondence adapter. Input glTF primary weights remain exact; initial native Blender export uses
-Blender numeric precision and declares its uncertainty. Visibility and other unsupported channels fail. First
-conversion explicitly declares sampled animation and omitted source world lighting
-and authoring metadata. Exact native originals retain that source information. Inventoried OBJ texture maps can therefore
-be refused by this narrower conversion profile. Unknown formats and unsupported glTF extensions fail before
-Blender runs. FBX, USD, Alembic, STL and PLY adapters are not implemented.
+`ImportPipeline` in `scripts/asset_library_import.py` imports one local glTF 2.0
+or GLB into an existing canonical `AssetLibrary`. Pass an `AssetIdentity`,
+a semantic version, `AssetMetadata`, and a file with license evidence.
+`probe(source)` inventories exact source files and embedded data and estimates
+native geometry load without producing a library version.
 
-The ordinary 2D gate does not import NumPy, Blender, or the Khronos validator.
-Real import requires the optional rig environment and pinned Khronos Node reader.
-Blender conversion requires Blender 4.5 and Linux `/usr/bin/prlimit`; other hosts
-report the backend unavailable. This is process/resource quarantine, not an OS
-sandbox against a malicious Blender binary or native decoder exploit. Use a
-trusted Blender installation. Untrusted `.blend` files are refused without opening
-them. Explicit `trusted_packed_blend=True` is a source trust decision, never inferred
-from a filename. The fixed worker uses a private process working directory, disables automatic scripts, rejects text blocks,
-linked libraries, object/data drivers, sequencer media and unpacked images/movie/audio;
-no user Python executes. Diagnostic rendering explicitly disables source
-compositing/sequencing and uses an application-owned neutral world, so native
-compositor file-output nodes cannot write outside the import workspace.
+```python
+from asset_library import AssetLibrary
+from asset_library_import import ImportPipeline, resolve_import
 
-## API
-
-Construct `ImportPipeline(AssetLibrary(private_root), blender=trusted_executable)`.
-`probe(source)` captures a bounded inventory and reports that geometry has not yet
-been validated. `capabilities(probe_blender=True)` executes a real version probe.
-`import_asset(source, identity=..., version=..., metadata=..., license_file=...)`
-requires the #138 identity/metadata schemas and explicit license evidence. Missing
-license bytes and invalid metadata fail. Fixture inputs must remain `fixture=True`.
-No human approval is produced. Explicit fixture classification is embedded in the
-normalized runtime payload as reserved provenance metadata, including otherwise
-unmarked sources, and survives saved Blender/GLB reimports. Original bytes remain
-unchanged. The default runs actual Blender save/reopen,
-independent GLB validation and a diagnostic 128-pixel render.
-
-The CLI supports `probe`, `import`, `generate`, and `capabilities`; `--library`
-must name an already initialized canonical library, `--request` is a bounded JSON
-mapping of API keyword arguments, and `--source` is the input file. For example:
-
-```sh
-python scripts/asset_library_import.py import --library /private/library \
-  --source /source/character.gltf --request /source/import-request.json \
-  --blender /trusted/blender
+library = AssetLibrary("/path/to/library")
+reference = ImportPipeline(library).import_asset(
+    "/path/to/asset.gltf",
+    identity=identity,
+    version="1.0.0",
+    metadata=metadata,
+    license_file="/path/to/license.txt",
+    unit_scale=1.0,
+)
+report = resolve_import(AssetLibrary("/path/to/library"), reference)
 ```
 
-`generate` supports real Blender box and equal-axis sphere geometry, explicit
-size/color and optional one-second translation animation. It records parameters,
-worker hash, actual Blender version and actual generated payload hash. It does
-not claim an external AI provider. `import_batch` accepts at most eight explicit
-requests, with one atomic publication per item; an earlier successful item remains
-published if a later item fails. Cancellation is checked before publication.
+The importer captures a private copy of the source and its local buffers and
+images. Resource paths must fit the existing Scene3D portable path profile.
+The source format is determined by its glTF content and must match the
+`.glb` or `.gltf` extension. The original filename, resource paths, roles,
+size and hashes are retained. A probed embedded buffer is hashed at its
+declared byte length. Exact original file bytes are available under
+`source/`, including any original buffer padding. License evidence is available
+as `license.txt`. Preserve the exact version reference returned by the import
+to retrieve those bytes after reopening.
 
-## Preservation and validation
+Khronos validates the captured original and the resulting self-contained GLB.
+The importer combines buffers and embeds URI-backed PNG or JPEG images, then
+reopens the result using the native geometry and rig reader. It keeps source
+node indices, materials, skins, morph targets and animation declarations.
+A non-default source unit scale in the range `[0.001, 1000000]` applies an
+explicit uniform transform above the source scene roots and scales reserved
+native world-space bone tails. Camera clipping planes, orthographic camera
+magnitudes and punctual light ranges retain their declared values. The source and
+output convention is glTF right-handed Y-up. The retained conversion and
+`import-report.json` record the requested scale and checked hashes.
+`diagnostic.png` shows the imported base mesh vertices before applying morph weights or skinning
+and ships as technical evidence. Reviewed preview production remains in #145.
 
-Original source and dependencies are read once through descriptor-safe bounded
-file readers, copied into a private tree, hashed, and retained byte-for-byte in
-`source/`. The relationship map retains original names even where library-safe
-logical names are hashes. `restore_original` reconstructs that exact tree into an
-exclusive new destination and preserves any racing existing destination.
+This profile accepts native triangle geometry and the recognized glTF material
+and texture transform extensions. Optional punctual light declarations can
+be retained in the GLB. The native reader's declared extension, geometry,
+rig and texture restrictions still apply. Unknown extensions require a
+separate adapter. Input limits are the tighter of the library, snapshot
+and caller limits. The native preflight estimates aggregate geometry
+work before decoding. The importer checks the projected packed GLB size and
+reserves combined geometry and preview memory before assigning the remaining
+budget to the native texture reader. General Blender ingestion, OBJ, arbitrary
+basis changes, batch import, and general asset generation remain open in #139.
 
-URI preflight rejects network, absolute, parent traversal, schemes, aliases and
-symlinks. Limits include 128 original files, 96 MiB aggregate source, 64 MiB per
-file/output, 8-item batches, bounded nodes/accessors/depth, conservative memory
-admission (applied to source bytes before parsing), JSON nesting/structural-token
-budgets, streamed OBJ/MTL records with bounded line size, CPU/wall timeout and process-group termination. Linux limits are defense
-in depth around a trusted fixed executable; quarantined data is never published
-before native and independent output checks pass.
+Run the focused tests with the optional rig Python dependencies, Node.js,
+and the pinned offline `gltf-validator` package from `tools/rig/package-lock.json`.
 
-`runtime/asset.glb` packs resources and retains source hierarchy, skins, morphs,
-materials and animation channels. Explicit root matrices apply requested source
-unit scale, handedness/up basis and optional supported native ground alignment.
-Only known glTF integer fields are normalized in a copy; original JSON bytes are
-retained. Unsupported native rig profiles require actual Blender inspection.
-Blender `.blend` and roundtrip GLB are derivatives: the report explicitly lists
-animation renaming/resampling and omitted optional extensions rather than claim
-perfect derivative identity. Raw Blender scene counts can include importer bone
-shape helper meshes; the independently reopened GLB counts are separate.
+```sh
+HATCH_GLTF_VALIDATOR_ROOT=/path/to/node_modules/gltf-validator \
+  PYTHONPATH=scripts:tests python -m unittest test_rig_asset_library_import -v
+```
 
-`evidence/import.json` records actual reader observations, source hashes,
-normalization and subprocess execution. The preview is a diagnostic artifact;
-it is not #145 preview publication, visual review, human approval, nor production
-release evidence. #140 rig mapping, #141 broad library recovery, #142 export,
-#143 browser, and #144 scene editing remain separate acceptance scopes.
+## Packed Blender triangle fixture
 
-Validation: `PYTHONPATH=scripts:tests python -m unittest tests/test_rig_asset_import.py -v`
-in the pinned rig environment, with `HATCH_BLENDER` and
-`HATCH_GLTF_VALIDATOR_ROOT` set. Blender tests skip explicitly when unconfigured;
-such a skip is not evidence of Blender acceptance.
+On Linux with `/usr/bin/prlimit` and `wait4`, set `HATCH_BLENDER` to Blender 4.5.3
+build `67807e1800cc` and use the same library and license metadata.
+
+```python
+reference = ImportPipeline(library).import_blender_fixture(
+    identity=identity,
+    version="1.0.0",
+    metadata=metadata,
+    license_file="/path/to/license.txt",
+)
+```
+
+The fixed worker builds a static, untextured triangle in a private workspace,
+packs its dependency closure, and writes the scene to a Blender library file.
+The library stores scene data without the workspace file-browser state. A
+separate Blender process reopens the exact original with auto-execution
+disabled. Both calls share the configured Blender process deadline. Linux
+enforces the virtual address space limit, set to eight times the configured
+resident budget to allow Blender's memory mappings. Each child's
+kernel-reported peak RSS must fit the resident budget before the adapter
+admits its output. The fixture API takes no source path, and
+`import_asset` rejects `.blend` paths before launching Blender.
+
+The canonical version retains exact Blender bytes at `source/fixture.blend`,
+the direct export at `source/model.glb`, and the normalized runtime payload at
+`normalized.glb`. Both GLBs pass the pinned Khronos Validator 2.0.0-dev.3.10.
+The native reader checks the triangle's coordinates and winding in right-handed
+Y-up meters. `import-report.json` retains both process observations, the
+Blender build and worker hash, and the source and derivative digests.
+To replay the recorded argument arrays, use a fresh private working directory
+for `<workspace>`, the configured Blender executable for `<blender>`, and the
+packaged `scripts/asset_import_worker.py` for `<worker>`. Run `create` before
+`reopen` in the same directory within the reported shared deadline.
+The fixture covers one mesh without external resources, materials, rigs, or animation.
+
+Run the focused suite with `HATCH_BLENDER` and the validator path set to
+exercise the Blender roundtrip.
