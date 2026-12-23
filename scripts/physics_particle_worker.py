@@ -369,8 +369,8 @@ def run(job, *, cancel=None):
     ticks = math.ceil(terminal/step)
     require(ticks <= min(MAX_INTERVALS, world['budgets']['steps']), 'PARTICLE_RESOURCE_LIMIT',
             'Requested fixed grid exceeds the step budget.')
-    cap = min(MAX_PARTICLES, world['budgets']['particles'])
-    require(sum(_integer(c['count'], 'component count', MAX_PARTICLES) for c in components.values()) <= cap,
+    max_births = sum(c['count'] for c in components.values())
+    require(max_births <= min(MAX_PARTICLES, world['budgets']['particles']),
             'PARTICLE_RESOURCE_LIMIT', 'Total possible births exceed the particle budget.')
     require(not world.get('joints') and not world.get('events'), 'PARTICLE_CAPABILITY',
             'Particle joints and scene interaction events are unsupported.')
@@ -454,7 +454,7 @@ def run(job, *, cancel=None):
     ordered = sorted(boundaries)
     require(len(ordered) <= MAX_INTERVALS and len(ordered)-1 <= world['budgets']['steps'],
             'PARTICLE_RESOURCE_LIMIT', 'Event subdivisions exceed configured step or worker bound.')
-    require(len(ordered)*cap <= MAX_PARTICLE_UPDATES, 'PARTICLE_RESOURCE_LIMIT',
+    require(len(ordered)*max_births <= MAX_PARTICLE_UPDATES, 'PARTICLE_RESOURCE_LIMIT',
             'Worst-case particle updates exceed the worker operation budget.')
     active = {}
     samples = []

@@ -166,6 +166,22 @@ class ParticleTests(unittest.TestCase):
                 run(job)
         finally:backend.cleanup(prepared)
 
+    def test_spare_particle_budget_does_not_increase_update_bound(self):
+        from unittest.mock import patch
+        world,settings,payloads=fixture()
+        world['budgets']['particles']=10000
+        settings['world_sha256']=core.digest(core.canonical(world))
+        backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
+        try:
+            job=core.parse((prepared.root/'worker-job.json').read_bytes())
+            result=run(job)
+            self.assertEqual(result['report']['births'],10)
+            # The 24 declared particles over 480 intervals still need a work limit.
+            with patch('physics_particle_worker.MAX_PARTICLE_UPDATES',10000):
+                with self.assertRaisesRegex(ValueError,'Worst-case particle updates'):
+                    run(job)
+        finally:backend.cleanup(prepared)
+
     def test_bake_enforces_per_file_budget_without_publication(self):
         world,settings,payloads=fixture()
         world['budgets']['bake_file_bytes']=1
