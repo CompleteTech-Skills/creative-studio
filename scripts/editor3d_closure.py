@@ -2,7 +2,7 @@
 
 A temporary, hash-checked snapshot is the execution boundary. This module never
 publishes files or certifies rendered output or visual approval. Native references
-are scoped by source_projects; paths remain portable across project relocation.
+use exact source projects or registries and remain portable across relocation.
 """
 from __future__ import annotations
 
@@ -204,8 +204,8 @@ def _scope(reference, sources):
 def _verify_editor_bundle(project, scenes, nodes, assets, animations, root):
     """Verify editor closure plus native bytes/semantics and node identities.
 
-    Scene3D/Camera3D/Production2D references require the corresponding exact
-    project/registry in project.source_projects. Model3D paths are relative to
+    Scene3D and Production2D use project.source_projects. Camera3D requires
+    its registry in project.dependency_manifest. Model3D paths are relative to
     root; other native paths are relative to their source project directory.
     Unsupported owners or incomplete dependencies fail, never become ready.
     """
@@ -223,11 +223,14 @@ def _verify_editor_bundle(project, scenes, nodes, assets, animations, root):
                                   project['color_management']]):
         if reference not in locked:
             _error('LOCK', 'The editor dependency manifest must pin every native binding.')
+    sources = project['source_projects'] + [
+        item for item in locked
+        if item['owner'] == 'camera3d' and item['native_kind'] == 'camera3d-registry']
     reports, native_documents, contexts = {}, {}, {}
     with tempfile.TemporaryDirectory(prefix='hatch-editor-native-') as temporary:
         snapshot = _Closure(root, temporary)
         for key, reference in unique.items():
-            prefix, source = _scope(reference, project['source_projects'])
+            prefix, source = _scope(reference, sources)
             # The exact source project is captured first, making its dependency
             # graph authoritative rather than manufacturing one from bindings.
             source_record = dict(source['file'])

@@ -25,6 +25,7 @@ from rig_errors import RigError, decode_json, require, safe_path
 
 MAX_BODY = 4 * 1024 * 1024
 MAX_PREVIEW_BYTES = 64 * 1024 * 1024
+MAX_PREVIEW_NODES = 1_000
 MAX_PREVIEW_VERTICES = 500_000
 MAX_PREVIEW_DECODED_VERTICES = 500_000
 MAX_COMPONENT_RESOURCE_BYTES = 64 * 1024 * 1024
@@ -48,8 +49,8 @@ def preview_snapshot(repository, snapshot):
     scene = snapshot['scene']
     require(-20 <= scene['world']['exposure'] <= 20, 'EDITOR3D_VIEW_EXPOSURE',
             'WebGL preview exposure is supported from -20 to +20 stops.')
-    require(len(scene['nodes']) <= 1000, 'EDITOR3D_VIEW_LIMIT',
-            'The interactive preview supports at most 1,000 scene nodes.')
+    require(len(scene['nodes']) <= MAX_PREVIEW_NODES, 'EDITOR3D_VIEW_LIMIT',
+            f'The interactive preview supports at most {MAX_PREVIEW_NODES:,} scene nodes.')
     projected_vertices = 0
     decoded_vertices = 0
     inventory = snapshot['inventory']
@@ -174,7 +175,19 @@ class EditorServer(HTTPServer):
         key = (snapshot['revision'], snapshot['sha256'])
         with self.cache_lock:
             if key not in self.cache:
-                self.cache[key] = preview_snapshot(self.repository, snapshot)
+                try:
+                    view = preview_snapshot(self.repository, snapshot)
+                except RigError as error:
+                    # A verified revision can exceed WebGL limits. Keep history
+                    # usable without sending the oversized scene or its closure.
+                    if error.report['code'] not in ('EDITOR3D_VIEW_LIMIT', 'EDITOR3D_VIEW_EXPOSURE'):
+                        raise
+                    view = dict(revision=snapshot['revision'], sha256=snapshot['sha256'],
+                                undo_available=snapshot.get('undo_available', False),
+                                redo_available=snapshot.get('redo_available', False),
+                                viewport_state=dict(schema_version=1, available=False,
+                                    revision=snapshot['revision'], sha256=snapshot['sha256'], error=error.report))
+                self.cache[key] = view
                 while len(self.cache) > 2:
                     self.cache.popitem(last=False)
             return self.cache[key]

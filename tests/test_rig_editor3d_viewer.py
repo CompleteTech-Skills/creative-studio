@@ -193,6 +193,52 @@ class EditorHttpTests(unittest.TestCase):
                 self.assertIn("object-src 'none'", response.headers['Content-Security-Policy'])
                 self.assertEqual(response.headers['X-Content-Type-Options'], 'nosniff')
 
+    def test_preview_limit_acknowledges_saved_revision_and_preserves_history(self):
+        from tempfile import TemporaryDirectory
+        from editor3d_repository import EditorRepository
+
+        def post(route, base, **fields):
+            body = dict(expected_revision=base['revision'], expected_sha256=base['sha256'],
+                        transaction_id=route, **fields)
+            with self.fetch('/api/' + route, headers={'Content-Type': 'application/json'},
+                            data=json.dumps(body).encode()) as response:
+                return json.load(response)
+
+        with TemporaryDirectory() as directory:
+            repository = EditorRepository.create(ROOT / 'examples/scene3d-contracts', Path(directory) / 'saved')
+            self.server.repository = repository
+            initial = repository.snapshot()
+            edited = post('commands', initial, commands=dict(schema_version=1, commands=[
+                dict(operation='configure-world', parameters=dict(properties=dict(exposure=21)))]))
+            reopened = EditorRepository(repository.root).snapshot()
+            self.assertEqual(reopened['scene']['world']['exposure'], 21)
+            self.assertEqual(edited['revision'], 1)
+            self.assertEqual(edited['sha256'], reopened['sha256'])
+            self.assertTrue(edited['undo_available'])
+            self.assertFalse(edited['viewport_state']['available'])
+            self.assertEqual(edited['viewport_state']['error']['code'], 'EDITOR3D_VIEW_EXPOSURE')
+            self.assertNotIn('documents', edited)
+            self.assertNotIn('viewport_assets', edited)
+            with self.fetch('/api/snapshot') as response:
+                self.assertEqual(json.load(response), edited)
+            restored = post('undo', edited)
+            self.assertEqual(restored['revision'], 2)
+            self.assertEqual(restored['sha256'], initial['sha256'])
+            self.assertTrue(restored['viewport_state']['available'])
+            self.assertTrue(restored['redo_available'])
+            replayed = post('redo', restored)
+            self.assertEqual(replayed['revision'], 3)
+            self.assertEqual(replayed['sha256'], edited['sha256'])
+            self.assertFalse(replayed['viewport_state']['available'])
+
+    def test_preview_integrity_errors_are_still_rejected(self):
+        self.server.repository.read_file = lambda *args: b'changed'
+        with self.assertRaises(HTTPError) as caught:
+            self.fetch('/api/snapshot')
+        with caught.exception as response:
+            self.assertEqual(response.code, 400)
+            self.assertEqual(json.load(response)['error']['code'], 'EDITOR3D_VIEW_HASH')
+
     def test_auth_origin_and_static_path_boundaries(self):
         for route, options in (
             ('/api/snapshot', dict(token=False)),
@@ -229,6 +275,41 @@ class EditorHttpTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual editor browser acceptance explicitly.')
 class EditorBrowserTests(EditorHttpTests):
+    def test_duplicate_beyond_preview_limit_can_reopen_and_undo(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from playwright.sync_api import sync_playwright, expect
+        from browser_runtime import launch_chromium
+        from editor3d_repository import EditorRepository
+        with TemporaryDirectory() as directory, patch('editor3d_viewer.MAX_PREVIEW_NODES', 3):
+            self.server.repository = EditorRepository.create(
+                ROOT / 'examples/scene3d-contracts', Path(directory) / 'saved')
+            with sync_playwright() as runtime:
+                browser = launch_chromium(runtime)
+                try:
+                    page = browser.new_page()
+                    errors = []
+                    page.on('pageerror', lambda error: errors.append(str(error)))
+                    page.goto(self.server.url)
+                    page.wait_for_function('() => window.editorReady === true')
+                    page.locator('[data-id="mesh"]').click()
+                    page.click('#duplicate')
+                    expect(page.locator('#status')).to_contain_text('Saved revision 1; viewport unavailable')
+                    self.assertEqual(len(self.server.repository.snapshot()['scene']['nodes']), 4)
+                    page.goto('about:blank')
+                    page.goto(self.server.url)
+                    expect(page.locator('#status')).to_contain_text('Saved revision 1; viewport unavailable')
+                    expect(page.locator('#diagnostic')).to_contain_text('at most 3 scene nodes')
+                    page.locator('#filter').fill('mesh')
+                    page.click('#undo')
+                    page.wait_for_function('() => window.editorReady && window.hatchEditor.snapshot.revision === 2')
+                    expect(page.locator('#diagnostic')).to_be_hidden()
+                    expect(page.locator('[data-id="mesh"]')).to_be_visible()
+                    expect(page.locator('#redo')).to_be_enabled()
+                    self.assertEqual(errors, [])
+                finally:
+                    browser.close()
+
     def test_two_native_asset_versions_render_distinct_meshes(self):
         from tempfile import TemporaryDirectory
         from playwright.sync_api import sync_playwright

@@ -480,12 +480,17 @@ async function install(snapshot) {
   doc = snapshot.scene;
   revision = snapshot.revision;
   sha256 = snapshot.sha256;
+  if (savedNativeState?.available === false) clearDiagnostic();
   savedNativeState = snapshot.viewport_state;
   if (!savedNativeState || savedNativeState.revision !== revision || savedNativeState.sha256 !== sha256)
     throw Error("The repository supplied no exact native viewport evaluation.");
   nativeTransformReadonly = savedNativeState.transform_readonly || {};
   if (savedNativeState.available === false) {
     disposeContent(); evaluatedStates.clear(); selection.clear(); selectedBone = null;
+    // A size-limited reply carries only revision and history information.
+    doc = { nodes: [] };
+    buildClips(); inspect();
+    $("stats").textContent = "";
     $("outliner").replaceChildren(); $("collections").replaceChildren();
     $("revision").textContent = "Revision " + revision + " · " + String(sha256).slice(0, 10);
     diagnostic(savedNativeState.error?.message || "Native viewport evaluation is unavailable.");

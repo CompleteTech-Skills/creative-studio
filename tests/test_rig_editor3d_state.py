@@ -64,7 +64,8 @@ class EditorNativeStateTests(unittest.TestCase):
             peer=deepcopy(mesh);peer.update(id='peer',name='Visible peer',collections=[])
             peer['transform']['translation']=[-2,0,0];document['nodes'].append(peer)
         graph.replace_document(document, expected_revision=graph.revision)
-        saved = snapshot_project(source, work/'portable', graph, scene_path='example-scene.json')
+        saved = snapshot_project(source, work/'portable', graph, scene_path='example-scene.json',
+            expected_project_sha256=bundle['inventory']['project.json']['sha256'])
         repository = EditorRepository.create(work/'portable', work/'repo', scene_path=saved['active_scene']['path'])
         vertices = load_character_model(source/'triangle.obj').geometry.meshes[0].positions
         return repository, vertices
@@ -90,7 +91,8 @@ class EditorNativeStateTests(unittest.TestCase):
         graph=SceneGraph.from_bundle(bundle,'example-scene.json',source_root=source)
         library=PrefabLibrary.from_files(source,bundle)
         library.instantiate(graph,bundle['project']['prefabs'][0],'prefab-instance')
-        saved=snapshot_project(source,work/'portable',graph,scene_path='example-scene.json')
+        saved=snapshot_project(source,work/'portable',graph,scene_path='example-scene.json',
+            expected_project_sha256=bundle['inventory']['project.json']['sha256'])
         return EditorRepository.create(work/'portable',work/'repo',scene_path=saved['active_scene']['path'])
 
     def test_unexpanded_prefab_is_explicitly_unavailable_without_changing_saved_project(self):
@@ -275,7 +277,8 @@ class EditorNativeStateTests(unittest.TestCase):
         component['transform'].update(rotation=[0,0,math.sqrt(.5),math.sqrt(.5)],pivot=[.5,0,0])
         graph.replace_document(document,expected_revision=graph.revision)
         expected=evaluate_imported_vertices(graph,imported_case.imported,imported_case.native_root)['nodes']
-        saved=snapshot_project(source,self.root/'pivot-import-portable',graph,scene_path=before['scene_path'])
+        saved=snapshot_project(source,self.root/'pivot-import-portable',graph,scene_path=before['scene_path'],
+            expected_project_sha256=before['inventory']['project.json']['sha256'])
         repository=EditorRepository.create(self.root/'pivot-import-portable',self.root/'pivot-import-repo',scene_path=saved['active_scene']['path'])
         server=EditorServer(repository);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
@@ -308,7 +311,8 @@ class EditorNativeStateTests(unittest.TestCase):
             bundle=load_project(source);graph=SceneGraph.from_bundle(bundle,scene_path,source_root=source)
             document=graph.document();document['nodes']=[node for node in document['nodes'] if node['id']!='prefab-instance']
             graph.replace_document(document,expected_revision=graph.revision)
-            return snapshot_project(source,destination,graph,scene_path=scene_path)['active_scene']['path']
+            return snapshot_project(source,destination,graph,scene_path=scene_path,
+                expected_project_sha256=bundle['inventory']['project.json']['sha256'])['active_scene']['path']
         repository.transact_native(0,'remove-prefab',{'operation':'remove-prefab'},remove_prefab,expected_sha256=original['sha256'])
         server=EditorServer(repository);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:

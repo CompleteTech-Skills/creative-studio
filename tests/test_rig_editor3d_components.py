@@ -33,6 +33,7 @@ class EditorImportedComponentTests(unittest.TestCase):
         payloads = {record['path']:case.library.read_file(imported.library_reference, record['path'])
             for record in manifest['files'] if record['path'] != imported.asset_reference['path']}
         saved = snapshot_project(case.root/'project', case.root/'portable', graph,
+            expected_project_sha256=bundle['inventory']['project.json']['sha256'],
             scene_path='example-scene.json', derived_documents={imported.asset_reference['path']:imported.asset}, extra_payloads=payloads)
         self.repository = EditorRepository.create(case.root/'portable', case.root/'repo', scene_path=saved['active_scene']['path'])
 
@@ -92,6 +93,7 @@ class EditorImportedComponentTests(unittest.TestCase):
             payloads.update({record['path']:case.library.read_file(imported.library_reference,record['path'])
                 for record in manifest['files'] if record['path'] != imported.asset_reference['path']})
         saved=snapshot_project(case.root/'project',case.root/'portable',graph,scene_path='example-scene.json',
+            expected_project_sha256=bundle['inventory']['project.json']['sha256'],
             derived_documents=documents,extra_payloads=payloads)
         repository=EditorRepository.create(case.root/'portable',case.root/'repo',scene_path=saved['active_scene']['path'])
         # Projected vertices total nine; decoded vertices total fifteen:
@@ -114,7 +116,8 @@ class EditorImportedComponentTests(unittest.TestCase):
         generic.update(id='whole-model',name='Independent whole-model instance',asset=deepcopy(imported['asset']),metadata={})
         generic['transform']['translation']=[10,0,0];document['nodes'].append(generic)
         graph.replace_document(document,expected_revision=graph.revision)
-        saved=snapshot_project(native['root'],self.repository.root.parent/'mixed-portable',graph,scene_path=snapshot['scene_path'])
+        saved=snapshot_project(native['root'],self.repository.root.parent/'mixed-portable',graph,scene_path=snapshot['scene_path'],
+            expected_project_sha256=snapshot['inventory']['project.json']['sha256'])
         repository=EditorRepository.create(self.repository.root.parent/'mixed-portable',self.repository.root.parent/'mixed-repo',scene_path=saved['active_scene']['path'])
         value=preview_snapshot(repository,repository.snapshot())
         from editor3d_viewer import asset_identity

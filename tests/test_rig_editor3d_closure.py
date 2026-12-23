@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from editor3d_closure import verify_editor_bundle
 from editor3d_contracts import contract_hash
-from rig_errors import RigError
+from rig_errors import RigError, object_hash
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -108,8 +108,12 @@ class EditorNativeClosureTests(unittest.TestCase):
         shutil.copytree(ROOT/'examples/camera3d',self.root/'camera')
         source=reference(self.root,'camera/registry.json','camera3d')
         camera=reference(self.root,'camera/main-camera.json','camera3d')
-        project=deepcopy(self.bundle[0]);project['source_projects'].append(source)
-        project['dependency_manifest'].extend([source,camera])
+        project=deepcopy(self.bundle[0])
+        project['dependency_manifest'].append(camera)
+        with self.assertRaises(RigError) as raised:
+            verify_editor_bundle(project,*self.bundle[1:],self.root)
+        self.assertEqual(raised.exception.report['code'],'EDITOR3D_SOURCE_PROJECT')
+        project['dependency_manifest'].append(source)
         result=verify_editor_bundle(project,*self.bundle[1:],self.root)
         self.assertIn('camera/optics.json',result['files'])
         self.assertIn('camera3d:camera/registry.json',result['native_reports'])
@@ -248,14 +252,14 @@ class EditorNativeClosureTests(unittest.TestCase):
         source=reference(self.root,'camera/registry.json','camera3d')
         camera=reference(self.root,'camera/main-camera.json','camera3d')
         edited=deepcopy(self.bundle)
-        edited[0]['source_projects'].append(source)
         edited[0]['dependency_manifest'].extend([source,camera])
         edited[2][1]['native']=camera
-        edited[2][1]['native_node_id']='does-not-exist'
-        edited[1][0]['nodes']=[dict(id=n['id'],sha256=contract_hash(n)) for n in edited[2]]
+        # Rebind the bytes even though the foreign node itself fails schema admission.
+        edited[1][0]['nodes']=[dict(id=n['id'],sha256=object_hash(n)) for n in edited[2]]
         edited[0]['scenes']=[dict(id=edited[1][0]['id'],sha256=contract_hash(edited[1][0]))]
         with self.assertRaises(RigError) as raised:verify_editor_bundle(*edited,self.root)
-        self.assertEqual(raised.exception.report['code'],'EDITOR3D_UNAVAILABLE')
+        self.assertEqual(raised.exception.report['code'],'EDITOR3D_SCHEMA')
+        self.assertEqual(raised.exception.report['asset'],'/native')
 
     def test_native_metadata_is_not_a_file_reference(self):
         scene_path=self.root/'native/example-scene.json'

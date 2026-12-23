@@ -6,9 +6,10 @@ actual files under one explicit root. It calls the original structural bundle
 validator, requires every native binding to appear in `dependency_manifest`, and
 checks the native resources through their existing owners.
 
-Scene3D, Camera3D, and legacy production bindings require their native project or
-registry in `project.source_projects`. Its parent directory defines that owner's
-portable path scope. Model3D retains its established convention that payload
+Scene3D and legacy production bindings require their native project in
+`project.source_projects`. Camera3D bindings require one exact
+`camera3d-registry` in `project.dependency_manifest`. The project or registry's
+parent directory defines that owner's portable path scope. Model3D payload
 paths are relative to the explicitly supplied root. Rig and LookDev resources
 use their manifest directory. A Rig reference uses native kind `Rig`, matching
 the rig validator's public kind name. Unsupported owners fail admission.

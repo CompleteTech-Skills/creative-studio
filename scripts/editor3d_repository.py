@@ -363,7 +363,7 @@ class EditorRepository:
             self._check_expected(head, expected_revision, expected_sha256)
             record = self._record(head['revision'])
             source = self._native_root(head['revision'])
-            self._bundle(record)
+            bundle = self._bundle(record)
             def build(destination):
                 try:
                     from scene3d_graph import SceneGraph
@@ -372,11 +372,11 @@ class EditorRepository:
                     from scene3d_snapshot import snapshot_project
                 except ImportError as exc:
                     raise RigError('EDITOR3D_DEPENDENCY', 'Install the native Scene3D edit owner.', stage='editor3d-repository') from exc
-                bundle = load_project(source)
                 graph = SceneGraph.from_bundle(bundle, record['scene_path'], source_root=source)
                 library = PrefabLibrary.from_files(source, bundle)
                 batch = apply_commands(graph, library, commands)
                 result = snapshot_project(source, destination, graph, scene_path=record['scene_path'],
+                                          expected_project_sha256=bundle['inventory']['project.json']['sha256'],
                                           derived_documents=batch['derived_documents'], max_bytes=self.limits['max_bytes'])
                 return result['active_scene']['path']
             return self._commit(head, transaction_id, request, label, 'apply', build, head['undo'] + [head['revision']], [])

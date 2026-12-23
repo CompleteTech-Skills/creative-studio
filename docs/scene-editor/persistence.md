@@ -183,6 +183,12 @@ its viewport capability is explicitly unavailable; this does not claim rendering
 or animation evaluation. Canonical prefab expansion remains its native owner's
 separate integration.
 
+If a saved revision exceeds the WebGL node, exposure or byte limits, the
+editor returns its revision, inventory hash, history controls and an explicit
+`viewport_state.available=false` diagnostic. This response omits the scene
+and its resources. Reopening, undo and redo use the saved revision even when
+the preview is unavailable. Native verification and hash errors still fail.
+
 Read-only lookup uses exact native node IDs, including valid IDs such as
 `constructor`; all direct and bulk selection routes honor native selectability.
 History and WebGL restoration preserve an unavailable viewport diagnostic rather
