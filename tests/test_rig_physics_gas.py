@@ -65,6 +65,59 @@ class GasAdmissionTests(unittest.TestCase):
         with self.assertRaises(core.BackendError) as error:GasBackend('/missing','/missing').estimate_resources(world,settings)
         self.assertEqual(error.exception.report['code'],'PHYSICS_RESOURCE_LIMIT')
 
+    def test_rehashed_replay_job_must_match_admitted_inputs(self):
+        """Exercise detached consistency checks only, without a native gas bake."""
+        from unittest.mock import patch
+        from physics_gas import OBSERVED_SETTINGS
+        world,payloads,settings=build_gas_inputs(frames=3)
+        settings['render_frames']=[0]
+        backend=GasBackend('/missing','/missing')
+        with patch.object(backend,'_discover',return_value={}), patch.object(backend,'_reader_identity',return_value={}):
+            prepared=backend.prepare(world,payloads,settings=settings)
+        self.addCleanup(backend.cleanup,prepared)
+        root=prepared.root
+        job=core.parse((root/'gas-job.json').read_bytes())
+        # Reuse a checked-in container and image. Field records are unit-test fixtures.
+        sample=Path(__file__).parent/'results/physics-backends-20261024/blender-demo/cache'
+        blend=(sample/'scene.blend').read_bytes()
+        (root/'scene.blend').write_bytes(blend)
+        for prefix in ('','replay-'):
+            (root/f'{prefix}frame-0000.png').write_bytes((sample/'preview.png').read_bytes())
+        job.update(mode='reopen',expected_blend_sha256=core.digest(blend))
+        request=dict(world_sha256=job['world_sha256'],settings_sha256=job['settings_sha256'])
+        report=dict(backend='Blender Mantaflow',version='4.5.3 LTS',build=core.SUPPORTED_BLENDER_BUILD,
+            native_bake=True,frame_count=3,cache_format='OPENVDB',requested_resolution=world['components'][0]['resolution'],
+            render_frames=[0],effective_fps=world['fps'],actual_gravity=[0,0,-9.81],actual_forces={},
+            observed_sources=dict(ball=dict(density=1.,temperature=2.,fuel=1.),floor=dict(collision_distance=1.5)),
+            observed={key:settings[key] for key in OBSERVED_SETTINGS},**request)
+        core._write(root/'gas-report.json',core.canonical(report))
+        core._write(root/'replay-report.json',core.canonical(dict(mode='reopen',blend_sha256=core.digest(blend),frames=[0])))
+        field=dict(active_voxels=1,resolution=report['requested_resolution'],minimum=1.,maximum=1.,total=1.)
+        samples=[]
+        for frame in range(3):
+            data=f'fixture-{frame}'.encode()
+            core._write(root/f'cache/data/fluid_data_{frame+1:04d}.vdb',data)
+            samples.append(dict(frame=frame,sha256=core.digest(data),fields=dict(density=field,temperature=field,velocity=field)))
+        core._write(root/'volume-fields.json',core.canonical(dict(protocol=1,reader='OpenVDB',samples=samples)))
+
+        def rehash(value):
+            (root/'gas-job.json').write_bytes(core.canonical(value))
+            files=[f for f in core._inventory(root) if f['path']!='gas-cache.json']
+            manifest=dict(schema_version=1,kind='hatch-3d-gas-cache',source_manifest='project.json',
+                files=files,backend={},usage={},fixture=prepared.fixture,**request)
+            (root/'gas-cache.json').write_bytes(core.canonical(manifest))
+        rehash(job)
+        self.assertEqual(verify_cache(root)['sample_count'],3)
+        for key,value in [('empty',{}),('mode','simulate'),('expected_blend_sha256','0'*64),('meshes',{}),
+                          ('world',{}),('settings',{}),('worker_sha256','0'*64)]:
+            with self.subTest(key=key):
+                rehash({} if key=='empty' else {**job,key:value})
+                with self.assertRaises(core.BackendError) as error:verify_cache(root)
+                self.assertEqual(error.exception.report['code'],'PHYSICS_CACHE_CORRUPT')
+        (root/'worker.py').write_bytes(b'# changed worker')
+        rehash({**job,'worker_sha256':core.digest((root/'worker.py').read_bytes())})
+        with self.assertRaises(core.BackendError):verify_cache(root)
+
 
 @unittest.skipUnless(os.environ.get('HATCH_GAS_TEST')=='1','Explicit real gas/OpenVDB acceptance gate')
 class GasNativeTests(unittest.TestCase):

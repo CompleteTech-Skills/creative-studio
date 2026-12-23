@@ -416,7 +416,8 @@ def _verify_cache(root):
         required={'world.json','gas-settings.json','scene.blend','gas-report.json','volume-fields.json','replay-report.json',
             'worker.py','reader.py','gas-job.json','vdb-job.json'}
         required|={f'{prefix}frame-{frame:04d}.png' for frame in settings['render_frames'] for prefix in ('','replay-')}
-        core.require(required<={item['path'] for item in files},'PHYSICS_CACHE_CORRUPT','Missing mandatory native gas artifacts.')
+        hashes={item['path']:item['sha256'] for item in files}
+        core.require(required<=hashes.keys(),'PHYSICS_CACHE_CORRUPT','Missing mandatory native gas artifacts.')
         native=core.parse(reader.read('gas-report.json',core.MAX_DOCUMENT_BYTES))
         replay=core.parse(reader.read('replay-report.json',core.MAX_DOCUMENT_BYTES))
         core.require(native['backend']=='Blender Mantaflow' and native['version']=='4.5.3 LTS' and native['build']==core.SUPPORTED_BLENDER_BUILD
@@ -449,9 +450,16 @@ def _verify_cache(root):
             for item in files:
                 if item['path'].startswith('inputs/'):
                     core._write(source/item['path'][7:],reader.read(item['path'],item['bytes']))
-            bundle,_,_,_=core._source_admission(source,world,manifest['source_manifest'])
+            bundle,meshes,_,_=core._source_admission(source,world,manifest['source_manifest'])
             core.require(type(manifest['fixture']) is bool and manifest['fixture']==bundle['project']['provenance']['fixture'],
                 'PHYSICS_CACHE_CORRUPT','Gas fixture status contradicts preserved source provenance.')
+        # Reconstruct the canonical reopen request independently of the retained job.
+        worker_sha256=core.digest(Path(__file__).with_name('physics_gas_worker.py').read_bytes())
+        expected_job=dict(protocol=1,mode='reopen',expected_blend_sha256=replay['blend_sha256'],
+            world=world,settings=settings,meshes=meshes,worker_sha256=worker_sha256,
+            world_sha256=manifest['world_sha256'],settings_sha256=manifest['settings_sha256'])
+        core.require(hashes['worker.py']==worker_sha256 and hashes['gas-job.json']==core.digest(core.canonical(expected_job)),
+            'PHYSICS_CACHE_CORRUPT','Retained gas worker or replay job differs from the admitted inputs.')
         fields=core.parse(reader.read('volume-fields.json',core.MAX_DOCUMENT_BYTES));validate_fields(fields,world)
         for sample in fields['samples']:
             path=f'cache/data/fluid_data_{sample["frame"]+1:04d}.vdb'
