@@ -48,6 +48,8 @@ def admit(world, backend):
             _error('Angular limits must lie within -pi..pi.')
         if kind in ('slider', 'spring') and any(abs(x)>1000 for x in joint['limits']):
             _error('Linear limits must lie within -1000..1000 m.')
+        if kind in ('fixed', 'ball', 'point') and any(joint['limits']):
+            _error(f'{kind} joints require [0, 0] because they have no scalar limit control.')
         if kind == 'generic-6dof':
             # Without explicit rows every axis would silently lock at [0, 0].
             if 'linear_limits' not in joint or 'angular_limits' not in joint:

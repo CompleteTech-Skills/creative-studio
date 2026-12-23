@@ -19,13 +19,25 @@ def fixture(kind='hinge'):
     world['joints']=[dict(id='connection',type=kind,body_a='floor',body_b='ball',
         anchor_a=dict(translation=[0,4.1,0],rotation=[0,0,0,1]),
         anchor_b=dict(translation=[0,1,0],rotation=[0,0,0,1]),axis=[0,0,1],
-        limits=[-.5,.5],stiffness=0,damping=0,motor_velocity=0,motor_max_force=0,collide_connected=False)]
+        limits=[-.5,.5] if kind in ('hinge','slider','spring') else [0,0],
+        stiffness=0,damping=0,motor_velocity=0,motor_max_force=0,collide_connected=False)]
     if kind=='generic-6dof':
-        world['joints'][0].update(limits=[0,0],linear_limits=[[0,0],[0,0],[0,0]],angular_limits=[[0,0],[0,0],[-.5,.5]])
+        world['joints'][0].update(linear_limits=[[0,0],[0,0],[0,0]],angular_limits=[[0,0],[0,0],[-.5,.5]])
     return world,payloads
 
 
 class JointAdmissionTests(unittest.TestCase):
+    def test_fixed_ball_and_point_reject_nonzero_scalar_limits(self):
+        adapter = physics.BlenderBackend('/missing')
+        for kind in ('fixed', 'ball', 'point'):
+            world, _ = fixture(kind)
+            for limits in ([-.5, .5], [-.5, 0], [0, .5]):
+                with self.subTest(kind=kind, limits=limits):
+                    world['joints'][0]['limits'] = limits
+                    with self.assertRaises(physics.BackendError) as error:
+                        adapter.validate_scene(world)
+                    self.assertEqual(error.exception.report['code'], 'PHYSICS_JOINT_UNSUPPORTED')
+
     def test_native_admission_and_explicit_gaps(self):
         for kind in ['fixed','hinge','slider','ball','point','spring','generic-6dof']:
             world,_=fixture(kind);physics.BlenderBackend('/missing').validate_scene(world)

@@ -7,6 +7,10 @@ axis is expressed in anchor A coordinates; the adapter converts the canonical
 Y-up frame to Blender's Z-up frame. Hinge limits use radians; slider limits use
 meters. Connected body collision exclusion maps to the native constraint flag.
 
+Set `limits` to `[0, 0]` for fixed, ball and point joints. The adapter rejects
+other values because these joints have no scalar limit control. Ball and point
+joints still rotate freely.
+
 Motor and break-force parameters are rejected until their physical units and
 solver behavior have independent acceptance evidence. PyBullet joints are not
 implemented. The existing native kinematic body authority remains unchanged.
