@@ -38,22 +38,34 @@ identity and normalized geometry, not wall-clock-dependent history bytes.
 The current recipe is deterministic without random perturbations; `seed` is a
 retained explicit input for repeatability, not a claim of stochastic generation.
 
-Generation accepts only a new destination beneath an existing nonsymlink parent.
-All work is staged and published through the repository's exclusive rename;
-existing or racing destinations survive unchanged. Failed owned staging is
-removed. No caller-owned inputs are modified. Geometry uses the native resource
-bounds; all surfaces must have valid indices and finite unit normals, positive
-closed volume, no boundary/nonmanifold edges and no degenerate triangles.
+Generation accepts a new destination beneath an existing nonsymlink parent. The
+Linux writer uses owned ordinary scratch paths for the registry and rig owners,
+then verifies the exact copied bundle, including SQLite, inside descriptor-pinned
+staging. The repository's exclusive rename preserves occupied destinations.
+Build scratch cleanup finishes before promotion. A cleanup problem after
+promotion adds a warning to the returned report, and the verified bundle stays
+published. Only owned staging contents are cleaned. The empty wrappers remain for
+owned maintenance under the shared publication contract. Other platforms receive
+a typed unsupported diagnostic when that adapter is unavailable.
+CLI failures include the typed error code and a path-free message. The Python
+API provides the original structured error details.
 
-Layout acceptance uses conservative robot bounds (0.85 m half-width, 2.1 m
-height, 0.35 m half-depth) swept over complete straight route segments against
-laboratory AABBs. Additional samples are retained for inspection. Camera points
-have 0.12 m clearance. This is static layout feasibility, not physics, animated
-self-collision, line-of-sight validation or final shot framing; those belong to
-subsequent animation and camera work.
+Decoded source geometry is limited to 12,000 vertices and 24,000 triangles
+across the four assets. The complete bundle, including the registry and native
+rig histories, is limited to 64 MiB and 256 files before publication. The
+geometry checks require valid indices, finite unit normals, positive closed
+volume, and zero boundary, nonmanifold or degenerate surface elements.
 
-Tests independently load every GLB through `pygltflib`, decode real vertex
-buffers and indices, reopen native rigs, evaluate actual skinned deformation,
+Layout checks use the decoded neutral robot bounds expanded to the nominal
+clearance envelope. Complete straight segments must remain on the laboratory
+floor and clear its static AABBs. The receipt includes both measured and
+clearance bounds, and 51 samples per segment. Camera positions must have
+0.12 m clearance within the room. This evidence covers static feasibility.
+Physics, moving bodies, line of sight and framing belong to subsequent work.
+
+Tests independently load every GLB through `pygltflib`, decode positions and
+check index counts. Native import and geometry validation check the indices.
+Tests also reopen native rigs, evaluate actual skinned deformation,
 reopen the registered library, compare repeated source identities/normalized
 geometry and exercise occupied/racing destinations, unsafe paths and layout
 obstacles. They run in the optional 3D operations gate:
@@ -66,3 +78,7 @@ The builder requires the existing optional rig dependencies and the canonical
 Model3D primitives from PR #221. Original 2D contracts and dependencies are
 unchanged. The broader Director #18 production and visual acceptance gates
 remain open.
+
+The [local seed-42 fixture receipt](../tests/results/director-assets-codex-20261117/receipt.json)
+records the source hashes, measured counts and exact registry references from
+one build and reopen. Registry timestamps belong to that individual run.
