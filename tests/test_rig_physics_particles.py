@@ -106,6 +106,40 @@ class ParticleTests(unittest.TestCase):
         acceleration,_=_acceleration(world,component,settings['emitters'][0],Fraction(0),Fraction(1,120))
         self.assertEqual(acceleration,[1.,-9.81,0.])
 
+    def test_small_drag_continuously_approaches_ballistic_motion(self):
+        from decimal import Decimal, localcontext
+        from physics_particle_worker import _integrate
+        for rate in (1e-20, 1e-12, .001999, .002001, .5):
+            with self.subTest(rate=rate), localcontext() as context:
+                context.prec=70
+                k=Decimal(str(rate));dt=Decimal('.5');decay=(-k*dt).exp()
+                c1=(1-decay)/k;c2=(dt-c1)/k
+                expected_position=Decimal(3)+Decimal(4)*c1-Decimal('9.81')*c2
+                expected_velocity=Decimal(4)*decay-Decimal('9.81')*c1
+                particle=dict(position=[0.,3.,0.],velocity=[0.,4.,0.])
+                _integrate(particle,[0.,-9.81,0.],rate,Fraction(1,2))
+                self.assertAlmostEqual(particle['position'][1],float(expected_position),places=11)
+                self.assertAlmostEqual(particle['velocity'][1],float(expected_velocity),places=11)
+        world,settings,payloads=fixture();settings['emitters'][0]['drag']=1e-20
+        backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
+        try:
+            backend.simulate(prepared)
+            particle=core.parse((prepared.root/'particles.json').read_bytes())['samples'][12]['particles'][0]
+            self.assertAlmostEqual(particle['position'][1],3+4*.5-9.81*.5*.5/2,places=11)
+            self.assertAlmostEqual(particle['velocity'][1],4-9.81*.5,places=11)
+        finally:backend.cleanup(prepared)
+
+    def test_integer_valued_json_numbers_keep_source_identity_through_bake(self):
+        world,settings,payloads=fixture();world['components'][0].update(count=24.,seed=91.)
+        settings['world_sha256']=core.digest(core.canonical(world))
+        original=core.canonical(world);backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
+        try:
+            result=backend.simulate(prepared);destination=self.root/'integer-valued-cache'
+            backend.bake(result,destination);verify(destination)
+            self.assertEqual((destination/'world.json').read_bytes(),original)
+            self.assertEqual(core.canonical(world),original)
+        finally:backend.cleanup(prepared)
+
     def test_cancel_and_step_budget_fail(self):
         import threading
         world,settings,payloads=fixture();backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
@@ -146,6 +180,36 @@ class ParticleTests(unittest.TestCase):
             self.assertFalse(list(self.root.glob('.bounded-cache.particle-*')))
         finally:backend.cleanup(prepared)
 
+    def test_retained_per_file_budget_includes_manifest_before_bulk_reads(self):
+        from unittest.mock import patch
+        world,settings,payloads=fixture()
+        world['frame_range']['end']=2;world['components'][0]['count']=1
+        world['budgets']['bake_file_bytes']=40000
+        settings['world_sha256']=core.digest(core.canonical(world))
+        backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
+        destination=self.root/'manifest-budget-cache'
+        try:
+            backend.bake(backend.simulate(prepared),destination)
+            target=destination/'particle-cache.json';manifest=core.parse(target.read_bytes())
+            manifest['usage']['padding']=''
+            remaining=40000-len(core.canonical(manifest))
+            self.assertGreater(remaining,0)
+            manifest['usage']['padding']='x'*remaining
+            target.write_bytes(core.canonical(manifest))
+            self.assertEqual(target.stat().st_size,40000)
+            self.assertEqual(verify(destination)['status'],'hash-and-state-verified')
+            manifest['usage']['padding']+='x';target.write_bytes(core.canonical(manifest))
+            reads=[];original_read=core._Reader.read
+            def record_read(reader,name,*args,**kwargs):
+                reads.append(name)
+                return original_read(reader,name,*args,**kwargs)
+            with patch.object(core._Reader,'read',record_read):
+                with self.assertRaises(core.BackendError) as caught:verify(destination)
+            self.assertEqual(caught.exception.report['code'],'PARTICLE_LIMIT')
+            self.assertEqual(reads,['particle-cache.json','world.json','settings.json'])
+            self.assertEqual((destination/'world.json').read_bytes(),core.canonical(world))
+        finally:backend.cleanup(prepared)
+
     def test_display_geometry_mutation_is_rejected_even_if_rehashed(self):
         world,settings,payloads=fixture();backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
         try:
@@ -158,6 +222,52 @@ class ParticleTests(unittest.TestCase):
             (self.root/'cache/particle-cache.json').write_bytes(core.canonical(manifest))
             with self.assertRaises(core.BackendError):verify(self.root/'cache')
         finally:backend.cleanup(prepared)
+
+    def test_unbounded_reproducibility_contracts_reject(self):
+        for value in ('pinned-numerical','approximate'):
+            with self.subTest(reproducibility=value):
+                world,settings,_=fixture();world['solver']['reproducibility']=value
+                settings['world_sha256']=core.digest(core.canonical(world))
+                with self.assertRaises(core.BackendError) as caught:admit(world,settings)
+                self.assertEqual(caught.exception.report['code'],'PARTICLE_REPRODUCIBILITY')
+        for value in ('not-guaranteed','verified-cache-replay'):
+            world,settings,_=fixture();world['solver']['reproducibility']=value
+            settings['world_sha256']=core.digest(core.canonical(world));admit(world,settings)
+
+    def test_rehashed_worker_or_self_inventory_is_rejected(self):
+        world,settings,payloads=fixture();backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
+        try:
+            backend.bake(backend.simulate(prepared),self.root/'cache')
+            manifest_path=self.root/'cache/particle-cache.json';pristine=manifest_path.read_bytes()
+            worker=self.root/'cache/worker.py';original=worker.read_bytes()
+            try:
+                worker.write_bytes(original+b'# edited\n')
+                manifest=core.parse(pristine)
+                for record in manifest['files']:
+                    if record['path']=='worker.py':record.update(bytes=worker.stat().st_size,sha256=core.digest(worker.read_bytes()))
+                manifest_path.write_bytes(core.canonical(manifest))
+                with self.assertRaises(core.BackendError) as caught:verify(self.root/'cache')
+                self.assertEqual(caught.exception.report['code'],'PARTICLE_CACHE')
+            finally:worker.write_bytes(original);manifest_path.write_bytes(pristine)
+            manifest=core.parse(pristine)
+            manifest['files'].append(dict(path='particle-cache.json',bytes=len(pristine),sha256=core.digest(pristine)))
+            manifest_path.write_bytes(core.canonical(manifest))
+            with self.assertRaises(core.BackendError) as caught:verify(self.root/'cache')
+            self.assertEqual(caught.exception.report['code'],'PARTICLE_CACHE')
+            manifest_path.write_bytes(pristine)
+            self.assertEqual(verify(self.root/'cache')['status'],'hash-and-state-verified')
+        finally:backend.cleanup(prepared)
+
+    def test_cli_source_collection_rejects_links(self):
+        from physics_particles import read_source_directory
+        source=self.root/'source';(source/'nested').mkdir(parents=True)
+        (source/'nested/a.obj').write_bytes(b'v 0 0 0\n')
+        self.assertEqual(read_source_directory(source),{'nested/a.obj':b'v 0 0 0\n'})
+        outside=self.root/'secret.txt';outside.write_bytes(b'secret')
+        (source/'link.obj').symlink_to(outside)
+        with self.assertRaises(core.BackendError):read_source_directory(source)
+        (source/'link.obj').unlink();(source/'linked').symlink_to(self.root,target_is_directory=True)
+        with self.assertRaises(core.BackendError):read_source_directory(source)
 
     @unittest.skipUnless(__import__('os').environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1', 'real optional native tests opt in')
     def test_native_bounce_and_removal_use_real_bullet_contacts(self):

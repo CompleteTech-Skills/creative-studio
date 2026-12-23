@@ -54,6 +54,8 @@ def admit(world,settings):
     core.require(settings['world_sha256']==core.digest(core.canonical(world)),'PARTICLE_SOURCE_CHANGED','Settings bind a different physical world.')
     core.require(world['solver']['backend']=='particles-native' and world['solver']['adapter_version']==VERSION and
         set(world['solver']['required_categories'])==({'particles','rigid-body'} if world['bodies'] else {'particles'}),'PARTICLE_BACKEND','Select the versioned particles-native backend.')
+    core.require(world['solver']['reproducibility'] in ('not-guaranteed','verified-cache-replay'),
+        'PARTICLE_REPRODUCIBILITY','Particle recomputation defines no pinned numerical or approximation bound; request verified cache replay or not-guaranteed.')
     core.require('stability' not in world['solver'] and not world['joints'] and not world['events'],
         'PARTICLE_UNSUPPORTED','Rigid stability, joints and interaction events are not particle settings.')
     core.require(world['frame_range']['start']==0 and 2<=world['frame_range']['end']<=MAX_FRAMES,
@@ -66,7 +68,6 @@ def admit(world,settings):
     core.require(len(settings['emitters'])==len(components) and {e['component'] for e in settings['emitters']}==set(components),
         'PARTICLE_SETTINGS','Exactly one emitter setting is required per component.')
     for c in components.values():
-        c['count']=int(c['count']);c['seed']=int(c['seed'])
         core.require(c['radius']<=100 and c['mass']<=1e6 and max(map(abs,c['initial_velocity']))<=10000,
             'PARTICLE_LIMIT','Particle radius, mass or velocity exceeds the admitted bound.')
         core.require(set(c['colliders'])<= {b['id'] for b in world['bodies']},'PARTICLE_COLLISION_UNSUPPORTED','Collider reference is outside the admitted bodies.')
@@ -86,7 +87,7 @@ def admit(world,settings):
     for force in world['forces']:
         core.require(force['type'] in ('wind','force','drag','turbulence') and set(force['bodies'])<=set(components) and
             force['categories']==['particles'],'PARTICLE_UNSUPPORTED','Only particle-directed force, wind, drag and turbulence are supported.')
-    count=sum(c['count'] for c in components.values())
+    count=sum(int(c['count']) for c in components.values())
     frames=world['frame_range']['end']
     core.require(count<=min(MAX_PARTICLES,world['budgets']['particles']) and count*frames<=100000,
         'PARTICLE_LIMIT','Particle/frame budget exceeds the documented bounded solver.')
@@ -239,12 +240,13 @@ def _read_results(root,world):
 def _verify_snapshot(root):
     root=Path(root)
     with core._Reader(root) as reader:
-        manifest=core.parse(reader.read('particle-cache.json'))
+        manifest_bytes=reader.read('particle-cache.json',1024*1024)
+        manifest=core.parse(manifest_bytes)
         core.require(set(manifest)=={'schema_version','kind','world_sha256','settings_sha256','files','fixture','review_status','project_manifest','backend','execution','usage'} and
             manifest['schema_version']==1 and manifest['kind']=='hatch-physics-particle-cache' and manifest['review_status']=='unreviewed',
             'PARTICLE_CACHE','Invalid particle manifest.')
         names=[f['path'] for f in manifest['files']];core._paths(names)
-        core.require(len(set(names))==len(names) and len(names)<=256,'PARTICLE_CACHE','Invalid cache inventory.')
+        core.require(len(set(names))==len(names) and len(names)<=256 and 'particle-cache.json' not in names,'PARTICLE_CACHE','Invalid cache inventory.')
         actual={p.relative_to(root).as_posix() for p in root.rglob('*') if not p.is_dir()}
         core.require(actual==set(names)|{'particle-cache.json'},'PARTICLE_CACHE','Cache files differ from inventory.')
         for item in manifest['files']:
@@ -256,8 +258,9 @@ def _verify_snapshot(root):
             'PARTICLE_CACHE','World/settings identity differs.')
         world,settings=admit(core.parse(world_data),core.parse(settings_data))
         budget=world['budgets']
-        core.require(sum(item['bytes'] for item in manifest['files'])+len(reader.read('particle-cache.json'))<=
+        core.require(sum(item['bytes'] for item in manifest['files'])+len(manifest_bytes)<=
             min(budget['cache_bytes'],budget['temporary_bytes'],core.MAX_CACHE_BYTES) and
+            len(manifest_bytes)<=budget['bake_file_bytes'] and
             all(item['bytes']<=budget['bake_file_bytes'] for item in manifest['files']),
             'PARTICLE_LIMIT','Published particle cache exceeds retained world file or aggregate budgets.')
     from physics_component_sources import admit_component_meshes
@@ -280,6 +283,18 @@ def _verify_snapshot(root):
         core.require(job==dict(world=world,settings=settings,emitters=expected_emitters,
             colliders=[body for body in world['bodies'] if body['id'] in references]),
             'PARTICLE_CACHE','Worker job differs from exact native inputs.')
+        # Bind retained executable sources to this package; hashes alone are self-consistent only.
+        core.require(reader.read('worker.py')==Path(__file__).with_name('physics_particle_worker.py').read_bytes(),
+            'PARTICLE_CACHE','Retained worker differs from the package particle worker.')
+        collides=any(e['collision']!='none' for e in settings['emitters'])
+        core.require(('physics_collision_native.py' in names)==collides,'PARTICLE_CACHE','Collision helper presence differs from settings.')
+        collision=report.get('collision')
+        core.require(type(collision) is dict and (type(collision.get('backend')) is dict if collides else collision.get('backend') is None),
+            'PARTICLE_CACHE','Collision backend identity differs from settings.')
+        if collides:
+            helper=Path(__file__).with_name('physics_collision_native.py').read_bytes()
+            core.require(reader.read('physics_collision_native.py')==helper and collision['backend'].get('helper_sha256')==core.digest(helper),
+                'PARTICLE_CACHE','Retained collision helper differs from the package helper.')
     core.require(manifest['backend']==ParticleBackend().capabilities(),'PARTICLE_CACHE','Backend capability identity differs.')
     core.require(report==manifest['execution'],'PARTICLE_CACHE','Solver execution report differs.')
     return dict(status='hash-and-state-verified',backend='particles-native',sample_count=len(particles['samples']),
@@ -301,21 +316,51 @@ def verify(root):
                 0<=item['bytes']<=core.MAX_CACHE_BYTES,'PARTICLE_CACHE','Invalid cache file record.')
             names.append(item['path'])
         core._paths(names)
+        core.require('particle-cache.json' not in names,'PARTICLE_CACHE','The manifest cannot inventory itself.')
         core.require(len(set(names))==len(names) and sum(item['bytes'] for item in manifest['files'])<=core.MAX_CACHE_BYTES,
             'PARTICLE_CACHE','Duplicate files or excessive cache bytes.')
-        actual=set()
-        for directory,dirs,files in os.walk(root,followlinks=False):
-            core.require(not any((Path(directory)/name).is_symlink() for name in dirs),'PARTICLE_CACHE','Linked cache directories are forbidden.')
-            actual.update((Path(directory)/name).relative_to(root).as_posix() for name in files)
+        actual=reader.names()
         core.require(actual==set(names)|{'particle-cache.json'},'PARTICLE_CACHE','Unexpected or missing cache content.')
+        # Admit the small configuration before copying bulk payloads into a snapshot.
+        entries={item['path']:item for item in manifest['files']};configuration={}
+        core.require({'world.json','settings.json'}<=set(entries),'PARTICLE_CACHE','Missing particle configuration.')
+        for name in ('world.json','settings.json'):
+            entry=entries[name];data=reader.read(name,min(entry['bytes'],1024*1024))
+            core.require(len(data)==entry['bytes'] and core.digest(data)==entry['sha256'],
+                'PARTICLE_CACHE','Changed or corrupt particle configuration.')
+            configuration[name]=data
+        world,_=admit(core.parse(configuration['world.json']),core.parse(configuration['settings.json']))
+        budget=world['budgets']
+        core.require(sum(item['bytes'] for item in manifest['files'])+len(manifest_bytes)<=
+            min(budget['cache_bytes'],budget['temporary_bytes'],core.MAX_CACHE_BYTES) and
+            len(manifest_bytes)<=budget['bake_file_bytes'] and
+            all(item['bytes']<=budget['bake_file_bytes'] for item in manifest['files']),
+            'PARTICLE_LIMIT','Published particle cache exceeds retained world file or aggregate budgets.')
         with tempfile.TemporaryDirectory(prefix='hatch-particle-verify-') as directory:
             snapshot=Path(directory)
             core._write(snapshot/'particle-cache.json',manifest_bytes)
             for item in manifest['files']:
-                data=reader.read(item['path'],core.MAX_CACHE_BYTES)
+                data=configuration.get(item['path'])
+                if data is None:data=reader.read(item['path'],item['bytes'])
                 core.require(len(data)==item['bytes'] and core.digest(data)==item['sha256'],'PARTICLE_CACHE','Changed or corrupt particle cache payload.')
                 core._write(snapshot/item['path'],data)
+            core.require(reader.names()==set(names)|{'particle-cache.json'},'PARTICLE_CACHE','Particle inventory changed during snapshot reads.')
             return _verify_snapshot(snapshot)
+
+
+def read_source_directory(source):
+    """Collect regular files without following links outside the operator-selected tree."""
+    source=Path(source);payloads={}
+    core.require(source.is_dir() and not source.is_symlink(),'PARTICLE_SOURCE','Source must be a real directory.')
+    for directory,dirs,files in os.walk(source,followlinks=False):
+        for name in dirs+files:
+            path=Path(directory)/name
+            core.require(not path.is_symlink(),'PARTICLE_SOURCE','Linked source entries are forbidden: '+path.relative_to(source).as_posix())
+        for name in files:
+            path=Path(directory)/name
+            core.require(path.is_file(),'PARTICLE_SOURCE','Only regular source files are supported.')
+            payloads[path.relative_to(source).as_posix()]=path.read_bytes()
+    return payloads
 
 
 def main():
@@ -327,7 +372,7 @@ def main():
     if args.command=='capabilities':result=ParticleBackend().capabilities()
     elif args.command=='verify':result=verify(args.cache)
     else:
-        source=Path(args.source);payloads={p.relative_to(source).as_posix():p.read_bytes() for p in source.rglob('*') if p.is_file()}
+        payloads=read_source_directory(args.source)
         backend=ParticleBackend();prepared=backend.prepare(core.parse(Path(args.world).read_bytes()),core.parse(Path(args.settings).read_bytes()),payloads)
         try:result=backend.bake(backend.simulate(prepared),args.destination)
         finally:backend.cleanup(prepared)
