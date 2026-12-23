@@ -16,8 +16,8 @@ import zipfile
 from functools import wraps
 from rig_errors import RigError
 from atomic_publish import _rename_no_replace
-from rig_errors import decode_json, portable_name, safe_path, atomic_json
-from render3d_contracts import load, require, Render3DError, validate
+from rig_errors import decode_json, object_hash, portable_name, safe_path, atomic_json
+from render3d_contracts import load, open_regular, require, Render3DError, validate
 
 MAX_FILES=500000
 MAX_TOTAL=8*1024**3
@@ -74,6 +74,26 @@ def _copy_file(source,target,record):
     require(count==record['bytes'] and digest.hexdigest()==record['sha256'],'stale-asset','Archive input changed.')
 
 
+def _recorded_backend(root, request, result):
+    """Bind the original verifier's report to the delivery before rechecking pixels."""
+    verification = result['verification']
+    reference = verification['evidence']
+    path = safe_path(root, reference['path'], exists=True)
+    with open_regular(path, MAX_FILE) as stream:
+        payload = stream.read(min(reference['bytes'], MAX_FILE) + 1)
+    require(len(payload) == reference['bytes'] and hashlib.sha256(payload).hexdigest() == reference['sha256'],
+            'corrupt-output', 'Verification evidence bytes differ from the result.')
+    evidence = decode_json(payload, max_bytes=MAX_FILE)
+    expected = dict(schema_version=1, kind='render3d-verification', status='passed',
+                    backend=result['backend'], verifier=verification['verifier'],
+                    request_sha256=result['request_sha256'], snapshot_sha256=result['snapshot_sha256'],
+                    settings_sha256=object_hash(request['settings']))
+    require(isinstance(evidence, dict) and type(evidence.get('schema_version')) is int and
+            all(evidence.get(key) == value for key, value in expected.items()),
+            'verification-failed', 'Archived verification identities differ from the delivery.')
+    return evidence['backend']
+
+
 def verify_delivery(root):
     from render3d_verify import RenderArtifactVerifier
     root=Path(root)
@@ -81,12 +101,13 @@ def verify_delivery(root):
     request=load(safe_path(root,'request.json',exists=True),'RenderRequest')
     result=load(safe_path(root,'result.json',exists=True),'RenderResult')
     require(result['status']=='complete','incomplete-output','Only completed deliveries can be archived.')
-    for reference in [*result['logs'], result['manifest'], result['verification']['evidence']]:
+    for reference in [*result['logs'], result['manifest']]:
         require(reference is not None,'incomplete-output','Completed delivery lacks provenance.')
         path=safe_path(root,reference['path'],exists=True)
         require(path.stat().st_size==reference['bytes'] and _hash(path)==reference['sha256'],
                 'corrupt-output','Delivery provenance bytes differ from the result.')
-    report=RenderArtifactVerifier(root/'snapshot',result['backend']).verify(request,result,root)
+    backend = _recorded_backend(root, request, result)
+    report=RenderArtifactVerifier(root/'snapshot',backend).verify(request,result,root)
     return report
 
 

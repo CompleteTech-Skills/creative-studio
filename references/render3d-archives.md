@@ -15,11 +15,12 @@ are rejected. Limits are 500,000 entries, 1 GiB per file, 8 GiB aggregate payloa
 and 128 MiB inventory. Oversized jobs require a separately versioned package
 policy; limits are not silently bypassed.
 
-Restoration verifies integrity against the archived backend identity. It does
-not execute that backend, authenticate the original machine, grant visual
-approval, or establish GPU availability. The original verification file remains
-unchanged; the function returns a new verification report. New executable
-rendering depends on installed optional rendering dependencies.
+Creation and restoration check that the original passing verification report
+matches the recorded backend, verifier, request, snapshot and settings.
+Restoration preserves the original report and returns a fresh report, which may
+identify a different verifier platform. It does not execute the recorded backend,
+authenticate the original machine, grant visual approval, or establish GPU
+availability. New renders require the optional rendering dependencies.
 
 Tests exercise actual decoded PNG fixtures, exact source restoration,
 unlisted/traversal/tampered entries and a racing destination. These tests do

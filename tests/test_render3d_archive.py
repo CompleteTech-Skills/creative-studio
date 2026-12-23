@@ -9,8 +9,8 @@ from render3d_contracts import Render3DError
 from rig_errors import atomic_json,sha256
 import test_render3d_verify as fixtures
 
-@unittest.skipUnless(fixtures.DEPENDENCIES,'optional render decoders unavailable')
-class Archives(unittest.TestCase):
+
+class DeliveryFixture(unittest.TestCase):
     def delivery(self,root):
         request,result,delivery,snapshot,backend=fixtures.ImageVerification().scene_result(root)
         from render3d_verify import verify_result
@@ -24,6 +24,81 @@ class Archives(unittest.TestCase):
         atomic_json(delivery/'result.json',result)
         return request,delivery,snapshot
 
+
+class ArchiveProvenance(DeliveryFixture):
+    """Exercise verification metadata and publication without optional pixel decoders."""
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(fixtures.ImageVerification, 'png',
+            lambda _, path: path.write_bytes(b'synthetic frame')))
+        self.enterContext(patch('render3d_verify._png', return_value={
+            'channels': {name: {'minimum': 0, 'maximum': 1} for name in 'RGBA'}}))
+        self.request, self.delivery_root, self.snapshot = self.delivery(self.root)
+        self.result_path = self.delivery_root/'result.json'
+        self.result = json.loads(self.result_path.read_bytes())
+        self.evidence = self.delivery_root/'verification.json'
+        self.archive = self.root/'film.zip'
+
+    def archive_delivery(self):
+        archive_render(self.delivery_root, self.archive, request=self.request, snapshot_root=self.snapshot)
+
+    def test_changed_result_backend_fails_creation_and_restore(self):
+        self.result['backend']['device'] = 'different-device'
+        atomic_json(self.result_path, self.result)
+        with self.assertRaises(Render3DError) as caught:
+            self.archive_delivery()
+        self.assertEqual(caught.exception.report['category'], 'verification-failed')
+        self.assertFalse(self.archive.exists())
+
+        # Model an older writer that only checked the evidence file hash.
+        with patch('render3d_archive.verify_delivery'):
+            self.archive_delivery()
+        destination = self.root/'restored'
+        with self.assertRaises(Render3DError) as caught:
+            restore_render(self.archive, destination)
+        self.assertEqual(caught.exception.report['category'], 'verification-failed')
+        self.assertFalse(destination.exists())
+
+    def replace_evidence(self, value):
+        atomic_json(self.evidence, value)
+        self.result['verification']['evidence'].update(
+            sha256=sha256(self.evidence), bytes=self.evidence.stat().st_size)
+        atomic_json(self.result_path, self.result)
+
+    def test_evidence_must_retain_exact_bytes(self):
+        self.evidence.write_bytes(self.evidence.read_bytes().replace(b'\n', b' '))
+        with self.assertRaises(Render3DError) as caught:
+            self.archive_delivery()
+        self.assertEqual(caught.exception.report['category'], 'corrupt-output')
+        self.assertFalse(self.archive.exists())
+
+    def test_rehashed_evidence_must_match_delivery(self):
+        original = json.loads(self.evidence.read_bytes())
+        for key, value in [('status', 'failed'), ('kind', 'other'), ('schema_version', True),
+                           ('request_sha256', '0'*64), ('snapshot_sha256', '0'*64),
+                           ('settings_sha256', '0'*64), ('verifier', dict(original['verifier'], platform='other'))]:
+            with self.subTest(key=key):
+                self.archive = self.root/(key+'.zip')
+                self.replace_evidence({**original, key: value})
+                with self.assertRaises(Render3DError) as caught:
+                    self.archive_delivery()
+                self.assertEqual(caught.exception.report['category'], 'verification-failed')
+                self.assertFalse(self.archive.exists())
+
+    def test_prior_verifier_is_preserved_across_platforms(self):
+        prior = json.loads(self.evidence.read_bytes())
+        prior['verifier']['platform'] = 'original-worker'
+        self.result['verification']['verifier'] = prior['verifier']
+        self.replace_evidence(prior)
+        self.archive_delivery()
+        destination = self.root/'restored'
+        fresh = restore_render(self.archive, destination)
+        self.assertNotEqual(fresh['verifier'], prior['verifier'])
+        self.assertEqual((destination/'verification.json').read_bytes(), self.evidence.read_bytes())
+
+
+@unittest.skipUnless(fixtures.DEPENDENCIES,'optional render decoders unavailable')
+class Archives(DeliveryFixture):
     def test_roundtrip_preserves_actual_pixels_and_source(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);request,delivery,snapshot=self.delivery(root)
