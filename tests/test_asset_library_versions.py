@@ -74,6 +74,28 @@ class VersionTests(unittest.TestCase):
         changed['version'] = '2.0.0'
         self.versions.create(seal(changed), self.sources, previous=first)
 
+    def test_making_a_required_file_optional_requires_major(self):
+        path = 'mesh/second.obj'
+        self.sources[path] = self.sources['mesh/triangle.obj']
+        self.manifest['files'].append(file_record(self.sources[path], path, 'geometry'))
+        self.manifest['publication']['inventory'].append(path)
+        self.manifest = seal(self.manifest)
+        first = self.initial()
+        changed = self.newer(first)
+        changed['files'][-1]['required'] = False
+        for version in ('1.0.1', '1.1.0'):
+            with self.subTest(version=version):
+                changed['version'] = version
+                with self.assertRaisesRegex(RigError, 'increment'):
+                    self.versions.create(seal(changed), self.sources, previous=first)
+        self.assertEqual(self.versions.history('triangle'), [first])
+        changed['version'] = '2.0.0'
+        second = self.versions.create(seal(changed), self.sources, previous=first)
+        comparison = self.versions.compare(first, second)
+        self.assertEqual(comparison['files'], [path])
+        self.assertEqual(comparison['breaking'], ['required-file-removal'])
+        self.assertEqual(comparison['minimum_bump'], 'major')
+
     def test_added_capabilities_require_minor_and_lost_capabilities_major(self):
         first = self.initial(); change = self.newer(first)
         change['compatibility']['renderers'] = ['blender']

@@ -75,7 +75,8 @@ def compare_manifests(previous, candidate):
             breaking.append(key)
         elif set(difference['before']) - set(difference['after']):
             breaking.append(key)
-    if any(item['required'] and item['path'] not in right for item in previous['files']):
+    required_paths = {item['path'] for item in candidate['files'] if item['required']}
+    if any(item['required'] and item['path'] not in required_paths for item in previous['files']):
         breaking.append('required-file-removal')
     required = 'major' if breaking else 'minor' if compatibility else 'patch'
     before, after = semver(previous['version']), semver(candidate['version'])
