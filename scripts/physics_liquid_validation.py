@@ -45,8 +45,11 @@ def verify_geometry(reader,world,*,require_replay=True):
             core.require(replay[frame]==sample,'PHYSICS_CACHE_CORRUPT','Reopening the native cache changed liquid geometry.')
         data=reader.read(f'cache/data/fluid_data_{frame+1:04d}.vdb',core.MAX_CACHE_BYTES)
         core.require(len(data)>=64 and data[:8]==b' BDV\x00\x00\x00\x00','PHYSICS_CACHE_CORRUPT','Missing or malformed native liquid data container.')
-        reports.append(dict(frame=frame,mesh_sha256=core.digest(payload),native_vertex_error=error,**measurements(vertices,mesh['triangles'])))
+        # Gzip headers and compression can vary for identical surfaces.
+        geometry_sha256=core.digest(core.canonical(dict(vertices=vertices,triangles=mesh['triangles'])))
+        reports.append(dict(frame=frame,mesh_sha256=core.digest(payload),geometry_sha256=geometry_sha256,
+            native_vertex_error=error,**measurements(vertices,mesh['triangles'])))
     core.require(any(r['vertex_count']>8 for r in reports),'PHYSICS_OUTPUT_MISSING','Native liquid never produced a nontrivial surface.')
-    core.require(len({r['mesh_sha256'] for r in reports})>1,'PHYSICS_OUTPUT_MISSING','Native liquid mesh did not evolve.')
+    core.require(len({r['geometry_sha256'] for r in reports})>1,'PHYSICS_OUTPUT_MISSING','Native liquid mesh did not evolve.')
     return dict(protocol=1,independent_decoder='gzip-BOBJECT',reopened_geometry_verified=bool(require_replay),samples=reports,
         maximum_native_vertex_error=max(r['native_vertex_error'] for r in reports),mass_conservation='not established')

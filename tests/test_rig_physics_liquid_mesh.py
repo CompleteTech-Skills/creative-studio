@@ -6,16 +6,52 @@ import struct
 import sys
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+import physics_backends as core
 from physics_liquid_mesh import decode_bobj,canonical_vertices,measurements,LiquidMeshError
+from physics_liquid_validation import verify_geometry
 
 
-def encoded(vertices,triangles):
+def encoded(vertices,triangles,*,mtime=0):
     return gzip.compress(struct.pack('<i',len(vertices))+b''.join(struct.pack('<3f',*v) for v in vertices)+
         struct.pack('<i',len(vertices))+b''.join(struct.pack('<3f',0,0,1) for _ in vertices)+
-        struct.pack('<i',len(triangles))+b''.join(struct.pack('<3i',*v) for v in triangles))
+        struct.pack('<i',len(triangles))+b''.join(struct.pack('<3i',*v) for v in triangles),mtime=mtime)
+
+
+def verify_pair(first,second):
+    """Exercise geometry validation with two encoded surfaces and matching samples."""
+    domain=dict(size=[1,1,1],transform=dict(translation=[0,0,0]))
+    world=dict(frame_range=dict(end=2),components=[domain],budgets=dict(vertices=9,triangles=3))
+    files={};samples=[]
+    for i,payload in enumerate((first,second)):
+        mesh=decode_bobj(payload)
+        samples.append(dict(frame=i,vertices=canonical_vertices(mesh,domain),triangles=mesh['triangles']))
+        files[f'cache/mesh/fluid_mesh_{i+1:04d}.bobj.gz']=payload
+        files[f'cache/data/fluid_data_{i+1:04d}.vdb']=b' BDV'+bytes(60)
+    files['mesh-samples.json']=core.canonical(dict(samples=samples))
+    files['replay-mesh-samples.json']=core.canonical(dict(samples=samples[::-1]))
+
+    class Reader:
+        def read(self,name,limit):
+            return files[name]
+
+    return verify_geometry(Reader(),world)['samples']
 
 
 class NativeLiquidMeshTests(unittest.TestCase):
+    def test_evolution_uses_positions_and_topology_independent_of_gzip_timestamps(self):
+        vertices=[[x,y,0] for x in range(3) for y in range(3)]
+        triangles=[[0,1,3],[2,4,8],[5,6,7]]
+        first,second=[encoded(vertices,triangles,mtime=t) for t in (1,2)]
+        self.assertNotEqual(first,second)
+        with self.assertRaisesRegex(core.BackendError,'mesh did not evolve'):
+            verify_pair(first,second)
+        moved=encoded([[0,0,1]]+vertices[1:],triangles,mtime=1)
+        reconnected=encoded(vertices,[[0,1,4]]+triangles[1:],mtime=1)
+        for change in (moved,reconnected):
+            start,end=verify_pair(first,change)
+            self.assertEqual(start['mesh_sha256'],core.digest(first))
+            self.assertNotEqual(start['geometry_sha256'],end['geometry_sha256'])
+
     def test_valid_triangle_is_decoded_with_explicit_inverse_basis(self):
         mesh=decode_bobj(encoded([[0,0,0],[1,0,0],[0,1,0]],[[0,1,2]]))
         positions=canonical_vertices(mesh,dict(size=[3,3,3],transform=dict(translation=[1,2,3])))

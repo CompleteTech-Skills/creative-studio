@@ -73,7 +73,7 @@ class NativeLiquidTests(unittest.TestCase):
                 if case=='uncontained':settings['boundaries']['bottom']=False
                 report=simulate(world,payloads,root,settings=settings)
                 self.assertTrue(report['geometry']['reopened_geometry_verified'])
-                results[case]=[x['mesh_sha256'] for x in report['geometry']['samples']]
+                results[case]=[x['geometry_sha256'] for x in report['geometry']['samples']]
         for case in ('viscous','uncontained'):
             self.assertNotEqual(results['baseline'],results[case],case)
         self.assertNotEqual(results['stationary'],results['moving'])
