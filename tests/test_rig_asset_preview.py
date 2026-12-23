@@ -18,7 +18,7 @@ from rig_demo import ellipsoid, create_demo
 from rig_gltf import export_geometry, export_gltf
 from rig_jobs import create_run
 from rig_models import Geometry
-from rig_errors import RigError
+from rig_errors import RigError, object_hash, sha256
 from render3d_contracts import validate, Render3DError
 from render3d_snapshot import Scene3DAdapter, create_snapshot
 
@@ -56,6 +56,33 @@ class Preview(unittest.TestCase):
         self.assertEqual(_cache_path('.config/blender/4.5/extensions/.cache/compat.dat'),'.config/blender/4.5/extensions/.cache/compat.dat')
         for value in ('../escape','.', '..double','.hidden/../escape','a/../b','/absolute','a\\b'):
             with self.subTest(value=value),self.assertRaises(RigError):_cache_path(value)
+
+    def test_cached_images_match_each_requested_sample(self):
+        from PIL import Image
+        config=settings(dict(mode='motion',clip='hinge-sweep',times=['0','1/2'],width=64,height=64))
+        identity=dict(settings=config)
+        root=self.root/'cache'
+        files=[];images=[]
+        for index,time in enumerate(config['times']):
+            name=f'sample-{index}/render/frames/000000.png'
+            path=root/name
+            path.parent.mkdir(parents=True)
+            Image.new('RGB',(64,64),(index*255,0,0)).save(path)
+            files.append(dict(path=name,sha256=sha256(path),bytes=path.stat().st_size))
+            images.append(dict(files[-1],time=time))
+        record=dict(schema_version=1,kind='asset-library-preview',identity=identity,key=object_hash(identity),
+                    settings=dict(config,resolution=[64,64]),files=files,images=images)
+        index_path=root/'preview.json'
+        index_path.write_text(json.dumps(record))
+        self.assertEqual(verify_preview(root,record['key']),record)
+        first,second=images
+        for case,changed in [('missing',[first]),('reordered',[second,first]),
+                             ('wrong time',[first,dict(second,time='0')]),
+                             ('wrong sample',[first,dict(first,time='1/2')])]:
+            with self.subTest(case=case):
+                index_path.write_text(json.dumps(dict(record,images=changed)))
+                with self.assertRaises(RigError):
+                    verify_preview(root,record['key'])
 
     def test_sample_memory_and_inspection_edges_are_bounded(self):
         self.geometry.meshes[0].morphs={'stretch':{'POSITION':self.geometry.meshes[0].positions.copy()}}

@@ -271,7 +271,10 @@ def verify_preview(path, expected_key=None):
     require(record['identity']['settings']=={k:v for k,v in record['settings'].items() if k!='resolution'},
             'CACHE','Cached settings changed independently of identity.')
     require(isinstance(record.get('files'),list) and len(record['files'])<=MAX_FILES,'CACHE','Invalid cache inventory.')
-    require(isinstance(record.get('images'),list) and 1<=len(record['images'])<=32,'CACHE','Invalid image inventory.')
+    times=record['identity']['settings'].get('times')
+    require(isinstance(times,list) and 1<=len(times)<=32 and
+            isinstance(record.get('images'),list) and len(record['images'])==len(times),
+            'CACHE','Cached images must cover every requested sample.')
     expected={'preview.json'}; inventory={}
     for item in record['files']:
         _cache_path(item['path']);require(item['path'] not in expected,'CACHE','Duplicate cached file.')
@@ -279,7 +282,11 @@ def verify_preview(path, expected_key=None):
         require(len(payload)==item['bytes'] and hashlib.sha256(payload).hexdigest()==item['sha256'],'CACHE','Cached output changed.')
     actual={p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() or p.is_symlink()}
     require(actual==expected,'CACHE','Unexpected or missing cache output.')
-    for item in record['images']:
+    for index,item in enumerate(record['images']):
+        # Each sample renders only frame zero of its own scene.
+        require(isinstance(item,dict) and item.get('time')==times[index] and
+                item.get('path')==f'sample-{index}/render/frames/000000.png',
+                'CACHE','Cached image does not match the requested time and sample path.')
         require(item['path'] in inventory,'CACHE','Image is outside the verified inventory.')
         require(item['sha256']==inventory[item['path']]['sha256'] and item['bytes']==inventory[item['path']]['bytes'],
                 'CACHE','Image reference changed independently of inventory.')
