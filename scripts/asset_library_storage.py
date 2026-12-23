@@ -27,6 +27,10 @@ def _fail(message):
     raise RigError('LIBRARY_DURABILITY', message)
 
 
+def _os_fail(action, exc):
+    raise RigError('LIBRARY_DURABILITY', action + ': ' + str(exc)) from exc
+
+
 def validate_stream(stream):
     if not isinstance(stream, str) or not re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,95}', stream):
         _fail('Event stream must be a bounded portable lowercase identifier.')
@@ -44,21 +48,36 @@ def _sync_directory(path):
 
 
 class Storage:
-    def __init__(self, library, *, create=False):
+    def __init__(self, library, *, create=False, resume=False):
+        """create makes a new layout; resume also completes an interrupted one.
+
+        Directories left by an interrupted migration are accepted only after
+        _check confirms they are private, owned, alias-free directories.
+        """
         self.library = library
         self.root = library.root / 'records'
-        if create:
-            self.root.mkdir(mode=0o700)
-            for name in ('blobs', 'commits', 'staging'):
-                (self.root / name).mkdir(mode=0o700)
-            _sync_directory(library.root)
+        if create or resume:
+            try:
+                for path in (self.root, *(self.root / n for n in ('blobs', 'commits', 'staging'))):
+                    try:
+                        path.mkdir(mode=0o700)
+                    except FileExistsError:
+                        if not resume:
+                            raise
+                _sync_directory(library.root)
+                _sync_directory(self.root)
+            except OSError as exc:
+                raise RigError('LIBRARY_DURABILITY', 'Canonical storage layout could not be created: ' + str(exc)) from exc
         self._check()
 
     def _check(self):
         # The parent library remains a private owned trust boundary, matching
         # AssetLibrary._connect. Reject aliases even inside that boundary.
         for path in (self.library.root, self.root, *(self.root / n for n in ('blobs', 'commits', 'staging'))):
-            info = path.lstat()
+            try:
+                info = path.lstat()
+            except OSError as exc:
+                raise RigError('LIBRARY_DURABILITY', 'Canonical storage layout is incomplete; run upgrade_storage to finish migration: ' + str(exc)) from exc
             if path == self.library.root and hasattr(self.library, '_root_identity') and (info.st_dev, info.st_ino) != self.library._root_identity:
                 _fail('Canonical library root was replaced.')
             if (not stat.S_ISDIR(info.st_mode) or path.is_symlink() or
@@ -68,7 +87,10 @@ class Storage:
 
     def _read(self, path, limit):
         from asset_library import read_source_bytes
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            _os_fail('Canonical record is missing or unreadable', exc)
         if info.st_nlink != 1:
             _fail('Canonical records cannot be hard links.')
         return read_source_bytes(path, limit)
@@ -76,13 +98,17 @@ class Storage:
     def _publish(self, directory, name, payload):
         self._check()
         destination = directory / name
-        if destination.exists() or destination.is_symlink():
-            if self._read(destination, max(len(payload), 1)) != payload:
-                _fail('Existing immutable content differs from its digest.')
-            return
-        fd, temporary = tempfile.mkstemp(prefix='write-', dir=self.root / 'staging')
-        temporary = Path(temporary)
+        temporary = None
         try:
+            if os.path.lexists(destination):
+                if self._read(destination, max(len(payload), 1)) != payload:
+                    _fail('Existing immutable content differs from its digest.')
+                # A previous attempt may have renamed the file before failing
+                # to flush its directory entry.
+                _sync_directory(directory)
+                return
+            fd, temporary = tempfile.mkstemp(prefix='write-', dir=self.root / 'staging')
+            temporary = Path(temporary)
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(payload)
                 stream.flush()
@@ -91,9 +117,17 @@ class Storage:
             _sync_directory(directory)
             if self._read(destination, max(len(payload), 1)) != payload:
                 _fail('Published bytes differ from the verified staged bytes.')
+        except OSError as exc:
+            # Disk-full, permission and exclusive-rename failures stay typed.
+            raise RigError('LIBRARY_DURABILITY', 'Canonical record publication failed: ' + str(exc)) from exc
         finally:
-            if temporary.exists():
-                temporary.unlink()
+            if temporary is not None:
+                try:
+                    temporary.unlink()
+                except OSError:
+                    # Absent after rename, or undeletable: never mask the typed
+                    # outcome; leftover staging is reported, never inferred.
+                    pass
 
     def ready(self):
         self._publish(self.root, 'READY', b'asset-library-canonical-storage-v1\n')
@@ -102,13 +136,57 @@ class Storage:
         if self._read(self.root / 'READY', 128) != b'asset-library-canonical-storage-v1\n':
             _fail('Canonical storage readiness marker is invalid.')
 
-    def check_projection(self, db):
-        """Reject a split commit instead of silently discarding durable history."""
-        manifests, _, _ = self.records()
-        # Registration inserts its own row before calling this check.
+    def check_version(self, manifest):
+        self._check()
+        encoded = canonical_bytes(dict(schema_version=1, kind='version', value=manifest))
+        name = hashlib.sha256(encoded).hexdigest() + '.json'
+        try:
+            payload = self._read(self.root / 'commits' / name, len(encoded))
+        except RigError as exc:
+            raise RigError('LIBRARY_DURABILITY', 'Exact canonical version commit is missing or unreadable.') from exc
+        if payload != encoded:
+            _fail('Canonical version commit differs from the indexed manifest.')
+
+    def check_projection(self, db, *, pending=None):
+        """Reject a split commit instead of silently discarding durable history.
+
+        Both directions are checked: canonical versions must be indexed, and
+        index rows must be backed by canonical history. ``pending`` names the
+        version registration inserted in this transaction before appending.
+        """
+        manifests, annotations, _, events = self._records()
         indexed = {(a, v): digest for a, v, digest in db.execute('SELECT id,version,sha256 FROM versions')}
         if any(indexed.get(key) != m['manifest_sha256'] for key, m in manifests.items()):
             _fail('A committed version is absent from the index; run recover before writing.')
+        self.check_index_backed(db, manifests, annotations, events, pending=pending)
+
+    def check_index_backed(self, db, manifests, annotations, events, *, pending=None):
+        """Refuse index-only history; recovery must never silently discard it."""
+        message = ('The index holds {} absent from canonical history; refusing to discard it. '
+                   'Preserve the database for diagnosis before any recovery.')
+        for identity, version, digest in db.execute('SELECT id,version,sha256 FROM versions'):
+            if (identity, version) == pending:
+                continue
+            manifest = manifests.get((identity, version))
+            if manifest is None or manifest['manifest_sha256'] != digest:
+                _fail(message.format('a version'))
+        referenced = {f['sha256'] for m in manifests.values() for f in m['files']}
+        if pending is None:
+            for (digest,) in db.execute('SELECT sha256 FROM blobs'):
+                if digest not in referenced:
+                    _fail(message.format('blob content'))
+        for identity, version, revision, document in db.execute('SELECT id,version,revision,document FROM annotations'):
+            if (identity, version) == pending:
+                continue
+            history = {r: v for (a, ver, r), v in annotations.items() if (a, ver) == (identity, version)}
+            expected = history.get(revision)
+            if (revision > max(history, default=-1) or (expected is not None and
+                    {k: v for k, v in expected.items() if k != '_checkpoint'} != decode_json(document))):
+                _fail(message.format('an annotation revision'))
+        durable_events = {(e['stream'], e['revision']): e['document'] for e in events}
+        for stream, revision, document in db.execute('SELECT stream,revision,document FROM asset_events'):
+            if durable_events.get((stream, revision)) != decode_json(document):
+                _fail(message.format('an event'))
 
     def check_annotation_previous(self, reference, revision):
         manifests, annotations, _ = self.records()
@@ -125,15 +203,18 @@ class Storage:
         if len(encoded) > MAX_RECORD_BYTES:
             _fail('Canonical commit exceeds record budget.')
         payloads = dict(payloads)
-        paths = list((self.root / 'blobs').iterdir())
-        if len(paths) > 1048576:
-            _fail('Canonical blob inventory exceeds bound.')
-        total = sum(p.lstat().st_size for p in paths)
-        commits = list((self.root / 'commits').iterdir())
-        total += sum(p.lstat().st_size for p in commits) + len(encoded)
-        for digest, payload in payloads.items():
-            if not (self.root / 'blobs' / digest).exists():
-                total += len(payload)
+        try:
+            paths = list((self.root / 'blobs').iterdir())
+            if len(paths) > 1048576:
+                _fail('Canonical blob inventory exceeds bound.')
+            total = sum(p.lstat().st_size for p in paths)
+            commits = list((self.root / 'commits').iterdir())
+            total += sum(p.lstat().st_size for p in commits) + len(encoded)
+            for digest, payload in payloads.items():
+                if not os.path.lexists(self.root / 'blobs' / digest):
+                    total += len(payload)
+        except OSError as exc:
+            _os_fail('Canonical quota scan failed', exc)
         if total > 1024 ** 3:
             _fail('Canonical payload quota exceeded; analyze unreferenced content before retrying.')
         for digest, payload in payloads.items():
@@ -160,6 +241,8 @@ class Storage:
             record = decode_json(payload)
             if not isinstance(record, dict) or set(record) != {'schema_version', 'kind', 'value'} or type(record['schema_version']) is not int or record['schema_version'] != 1:
                 _fail('Malformed canonical commit.')
+            if canonical_bytes(record) != payload:
+                _fail('Canonical commit encoding differs.')
             value = record['value']
             if record['kind'] == 'version':
                 value = load_manifest(canonical_bytes(value))
@@ -209,8 +292,10 @@ class Storage:
     def event_records(self):
         return self._records()[3]
 
-    def materialize(self):
-        manifests, annotations, snapshot = self.records()
+    def materialize(self, *, db=None):
+        manifests, annotations, snapshot, events = self._records()
+        if db is not None:
+            self.check_index_backed(db, manifests, annotations, events)
         blobs = {}
         current_annotations = {}
         for key, manifest in manifests.items():
@@ -237,7 +322,11 @@ class Storage:
 
     def rebuild(self, db):
         """Verify the whole canonical closure before replacing query rows."""
-        manifests, blobs, annotations, snapshot = self.materialize()
+        manifests, blobs, annotations, snapshot = self.materialize(db=db)
+        try:
+            _sync_directory(self.root / 'commits')
+        except OSError as exc:
+            _os_fail('Canonical commit directory could not be synced before rebuilding the index', exc)
         db.execute('DELETE FROM annotations')
         db.execute('DELETE FROM versions')
         db.execute('DELETE FROM blobs')
@@ -257,16 +346,26 @@ class Storage:
                 self.library._verify_payloads(db, dependency)
         return dict(snapshot=snapshot, versions=len(manifests), blobs=len(blobs), bytes=sum(map(len, blobs.values())))
 
-    def gc_plan(self):
-        manifests, blobs, _, snapshot = self.materialize()
-        paths = sorted((self.root / 'blobs').iterdir())
+    def gc_plan(self, db):
+        """Plan deletion only of content no canonical or indexed history uses.
+
+        Index-only history blocks GC exactly as it blocks writes and recovery:
+        an indexed version may depend on a blob canonical history lacks.
+        """
+        manifests, blobs, _, snapshot = self.materialize(db=db)
+        # Defense in depth: never offer a digest the index still stores.
+        indexed = {digest for (digest,) in db.execute('SELECT sha256 FROM blobs')}
+        try:
+            paths = sorted((self.root / 'blobs').iterdir())
+        except OSError as exc:
+            _os_fail('Canonical blob inventory could not be scanned', exc)
         if len(paths) > 1048576:
             _fail('Blob inventory exceeds bounded scan.')
         candidates = []
         for path in paths:
             if not _HASH.fullmatch(path.name):
                 _fail('Unexpected canonical blob path.')
-            if path.name in blobs:
+            if path.name in blobs or path.name in indexed:
                 continue
             payload = self._read(path, 64 * 1024 * 1024)
             if hashlib.sha256(payload).hexdigest() != path.name:
@@ -277,10 +376,13 @@ class Storage:
                     policy='Retain all committed versions, annotation history, dependencies, source and evidence; staging is never deleted.')
         return {**body, 'plan_sha256': object_hash(body)}
 
-    def apply_gc(self, plan):
-        if not isinstance(plan, dict) or plan != self.gc_plan():
+    def apply_gc(self, db, plan):
+        if not isinstance(plan, dict) or plan != self.gc_plan(db):
             _fail('GC analysis is stale or altered; analyze again before applying.')
-        for candidate in plan['candidates']:
-            (self.root / 'blobs' / candidate['sha256']).unlink()
-        _sync_directory(self.root / 'blobs')
+        try:
+            for candidate in plan['candidates']:
+                (self.root / 'blobs' / candidate['sha256']).unlink()
+            _sync_directory(self.root / 'blobs')
+        except OSError as exc:
+            _os_fail('Unreferenced blob removal failed', exc)
         return dict(deleted=len(plan['candidates']), bytes=sum(c['bytes'] for c in plan['candidates']), snapshot=plan['snapshot'])

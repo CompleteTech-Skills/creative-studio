@@ -348,5 +348,341 @@ library.register(json.loads(Path(sys.argv[2]).read_text()),json.loads(Path(sys.a
                 self.assertTrue(results)
 
 
+    def version(self, number):
+        manifest = deepcopy(self.fixture.manifest)
+        manifest['version'] = number
+        return seal(manifest)
+
+    def test_index_only_history_blocks_writes_and_recovery_instead_of_being_discarded(self):
+        self.register()
+        # Mimic a pre-durability writer on the same root: SQLite rows only.
+        with patch.object(self.library.storage, 'append', lambda *a, **k: None), \
+                patch.object(self.library.storage, 'check_projection', lambda *a, **k: None):
+            orphan = self.library.register(self.version('2.0.0'), self.fixture.sources)
+        with self.assertRaises(RigError) as raised:
+            self.library.register(self.version('3.0.0'), self.fixture.sources)
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        with self.assertRaises(RigError):
+            self.library.recover()
+        self.assertIn(orphan, self.library.list_references())
+        with self.assertRaises(RigError):
+            self.library.resolve(orphan)
+
+    def test_gc_refuses_while_index_only_version_depends_on_orphan_blobs(self):
+        reference = self.register()
+        storage = self.library.storage
+        # An interrupted registration leaves canonical blobs with no commit.
+        for f in self.fixture.files:
+            path = storage.root / 'blobs' / f['sha256']
+            payload = path.read_bytes()
+            path.unlink()
+            storage._publish(storage.root / 'blobs', f['sha256'], payload)
+        commits = sorted((storage.root / 'commits').iterdir())
+        stale_plan = self.library.analyze_gc()
+        self.assertEqual(stale_plan['candidates'], [])
+        for path in commits:
+            path.unlink()
+        # Commit records lost while the index survives: every blob is now
+        # unreachable canonically but still required by an indexed version.
+        for operation in (self.library.analyze_gc, lambda: self.library.apply_gc(stale_plan)):
+            with self.subTest(operation=operation), self.assertRaises(RigError) as raised:
+                operation()
+            self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        for f in self.fixture.files:
+            self.assertTrue((storage.root / 'blobs' / f['sha256']).exists())
+        self.assertIn(reference, self.library.list_references())
+        with self.assertRaises(RigError):
+            self.library.inspect(reference)
+
+    def test_gc_refuses_index_only_version_sharing_uncommitted_blobs(self):
+        # Interrupted durable registration: blobs published, no commit record.
+        def interrupted(record, payloads=()):
+            for digest, payload in dict(payloads).items():
+                self.library.storage._publish(self.library.storage.root / 'blobs', digest, payload)
+            raise OSError('interrupted after blob publication')
+        with patch.object(self.library.storage, 'append', interrupted):
+            with self.assertRaises(OSError):
+                self.register()
+        self.assertEqual(len(self.library.analyze_gc()['candidates']), len(self.fixture.files))
+        # A pre-durability writer then records the same bytes in SQLite only.
+        with patch.object(self.library.storage, 'append', lambda *a, **k: None), \
+                patch.object(self.library.storage, 'check_projection', lambda *a, **k: None):
+            other = self.library.register(self.version('9.0.0'), self.fixture.sources)
+        with self.assertRaises(RigError) as raised:
+            self.library.analyze_gc()
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertIn(other, self.library.list_references())
+        with self.assertRaises(RigError):
+            self.library.resolve(other)
+
+    def test_missing_canonical_blob_is_a_typed_durability_error(self):
+        reference = self.register()
+        (self.library.storage.root / 'blobs' / self.fixture.files[0]['sha256']).unlink()
+        for operation in (lambda: self.library.resolve(reference),
+                          lambda: self.library.inspect(reference),
+                          self.library.recover):
+            with self.subTest(operation=operation), self.assertRaises(RigError) as raised:
+                operation()
+            self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+
+    def test_storage_filesystem_errors_are_typed(self):
+        import errno
+        from asset_library_storage import Storage
+        reference = self.register()
+        def denied(*_args, **_kwargs):
+            raise OSError(errno.EIO, 'Input/output error')
+        manifest = self.version('2.0.0')
+        with patch.object(Path, 'iterdir', denied):
+            with self.assertRaises(RigError) as raised:
+                self.library.storage.append(dict(schema_version=1, kind='version', value=manifest))
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        orphan = b'Uncommitted unreachable payload'
+        digest = hashlib.sha256(orphan).hexdigest()
+        self.library.storage._publish(self.library.storage.root / 'blobs', digest, orphan)
+        plan = self.library.analyze_gc()
+        with patch.object(Path, 'unlink', denied):
+            with self.assertRaises(RigError) as raised:
+                self.library.apply_gc(plan)
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        # A failing staging cleanup must not replace the typed publish error.
+        import asset_library_storage
+        def full(_fd):
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        with patch.object(asset_library_storage.os, 'fsync', full), patch.object(Path, 'unlink', denied):
+            with self.assertRaises(RigError) as raised:
+                self.library.storage._publish(self.library.storage.root / 'blobs', 'f' * 64, b'payload')
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertIsInstance(self.library.storage, Storage)
+        self.assertEqual(self.library.resolve(reference), self.fixture.manifest)
+
+    def test_crash_after_ready_before_flag_keeps_stale_handles_durable_and_upgrade_finishes(self):
+        from asset_library_storage import Storage
+        reference, (migrator, old_writer, _unused) = self.legacy_handles()
+        original_ready = Storage.ready
+        def crash_after_ready(storage):
+            original_ready(storage)
+            raise RuntimeError('simulated crash before durability flag commit')
+        with patch.object(Storage, 'ready', crash_after_ready):
+            with self.assertRaises(RuntimeError):
+                migrator.upgrade_storage()
+        with closing(sqlite3.connect(self.library.database)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='durability'").fetchone())
+        newer = old_writer.register(self.version('2.0.0'), self.fixture.sources)
+        self.assertIsNotNone(old_writer.storage)
+        fresh = AssetLibrary(self.library.root)
+        fresh.register(self.version('3.0.0'), self.fixture.sources)
+        status = fresh.upgrade_storage()
+        self.assertEqual(status['versions'], 3)
+        with closing(sqlite3.connect(self.library.database)) as db:
+            self.assertEqual(db.execute('SELECT canonical FROM durability').fetchall(), [(1,)])
+        fresh.recover()
+        self.assertEqual(fresh.resolve(newer)['version'], '2.0.0')
+        self.assertEqual(fresh.resolve(reference), self.fixture.manifest)
+
+    def test_index_only_annotation_and_event_rows_block_recovery(self):
+        reference = self.register()
+        with patch.object(self.library.storage, 'append', lambda *a, **k: None):
+            self.library.update_annotations(reference, expected_revision=0, tags=['index-only'], favorite=False, note='only in SQLite')
+        with self.assertRaises(RigError):
+            self.library.recover()
+        with closing(sqlite3.connect(self.library.database)) as db:
+            self.assertEqual(db.execute('SELECT revision FROM annotations').fetchone(), (1,))
+        other = foundation_fixture.AssetLibraryTests()
+        other.setUp()
+        self.addCleanup(other.doCleanups)
+        other.register()
+        with closing(sqlite3.connect(other.library.database)) as db, db:
+            db.execute('INSERT INTO asset_events VALUES(?,?,?)', ('lifecycle', 1, canonical_bytes({'kind': 'pin'})))
+        with self.assertRaises(RigError):
+            other.library.recover()
+        with closing(sqlite3.connect(other.library.database)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM asset_events').fetchone(), (1,))
+
+    def test_upgrade_completes_layout_left_by_interrupted_migration(self):
+        reference, (migrator, *_rest) = self.legacy_handles()
+        (self.library.root / 'records').mkdir(mode=0o700)
+        status = migrator.upgrade_storage()
+        self.assertTrue(status['durable'])
+        self.assertEqual(AssetLibrary(self.library.root).resolve(reference), self.fixture.manifest)
+
+    def test_incomplete_layout_is_a_typed_durability_error(self):
+        self.register()
+        (self.library.storage.root / 'staging').rmdir()
+        with self.assertRaises(RigError) as raised:
+            AssetLibrary(self.library.root)
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+
+    def test_disk_full_during_publication_is_typed_and_rolls_back(self):
+        import errno
+        import asset_library_storage
+        def full(_fd):
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        with patch.object(asset_library_storage.os, 'fsync', full):
+            with self.assertRaises(RigError) as raised:
+                self.register()
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertEqual(self.library.list_references(), [])
+        self.assertEqual(list((self.library.storage.root / 'staging').iterdir()), [])
+
+    def test_registration_retries_directory_sync_for_reused_blob(self):
+        from asset_library_storage import _sync_directory
+        directory = self.library.storage.root / 'blobs'
+
+        def fail_blob_sync(path):
+            if path == directory:
+                raise OSError('simulated failure after blob rename')
+            _sync_directory(path)
+
+        for _ in range(2):
+            with patch('asset_library_storage._sync_directory', side_effect=fail_blob_sync):
+                with self.assertRaises(RigError) as raised:
+                    self.register()
+            self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+            self.assertEqual(self.library.list_references(), [])
+            self.assertEqual(len(list(directory.iterdir())), 1)
+        self.assertEqual(self.library.resolve(self.register()), self.fixture.manifest)
+
+    def test_upgrade_retries_directory_sync_for_published_ready_marker(self):
+        from asset_library_storage import _sync_directory
+        reference, (migrator, stale, *_rest) = self.legacy_handles()
+        records = self.library.root / 'records'
+        marker = records / 'READY'
+
+        def fail_ready_sync(path):
+            if path == records and marker.exists():
+                raise OSError('simulated failure after marker rename')
+            _sync_directory(path)
+
+        def append_during_migration():
+            stale.append_event('lifecycle', expected_revision=0, document={'kind': 'pin'})
+
+        for operation in (migrator.upgrade_storage, append_during_migration, stale.upgrade_storage):
+            with patch('asset_library_storage._sync_directory', side_effect=fail_ready_sync):
+                with self.assertRaises(RigError) as raised:
+                    operation()
+            self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+            self.assertTrue(marker.is_file())
+            with closing(sqlite3.connect(self.library.database)) as db:
+                self.assertFalse(stale._durable_flag(db))
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM asset_events').fetchone(), (0,))
+        self.assertTrue(stale.upgrade_storage()['durable'])
+        self.assertEqual(stale.resolve(reference), self.fixture.manifest)
+
+    def test_rebuild_index_requires_sync_of_published_ready_marker(self):
+        from asset_library_storage import _sync_directory
+        reference, (migrator, *_rest) = self.legacy_handles()
+        records = self.library.root / 'records'
+        marker = records / 'READY'
+
+        def fail_ready_sync(path):
+            if path == records and marker.exists():
+                raise OSError('simulated failure after marker rename')
+            _sync_directory(path)
+
+        with patch('asset_library_storage._sync_directory', side_effect=fail_ready_sync):
+            with self.assertRaises(RigError):
+                migrator.upgrade_storage()
+            self.assertTrue(marker.is_file())
+            self.library.database.unlink()
+            with self.assertRaises(RigError) as raised:
+                AssetLibrary.rebuild_index(self.library.root)
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertFalse(self.library.database.exists())
+        self.assertEqual(list(self.library.root.glob('.index-recovery-*')), [])
+
+        AssetLibrary.rebuild_index(self.library.root)
+        self.assertEqual(AssetLibrary(self.library.root).resolve(reference), self.fixture.manifest)
+
+    def test_recovery_syncs_published_commit_before_indexing_it(self):
+        from asset_library_storage import _sync_directory
+        directory = self.library.storage.root / 'commits'
+
+        def fail_commit_sync(path):
+            if path == directory:
+                raise OSError('simulated failure after commit rename')
+            _sync_directory(path)
+
+        with patch('asset_library_storage._sync_directory', side_effect=fail_commit_sync):
+            with self.assertRaises(RigError):
+                self.register()
+            self.assertEqual(len(list(directory.iterdir())), 1)
+            with self.assertRaises(RigError):
+                self.library.recover()
+        self.assertEqual(self.library.list_references(), [])
+        self.assertEqual(self.library.recover()['versions'], 1)
+
+    def test_verified_reads_require_exact_canonical_version_commit(self):
+        reference = self.register()
+        commit, = (self.library.storage.root / 'commits').iterdir()
+        payload = commit.read_bytes()
+        operations = (
+            lambda: self.library.resolve(reference),
+            lambda: self.library.inspect(reference),
+            lambda: self.library.inspect(reference, verify_payloads=False),
+            lambda: self.library.read_file(reference, 'mesh/triangle.obj'),
+            lambda: self.library.read_own_file(reference, 'mesh/triangle.obj'),
+        )
+        commit.unlink()
+        for damage in ('missing', 'substituted'):
+            if damage == 'substituted':
+                commit.write_bytes(payload.replace(b'"kind":"version"', b'"kind":"invalid"'))
+            for operation in operations:
+                with self.subTest(damage=damage, operation=operation), self.assertRaises(RigError) as raised:
+                    operation()
+                self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        commit.write_bytes(payload)
+        self.assertEqual(self.library.resolve(reference), self.fixture.manifest)
+
+    def test_backup_rejects_index_only_event_history(self):
+        self.register()
+        first = self.library.append_event('lifecycle', expected_revision=0, document={'kind': 'pin'})
+        with closing(sqlite3.connect(self.library.database)) as db, db:
+            db.execute('INSERT INTO asset_events VALUES(?,?,?)',
+                       ('lifecycle', 2, canonical_bytes({'kind': 'retire'})))
+        destination = self.root / 'backup'
+        with self.assertRaises(RigError) as raised:
+            self.library.backup(destination)
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertFalse(destination.exists())
+        self.assertEqual(list(self.root.glob('.backup-backup-*')), [])
+        with closing(sqlite3.connect(self.library.database)) as db, db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM asset_events').fetchone(), (2,))
+            db.execute('DELETE FROM asset_events WHERE revision=2')
+        self.library.backup(destination)
+        self.assertEqual(AssetLibrary(destination).events('lifecycle'), [first])
+
+    def test_prefetched_legacy_handles_refresh_for_durable_operations(self):
+        reference, (migrator, *_rest) = self.legacy_handles()
+        recover, append, analyze, apply, backup = [AssetLibrary(self.library.root) for _ in range(5)]
+        migrator.upgrade_storage()
+        event = append.append_event('lifecycle', expected_revision=0, document={'kind': 'pin'})
+        plan = analyze.analyze_gc()
+        self.assertEqual(apply.apply_gc(plan)['deleted'], 0)
+        destination = self.root / 'backup'
+        backup.backup(destination)
+        self.assertEqual(recover.recover()['versions'], 1)
+        restored = AssetLibrary(destination)
+        for handle in (recover, restored):
+            self.assertEqual(handle.resolve(reference), self.fixture.manifest)
+            self.assertEqual(handle.events('lifecycle'), [event])
+
+    def test_verified_reads_share_access_while_writer_lock_is_held(self):
+        reference = self.register()
+        with closing(sqlite3.connect(self.library.database, timeout=0)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            reader = AssetLibrary(self.library.root)
+            self.assertEqual(reader.resolve(reference), self.fixture.manifest)
+            self.assertEqual(reader.inspect(reference), self.fixture.manifest)
+            self.assertEqual(reader.read_own_file(reference, 'mesh/triangle.obj'), self.fixture.mesh.read_bytes())
+            writer.rollback()
+
+    def test_verified_reads_work_on_read_only_database(self):
+        reference = self.register()
+        os.chmod(self.library.database, 0o400)
+        self.addCleanup(os.chmod, self.library.database, 0o600)
+        self.assertEqual(self.library.resolve(reference), self.fixture.manifest)
+        self.assertEqual(self.library.read_file(reference, 'mesh/triangle.obj'), self.fixture.mesh.read_bytes())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -14,7 +14,11 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-from typing import Protocol
+import sys
+from typing import Iterator, Literal, NoReturn, Protocol, TypeVar, cast
+
+from asset_library_types import (AssetAnnotations, AssetFile, AssetFormat, AssetRef, AssetVersion,
+                                 SceneAssetReference)
 
 from asset_library_contracts import (MAX_FILE_BYTES, MAX_MANIFEST_BYTES,
     MAX_VERSION_BYTES, canonical_bytes, load_manifest, portable_path, validate)
@@ -36,17 +40,21 @@ INDEX_SCHEMA = '''
         document BLOB NOT NULL, PRIMARY KEY(stream,revision));
 '''
 
+_SourcePath = str | os.PathLike[str]
+_SourcePathType = TypeVar("_SourcePathType", bound=_SourcePath)
+
 
 class AssetResolver(Protocol):
-    def resolve(self, reference: dict) -> dict: ...
-    def read_file(self, reference: dict, path: str) -> bytes: ...
+    def resolve(self, reference: AssetRef) -> AssetVersion: ...
+    def read_file(self, reference: AssetRef, path: str) -> bytes: ...
 
 
-def _fail(code, message, path=None):
+def _fail(code: str, message: str, path: str | Path | None = None) -> NoReturn:
     raise RigError('LIBRARY_' + code, message, asset=str(path) if path else None)
 
 
-def _bounded_integer(value, minimum, maximum, *, code, label):
+def _bounded_integer(value: int | float, minimum: int, maximum: int, *,
+                     code: str, label: str) -> int:
     """Normalize a validated numeric copy, preserving original manifest values.
 
     JSON Schema integer includes finite mathematically whole floating values.
@@ -58,7 +66,7 @@ def _bounded_integer(value, minimum, maximum, *, code, label):
     return int(value)
 
 
-def _read_source_bytes(path, limit=MAX_FILE_BYTES):
+def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES) -> bytes:
     """Reject symlink/reparse components, bound allocation, detect changed files."""
     limit = _bounded_integer(limit, 1, MAX_FILE_BYTES, code='LIMIT', label='Source read bound')
     path = Path(path).absolute()
@@ -67,7 +75,7 @@ def _read_source_bytes(path, limit=MAX_FILE_BYTES):
         if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('SYMLINK', 'Source paths cannot contain symlinks or reparse points.', component)
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-    if os.name == 'posix':
+    if sys.platform != 'win32' and os.name == 'posix':
         # Walk using retained directory descriptors so a concurrently replaced
         # ancestor cannot redirect an untrusted source read outside that tree.
         parent_fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
@@ -83,7 +91,7 @@ def _read_source_bytes(path, limit=MAX_FILE_BYTES):
     else:
         fd = os.open(path, flags)
     with os.fdopen(fd, 'rb') as stream:
-        if os.name == 'nt':
+        if sys.platform == 'win32':
             # Check the kernel handle's normalized final location before any
             # bytes are read. This catches a raced junction/ancestor redirect.
             # Canonical long source paths are required on Windows; aliases fail
@@ -119,7 +127,7 @@ def _read_source_bytes(path, limit=MAX_FILE_BYTES):
     return payload
 
 
-def read_source_bytes(path, limit=MAX_FILE_BYTES):
+def read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES) -> bytes:
     """Read exact bounded source bytes or return a structured library diagnostic."""
     try:
         return _read_source_bytes(path, limit)
@@ -128,7 +136,7 @@ def read_source_bytes(path, limit=MAX_FILE_BYTES):
                        asset=str(path)) from exc
 
 
-def detect_format(payload):
+def detect_format(payload: bytes) -> tuple[AssetFormat, str]:
     """Header recognition, not a geometric/semantic format validator."""
     if payload.startswith(b'glTF'): return 'glb', 'model/gltf-binary'
     if payload.startswith(b'\x89PNG\r\n\x1a\n'): return 'png', 'image/png'
@@ -149,12 +157,13 @@ def detect_format(payload):
     return 'binary', 'application/octet-stream'
 
 
-def file_record(source, path, role='source', required=True):
+def file_record(source: _SourcePath, path: str, role: str = 'source',
+                required: bool = True) -> AssetFile:
     portable_path(path)
     payload = read_source_bytes(source, MAX_FILE_BYTES)
     fmt, mime = detect_format(payload)
-    return dict(path=path, role=role, sha256=hashlib.sha256(payload).hexdigest(),
-                bytes=len(payload), format=fmt, mime_type=mime, required=required)
+    return AssetFile(path=path, role=role, sha256=hashlib.sha256(payload).hexdigest(),
+                     bytes=len(payload), format=fmt, mime_type=mime, required=required)
 
 
 class AssetLibrary:
@@ -165,14 +174,14 @@ class AssetLibrary:
     and explicit recovery reconciles an interrupted split commit. Legacy stores
     retain exact bytes until explicit upgrade. The caller owns the private root.
     """
-    def __init__(self, root, *, create=False):
+    def __init__(self, root: _SourcePath, *, create: bool = False) -> None:
         self.root = Path(root).absolute()
         if create:
             self.root.mkdir(mode=0o700, parents=False, exist_ok=False)
         info = self.root.lstat()
         if not stat.S_ISDIR(info.st_mode) or self.root.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('ROOT', 'Library root must be an owned private directory.')
-        if os.name != 'nt' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('ROOT', 'Library root must be owned by this user with mode 0700.')
         self._root_identity = (info.st_dev, info.st_ino)
         self.database = self.root / 'library.sqlite3'
@@ -185,15 +194,17 @@ class AssetLibrary:
             if db.execute('SELECT version FROM settings').fetchall() != [(1,)]:
                 _fail('VERSION', 'Unsupported library storage schema.')
             db.execute('CREATE TABLE IF NOT EXISTS asset_events(stream TEXT NOT NULL, revision INTEGER NOT NULL, document BLOB NOT NULL, PRIMARY KEY(stream,revision))')
-            durable_flag = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='durability'").fetchone()
-            durable_required = bool(durable_flag and db.execute('SELECT canonical FROM durability').fetchone() == (1,))
+            durable_required = self._durable_flag(db)
         from asset_library_storage import Storage
-        self.storage = Storage(self, create=True) if create else (
-            Storage(self) if (self.root / 'records' / 'READY').exists() else None)
+        self.storage: Storage | None
         if create:
+            self.storage = Storage(self, create=True)
             self.storage.ready()
-        elif self.storage:
+        elif (self.root / 'records' / 'READY').exists():
+            self.storage = Storage(self)
             self.storage.validate_ready()
+        else:
+            self.storage = None
         if durable_required and not self.storage:
             _fail('DURABILITY', 'Required canonical records are missing; refusing to downgrade to legacy storage.')
         if create:
@@ -202,17 +213,17 @@ class AssetLibrary:
                 db.execute('INSERT INTO durability VALUES(1)')
 
     @contextmanager
-    def _connect(self, initial=False):
+    def _connect(self, initial: bool = False) -> Iterator[sqlite3.Connection]:
         info = self.root.lstat()
         if ((info.st_dev, info.st_ino) != self._root_identity or not stat.S_ISDIR(info.st_mode) or
             self.root.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400):
             _fail('ROOT', 'Library directory was replaced.')
-        if os.name != 'nt' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('ROOT', 'Library directory no longer has private ownership.')
         info = self.database.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('DATABASE', 'Library database must be a regular unlinked-owned file.')
-        if os.name != 'nt' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('DATABASE', 'Library database must remain private to its owner.')
         # mode=rw prevents accidental recreation of a removed library database.
         uri = self.database.as_uri() + '?mode=rw'
@@ -229,28 +240,58 @@ class AssetLibrary:
         finally:
             db.close()
 
-    def _begin_writer(self, db):
+    def _begin_writer(self, db: sqlite3.Connection) -> None:
         """Acquire the writer lock before observing another handle's migration."""
         db.execute('BEGIN IMMEDIATE')
+        # Migration and ordinary publication use this same SQLite lock.
+        # Loading after acquisition also covers writers that waited while
+        # a migration was in progress.
+        self._refresh_mode(db, writer=True)
+
+    def _begin_reader(self, db: sqlite3.Connection) -> None:
+        """Take a consistent shared snapshot for self-verifying reads.
+
+        Index rows commit only after their canonical records, so verifying a
+        committed row against canonical bytes needs no writer lock; readers
+        neither queue behind each other nor need a writable database. Reads
+        that compare whole histories (annotations, events, status) keep the
+        writer lock so an in-flight publication is not mistaken for a split.
+        """
+        db.execute('BEGIN')
+        self._refresh_mode(db)
+
+    @staticmethod
+    def _durable_flag(db: sqlite3.Connection) -> bool:
         durable_flag = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='durability'").fetchone()
-        required = bool(durable_flag and db.execute('SELECT canonical FROM durability').fetchone() == (1,))
+        return bool(durable_flag and db.execute('SELECT canonical FROM durability').fetchone() == (1,))
+
+    def _refresh_mode(self, db: sqlite3.Connection, *, writer: bool = False) -> None:
+        # A published READY marker makes durable mode required even if the
+        # migration crashed before its SQLite flag committed: a stale legacy
+        # handle must never add index-only history after canonical publication.
+        flagged = self._durable_flag(db)
+        required = flagged or os.path.lexists(self.root / 'records' / 'READY')
         if required and self.storage is None:
             from asset_library_storage import Storage
-            # Migration and ordinary publication use this same SQLite lock.
-            # Loading after acquisition also covers writers that waited while
-            # a migration was in progress.
             storage = Storage(self)
             storage.validate_ready()
             self.storage = storage
+        if writer and required and not flagged and self.storage is not None:
+            # A failed migration may have renamed READY before its directory
+            # was synced. Seal that publication before any further write.
+            self.storage.ready()
 
-    def register(self, manifest, sources, *, expected_identity_refs=None):
+    def register(self, manifest: AssetVersion, sources: dict[str, _SourcePathType], *,
+                 expected_identity_refs: list[AssetRef] | None = None) -> AssetRef:
         """Register all inventoried logical files from explicit source paths.
 
         Files are always re-read and hashed; a supplied manifest never certifies
         its own payload. Missing optional inventoried files also fail this initial
         exact-byte store (optional dependency resolution is a later policy).
+        Supply the identity's observed references to require that exact history
+        at publication. An empty list requires a previously unused identity.
         """
-        manifest = load_manifest(canonical_bytes(manifest))
+        manifest = cast(AssetVersion, load_manifest(canonical_bytes(manifest)))
         if not isinstance(sources, dict):
             _fail('INVENTORY', 'Sources must be an explicit logical-path mapping.')
         if set(sources) != {f['path'] for f in manifest['files']}:
@@ -266,22 +307,23 @@ class AssetLibrary:
                 _fail('FORMAT', 'Payload header does not match the recorded format.', f['path'])
             payloads[f['sha256']] = payload
         identity, version = manifest['identity']['id'], manifest['version']
-        reference = dict(id=identity, version=version, sha256=manifest['manifest_sha256'])
+        reference = AssetRef(id=identity, version=version, sha256=manifest['manifest_sha256'])
+        expected_history: set[tuple[str, str, str]] | None = None
         if expected_identity_refs is not None:
             if not isinstance(expected_identity_refs, list) or len(expected_identity_refs) > MAX_VERSIONS:
                 _fail('REQUEST', 'Expected identity references must be a bounded list.')
-            seen = set()
+            expected_history = set()
             for expected in expected_identity_refs:
                 validate(expected, 'AssetRef')
                 key = (expected['id'], expected['version'], expected['sha256'])
-                if expected['id'] != identity or key in seen:
+                if expected['id'] != identity or key in expected_history:
                     _fail('REQUEST', 'Expected identity references must be unique and match this identity.')
-                seen.add(key)
+                expected_history.add(key)
         with self._connect() as db:
             self._begin_writer(db)
-            if expected_identity_refs is not None:
-                current = set(db.execute('SELECT id,version,sha256 FROM versions WHERE id=?', (identity,)).fetchall())
-                if current != seen:
+            if expected_history is not None:
+                current = set(db.execute('SELECT id,version,sha256 FROM versions WHERE id=?', (identity,)))
+                if current != expected_history:
                     _fail('CONFLICT', 'Identity history changed after lifecycle validation; reload before creating a version.')
             if db.execute('SELECT 1 FROM versions WHERE id=? AND version=?', (identity, version)).fetchone():
                 _fail('IMMUTABLE', 'This asset version already exists; publish a new version.')
@@ -289,8 +331,11 @@ class AssetLibrary:
                 _fail('LIMIT', 'Library version limit exceeded.')
             prior = db.execute('SELECT manifest FROM versions WHERE id=? LIMIT 1', (identity,)).fetchone()
             if prior:
-                old_identity = load_manifest(prior[0])['identity']
-                if any(old_identity[k] != manifest['identity'][k] for k in ('namespace', 'library', 'kind', 'created_at')):
+                old_identity = cast(AssetVersion, load_manifest(prior[0]))['identity']
+                identity_fields: tuple[Literal['namespace', 'library', 'kind', 'created_at'], ...] = (
+                    'namespace', 'library', 'kind', 'created_at',
+                )
+                if any(old_identity[k] != manifest['identity'][k] for k in identity_fields):
                     _fail('IDENTITY', 'Stable identity cannot move namespace/library, change kind or rewrite original creation time.')
             pending = ([x['target'] for x in manifest['dependencies']] +
                        manifest['provenance']['parents'] + manifest['metadata']['style_refs'])
@@ -322,27 +367,30 @@ class AssetLibrary:
                     db.execute('INSERT INTO blobs VALUES(?,?)', (digest, payload))
             db.execute('INSERT INTO versions VALUES(?,?,?,?)',
                        (identity, version, reference['sha256'], canonical_bytes(manifest)))
-            annotations = dict(schema_version=1, asset=reference, revision=0, tags=[], favorite=False, note='')
+            annotations = AssetAnnotations(schema_version=1, asset=reference, revision=0,
+                                           tags=[], favorite=False, note='')
             db.execute('INSERT INTO annotations VALUES(?,?,?,?)',
                        (identity, version, 0, canonical_bytes(annotations)))
             if self.storage:
-                self.storage.check_projection(db)
+                self.storage.check_projection(db, pending=(identity, version))
                 self.storage.append(dict(schema_version=1, kind='version', value=manifest), payloads)
         return reference
 
-    def _lookup(self, db, reference):
+    def _lookup(self, db: sqlite3.Connection, reference: AssetRef) -> AssetVersion:
         validate(reference, 'AssetRef')
         row = db.execute('SELECT sha256,manifest FROM versions WHERE id=? AND version=?',
                          (reference['id'], reference['version'])).fetchone()
         if not row: _fail('MISSING', 'The exact asset version is absent.')
-        manifest = load_manifest(row[1])
+        manifest = cast(AssetVersion, load_manifest(row[1]))
         if row[0] != reference['sha256'] or manifest['manifest_sha256'] != reference['sha256']:
             _fail('HASH', 'Exact version hash does not match the stored manifest.')
         if (manifest['identity']['id'], manifest['version']) != (reference['id'], reference['version']):
             _fail('IDENTITY', 'Stored identity/version is inconsistent.')
+        if self.storage:
+            self.storage.check_version(manifest)
         return manifest
 
-    def _verify_payloads(self, db, manifest):
+    def _verify_payloads(self, db: sqlite3.Connection, manifest: AssetVersion) -> None:
         for f in manifest['files']:
             row = db.execute('SELECT payload FROM blobs WHERE sha256=? AND length(payload)=?', (f['sha256'], f['bytes'])).fetchone()
             if not row or len(row[0]) != f['bytes'] or hashlib.sha256(row[0]).hexdigest() != f['sha256']:
@@ -352,10 +400,10 @@ class AssetLibrary:
                 if payload != row[0]:
                     _fail('CORRUPT', 'Canonical immutable payload differs from its verified index.', f['path'])
 
-    def resolve(self, reference):
+    def resolve(self, reference: AssetRef) -> AssetVersion:
         validate(reference, 'AssetRef')
         with self._connect() as db:
-            self._begin_writer(db)
+            self._begin_reader(db)
             visited, pending = set(), [reference]
             first = None
             while pending:
@@ -370,51 +418,54 @@ class AssetLibrary:
                 pending.extend(x['target'] for x in manifest['dependencies'])
                 pending.extend(manifest['provenance']['parents'])
                 pending.extend(manifest['metadata']['style_refs'])
+            assert first is not None  # The requested reference seeds the traversal.
             return first
 
-    def inspect(self, reference, *, verify_payloads=True):
+    def inspect(self, reference: AssetRef, *, verify_payloads: bool = True) -> AssetVersion:
         """Read this exact version without traversing its dependency graph."""
         if type(verify_payloads) is not bool:
             _fail('REQUEST', 'verify_payloads must be boolean.')
         with self._connect() as db:
-            self._begin_writer(db)
+            self._begin_reader(db)
             manifest = self._lookup(db, reference)
             if verify_payloads:
                 self._verify_payloads(db, manifest)
             return manifest
 
-    def list_references(self, *, limit=MAX_VERSIONS):
-        limit = _bounded_integer(limit, 1, MAX_VERSIONS, code='LIMIT', label='Reference limit')
+    def list_references(self, *, limit: int | float = MAX_VERSIONS) -> list[AssetRef]:
+        count = _bounded_integer(limit, 1, MAX_VERSIONS, code='LIMIT', label='Reference limit')
         with self._connect() as db:
-            rows = db.execute('SELECT id,version,sha256 FROM versions ORDER BY id,version LIMIT ?', (limit,)).fetchall()
-            return [dict(id=row[0], version=row[1], sha256=row[2]) for row in rows]
+            rows = db.execute('SELECT id,version,sha256 FROM versions ORDER BY id,version LIMIT ?', (count,)).fetchall()
+            return [AssetRef(id=identity, version=version, sha256=digest)
+                    for identity, version, digest in rows]
 
-    def read_file(self, reference, path):
+    def read_file(self, reference: AssetRef, path: str) -> bytes:
         portable_path(path)
         manifest = self.resolve(reference)
         f = next((x for x in manifest['files'] if x['path'] == path), None)
         if not f: _fail('MISSING', 'Logical file is not in this exact version.', path)
         with self._connect() as db:
-            self._begin_writer(db)
-            self._verify_payloads(db, manifest)
+            self._begin_reader(db)
+            self._verify_payloads(db, self._lookup(db, reference))
             row = db.execute('SELECT payload FROM blobs WHERE sha256=? AND length(payload)=?', (f['sha256'], f['bytes'])).fetchone()
             if not row or len(row[0]) != f['bytes'] or hashlib.sha256(row[0]).hexdigest() != f['sha256']:
                 _fail('CORRUPT', 'Payload changed during retrieval.', path)
-            return row[0]
+            return cast(bytes, row[0])
 
-    def read_own_file(self, reference, path):
+    def read_own_file(self, reference: AssetRef, path: str) -> bytes:
         """Read verified own bytes; dependency admission stays with the caller."""
         portable_path(path)
         with self._connect() as db:
-            self._begin_writer(db)
+            self._begin_reader(db)
             manifest = self._lookup(db, reference)
             self._verify_payloads(db, manifest)
             file = next((x for x in manifest['files'] if x['path'] == path), None)
             if file is None:
                 _fail('MISSING', 'Logical file is not in this exact version.', path)
-            return db.execute('SELECT payload FROM blobs WHERE sha256=?', (file['sha256'],)).fetchone()[0]
+            row = db.execute('SELECT payload FROM blobs WHERE sha256=?', (file['sha256'],)).fetchone()
+            return cast(bytes, row[0])
 
-    def annotations(self, reference):
+    def annotations(self, reference: AssetRef) -> AssetAnnotations:
         with self._connect() as db:
             # Canonical append precedes SQLite commit. Join the writer lock so
             # active publication cannot look like a crashed split transaction.
@@ -423,7 +474,7 @@ class AssetLibrary:
             row = db.execute('SELECT document FROM annotations WHERE id=? AND version=?',
                              (reference['id'], reference['version'])).fetchone()
             if not row: _fail('CORRUPT', 'Mutable annotation record is absent.')
-            result = validate(decode_json(row[0]), 'AssetAnnotations')
+            result = cast(AssetAnnotations, validate(decode_json(row[0]), 'AssetAnnotations'))
             if result['asset'] != reference: _fail('CORRUPT', 'Annotation identity differs from its asset.')
             if self.storage:
                 _, history, _ = self.storage.records()
@@ -436,36 +487,43 @@ class AssetLibrary:
                     _fail('DURABILITY', 'Annotation index differs from durable history; run recover.')
             return result
 
-    def update_annotations(self, reference, *, expected_revision, tags, favorite, note):
-        expected_revision = _bounded_integer(expected_revision, 0, 2**53-1,
-                                             code='REVISION', label='Expected revision')
-        replacement = dict(schema_version=1, asset=reference, revision=expected_revision + 1,
-                           tags=tags, favorite=favorite, note=note)
+    def update_annotations(self, reference: AssetRef, *, expected_revision: int | float,
+                           tags: list[str], favorite: bool, note: str) -> AssetAnnotations:
+        revision = _bounded_integer(expected_revision, 0, 2**53-1,
+                                    code='REVISION', label='Expected revision')
+        replacement = AssetAnnotations(schema_version=1, asset=reference, revision=revision + 1,
+                                       tags=tags, favorite=favorite, note=note)
         validate(replacement, 'AssetAnnotations')
         with self._connect() as db:
             self._begin_writer(db)
             self._lookup(db, reference)
             count = db.execute('UPDATE annotations SET revision=?,document=? WHERE id=? AND version=? AND revision=?',
                                (replacement['revision'], canonical_bytes(replacement), reference['id'],
-                                reference['version'], expected_revision)).rowcount
+                                reference['version'], revision)).rowcount
             if count != 1: _fail('CONFLICT', 'Annotation revision is stale; reload before editing.')
             if self.storage:
                 # SQL has already advanced this row within the uncommitted
                 # transaction; check the durable history before publication.
-                self.storage.check_annotation_previous(reference, expected_revision)
+                self.storage.check_annotation_previous(reference, revision)
                 self.storage.append(dict(schema_version=1, kind='annotations', value=replacement))
         return replacement
 
     def upgrade_storage(self):
         """Explicitly migrate a legacy SQLite-only library without rewriting bytes."""
         from asset_library_storage import Storage
-        if self.storage:
-            return self.storage_status()
         with self._connect() as db:
             self._begin_writer(db)
             if self.storage:
+                if not self._durable_flag(db):
+                    # READY was published but the flag transaction did not
+                    # commit. Verify both directions, then finish migration.
+                    self.storage.check_projection(db)
+                    db.execute('CREATE TABLE IF NOT EXISTS durability(canonical INTEGER NOT NULL)')
+                    db.execute('DELETE FROM durability')
+                    db.execute('INSERT INTO durability VALUES(1)')
                 return self._storage_status_locked()
-            storage = Storage(self, create=not (self.root / 'records').exists())
+            # resume completes a layout left by an interrupted earlier upgrade.
+            storage = Storage(self, resume=True)
             # Validate all current records before making the durable copy.
             rows = db.execute('SELECT id,version,sha256 FROM versions ORDER BY id,version').fetchall()
             for identity, version, digest in rows:
@@ -515,6 +573,7 @@ class AssetLibrary:
         if not (storage.root / 'READY').is_file():
             _fail('DURABILITY', 'Canonical storage migration did not finish.')
         storage.validate_ready()
+        storage.ready()
         fd, name = tempfile.mkstemp(prefix='.index-recovery-', dir=root)
         os.close(fd)
         temporary = Path(name)
@@ -551,10 +610,10 @@ class AssetLibrary:
             return self._storage_status_locked()
 
     def recover(self):
-        if not self.storage:
-            _fail('DURABILITY', 'Legacy library requires explicit upgrade before canonical recovery.')
         with self._connect() as db:
             self._begin_writer(db)
+            if not self.storage:
+                _fail('DURABILITY', 'Legacy library requires explicit upgrade before canonical recovery.')
             return self.storage.rebuild(db)
 
     def events(self, stream):
@@ -574,8 +633,6 @@ class AssetLibrary:
         from asset_library_storage import validate_stream
         validate_stream(stream)
         expected_revision = _bounded_integer(expected_revision, 0, 65535, code='REVISION', label='Event revision')
-        if not self.storage:
-            _fail('DURABILITY', 'Upgrade legacy storage before appending durable events.')
         if not isinstance(document, dict):
             _fail('REQUEST', 'Event document must be a mapping.')
         payload = canonical_bytes(document)
@@ -584,6 +641,8 @@ class AssetLibrary:
         value = dict(stream=stream, revision=expected_revision + 1, document=decode_json(payload))
         with self._connect() as db:
             self._begin_writer(db)
+            if not self.storage:
+                _fail('DURABILITY', 'Upgrade legacy storage before appending durable events.')
             current = db.execute('SELECT COALESCE(MAX(revision),0) FROM asset_events WHERE stream=?', (stream,)).fetchone()[0]
             if current != expected_revision:
                 _fail('CONFLICT', 'Event revision is stale.')
@@ -595,18 +654,18 @@ class AssetLibrary:
         return value
 
     def analyze_gc(self):
-        if not self.storage:
-            _fail('DURABILITY', 'Legacy library requires explicit upgrade before garbage collection.')
         with self._connect() as db:
             self._begin_writer(db)
-            return self.storage.gc_plan()
+            if not self.storage:
+                _fail('DURABILITY', 'Legacy library requires explicit upgrade before garbage collection.')
+            return self.storage.gc_plan(db)
 
     def apply_gc(self, plan):
-        if not self.storage:
-            _fail('DURABILITY', 'Legacy library requires explicit upgrade before garbage collection.')
         with self._connect() as db:
             self._begin_writer(db)
-            return self.storage.apply_gc(plan)
+            if not self.storage:
+                _fail('DURABILITY', 'Legacy library requires explicit upgrade before garbage collection.')
+            return self.storage.apply_gc(db, plan)
 
     def backup(self, destination):
         """Publish a complete portable private library at a new destination."""
@@ -614,18 +673,18 @@ class AssetLibrary:
         import tempfile
         from atomic_publish import _rename_no_replace
         from asset_library_storage import Storage, _sync_directory
-        if not self.storage:
-            _fail('DURABILITY', 'Upgrade legacy storage before making a canonical backup.')
-        destination = Path(destination).absolute()
-        if destination.exists() or destination.is_symlink():
-            _fail('EXISTS', 'Backup requires a new destination.')
-        parent = destination.parent.resolve(strict=True)
-        destination = parent / destination.name
-        stage = Path(tempfile.mkdtemp(prefix='.' + destination.name + '-backup-', dir=parent))
+        stage = None
         try:
             with self._connect() as db:
                 self._begin_writer(db)
-                manifests, blobs, annotations, snapshot = self.storage.materialize()
+                if not self.storage:
+                    _fail('DURABILITY', 'Upgrade legacy storage before making a canonical backup.')
+                destination = Path(destination).absolute()
+                if destination.exists() or destination.is_symlink():
+                    _fail('EXISTS', 'Backup requires a new destination.')
+                parent = destination.parent.resolve(strict=True)
+                destination = parent / destination.name
+                manifests, blobs, annotations, snapshot = self.storage.materialize(db=db)
                 versions = {(a, v): digest for a, v, digest in db.execute('SELECT id,version,sha256 FROM versions')}
                 if versions != {key: value['manifest_sha256'] for key, value in manifests.items()}:
                     _fail('DURABILITY', 'Recover the split index before backing it up.')
@@ -633,6 +692,7 @@ class AssetLibrary:
                     row = db.execute('SELECT document FROM annotations WHERE id=? AND version=?', key).fetchone()
                     if row is None or decode_json(row[0]) != value:
                         _fail('DURABILITY', 'Recover split annotation history before backing it up.')
+                stage = Path(tempfile.mkdtemp(prefix='.' + destination.name + '-backup-', dir=parent))
                 holder = type('BackupRoot', (), {'root': stage})()
                 storage = Storage(holder, create=True)
                 for digest, payload in blobs.items():
@@ -655,7 +715,7 @@ class AssetLibrary:
             _sync_directory(parent)
             return receipt
         finally:
-            if stage.exists():
+            if stage is not None and stage.exists():
                 shutil.rmtree(stage)
 
     def recover_blob(self, digest, payload, *, expected_bytes):
@@ -682,15 +742,17 @@ class AssetLibrary:
             db.execute('INSERT OR REPLACE INTO blobs VALUES(?,?)', (digest, payload))
         return dict(sha256=digest, bytes=expected_bytes, repaired=True)
 
-    def scene_reference(self, reference, path):
+    def scene_reference(self, reference: AssetRef, path: str) -> SceneAssetReference:
         manifest = self.resolve(reference)
         self.read_file(reference, path)
-        return dict(id=reference['id'], version=reference['version'], path=path,
-                    sha256=next(f['sha256'] for f in manifest['files'] if f['path'] == path),
-                    kind=manifest['identity']['kind'])
+        return SceneAssetReference(
+            id=reference['id'], version=reference['version'], path=path,
+            sha256=next(f['sha256'] for f in manifest['files'] if f['path'] == path),
+            kind=manifest['identity']['kind'],
+        )
 
 
-def legacy_roundtrip(kind, payload):
+def legacy_roundtrip(kind: str, payload: bytes) -> bytes:
     """Validate through native authority and return the *original* source bytes.
 
     This adapter registers preserved native documents; it never upgrades a
