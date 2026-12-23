@@ -7,6 +7,7 @@ complete Scene3D closure and native geometry/rig validation.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 from pathlib import Path
 import shutil
@@ -19,6 +20,7 @@ from asset_library import read_source_bytes
 from asset_library_contracts import MAX_FILE_BYTES
 from atomic_publish import _rename_no_replace
 from rig_errors import decode_json, require, sha256
+from rig_gltf import export_gltf
 from rig_import import load_character_model
 from rig_math import decompose
 from rig_animation import evaluate_animation
@@ -76,6 +78,7 @@ def _copy_native(source, root, actor, budget):
         relative='native/'+actor+'/'+path.relative_to(original).as_posix()
         _copy_file(path,root/relative,budget);paths.append(relative)
     rig=load_rig(root/'native'/actor)
+    _check(rig.manifest['id'] == actor, 'Native rig identity differs from the actor.')
     expected=[actor+'-'+shot for shot in ('investigation','establish','discovery')]
     _check(all(name in rig.clips for name in expected), 'Required native shot clips are absent.')
     clips=[next(c for c in rig.manifest['animations'] if c['id']==name) for name in expected]
@@ -85,6 +88,22 @@ def _copy_native(source, root, actor, budget):
     used={reference['path'] for reference in dependencies}
     dependencies += [_reference(root,path) for path in paths if path not in used]
     return rig,rig_ref,clip_refs,dependencies
+
+
+def _verify_animated_glb(path, rig):
+    imported = load_character_model(path)
+    _check(imported.geometry.vertex_count == rig.geometry.vertex_count > 0 and
+           imported.geometry.triangle_count == rig.geometry.triangle_count > 0,
+           'Animated GLB geometry counts differ from the native rig.')
+    _check(imported.clips.keys() == rig.clips.keys(),
+           'Animated GLB clip names differ from the native rig.')
+    # The manifest sorts clips on save. Restore only their export order, taking
+    # every channel, mesh, skin and source identity from the staged native rig.
+    ordered = replace(rig, clips={name: rig.clips[name] for name in imported.clips})
+    with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
+        expected = export_gltf(ordered, Path(temporary) / path.name)
+    _check(imported.report['source_sha256'] == expected['sha256'],
+           'Animated GLB differs from the native rig export.')
 
 
 def _asset(root, identifier, content_path, source_path, geometry, *, skeleton=None, animations=(), dependencies=()):
@@ -131,9 +150,7 @@ def bind_scene_project(performance_root, destination, key_frames):
             rig,rig_ref,clip_refs,dependencies=_copy_native(source,stage,actor,budget)
             content=actor+'-animated.glb'
             _copy_file(source/content,stage/content,budget)
-            # Independently parse the actual interchange bytes as well as native rig.
-            imported=load_character_model(stage/content)
-            _check(imported.geometry.vertex_count>0 and imported.geometry.triangle_count>0, 'Empty animated GLB.')
+            _verify_animated_glb(stage/content, rig)
             source_path='native/'+actor+'/'+rig.manifest['source']['path']
             reference,bound=_asset(stage,actor,content,source_path,rig.geometry,skeleton=rig_ref,
                                   animations=list(clip_refs.values()),dependencies=dependencies)

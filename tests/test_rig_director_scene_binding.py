@@ -83,6 +83,35 @@ class SceneBindingTests(unittest.TestCase):
             bind_scene_project(source,target,self.frames)
         self.assertFalse(target.exists())
 
+    def test_rejects_another_actors_animated_glb(self):
+        source = self.root / 'swapped'
+        shutil.copytree(self.source, source)
+        shutil.copyfile(source / 'moss-animated.glb', source / 'aster-animated.glb')
+        target = self.root / 'wrong-actor'
+        with self.assertRaisesRegex(ValueError, 'Animated GLB'):
+            bind_scene_project(source, target, self.frames)
+        self.assertFalse(target.exists())
+
+    def test_rejects_inconsistent_exports_with_the_same_clip_names(self):
+        source = self.root / 'inconsistent'
+        shutil.copytree(self.source, source)
+        for change in ('source', 'geometry', 'motion'):
+            with self.subTest(change=change):
+                rig = load_rig(source / 'assets/rig-aster')
+                if change == 'source':
+                    rig.manifest['source']['sha256'] = '0' * 64
+                elif change == 'geometry':
+                    rig.geometry.meshes[0].positions[:, 0] += .1
+                else:
+                    clip = rig.clips['aster-discovery']
+                    track = next(t for t in clip['tracks'] if t['path'] == 'rotation')
+                    track['values'][-1] = [.6, 0., 0., .8]
+                export_gltf(rig, source / 'aster-animated.glb')
+                target = self.root / ('wrong-' + change)
+                with self.assertRaisesRegex(ValueError, 'Animated GLB'):
+                    bind_scene_project(source, target, self.frames)
+                self.assertFalse(target.exists())
+
     def test_rejects_invalid_matrix_and_racing_existing_destination(self):
         target=self.root/'occupied';target.mkdir();(target/'mine').write_text('preserve')
         with self.assertRaises(ValueError):bind_scene_project(self.source,target,self.frames)

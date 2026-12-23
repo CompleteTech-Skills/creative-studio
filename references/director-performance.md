@@ -36,6 +36,13 @@ segments. The Scene3D shot bindings use the segments in their own local time:
 first half of the motion. Frame120 is the terminal boundary and is not a
 rendered frame.
 
+Before publishing the Scene3D project, the binder decodes each actor's animated
+GLB and checks its clip inventory against the staged native rig. It reproduces
+the GLB in the original clip order using the native exporter and compares the
+file hashes. This fixture requires the exact native export, including its rig
+identity, source digest, geometry, skinning and animation channels. Regenerate
+the GLB from the saved rig after editing either asset.
+
 The fixed Blender worker imports actual animated GLBs, preserves native
 armatures and actions, adds the real laboratory and prop meshes, authors the
 prop action, cameras and lights, and saves an editable `.blend`. A separate
