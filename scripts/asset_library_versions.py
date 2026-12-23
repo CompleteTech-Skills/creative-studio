@@ -1,28 +1,34 @@
 """Exact asset version selection and immutable lifecycle records.
 
-The AssetLibrary owns files and persistence. This module owns only the meaning
-of lifecycle events; promotion is a local selection, never a visual, technical,
-licensing or public-distribution approval.
+AssetLibrary owns files and persistence. Lifecycle events record local
+selection. Existing owners retain authority for review, licensing and release.
 """
 from __future__ import annotations
 
 from copy import deepcopy
 import hashlib
 import re
+from os import PathLike
 from typing import Protocol
 
-from asset_library import legacy_roundtrip, read_source_bytes
-from asset_library_contracts import canonical_bytes, seal, validate, ID_PATTERN
+from asset_library import MAX_VERSIONS, legacy_roundtrip, read_source_bytes
+from asset_library_contracts import ID_PATTERN, VERSION_PATTERN, validate
+from asset_library_types import AssetRef, AssetVersion
 from rig_errors import RigError, decode_json, object_hash
 
 MAX_EVENTS = 4096
+MAX_CONSUMERS = 1024
 MAX_BINDINGS = 1024
+_EVENT_FIELDS = {'schema_version', 'operation', 'reference', 'previous', 'reason', 'consumers'}
+_SELECTION_OPERATIONS = ('promote', 'rollback')
 
 
 class LifecycleStore(Protocol):
-    def resolve(self, reference: dict) -> dict: ...
-    def register(self, manifest: dict, sources: dict, *, expected_identity_refs: list[dict] | None = None) -> dict: ...
-    def list_references(self, *, limit: int = 4096) -> list[dict]: ...
+    def resolve(self, reference: AssetRef) -> AssetVersion: ...
+    def inspect(self, reference: AssetRef, *, verify_payloads: bool = True) -> AssetVersion: ...
+    def register(self, manifest: AssetVersion, sources: dict[str, str | PathLike[str]], *,
+                 expected_identity_refs: list[AssetRef] | None = None) -> AssetRef: ...
+    def list_references(self, *, limit: int = MAX_VERSIONS) -> list[AssetRef]: ...
     def append_event(self, stream: str, *, expected_revision: int, document: dict) -> dict: ...
     def events(self, stream: str) -> list[dict]: ...
 
@@ -44,7 +50,8 @@ def revision(value):
 
 
 def semver(value):
-    if not isinstance(value, str) or not re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', value) or len(value) > 32:
+    if (not isinstance(value, str) or len(value) > 32
+            or not re.fullmatch(VERSION_PATTERN, value)):
         fail('SEMVER', 'Expected an exact major.minor.patch version.')
     return tuple(map(int, value.split('.')))
 
@@ -60,8 +67,9 @@ def _payload(manifest):
 
 
 def compare_manifests(previous, candidate):
-    """Compare exact content and actual declared interfaces, not version labels."""
-    validate(previous, 'AssetVersion'); validate(candidate, 'AssetVersion')
+    """Compare exact inventories and declared compatibility for one identity."""
+    validate(previous, 'AssetVersion')
+    validate(candidate, 'AssetVersion')
     if previous['identity'] != candidate['identity']:
         fail('IDENTITY', 'New versions must preserve the complete stable identity.')
     left, right = _payload(previous), _payload(candidate)
@@ -75,16 +83,18 @@ def compare_manifests(previous, candidate):
             breaking.append(key)
         elif set(difference['before']) - set(difference['after']):
             breaking.append(key)
-    required_paths = {item['path'] for item in candidate['files'] if item['required']}
-    if any(item['required'] and item['path'] not in required_paths for item in previous['files']):
+    if any(file['required'] and (file['path'] not in right or not right[file['path']][3])
+           for file in previous['files']):
         breaking.append('required-file-removal')
     required = 'major' if breaking else 'minor' if compatibility else 'patch'
     before, after = semver(previous['version']), semver(candidate['version'])
-    actual = ('major' if after[0] > before[0] else 'minor' if after[:1] == before[:1] and after[1] > before[1]
-              else 'patch' if after[:2] == before[:2] and after[2] > before[2] else None)
+    bumps = ('major', 'minor', 'patch')
+    actual = next((bump for bump, old, new in zip(bumps, before, after) if old != new), None)
+    if after < before:
+        actual = None
     return dict(files=changed, compatibility=compatibility, breaking=sorted(breaking),
                 minimum_bump=required, actual_bump=actual,
-                allowed=actual is not None and {'patch': 0, 'minor': 1, 'major': 2}[actual] >= {'patch': 0, 'minor': 1, 'major': 2}[required])
+                allowed=actual is not None and bumps.index(actual) <= bumps.index(required))
 
 
 def consumer_compatibility(manifest, consumers):
@@ -93,7 +103,7 @@ def consumer_compatibility(manifest, consumers):
     Signatures come from native inspectors. Empty declarations cannot satisfy a
     required signature. This admission does not independently inspect geometry.
     """
-    if not isinstance(consumers, list) or len(consumers) > MAX_BINDINGS:
+    if not isinstance(consumers, list) or len(consumers) > MAX_CONSUMERS:
         fail('CONSUMER', 'Consumers must be a bounded list.')
     validate(manifest, 'AssetVersion')
     results = []
@@ -102,7 +112,8 @@ def consumer_compatibility(manifest, consumers):
         if not isinstance(item, dict) or set(item) != {'id', 'requirements'}:
             fail('CONSUMER', 'Consumer needs only id and explicit requirements.')
         name = identifier(item['id'])
-        if name in names: fail('CONSUMER', 'Duplicate consumer identity.')
+        if name in names:
+            fail('CONSUMER', 'Duplicate consumer identity.')
         names.add(name)
         requirements = item['requirements']
         if not isinstance(requirements, dict) or set(requirements) - set(manifest['compatibility']):
@@ -118,7 +129,8 @@ def consumer_compatibility(manifest, consumers):
                 if type(required) is not type(actual) and not (type(required) in (int, float) and type(actual) in (int, float)):
                     fail('CONSUMER', 'Required scalar has the wrong type.')
                 okay = required == actual
-            if not okay: mismatches.append(key)
+            if not okay:
+                mismatches.append(key)
         results.append(dict(id=name, compatible=not mismatches, mismatches=mismatches))
     return results
 
@@ -135,6 +147,27 @@ def _event_stream(store, stream):
     return events
 
 
+def _validate_consumer_evidence(consumers, operation):
+    if (not isinstance(consumers, list) or len(consumers) > MAX_CONSUMERS
+            or (operation == 'deprecate' and consumers)):
+        fail('HISTORY', 'Invalid consumer evidence.')
+    names = set()
+    for item in consumers:
+        if (not isinstance(item, dict) or set(item) != {'id', 'compatible', 'mismatches'}
+                or item['compatible'] is not True or item['mismatches'] != []):
+            fail('HISTORY', 'Invalid consumer evidence.')
+        name = identifier(item['id'])
+        if name in names:
+            fail('HISTORY', 'Duplicate consumer evidence.')
+        names.add(name)
+
+
+def _rollback_target(state):
+    return next((item['previous'] for item in reversed(state['history'])
+                 if item['operation'] in _SELECTION_OPERATIONS and item['previous'] is not None
+                 and item['previous'] != state['promoted'] and item['previous'] not in state['deprecated']), None)
+
+
 class AssetVersions:
     def __init__(self, library: LifecycleStore):
         self.library = library
@@ -143,39 +176,48 @@ class AssetVersions:
         return 'asset-version.' + hashlib.sha256(identifier(asset_id).encode('utf-8')).hexdigest()
 
     def state(self, asset_id):
+        """Replay this asset's selection and retirement decisions."""
         asset_id = identifier(asset_id)
         events = _event_stream(self.library, self._stream(asset_id))
-        if not isinstance(events, list) or len(events) > MAX_EVENTS:
-            fail('HISTORY', 'Lifecycle history exceeds its bound.')
         result = dict(revision=0, promoted=None, deprecated=[], history=[])
+        checked_references = set()
         for item in events:
-            if not isinstance(item, dict) or set(item) != {'stream', 'revision', 'document'}:
-                fail('HISTORY', 'Malformed lifecycle event envelope.')
-            if item['stream'] != self._stream(asset_id) or item['revision'] != result['revision'] + 1:
-                fail('HISTORY', 'Lifecycle revisions must be contiguous.')
             document = item['document']
-            if not isinstance(document, dict) or set(document) != {'schema_version', 'operation', 'reference', 'previous', 'reason', 'consumers'} or document['schema_version'] != 1:
+            if (not isinstance(document, dict) or set(document) != _EVENT_FIELDS
+                    or type(document['schema_version']) is not int or document['schema_version'] != 1):
                 fail('HISTORY', 'Unknown lifecycle event fields/version.')
             reference = exact(document['reference'])
-            if reference['id'] != asset_id or document['operation'] not in ('promote', 'rollback', 'deprecate'):
+            operation = document['operation']
+            if reference['id'] != asset_id or operation not in (*_SELECTION_OPERATIONS, 'deprecate'):
                 fail('HISTORY', 'Lifecycle event has an invalid identity or operation.')
             if document['previous'] != result['promoted']:
                 fail('HISTORY', 'Lifecycle event has a stale previous selection.')
             _reason(document['reason'])
-            if not isinstance(document['consumers'], list): fail('HISTORY', 'Invalid consumer evidence.')
-            if document['operation'] == 'deprecate':
+            _validate_consumer_evidence(document['consumers'], operation)
+            key = (reference['version'], reference['sha256'])
+            if key not in checked_references:
+                self.library.inspect(reference, verify_payloads=False)
+                checked_references.add(key)
+            if operation == 'rollback' and reference != _rollback_target(result):
+                fail('HISTORY', 'Rollback must restore a retained previous selection.')
+            if operation == 'deprecate':
                 if reference == result['promoted'] or reference in result['deprecated']:
                     fail('HISTORY', 'Invalid deprecation of current/already deprecated version.')
                 result['deprecated'].append(reference)
             else:
-                if reference in result['deprecated']: fail('HISTORY', 'Deprecated versions cannot be selected.')
+                if reference in result['deprecated']:
+                    fail('HISTORY', 'Deprecated versions cannot be selected.')
                 result['promoted'] = reference
-            result['revision'] = item['revision']; result['history'].append(deepcopy(document))
+            result['revision'] = item['revision']
+            result['history'].append(deepcopy(document))
         return result
 
     def history(self, asset_id):
-        references = self.library.list_references(limit=4096)
-        return sorted((exact(ref) for ref in references if ref['id'] == identifier(asset_id)), key=lambda ref: semver(ref['version']))
+        """List registered exact references in numeric semantic-version order."""
+        asset_id = identifier(asset_id)
+        references = self.library.list_references()
+        matching = (exact(ref) for ref in references if ref['id'] == asset_id)
+        return sorted(matching, key=lambda ref: semver(ref['version']))
 
     def compare(self, previous, candidate):
         return compare_manifests(self.library.resolve(exact(previous)), self.library.resolve(exact(candidate)))
@@ -202,10 +244,14 @@ class AssetVersions:
         return self.library.register(deepcopy(manifest), sources, expected_identity_refs=known)
 
     def promotion_plan(self, reference, *, consumers=None):
-        reference = exact(reference); candidate = self.library.resolve(reference)
+        """Inspect an exact candidate and report the revision used for selection."""
+        reference = exact(reference)
+        candidate = self.library.resolve(reference)
         state = self.state(reference['id'])
-        if reference in state['deprecated']: fail('DEPRECATED', 'Deprecated versions cannot be promoted.')
-        comparison = self.compare(state['promoted'], reference) if state['promoted'] else None
+        if reference in state['deprecated']:
+            fail('DEPRECATED', 'Deprecated versions cannot be promoted.')
+        comparison = (compare_manifests(self.library.resolve(state['promoted']), candidate)
+                      if state['promoted'] else None)
         checked = consumer_compatibility(candidate, [] if consumers is None else consumers)
         return dict(reference=reference, previous=state['promoted'], expected_revision=state['revision'],
                     comparison=comparison, consumers=checked,
@@ -216,63 +262,82 @@ class AssetVersions:
 
     def promote(self, reference, *, expected_revision, consumers=None, reason='Selected verified local version'):
         plan = self.promotion_plan(reference, consumers=consumers)
-        if revision(expected_revision) != plan['expected_revision']: fail('CONFLICT', 'Reload stale lifecycle state before promotion.')
-        if not plan['compatible']: fail('COMPATIBILITY', 'Candidate does not satisfy consumer requirements.')
+        if revision(expected_revision) != plan['expected_revision']:
+            fail('CONFLICT', 'Reload stale lifecycle state before promotion.')
+        if not plan['compatible']:
+            fail('COMPATIBILITY', 'Candidate does not satisfy consumer requirements.')
         return self._append(plan, 'promote', reason)
 
     def rollback(self, asset_id, *, expected_revision, consumers=None, reason='Restore previous exact selection'):
         state = self.state(asset_id)
-        if revision(expected_revision) != state['revision']: fail('CONFLICT', 'Reload stale lifecycle state before rollback.')
-        prior = next((item['previous'] for item in reversed(state['history'])
-                      if item['operation'] in ('promote', 'rollback') and item['previous'] is not None
-                      and item['previous'] != state['promoted'] and item['previous'] not in state['deprecated']), None)
-        if prior is None: fail('ROLLBACK', 'No retained previous selected version is available.')
+        if revision(expected_revision) != state['revision']:
+            fail('CONFLICT', 'Reload stale lifecycle state before rollback.')
+        prior = _rollback_target(state)
+        if prior is None:
+            fail('ROLLBACK', 'No retained previous selected version is available.')
         plan = self.promotion_plan(prior, consumers=consumers)
         if plan['expected_revision'] != expected_revision:
             fail('CONFLICT', 'Lifecycle changed while preparing rollback.')
-        if not plan['compatible']: fail('COMPATIBILITY', 'Previous version no longer satisfies consumer requirements.')
+        if not plan['compatible']:
+            fail('COMPATIBILITY', 'Previous version no longer satisfies consumer requirements.')
         return self._append(plan, 'rollback', reason)
 
     def deprecate(self, reference, *, expected_revision, reason):
-        reference = exact(reference); self.library.resolve(reference)
+        reference = exact(reference)
+        self.library.resolve(reference)
         state = self.state(reference['id'])
-        if revision(expected_revision) != state['revision']: fail('CONFLICT', 'Reload stale lifecycle state before deprecation.')
+        if revision(expected_revision) != state['revision']:
+            fail('CONFLICT', 'Reload stale lifecycle state before deprecation.')
         if state['promoted'] == reference or reference in state['deprecated']:
             fail('DEPRECATED', 'Select a replacement before deprecating the current version.')
-        return self._append(dict(reference=reference, previous=state['promoted'], expected_revision=expected_revision, consumers=[]), 'deprecate', reason)
+        plan = dict(reference=reference, previous=state['promoted'],
+                    expected_revision=expected_revision, consumers=[])
+        return self._append(plan, 'deprecate', reason)
 
     def _append(self, plan, operation, reason):
         _reason(reason)
         if plan['expected_revision'] >= MAX_EVENTS:
             fail('LIMIT', 'Lifecycle history has reached its event budget.')
-        return self.library.append_event(self._stream(plan['reference']['id']),
-            expected_revision=plan['expected_revision'], document=dict(schema_version=1,
-                operation=operation, reference=plan['reference'], previous=plan['previous'], reason=reason,
-                consumers=plan['consumers']))
+        document = dict(schema_version=1, operation=operation, reference=plan['reference'],
+                        previous=plan['previous'], reason=reason, consumers=plan['consumers'])
+        return self.library.append_event(
+            self._stream(plan['reference']['id']),
+            expected_revision=plan['expected_revision'], document=document,
+        )
+
 
     def collections(self, reference):
-        reference = exact(reference); self.library.resolve(reference)
+        """Replay revision-checked collections for one verified exact version."""
+        reference = exact(reference)
+        self.library.resolve(reference)
         stream = 'asset-collections.' + reference['sha256']
-        events = _event_stream(self.library, stream)
         current = dict(revision=0, collections=[])
-        for item in events:
-            doc = item['document']
-            if item['stream'] != stream or item['revision'] != current['revision'] + 1 or not isinstance(doc, dict) or set(doc) != {'schema_version', 'reference', 'collections'} or doc['schema_version'] != 1 or doc['reference'] != reference:
+        for item in _event_stream(self.library, stream):
+            document = item['document']
+            if (not isinstance(document, dict)
+                    or set(document) != {'schema_version', 'reference', 'collections'}
+                    or type(document['schema_version']) is not int or document['schema_version'] != 1
+                    or document['reference'] != reference):
                 fail('HISTORY', 'Invalid collection history.')
-            current = dict(revision=item['revision'], collections=_collections(doc['collections']))
+            current = dict(revision=item['revision'], collections=_collections(document['collections']))
         return current
 
     def set_collections(self, reference, *, expected_revision, collections):
-        reference = exact(reference); self.library.resolve(reference)
+        reference = exact(reference)
         state = self.collections(reference)
-        if revision(expected_revision) != state['revision']: fail('CONFLICT', 'Reload stale collection metadata.')
-        if state['revision'] >= MAX_EVENTS: fail('LIMIT', 'Collection history has reached its event budget.')
-        return self.library.append_event('asset-collections.' + reference['sha256'], expected_revision=expected_revision,
-            document=dict(schema_version=1, reference=reference, collections=_collections(collections)))
+        if revision(expected_revision) != state['revision']:
+            fail('CONFLICT', 'Reload stale collection metadata.')
+        if state['revision'] >= MAX_EVENTS:
+            fail('LIMIT', 'Collection history has reached its event budget.')
+        return self.library.append_event(
+            'asset-collections.' + reference['sha256'], expected_revision=expected_revision,
+            document=dict(schema_version=1, reference=reference, collections=_collections(collections)),
+        )
 
 
 def _collections(value):
-    if not isinstance(value, list) or len(value) > 128 or any(not isinstance(item, str) for item in value) or len(set(value)) != len(value):
+    if (not isinstance(value, list) or len(value) > 128
+            or any(not isinstance(item, str) for item in value) or len(set(value)) != len(value)):
         fail('COLLECTION', 'Collections must be a unique bounded list.')
     return sorted(identifier(item) for item in value)
 
