@@ -264,6 +264,7 @@ Restoration requires a new destination and rejects destination symlinks, includi
 | `RIG_BIND_SHAPE`, unsupported extension, shear/reflection | Decode/apply the source transforms in an editor; preserve the original source alongside the derived input |
 | `RIG_MISSING_SKIN`, `RIG_WEIGHT_*` | Bind every mesh, correct references/weights, and regenerate only affected evidence |
 | `RIG_IK_*`, unreachable/residual report | Correct the chain/pole/limits or move the target inside the actual reachable workspace |
+| `RIG_IK_SCALE` | A non-uniform scale on the chain or its ancestors does not allow the requested pose. Use uniform scale there, or a target that keeps the bend clear of the stretched axis |
 | `RIG_REVIEW_UNCERTAINTY` | Resolve the recorded uncertainty through explicit anatomical corrections |
 | `RIG_LIMIT_*`, `RIG_RENDER_BUDGET` | Reduce mesh size, key count, frame dimensions or selected scope |
 | `RIG_BUSY`, `RIG_API_BUSY` | Let the current writer finish; use status/resume instead of starting duplicates |

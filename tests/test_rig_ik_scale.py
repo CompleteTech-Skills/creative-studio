@@ -67,6 +67,28 @@ class RigIkScaleTests(unittest.TestCase):
         pose = scaled_pose(skeleton, dict(b1=[1., 2., 1.]))
         self.assert_scale_error(skeleton, pose, ik_chain(5, 'fabrik'), [2., 2., 0.])
 
+    def test_fabrik_continues_past_an_unfinished_pass(self):
+        # The first pass aims b3 where the scale of b2 changes its length. Later
+        # passes find joint positions that keep every segment length.
+        skeleton = chain_skeleton(5)
+        target = [1., 2., 0.]
+        result = solve_ik(skeleton, scaled_pose(skeleton, dict(b2=[1., 1., 2.])), ik_chain(5, 'fabrik'), target)
+        self.assertTrue(result.converged, result.report())
+        self.assertGreater(result.iterations, 1)
+        world = evaluate_fk(skeleton, result.pose)
+        points = np.array([world[f'b{i}'][:3, 3] for i in range(5)])
+        np.testing.assert_allclose(points[-1], target, atol=1e-5)
+        np.testing.assert_allclose(np.linalg.norm(np.diff(points, axis=0), axis=1), np.ones(4), atol=1e-5)
+
+    def test_rounded_uniform_scale_within_tolerance_converges(self):
+        # Imported single-precision scales are rarely exactly uniform.
+        skeleton = chain_skeleton(4)
+        pose = scaled_pose(skeleton, dict(b1=[1., 1.0000001, 1.]))
+        declaration = dict(ik_chain(4, 'fabrik'), tolerance=1e-7)
+        result = solve_ik(skeleton, pose, declaration, [1., 2., 0.])
+        self.assertTrue(result.converged, result.report())
+        self.assertLessEqual(result.residual_m, 1e-7)
+
     def test_scale_that_does_not_reach_a_solved_segment_is_solved(self):
         # The last solved bone only scales the endpoint offset, and the
         # endpoint scales nothing in the chain. Neither length depends on pose.
