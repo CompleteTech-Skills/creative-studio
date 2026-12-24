@@ -1,0 +1,58 @@
+"""The skill entry point stays loadable, consistently named and fully linked."""
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+# The strictest supported harness refuses a larger entry point at small context sizes.
+MAX_ENTRY_POINT_CHARS = 15_000
+SPLIT_GUIDES = ('3d-foundations.md', 'cast-production.md', 'rig-workflow.md',
+                'state-selection.md', 'style-selection.md')
+LINK = re.compile(r'\]\(([^)\s]+)\)')
+
+
+def read(relative):
+    return (ROOT / relative).read_text(encoding='utf-8')
+
+
+def local_links(text):
+    targets = (target.split('#', 1)[0] for target in LINK.findall(text) if '://' not in target)
+    return [target for target in targets if target]
+
+
+class SkillManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.skill = read('SKILL.md')
+        self.name = re.search(r'(?m)^name: (\S+)$', self.skill).group(1)
+
+    def test_entry_point_fits_the_smallest_read_budget(self):
+        # Count UTF-16 units, as the harness does; these documents contain no CJK text.
+        size = len(self.skill.encode('utf-16-le')) // 2
+        self.assertLessEqual(size, MAX_ENTRY_POINT_CHARS,
+                             'move detail from SKILL.md into references/')
+
+    def test_name_matches_the_documented_installation_and_invocation(self):
+        readme = read('README.md')
+        installed = re.findall(r'git clone \S+ "[^"]*/skills/([^"/]+)"', readme)
+        self.assertEqual(installed, [self.name])
+        invoked = set(re.findall(r'Use \$([a-z0-9-]+)', readme + read('agents/openai.yaml')))
+        self.assertEqual(invoked, {self.name})
+        self.assertIn(f'`{self.name}`', read('CONTRIBUTING.md'))
+
+    def test_split_guides_are_linked_directly_from_the_entry_point(self):
+        links = local_links(self.skill)
+        for guide in SPLIT_GUIDES:
+            with self.subTest(guide=guide):
+                self.assertIn('references/' + guide, links)
+
+    def test_local_links_resolve(self):
+        for document in ('SKILL.md', *('references/' + guide for guide in SPLIT_GUIDES)):
+            links = local_links(read(document))
+            self.assertTrue(links, document)
+            for target in links:
+                with self.subTest(document=document, target=target):
+                    self.assertTrue((ROOT / document).parent.joinpath(target).is_file())
+
+
+if __name__ == '__main__':
+    unittest.main()
