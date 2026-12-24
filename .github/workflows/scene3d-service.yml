@@ -15,7 +15,7 @@ defaults:
 jobs:
   native-acceptance:
     # Playwright 1.55 supports Ubuntu 24.04, not the new ubuntu-latest image.
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, cs-linux]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
