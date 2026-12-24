@@ -153,6 +153,8 @@ Animation clips contain real translation/rotation/scale/morph channels, ordered 
 
 The Python API supports masked pose layers, additive rest-relative deltas, morph mixing and aligned crossfades. Embedded root motion can accumulate between loops. World-space foot/paw contacts re-solve IK through stance intervals; contact and release events remain in the native clip. An exported GLB contains the resulting baked motion, not live contact solvers.
 
+For four- and six-legged rigs, [procedural gaits](rig-procedural-gait.md) build walk, trot and tripod clips along a ground path, over flat or uneven terrain.
+
 ```bash
 python scripts/rig.py retarget --source output/source-character --run-dir output/target-character --clip walk
 python scripts/rig.py render --run-dir output/target-character --clip walk-retargeted --time 0.7 --destination output/retarget.png
