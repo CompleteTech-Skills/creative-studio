@@ -153,7 +153,8 @@ def _exr(data, limits):
     import zlib
     np = _np()
     require(len(data) >= 8 and data[:4] == b'v/1\x01', 'TEXTURE_EXR', 'Invalid EXR signature.')
-    require(struct.unpack_from('<I', data, 4)[0] == 2, 'TEXTURE_EXR', 'Only single-part scanline EXR version 2 is supported.')
+    # 0x400 only announces names longer than 31 bytes, which Cycles metadata uses.
+    require(struct.unpack_from('<I', data, 4)[0] & ~0x400 == 2, 'TEXTURE_EXR', 'Only single-part scanline EXR version 2 is supported.')
     cursor = 8
     def string():
         nonlocal cursor
