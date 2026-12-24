@@ -33,8 +33,16 @@ def error_code(test,expected,operation):
     return raised.exception
 
 
+def isolate_slot(add_cleanup):
+    # Parallel test workers must not contend for the user's one global slot.
+    directory=tempfile.TemporaryDirectory(prefix='hatch-physics-slot-');add_cleanup(directory.cleanup)
+    environment=patch.dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=directory.name)
+    environment.start();add_cleanup(environment.stop)
+
+
 class PhysicsBackendAdmissionTests(unittest.TestCase):
     def setUp(self):
+        isolate_slot(self.addCleanup)
         self.world,self.payloads=build_inputs()
         self.backend=physics.BlenderBackend('/not/an/installed/blender')
         self.temp=tempfile.TemporaryDirectory(prefix='hatch-physics-tests-')
@@ -162,15 +170,50 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
             bad=dict(self.payloads);bad['project.json']=b'{}'
             error_code(self,'PHYSICS_SOURCE_INVALID',lambda:self.backend.prepare(self.world,bad))
 
-    def test_process_output_budget_and_global_os_worker_lock(self):
+    def test_process_output_budget_and_shared_os_worker_lock(self):
         error_code(self,'PHYSICS_RESOURCE_LIMIT',lambda:physics._run_process(
             [sys.executable,'-I','-c','import sys,time;sys.stdout.write("x"*2000000);sys.stdout.flush();time.sleep(1)'],self.root,
             timeout=5,memory_bytes=1024**3,output_bytes=65536,label='output'))
-        with physics._slot():
+        shared=self.root/'shared-slot'
+        with physics._slot(shared):
             error_code(self,'PHYSICS_BUSY',lambda:physics._run_process(
                 [sys.executable,'-I','-c','raise RuntimeError("must not launch")'],self.root,
-                timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='locked'))
+                timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='locked',slot_root=shared))
+            # A different root is a different slot; release makes this one free.
+            physics._run_process([sys.executable,'-I','-c','pass'],self.root,
+                timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='separate')
         self.assertFalse((self.root/'locked-stdout.log').exists())
+        with physics._slot(shared):pass
+
+    def test_default_slot_stays_shared_and_isolation_is_opt_in(self):
+        with patch.object(physics.tempfile,'gettempdir',return_value=str(self.root)):
+            with patch.dict(os.environ):
+                del os.environ['HATCH_PHYSICS_SLOT_ROOT']
+                with physics._slot():
+                    owner=str(os.getuid() if hasattr(os,'getuid') else os.getpid())
+                    self.assertTrue((self.root/('hatch-physics-workers-'+owner)).is_dir())
+                    error_code(self,'PHYSICS_BUSY',physics._slot().__enter__)
+                    # An empty override is no override, never a second slot.
+                    os.environ['HATCH_PHYSICS_SLOT_ROOT']=''
+                    error_code(self,'PHYSICS_BUSY',physics._slot().__enter__)
+                    os.environ['HATCH_PHYSICS_SLOT_ROOT']=str(self.root/'isolated')
+                    with physics._slot():
+                        error_code(self,'PHYSICS_BUSY',physics._slot().__enter__)
+
+    def test_unsafe_slot_roots_are_rejected_before_launch(self):
+        private=self.root/'private';private.mkdir(mode=0o700)
+        (self.root/'link').symlink_to(private,target_is_directory=True)
+        (self.root/'file').write_bytes(b'')
+        shared=self.root/'group-readable';shared.mkdir();shared.chmod(0o750)
+        for value in ('relative-slot',self.root/'missing'/'slot',private/'..'/'slot',
+                      self.root/'link',self.root/'file',shared):
+            with self.subTest(value=Path(value).name):
+                error_code(self,'PHYSICS_LOCK',physics._slot(value).__enter__)
+                with patch.dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=str(value)):
+                    error_code(self,'PHYSICS_LOCK',lambda:physics._run_process(
+                        [sys.executable,'-I','-c','raise RuntimeError("must not launch")'],self.root,
+                        timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='unsafe'))
+        self.assertFalse((self.root/'unsafe-stdout.log').exists())
 
     def test_fast_exit_worker_output_and_each_log_cap_are_enforced(self):
         sleep = time.sleep
@@ -305,6 +348,7 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        isolate_slot(cls.addClassCleanup)
         cls.directory=tempfile.TemporaryDirectory(prefix='hatch-physics-real-')
         cls.root=Path(cls.directory.name)
         cls.backend=cls.backend_class()
