@@ -790,7 +790,7 @@ class CapabilityTest(unittest.TestCase):
         owner,native=self.policy_owner('geometry-inspection')
         request=self.request('geometry-inspection');request['checks'][0]['inputs']=[native]
         def change(result):(self.root/'project.json').write_bytes(b'{"changed":true}')
-        owner.execute=lambda check:(change({}) or dict(outcome='executed',evidence=[],measurements={},verified_fields=[],limitations=[]))
+        owner.execute=lambda check:(change({}) or dict(outcome='executed',evidence=[self.project],measurements={},verified_fields=[],limitations=[]))
         # Simulate a platform reporting an unchanged metadata fingerprint. Final
         # hash verification must still catch the changed canonical project bytes.
         with patch.object(module.ReferencePass,'_fingerprint',return_value=(1,2,3,4,5)):
