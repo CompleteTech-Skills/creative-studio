@@ -108,6 +108,116 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         self.assertEqual(value['materials'][0]['collision_margin'],0)
         error_code(self,'PHYSICS_MARGIN_UNSUPPORTED',lambda:self.backend.validate_scene(value))
 
+    def body(self,identifier,template,shape,position,mass):
+        value=deepcopy(template);value.update(id=identifier)
+        value['transform']['translation']=position
+        value['colliders'][0].update(id=identifier+'-collider',shape=shape)
+        value['mass']['kilograms']=mass
+        if mass:
+            moments=physics._primitive_inertia(value)
+            value['mass']['inertia']=[[moments[i] if i==j else 0 for j in range(3)] for i in range(3)]
+        return value
+
+    def drop(self,radius,thickness,height,*,substeps=1,mass=1):
+        world=deepcopy(self.world);ball,floor=world['bodies'];world['solver']['substeps']=substeps
+        world['bodies']=[self.body('ball',ball,dict(type='sphere',radius=radius),[0,height,0],mass),
+                         self.body('floor',floor,dict(type='box',size=[10,thickness,10]),[0,-thickness/2,0],0)]
+        return world
+
+    def stack(self,light,heavy):
+        world=deepcopy(self.world);ball,floor=world['bodies']
+        world['bodies']=[self.body('light',ball,dict(type='box',size=[.2]*3),[0,.1,0],light),
+                         self.body('heavy',ball,dict(type='box',size=[.5]*3),[0,1.45,0],heavy),
+                         self.body('floor',floor,dict(type='box',size=[10,1,10]),[0,-.5,0],0)]
+        return world
+
+    def test_dynamic_mass_ratio_is_bounded_on_both_backends(self):
+        for backend in (self.backend,physics.PyBulletBackend('/missing')):
+            for light,heavy,admitted in [(1,10,True),(10,1,True),(.1,2,True),(1,20.1,False),(100,1,False),(1,100,False),(1,1000,False),(.001,1e6,False)]:
+                with self.subTest(backend=backend.backend_id,light=light,heavy=heavy):
+                    world=self.stack(light,heavy);world['solver']['backend']=backend.backend_id
+                    if admitted:backend.validate_scene(world)
+                    else:error_code(self,'PHYSICS_MASS_UNSUPPORTED',lambda:backend.validate_scene(world))
+        # Only dynamic masses are compared: a static or single body has no ratio.
+        self.backend.validate_scene(self.drop(.5,.2,3,mass=1e6))
+
+    def test_step_that_can_cross_thin_colliders_is_refused_until_substeps_resolve_it(self):
+        for backend in (self.backend,physics.PyBulletBackend('/missing')):
+            with self.subTest(backend=backend.backend_id):
+                world=self.drop(.001,.002,2,mass=.001);world['solver']['backend']=backend.backend_id
+                error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(world))
+                self.assertIn('at least 10 substeps',str(error))
+                world['solver']['substeps']=10
+                backend.validate_scene(world)
+        coarse=self.drop(.001,.002,2,mass=.001);coarse['solver']['fixed_step']=dict(numerator=1,denominator=24)
+        error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(coarse))
+
+    def test_step_travel_uses_real_drop_and_combined_thickness(self):
+        # Resting, thick-floor and large-body worlds stay admitted at 240 Hz.
+        for radius,thickness,height in [(.001,.002,.001),(.001,.2,2),(.05,.002,2),(.5,.002,100)]:
+            with self.subTest(radius=radius,thickness=thickness,height=height):
+                self.backend.validate_scene(self.drop(radius,thickness,height))
+        # A long simulation at rest gains no speed; weightless bodies have none.
+        still=self.drop(.01,.01,.01);still['frame_range']['end']=1024
+        self.backend.validate_scene(still)
+        weightless=self.drop(.001,.002,2);weightless['gravity']=[0,0,0]
+        self.backend.validate_scene(weightless)
+        # The drop is measured along gravity against the collider's turned box.
+        sideways=self.drop(.001,.002,0);sideways['gravity']=[-9.81,0,0]
+        sideways['bodies'][0]['transform']['translation']=[2,0,0]
+        sideways['bodies'][1]['transform']=dict(translation=[-.001,0,0],rotation=[0,0,2**-.5,2**-.5])
+        error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(sideways))
+        self.assertIn('at least 10 substeps',str(error))
+        # Two thin dynamic bodies are checked against each other, not only floors.
+        pair=self.drop(.001,1,2);template=pair['bodies'][0]
+        pair['bodies'].insert(1,self.body('plate',template,dict(type='box',size=[1,.002,1]),[0,.001,0],1))
+        error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(pair))
+        self.assertIn('against plate',str(error))
+        # Neither a short clip nor a long rest is charged for speed it cannot reach.
+        short=self.drop(.01,.01,100);short['frame_range']['end']=2
+        self.backend.validate_scene(short)
+        rest=self.drop(.01,.01,.01);rest['frame_range']['end']=1024
+        rest['bodies'].insert(1,self.body('second',rest['bodies'][0],dict(type='sphere',radius=.01),[0,.03,0],1))
+        self.backend.validate_scene(rest)
+        # Reach extends to the far side of a tall collider beside the falling body.
+        pillar=self.drop(.01,.01,10.01,substeps=3)
+        pillar['bodies'][1]=self.body('pillar',pillar['bodies'][1],dict(type='box',size=[.01,20,.01]),[0,0,0],0)
+        error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(pillar))
+        # Speed still grows during the step that crosses the collider.
+        heavy_gravity=self.drop(.05,.1,.25);heavy_gravity['solver']['fixed_step']=dict(numerator=1,denominator=120)
+        heavy_gravity['gravity']=[0,-250,0]
+        error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(heavy_gravity))
+
+    def test_turned_box_half_extent_matches_its_corners(self):
+        rotation=[.1,.2,.3,.86**.5];x,y,z,w=rotation;size=[1,.2,3];direction=[.3,-2,.7]
+        body=dict(transform=dict(rotation=rotation),colliders=[dict(shape=dict(type='box',size=size))])
+        def turn(v):
+            t=[2*(y*v[2]-z*v[1]),2*(z*v[0]-x*v[2]),2*(x*v[1]-y*v[0])]
+            return [v[0]+w*t[0]+y*t[2]-z*t[1],v[1]+w*t[1]+z*t[0]-x*t[2],v[2]+w*t[2]+x*t[1]-y*t[0]]
+        corners=[turn([a*size[0]/2,b*size[1]/2,c*size[2]/2]) for a in (-1,1) for b in (-1,1) for c in (-1,1)]
+        self.assertAlmostEqual(physics._half_extent(body,direction),max(sum(p*q for p,q in zip(corner,direction)) for corner in corners),places=12)
+
+    def test_launch_speed_and_forces_count_towards_step_travel(self):
+        backend=physics.PyBulletBackend('/missing')
+        base=self.drop(.01,.01,.5);base['solver']['backend']='pybullet';base['gravity']=[0,0,0]
+        push=dict(id='push',type='force',bodies=['ball'],vector=[0,-1,0],point=[0,0,0],application='center',
+            frame_range=dict(start=0,end=24),strength=1,seed=0,categories=['rigid-body'])
+        cases=[(lambda w:w['bodies'][0].update(linear_velocity=[0,-1,0]),lambda w:w['bodies'][0].update(linear_velocity=[0,-20,0])),
+               (lambda w:w.update(forces=[push]),lambda w:w.update(forces=[{**push,'strength':100}])),
+               (lambda w:w.update(forces=[{**push,'type':'impulse','frame_range':dict(start=0,end=1)}]),
+                lambda w:w.update(forces=[{**push,'type':'impulse','frame_range':dict(start=0,end=1),'strength':20}]))]
+        for slow,fast in cases:
+            world=deepcopy(base);slow(world);backend.validate_scene(world)
+            world=deepcopy(base);fast(world)
+            error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(world))
+        # Two launched bodies close on each other at the sum of their speeds.
+        world=deepcopy(base);ball=world['bodies'][0];ball['linear_velocity']=[3.5,0,0]
+        world['bodies'].insert(1,self.body('other',ball,dict(type='sphere',radius=.01),[1,.5,0],1))
+        world['bodies'][1]['linear_velocity']=[0,0,0]
+        backend.validate_scene(world)
+        world['bodies'][1]['linear_velocity']=[-3.5,0,0]
+        error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(world))
+
     def test_unsafe_source_paths_aliases_and_mutable_payloads_fail_before_discovery(self):
         cases=[('../escape',b'x'),('a/../escape',b'x'),('CON.txt',b'x'),('COM¹.txt',b'x'),('e\u0301.obj',b'x'),('input.py\n',b'x')]
         for name,data in cases:
