@@ -120,6 +120,14 @@ class DeterminismTests(unittest.TestCase):
         red[..., :3], green[..., :3] = [161, 100, 128], [128, 110, 128]
         self.assertEqual(self.compare(green, baseline=red)['failures'], ['rmse_rgba'])
 
+    def test_rmse_limit_is_near_its_documented_value(self):
+        visible = self.baseline[..., 3] > 0
+        for step, failures in ((2, []), (3, ['rmse_rgba'])):
+            with self.subTest(step):
+                candidate = self.baseline.copy()
+                candidate[visible, :3] += np.uint8(step)
+                self.assertEqual(self.compare(candidate)['failures'], failures)
+
     def test_only_cpu_versus_gpu_from_one_blender_may_be_bounded(self):
         for backend in ('cuda', 'optix', 'metal'):
             self.assertTrue(allows_bounded(CPU, provenance(backend, '4.5.3 LTS', '1.0')))
@@ -146,8 +154,9 @@ class DeterminismTests(unittest.TestCase):
         self.rejects('unsupported-device', provenance, 'opencl', '4.5.3')
         self.rejects('invalid-input', provenance, 'optix', '4.5.3')
         self.rejects('invalid-input', provenance, 'cpu', '4.5.3', '580.95.05')
-        for version in (None, '', 4.5, 'path/to/blender', '4.5.3\n'):
+        for version in (None, '', 4.5, 'path/to/blender', '4.5.3\n', 'unknown'):
             self.rejects('invalid-input', provenance, 'cpu', version)
+        self.rejects('invalid-input', provenance, 'optix', '4.5.3', 'unknown')
         for tags in (None, {}, dict(CPU, extra=1)):
             self.rejects('invalid-input', self.compare, self.baseline, first=tags)
 

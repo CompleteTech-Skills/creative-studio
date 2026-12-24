@@ -21,7 +21,8 @@ MAX_RMSE_RGBA = 0.005
 MIN_GLOBAL_SSIM = 0.995
 MIN_SILHOUETTE_IOU = 0.99
 MAX_PIXELS = 7680 * 4320
-_VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._+-]{0,127}')
+# A digit is required so that a placeholder such as 'unknown' never matches itself.
+_VERSION = re.compile(r'(?=[^0-9]*[0-9])[A-Za-z0-9][A-Za-z0-9 ._+-]{0,127}')
 _LUMA = (0.2126, 0.7152, 0.0722)
 
 
@@ -30,11 +31,11 @@ def provenance(device_backend, blender_version, driver_version=None):
     text = lambda value: isinstance(value, str) and _VERSION.fullmatch(value) is not None
     require(device_backend in DEVICE_BACKENDS, 'unsupported-device',
             'Device backend must be one of: ' + ', '.join(DEVICE_BACKENDS) + '.')
-    require(text(blender_version), 'invalid-input', 'Record the Blender version as plain text.')
+    require(text(blender_version), 'invalid-input', 'Record the Blender version as plain text with its number.')
     if device_backend == 'cpu':
         require(driver_version is None, 'invalid-input', 'CPU renders have no GPU driver version.')
     else:
-        require(text(driver_version), 'invalid-input', 'GPU renders must record their driver version.')
+        require(text(driver_version), 'invalid-input', 'GPU renders must record their driver version number.')
     return dict(device_backend=device_backend, driver_version=driver_version,
                 blender_version=blender_version)
 

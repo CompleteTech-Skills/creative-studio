@@ -35,6 +35,7 @@ and, for `bounded-perceptual`, the measurements.
   driver, so record the macOS version.
 - `blender_version`: compared as text, so record it the same way on both sides
 
+Each version must contain a digit, so a placeholder such as `unknown` is rejected.
 The caller supplies these tags. The module does not detect or verify them.
 
 ## Measurements
