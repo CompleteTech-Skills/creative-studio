@@ -122,7 +122,8 @@ class WorkflowTests(unittest.TestCase):
         uses = re.findall(r'uses: (\S+)', self.text)
         self.assertTrue(uses)
         for action in uses:
-            self.assertRegex(action, r'@[0-9a-f]{40}$')
+            # Repository policy refuses to start a workflow that uses any other action.
+            self.assertRegex(action, r'^actions/(?:checkout|upload-artifact)@[0-9a-f]{40}$')
         command = ' '.join(self.text.replace('\\\n', ' ').split())
         self.assertIn('validate . --type skill --profile default --tiers 1 -c --no-llm '
                       '-r json,markdown,sarif -o /reports --min-score 80', command)
@@ -130,7 +131,8 @@ class WorkflowTests(unittest.TestCase):
     def test_code_scanning_receives_results_from_main_only(self):
         step = self.text[self.text.index('Publish complete results from main'):]
         self.assertIn("steps.gate.outputs.sarif != '' && github.ref == 'refs/heads/main'", step)
-        self.assertEqual(self.text.count('upload-sarif@'), 1)
+        self.assertEqual(self.text.count('code-scanning/sarifs'), 1)
+        self.assertEqual(self.text.count('github.token'), 1)
 
 
 if __name__ == '__main__':

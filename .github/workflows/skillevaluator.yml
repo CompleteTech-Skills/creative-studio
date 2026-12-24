@@ -81,7 +81,23 @@ jobs:
       # conversation per finding, and main requires every conversation to be resolved.
       - name: Publish complete results from main to Code Scanning
         if: ${{ !cancelled() && steps.gate.outputs.sarif != '' && github.ref == 'refs/heads/main' }}
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
-        with:
-          sarif_file: ${{ steps.gate.outputs.sarif }}
-          category: skillevaluator-tier1
+        # Repository policy allows only the listed actions/* actions, so use the runner's GitHub CLI.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SARIF: ${{ steps.gate.outputs.sarif }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/code-scanning/sarifs"
+          gzip -c "$SARIF" | base64 -w 0 > "$RUNNER_TEMP/sarif.b64"
+          id=$(jq -n --rawfile sarif "$RUNNER_TEMP/sarif.b64" \
+            '{commit_sha: env.GITHUB_SHA, ref: env.GITHUB_REF, sarif: $sarif}' |
+            gh api --method POST "$endpoint" --input - --jq .id)
+          for _ in {1..30}; do
+            state=$(gh api "$endpoint/$id" --jq .processing_status)
+            case "$state" in
+              complete) echo "Code Scanning accepted the report."; exit 0 ;;
+              pending) sleep 5 ;;
+              *) echo "::error::Code Scanning could not process the report."; exit 1 ;;
+            esac
+          done
+          echo "::error::Code Scanning did not finish processing the report."
+          exit 1
