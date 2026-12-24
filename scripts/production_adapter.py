@@ -184,7 +184,7 @@ def read_openraster(source):
         if b"<!DOCTYPE" in xml.upper() or b"<!ENTITY" in xml.upper():
             raise ValueError("OpenRaster XML entities are unsupported")
         try:
-            root = DefusedET.fromstring(xml)
+            root = DefusedET.fromstring(xml, forbid_dtd=True)
             width, height = int(root.attrib["w"]), int(root.attrib["h"])
         except (DefusedET.ParseError, DefusedXmlException, KeyError, ValueError) as exc:
             raise ValueError("OpenRaster stack XML or dimensions are invalid") from exc

@@ -271,18 +271,38 @@ class ProductionAdapterTests(unittest.TestCase):
         self.assertTrue(report["layers_preserved"])
         self.assertEqual(report["timeline_integration"], "not-performed")
 
-    def test_xml_entities_and_malformed_stack_are_rejected(self):
-        source = self.home/"drawing.ora"
-        export_openraster(self.render, 0, source)
-        target = self.home/"entity.ora"
+    def _with_stack_xml(self, source, name, data):
+        target = self.home/name
         with zipfile.ZipFile(source) as archive, zipfile.ZipFile(target, "w") as edited:
             for info in archive.infolist():
-                data = archive.read(info.filename)
-                if info.filename == "stack.xml":
-                    data = b"<?xml version='1.0'?><!DOCTYPE foo [<!ENTITY x '1'>]><image version='0.0.6' w='1' h='1'><stack/></image>"
-                edited.writestr(info, data)
-        with self.assertRaisesRegex(ValueError, "entities|invalid"):
-            read_openraster(target)
+                edited.writestr(info, data if info.filename == "stack.xml" else archive.read(info.filename))
+        return target
+
+    def test_xml_doctypes_entities_and_malformed_stack_are_rejected(self):
+        source = self.home/"drawing.ora"
+        export_openraster(self.render, 0, source)
+        with zipfile.ZipFile(source) as archive:
+            stack = archive.read("stack.xml").decode("utf-8").split("?>", 1)[1]
+
+        def document(encoding, doctype=""):
+            return (f"<?xml version='1.0' encoding='{encoding}'?>{doctype}{stack}").encode(encoding)
+
+        # The same documents without a DOCTYPE are accepted, so only the DOCTYPE is refused below.
+        for encoding in ("utf-8", "utf-16"):
+            with self.subTest(encoding=encoding, doctype=None):
+                image, _ = read_openraster(self._with_stack_xml(source, "plain.ora", document(encoding)))
+                image.close()
+        # UTF-16 hides the markup from the raw byte check, leaving it to the parser.
+        for encoding in ("utf-8", "utf-16"):
+            for doctype in ("<!DOCTYPE image>", "<!DOCTYPE image [<!ENTITY x 'expanded'>]>"):
+                with self.subTest(encoding=encoding, doctype=doctype):
+                    target = self._with_stack_xml(source, "doctype.ora", document(encoding, doctype))
+                    with self.assertRaisesRegex(ValueError, "entities are unsupported|XML or dimensions are invalid"):
+                        read_openraster(target)
+        with self.subTest("malformed"):
+            target = self._with_stack_xml(source, "malformed.ora", document("utf-8")[:-1])
+            with self.assertRaisesRegex(ValueError, "XML or dimensions are invalid"):
+                read_openraster(target)
 
 
 if __name__ == "__main__":
