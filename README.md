@@ -388,6 +388,7 @@ flowchart LR
 | `scripts/make_contact_sheet.py` | Lays out every frame on one sheet for a human-eye check |
 | `scripts/render_animation_previews.py` | Renders one GIF per row so motion can be judged |
 | `scripts/export_assets.py` | Frames, atlas, stills, GIF/WebP and bounded browser state-machine playback |
+| `scripts/vfx2d_bubbles.py` | Draws speech, thought and shout [bubbles](references/vfx2d-bubbles.md) with fitted text and a tail to the speaker, as SVG and PNG |
 | `scripts/asset_exporters.py` | Printable cards, flipbooks, boards, stimuli, Xcursor and craft grids |
 | `scripts/demonstrate.py` | Original capability demonstrations plus selected character-state fixture workflows |
 | `scripts/demonstrate_states.py` | Five catalog-to-profile import, extraction, review and export demonstrations |

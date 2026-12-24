@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Draw a speech, thought or shout bubble as an SVG and a matching transparent PNG.
+
+The bubble fills a rectangle inside a frame, its text is wrapped to fit, and its tail
+ends at the speaker. Coordinates are frame pixels, X right and Y down.
+
+Both files are drawn from the same rounded outlines. Letters are outlines too, taken
+from the font that ships inside Pillow, so the SVG needs no font to be installed.
+Only Pillow and the standard library are needed.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import namedtuple
+from functools import lru_cache
+import hashlib
+from html import escape
+import io
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import struct
+import sys
+import tempfile
+
+STYLES = ('speech', 'thought', 'shout')
+MIN_FRAME, MAX_FRAME = 32, 4096
+MIN_SIDE = 24                       # shorter side of a bubble
+MAX_TEXT = 500
+MIN_FONT, MAX_FONT = 6, 512
+MAX_OUTLINE = 32
+LINE_HEIGHT = 1.2                   # of the font size
+_FAR = 1_000_000                    # how far outside the frame a speaker may stand
+_SCALE, _STRIP = 8, 64              # samples per pixel along each axis; rows drawn at a time
+_CURVE = 8                          # straight pieces per curve in the PNG
+
+# A ring is a closed outline: its start, then (x, y) for a line or (cx, cy, x, y) for a
+# quadratic curve. Rings of a body run clockwise on screen, so overlapping ones merge.
+Ring = namedtuple('Ring', 'start steps')
+Rect = namedtuple('Rect', 'left top right bottom')
+Body = namedtuple('Body', 'rings edge text')    # edge: (rect, radius) that holds it; text: free for words
+Font = namedtuple('Font', 'name sha256 unit widths outlines')
+
+
+def _pillow():
+    try:
+        from PIL import Image, ImageDraw, ImageFont, __version__
+    except ImportError:
+        raise ValueError('Pillow 10.1 or newer is needed; install requirements-test.txt') from None
+    return Image, ImageDraw, ImageFont, __version__
+
+
+def _number(value, low, high, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ValueError(f'{label} must be a number from {low} to {high}')
+    return float(value)
+
+
+def _integer(value, low, high, label):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f'{label} must be an integer from {low} to {high}')
+    return value
+
+
+def _color(value, label):
+    if not isinstance(value, str) or not re.fullmatch('#[0-9a-fA-F]{6}', value):
+        raise ValueError(f'{label} must look like #ffd23f')
+    return value.lower()
+
+
+# --- Lettering ---------------------------------------------------------------------------
+
+def _characters(cmap):
+    """Map code points to glyph numbers from a format 4 table."""
+    for index in range(struct.unpack_from('>H', cmap, 2)[0]):
+        at = struct.unpack_from('>I', cmap, 8 + 8 * index)[0]
+        if struct.unpack_from('>H', cmap, at)[0] == 4:
+            break
+    else:
+        raise ValueError
+    count = struct.unpack_from('>H', cmap, at + 6)[0] // 2
+    ends, starts, deltas, offsets = (at + 14 + skip + 2 * count * part for part, skip in enumerate((0, 2, 2, 2)))
+    result = {}
+    for index in range(count):
+        end, start, delta, offset = (struct.unpack_from('>H', cmap, table + 2 * index)[0]
+                                     for table in (ends, starts, deltas, offsets))
+        for code in range(start, end + 1):
+            glyph = code
+            if offset:
+                glyph = struct.unpack_from('>H', cmap, offsets + 2 * index + offset + 2 * (code - start))[0]
+            if glyph and (glyph + delta) % 65536:
+                result[chr(code)] = (glyph + delta) % 65536
+    return result
+
+
+def _outline(data):
+    """Rings of one TrueType glyph in font units, Y up."""
+    if not data:
+        return ()
+    count = struct.unpack_from('>h', data)[0]
+    if count < 0:
+        raise ValueError                     # built from other glyphs; the built-in font has none
+    ends = struct.unpack_from(f'>{count}H', data, 10)
+    at = 12 + 2 * count + struct.unpack_from('>H', data, 10 + 2 * count)[0]
+    flags = []
+    while len(flags) <= ends[-1]:
+        flag, at = data[at], at + 1
+        flags.append(flag)
+        if flag & 8:
+            flags += [flag] * data[at]
+            at += 1
+    axes = []
+    for short, same in ((2, 16), (4, 32)):
+        value, values = 0, []
+        for flag in flags:
+            if flag & short:
+                value, at = value + (data[at] if flag & same else -data[at]), at + 1
+            elif not flag & same:
+                value, at = value + struct.unpack_from('>h', data, at)[0], at + 2
+            values.append(value)
+        axes.append(values)
+    rings, first = [], 0
+    for end in ends:
+        raw = [(axes[0][index], axes[1][index], flags[index] & 1) for index in range(first, end + 1)]
+        first, points = end + 1, []
+        for point, after in zip(raw, raw[1:] + raw[:1]):
+            points.append(point)
+            if not point[2] and not after[2]:       # two control points have an unwritten corner halfway between them
+                points.append(((point[0] + after[0]) / 2, (point[1] + after[1]) / 2, 1))
+        start = next(index for index, point in enumerate(points) if point[2])
+        points = points[start:] + points[:start]
+        steps, control = [], None
+        for x, y, on in [*points[1:], points[0]]:
+            if not on:
+                control = x, y
+            else:
+                steps.append((*control, x, y) if control else (x, y))
+                control = None
+        rings.append(Ring(points[0][:2], tuple(steps)))
+    return tuple(rings)
+
+
+@lru_cache(maxsize=1)
+def _font():
+    """Read letter widths and outlines from the font inside Pillow."""
+    ImageFont = _pillow()[2]
+    try:
+        loaded = ImageFont.load_default(size=20)
+        data = loaded.font_bytes
+        tables = {}
+        for index in range(struct.unpack_from('>H', data, 4)[0]):
+            tag, _, at, size = struct.unpack_from('>4sIII', data, 12 + 16 * index)
+            tables[tag] = data[at:at + size]
+        head, glyf, metrics = tables[b'head'], tables[b'glyf'], tables[b'hmtx']
+        glyphs, wide = struct.unpack_from('>H', tables[b'maxp'], 4)[0], struct.unpack_from('>H', tables[b'hhea'], 34)[0]
+        long = struct.unpack_from('>h', head, 50)[0]
+        places = struct.unpack_from(f'>{glyphs + 1}{"I" if long else "H"}', tables[b'loca'])
+        places = places if long else [2 * place for place in places]
+        letters = _characters(tables[b'cmap'])
+        return Font(' '.join(loaded.getname()), hashlib.sha256(data).hexdigest(), struct.unpack_from('>H', head, 18)[0],
+                    {letter: struct.unpack_from('>H', metrics, 4 * min(glyph, wide - 1))[0] for letter, glyph in letters.items()},
+                    {letter: _outline(glyf[places[glyph]:places[glyph + 1]]) for letter, glyph in letters.items()})
+    except (AttributeError, ImportError, IndexError, KeyError, OSError, TypeError, ValueError, struct.error):
+        raise ValueError('the lettering inside this Pillow build cannot be read; '
+                         'use Pillow 10.1 or newer with FreeType support') from None
+
+
+def _wrap(paragraphs, widths, limit):
+    """Break paragraphs into lines no wider than limit, or return None if a word is wider."""
+    space, lines = widths[' '], []
+    for words in paragraphs:
+        line, used = [], 0
+        for word in words:
+            size = sum(widths[letter] for letter in word)
+            if size > limit:
+                return None
+            if line and used + space + size > limit:
+                lines.append(' '.join(line))
+                line, used = [], 0
+            used += size + (space if line else 0)
+            line.append(word)
+        lines.append(' '.join(line))
+    return lines
+
+
+def _fit(paragraphs, area, font, size):
+    """Largest font size that fits, or the given one, with its lines and the height above the baseline."""
+    inked = [y for words in paragraphs for word in words for letter in word for ring in font.outlines[letter]
+             for step in (ring.start, *ring.steps) for y in step[1::2]]
+    if not inked:
+        raise ValueError('text is empty')
+    top, bottom = max(inked) / font.unit, min(0, min(inked)) / font.unit
+    width, height = area.right - area.left, area.bottom - area.top
+    largest = min(MAX_FONT, math.floor(height / max(.7, top - bottom)))
+    for each in range(largest, MIN_FONT - 1, -1) if size is None else (size,):
+        limit = width / each * font.unit
+        lines = _wrap(paragraphs, font.widths, limit)
+        if lines and ((len(lines) - 1) * LINE_HEIGHT + top - bottom) * each <= height:
+            break
+    else:
+        raise ValueError(f'the text does not fit its bubble at font size {size or MIN_FONT}; '
+                         'use a larger bubble_rect or less text')
+    # The narrowest width that needs no extra line gives lines of similar length.
+    low, high = 0, math.floor(limit)
+    while high - low > 1:
+        middle = (low + high) // 2
+        tried = _wrap(paragraphs, font.widths, middle)
+        if tried and len(tried) == len(lines):
+            high, lines = middle, tried
+        else:
+            low = middle
+    return each, lines, top, bottom
+
+
+def _letter_rings(lines, area, font, size, top, bottom):
+    """Center lines in area. Each letter is a list of rings."""
+    scale, letters = size / font.unit, []
+
+    def place(step):
+        return tuple(baseline - scale * value if index % 2 else x + scale * value for index, value in enumerate(step))
+    baseline = (area.top + area.bottom - ((len(lines) - 1) * LINE_HEIGHT + top - bottom) * size) / 2 + top * size
+    for line in lines:
+        x = (area.left + area.right - scale * sum(font.widths[letter] for letter in line)) / 2
+        for letter in line:
+            letters.append([Ring(place(ring.start), tuple(map(place, ring.steps))) for ring in font.outlines[letter]])
+            x += scale * font.widths[letter]
+        baseline += LINE_HEIGHT * size
+    return [rings for rings in letters if rings]
+
+
+# --- Bubbles -----------------------------------------------------------------------------
+
+def _inset(rect, by):
+    return Rect(rect.left + by, rect.top + by, rect.right - by, rect.bottom - by)
+
+
+_CORNERS = ((1, 0, 0, 1), (0, 1, -1, 0), (-1, 0, 0, -1), (0, -1, 1, 0))    # way in and way out, clockwise from top right
+
+
+def _centers(rect, radius):
+    left, top, right, bottom = _inset(rect, radius)
+    return (right, top), (right, bottom), (left, bottom), (left, top)
+
+
+def _rounded(rect, radius):
+    """A rectangle with round corners, two curves each; a circle if radius is half its side."""
+    near, half, steps = radius * math.tan(math.pi / 8), radius * math.sqrt(.5), []
+    for (x, y), (ax, ay, bx, by) in zip(_centers(rect, radius), _CORNERS):
+        steps += [(x - bx * radius, y - by * radius),
+                  (x - bx * radius + ax * near, y - by * radius + ay * near, x + (ax - bx) * half, y + (ay - by) * half),
+                  (x + ax * radius - bx * near, y + ay * radius - by * near, x + ax * radius, y + ay * radius)]
+    return Ring(steps[-1][2:], tuple(steps))
+
+
+def _circle(x, y, radius):
+    return _rounded(Rect(x - radius, y - radius, x + radius, y + radius), radius)
+
+
+def _around(rect, radius, count):
+    """Evenly spaced points on a rounded rectangle, clockwise from the top center, with outward directions."""
+    sides = [rect.right - rect.left - 2 * radius, rect.bottom - rect.top - 2 * radius] * 2
+    arc, corners = radius * math.pi / 2, list(zip(_centers(rect, radius), _CORNERS))
+    total, points = sum(sides) + 4 * arc, []
+    for index in range(count):
+        left = total * index / count + sides[0] / 2
+        for side, ((x, y), (ax, ay, bx, by)) in zip([*sides, sides[0]], [*corners, corners[0]]):
+            if left <= side:                                   # on the straight side before this corner
+                points.append((x - ax * (side - left) - bx * radius, y - ay * (side - left) - by * radius, -bx, -by))
+                break
+            left -= side
+            if left <= arc:
+                turn = left / radius
+                nx, ny = ax * math.sin(turn) - bx * math.cos(turn), ay * math.sin(turn) - by * math.cos(turn)
+                points.append((x + nx * radius, y + ny * radius, nx, ny))
+                break
+            left -= arc
+    return points
+
+
+def _free(rect, inset, radius, padding):
+    """The largest evenly inset rectangle inside a rounded one."""
+    return _inset(rect, inset + radius * (1 - math.sqrt(.5)) + padding)
+
+
+def _speech(rect, side):
+    radius = .35 * side
+    return Body([_rounded(rect, radius)], (rect, radius), _free(rect, 0, radius, .06 * side))
+
+
+def _thought(rect, side):
+    bump, radius = .17 * side, .25 * side
+    path = _inset(rect, bump)
+    length = 2 * (path.right - path.left + path.bottom - path.top) - (8 - math.tau) * radius
+    bumps = [_circle(x, y, bump) for x, y, _, _ in _around(path, radius, 2 * max(4, round(length / (2.6 * bump))))]
+    # Neighboring bumps meet about 0.75 of a bump outside the path; count on half of one.
+    return Body([_rounded(path, radius), *bumps], (rect, radius + bump),
+                _free(rect, bump / 2, radius + bump / 2, .04 * side))
+
+
+def _shout(rect, side):
+    depth, radius = .15 * side, .3 * side
+    length = 2 * (rect.right - rect.left + rect.bottom - rect.top) - (8 - math.tau) * radius
+    count = 4 * max(3, round(length / (.62 * side)))
+    points = []
+    for index, (x, y, nx, ny) in enumerate(_around(rect, radius, count)):
+        back = (0, depth, .4 * depth, depth)[index % 4]        # a long spike, then a short one
+        points.append((x - back * nx, y - back * ny))
+    return Body([Ring(points[-1], tuple(points))], (rect, radius), _free(rect, depth, radius - depth, .05 * side))
+
+
+_BODIES = {'speech': _speech, 'thought': _thought, 'shout': _shout}
+
+
+def _inside(rect, radius, x, y):
+    """Is a point inside a rounded rectangle?"""
+    core = _inset(rect, radius)
+    dx, dy = (max(low - value, 0, value - high) for value, low, high in
+              ((x, core.left, core.right), (y, core.top, core.bottom)))
+    return math.hypot(dx, dy) <= radius
+
+
+def _tail(style, body, side, speaker, frame, outline):
+    """Rings of the tail and the point its outline reaches."""
+    half = .13 * side
+    # Radii of the dots of a thought. Far smaller than the outline, a dot would be a mere speck of ink.
+    sizes = [max(.085 * side, 1.2 * outline), max(.06 * side, .9 * outline), max(.04 * side, .6 * outline)]
+    margin = outline + (sizes[0] if style == 'thought' else 0)
+    core, middle = _inset(body.text, half), ((body.text.left + body.text.right) / 2, (body.text.top + body.text.bottom) / 2)
+    # Leave the body near the speaker, a little toward its middle, so that the tail leans.
+    root = [.75 * min(max(value, low), high) + .25 * center for value, low, high, center in
+            zip(speaker, core[:2], core[2:], middle)]
+    distance = math.dist(root, speaker)
+    way = [(value - start) / distance if distance else 0 for value, start in zip(speaker, root)]
+    # Stop at the speaker, or inside the edge of the frame for one who stands outside it.
+    reach = min([distance, *(((size - margin if step > 0 else margin) - start) / step + margin
+                             for start, step, size in zip(root, way, frame) if step)])
+
+    def at(length):
+        return root[0] + way[0] * length, root[1] + way[1] * length
+    leave, outer = 0., reach
+    if not _inside(*body.edge, *at(reach)):
+        for _ in range(40):
+            between = (leave + outer) / 2
+            leave, outer = (between, outer) if _inside(*body.edge, *at(between)) else (leave, between)
+    room = reach - outer
+    if room < max(4, 3 * outline):
+        raise ValueError('no room for a tail: speaker_xy must lie outside the bubble, not right beside it, '
+                         'and the bubble must not touch the frame edge on that side')
+    if style != 'thought':
+        across = way[1] * half, -way[0] * half
+        ends = [(root[0] + across[0], root[1] + across[1]), at(reach - outline), (root[0] - across[0], root[1] - across[1])]
+        return [Ring(ends[-1], tuple(ends))], at(reach)
+    # Three shrinking dots with equal gaps, outlines included.
+    gap = max(1, .03 * side)
+    shrink = min(1, room / sum(2 * (size + outline) + gap for size in sizes))
+    if shrink < 1:
+        gap, sizes = gap * shrink, [(size + outline) * shrink - outline for size in sizes]
+        if sizes[-1] < outline / 2:
+            raise ValueError('no room for the dots of a thought tail: move the bubble away from speaker_xy '
+                             'or use a thinner outline')
+    spare = room - sum(2 * (size + outline) for size in sizes)
+    rings, place = [], outer
+    for size in sizes:
+        place += spare / 3 + size + outline
+        rings.append(_circle(*at(place), size))
+        place += size + outline
+    return rings, at(reach)
+
+
+# --- Drawing -----------------------------------------------------------------------------
+
+def _round(ring):
+    """Whole hundredths, so a last-digit difference between math libraries rounds away."""
+    def snap(step):
+        return tuple(round(value, 2) + 0. for value in step)
+    return Ring(snap(ring.start), tuple(map(snap, ring.steps)))
+
+
+def _path(rings):
+    def spell(step):
+        return ' '.join(f'{value:.2f}'.rstrip('0').rstrip('.') for value in step)
+    return ''.join(f'M{spell(ring.start)}' + ''.join(('L' if len(step) == 2 else 'Q') + spell(step) for step in ring.steps) + 'Z'
+                   for ring in rings)
+
+
+def _points(ring):
+    """Corners of a ring in samples, whose middles are whole numbers, with its curves cut into straight pieces."""
+    points, (x, y) = [], ring.start
+    for step in ring.steps:
+        if len(step) == 4:
+            cx, cy, ex, ey = step
+            for index in range(1, _CURVE):
+                t = index / _CURVE
+                points.append(((1 - t) ** 2 * x + 2 * t * (1 - t) * cx + t * t * ex,
+                               (1 - t) ** 2 * y + 2 * t * (1 - t) * cy + t * t * ey))
+        x, y = step[-2:]
+        points.append((x, y))
+    return [(x * _SCALE - .5, y * _SCALE - .5) for x, y in points]
+
+
+def _area(points):
+    return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(points, [*points[1:], points[0]]))
+
+
+def _thick(points, width):
+    """Shapes that cover everything within width of an outline: a bar per edge and a disc per corner.
+
+    Pillow colors the samples under an edge too, hence half a sample less than the full width.
+    """
+    for (ax, ay), (bx, by) in zip(points, [*points[1:], points[0]]):
+        length = math.dist((ax, ay), (bx, by))
+        if length:
+            nx, ny = (by - ay) * width / length, (ax - bx) * width / length
+            yield [(ax + nx, ay + ny), (bx + nx, by + ny), (bx - nx, by - ny), (ax - nx, ay - ny)], 255
+        yield (ax - width, ay - width, ax + width, ay + width), 255
+
+
+def _mask(size, shapes):
+    """Antialiased coverage of shapes, drawn in order: a list of corners, or four numbers for an ellipse."""
+    Image, ImageDraw = _pillow()[:2]
+    placed = []
+    for shape, value in shapes:
+        ys = shape[1::2] if isinstance(shape, tuple) else [y for _, y in shape]
+        placed.append((min(ys), max(ys), shape, value))
+    mask = Image.new('L', size)
+    for top in range(0, size[1], _STRIP):
+        rows, start = min(_STRIP, size[1] - top), top * _SCALE
+        here = [item for item in placed if item[1] >= start - 1 and item[0] <= start + rows * _SCALE + 1]
+        if not here:
+            continue
+        strip = Image.new('L', (size[0] * _SCALE, rows * _SCALE))
+        draw = ImageDraw.Draw(strip)
+        for _, _, shape, value in here:
+            if isinstance(shape, tuple):
+                draw.ellipse([math.floor(.5 + number - (start if index % 2 else 0)) for index, number in enumerate(shape)], fill=value)
+            else:
+                draw.polygon([(math.floor(x + .5), math.floor(y - start + .5)) for x, y in shape], fill=value)
+        mask.paste(strip.reduce(_SCALE), (0, top))
+    return mask
+
+
+def _letter_shapes(letters):
+    """Outer outlines filled, inner ones cleared again, the largest first."""
+    for rings in letters:
+        outlines = sorted((_points(ring) for ring in rings), key=lambda points: -abs(_area(points)))
+        outside = _area(outlines[0]) > 0
+        for points in outlines:
+            yield points, 255 if (_area(points) > 0) == outside else 0
+
+
+def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_size=None, outline=3,
+                  fill='#ffffff', ink='#111111'):
+    """Return (SVG text, RGBA image, record).
+
+    frame is the width and height of the picture, bubble_rect the left, top, right and
+    bottom of the bubble in it, and speaker_xy the point where the tail ends.
+    """
+    if not isinstance(style, str) or style not in STYLES:
+        raise ValueError('style must be one of ' + ', '.join(STYLES))
+    if not isinstance(text, str) or len(text) > MAX_TEXT:
+        raise ValueError(f'text must be at most {MAX_TEXT} characters')
+    Image, _, _, pillow = _pillow()
+    from asset_contracts import MAX_SOURCE_PIXELS
+    if not isinstance(frame, (list, tuple)) or len(frame) != 2:
+        raise ValueError('frame must be a width and a height')
+    frame = tuple(_integer(value, MIN_FRAME, MAX_FRAME, label) for value, label in zip(frame, ('frame width', 'frame height')))
+    if frame[0] * frame[1] > MAX_SOURCE_PIXELS:
+        raise ValueError(f'a frame holds at most {MAX_SOURCE_PIXELS} pixels')
+    if not isinstance(bubble_rect, (list, tuple)) or len(bubble_rect) != 4:
+        raise ValueError('bubble_rect must be a left, top, right and bottom')
+    rect = Rect(*(_number(value, 0, limit, f'bubble_rect {label}')
+                  for value, limit, label in zip(bubble_rect, frame * 2, Rect._fields)))
+    if min(rect.right - rect.left, rect.bottom - rect.top) < MIN_SIDE:
+        raise ValueError(f'bubble_rect must be at least {MIN_SIDE} pixels wide and high')
+    if not isinstance(speaker_xy, (list, tuple)) or len(speaker_xy) != 2:
+        raise ValueError('speaker_xy must be an X and a Y')
+    speaker = tuple(_number(value, -_FAR, _FAR, f'speaker {axis}') for value, axis in zip(speaker_xy, 'XY'))
+    _integer(outline, 1, MAX_OUTLINE, 'outline')
+    if font_size is not None:
+        _integer(font_size, MIN_FONT, MAX_FONT, 'font_size')
+    fill, ink = _color(fill, 'fill'), _color(ink, 'ink')
+
+    paragraphs = [line.split() for line in text.strip().splitlines()]
+    font = _font()
+    for letter in ''.join(word for words in paragraphs for word in words):
+        if letter not in font.widths:
+            raise ValueError(f'the built-in lettering has no character U+{ord(letter):04X}; it covers unaccented Latin letters, '
+                             'digits and common punctuation')
+
+    inner = _inset(rect, outline)               # the outline lies around the body and stays inside bubble_rect
+    side = min(inner.right - inner.left, inner.bottom - inner.top)
+    if side < 8 * outline:
+        raise ValueError('the outline is too thick for this bubble; use a thinner outline or a larger bubble_rect')
+    body = _BODIES[style](inner, side)
+    size, lines, top, bottom = _fit(paragraphs, body.text, font, font_size)
+    tail, tip = _tail(style, body, side, speaker, frame, outline)
+    shape = [_round(ring) for ring in (*body.rings, *tail)]
+    letters = [[_round(ring) for ring in rings] for rings in _letter_rings(lines, body.text, font, size, top, bottom)]
+
+    bubble, words = _path(shape), ' '.join(word for words in paragraphs for word in words)
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{frame[0]}" height="{frame[1]}" '
+           f'viewBox="0 0 {frame[0]} {frame[1]}" role="img">\n<title>{escape(words)}</title>\n'
+           f'<path fill="{ink}" stroke="{ink}" stroke-width="{2 * outline}" stroke-linejoin="round" d="{bubble}"/>\n'
+           f'<path fill="{fill}" d="{bubble}"/>\n'
+           f'<path fill="{ink}" d="{_path([ring for rings in letters for ring in rings])}"/>\n</svg>\n')
+
+    outlines = [_points(ring) for ring in shape]
+    solid = [(points, 255) for points in outlines]
+    image = Image.new('RGBA', frame)
+    for color, shapes in ((ink, [*solid, *(part for points in outlines for part in _thick(points, outline * _SCALE - .5))]),
+                          (fill, solid), (ink, _letter_shapes(letters))):
+        layer = Image.new('RGBA', frame, color)
+        layer.putalpha(_mask(frame, shapes))
+        image.alpha_composite(layer)
+    return svg, image, {
+        'schema_version': 1, 'kind': 'vfx2d-bubble', 'style': style, 'frame': list(frame), 'bubble_rect': list(rect),
+        'speaker_xy': list(speaker), 'tail_tip': [round(value, 2) for value in tip], 'lines': lines, 'font_size': size,
+        'font': {'name': font.name, 'sha256': font.sha256}, 'outline': outline, 'fill': fill, 'ink': ink, 'pillow': pillow}
+
+
+def write_bubble(destination, text, **options):
+    """Write bubble.svg, bubble.png and bubble.json into a new folder, or nothing, and return the record."""
+    destination = Path(destination)
+    if destination.exists() or destination.is_symlink():
+        raise ValueError('the output already exists; choose a new folder')
+    svg, image, record = render_bubble(text, **options)
+    from atomic_publish import _rename_no_replace
+    encoded = io.BytesIO()
+    image.save(encoded, format='PNG')
+    files = {'bubble.svg': svg.encode('utf-8'), 'bubble.png': encoded.getvalue()}
+    record['files'] = {name: {'sha256': hashlib.sha256(data).hexdigest()} for name, data in files.items()}
+    record['files']['bubble.png']['pixels_sha256'] = hashlib.sha256(image.tobytes()).hexdigest()
+    files['bubble.json'] = (json.dumps(record, indent=2) + '\n').encode('utf-8')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    holder = Path(tempfile.mkdtemp(prefix='.vfx2d-', dir=destination.parent))
+    try:
+        stage = holder / 'payload'
+        stage.mkdir()
+        for name, data in files.items():
+            (stage / name).write_bytes(data)
+        _rename_no_replace(stage, destination)
+    finally:
+        shutil.rmtree(holder, ignore_errors=True)
+    return record
+
+
+def _numbers(count, example):
+    def parse(text):
+        parts = text.split(',')
+        if len(parts) != count or not all(re.fullmatch(r'-?[0-9]{1,7}(\.[0-9]{1,6})?', part) for part in parts):
+            raise argparse.ArgumentTypeError(f'write {count} numbers in pixels, for example {example}')
+        return tuple(map(float, parts))
+    return parse
+
+
+def _frame(text):
+    match = re.fullmatch('([0-9]{1,5})x([0-9]{1,5})', text)
+    if not match:
+        raise argparse.ArgumentTypeError('write the frame as WIDTHxHEIGHT, for example 640x360')
+    return int(match[1]), int(match[2])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Draw a comic bubble as SVG and transparent PNG.')
+    parser.add_argument('--text', required=True, help='what the bubble says; a line break starts a new line')
+    parser.add_argument('--frame', required=True, type=_frame, metavar='WxH', help='size of the picture the bubble lies over')
+    parser.add_argument('--rect', required=True, type=_numbers(4, '40,24,340,144'), metavar='LEFT,TOP,RIGHT,BOTTOM',
+                        help='place of the bubble in the frame, its outline included')
+    parser.add_argument('--speaker', required=True, type=_numbers(2, '420,250'), metavar='X,Y',
+                        help='where the tail ends; write negative numbers as --speaker=-40,90')
+    parser.add_argument('--output', required=True, help='new folder for bubble.svg, bubble.png and bubble.json')
+    parser.add_argument('--style', choices=STYLES, default='speech', help='default: %(default)s')
+    parser.add_argument('--font-size', type=int, metavar='PX', help='exact letter size (default: the largest that fits)')
+    parser.add_argument('--outline', type=int, default=3, metavar='PX', help='line thickness (default: %(default)s)')
+    parser.add_argument('--fill', default='#ffffff', metavar='COLOR', help='#rrggbb inside the bubble (default: %(default)s)')
+    parser.add_argument('--ink', default='#111111', metavar='COLOR', help='#rrggbb of outline and text (default: %(default)s)')
+    args = parser.parse_args(argv)
+    try:
+        record = write_bubble(args.output, args.text, speaker_xy=args.speaker, bubble_rect=args.rect, frame=args.frame,
+                              style=args.style, font_size=args.font_size, outline=args.outline, fill=args.fill, ink=args.ink)
+    except (ValueError, OSError) as exc:
+        # An OSError names a local path in its text; its reason alone is enough.
+        reason = f'cannot write the output: {exc.strerror or "unknown reason"}' if isinstance(exc, OSError) else str(exc)
+        print(json.dumps({'ok': False, 'error': reason}), file=sys.stderr)
+        return 1
+    print(json.dumps({'ok': True, **record}, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
