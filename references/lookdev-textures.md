@@ -43,6 +43,9 @@ or material-quality approval. Normal generation accepts normalized [0,1] height
 samples, converts integer arrays before arithmetic, and differentiates the field
 with an explicit repeat/clamp/mirror boundary and positive-Y tangent convention.
 
+For sets that must tile without a seam, with occlusion and texture records, use
+[`lookdev_procedural_textures.py`](lookdev-procedural-textures.md).
+
 `mipmaps(decoded)` computes an area-filtered pyramid in linear/data space,
 including odd-sized inputs without dropping edge pixels. Normal maps are
 renormalized after filtering. `pack_channels` packs three explicit scalar data
