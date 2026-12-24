@@ -1,0 +1,364 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch actuator-dynamics-profile v1",
+  "description": "Structural validation only; runtime also checks references, ranges, physics and paths.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "actuator-dynamics-profile"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "model": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!~)[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1073741824
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    },
+    "units": {
+      "const": {
+        "revolute": {
+          "kp": "N*m/rad",
+          "kv": "N*m*s/rad",
+          "damping": "N*m*s/rad",
+          "armature": "kg*m^2",
+          "friction_loss": "N*m"
+        },
+        "prismatic": {
+          "kp": "N/m",
+          "kv": "N*s/m",
+          "damping": "N*s/m",
+          "armature": "kg",
+          "friction_loss": "N"
+        }
+      }
+    },
+    "joints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "joint": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "joint_type": {
+            "enum": [
+              "revolute",
+              "prismatic"
+            ]
+          },
+          "control_mode": {
+            "enum": [
+              "position",
+              "velocity",
+              "torque"
+            ]
+          },
+          "max_torque_nm": {
+            "type": "number",
+            "minimum": 1e-09,
+            "maximum": 1000000000.0,
+            "description": "Revolute joints: largest torque at the joint, in newton meters."
+          },
+          "max_velocity_rad_s": {
+            "type": "number",
+            "minimum": 1e-09,
+            "maximum": 1000000000.0,
+            "description": "Revolute joints: largest speed of the joint, in radians per second."
+          },
+          "max_force_n": {
+            "type": "number",
+            "minimum": 1e-09,
+            "maximum": 1000000000.0,
+            "description": "Prismatic joints: largest force at the joint, in newtons."
+          },
+          "max_velocity_m_s": {
+            "type": "number",
+            "minimum": 1e-09,
+            "maximum": 1000000000.0,
+            "description": "Prismatic joints: largest speed of the joint, in meters per second."
+          },
+          "kp": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 1e-09,
+            "maximum": 1000000000.0,
+            "description": "Position gain at the joint, in the unit that `units` gives for this joint type. Null unless control_mode is position."
+          },
+          "kv": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1000000000.0,
+            "description": "Velocity gain at the joint, in the unit that `units` gives for this joint type. Null when control_mode is torque."
+          },
+          "damping": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1000000000.0,
+            "description": "Passive damping at the joint, in the unit that `units` gives for this joint type. Null when not known."
+          },
+          "armature": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1000000000.0,
+            "description": "Rotor inertia already reflected through the gearbox, at the joint, in the unit that `units` gives for this joint type. Null when not known."
+          },
+          "gear_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 1e-09,
+            "maximum": 1000000.0,
+            "description": "Motor turns per joint turn (revolute) or motor radians per meter (prismatic). Already applied to every other field. Null when not known."
+          },
+          "friction_loss": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1000000000.0,
+            "description": "Dry friction at the joint, in the unit that `units` gives for this joint type. Null when not known."
+          }
+        },
+        "required": [
+          "joint",
+          "joint_type",
+          "control_mode",
+          "kp",
+          "kv",
+          "damping",
+          "armature",
+          "gear_ratio",
+          "friction_loss"
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "joint_type": {
+                  "const": "revolute"
+                }
+              },
+              "required": [
+                "joint_type"
+              ]
+            },
+            "then": {
+              "required": [
+                "max_torque_nm",
+                "max_velocity_rad_s"
+              ],
+              "properties": {
+                "max_force_n": {
+                  "not": {}
+                },
+                "max_velocity_m_s": {
+                  "not": {}
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "joint_type": {
+                  "const": "prismatic"
+                }
+              },
+              "required": [
+                "joint_type"
+              ]
+            },
+            "then": {
+              "required": [
+                "max_force_n",
+                "max_velocity_m_s"
+              ],
+              "properties": {
+                "max_torque_nm": {
+                  "not": {}
+                },
+                "max_velocity_rad_s": {
+                  "not": {}
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "control_mode": {
+                  "const": "position"
+                }
+              },
+              "required": [
+                "control_mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "kp": {
+                  "type": "number"
+                },
+                "kv": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "control_mode": {
+                  "const": "velocity"
+                }
+              },
+              "required": [
+                "control_mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "kp": {
+                  "type": "null"
+                },
+                "kv": {
+                  "type": "number",
+                  "minimum": 1e-09
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "control_mode": {
+                  "const": "torque"
+                }
+              },
+              "required": [
+                "control_mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "kp": {
+                  "type": "null"
+                },
+                "kv": {
+                  "type": "null"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 1024
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!~)[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1073741824
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "model",
+    "units",
+    "joints"
+  ]
+}

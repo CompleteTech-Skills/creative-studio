@@ -72,6 +72,8 @@ source inventories; fixture checks do not grant production-art approval.
 
 The additive [cinematic authoring contracts](references/cinematics3d-contracts.md) define versioned effect stacks, immutable references and explicit capability admission. These are authoring contracts; effect execution and final silent cinematic delivery remain separate acceptance work.
 
+The additive [robotics simulation contracts](references/robotics-sim-contracts.md) define records for joint actuators, link mass and inertia, and synthetic camera datasets. `python scripts/robotics_sim.py validate --file FILE` checks one. No MJCF or SDF file is written and no dataset is rendered yet.
+
 ## Explicit silent video exports
 
 The [silent-video API](references/silent-video.md) encodes exact opaque PNG inventories to independently verified video-only H.264 MP4 or VP9 WebM. It rejects every audio stream, checks actual decoded frames and timestamps, and publishes exclusively after verification. Existing H.264/AAC production review movies retain their audio behavior. This media layer does not claim completed 3D rendering or HDR/EXR delivery.
