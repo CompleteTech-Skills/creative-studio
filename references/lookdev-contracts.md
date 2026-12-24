@@ -57,6 +57,8 @@ Supported scalar graph nodes have a memoized static range analysis: constants, m
 
 `default_surface()` returns explicit physically plausible dielectric defaults: linear base color 0.8, roughness 0.5, metallic/transmission/emission/coat/sheen/anisotropy zero, IOR 1.5, full opaque coverage and unit dielectric specular strength. It returns fresh nested objects. Validation never silently injects defaults. True displacement, transmission and opacity are separate properties; declaring them does not enable a renderer feature.
 
+`lookdev_gaffer_presets.py` builds these lighting documents for a subject of any size; see [studio gaffer rigs](lookdev-gaffer.md).
+
 ## Reproduce the contract workflow
 
 ```bash
