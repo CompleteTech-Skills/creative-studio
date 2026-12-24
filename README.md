@@ -397,6 +397,7 @@ flowchart LR
 | `scripts/production_demo.py` / `production_regression_demo.py` | Retained production-art pilot and separate model-free regression scenes |
 | `scripts/production_sources.py` / `production_bundle.py` | Exact source transport and verified complete-project bundle transport |
 | `scripts/character_decomposition.py` | Source-preserving character import, semantic component extraction, deterministic reconstruction and validation |
+| `scripts/vfx2d_compositor.py` | Adds a ground shadow, a rim light and a glow to a [transparent drawing](references/vfx2d-compositor.md) |
 | `scripts/decomposition_masks.py` / `scripts/decomposition_spec.py` | Bounded source-space masks and strict extensible character contracts |
 | `scripts/decomposition_review.py` | Source-bound component corrections, review evidence and revision restoration |
 | `scripts/decomposition_package.py` / `scripts/decomposition_reuse.py` | Validated portable layer packages and provenance-tracked forward generation inputs |
