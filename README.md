@@ -387,6 +387,7 @@ flowchart LR
 | `scripts/validate_atlas.py` | Checks geometry, used and unused cells, and transparency |
 | `scripts/make_contact_sheet.py` | Lays out every frame on one sheet for a human-eye check |
 | `scripts/render_animation_previews.py` | Renders one GIF per row so motion can be judged |
+| `scripts/vfx2d_inbetween.py` | Draws frames between two transparent key drawings by [blending their outlines](references/vfx2d-inbetween.md) |
 | `scripts/export_assets.py` | Frames, atlas, stills, GIF/WebP and bounded browser state-machine playback |
 | `scripts/asset_exporters.py` | Printable cards, flipbooks, boards, stimuli, Xcursor and craft grids |
 | `scripts/demonstrate.py` | Original capability demonstrations plus selected character-state fixture workflows |
