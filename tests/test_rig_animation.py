@@ -25,6 +25,27 @@ class RigAnimationTests(unittest.TestCase):
         np.testing.assert_allclose(evaluate_track(track,1),[1.5,0,0])
         track.update(path='rotation',values=[[0,0,0,1],[0,0,1,0]],in_tangents=[[0]*4]*2,out_tangents=[[0]*4]*2)
         self.assertAlmostEqual(np.linalg.norm(evaluate_track(track,1)),1)
+    def test_cubic_rotation_blends_antipodal_and_negative_dot_keys_on_the_shorter_arc(self):
+        def track(end, in_tangent=(0., 0., 0., 0.), out_tangent=(0., 0., 0., 0.)):
+            return dict(target='b0', path='rotation', interpolation='CUBICSPLINE', times=[0., 2.],
+                        values=[[0., 0., 0., 1.], list(end)], in_tangents=[[0.]*4, list(in_tangent)],
+                        out_tangents=[list(out_tangent), [0.]*4])
+        near = axis_angle([0, 0, 1], 1.)
+        slope = np.array([0., .1, .3, -.2])
+        for u in (.25, .5, .75):
+            with self.subTest(case='antipodal', u=u):
+                np.testing.assert_allclose(evaluate_track(track([0., 0., 0., -1.]), 2*u), [0, 0, 0, 1], atol=1e-12)
+            with self.subTest(case='negative dot', u=u):
+                # Flipping a key's sign flips its incoming tangent; the rotation is unchanged.
+                expected = evaluate_track(track(near, slope, [0., 0., .25, 0.]), 2*u)
+                flipped = track(-near, -slope, [0., 0., .25, 0.])
+                saved = deepcopy(flipped)
+                np.testing.assert_allclose(evaluate_track(flipped, 2*u), expected, atol=1e-12)
+                self.assertEqual(flipped, saved)
+
+    def test_cubic_negative_values_outside_rotation_keep_their_sign(self):
+        track=dict(times=[0.,1.],values=[[1,0,0],[-1,0,0]],in_tangents=[[0]*3]*2,out_tangents=[[0]*3]*2,path='translation',interpolation='CUBICSPLINE')
+        np.testing.assert_allclose(evaluate_track(track,.5),[0,0,0],atol=1e-12)
     def test_slerp_changes_real_pose_and_duplicate_channels_fail(self):
         r=self.rig;pose=evaluate_animation(r,'bend',.25)['pose'];self.assertAlmostEqual(qangle(pose['bones']['b1']['rotation'],[0,0,0,1]),.4)
         bad=deepcopy(r.clips['bend']);bad['tracks'].append(deepcopy(bad['tracks'][0]))

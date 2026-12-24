@@ -71,6 +71,9 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
     if track['interpolation'] == 'CUBICSPLINE':
         a, b = values[left], values[right]
         out_tangent = np.asarray(track['out_tangents'][left]);in_tangent = np.asarray(track['in_tangents'][right])
+        if track['path'] == 'rotation' and np.dot(a, b) < 0:
+            # q and -q are one rotation; like slerp, blend along the shorter arc.
+            b, in_tangent = -b, -in_tangent
         result = (2*u**3-3*u**2+1)*a+(u**3-2*u**2+u)*dt*out_tangent+(-2*u**3+3*u**2)*b+(u**3-u**2)*dt*in_tangent
         return quaternion(result) if track['path'] == 'rotation' else result
     if track['path'] == 'rotation':return slerp(values[left], values[right], u)
