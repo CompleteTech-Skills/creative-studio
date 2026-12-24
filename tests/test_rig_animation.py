@@ -12,6 +12,7 @@ from rig_facial import apply_expressions
 from rig_retarget import build_retarget_profile,retarget_animation,retarget_pose
 from rig_skinning import evaluate_deformation
 from rig_errors import RigError
+from rig_models import Geometry
 
 
 class RigAnimationTests(unittest.TestCase):
@@ -73,6 +74,40 @@ class RigAnimationTests(unittest.TestCase):
         with self.assertRaises(RigError):build_retarget_profile(self.rig,target)
         profile['source_rig']='wrong'
         with self.assertRaises(RigError):retarget_animation(self.rig,target,'bend',profile=profile)
+
+    def test_retarget_without_measurable_height_reports_scale_code(self):
+        source=self.rig;target=fixture(self.temp.name,name='height-target')
+        full=source.geometry
+        def reshaped(positions):
+            geometry=deepcopy(full);geometry.meshes[0].positions=np.asarray(positions,dtype=float).reshape(-1,3)
+            return geometry
+        cases={'no meshes':Geometry([],[]),'no vertices':reshaped([]),
+               'one vertex':reshaped([[0,1,0]]),'flat':reshaped([[0,1,0],[1,1,0],[0,1,1]])}
+        for name,geometry in cases.items():
+            for side in ('source','target','both'):
+                with self.subTest(case=name,side=side):
+                    source.geometry=geometry if side!='target' else full
+                    target.geometry=geometry if side!='source' else full
+                    with self.assertRaises(RigError) as caught:build_retarget_profile(source,target)
+                    self.assertEqual(caught.exception.report['code'],'RIG_RETARGET_SCALE')
+        source.geometry=full;target.geometry=Geometry([],[])
+        with self.assertRaises(RigError) as caught:retarget_animation(source,target,'bend')
+        self.assertEqual(caught.exception.report['code'],'RIG_RETARGET_SCALE')
+
+    def test_retarget_height_ignores_only_meshes_without_vertices(self):
+        source=self.rig;target=fixture(self.temp.name,name='mixed-target')
+        target.geometry.meshes[0].positions[:,1]*=1.5
+        empty=deepcopy(target.geometry.meshes[0]);empty.id='empty';empty.positions=np.zeros((0,3))
+        for meshes in ([empty],[]):
+            for rig in (source,target):rig.geometry.meshes[1:]=deepcopy(meshes)
+            with self.subTest(empty_meshes=len(meshes)):
+                self.assertAlmostEqual(build_retarget_profile(source,target)['root_scale'],1.5)
+        # A single vertex has no height alone but still extends a measurable character.
+        full=float(np.ptp(source.geometry.meshes[0].positions[:,1]))
+        point=deepcopy(empty);point.id='point'
+        point.positions=np.array([[0.,source.geometry.meshes[0].positions[:,1].max()+full,0.]])
+        source.geometry.meshes.append(point)
+        self.assertAlmostEqual(build_retarget_profile(source,target)['root_scale'],.75)
 
     def test_identity_retarget_preserves_authored_contact_orientation(self):
         source=self.rig;target=fixture(self.temp.name,name='contact-target')
