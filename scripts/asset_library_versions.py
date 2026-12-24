@@ -8,15 +8,17 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import re
+from os import PathLike
 from typing import Protocol
 
-from asset_library import MAX_VERSIONS
+from asset_library import MAX_VERSIONS, legacy_roundtrip, read_source_bytes
 from asset_library_contracts import ID_PATTERN, VERSION_PATTERN, validate
 from asset_library_types import AssetRef, AssetVersion
-from rig_errors import RigError
+from rig_errors import RigError, decode_json, object_hash
 
 MAX_EVENTS = 4096
 MAX_CONSUMERS = 1024
+MAX_BINDINGS = 1024
 _EVENT_FIELDS = {'schema_version', 'operation', 'reference', 'previous', 'reason', 'consumers'}
 _SELECTION_OPERATIONS = ('promote', 'rollback')
 
@@ -24,6 +26,8 @@ _SELECTION_OPERATIONS = ('promote', 'rollback')
 class LifecycleStore(Protocol):
     def resolve(self, reference: AssetRef) -> AssetVersion: ...
     def inspect(self, reference: AssetRef, *, verify_payloads: bool = True) -> AssetVersion: ...
+    def register(self, manifest: AssetVersion, sources: dict[str, str | PathLike[str]], *,
+                 expected_identity_refs: list[AssetRef] | None = None) -> AssetRef: ...
     def list_references(self, *, limit: int = MAX_VERSIONS) -> list[AssetRef]: ...
     def append_event(self, stream: str, *, expected_revision: int, document: dict) -> dict: ...
     def events(self, stream: str) -> list[dict]: ...
@@ -218,6 +222,27 @@ class AssetVersions:
     def compare(self, previous, candidate):
         return compare_manifests(self.library.resolve(exact(previous)), self.library.resolve(exact(candidate)))
 
+    def create(self, manifest, sources, *, previous=None):
+        """Register a new immutable version; originals and prior versions stay live."""
+        validate(manifest, 'AssetVersion')
+        known = self.history(manifest['identity']['id'])
+        if previous is None and known:
+            fail('PREVIOUS', 'Existing identities require an explicit previous version.')
+        if previous is not None:
+            before = self.library.resolve(exact(previous))
+            comparison = compare_manifests(before, manifest)
+            if not comparison['allowed']: fail('SEMVER', 'Version increment does not cover the changed native interface.')
+            if exact(previous) not in manifest['provenance']['parents']:
+                fail('PROVENANCE', 'A new version must retain its exact parent reference.')
+            if before['metadata']['license'] != manifest['metadata']['license'] or before['metadata']['author'] != manifest['metadata']['author']:
+                fail('ATTRIBUTION', 'Changing source attribution/license requires a separate audited rights migration.')
+            if not set(manifest['metadata']['allowed_uses']) <= set(before['metadata']['allowed_uses']):
+                fail('LICENSE', 'Version creation cannot broaden allowed uses.')
+            required_evidence = {f['sha256'] for f in before['provenance']['license_evidence']}
+            if not required_evidence <= {f['sha256'] for f in manifest['provenance']['license_evidence']}:
+                fail('LICENSE', 'New versions must retain original license evidence.')
+        return self.library.register(deepcopy(manifest), sources, expected_identity_refs=known)
+
     def promotion_plan(self, reference, *, consumers=None):
         """Inspect an exact candidate and report the revision used for selection."""
         reference = exact(reference)
@@ -320,3 +345,148 @@ def _collections(value):
 def _reason(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 2048:
         fail('REASON', 'An explicit bounded reason is required.')
+
+
+class ScopedResolver:
+    """Ordered explicit roots; persisted bindings contain names and exact refs."""
+    def __init__(self, libraries, *, project_library=None):
+        if not isinstance(libraries, list) or not 1 <= len(libraries) <= 32:
+            fail('SCOPE', 'Configure one to 32 explicitly ordered library roots.')
+        self.libraries = {}
+        for entry in libraries:
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                fail('SCOPE', 'Each library scope requires a name and store.')
+            name, library = entry
+            name = identifier(name)
+            if name in self.libraries: fail('SCOPE', 'Duplicate library scope name.')
+            self.libraries[name] = library
+        if project_library is not None:
+            identifier(project_library)
+        if project_library is not None and project_library not in self.libraries:
+            fail('SCOPE', 'Project library must be an explicitly configured root.')
+        self.project_library = project_library
+
+    def select(self, asset_id, *, reference=None):
+        identifier(asset_id)
+        if reference is not None and exact(reference)['id'] != asset_id:
+            fail('IDENTITY', 'Exact reference has a different asset identity.')
+        for name, library in self.libraries.items():
+            candidates = AssetVersions(library).history(asset_id)
+            if not candidates: continue
+            chosen = exact(reference) if reference is not None else AssetVersions(library).state(asset_id)['promoted']
+            if chosen is None: fail('UNSELECTED', 'Highest precedence library has no explicit promoted version.')
+            # A broken shadowing root fails closed, never falls through to a
+            # same-named object in another library.
+            library.resolve(chosen)
+            return dict(library=name, reference=chosen)
+        fail('MISSING', 'Asset is absent from all explicitly configured roots.')
+
+    def load(self, binding):
+        if not isinstance(binding, dict) or set(binding) != {'library', 'reference'}:
+            fail('BINDING', 'Binding requires an exact reference and library name.')
+        library = self.libraries.get(identifier(binding['library']))
+        if library is None: fail('SCOPE', 'Pinned library is unavailable; implicit fallback is forbidden.')
+        return library.resolve(exact(binding['reference']))
+
+    def bindings(self, project_id):
+        if self.project_library is None: fail('SCOPE', 'Configure a project-local store for durable pins.')
+        owner = self.libraries[self.project_library]
+        stream = 'asset-bindings.' + hashlib.sha256(identifier(project_id).encode('utf-8')).hexdigest()
+        state = dict(revision=0, bindings={})
+        for item in _event_stream(owner, stream):
+            doc = item['document']
+            if item['stream'] != stream or item['revision'] != state['revision'] + 1 or not isinstance(doc, dict) or set(doc) != {'schema_version', 'bindings'} or doc['schema_version'] != 1:
+                fail('BINDING', 'Invalid project binding history.')
+            if not isinstance(doc['bindings'], dict) or len(doc['bindings']) > MAX_BINDINGS: fail('BINDING', 'Invalid project binding collection.')
+            for name, binding in doc['bindings'].items():
+                identifier(name)
+                if not isinstance(binding, dict) or set(binding) != {'library', 'reference'}: fail('BINDING', 'Malformed exact binding.')
+                identifier(binding['library']); exact(binding['reference'])
+            state = dict(revision=item['revision'], bindings=deepcopy(doc['bindings']))
+        return state
+
+    def bind(self, project_id, slot, binding, *, expected_revision):
+        identifier(slot); self.load(binding)
+        state = self.bindings(project_id)
+        if revision(expected_revision) != state['revision']: fail('CONFLICT', 'Project binding snapshot is stale.')
+        if state['revision'] >= MAX_EVENTS: fail('LIMIT', 'Binding history has reached its event budget.')
+        values = {**state['bindings'], slot: deepcopy(binding)}
+        if len(values) > MAX_BINDINGS: fail('LIMIT', 'Project binding count exceeds admission.')
+        return self.libraries[self.project_library].append_event('asset-bindings.' + hashlib.sha256(identifier(project_id).encode('utf-8')).hexdigest(),
+            expected_revision=expected_revision, document=dict(schema_version=1, bindings=values))
+
+
+class LegacyMigration:
+    """Non-destructive native adapters. Unsupported owners remain explicit.
+
+    Migration retains exact originals in the new immutable library version. It
+    never rewrites a source package, and rollback changes only a local selected
+    version. Existing native validators continue to own native document meaning.
+    """
+    def __init__(self, library):
+        self.library = library
+
+    def preview(self, manifest, sources, *, native_path):
+        validate(manifest, 'AssetVersion')
+        kind = manifest['identity']['kind']
+        if kind not in ('legacy-pet', 'legacy-cast', 'legacy-clip', 'rig'):
+            fail('MIGRATION', 'No verified native migration adapter for this kind.')
+        if native_path not in sources: fail('MIGRATION', 'Native source is absent from supplied inventory.')
+        payload = read_source_bytes(sources[native_path])
+        legacy_roundtrip(kind, payload)
+        records = {item['path']: item for item in manifest['files']}
+        if set(sources) != set(records): fail('MIGRATION', 'Migration requires the complete exact inventory.')
+        source_hashes = {}
+        for name, path in sources.items():
+            content = read_source_bytes(path)
+            digest = hashlib.sha256(content).hexdigest()
+            if records[name]['sha256'] != digest or records[name]['bytes'] != len(content):
+                fail('MIGRATION', 'Source differs from declared migration bytes.')
+            source_hashes[name] = dict(sha256=digest, bytes=len(content))
+            if records[name]['format'] == 'json':
+                _native_reference_closure(decode_json(content), records)
+        if records[native_path] not in manifest['provenance']['sources']:
+            fail('MIGRATION', 'Original native source must remain provenance evidence.')
+        plan = dict(schema_version=1, native_kind=kind, native_path=native_path,
+                    manifest=deepcopy(manifest), sources=source_hashes,
+                    source_mutation=False, native_id_preserved=True,
+                    readiness='payload-verification-only')
+        plan['sha256'] = object_hash(plan)
+        return plan
+
+    def apply(self, plan, sources):
+        if not isinstance(plan, dict) or set(plan) != {'schema_version', 'native_kind', 'native_path', 'manifest', 'sources', 'source_mutation', 'native_id_preserved', 'readiness', 'sha256'}:
+            fail('MIGRATION', 'Unknown migration plan fields.')
+        saved = deepcopy(plan); expected = saved.pop('sha256')
+        if object_hash(saved) != expected: fail('MIGRATION', 'Migration preview hash changed.')
+        current = self.preview(plan['manifest'], sources, native_path=plan['native_path'])
+        if current != plan: fail('MIGRATION', 'Migration source or plan changed after preview.')
+        # register independently rereads and verifies all originals in its
+        # transaction. Missing content cannot become ready through this adapter.
+        reference = AssetVersions(self.library).create(plan['manifest'], sources)
+        self.library.resolve(reference)
+        return dict(reference=reference, native_kind=plan['native_kind'],
+                    original_files=plan['sources'], source_mutation=False,
+                    rollback='Select a retained previous version; immutable migrated bytes are never deleted.',
+                    readiness='payload-verified', production_approved=False)
+
+
+def _native_reference_closure(document, records):
+    """Conservatively require every retained hash-bound native file reference.
+
+    Native documents retain their original identifiers and path spellings. We do
+    not rewrite a missing file into a plausible replacement or omit a reference
+    because its role is not understood by the migration adapter.
+    """
+    pending = [document]; visited = 0
+    while pending:
+        item = pending.pop(); visited += 1
+        if visited > 100000: fail('MIGRATION', 'Native reference graph exceeds migration budget.')
+        if isinstance(item, dict):
+            for path_key, hash_key in [('path', 'sha256'), ('receipt_path', 'receipt_sha256')]:
+                if path_key in item and hash_key in item:
+                    path = item[path_key]
+                    if not isinstance(path, str) or path not in records or records[path]['sha256'] != item[hash_key]:
+                        fail('MIGRATION', 'A hash-bound native dependency is absent or mismatched.')
+            pending.extend(item.values())
+        elif isinstance(item, list): pending.extend(item)

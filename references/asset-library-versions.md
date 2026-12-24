@@ -73,10 +73,42 @@ They preserve published manifests and payloads. The optional collection adapter
 for offline search can use this owner directly; callers still rebuild derived
 indexes after metadata changes.
 
-This slice preserves #460 at `6212d2d8373e12618bd28eb039e05bbfa0327912`
-and adds the collections API from #310 at
-`80c827e6e4e68adb6cb4c1dff81caf9abb50d9f6`. Checked creation, scoped
-defaults and pins, and legacy migration remain follow-up work under open #142.
+## Creating versions
+
+Use `versions.create(manifest, sources, previous=reference)` for checked
+creation. Omit `previous` only for a new identity. Creation enforces the
+version increment described above and retains the exact parent, stable
+identity, author, license and original license evidence. Allowed uses may
+narrow. Creation passes the observed identity history to
+`AssetLibrary.register` as `expected_identity_refs`. The registry compares
+the snapshot under its writer lock, so a concurrent registration invalidates
+the attempt. Reload the history before retrying.
+
+## Named libraries and project bindings
+
+`ScopedResolver` takes an ordered list of explicitly named stores. The first
+store containing an identity shadows later stores. A missing default or broken
+exact reference fails there. `select` returns a library name and an exact
+reference. `bind` persists the pair in a configured project store using the
+observed revision. `load` follows that pair even when the shared default changes.
+Reopen a relocated store under the same name to keep bindings intact.
+
+## Legacy migration
+
+`LegacyMigration.preview` uses the native validators for legacy pet profiles,
+casts, clips and rig documents. It checks the supplied inventory against the
+manifest, requires original source provenance and verifies hash-bound native
+file references. `apply` repeats those checks before registering the original
+bytes and preserving native IDs. Unsupported kinds, missing or changed files
+and stale plans fail. The owning cast and native validator remain responsible
+for complete clip semantics. Migration verifies stored payloads and grants no
+production approval.
+
+## Earlier validation
+
+The original slice preserved #460 at `6212d2d8373e12618bd28eb039e05bbfa0327912`
+and added the collections API from #310 at
+`80c827e6e4e68adb6cb4c1dff81caf9abb50d9f6`.
 
 Local validation on 18 November 2026 used Linux x86_64 and Python 3.12.14.
 The latest tested integration source is
