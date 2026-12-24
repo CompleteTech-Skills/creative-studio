@@ -152,6 +152,8 @@ def primitive(kind, **p):
         half=0 if kind=='sphere' else h/2-r
         profile=[(0,-half-r)]
         profile += [(r*math.sin(math.pi*i/rings), -half+r*-math.cos(math.pi*i/rings)) for i in range(1,rings//2+1)]
+        # An odd ring count has no latitude at the equator, so close the lower hemisphere explicitly.
+        if kind=='capsule' and rings%2: profile.append((r,-half))
         if half: profile.append((r,half))
         profile += [(r*math.sin(math.pi*i/rings),half-r*math.cos(math.pi*i/rings)) for i in range(rings//2+1,rings)]
         profile += [(0,half+r)]

@@ -99,6 +99,34 @@ class GeometryTests(unittest.TestCase):
             center=tri.mean(axis=0)
             self.assertFalse(-.5<center[0]<.5 and 0<center[1]<2)
 
+    def test_capsule_hemispheres_are_symmetric_for_odd_and_even_rings(self):
+        segments=16
+        for radius,height in ((1,4),(1,2),(.3,1.7)):
+            for rings in (4,5,7,12):
+                with self.subTest(radius=radius,height=height,rings=rings):
+                    mesh=primitive('capsule',radius=radius,height=height,segments=segments,rings=rings)
+                    v=np.array(mesh.vertices);f=np.array(mesh.triangles);half=height/2-radius
+                    # Each pole is one vertex; every latitude between them is one run of segments.
+                    levels=v[1:-1].reshape(-1,segments,3)
+                    radii=np.hypot(levels[:,:,0],levels[:,:,2]);y=levels[:,0,1]
+                    np.testing.assert_allclose(levels[:,:,1],np.repeat(y[:,None],segments,axis=1),atol=0)
+                    np.testing.assert_allclose(radii,np.repeat(radii[:,:1],segments,axis=1),atol=1e-12)
+                    self.assertTrue((np.diff(y)>0).all())
+                    np.testing.assert_allclose(y,-y[::-1],atol=1e-12)
+                    np.testing.assert_allclose(radii[:,0],radii[::-1,0],atol=1e-12)
+                    np.testing.assert_allclose(v[[0,-1]],[[0,-height/2,0],[0,height/2,0]],atol=1e-12)
+                    for equator in (-half,half):
+                        found=radii[np.isclose(y,equator,rtol=0,atol=1e-12)]
+                        self.assertEqual(len(found),1)
+                        np.testing.assert_allclose(found,radius,atol=1e-12)
+                    # Every latitude lies on its own hemisphere, never on a taper between them.
+                    np.testing.assert_allclose(np.hypot(radii[:,0],np.abs(y)-half),radius,atol=1e-12)
+                    edges=[(int(a),int(b)) for face in f for a,b in zip(face,np.roll(face,-1))]
+                    self.assertEqual(len(set(edges)),len(edges))
+                    self.assertEqual({(b,a) for a,b in edges},set(edges))
+                    volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
+                    self.assertGreater(volume,0)
+
     def test_invalid_dimensions_and_profiles_rejected(self):
         for kwargs in (dict(width=0),dict(width=float('nan')),dict(no_such_parameter=1)):
             with self.assertRaises(RigError):primitive('box',**kwargs)
