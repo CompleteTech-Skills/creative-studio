@@ -1,13 +1,20 @@
 """Real glTF vector transforms checked against independent literal expectations."""
+import json
 from pathlib import Path
 import tempfile
 import unittest
 import numpy as np
 
-from rig_gltf import GltfBuilder, export_geometry
+from rig_gltf import GltfBuilder, export_geometry, node_matrix
 from rig_import import load_character_model
 from rig_jobs import create_run
 from rig_errors import RigError, sha256
+from rig_math import axis_angle, decompose
+from rig_skeleton import evaluate_fk
+
+ROOT = Path(__file__).resolve().parents[1]
+# The local scale Blender wrote for the left thigh of the committed humanoid sample.
+BLENDER_SCALE = [1.0000014305114746, 1., 1.0000234842300415]
 
 
 class RigImportTransformTests(unittest.TestCase):
@@ -133,3 +140,133 @@ class RigImportTransformTests(unittest.TestCase):
                           +second*mesh.morphs['twist'][semantic][0])
                 np.testing.assert_allclose(actual/np.linalg.norm(actual),
                                            expected/np.linalg.norm(expected), atol=1e-7)
+
+
+def read_document(path):
+    data = path.read_bytes()
+    return json.loads(data[20:20+int.from_bytes(data[12:16], 'little')])
+
+
+class RigImportScaleNoiseTests(unittest.TestCase):
+    """Float32 bone-scale noise is removed; shear above it is still refused."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.positions = np.array([[0, 0, 0], [1, 1, 0], [0, 0, 1.]])
+
+    def chain(self, scales, *, matrix=False, clip=None, turns=None):
+        """Skin one triangle to a bone chain; by default every child bends away from its parent."""
+        turns = [0.]+[.8]*(len(scales)-1) if turns is None else turns
+        builder = GltfBuilder();nodes = [];world = np.eye(4);inverse = []
+        for i, (scale, turn) in enumerate(zip(scales, turns)):
+            node = dict(translation=[0., .25, .1], scale=list(map(float, scale)),
+                        rotation=axis_angle([1, .3, .2], turn).tolist())
+            local = node_matrix(node);world = world @ local
+            if matrix:node = dict(matrix=local.T.ravel().tolist())
+            if i+1 < len(scales):node['children'] = [i+1]
+            nodes.append(node);inverse.append(np.linalg.inv(world))
+        attributes = dict(POSITION=builder.accessor(self.positions, 'VEC3', bounds=True),
+                          JOINTS_0=builder.accessor([[0, 0, 0, 0]]*3, 'VEC4', 5123),
+                          WEIGHTS_0=builder.accessor([[1, 0, 0, 0]]*3, 'VEC4'))
+        builder.json['meshes'] = [dict(primitives=[dict(attributes=attributes, indices=builder.accessor([0, 1, 2], 'SCALAR', 5123))])]
+        builder.json['skins'] = [dict(joints=list(range(len(scales))), inverseBindMatrices=builder.accessor(inverse, 'MAT4'))]
+        builder.json['nodes'] = nodes+[dict(mesh=0, skin=0)]
+        builder.json['scenes'] = [dict(nodes=[0, len(nodes)])]
+        if clip:
+            interpolation, times, keys = clip
+            sampler = dict(input=builder.accessor(times, 'SCALAR', bounds=True), output=builder.accessor(keys, 'VEC3'), interpolation=interpolation)
+            builder.json['animations'] = [dict(name='move', samplers=[sampler], channels=[dict(sampler=0, target=dict(node=0, path='scale'))])]
+        path = self.root/'chain.glb'
+        builder.write(path)
+        return path
+
+    def assert_shear(self, path):
+        with self.assertRaises(RigError) as caught:load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
+
+    def bones(self, model):
+        return [next(b for b in model.skeleton['bones'] if b['evidence']['reference'] == f'glTF node {i}')
+                for i in range(len(model.skeleton['bones'])-('import-root' == model.skeleton['root']))]
+
+    def scales(self, model):
+        return np.array([b['rest']['scale'] for b in self.bones(model)])
+
+    def test_committed_blender_exports_import_with_their_joints_and_clips(self):
+        for name in ('humanoid', 'quadruped', 'robotic', 'winged-creature'):
+            with self.subTest(name=name):
+                folder = ROOT/'examples/rig-3d'/name/'exports'
+                model, native = (load_character_model(folder/f) for f in ('character.roundtrip.glb', 'character.glb'))
+                actual, expected = ({b['id']: np.array(b['head']) for b in m.skeleton['bones']} for m in (model, native))
+                self.assertEqual(set(actual), set(expected))
+                # Blender saved the winged creature in a clip pose that lowers its root by 45 mm.
+                root = native.skeleton['root']
+                for bone in expected:
+                    np.testing.assert_allclose(actual[bone]-actual[root], expected[bone]-expected[root], atol=1e-5)
+                self.assertEqual(set(model.clips), set(native.clips))
+                poses = [None]
+                for clip in model.clips.values():
+                    pose = dict(bones={}, morphs={});poses.append(pose)
+                    for track in clip['tracks']:
+                        if track['path'] != 'weights':
+                            pose['bones'].setdefault(track['target'], {})[track['path']] = track['values'][len(track['values'])//2]
+                for pose in poses:
+                    for world in evaluate_fk(model.skeleton, pose).values():decompose(world)
+
+    def test_scale_noise_becomes_uniform_without_moving_joints_or_vertices(self):
+        for matrix in (False, True):
+            for unit in (.01, 1., 100.):
+                with self.subTest(matrix=matrix, unit=unit):
+                    path = self.chain([BLENDER_SCALE, [1, 1, 1], BLENDER_SCALE[::-1], [1, 1, 1]], matrix=matrix)
+                    before = path.read_bytes()
+                    model = load_character_model(path, scale=unit)
+                    self.assertEqual(path.read_bytes(), before)
+                    scales = self.scales(model)
+                    np.testing.assert_allclose(scales, scales[:, :1]*[1, 1, 1], rtol=1e-12)
+                    np.testing.assert_allclose(scales[:, 0], [unit, 1, 1, 1], rtol=1e-5)
+                    world = np.eye(4)
+                    for node, bone in zip(read_document(path)['nodes'], self.bones(model)):
+                        world = world @ node_matrix(node)
+                        np.testing.assert_allclose(bone['head'], world[:3, 3]*unit, rtol=1e-12, atol=1e-14)
+                    np.testing.assert_allclose(model.geometry.meshes[0].positions, self.positions*unit, atol=1e-6*unit)
+
+    def test_shear_above_the_noise_is_still_refused(self):
+        for spread in (1.1e-4, 1e-3, .01, .5):
+            for other in ([1, 1, 1], BLENDER_SCALE):
+                for matrix in (False, True):
+                    with self.subTest(spread=spread, other=other, matrix=matrix):
+                        self.assert_shear(self.chain([[1, 1+spread, 1], other, other], matrix=matrix))
+
+    def test_reflections_are_still_refused(self):
+        for reflected in ([-1, 1, 1], [-1, -1, -1], [-1.00002, 1, 1]):
+            with self.subTest(reflected=reflected):
+                self.assert_shear(self.chain([BLENDER_SCALE, reflected, [1, 1, 1]]))
+
+    def test_small_scales_cannot_add_up_to_real_shear(self):
+        # Every bone is inside the noise limit, but together they stretch one axis by 0.2%.
+        scales = [[1, 1, 1.00009]]*24+[[1, 1, 1]]
+        load_character_model(self.chain(scales, turns=[0.]*25))
+        self.assert_shear(self.chain(scales, turns=[0.]*24+[.8]))
+
+    def test_accepted_skeletons_keep_their_exact_scales(self):
+        # Uneven scales that no rotated child turns into shear were always accepted.
+        for scales in ([BLENDER_SCALE], [[1, 1, 1], BLENDER_SCALE], [[1, 1, 1], [1, 2, 1]]):
+            with self.subTest(scales=scales):
+                np.testing.assert_allclose(self.scales(load_character_model(self.chain(scales))), scales, rtol=0, atol=1e-14)
+
+    def test_real_scales_survive_beside_noise(self):
+        model = load_character_model(self.chain([BLENDER_SCALE, [2, 2, 2], [1, 1.5, .5]]))
+        np.testing.assert_allclose(self.scales(model)[1:], [[2, 2, 2], [1, 1.5, .5]], rtol=1e-12)
+
+    def test_scale_keys_lose_the_same_noise_and_keep_real_motion(self):
+        tangent, stretch = [.1, .2, .3], [1, 1.5, 1]
+        for interpolation in ('LINEAR', 'STEP', 'CUBICSPLINE'):
+            with self.subTest(interpolation=interpolation):
+                cubic = interpolation == 'CUBICSPLINE'
+                keys = [tangent, BLENDER_SCALE, tangent, tangent, stretch, tangent] if cubic else [BLENDER_SCALE, stretch]
+                path = self.chain([BLENDER_SCALE, [1, 1, 1], [1, 1, 1]], clip=(interpolation, [0, 1], keys))
+                track = load_character_model(path, scale=10.).clips['move']['tracks'][0]
+                np.testing.assert_allclose(track['values'][0], [10*np.mean(BLENDER_SCALE)]*3, rtol=1e-12)
+                np.testing.assert_allclose(track['values'][1], [10, 15, 10], rtol=1e-12)
+                if cubic:np.testing.assert_allclose(track['in_tangents'], [[1, 2, 3]]*2, rtol=1e-6)
