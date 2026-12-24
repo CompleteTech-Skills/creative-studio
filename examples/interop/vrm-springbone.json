@@ -2,6 +2,7 @@
   "schema_version": 1,
   "kind": "vrm-springbone",
   "id": "sample-ears",
+  "version": "1.0.0",
   "specVersion": "1.0",
   "colliders": [
     {

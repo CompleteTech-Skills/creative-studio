@@ -10,8 +10,9 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
-from interop_contracts import KINDS, validate_document
+from interop_contracts import KINDS, VERSION, validate_document
 from rig_errors import RigError, read_json
 
 PACKAGES = {'usd-core': 'pxr', 'pygltflib': 'pygltflib', 'jsonschema': 'jsonschema'}
@@ -25,7 +26,10 @@ def _package(distribution, module):
         version = importlib.metadata.version(distribution)
     except importlib.metadata.PackageNotFoundError:
         version = None  # pxr can also come from a source build with no wheel metadata.
-    return dict(installed=importlib.util.find_spec(module) is not None, version=version)
+    spec = importlib.util.find_spec(module)
+    # A leftover directory without package files also yields a specification, but no origin.
+    installed = spec is not None and (spec.origin is not None or version is not None)
+    return dict(installed=installed, version=version)
 
 
 def _blender(probe, timeout):
@@ -50,7 +54,7 @@ def capabilities(*, probe_blender=False, timeout=60):
     tools = {name: _package(name, module) for name, module in PACKAGES.items()}
     tools['usdchecker'] = dict(installed=shutil.which('usdchecker') is not None)
     tools['blender'] = _blender(probe_blender, timeout)
-    return dict(schema_version=1, network_calls=False, discovery_only=not probe_blender, tools=tools,
+    return dict(schema_version=1, implementation_version=VERSION, network_calls=False, discovery_only=not probe_blender, tools=tools,
                 missing=sorted(name for name, tool in tools.items() if not tool['installed']),
                 contracts=list(KINDS), implemented=['capability-discovery', 'document-validation'],
                 not_implemented=['usd-export', 'usd-import', 'vrm-export', 'vrm-import'],
@@ -72,14 +76,16 @@ def main(argv=None):
             result = capabilities(probe_blender=args.probe_blender)
         else:
             document = validate_document(read_json(args.file))
-            result = dict(valid=True, kind=document['kind'], id=document['id'], source_ready=False,
+            result = dict(ok=True, schema_version=1, kind=document['kind'], id=document['id'],
+                          version=document['version'], contract_valid=True, payloads_verified=False,
+                          network_calls=False,
                           evidence_scope='document shape and local relationships only; '
                                          'referenced bones, meshes and files were not read')
-        print(json.dumps(result, sort_keys=True, allow_nan=False))
+        print(json.dumps(result, indent=2, allow_nan=False))
         return 0
     except (RigError, OSError) as exc:
         report = exc.report if isinstance(exc, RigError) else dict(code='INTEROP_IO', message=str(exc))
-        print(json.dumps(dict(error=report), sort_keys=True, allow_nan=False))
+        print(json.dumps(dict(ok=False, error=report), indent=2), file=sys.stderr)
         return 2
 
 

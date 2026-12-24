@@ -18,6 +18,7 @@ import math
 from rig_contracts import arr, obj
 from rig_errors import RigError, finite_json, portable_name, require
 
+VERSION = '1.0.0'
 VRM_LICENSE_URL = 'https://vrm.dev/licenses/1.0/'
 _SIDES = ('left', 'right')
 
@@ -48,6 +49,9 @@ def definitions() -> dict:
     end = r'(?![\s\S])'
     identifier = dict(type='string', pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}' + end)
     digest = dict(type='string', pattern=r'^[0-9a-f]{64}' + end)
+    # The same revision pattern as the Model3D documents.
+    version = dict(type='string', maxLength=64,
+                   pattern=r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' + end)
     text = dict(type='string', minLength=1, maxLength=4096)
     url = dict(type='string', maxLength=2048, pattern=r'^https?://[^\s/]+[^\s]*' + end)
     boolean = {'type': 'boolean'}
@@ -61,7 +65,7 @@ def definitions() -> dict:
 
     def document(kind, fields, optional=()):
         fields = dict(schema_version={'type': 'integer', 'const': 1}, kind={'const': kind},
-                      id=identifier, **fields)
+                      id=identifier, version=version, **fields)
         return obj(fields, [name for name in fields if name not in optional])
 
     usd = document('usd-export-spec', dict(
@@ -71,7 +75,7 @@ def definitions() -> dict:
 
     meta = obj(dict(
         name=text, version=text, authors=arr(text, 1, 256), licenseUrl={'const': VRM_LICENSE_URL},
-        copyrightInformation=text, contactInformation=text, references=arr(text, 0, 256),
+        copyrightInformation=text, contactInformation=text, references=arr(text, 1, 256),
         thirdPartyLicenses=text, otherLicenseUrl=url,
         avatarPermission={'enum': ['onlyAuthor', 'onlySeparatelyLicensedPerson', 'everyone']},
         allowExcessivelyViolentUsage=boolean, allowExcessivelySexualUsage=boolean,
@@ -79,7 +83,7 @@ def definitions() -> dict:
         allowPoliticalOrReligiousUsage=boolean, allowAntisocialOrHateUsage=boolean,
         creditNotation={'enum': ['required', 'unnecessary']}, allowRedistribution=boolean,
         modification={'enum': ['prohibited', 'allowModification', 'allowModificationRedistribution']}),
-        ['name', 'version', 'authors', 'licenseUrl'])
+        ['name', 'version', 'authors', 'licenseUrl', 'avatarPermission', 'commercialUsage'])
     range_map = obj(dict(inputMaxValue=degrees, outputScale=degrees))
     look_at = obj(dict(type={'enum': ['bone', 'expression']}, offsetFromHeadBone=vector,
                        rangeMapHorizontalInner=range_map, rangeMapHorizontalOuter=range_map,
@@ -88,7 +92,7 @@ def definitions() -> dict:
     manifest = document('vrm-manifest', dict(
         specVersion={'const': '1.0'}, meta=meta,
         humanoid=obj(dict(humanBones=obj({name: identifier for name in HUMAN_BONES}, REQUIRED_HUMAN_BONES))),
-        lookAt=look_at, firstPerson=obj(dict(meshAnnotations=arr(annotation, 0, 4096)))),
+        lookAt=look_at, firstPerson=obj(dict(meshAnnotations=arr(annotation, 1, 4096)))),
         ['lookAt', 'firstPerson'])
 
     shape = {'oneOf': [
@@ -195,7 +199,13 @@ def _vrm_springbone(value):
 
 
 def _loss_report(value):
-    _unique(value['features'], 'feature', 'Loss report entry')
+    # One feature can end in several ways, for example three materials kept and one approximated.
+    seen = set()
+    for entry in value['features']:
+        outcome = (entry['feature'], entry['disposition'])
+        _need(outcome not in seen, 'DUPLICATE', f'Loss report lists {outcome[0]} as {outcome[1]} more than once.',
+              asset=outcome[0], correction='Combine the entries and add their counts.')
+        seen.add(outcome)
     for name in ('source', 'target'):
         if name in value:
             portable_name(value[name]['path'])

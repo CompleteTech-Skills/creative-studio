@@ -2,6 +2,7 @@
   "schema_version": 1,
   "kind": "interop-loss-report",
   "id": "robot-usda-loss",
+  "version": "1.0.0",
   "direction": "export",
   "format": "usda",
   "source": {

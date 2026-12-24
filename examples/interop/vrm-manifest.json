@@ -2,6 +2,7 @@
   "schema_version": 1,
   "kind": "vrm-manifest",
   "id": "sample-avatar",
+  "version": "1.0.0",
   "specVersion": "1.0",
   "meta": {
     "name": "Sample Avatar",

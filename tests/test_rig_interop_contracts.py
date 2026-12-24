@@ -56,7 +56,7 @@ class SchemaTests(ContractCase):
         for kind in KINDS:
             with self.subTest(kind):
                 for change in ({'extra': 1}, {'schema_version': 2}, {'schema_version': 1.0},
-                               {'schema_version': True}, {'id': '../escape'}, {'id': 'line\n'}):
+                               {'schema_version': True}, {'id': '../escape'}, {'id': 'line\n'}, {'version': '1.0'}, {'version': 'v1.0.0'}):
                     self.rejects({**example(kind), **change}, 'INTEROP_SCHEMA')
                 for name in set(example(kind)) - {'kind', 'lookAt', 'firstPerson'}:
                     value = example(kind); del value[name]
@@ -119,15 +119,15 @@ class VrmManifestTests(ContractCase):
         value = example('vrm-manifest'); value['humanoid']['humanBones']['leftHand'] = 'hand.right'
         self.rejects(value, 'INTEROP_BONE_REUSED', 'hand.right')
 
-    def test_metadata_requires_authorship_version_and_the_vrm_license(self):
-        for name in ('name', 'version', 'authors', 'licenseUrl'):
+    def test_metadata_requires_authorship_license_and_usage_terms(self):
+        for name in ('name', 'version', 'authors', 'licenseUrl', 'avatarPermission', 'commercialUsage'):
             value = example('vrm-manifest'); del value['meta'][name]
             self.rejects(value, 'INTEROP_SCHEMA', name)
-        for change in ({'authors': []}, {'licenseUrl': 'https://example.com/license'}, {'avatarPermission': 'anyone'},
+        for change in ({'authors': []}, {'references': []}, {'licenseUrl': 'https://example.com/license'}, {'avatarPermission': 'anyone'},
                        {'otherLicenseUrl': 'file:///license'}, {'allowRedistribution': 'no'}):
             value = example('vrm-manifest'); value['meta'].update(change)
             self.rejects(value, 'INTEROP_SCHEMA')
-        value = example('vrm-manifest'); value['meta']['otherLicenseUrl'] = 'https://example.com/license'
+        value = example('vrm-manifest'); value['meta'].update(otherLicenseUrl='https://example.com/license', references=['Original'])
         validate_document(value)
 
     def test_look_at_and_first_person_rules(self):
@@ -139,6 +139,8 @@ class VrmManifestTests(ContractCase):
         self.rejects(value, 'INTEROP_SCHEMA')
         value = example('vrm-manifest'); value['firstPerson']['meshAnnotations'][1]['mesh'] = 'body'
         self.rejects(value, 'INTEROP_DUPLICATE', 'body')
+        value['firstPerson']['meshAnnotations'] = []
+        self.rejects(value, 'INTEROP_SCHEMA')
 
 
 class SpringBoneTests(ContractCase):
@@ -179,17 +181,23 @@ class SpringBoneTests(ContractCase):
 
 
 class LossReportTests(ContractCase):
-    def test_losses_need_a_reason_and_every_feature_is_listed_once(self):
+    def test_losses_need_a_reason(self):
         for index, code in ((0, None), (1, 'INTEROP_SCHEMA'), (2, 'INTEROP_SCHEMA')):
             value = example('interop-loss-report'); value['features'][index].pop('reason', None)
             if code:
                 self.rejects(value, code, 'reason')
             else:
                 validate_document(value)
-        value = example('interop-loss-report'); value['features'].append(value['features'][0])
-        self.rejects(value, 'INTEROP_DUPLICATE', 'mesh.triangles')
         for change in ({'features': []}, {'direction': 'both'}, {'source': dict(path='a.json', sha256='0')}):
             self.rejects({**example('interop-loss-report'), **change}, 'INTEROP_SCHEMA')
+
+    def test_a_feature_can_have_several_outcomes_but_each_only_once(self):
+        value = example('interop-loss-report')
+        value['features'] = [dict(feature='material.opacity', disposition='preserved', count=3),
+                             dict(feature='material.opacity', disposition='approximated', count=1, reason='Rounded.')]
+        validate_document(value)
+        value['features'].append(dict(feature='material.opacity', disposition='preserved', count=2))
+        self.rejects(value, 'INTEROP_DUPLICATE', 'material.opacity as preserved')
 
     def test_paths_are_portable(self):
         reference = dict(path='../secret.usda', sha256='0' * 64)
@@ -208,8 +216,8 @@ class RuntimeIsolationTests(unittest.TestCase):
 
     def test_validation_without_jsonschema_names_the_optional_requirement(self):
         result = run_cli('validate', '--file', str(EXAMPLES / 'usd-export-spec.json'), isolated=True)
-        self.assertEqual((result.returncode, result.stderr), (2, ''))
-        error = json.loads(result.stdout)['error']
+        self.assertEqual((result.returncode, result.stdout), (2, ''))
+        error = json.loads(result.stderr)['error']
         self.assertEqual(error['code'], 'INTEROP_DEPENDENCY')
         self.assertIn('requirements-rig.txt', error['message'])
 
@@ -223,6 +231,12 @@ class RuntimeIsolationTests(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertEqual(report['tools']['usd-core'], dict(installed=True, version=None))
         self.assertEqual(report['missing'], ['blender', 'usdchecker'])
+
+    def test_leftover_package_directories_are_not_installed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'pxr/__pycache__').mkdir(parents=True)
+            result = run_cli('capabilities', isolated=True, PYTHONPATH=folder)
+        self.assertEqual(json.loads(result.stdout)['tools']['usd-core'], dict(installed=False, version=None))
 
     def test_blender_is_started_only_on_request(self):
         def completed(stdout='', code=0):
@@ -253,16 +267,19 @@ class CliTests(unittest.TestCase):
             result = run_cli('validate', '--file', str(EXAMPLES / (kind + '.json')))
             self.assertEqual((result.returncode, result.stderr), (0, ''))
             report = json.loads(result.stdout)
-            self.assertEqual((report['valid'], report['kind'], report['source_ready']), (True, kind, False))
+            self.assertEqual({name: report[name] for name in ('ok', 'kind', 'id', 'version', 'contract_valid', 'payloads_verified')},
+                             dict(ok=True, kind=kind, id=example(kind)['id'], version='1.0.0',
+                                  contract_valid=True, payloads_verified=False))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'bad.json'
             for payload, code in ((b'{"kind":1,"kind":2}', 'RIG_JSON_DUPLICATE'), (b'\xff', 'RIG_JSON'), (b'{}', 'INTEROP_KIND')):
                 path.write_bytes(payload)
                 result = run_cli('validate', '--file', str(path))
-                self.assertEqual((result.returncode, result.stderr), (2, ''))
-                self.assertEqual(json.loads(result.stdout)['error']['code'], code)
+                self.assertEqual((result.returncode, result.stdout), (2, ''))
+                report = json.loads(result.stderr)
+                self.assertEqual((report['ok'], report['error']['code']), (False, code))
             result = run_cli('validate', '--file', str(Path(folder) / 'absent.json'))
-            self.assertEqual((result.returncode, json.loads(result.stdout)['error']['code']), (2, 'INTEROP_IO'))
+            self.assertEqual((result.returncode, json.loads(result.stderr)['error']['code']), (2, 'INTEROP_IO'))
 
 
 if __name__ == '__main__':
