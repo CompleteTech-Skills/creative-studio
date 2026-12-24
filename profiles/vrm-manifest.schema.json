@@ -1,0 +1,543 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "vrm-manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "vrm-manifest"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "specVersion": {
+      "const": "1.0"
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "authors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "licenseUrl": {
+          "const": "https://vrm.dev/licenses/1.0/"
+        },
+        "copyrightInformation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "contactInformation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "thirdPartyLicenses": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "otherLicenseUrl": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https?://[^\\s/]+[^\\s]*(?![\\s\\S])"
+        },
+        "avatarPermission": {
+          "enum": [
+            "onlyAuthor",
+            "onlySeparatelyLicensedPerson",
+            "everyone"
+          ]
+        },
+        "allowExcessivelyViolentUsage": {
+          "type": "boolean"
+        },
+        "allowExcessivelySexualUsage": {
+          "type": "boolean"
+        },
+        "commercialUsage": {
+          "enum": [
+            "personalNonProfit",
+            "personalProfit",
+            "corporation"
+          ]
+        },
+        "allowPoliticalOrReligiousUsage": {
+          "type": "boolean"
+        },
+        "allowAntisocialOrHateUsage": {
+          "type": "boolean"
+        },
+        "creditNotation": {
+          "enum": [
+            "required",
+            "unnecessary"
+          ]
+        },
+        "allowRedistribution": {
+          "type": "boolean"
+        },
+        "modification": {
+          "enum": [
+            "prohibited",
+            "allowModification",
+            "allowModificationRedistribution"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "authors",
+        "licenseUrl",
+        "avatarPermission",
+        "commercialUsage"
+      ]
+    },
+    "humanoid": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "humanBones": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "hips": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "spine": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftUpperArm": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftLowerArm": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftHand": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftUpperLeg": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftLowerLeg": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftFoot": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightUpperArm": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightLowerArm": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightHand": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightUpperLeg": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightLowerLeg": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightFoot": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "chest": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "upperChest": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "neck": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftEye": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightEye": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "jaw": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftShoulder": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftToes": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightShoulder": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightToes": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftThumbMetacarpal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftThumbProximal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftThumbDistal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftIndexProximal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftIndexIntermediate": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftIndexDistal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftMiddleProximal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftMiddleIntermediate": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftMiddleDistal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftRingProximal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftRingIntermediate": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftRingDistal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftLittleProximal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftLittleIntermediate": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "leftLittleDistal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightThumbMetacarpal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightThumbProximal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightThumbDistal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightIndexProximal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightIndexIntermediate": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightIndexDistal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightMiddleProximal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightMiddleIntermediate": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightMiddleDistal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightRingProximal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightRingIntermediate": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightRingDistal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightLittleProximal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightLittleIntermediate": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            },
+            "rightLittleDistal": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+            }
+          },
+          "required": [
+            "hips",
+            "spine",
+            "head",
+            "leftUpperArm",
+            "leftLowerArm",
+            "leftHand",
+            "leftUpperLeg",
+            "leftLowerLeg",
+            "leftFoot",
+            "rightUpperArm",
+            "rightLowerArm",
+            "rightHand",
+            "rightUpperLeg",
+            "rightLowerLeg",
+            "rightFoot"
+          ]
+        }
+      },
+      "required": [
+        "humanBones"
+      ]
+    },
+    "lookAt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "bone",
+            "expression"
+          ]
+        },
+        "offsetFromHeadBone": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1000000000.0,
+            "maximum": 1000000000.0
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "rangeMapHorizontalInner": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "inputMaxValue": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 180
+            },
+            "outputScale": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 180
+            }
+          },
+          "required": [
+            "inputMaxValue",
+            "outputScale"
+          ]
+        },
+        "rangeMapHorizontalOuter": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "inputMaxValue": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 180
+            },
+            "outputScale": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 180
+            }
+          },
+          "required": [
+            "inputMaxValue",
+            "outputScale"
+          ]
+        },
+        "rangeMapVerticalDown": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "inputMaxValue": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 180
+            },
+            "outputScale": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 180
+            }
+          },
+          "required": [
+            "inputMaxValue",
+            "outputScale"
+          ]
+        },
+        "rangeMapVerticalUp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "inputMaxValue": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 180
+            },
+            "outputScale": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 180
+            }
+          },
+          "required": [
+            "inputMaxValue",
+            "outputScale"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "offsetFromHeadBone",
+        "rangeMapHorizontalInner",
+        "rangeMapHorizontalOuter",
+        "rangeMapVerticalDown",
+        "rangeMapVerticalUp"
+      ]
+    },
+    "firstPerson": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meshAnnotations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "mesh": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+              },
+              "type": {
+                "enum": [
+                  "auto",
+                  "both",
+                  "thirdPersonOnly",
+                  "firstPersonOnly"
+                ]
+              }
+            },
+            "required": [
+              "mesh",
+              "type"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 4096
+        }
+      },
+      "required": [
+        "meshAnnotations"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "specVersion",
+    "meta",
+    "humanoid"
+  ]
+}

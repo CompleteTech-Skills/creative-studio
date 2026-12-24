@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "kind": "vrm-manifest",
+  "id": "sample-avatar",
+  "version": "1.0.0",
+  "specVersion": "1.0",
+  "meta": {
+    "name": "Sample Avatar",
+    "version": "1.0.0",
+    "authors": [
+      "Example Author"
+    ],
+    "licenseUrl": "https://vrm.dev/licenses/1.0/",
+    "avatarPermission": "onlyAuthor",
+    "commercialUsage": "personalNonProfit"
+  },
+  "humanoid": {
+    "humanBones": {
+      "hips": "pelvis",
+      "spine": "spine",
+      "chest": "chest",
+      "neck": "neck",
+      "head": "head",
+      "jaw": "jaw",
+      "leftEye": "eye.left",
+      "leftShoulder": "clavicle.left",
+      "leftUpperArm": "upper-arm.left",
+      "leftLowerArm": "forearm.left",
+      "leftHand": "hand.left",
+      "leftUpperLeg": "thigh.left",
+      "leftLowerLeg": "shin.left",
+      "leftFoot": "foot.left",
+      "leftToes": "toe.left",
+      "leftThumbMetacarpal": "thumb.1.left",
+      "leftThumbProximal": "thumb.2.left",
+      "leftThumbDistal": "thumb.3.left",
+      "leftIndexProximal": "index.1.left",
+      "leftIndexIntermediate": "index.2.left",
+      "leftIndexDistal": "index.3.left",
+      "leftMiddleProximal": "middle.1.left",
+      "leftMiddleIntermediate": "middle.2.left",
+      "leftMiddleDistal": "middle.3.left",
+      "leftRingProximal": "ring.1.left",
+      "leftRingIntermediate": "ring.2.left",
+      "leftRingDistal": "ring.3.left",
+      "leftLittleProximal": "pinky.1.left",
+      "leftLittleIntermediate": "pinky.2.left",
+      "leftLittleDistal": "pinky.3.left",
+      "rightEye": "eye.right",
+      "rightShoulder": "clavicle.right",
+      "rightUpperArm": "upper-arm.right",
+      "rightLowerArm": "forearm.right",
+      "rightHand": "hand.right",
+      "rightUpperLeg": "thigh.right",
+      "rightLowerLeg": "shin.right",
+      "rightFoot": "foot.right",
+      "rightToes": "toe.right",
+      "rightThumbMetacarpal": "thumb.1.right",
+      "rightThumbProximal": "thumb.2.right",
+      "rightThumbDistal": "thumb.3.right",
+      "rightIndexProximal": "index.1.right",
+      "rightIndexIntermediate": "index.2.right",
+      "rightIndexDistal": "index.3.right",
+      "rightMiddleProximal": "middle.1.right",
+      "rightMiddleIntermediate": "middle.2.right",
+      "rightMiddleDistal": "middle.3.right",
+      "rightRingProximal": "ring.1.right",
+      "rightRingIntermediate": "ring.2.right",
+      "rightRingDistal": "ring.3.right",
+      "rightLittleProximal": "pinky.1.right",
+      "rightLittleIntermediate": "pinky.2.right",
+      "rightLittleDistal": "pinky.3.right"
+    }
+  },
+  "lookAt": {
+    "type": "bone",
+    "offsetFromHeadBone": [
+      0,
+      0.06,
+      0
+    ],
+    "rangeMapHorizontalInner": {
+      "inputMaxValue": 90,
+      "outputScale": 10
+    },
+    "rangeMapHorizontalOuter": {
+      "inputMaxValue": 90,
+      "outputScale": 10
+    },
+    "rangeMapVerticalDown": {
+      "inputMaxValue": 90,
+      "outputScale": 10
+    },
+    "rangeMapVerticalUp": {
+      "inputMaxValue": 90,
+      "outputScale": 10
+    }
+  },
+  "firstPerson": {
+    "meshAnnotations": [
+      {
+        "mesh": "body",
+        "type": "auto"
+      },
+      {
+        "mesh": "hair",
+        "type": "thirdPersonOnly"
+      }
+    ]
+  }
+}
