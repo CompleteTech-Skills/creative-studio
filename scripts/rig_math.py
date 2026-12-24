@@ -55,6 +55,12 @@ def axis_angle(axis: Sequence[float], angle: float) -> np.ndarray:
     return np.r_[unit(axis) * math.sin(angle / 2), math.cos(angle / 2)]
 
 
+def _close(actual: np.ndarray, expected, atol: float = 1e-8) -> bool:
+    """np.allclose for finite inputs, without its per-call overhead on tiny matrices."""
+    expected = np.asarray(expected)
+    return bool((np.abs(actual - expected) <= atol + 1e-5 * np.abs(expected)).all())
+
+
 def qmatrix(value: Sequence[float]) -> np.ndarray:
     x, y, z, w = quaternion(value)
     return np.array([[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
@@ -64,7 +70,7 @@ def qmatrix(value: Sequence[float]) -> np.ndarray:
 
 def matrix_quaternion(matrix: np.ndarray) -> np.ndarray:
     m = np.asarray(matrix, dtype=np.float64)[:3, :3]
-    require(np.isfinite(m).all() and np.allclose(m.T @ m, np.eye(3), atol=1e-6)
+    require(np.isfinite(m).all() and _close(m.T @ m, np.eye(3), atol=1e-6)
             and np.linalg.det(m) > 0, 'RIG_ROTATION_MATRIX', 'Rotation matrix must be orthonormal and proper.')
     trace = float(np.trace(m))
     if trace > 0:
@@ -142,12 +148,12 @@ def compose(translation=(0., 0., 0.), rotation=IDENTITY_Q, scale=(1., 1., 1.)) -
 
 def decompose(matrix: np.ndarray) -> dict:
     m = np.asarray(matrix, dtype=np.float64)
-    require(m.shape == (4, 4) and np.isfinite(m).all() and np.allclose(m[3], [0, 0, 0, 1]),
+    require(m.shape == (4, 4) and np.isfinite(m).all() and _close(m[3], [0, 0, 0, 1]),
             'RIG_MATRIX', 'Expected finite affine 4×4 transform.')
     scale = np.linalg.norm(m[:3, :3], axis=0)
     require(np.all(scale > EPS), 'RIG_SINGULAR_TRANSFORM', 'Singular transforms are unsupported.')
     rot = m[:3, :3] / scale
-    require(np.linalg.det(rot) > 0 and np.allclose(rot.T @ rot, np.eye(3), atol=1e-6),
+    require(np.linalg.det(rot) > 0 and _close(rot.T @ rot, np.eye(3), atol=1e-6),
             'RIG_SHEAR', 'Reflections or shear require an explicit mesh repair before rigging.')
     return dict(translation=m[:3, 3].tolist(), rotation=matrix_quaternion(rot).tolist(), scale=scale.tolist())
 

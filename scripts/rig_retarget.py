@@ -8,7 +8,7 @@ from rig_constraints import apply_constraints
 from rig_contracts import validate_contract
 from rig_errors import require
 from rig_math import decompose, qinverse, qmul, quaternion
-from rig_skeleton import evaluate_fk, hierarchy_order, neutral_pose
+from rig_skeleton import bone_world, evaluate_fk, hierarchy_order, neutral_pose
 
 
 def _roles(rig):
@@ -52,11 +52,18 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
     src_bones = {b['id']: b for b in source.skeleton['bones']};dst_bones = {b['id']: b for b in target.skeleton['bones']}
     require(set(mapping) <= set(src_bones) and set(reverse) <= set(dst_bones), 'RIG_RETARGET_MAPPING', 'Retarget mapping references missing joints.')
     source_world = evaluate_fk(source.skeleton, pose);result = neutral_pose(target.skeleton, pose['id']+'-retargeted')
+    # Parents come first and are final once visited, so one pass places every joint.
+    target_world, target_rotation = {}, {}
     for name in hierarchy_order(target.skeleton):
-        if name not in reverse:continue
-        original = reverse[name];bone = dst_bones[name]
+        bone = dst_bones[name]
+        if name not in reverse:
+            target_world[name] = bone_world(bone, result['bones'].get(name, {}), target_world.get(bone['parent']))
+            continue
+        original = reverse[name]
         world_q = qmul(decompose(source_world[original])['rotation'], profile['orientation_offsets'][original])
-        parent = bone['parent'];parent_q = decompose(evaluate_fk(target.skeleton, result)[parent])['rotation'] if parent else [0, 0, 0, 1]
+        parent = bone['parent']
+        if parent and parent not in target_rotation:target_rotation[parent] = decompose(target_world[parent])['rotation']
+        parent_q = target_rotation[parent] if parent else [0, 0, 0, 1]
         values = result['bones'].setdefault(name, {})
         values['rotation'] = quaternion(qmul(qinverse(parent_q), world_q)).tolist()
         incoming = pose['bones'].get(original, {})
@@ -66,6 +73,7 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
             values['translation'] = (np.asarray(bone['rest']['translation'])+delta*scale).tolist()
         if 'scale' in incoming:
             values['scale'] = (np.asarray(bone['rest']['scale'])*np.asarray(incoming['scale'])/src_bones[original]['rest']['scale']).tolist()
+        target_world[name] = bone_world(bone, values, target_world.get(parent))
     assigned_morphs = set()
     for source_mesh, weights in pose.get('morphs', {}).items():
         for name, amount in weights.items():

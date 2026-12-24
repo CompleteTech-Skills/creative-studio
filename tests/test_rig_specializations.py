@@ -1,7 +1,9 @@
 from copy import deepcopy
 from pathlib import Path
 import tempfile
+import time
 import unittest
+from unittest import mock
 import numpy as np
 from rig_test_helpers import fixture
 from rig_demo import create_demo
@@ -9,7 +11,10 @@ from rig_facial import apply_expressions,gaze_at,finger_controls,appendage_contr
 from rig_attachments import socket_world,attach_prop,detach_prop,transfer_prop,prop_world,solve_grasp
 from rig_skeleton import neutral_pose,evaluate_fk,mirror_pose
 from rig_skinning import evaluate_deformation
-from rig_math import decompose,axis_angle,compose,qmatrix
+from rig_math import decompose,axis_angle,compose,qinverse,qmatrix,qmul,quaternion
+from rig_constraints import apply_constraints
+import rig_retarget
+import rig_skeleton
 from rig_errors import RigError
 from rig_states import rig_capabilities,map_states
 from rig_models import Geometry,Mesh,RigAsset,SkinWeights,validate_geometry
@@ -500,3 +505,99 @@ class RigSpecializationTests(unittest.TestCase):
                                                            rest[joint],rtol=0,atol=1e-12)
             self.assertEqual(renamed_neutral,neutral_pose(renamed.skeleton))
         self.assertEqual(neutral,neutral_pose(skeleton))
+
+
+def full_fk_retarget(source,target,pose,profile):
+    """Reference joint loop: evaluate the whole target skeleton again for every joint."""
+    reverse={b:a for a,b in profile['mapping'].items()}
+    src={b['id']:b for b in source.skeleton['bones']};dst={b['id']:b for b in target.skeleton['bones']}
+    world=evaluate_fk(source.skeleton,pose);result=neutral_pose(target.skeleton,pose['id']+'-retargeted')
+    for name in rig_skeleton.hierarchy_order(target.skeleton):
+        if name not in reverse:continue
+        original=reverse[name];bone=dst[name];incoming=pose['bones'].get(original,{})
+        parent_q=decompose(evaluate_fk(target.skeleton,result)[bone['parent']])['rotation'] if bone['parent'] else [0,0,0,1]
+        goal=qmul(decompose(world[original])['rotation'],profile['orientation_offsets'][original])
+        values=result['bones'][name]=dict(rotation=quaternion(qmul(qinverse(parent_q),goal)).tolist())
+        if 'translation' in incoming:
+            ratio=profile['root_scale'] if bone['parent'] is None else bone['length']/src[original]['length']
+            moved=np.asarray(incoming['translation'])-src[original]['rest']['translation']
+            values['translation']=(np.asarray(bone['rest']['translation'])+moved*ratio).tolist()
+        if 'scale' in incoming:
+            values['scale']=(np.asarray(bone['rest']['scale'])*incoming['scale']/src[original]['rest']['scale']).tolist()
+    result['morphs']=deepcopy(pose['morphs'])
+    return apply_constraints(target.skeleton,result,target.manifest['controllers']['constraints'])[0]
+
+
+class RetargetSinglePassTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp=tempfile.TemporaryDirectory();cls.addClassCleanup(cls.temp.cleanup);cls.pairs={}
+        for kind,proportions in (('humanoid',(.82,1.18,1.)),('quadruped',(.82,.72,.88))):
+            source,_=create_demo(Path(cls.temp.name)/kind,kind,animate=False)
+            target,_=create_demo(Path(cls.temp.name)/(kind+'-target'),kind,identifier=kind+'-target',
+                                 proportions=proportions,animate=False)
+            cls.pairs[kind]=(source,target)
+
+    @staticmethod
+    def pose(rig,seed=0):
+        """Turn every joint, move and uniformly scale some, and set one morph."""
+        rng=np.random.default_rng(seed);pose=neutral_pose(rig.skeleton)
+        for index,bone in enumerate(rig.skeleton['bones']):
+            rest=bone['rest'];values=pose['bones'][bone['id']]={}
+            values['rotation']=quaternion(qmul(rest['rotation'],axis_angle(rng.normal(size=3),rng.uniform(-.6,.6)))).tolist()
+            if index%3==0:values['translation']=(np.asarray(rest['translation'])+rng.uniform(-.05,.05,3)).tolist()
+            if index%5==0:values['scale']=(np.asarray(rest['scale'])*rng.uniform(.8,1.2)).tolist()
+        mesh=next((m for m in rig.geometry.meshes if m.morphs),None)
+        if mesh is not None:pose['morphs']={mesh.id:{next(iter(mesh.morphs)):.4}}
+        return pose
+
+    def assert_same_pose(self,actual,expected):
+        self.assertEqual(actual['morphs'],expected['morphs'])
+        self.assertEqual(set(actual['bones']),set(expected['bones']))
+        for name,values in expected['bones'].items():
+            self.assertEqual(set(actual['bones'][name]),set(values))
+            for channel,value in values.items():
+                np.testing.assert_allclose(actual['bones'][name][channel],value,rtol=0,atol=1e-12,err_msg=name+' '+channel)
+
+    def test_matches_full_fk_per_joint(self):
+        for kind,(source,target) in self.pairs.items():
+            reordered=deepcopy(target);reordered.skeleton['bones'].reverse()
+            for label,rig in (('same',source),('proportions',target),('reversed',reordered)):
+                profile=rig_retarget.build_retarget_profile(source,rig)
+                for seed in range(2):
+                    with self.subTest(kind=kind,target=label,seed=seed):
+                        pose=self.pose(source,seed)
+                        self.assert_same_pose(rig_retarget.retarget_pose(source,rig,pose,profile),
+                                              full_fk_retarget(source,rig,pose,profile))
+
+    def test_unmapped_joints_still_carry_their_parents_motion(self):
+        for kind,(source,target) in self.pairs.items():
+            with self.subTest(kind=kind):
+                profile=rig_retarget.build_retarget_profile(source,target)
+                parents={b['parent'] for b in target.skeleton['bones']}
+                inner=[b['id'] for b in target.skeleton['bones'] if b['parent'] and b['id'] in parents][::2]
+                self.assertTrue(inner)
+                profile['mapping']={a:b for a,b in profile['mapping'].items() if b not in inner}
+                pose=self.pose(source)
+                self.assert_same_pose(rig_retarget.retarget_pose(source,target,pose,profile),
+                                      full_fk_retarget(source,target,pose,profile))
+
+    def test_each_target_joint_is_placed_once(self):
+        for kind,(source,target) in self.pairs.items():
+            with self.subTest(kind=kind):
+                profile=rig_retarget.build_retarget_profile(source,target);pose=self.pose(source)
+                with mock.patch.object(rig_skeleton,'transform_matrix',wraps=rig_skeleton.transform_matrix) as placed:
+                    rig_retarget.retarget_pose(source,target,pose,profile)
+                self.assertEqual(placed.call_count,len(source.skeleton['bones'])+len(target.skeleton['bones']))
+
+    def test_humanoid_is_much_faster_than_full_fk_per_joint(self):
+        # The joint counts above pin the algorithm. This bound sits well below the
+        # measured gain so that a busy runner does not fail it.
+        source,target=self.pairs['humanoid'];self.assertEqual(len(target.skeleton['bones']),57)
+        profile=rig_retarget.build_retarget_profile(source,target);pose=self.pose(source);best={}
+        for _ in range(4):
+            for function in (full_fk_retarget,rig_retarget.retarget_pose):
+                start=time.perf_counter()
+                for _ in range(5):function(source,target,pose,profile)
+                best[function]=min(best.get(function,np.inf),time.perf_counter()-start)
+        self.assertGreater(best[full_fk_retarget]/best[rig_retarget.retarget_pose],2.5)
