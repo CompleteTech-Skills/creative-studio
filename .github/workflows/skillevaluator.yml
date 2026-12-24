@@ -29,9 +29,6 @@ jobs:
     # The scanner ships as a container, so this job needs a runner with Docker.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    permissions:
-      contents: read
-      security-events: write # Code Scanning upload from main only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -64,6 +61,8 @@ jobs:
             -r json,markdown,sarif -o /reports --min-score 80 "${waivers[@]}" \
             > "$reports/console.log" 2>&1 || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
+      # Repository policy allows only listed actions/* actions, so SARIF is kept here
+      # and not sent to Code Scanning.
       - name: Retain the JSON, Markdown and SARIF reports
         if: ${{ !cancelled() && steps.scan.outputs.status != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -73,31 +72,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Check the evidence and apply the verdict
-        id: gate
         env:
           SCAN_STATUS: ${{ steps.scan.outputs.status }}
         run: python3 -I .github/scripts/skillevaluator_gate.py "$RUNNER_TEMP/skillevaluator" "$SCAN_STATUS" "$TIER1_MODE"
-      # Pull requests keep SARIF in the artifact. Uploading it there would open a review
-      # conversation per finding, and main requires every conversation to be resolved.
-      - name: Publish complete results from main to Code Scanning
-        if: ${{ !cancelled() && steps.gate.outputs.sarif != '' && github.ref == 'refs/heads/main' }}
-        # Repository policy allows only the listed actions/* actions, so use the runner's GitHub CLI.
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SARIF: ${{ steps.gate.outputs.sarif }}
-        run: |
-          endpoint="repos/$GITHUB_REPOSITORY/code-scanning/sarifs"
-          gzip -c "$SARIF" | base64 -w 0 > "$RUNNER_TEMP/sarif.b64"
-          id=$(jq -n --rawfile sarif "$RUNNER_TEMP/sarif.b64" \
-            '{commit_sha: env.GITHUB_SHA, ref: env.GITHUB_REF, sarif: $sarif}' |
-            gh api --method POST "$endpoint" --input - --jq .id)
-          for _ in {1..30}; do
-            state=$(gh api "$endpoint/$id" --jq .processing_status)
-            case "$state" in
-              complete) echo "Code Scanning accepted the report."; exit 0 ;;
-              pending) sleep 5 ;;
-              *) echo "::error::Code Scanning could not process the report."; exit 1 ;;
-            esac
-          done
-          echo "::error::Code Scanning did not finish processing the report."
-          exit 1

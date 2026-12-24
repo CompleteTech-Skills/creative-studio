@@ -28,7 +28,7 @@ def load(path):
 
 
 def read_reports(directory, status):
-    """Return the verdict and SARIF path once all three reports agree."""
+    """Return the verdict once all three reports agree."""
     if status not in ('0', '1'):
         raise EvidenceError(f'the scanner stopped with exit status {status or "unknown"}')
     found = sorted(Path(directory).glob('skillevaluator-output-*.sarif.json'))
@@ -54,7 +54,7 @@ def read_reports(directory, status):
         raise EvidenceError('the SARIF report has no invocation') from error
     if successful is not (not incomplete):
         raise EvidenceError('the SARIF and JSON reports disagree on completeness')
-    return report, sarif
+    return report
 
 
 def summarize(report, mode):
@@ -69,27 +69,18 @@ def summarize(report, mode):
     return '\n'.join([*lines, '', 'The full reports are in this run\'s artifact.', ''])
 
 
-def append(variable, text):
-    if os.environ.get(variable):
-        with open(os.environ[variable], 'a', encoding='utf-8') as stream:
-            stream.write(text)
-
-
 def main(directory, status, mode):
     if mode not in ('advisory', 'enforce'):
         print('::error::TIER1_MODE must be advisory or enforce.')
         return 2
     try:
-        report, sarif = read_reports(directory, status)
+        report = read_reports(directory, status)
     except EvidenceError as error:
         print(f'::error::SkillEvaluator did not complete: {error}. See console.log in the artifact.')
         return 2
-    append('GITHUB_STEP_SUMMARY', summarize(report, mode))
-    # An incomplete scan would close alerts that it never looked at.
-    if report['incomplete_scans']:
-        print('::warning::The scan is incomplete, so it is not published to Code Scanning.')
-    else:
-        append('GITHUB_OUTPUT', f'sarif={sarif}\n')
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
+            stream.write(summarize(report, mode))
     if report['overall_passed']:
         print('SkillEvaluator Tier 1 passed.')
         return 0

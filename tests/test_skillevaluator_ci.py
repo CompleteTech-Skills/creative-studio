@@ -34,38 +34,35 @@ class GateTests(unittest.TestCase):
         (self.reports / (base + '.md')).write_text('# Report\n', encoding='utf-8')
 
     def gate(self, status, mode='advisory'):
-        output, summary = self.root / 'output', self.root / 'summary'
-        for path in (output, summary):
-            path.write_text('', encoding='utf-8')
+        summary = self.root / 'summary'
+        summary.write_text('', encoding='utf-8')
         result = subprocess.run([sys.executable, '-I', str(GATE), str(self.reports), status, mode],
-                                env={**os.environ, 'GITHUB_OUTPUT': str(output),
-                                     'GITHUB_STEP_SUMMARY': str(summary)},
+                                env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary)},
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.stderr, '')
-        return result.returncode, output.read_text(encoding='utf-8'), summary.read_text(encoding='utf-8')
+        return result.returncode, summary.read_text(encoding='utf-8')
 
-    def test_pass_is_green_and_publishable_in_both_modes(self):
+    def test_pass_is_green_in_both_modes(self):
         self.write()
         for mode in ('advisory', 'enforce'):
             with self.subTest(mode=mode):
-                code, output, summary = self.gate('0', mode)
-                self.assertEqual((code, output), (0, f'sarif={self.reports / (BASE + ".sarif.json")}\n'))
+                code, summary = self.gate('0', mode)
+                self.assertEqual(code, 0)
                 self.assertIn(f'passed ({mode})', summary)
 
     def test_failed_verdict_blocks_only_when_enforced(self):
         self.write(status='failed')
-        code, output, summary = self.gate('1')
+        code, summary = self.gate('1')
         self.assertEqual(code, 0)
-        self.assertIn('sarif=', output)
         self.assertIn('| 77.5 | 2 | 13 | 44 | 381 |', summary)
         self.assertEqual(self.gate('1', 'enforce')[0], 1)
 
-    def test_incomplete_scan_is_named_and_never_published(self):
+    def test_incomplete_scan_is_named_and_blocks_only_when_enforced(self):
         self.write(status='failed', incomplete=['skillspector'])
         for mode, expected in (('advisory', 0), ('enforce', 1)):
             with self.subTest(mode=mode):
-                code, output, summary = self.gate('1', mode)
-                self.assertEqual((code, output), (expected, ''))
+                code, summary = self.gate('1', mode)
+                self.assertEqual(code, expected)
                 self.assertIn('Incomplete scanners: skillspector', summary)
 
     def test_missing_or_contradictory_evidence_fails_even_when_advisory(self):
@@ -100,7 +97,7 @@ class GateTests(unittest.TestCase):
                 for path in self.reports.iterdir():
                     path.unlink()
                 prepare()
-                self.assertEqual(self.gate(status), (2, '', ''))
+                self.assertEqual(self.gate(status), (2, ''))
 
     def test_unknown_mode_fails(self):
         self.write()
@@ -128,11 +125,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('validate . --type skill --profile default --tiers 1 -c --no-llm '
                       '-r json,markdown,sarif -o /reports --min-score 80', command)
 
-    def test_code_scanning_receives_results_from_main_only(self):
-        step = self.text[self.text.index('Publish complete results from main'):]
-        self.assertIn("steps.gate.outputs.sarif != '' && github.ref == 'refs/heads/main'", step)
-        self.assertEqual(self.text.count('code-scanning/sarifs'), 1)
-        self.assertEqual(self.text.count('github.token'), 1)
+    def test_all_reports_stay_in_a_read_only_job(self):
+        self.assertEqual(re.findall(r'(?m)^ *permissions:\n((?: +\S.*\n)+?)(?=\S)', self.text), ['  contents: read\n'])
+        self.assertNotIn(': write', self.text)
+        self.assertNotIn('github.token', self.text)
+        self.assertIn('path: ${{ runner.temp }}/skillevaluator/\n', self.text)
 
 
 if __name__ == '__main__':
