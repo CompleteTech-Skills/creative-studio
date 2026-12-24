@@ -46,6 +46,10 @@ OBJ preserves semantic object/material names, UV0, normals, explicit diffuse col
 
 These are engineering fixtures and numerical checks, not aesthetic approval. Optional backend execution, current shared tangent/material/codec/matrix/resource-limit integration, current-head CI, and fresh independent review remain separate release gates.
 
+## Subdivision and retopology records
+
+The [subdivision, retopology and displacement contracts](../subd-retopo-contracts.md) define records for Catmull-Clark subdivision, quad retopology and displacement baking. None of these operations runs yet; `subdivide_mesh` stays linear.
+
 ## Strict asset document bridge
 
 `model3d_mesh_asset.build_asset(root, geometry_record, asset_id=..., version=..., category=..., sources=..., provenance=..., files=...)` builds and payload-validates the existing Model3DAsset contract from the actual encoded native model. Source, acquisition and license statements must be supplied explicitly; the builder creates no approval or source evidence. Material texture bytes need separately hash-bound file records. Optional canonical evidence retains the exact immutable canonical reference and original namespace-bearing registry manifest, with its runtime geometry inventory hash binding checked.

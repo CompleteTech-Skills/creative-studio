@@ -1,0 +1,534 @@
+"""Subdivision, retopology and displacement records: validation, exact payload checks and command output."""
+import contextlib
+from copy import deepcopy
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from generate_schemas import build as generated_schemas
+from rig_errors import RigError
+import subd_retopo
+from subd_retopo_contracts import (DISPLACEMENT, KINDS, LIMITS, REPORT, SURFACE, check_surface, crease_sharpness,
+                                   file_references, schemas, subdivided_counts, validate_contract)
+
+# Joined here because the repository check refuses a literal home path.
+HOME = '/'.join(('', 'home', 'alice', 'secret'))
+CUBE = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+TETRAHEDRON = [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)]
+
+
+def grid(width, height, wrap=False):
+    """Quads of a flat grid, or of a torus."""
+    columns, rows = (width, height) if wrap else (width + 1, height + 1)
+    at = lambda x, y: (y % rows) * columns + x % columns
+    return [(at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)) for y in range(height) for x in range(width)]
+
+
+def sides_of(faces):
+    sides = {}
+    for index, face in enumerate(faces):
+        for pair in zip(face, face[1:] + face[:1]):
+            sides.setdefault(tuple(sorted(pair)), []).append(index)
+    return sides
+
+
+def subdivide(faces):
+    """One Catmull-Clark step on connectivity alone, written out independently of the contract."""
+    edges = {edge: index for index, edge in enumerate(sides_of(faces))}
+    vertices = len({vertex for face in faces for vertex in face})
+    middle = lambda a, b: vertices + len(faces) + edges[tuple(sorted((a, b)))]
+    return [(face[i], middle(face[i], face[(i + 1) % len(face)]), vertices + index, middle(face[i - 1], face[i]))
+            for index, face in enumerate(faces) for i in range(len(face))]
+
+
+def count(faces):
+    """Measure every field of a retopology result."""
+    sides = sides_of(faces)
+    vertices = {vertex for face in faces for vertex in face}
+    outer = {vertex for edge, owners in sides.items() if len(owners) != 2 for vertex in edge}
+    valence = {vertex: sum(vertex in edge for edge in sides) for vertex in vertices}
+    regular = sum(valence[vertex] == 4 for vertex in vertices - outer)
+    sizes = [len(face) for face in faces]
+    interior = len(vertices - outer)
+    return dict(vertices=len(vertices), edges=len(sides), triangles=sizes.count(3), quads=sizes.count(4),
+                ngons=sum(size > 4 for size in sizes), face_corners=sum(sizes),
+                boundary_edges=sum(len(owners) == 1 for owners in sides.values()),
+                non_manifold_edges=sum(len(owners) > 2 for owners in sides.values()),
+                interior_vertices=interior, interior_valence4_vertices=regular, singularity_poles=interior - regular,
+                quad_ratio=sizes.count(4) / len(faces),
+                interior_valence4_ratio=regular / interior if interior else None, signed_volume_m3=None)
+
+
+def cage_counts(faces):
+    measured = count(faces)
+    return dict(vertices=measured['vertices'], edges=measured['edges'], faces=len(faces),
+                face_corners=measured['face_corners'])
+
+
+def record(path, content=b'fixture'):
+    return dict(path=path, sha256=hashlib.sha256(content).hexdigest(), bytes=len(content))
+
+
+def surface(faces=CUBE, level=2, **changes):
+    return dict(dict(schema_version=1, kind=SURFACE, id='crate', version='1.0.0',
+                     cage=dict(file=record('cage.obj'), **cage_counts(faces)), level=level,
+                     edge_creases=[dict(vertices=[0, 1], weight=1), dict(vertices=[0, 2], weight=.5)],
+                     vertex_creases=[dict(vertex=0, weight=.25)], uv_boundary='edge_and_corner',
+                     limits=dict(faces=10_000, vertices=10_000, memory_bytes=1 << 28)), **changes)
+
+
+def report(faces=None, **changes):
+    return dict(dict(schema_version=1, kind=REPORT, id='crate', version='1.0.0', source=record('sculpt.glb'),
+                     output=record('out/quads.obj'), tools=[dict(name='fixture', version=None)], target_faces=100,
+                     symmetry_axis='x', preserve_sharp=True, status='completed',
+                     result=count(faces or subdivide(CUBE))), **changes)
+
+
+def displacement(content=b'fixture', **changes):
+    return dict(dict(schema_version=1, kind=DISPLACEMENT, id='crate', version='1.0.0', base_cage=record('cage.obj'),
+                     surface=record('surface.json', content), sculpt=record('sculpt.glb'), channels='vector',
+                     space='tangent', bit_depth='uint16_png', scale_m=.02, midlevel=.5,
+                     image=dict(width=1024, height=512, margin_px=8)), **changes)
+
+
+RECORDS = (surface, report, displacement)
+
+
+def edit(value, path, new):
+    """Copy value and set (or, for new=KeyError, delete) the item at a slash-separated path."""
+    value = deepcopy(value)
+    *parents, last = [int(key) if key.isdigit() else key for key in path.split('/')]
+    target = value
+    for key in parents:
+        target = target[key]
+    if new is KeyError:
+        del target[last]
+    else:
+        target[last] = new
+    return value
+
+
+class ContractTests(unittest.TestCase):
+    def rejects(self, value, code, asset=None):
+        with self.assertRaises(RigError) as caught:
+            validate_contract(value)
+        result = caught.exception.report
+        code = code if code.startswith(('RIG', 'MODEL3D')) else 'SUBD_RETOPO_' + code
+        self.assertEqual(result['code'], code, result)
+        if asset is not None:
+            self.assertEqual(result['asset'], asset, result)
+        json.dumps(result, allow_nan=False)
+        return result
+
+    def test_valid_records_are_returned_unchanged(self):
+        for build in RECORDS:
+            value = build()
+            original = deepcopy(value)
+            with self.subTest(kind=value['kind']):
+                self.assertIs(validate_contract(value), value)
+                self.assertEqual(value, original)
+
+    def test_every_field_is_required_and_unknown_fields_are_rejected(self):
+        nested = {SURFACE: ('cage', 'cage/file', 'edge_creases/0', 'vertex_creases/0', 'limits'),
+                  REPORT: ('source', 'output', 'tools/0', 'result'), DISPLACEMENT: ('image', 'surface')}
+        for value in (build() for build in RECORDS):
+            for name in value:
+                with self.subTest(kind=value['kind'], missing=name):
+                    error = self.rejects(edit(value, name, KeyError), 'KIND' if name == 'kind' else 'SCHEMA')
+                    if name != 'kind':
+                        self.assertIn(repr(name), error['message'])
+            self.rejects(dict(value, extra=1), 'SCHEMA', '/')
+            for path in nested[value['kind']]:
+                target = value
+                for key in path.split('/'):
+                    target = target[int(key) if key.isdigit() else key]
+                self.rejects(edit(value, path + '/extra', 1), 'SCHEMA', '/' + path)
+                for name in target:
+                    with self.subTest(kind=value['kind'], missing=path + '/' + name):
+                        self.rejects(edit(value, path + '/' + name, KeyError), 'SCHEMA', '/' + path)
+            for version in (2, True, '1', None):
+                self.rejects(edit(value, 'schema_version', version), 'SCHEMA', '/schema_version')
+        for value in (None, [], {}, 'x', dict(kind='model3d-asset'), dict(kind=[SURFACE]), dict(kind={})):
+            self.rejects(value, 'KIND')
+
+    def test_nonfinite_numbers_are_rejected(self):
+        for value, path in ((surface(), 'level'), (surface(), 'edge_creases/0/weight'), (surface(), 'limits/faces'),
+                            (report(), 'result/quad_ratio'), (displacement(), 'scale_m'), (displacement(), 'midlevel')):
+            for number in (math.nan, math.inf, -math.inf):
+                with self.subTest(path=path, number=number):
+                    self.rejects(edit(value, path, number), 'RIG_NONFINITE')
+
+    def test_values_are_bounded_and_named_in_errors(self):
+        huge = 10**400
+        cases = (
+            (surface(), {'level': (0, 6, -1, 2.5, '2', True, None, huge),
+                         'edge_creases/0/weight': (-.01, 1.01, 10, None, '1', True),
+                         'vertex_creases/0/weight': (-1e-9, 1 + 1e-9, None),
+                         'edge_creases/0/vertices': ([0], [0, 1, 2], None, '01'),
+                         'edge_creases/0/vertices/0': (-1, .5, None, True, huge),
+                         'vertex_creases/0/vertex': (-1, .5, None, huge),
+                         'edge_creases': (None, {}), 'vertex_creases': (None,),
+                         'uv_boundary': ('all', 'EDGE_ONLY', None, 1),
+                         'cage/vertices': (0, -1, huge), 'cage/faces': (0, -1, LIMITS['faces'] + 1),
+                         'cage/face_corners': (LIMITS['faces'] + 1, huge), 'cage/file/sha256': ('0' * 63, 'G' * 64)}),
+            (report(), {'target_faces': (0, -5, 1.5, LIMITS['faces'] + 1), 'symmetry_axis': ('X', '-x', 0, 'xy'),
+                        'status': ('passed', None), 'preserve_sharp': (1, 'yes'), 'tools': ([], None),
+                        'result/quads': (-1, 1.5, None, huge),
+                        'result/signed_volume_m3': ('1', 1e28),
+                        'result/quad_ratio': (-.1, 1.1, 96, None), 'result/interior_valence4_ratio': (-.1, 92.3)}),
+            (displacement(), {'channels': ('scalar', 'rgb', None), 'space': ('world', None),
+                              'bit_depth': ('uint8_png', 16, 32, None), 'scale_m': (0, -.02, 5e-324, 1e7, None, '1'),
+                              'midlevel': (-.1, 1.1, None), 'image/width': (0, -1, 8193, 1.5, huge),
+                              'image/height': (0, 8193), 'image/margin_px': (-1, 257), 'base_cage': (None,)}))
+        for value, paths in cases:
+            for path, numbers in paths.items():
+                for number in numbers:
+                    with self.subTest(path=path, value=str(number)[:40]):
+                        self.rejects(edit(value, path, number), 'SCHEMA', '/' + path)
+
+    def test_polygon_budgets_are_required_and_bounded(self):
+        for name in ('faces', 'vertices', 'memory_bytes'):
+            for number in (0, -1, -10**400, LIMITS[name] + 1, 10**400, 1.5, None, '100', True):
+                with self.subTest(limit=name, value=str(number)[:40]):
+                    self.rejects(edit(surface(), 'limits/' + name, number), 'SCHEMA', '/limits/' + name)
+            validate_contract(edit(surface(), 'limits/' + name, LIMITS[name]))
+
+    def test_the_output_is_counted_before_anything_is_allocated(self):
+        for faces in (CUBE, TETRAHEDRON, grid(3, 2), grid(3, 4, wrap=True), [(0, 1, 2)], [(0, 1, 2, 3, 4)],
+                      [(0, 1, 2, 3, 4), (1, 0, 5), (2, 1, 5, 6)]):
+            cage, refined = cage_counts(faces), faces
+            for level in range(1, 4):
+                refined = subdivide(refined)
+                counts = subdivided_counts(cage, level)
+                with self.subTest(faces=len(faces), level=level):
+                    self.assertEqual(counts, cage_counts(refined))
+                    budget = {name: counts[name] for name in ('faces', 'vertices')}
+                    value = surface(faces, level, limits=dict(budget, memory_bytes=1))
+                    validate_contract(value)
+                    for name in budget:
+                        error = self.rejects(edit(value, 'limits/' + name, budget[name] - 1), 'MODEL3D_TOPOLOGY_LIMIT',
+                                             '/limits/' + name)
+                        self.assertEqual((error['expected'], error['observed']), (budget[name] - 1, budget[name]))
+        self.assertEqual(subdivided_counts(cage_counts(CUBE), 2),
+                         dict(vertices=98, edges=192, faces=96, face_corners=384))
+        # Every count is inside its own range, but the result would have 256 million faces.
+        large = dict(file=record('cage.obj'), vertices=250_000, edges=500_000, faces=250_000, face_corners=1_000_000)
+        value = edit(surface(level=5), 'cage', large)
+        value['limits'] = {name: LIMITS[name] for name in value['limits']}
+        error = self.rejects(value, 'MODEL3D_TOPOLOGY_LIMIT', '/limits/faces')
+        self.assertEqual(error['observed'], 256_000_000)
+
+    def test_cage_counts_must_belong_to_one_manifold_mesh(self):
+        for changes in (dict(edges=11), dict(edges=25, face_corners=24), dict(face_corners=17), dict(vertices=13),
+                        dict(vertices=4), dict(faces=9)):
+            with self.subTest(changes=changes):
+                value = surface()
+                value['cage'].update(changes)
+                self.rejects(value, 'CAGE', '/cage')
+
+    def test_creases_name_each_edge_and_vertex_once(self):
+        crease = lambda a, b, weight=.5: dict(vertices=[a, b], weight=weight)
+        for creases, asset in (([crease(1, 0)], '/edge_creases/0/vertices'),
+                               ([crease(3, 3)], '/edge_creases/0/vertices'),
+                               ([crease(0, 8)], '/edge_creases/0/vertices'),
+                               ([crease(0, 1), crease(2, 3), crease(0, 1, 1)], '/edge_creases/2'),
+                               ([crease(0, 1), crease(0., 1.)], '/edge_creases/1'),
+                               ([crease(a, b) for a in range(8) for b in range(a + 1, 8)][:13], '/edge_creases')):
+            with self.subTest(creases=creases):
+                self.rejects(surface(edge_creases=creases), 'CREASE', asset)
+        for creases, asset in (([dict(vertex=8, weight=1)], '/vertex_creases/0/vertex'),
+                               ([dict(vertex=7, weight=1), dict(vertex=7, weight=0)], '/vertex_creases/1')):
+            with self.subTest(creases=creases):
+                self.rejects(surface(vertex_creases=creases), 'CREASE', asset)
+        everything = [dict(vertices=list(edge), weight=index % 2) for index, edge in enumerate(sides_of(CUBE))]
+        validate_contract(surface(edge_creases=everything, vertex_creases=[dict(vertex=7, weight=0)]))
+        validate_contract(surface(edge_creases=[], vertex_creases=[]))
+        many = [dict(vertex=0, weight=0)] * (LIMITS['creases'] + 1)
+        self.rejects(surface(vertex_creases=many), 'SCHEMA', '/vertex_creases')
+
+    def test_crease_weights_follow_blender(self):
+        self.assertEqual([crease_sharpness(weight) for weight in (0, .5, 1)], [0, 2.5, 10])
+        # The sharpest crease must outlast the deepest level, because each level lowers it by one.
+        self.assertGreaterEqual(crease_sharpness(1) - LIMITS['levels'], 1)
+
+    def test_reports_accept_measured_meshes(self):
+        dented = subdivide(CUBE)
+        meshes = dict(cube=CUBE, refined=dented, tetrahedron=TETRAHEDRON, plane=grid(4, 3),
+                      torus=grid(3, 4, wrap=True), quad=[(0, 1, 2, 3)], open_cube=CUBE[1:], punctured=dented[1:],
+                      mixed=[(0, 1, 2, 3, 4), (1, 0, 5), (2, 1, 5, 6)],
+                      # Two tetrahedra on one shared edge, whose two ends are the only outer vertices.
+                      hinge=TETRAHEDRON + [tuple(v + 2 if v > 1 else v for v in face) for face in TETRAHEDRON],
+                      fan=[(0, 1, 2), (0, 1, 3), (0, 1, 4)], doubled=dented + dented[:1],
+                      split=dented[1:] + [dented[0][:3], dented[0][2:] + dented[0][:1]])
+        for name, faces in meshes.items():
+            with self.subTest(mesh=name):
+                validate_contract(report(faces))
+        self.assertEqual(count(grid(3, 4, wrap=True))['singularity_poles'], 0)
+        self.assertIsNone(count([(0, 1, 2, 3)])['interior_valence4_ratio'])
+
+    def test_report_counts_must_agree(self):
+        # The refined cube has 26 vertices, 48 edges and 24 quads; 18 vertices are regular and 8 are poles.
+        self.assertEqual([count(subdivide(CUBE))[name] for name in ('vertices', 'edges', 'quads', 'singularity_poles')],
+                         [26, 48, 24, 8])
+        everywhere = dict(interior_valence4_vertices=26, singularity_poles=0, interior_valence4_ratio=1)
+        for changes, asset in ((dict(quads=23), '/result'), (dict(triangles=1), '/result'), (dict(edges=47), '/result'),
+                               (dict(face_corners=95), '/result'), (dict(boundary_edges=2), '/result'),
+                               (dict(quads=0, quad_ratio=0), '/result'),
+                               (dict(quads=0, ngons=20, quad_ratio=0), '/result'),
+                               (dict(non_manifold_edges=1), '/result'), (dict(boundary_edges=49), '/result'),
+                               (dict(interior_vertices=25), '/result/interior_vertices'),
+                               (dict(singularity_poles=0), '/result/singularity_poles'),
+                               (dict(singularity_poles=9), '/result/singularity_poles'),
+                               (everywhere, '/result/interior_valence4_vertices'),
+                               (dict(everywhere, vertices=20, interior_vertices=20, interior_valence4_vertices=20),
+                                '/result/interior_valence4_vertices'),
+                               (dict(quad_ratio=.99), '/result/quad_ratio'),
+                               (dict(interior_valence4_ratio=.9), '/result/interior_valence4_ratio'),
+                               (dict(interior_valence4_ratio=None), '/result/interior_valence4_ratio')):
+            with self.subTest(changes=changes):
+                value = report()
+                value['result'].update(changes)
+                self.rejects(value, 'TOPOLOGY', asset)
+        open_mesh = report(grid(4, 3))
+        for interior in (0, 19, 20):
+            value = edit(open_mesh, 'result/interior_vertices', interior)
+            if interior:
+                self.rejects(value, 'TOPOLOGY', '/result/interior_vertices')
+            else:
+                self.rejects(value, 'TOPOLOGY', '/result/singularity_poles')
+        # Subdividing a cube loses volume, which two audits can record.
+        for volume in (216e-6, 66.181e-6, -1, 0):
+            validate_contract(edit(report(), 'result/signed_volume_m3', volume))
+        for faces in (CUBE[1:], CUBE + CUBE[:1]):
+            self.rejects(edit(report(faces), 'result/signed_volume_m3', 1), 'TOPOLOGY', '/result/signed_volume_m3')
+        # Seven boundary edges and one with three sides need at least eight edges.
+        self.rejects(edit(report([(0, 1, 2), (0, 1, 3), (0, 1, 4)]), 'result/boundary_edges', 7), 'TOPOLOGY', '/result')
+        single = report([(0, 1, 2, 3)])
+        self.rejects(edit(single, 'result/interior_valence4_ratio', 1), 'TOPOLOGY', '/result/interior_valence4_ratio')
+        crowded = dict(interior_valence4_vertices=23, singularity_poles=3, interior_valence4_ratio=23 / 26)
+        self.rejects(report(result=dict(count(subdivide(CUBE)), **crowded)), 'TOPOLOGY')
+
+    def test_run_state_decides_what_a_report_holds(self):
+        failed = dict(status='failed', output=None, result=None)
+        audit = dict(target_faces=None, symmetry_axis=None, preserve_sharp=None, output=None)
+        for changes in (failed, audit, dict(audit, **failed), dict(symmetry_axis=None, preserve_sharp=False)):
+            validate_contract(report(**changes))
+        for changes, code, asset in (
+                (dict(status='failed'), 'STATUS', '/result'), (dict(result=None), 'STATUS', '/result'),
+                (dict(status='failed', result=None), 'OUTPUT', '/output'), (dict(output=None), 'OUTPUT', '/output'),
+                (dict(audit, output=record('out/quads.obj')), 'OUTPUT', '/output'),
+                (dict(audit, preserve_sharp=False), 'OUTPUT', '/preserve_sharp'),
+                (dict(preserve_sharp=None), 'OUTPUT', '/preserve_sharp'),
+                (dict(audit, symmetry_axis='x'), 'OUTPUT', '/symmetry_axis')):
+            with self.subTest(changes=changes):
+                self.rejects(report(**changes), code, asset)
+
+    def test_displacement_encodings(self):
+        for changes in (dict(channels='height'), dict(space='object'), dict(bit_depth='float32_exr', midlevel=0),
+                        dict(channels='height', midlevel=0)):
+            validate_contract(displacement(**changes))
+        self.rejects(displacement(channels='height', space='object'), 'ENCODING', '/space')
+        self.rejects(displacement(bit_depth='float32_exr'), 'ENCODING', '/midlevel')
+
+    def test_a_displacement_and_its_subdivision_spec_share_one_cage(self):
+        check_surface(displacement(), surface())
+        # The cage may have been copied, so its path does not matter.
+        check_surface(displacement(), edit(surface(), 'cage/file/path', 'other/cage.obj'))
+        other_cage = edit(surface(), 'cage/file', record('cage.obj', b'other'))
+        for value, other, code in ((displacement(), other_cage, 'SURFACE'),
+                                   (displacement(), report(), 'KIND'), (surface(), surface(), 'KIND'),
+                                   (displacement(), edit(surface(), 'level', 6), 'SCHEMA')):
+            with self.subTest(code=code), self.assertRaises(RigError) as caught:
+                check_surface(value, other)
+            self.assertEqual(caught.exception.report['code'], 'SUBD_RETOPO_' + code)
+
+    def test_unsafe_paths_and_conflicting_files_are_rejected(self):
+        extended = dict(surface(), extensions=[dict(namespace='studio.notes', payload=record('notes.json'))])
+        validate_contract(extended)
+        self.assertEqual(file_references(extended), [record('cage.obj'), record('notes.json')])
+        self.assertEqual(len(file_references(displacement())), 3)
+        for value, field in ((extended, 'cage/file'), (extended, 'extensions/0/payload'), (report(), 'source'),
+                             (report(), 'output'), (displacement(), 'base_cage'), (displacement(), 'surface'),
+                             (displacement(), 'sculpt')):
+            for path in ('../a.glb', '/a.glb', 'a/../b.glb', './a.glb', 'a//b.glb', 'a\\b.glb', 'C:/a.glb',
+                         'a.glb:stream', 'nul.glb', 'a.glb ', 'a.glb\n', ''):
+                with self.subTest(field=field, path=path):
+                    self.rejects(edit(value, field + '/path', path), 'SCHEMA', '/' + field + '/path')
+        self.rejects(report(output=record('Sculpt.glb')), 'PATH')
+        self.rejects(report(output=record('sculpt.glb')), 'PATH')
+        self.rejects(displacement(sculpt=record('cage.obj')), 'PATH')
+        self.rejects(displacement(surface=record('cage.obj')), 'PATH')
+        self.rejects(report(source=record('cafe\u0301.glb')), 'PATH')
+        self.rejects(edit(extended, 'extensions/0/payload', record('cage.obj', b'other')), 'HASH_CONFLICT')
+        large = [dict(namespace='a', payload=dict(record(f'{index}.bin'), bytes=256 * 1024**2)) for index in range(4)]
+        validate_contract(dict(surface(), extensions=large[:3]))
+        self.rejects(dict(surface(), extensions=large), 'LIMIT')
+        large[3]['payload']['bytes'] -= len(b'fixture')
+        validate_contract(dict(surface(), extensions=large))
+
+    def test_errors_do_not_repeat_rejected_text(self):
+        for value, path in ((surface(), HOME.replace('/', '\\')), (surface(), 'cage/' + HOME.replace('/', '\\')),
+                            (report(), 'result/' + HOME.replace('/', '\\'))):
+            error = self.rejects(edit(value, path, 1), 'SCHEMA')
+            self.assertEqual(error['message'], 'This object has an unknown field.')
+            self.assertNotIn('alice', json.dumps(error))
+        for value, path in ((surface(), 'cage/file/path'), (surface(), 'uv_boundary'), (surface(), 'level'),
+                            (surface(), 'id'), (report(), 'output/path'), (report(), 'result'), (report(), 'status'),
+                            (displacement(), 'bit_depth')):
+            with self.subTest(path=path):
+                self.assertNotIn('alice', json.dumps(self.rejects(edit(value, path, HOME), 'SCHEMA', '/' + path)))
+                self.assertNotIn('alice', json.dumps(self.rejects(edit(value, path, {HOME: 1}), 'SCHEMA')))
+
+    def test_generated_schemas_are_registered_valid_and_independent(self):
+        from jsonschema import Draft202012Validator
+        generated = {path.name: value for path, value in generated_schemas().items()}
+        self.assertEqual(list(schemas()), [kind + '.schema.json' for kind in KINDS])
+        for (name, schema), build in zip(schemas().items(), RECORDS):
+            with self.subTest(name=name):
+                self.assertEqual(generated[name], schema)
+                self.assertEqual(json.loads((ROOT / 'profiles' / name).read_text(encoding='utf-8')), schema)
+                Draft202012Validator.check_schema(schema)
+                Draft202012Validator(schema).validate(build())
+                schema['properties'].clear()
+                self.assertTrue(schemas()[name]['properties'])
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        (self.root / 'records').mkdir()
+        (self.root / 'out').mkdir()
+        for name in ('cage.obj', 'sculpt.glb', 'out/quads.obj'):
+            (self.root / name).write_bytes(b'fixture')
+        self.manifest = self.root / 'records/record.json'
+        self.bind(surface())
+
+    def bind(self, value):
+        """Write value as the subdivision spec of the displacement record under test."""
+        content = value if isinstance(value, bytes) else json.dumps(value).encode()
+        (self.root / 'surface.json').write_bytes(content)
+        self.write(displacement(content))
+
+    def write(self, value):
+        self.manifest.write_text(value if isinstance(value, str) else json.dumps(value), encoding='utf-8')
+
+    def run_cli(self, *args):
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = subd_retopo.main(list(args))
+        return status, json.loads((errors if status else output).getvalue())
+
+    def validate(self, *args):
+        return self.run_cli('validate', '--file', str(self.manifest), *(args or ('--root', str(self.root))))
+
+    def rejects(self, code, *args):
+        status, result = self.validate(*args)
+        self.assertEqual((status, result['ok'], result['error']['code']), (2, False, code), result)
+        self.assertNotIn(str(self.root), json.dumps(result))
+        return result['error']
+
+    def test_validate_checks_exact_files_under_the_root(self):
+        for value, files in ((surface(), 1), (report(), 2), (None, 3)):
+            if value:
+                self.write(value)
+            else:
+                self.bind(surface())
+            status, result = self.validate()
+            self.assertEqual(status, 0, result)
+            self.assertEqual((result['files'], result['payloads_verified'], result['geometry_inspected']),
+                             (files, True, False))
+        (self.root / 'sculpt.glb').write_bytes(b'changed')
+        self.rejects('SUBD_RETOPO_HASH')
+        (self.root / 'sculpt.glb').write_bytes(b'longer fixture')
+        self.rejects('SUBD_RETOPO_SIZE')
+        (self.root / 'sculpt.glb').unlink()
+        self.rejects('RIG_MISSING_ASSET')
+
+    def test_validate_reads_the_subdivision_spec_of_a_displacement(self):
+        for content, code in ((edit(surface(), 'cage/file', record('cage.obj', b'other')), 'SUBD_RETOPO_SURFACE'),
+                              (report(), 'SUBD_RETOPO_KIND'), (b'{', 'RIG_JSON'), (b'\xff\xfe', 'RIG_JSON'),
+                              (edit(surface(), 'limits/faces', 95), 'MODEL3D_TOPOLOGY_LIMIT'),
+                              (edit(surface(), 'level', 9), 'SUBD_RETOPO_SCHEMA')):
+            with self.subTest(code=code):
+                self.bind(content)
+                self.rejects(code)
+        self.bind(surface())
+        with mock.patch.object(subd_retopo, 'MAX_JSON_BYTES', 700):
+            self.write(edit(json.loads(self.manifest.read_text(encoding='utf-8')), 'surface/bytes', 701))
+            self.assertEqual(self.rejects('SUBD_RETOPO_LIMIT')['asset'], '/surface/bytes')
+            self.write(edit(json.loads(self.manifest.read_text(encoding='utf-8')), 'surface/bytes', 700))
+            self.rejects('SUBD_RETOPO_SIZE')
+
+    def test_validate_reports_bad_records(self):
+        text = json.dumps(surface())
+        for bad, code in ((text.replace('0.25', 'NaN'), 'RIG_NONFINITE'),
+                          (text.replace('0.25', '1e999'), 'RIG_NONFINITE'),
+                          (text.replace('0.25', '-0.25'), 'SUBD_RETOPO_SCHEMA'),
+                          (text.replace('0.25', '9' * 5000), 'RIG_JSON'), ('{', 'RIG_JSON'), ('', 'RIG_JSON'),
+                          ('[' * 100_000, 'RIG_JSON'), ('[]', 'SUBD_RETOPO_KIND'),
+                          ('{"%s": 1, "%s": 2}' % (HOME, HOME), 'RIG_JSON_DUPLICATE')):
+            with self.subTest(code=code, start=bad[:20]):
+                self.write(bad)
+                self.assertNotIn('alice', json.dumps(self.rejects(code)))
+        self.write(surface())
+        with mock.patch('rig_errors.MAX_JSON_BYTES', 100), mock.patch.object(subd_retopo, 'MAX_JSON_BYTES', 100):
+            self.rejects('RIG_LIMIT_JSON')
+        self.rejects('SUBD_RETOPO_ROOT', '--root', str(self.root / 'missing'))
+        self.rejects('SUBD_RETOPO_PATH', '--root', str(self.root / 'out'))
+        self.manifest.unlink()
+        self.rejects('RIG_MISSING_ASSET')
+
+    def test_operating_system_errors_hide_the_local_path(self):
+        with mock.patch('os.open', side_effect=PermissionError(13, 'Permission denied', str(self.manifest))):
+            self.assertEqual(self.rejects('RIG_PAYLOAD_IO')['message'],
+                             'Cannot read the file or folder: Permission denied')
+
+    def test_validate_rejects_a_symlinked_source(self):
+        (self.root / 'real.glb').write_bytes(b'fixture')
+        (self.root / 'sculpt.glb').unlink()
+        try:
+            (self.root / 'sculpt.glb').symlink_to('real.glb')
+        except OSError:
+            self.skipTest('symbolic links are unavailable')
+        self.rejects('RIG_SYMLINK')
+
+    def isolated(self, blocked, *args):
+        """Run the command where importing any blocked package fails as if it were absent."""
+        for name in blocked:
+            (self.root / (name + '.py')).write_text(f'raise ModuleNotFoundError("No module named {name}")\n',
+                                                    encoding='utf-8')
+        code = ('import sys\nsys.path[:0] = sys.argv[1:3]\nimport subd_retopo\n'
+                'raise SystemExit(subd_retopo.main(sys.argv[3:]))\n')
+        result = subprocess.run([sys.executable, '-c', code, str(self.root), str(ROOT / 'scripts'), *args],
+                                capture_output=True, text=True, timeout=60)
+        self.assertNotIn('Traceback', result.stderr)
+        return result.returncode, json.loads(result.stderr if result.returncode else result.stdout)
+
+    def test_capabilities_claim_no_operation_and_need_no_package(self):
+        status, value = self.isolated(('numpy', 'jsonschema', 'PIL', 'bpy', 'pxr'), 'capabilities')
+        self.assertEqual((status, value), self.run_cli('capabilities'))
+        self.assertEqual(status, 0)
+        self.assertEqual({item['available'] for item in value['operations'].values()}, {False})
+        self.assertEqual((value['contracts'], value['limits'], value['network_calls']), (list(KINDS), LIMITS, False))
+
+    def test_validate_needs_only_jsonschema(self):
+        args = ('validate', '--file', str(self.manifest), '--root', str(self.root))
+        status, value = self.isolated(('numpy', 'PIL', 'bpy', 'pxr'), *args)
+        self.assertEqual((status, value.get('files')), (0, 3), value)
+        status, value = self.isolated(('jsonschema',), *args)
+        self.assertEqual((status, value['error']['code']), (2, 'SUBD_RETOPO_DEPENDENCY'))
+
+
+if __name__ == '__main__':
+    unittest.main()
