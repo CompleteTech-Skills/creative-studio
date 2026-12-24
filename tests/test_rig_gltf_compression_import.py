@@ -223,6 +223,10 @@ class CompressedTests(CompressionCase):
                   ('RIG_GLTF_DRACO', draco(stream=b'NOTDRACO'*4), None)]
         unused = draco();unused.json['meshes'].append(deepcopy(unused.json['meshes'][0]))
         cases.append(('RIG_LIMIT_VERTICES', unused, dict(vertices=17)))
+        # Vertex, triangle and morph counts are each allowed; together they are not.
+        morphs = draco(vertices=DEFAULT_LIMITS['vertices'])
+        morphs.json['meshes'][0]['primitives'][0]['targets'] = [dict(POSITION=1)]*DEFAULT_LIMITS['morphs']
+        cases += [('RIG_LIMIT_MEMORY', morphs, None), ('RIG_LIMIT_MEMORY', draco(), dict(memory_bytes=600))]
         with patch('subprocess.run', side_effect=AssertionError('decoder started before admission')):
             for index, (code, builder, limits) in enumerate(cases):
                 with self.subTest(case=index):

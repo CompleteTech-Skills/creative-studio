@@ -83,7 +83,7 @@ def admit_geometry(document: GltfDocument, codecs=frozenset()) -> None:
     nodes = document.json.get('nodes', [])
     _, _, order = scene_graph(document)
     uses = Counter(_index(nodes[i]['mesh'], len(meshes), 'mesh') for i in order if 'mesh' in nodes[i])
-    vertices = triangles = 0
+    vertices = triangles = expanded = 0
     for mesh_index, mesh in enumerate(meshes):
         # An external decoder expands every mesh, including ones no node uses.
         instances = uses[mesh_index] or bool(codecs)
@@ -105,9 +105,18 @@ def admit_geometry(document: GltfDocument, codecs=frozenset()) -> None:
             require(triangles <= limits['triangles'], 'RIG_LIMIT_TRIANGLES', 'Compressed geometry exceeds the triangle budget.',
                     expected=limits['triangles'], observed=triangles)
             require(len(primitive.get('targets', [])) <= limits['morphs'], 'RIG_LIMIT_MORPHS', 'Morph target budget exceeded.')
+            components = elements
             for container, semantic in _vertex_sites(primitive):
-                require(_accessor(document, container[semantic], 'vertex accessor').get('count') == count,
-                        'RIG_ATTRIBUTE', 'Vertex attributes must have one value per position.', asset=semantic)
+                accessor = _accessor(document, container[semantic], 'vertex accessor')
+                require(accessor.get('count') == count, 'RIG_ATTRIBUTE',
+                        'Vertex attributes must have one value per position.', asset=semantic)
+                width = WIDTHS.get(accessor.get('type'))
+                require(width is not None, 'RIG_GLTF_ACCESSOR', 'Unsupported accessor type or component type.')
+                components += count*width
+            # Decoded float32 attributes and uint32 indices, before a tool starts.
+            expanded += components*4*instances
+            require(expanded <= limits['memory_bytes']//3, 'RIG_LIMIT_MEMORY',
+                    'Decoded geometry exceeds the working memory bound.')
             if DRACO in codecs and DRACO in primitive.get('extensions', {}):
                 _admit_draco(document, primitive, count, elements)
     if MESHOPT in codecs:
