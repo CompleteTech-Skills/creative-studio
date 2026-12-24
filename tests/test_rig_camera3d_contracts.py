@@ -488,6 +488,26 @@ class CameraMathTests(unittest.TestCase):
         with self.assertRaises(ValueError):camera.look_at([0,0,0],[0,1,0])
         with self.assertRaises(ValueError):camera.world_transform(local,np.diag([2,1,1,1]))
 
+    def test_look_at_reports_target_direction_parallel_to_up_as_structured_error(self):
+        from rig_errors import RigError
+        import rig_math
+        for position,target,up in (([0,5,0],[0,0,0],[0,1,0]),     # straight down
+                                   ([0,0,0],[0,5,0],[0,1,0]),     # straight up
+                                   ([0,5,0],[0,0,0],[0,-2,0]),    # opposite, unnormalized up
+                                   ([1e-9,5,0],[0,0,0],[0,1,0]),  # inside the parallel tolerance
+                                   ([3,2,1],[1,2,1],[1,0,0])):    # not specific to +Y
+            with self.subTest(position=position,target=target,up=up):
+                with self.assertRaises(RigError) as caught:self.camera.look_at(position,target,up)
+                self.assertEqual(caught.exception.report['code'],'RIG_DIRECTION')
+                self.assertIn('parallel to up',caught.exception.report['message'])
+                self.assertIn('up vector',caught.exception.report['correction'])
+        with self.assertRaises(RigError) as caught:self.camera.look_at([1,1,1],[1,1,1])
+        self.assertEqual(caught.exception.report['code'],'RIG_ZERO_VECTOR')
+        # The same top-down view works once the caller supplies a usable up vector.
+        rotation=rig_math.qmatrix(self.camera.look_at([0,5,0],[0,0,0],[0,0,-1]))
+        self.np.testing.assert_allclose(rotation@[0,0,-1],[0,-1,0],atol=1e-12)
+        self.np.testing.assert_allclose(rotation@[0,1,0],[0,0,-1],atol=1e-12)
+
     def test_sensor_fit_gate_shift_overscan_and_singular_projection_rejection(self):
         optics=deepcopy(self.values['optics']);render=deepcopy(self.values['render'])
         render.update(width=480,height=240,max_pixels=115200)
