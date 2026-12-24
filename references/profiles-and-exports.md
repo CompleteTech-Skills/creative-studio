@@ -57,6 +57,31 @@ window.dispatchEvent(new CustomEvent('hatch-pet-event', {detail: 'request'}));
 
 For OBS, use `examples/obs-mascot.json` and point a browser source at the exported local HTML, with `?overlay=1&state=idle` to hide controls and select that state. This implements a local transparent page, not OBS scene setup or verified Program output. Controls still work when opened normally. There is no network event listener, authentication layer, hardware driver, or external service connection.
 
+## Game-engine atlas metadata
+
+`export-aseprite` describes an existing atlas for engines that read Aseprite or TexturePacker JSON, such as Phaser and PixiJS:
+
+```bash
+python scripts/export_assets.py export-aseprite --run-dir <local-work-dir>/run --destination <local-work-dir>/engine
+```
+
+`python scripts/export_game_2d.py export-aseprite` is the same command. `--run-dir` accepts a validated run, an export or package folder, or a pet package that holds only `pet.json` and its atlas, which uses the `codex-v1` timing. The command decodes the atlas, checks its size against the profile, and checks an export's own receipt when there is one. The destination must be new and outside the source. It receives:
+
+| File | Content |
+| --- | --- |
+| `spritesheet.png` or `spritesheet.webp` | Exact copy of the source atlas. PNG is used when both exist; `--image` selects one |
+| `spritesheet.aseprite.json` | Aseprite hash: frames keyed `"0"`, `"1"`, … as Phaser's Aseprite loader expects, one frame tag per state, and a `pivot` slice for states that declare `alignment.pivot` |
+| `spritesheet.texturepacker.json` | TexturePacker hash: frames named `state/00.png`, state lists in `animations`, and declared pivots as `pivot` and `anchor` |
+| `export-receipt.json` | Hashes of the files above |
+
+- Every frame keeps its integer `duration` in milliseconds. TexturePacker has no duration field of its own, so its readers may ignore this one.
+- Frames are whole cells: never trimmed or rotated. Unused cells are not listed.
+- A `once` state has `repeat: "1"` on its tag. A `hold` state's tag and animation contain only its held frame; the other frames stay addressable.
+- Slice pivots are rounded to whole pixels from the cell's top-left corner. A key with zero-size bounds marks where a state without a pivot begins. The TexturePacker values keep the exact profile fractions.
+- Event rules and completion states have no field in these formats. The printed `not_exported` list names what the profile had; read `animation.json` for it.
+
+Neither file is a native `.aseprite` project, and no engine import is verified.
+
 ## Representative examples
 
 All profile versions use the same [style registry](style-catalog.md). Their own subject and generation requirements remain authoritative. Controller exports retain the complete frozen style under `provenance.json.resolved_style`; reviewed packages add hashed `style-provenance.json` without changing `pet.json` or atlas dimensions. These are requested artistic specifications, with separate actual source origins and review evidence.
