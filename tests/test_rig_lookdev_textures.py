@@ -1,10 +1,15 @@
 """Actual raster/UV execution; optional dependencies only inside native tests."""
+import contextlib
+import errno
 import hashlib
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
+import traceback
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import numpy as np
@@ -309,6 +314,96 @@ class TextureTests(unittest.TestCase):
         np.testing.assert_allclose(actual.pixels[0,0],[0,0,1,1]);np.testing.assert_allclose(actual.pixels[1,0],[1,0,0,1])
         self.assertEqual(atlas['uv_scale'],[1,.5])
 
+    def assert_refused(self,root,destination,code,message,*,during=contextlib.nullcontext(),staged=False,added=None):
+        """A typed refusal shows no local path, also when chained, and leaves the disk as it was."""
+        def tree():return {path.relative_to(root).as_posix():path.read_bytes() if path.is_file() else None for path in root.rglob('*')}
+        data=png(np.zeros((2,2,3),np.uint8));expected={**tree(),**(added or {})}
+        with mock.patch.object(t.os,'mkdir',wraps=t.os.mkdir) as staging,during,self.assertRaises(RigError) as caught:
+            t.publish_texture(data,destination,role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
+        self.assertEqual((caught.exception.report['code'],str(caught.exception)),(code,message))
+        self.assertIsNone(caught.exception.__cause__);self.assertIsNone(caught.exception.__context__)
+        self.assertNotIn(root.name,''.join(traceback.format_exception(caught.exception))+repr(caught.exception.report))
+        self.assertEqual(staging.called,staged)
+        self.assertEqual(tree(),expected)
+
+    def test_unusable_destination_names_are_refused_before_staging(self):
+        # Runs on every platform: these names are refused before the file system is asked.
+        too_long='Destination names must be at most 255 characters long.'
+        unencodable='Destination names must be encodable as file names.'
+        cases=[(('a'*256,),too_long),(('\u00e9'*300,),too_long),(('a'*300,'out'),too_long),
+               (('\ud800x',),unencodable),(('\ud800x','out'),unencodable)]
+        for parts,message in cases:
+            for convert in (str,Path):
+                with self.subTest(parts=[ascii(part[:8]) for part in parts],convert=convert),tempfile.TemporaryDirectory() as temporary:
+                    root=Path(temporary).resolve()
+                    self.assert_refused(root,convert(root.joinpath(*parts)),'TEXTURE_PATH',message)
+        # A Python started with an ASCII locale can't write this name, though UTF-8 could.
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve()
+            self.assert_refused(root,root/'\u00e9','TEXTURE_PATH',unencodable,
+                                during=mock.patch.object(t.os,'fsencode',lambda name:name.encode('ascii')))
+
+    def test_parents_that_are_not_folders_are_refused_before_staging(self):
+        for parts in (('file','out'),('file','below','out'),('missing','out'),('null\0byte','out')):
+            with self.subTest(parts=parts),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary).resolve();(root/'file').write_bytes(b'keep')
+                self.assert_refused(root,root.joinpath(*parts),'TEXTURE_PATH','Destination parents must be existing real directories.')
+
+    def test_file_system_refusals_are_typed_before_staging(self):
+        # Limits differ between file systems, so every platform gets the refusal simulated.
+        cases=[(errno.ENAMETOOLONG,'Destination name or path is too long for this file system.'),
+               (errno.EILSEQ,"Destination name can't be encoded on this file system."),
+               (errno.EACCES,f"Destination can't be checked: {os.strerror(errno.EACCES)}.")]
+        lstat=os.lstat
+        for number,message in cases:
+            for refused in ('parent','parent/out'):
+                with self.subTest(number=number,refused=refused),tempfile.TemporaryDirectory() as temporary:
+                    root=Path(temporary).resolve();(root/'parent').mkdir()
+                    def refuse(path,**options):
+                        if Path(path)==root/refused:raise OSError(number,os.strerror(number),str(path))
+                        return lstat(path,**options)
+                    self.assert_refused(root,root/'parent'/'out','TEXTURE_PATH',message,
+                                        during=mock.patch.object(t.os,'lstat',refuse))
+
+    def test_failed_rename_is_typed_and_leaves_no_staging_folder(self):
+        publishes=sys.platform.startswith('linux') or sys.platform=='darwin'
+        cases=[(None,'TEXTURE_EXISTS','Destination already exists.'),
+               (errno.ENAMETOOLONG,'TEXTURE_PATH','Destination name or path is too long for this file system.'),
+               (errno.EILSEQ,'TEXTURE_PATH',"Destination name can't be encoded on this file system."),
+               (errno.EACCES,'TEXTURE_PUBLISH',f'Texture package could not be published: {os.strerror(errno.EACCES)}.')]
+        for number,code,message in cases:
+            with self.subTest(number=number),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary).resolve();fsync=os.fsync
+                def take_name(descriptor):
+                    # Another process creates the name while this package is still staged.
+                    (root/'out').mkdir(exist_ok=True);(root/'out'/'keep').write_bytes(b'keep')
+                    return fsync(descriptor)
+                with contextlib.ExitStack() as patches:
+                    patches.enter_context(mock.patch.object(t.os,'fsync',take_name))
+                    # None keeps the system's own error for a taken name.
+                    if number is not None:patches.enter_context(mock.patch.object(t.ctypes,'get_errno',return_value=number))
+                    if publishes:self.assert_refused(root,root/'out',code,message,staged=True,added={'out':None,'out/keep':b'keep'})
+                    else:
+                        self.assert_refused(root,root/'out','TEXTURE_PLATFORM','Safe texture-package publication currently requires '
+                                            'Linux/macOS; use the asset-library owner on other systems.')
+
+    def test_unusual_names_that_fit_still_publish(self):
+        data=png(np.zeros((2,2,3),np.uint8))
+        publishes=sys.platform.startswith('linux') or sys.platform=='darwin'
+        # A backslash is an ordinary character in a Linux or macOS name, and a separator on Windows.
+        for name in ('back\\slash','a'*255,'\u5b57'*85):
+            with self.subTest(name=ascii(name[:12])),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary).resolve()
+                if not publishes:
+                    with self.assertRaises(RigError) as caught:
+                        t.publish_texture(data,root/name,role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
+                    self.assertIn(caught.exception.report['code'],('TEXTURE_PLATFORM','TEXTURE_PATH'))
+                    self.assertEqual(list(root.iterdir()),[])
+                    continue
+                t.publish_texture(data,root/name,role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
+                self.assertEqual([path.name for path in root.iterdir()],[name])
+                self.assertEqual((root/name/'source.bin').read_bytes(),data)
+
     def test_source_publication_is_exact_and_never_overwrites(self):
         data=png(np.zeros((2,2,3),np.uint8))
         with tempfile.TemporaryDirectory() as temporary:
@@ -339,5 +434,26 @@ class TextureTests(unittest.TestCase):
                 self.assertEqual(caught.exception.report['code'],'TEXTURE_PATH')
             self.assertEqual(sorted(x.name for x in (root/'real').iterdir()),['nested'])
             self.assertEqual(list((root/'real'/'nested').iterdir()),[])
+
+    def test_null_byte_in_destination_name_is_refused_before_staging(self):
+        # Runs on every platform: the name is refused before the platform check.
+        data=png(np.zeros((2,2,3),np.uint8))
+        for occupied in (None,'file','folder'):
+            for convert in (str,Path):
+                with self.subTest(occupied=occupied,convert=convert),tempfile.TemporaryDirectory() as temporary:
+                    root=Path(temporary).resolve();shortened=root/'out'
+                    if occupied=='file':shortened.write_bytes(b'keep')
+                    elif occupied=='folder':shortened.mkdir();(shortened/'keep').write_bytes(b'keep')
+                    before={path.relative_to(root):path.read_bytes() if path.is_file() else None for path in root.rglob('*')}
+                    with mock.patch.object(t.os,'mkdir',wraps=t.os.mkdir) as staging,self.assertRaises(RigError) as caught:
+                        t.publish_texture(data,convert(str(shortened)+'\0tail'),role='base-color',encoding='srgb',
+                                          attribution='fixture',license_id='CC0')
+                    staging.assert_not_called()
+                    self.assertEqual(caught.exception.report['code'],'TEXTURE_PATH')
+                    self.assertEqual(str(caught.exception),'Destination name must not contain a null byte.')
+                    self.assertIsNone(caught.exception.__cause__);self.assertIsNone(caught.exception.__context__)
+                    self.assertNotIn(root.name,''.join(traceback.format_exception(caught.exception)))
+                    after={path.relative_to(root):path.read_bytes() if path.is_file() else None for path in root.rglob('*')}
+                    self.assertEqual(after,before)
 
 if __name__=='__main__':unittest.main()
