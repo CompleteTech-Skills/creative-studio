@@ -37,7 +37,6 @@ MAX_FRAME_BYTES = 64 * 1024**2
 MAX_PIXELS = 4096 * 2160
 MAX_CONTAINER_HEADER_BYTES = 64 * 1024
 MAX_CONTAINER_BOXES = 4096
-MAX_FRAGMENT_BOXES = 2 * MAX_FRAMES
 DEFAULT_LIMITS = {'timeout_seconds': 300, 'max_output_bytes': 512 * 1024**2,
                   'max_log_bytes': 4 * 1024**2}
 PROFILES = {
@@ -665,7 +664,7 @@ def _mp4_file_matches(stream, file_size):
     offset = 0
     read_bytes = 0
     boxes = 0
-    fragment_boxes = 0
+    fragment_boxes = {b'sidx': 0, b'moof': 0, b'mdat': 0}
     found_type = False
 
     def read_at(position, length, *, metadata=True):
@@ -688,12 +687,14 @@ def _mp4_file_matches(stream, file_size):
             return False
         size = int.from_bytes(header[:4], 'big')
         kind = header[4:8]
-        # A fragmented export can carry one moof/mdat pair per frame. Only
-        # those box headers use the additional allowance. Their bodies are skipped.
-        fragment = found_type and (kind == b'moof' or (fragment_boxes > 0 and kind == b'mdat'))
+        # A fragmented export can carry one moof/mdat pair per frame, and DASH
+        # adds a sidx index before each pair. Only those box headers use the
+        # additional per-type allowance. Their bodies are skipped.
+        fragment = found_type and (kind in (b'sidx', b'moof') or
+                                   (kind == b'mdat' and fragment_boxes[b'moof'] > 0))
         if fragment:
-            fragment_boxes += 1
-            if fragment_boxes > MAX_FRAGMENT_BOXES:
+            fragment_boxes[kind] += 1
+            if fragment_boxes[kind] > MAX_FRAMES:
                 return False
         else:
             boxes += 1

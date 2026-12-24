@@ -171,8 +171,7 @@ class SilentMedia(core.SilentContracts):
         self.assert_receipt(receipt, output)
         self.assertEqual(receipt['decode']['exit_status'], 0)
 
-    def test_native_per_frame_fragmented_mp4_exceeding_base_box_budget(self):
-        count = 2048
+    def assert_native_fragmented_mp4_verifies(self, count, movflags):
         frame = self.root / 'fragment-template.png'
         Image.new('RGB', (32, 32), 'black').save(frame)
         pixels = frame.read_bytes()
@@ -188,12 +187,29 @@ class SilentMedia(core.SilentContracts):
         self.ffmpeg('-framerate', '24', '-i', self.root / 'fragment-%06d.png',
                     '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
                     '-vf', 'setsar=1', '-bf', '0',
-                    '-movflags', 'empty_moov+default_base_moof+frag_every_frame', output)
+                    '-movflags', movflags, output)
         probe = self.independent_probe(output)
         self.assertEqual(len(probe['streams']), 1)
         self.assertEqual(int(probe['streams'][0]['nb_read_frames']), count)
         self.independent_decode(output)
         self.assert_receipt(video.verify_export(output, request, root=self.root), output)
+        return output
+
+    def test_native_per_frame_fragmented_mp4_exceeding_base_box_budget(self):
+        self.assert_native_fragmented_mp4_verifies(2048, 'empty_moov+default_base_moof+frag_every_frame')
+
+    def test_native_dash_mp4_with_per_frame_indexes_exceeding_base_box_budget(self):
+        # FFmpeg writes one sidx box ahead of every fragment for DASH.
+        count = video.MAX_CONTAINER_BOXES
+        output = self.assert_native_fragmented_mp4_verifies(count, '+dash+frag_every_frame')
+        kinds = []
+        with output.open('rb') as stream:
+            while header := stream.read(8):
+                size, kind = struct.unpack('>I4s', header)
+                self.assertGreaterEqual(size, 8)
+                kinds.append(kind)
+                stream.seek(size - 8, os.SEEK_CUR)
+        self.assertEqual([kinds.count(kind) for kind in (b'sidx', b'moof', b'mdat')], [count] * 3)
 
     def test_distinct_containers_with_shared_probe_family_are_rejected(self):
         cases = (('vp9-webm', '.webm', 'matroska', '.mkv'),

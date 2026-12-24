@@ -106,7 +106,8 @@ snapshot's file type. WebM reads at most the first 64 KiB and requires the EBML
 document type `webm`. MP4 walks all top-level box extents on one open snapshot
 descriptor. The metadata budget is 4096 boxes and 64 KiB of headers and
 file-type data. After MP4 identification, a separate allowance covers one
-`moof`/`mdat` pair per supported frame, including 64-bit box extents.
+`moof`/`mdat` pair and one DASH `sidx` index per supported frame, including
+64-bit box extents. Each of the three box types has its own limit.
 After MP4 identification, a rejected file may require one eight-byte lookahead
 to classify the next box. The walk seeks past padding and media payloads. Extents must fit the captured file;
 extended sizes and a final size-zero box extending to EOF retain their defined
