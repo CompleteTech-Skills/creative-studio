@@ -1,24 +1,231 @@
 """Deterministic CPU triangle renderer for inspectable poses and transparent frames.
 
 Uses real evaluated mesh vertices and a z-buffer. The portable CPU renderer uses
-material base colors; the Three.js/Blender previews provide full texture shading.
+material base colors and base-color textures; the Three.js/Blender previews provide
+normal, metallic, roughness and emissive shading.
 """
 from __future__ import annotations
+from dataclasses import dataclass
+import io
 import math
 import time as clock
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from rig_animation import evaluate_animation
+from rig_contracts import DEFAULT_LIMITS
 from rig_errors import atomic_json, require, sha256
+from rig_load_limits import image_dimensions
 from rig_math import unit
 from rig_models import rig_signature
 from rig_skeleton import evaluate_fk, neutral_pose
 from rig_skinning import evaluate_deformation
 
+_REPEAT,_CLAMP,_MIRROR=10497,33071,33648
+_NEAREST_FILTERS=(9728,9984,9986)
+
+
+def _encode_srgb(linear):
+    return np.where(linear<=.0031308,linear*12.92,1.055*linear**(1/2.4)-.055)
+
+
+_BYTE=np.arange(256)/255
+_LINEAR=np.where(_BYTE<=.04045,_BYTE/12.92,((_BYTE+.055)/1.055)**2.4)
+
+
+@dataclass
+class _Surface:
+    """One material's decoded base-color texture and the glTF state that samples it."""
+    pixels:np.ndarray
+    factor:np.ndarray
+    alpha_mode:str
+    cutoff:float
+    sampler:dict
+    texcoord:str
+    transform:dict
+
+    def coordinates(self,mesh):
+        uv=np.asarray(mesh.attributes[self.texcoord],dtype=np.float64)*self.transform.get('scale',(1,1))
+        # KHR_texture_transform: scale, rotate counter-clockwise with V pointing down, translate.
+        angle=self.transform.get('rotation',0.);c,s=math.cos(angle),math.sin(angle)
+        uv=np.column_stack([c*uv[:,0]+s*uv[:,1],c*uv[:,1]-s*uv[:,0]])+self.transform.get('offset',(0,0))
+        require(np.isfinite(uv*self.pixels.shape[1::-1]).all(),'RIG_TEXTURE_UV','Texture coordinates overflow.')
+        return uv
+
+    def _texels(self,x,y):
+        def wrap(index,size,mode):
+            if mode==_CLAMP:index=np.clip(index,0,size-1)
+            elif mode==_MIRROR:index=np.mod(index,2*size);index=np.where(index<size,index,2*size-1-index)
+            else:index=np.mod(index,size)
+            return index.astype(np.int64)
+        height,width=self.pixels.shape[:2]
+        texel=self.pixels[wrap(y,height,self.sampler.get('wrapT',_REPEAT)),wrap(x,width,self.sampler.get('wrapS',_REPEAT))]
+        return np.column_stack([_LINEAR[texel[:,:3]],texel[:,3]/255])
+
+    def minified(self,tri,uv):
+        """Tell whether one pixel step crosses more than one texel of this triangle."""
+        step=np.linalg.solve(tri[1:,:2]-tri[0,:2],(uv[1:]-uv[0])*self.pixels.shape[1::-1])
+        return bool(np.linalg.norm(step,axis=1).max()>1)
+
+    def sample(self,uv,minified):
+        """Return linear RGB and coverage for Nx2 coordinates, without mipmaps."""
+        height,width=self.pixels.shape[:2];x=uv[:,0]*width;y=uv[:,1]*height
+        if self.sampler.get('minFilter' if minified else 'magFilter') in _NEAREST_FILTERS:value=self._texels(np.floor(x),np.floor(y))
+        else:
+            x=x-.5;y=y-.5;x0=np.floor(x);y0=np.floor(y);fx=(x-x0)[:,None];fy=(y-y0)[:,None]
+            value=((self._texels(x0,y0)*(1-fx)+self._texels(x0+1,y0)*fx)*(1-fy)
+                   +(self._texels(x0,y0+1)*(1-fx)+self._texels(x0+1,y0+1)*fx)*fy)
+        return value*self.factor
+
+
+def _textured_materials(geometry):
+    """Map each assigned material with a base-color texture to its image index."""
+    result={}
+    for index in sorted({mesh.material for mesh in geometry.meshes}):
+        info=geometry.materials[index].get('pbrMetallicRoughness',{}).get('baseColorTexture')
+        if info is not None:result[index]=geometry.textures[info['index']]['source']
+    return result
+
+
+def texture_shading(geometry):
+    """Name the shading that the native renderer actually applies to this geometry."""
+    return 'base-color-texture' if _textured_materials(geometry) else 'base-color-only'
+
+
+def _limits(rig):
+    return {**DEFAULT_LIMITS,**rig.manifest.get('limits',{})}
+
+
+def _decoded_texture_bytes(rig):
+    """Admit the sampled images by their headers, before any pixel is decoded."""
+    limits=_limits(rig);pixels=0
+    for source in set(_textured_materials(rig.geometry).values()):
+        width,height=image_dimensions(rig.geometry.images[source].data);pixels+=width*height
+        # The same per-image and aggregate bounds as texture import.
+        require(width*height<=16_777_216 and pixels*16<=limits['memory_bytes']//2,
+                'RIG_LIMIT_TEXTURE','Decoded textures exceed the pixel/memory budget.')
+    return pixels*4
+
+
+def _decode_rgba(data):
+    with Image.open(io.BytesIO(data)) as image:
+        if not image.mode.startswith('I'):return np.asarray(image.convert('RGBA'))
+        # Pillow clips 16-bit grayscale instead of scaling it to eight bits.
+        gray=np.asarray(image);alpha=np.where(gray==image.info.get('transparency',-1),0,255)
+        return np.dstack([gray>>8]*3+[alpha]).astype(np.uint8)
+
+
+def _load_surfaces(rig):
+    geometry=rig.geometry;_decoded_texture_bytes(rig);images={};surfaces={}
+    for index,source in _textured_materials(geometry).items():
+        if source not in images:images[source]=_decode_rgba(geometry.images[source].data)
+        material=geometry.materials[index];pbr=material['pbrMetallicRoughness'];info=pbr['baseColorTexture']
+        texture=geometry.textures[info['index']];transform=info.get('extensions',{}).get('KHR_texture_transform',{})
+        surfaces[index]=_Surface(images[source],np.asarray(pbr.get('baseColorFactor',[1.,1.,1.,1.]),dtype=np.float64),
+                                 material.get('alphaMode','OPAQUE'),material.get('alphaCutoff',.5),
+                                 geometry.samplers[texture['sampler']] if 'sampler' in texture else {},
+                                 'TEXCOORD_'+str(transform.get('texCoord',info.get('texCoord',0))),transform)
+    return surfaces
+
+
+def _coverage(tri,width,height):
+    """Return the pixel window, barycentric weights and view depth of one projected triangle."""
+    x0=max(0,int(np.floor(tri[:,0].min())));x1=min(width-1,int(np.ceil(tri[:,0].max())))
+    y0=max(0,int(np.floor(tri[:,1].min())));y1=min(height-1,int(np.ceil(tri[:,1].max())))
+    if x1<x0 or y1<y0:return None
+    a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
+    if abs(den)<1e-10:return None
+    ys,xs=np.mgrid[y0:y1+1,x0:x1+1];xs=xs+.5;ys=ys+.5
+    wa=((b[1]-c[1])*(xs-c[0])+(c[0]-b[0])*(ys-c[1]))/den
+    wb=((c[1]-a[1])*(xs-c[0])+(a[0]-c[0])*(ys-c[1]))/den;wc=1-wa-wb
+    inside=(wa>=-1e-7)&(wb>=-1e-7)&(wc>=-1e-7)
+    return (slice(y0,y1+1),slice(x0,x1+1)),(wa,wb,wc),wa*a[2]+wb*b[2]+wc*c[2],inside
+
+
+def _owned_pixels(tri,window):
+    """Cover pixel centers so that triangles sharing an edge never both claim one on it.
+
+    Each edge is evaluated from its lower to its higher endpoint, so both neighbors
+    compute the same value, and a center exactly on it goes to the positive side.
+    """
+    rows,columns=window;ys,xs=np.mgrid[rows,columns];xs=xs+.5;ys=ys+.5;inside=np.ones(xs.shape,dtype=bool)
+    for i in range(3):
+        (ax,ay),(bx,by)=sorted((tuple(tri[i,:2]),tuple(tri[(i+1)%3,:2])));cx,cy=tri[(i+2)%3,:2]
+        side=(bx-ax)*(ys-ay)-(by-ay)*(xs-ax)
+        inside&=side>=0 if (bx-ax)*(cy-ay)-(by-ay)*(cx-ax)>0 else side<0
+    return inside
+
+
+def _shade_textured(surface,tri,intensity,uv,weights,mask):
+    """Return linear lit RGB and coverage for the selected pixels of one triangle."""
+    weights=np.column_stack([w[mask] for w in weights]);value=surface.sample(weights@uv,surface.minified(tri,uv))
+    return np.clip(value[:,:3]*(weights@intensity)[:,None],0,1),value[:,3]
+
+
+def _draw_textured(rgba,depth,surface,tri,intensity,uv):
+    """Draw one OPAQUE or MASK triangle; discarded pixels leave no depth."""
+    found=_coverage(tri,rgba.shape[1],rgba.shape[0])
+    if found is None:return
+    window,weights,z,inside=found;region=depth[window];mask=inside&(z>region)
+    if not np.any(mask):return
+    linear,alpha=_shade_textured(surface,tri,intensity,uv,weights,mask)
+    if surface.alpha_mode=='MASK':
+        keep=alpha>=surface.cutoff;mask[mask]=keep;linear=linear[keep]
+    rgba[window][mask]=np.rint(np.column_stack([_encode_srgb(linear),np.ones(len(linear))])*255).astype(np.uint8)
+    region[mask]=z[mask]
+
+
+def _blend_fragments(depth,items,memory_bytes):
+    """Collect (pixel, depth, color) arrays for each BLEND triangle that is visible somewhere."""
+    height,width=depth.shape;fragments=[];count=0
+    for surface,screen,intensity,uv,triangles in items:
+        for triangle in triangles:
+            tri=screen[triangle];found=_coverage(tri,width,height)
+            if found is None:continue
+            window,weights,z,_=found;mask=_owned_pixels(tri,window)&(z>depth[window])
+            if not np.any(mask):continue
+            linear,alpha=_shade_textured(surface,tri,intensity[triangle],uv[triangle],weights,mask);keep=alpha>0
+            if not np.any(keep):continue
+            rows,columns=np.nonzero(mask);pixel=(rows+window[0].start)*width+columns+window[1].start
+            fragments.append((pixel[keep],z[mask][keep],np.column_stack([linear,alpha])[keep].astype(np.float32)))
+            count+=len(fragments[-1][0])
+            # About 36 bytes per fragment, doubled while joining and sorting, and the array objects of each triangle.
+            require(count*72+len(fragments)*512<=memory_bytes//2,'RIG_RENDER_BUDGET',
+                    'Overlapping transparent surfaces exceed the processing memory budget.')
+    return fragments
+
+
+def _composite_layers(linear,total,color,start,layers):
+    """Blend each pixel's run of far-to-near fragments into its linear RGB and alpha.
+
+    Pixels are visited deepest first, so the work follows the number of fragments
+    and not the number of pixels times the deepest overlap.
+    """
+    deepest=np.argsort(-layers,kind='stable');start=start[deepest];finished=-layers[deepest]
+    under_color=linear[deepest];under_alpha=total[deepest]
+    for layer in range(-finished[0]):
+        active=np.searchsorted(finished,-layer)
+        source=color[start[:active]+layer];alpha=source[:,3].astype(np.float64)
+        under=under_alpha[:active]*(1-alpha);under_alpha[:active]=alpha+under
+        under_color[:active]=(source[:,:3]*alpha[:,None]+under_color[:active]*under[:,None])/(alpha+under)[:,None]
+    linear[deepest]=under_color;total[deepest]=under_alpha
+
+
+def _draw_blended(rgba,depth,items,memory_bytes):
+    """Composite BLEND triangles over the opaque image in exact depth order at every pixel."""
+    fragments=_blend_fragments(depth,items,memory_bytes)
+    if not fragments:return
+    pixel,z,color=(np.concatenate(part) for part in zip(*fragments));del fragments
+    order=np.lexsort((z,pixel));pixel=pixel[order];color=color[order];flat=rgba.reshape(-1,4)
+    used,start,layers=np.unique(pixel,return_index=True,return_counts=True)
+    # Source-over in linear light with straight alpha, as the output PNG stores it.
+    linear=_LINEAR[flat[used,:3]];total=flat[used,3]/255
+    _composite_layers(linear,total,color,start,layers)
+    flat[used]=np.rint(np.column_stack([_encode_srgb(np.clip(linear,0,1)),np.clip(total,0,1)])*255).astype(np.uint8)
+
 
 def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
-                       camera='three-quarter',transparent=False,skeleton=False,bounds=None):
+                       camera='three-quarter',transparent=False,skeleton=False,bounds=None,surfaces=None):
     require(type(width) is int and type(height) is int and 64<=width<=2048 and 64<=height<=2048,
             'RIG_RENDER_SIZE','Use dimensions from 64 to 2048 pixels.')
     require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
@@ -42,28 +249,28 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         top=np.array([17,26,39]);bottom=np.array([32,48,63])
         rgba[:,:,:3]=(top[None,None,:]+(bottom-top)[None,None,:]*np.linspace(0,1,height)[:,None,None]).astype(np.uint8);rgba[:,:,3]=255
     depth=np.full((height,width),-np.inf,dtype=np.float32);light=unit([-1,2,3])
+    if surfaces is None:surfaces=_load_surfaces(rig)
+    blended=[]
     for mesh in rig.geometry.meshes:
         positions=evaluated[mesh.id]['positions'];normals=evaluated[mesh.id]['normals'];screen=project(positions)
+        intensity=.30+.70*np.maximum(0,normals@light);surface=surfaces.get(mesh.material)
+        if surface is not None:
+            uv=surface.coordinates(mesh)
+            if surface.alpha_mode=='BLEND':blended.append((surface,screen,intensity,uv,mesh.triangles));continue
+            for triangle in mesh.triangles:_draw_textured(rgba,depth,surface,screen[triangle],intensity[triangle],uv[triangle])
+            continue
         material=rig.geometry.materials[mesh.material];base=np.array(material.get('pbrMetallicRoughness',{}).get('baseColorFactor',[.7,.7,.7,1.]))
         # glTF base colors are linear; output uses the sRGB transfer function.
-        intensity=.30+.70*np.maximum(0,normals@light)
-        colors=np.clip(base[:3][None,:]*intensity[:,None],0,1)
-        colors=np.where(colors<=.0031308,colors*12.92,1.055*colors**(1/2.4)-.055)*255
+        colors=_encode_srgb(np.clip(base[:3][None,:]*intensity[:,None],0,1))*255
         for triangle in mesh.triangles:
-            tri=screen[triangle];x0=max(0,int(np.floor(tri[:,0].min())));x1=min(width-1,int(np.ceil(tri[:,0].max())))
-            y0=max(0,int(np.floor(tri[:,1].min())));y1=min(height-1,int(np.ceil(tri[:,1].max())))
-            if x1<x0 or y1<y0:continue
-            a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
-            if abs(den)<1e-10:continue
-            ys,xs=np.mgrid[y0:y1+1,x0:x1+1];xs=xs+.5;ys=ys+.5
-            wa=((b[1]-c[1])*(xs-c[0])+(c[0]-b[0])*(ys-c[1]))/den
-            wb=((c[1]-a[1])*(xs-c[0])+(a[0]-c[0])*(ys-c[1]))/den;wc=1-wa-wb
-            z=wa*a[2]+wb*b[2]+wc*c[2];region=depth[y0:y1+1,x0:x1+1]
-            mask=(wa>=-1e-7)&(wb>=-1e-7)&(wc>=-1e-7)&(z>region)
+            found=_coverage(screen[triangle],width,height)
+            if found is None:continue
+            window,(wa,wb,wc),z,inside=found;region=depth[window];mask=inside&(z>region)
             if not np.any(mask):continue
             color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
-            rgba[y0:y1+1,x0:x1+1,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
-            rgba[y0:y1+1,x0:x1+1,3][mask]=round(base[3]*255);region[mask]=z[mask]
+            rgba[window][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
+            rgba[window][:,:,3][mask]=round(base[3]*255);region[mask]=z[mask]
+    if blended:_draw_blended(rgba,depth,blended,_limits(rig)['memory_bytes'])
     result=Image.fromarray(rgba)
     if skeleton:
         draw=ImageDraw.Draw(result);world=evaluate_fk(rig.skeleton,pose)
@@ -85,16 +292,16 @@ def render_pose_sheet(rig,destination,*,cell=320):
     except OSError:font=title=ImageFont.load_default()
     draw.text((22,14),rig.manifest['id'].replace('-',' ').title(),font=title,fill='#f0f5f7')
     draw.text((22,48),'REAL TRIANGLE DEFORMATION  /  SYNTHETIC ENGINEERING FIXTURE',font=font,fill='#8ca8bb')
-    samples=[]
+    samples=[];surfaces=_load_surfaces(rig)
     for i,name in enumerate(clips):
         t=.75 if 'blink' in name else .32 if 'wing' in name else .5 if name in ('head-turn','gaze') else .65 if name in ('walk','trot','tail-wag') else 1.
         t=min(t,rig.clips[name]['duration']);x=(i%columns)*cell;y=76+(i//columns)*(cell+50)
-        picture=render_rig_preview(rig,clip=name,time=t,width=cell,height=cell)
+        picture=render_rig_preview(rig,clip=name,time=t,width=cell,height=cell,surfaces=surfaces)
         sheet.paste(picture.convert('RGB'),(x,y));draw.text((x+14,y+cell+10),name.replace('-',' ').title()+f'  ·  {t:.2f}s',font=font,fill='#d8e6ee')
         samples.append(dict(clip=name,time=t))
     destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True);sheet.save(destination)
     return dict(path=str(destination),sha256=sha256(destination),rig_sha256=rig_signature(rig.manifest),samples=samples,
-                renderer='CPU z-buffer over native skinned triangles',texture_shading='base-color-only',visual_review='pending')
+                renderer='CPU z-buffer over native skinned triangles',texture_shading=texture_shading(rig.geometry),visual_review='pending')
 
 
 def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,camera='three-quarter',transparent=True):
@@ -102,9 +309,9 @@ def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,cam
     require(type(fps) is int and 1<=fps<=rig.manifest['limits']['fps'],'RIG_FRAME_RATE','Frame rate exceeds the limit.')
     destination=Path(destination);require(not destination.exists(),'RIG_RENDER_EXISTS','Use a new output directory.')
     duration=rig.clips[clip]['duration'];count=int(math.ceil(duration*fps))
-    require(count*width*height*4*3+rig.geometry.vertex_count*3*8*6<=rig.manifest['limits']['memory_bytes'],
+    require(count*width*height*4*3+rig.geometry.vertex_count*3*8*6+_decoded_texture_bytes(rig)<=rig.manifest['limits']['memory_bytes'],
             'RIG_RENDER_BUDGET','Frame sequence exceeds its estimated processing memory budget.')
-    destination.mkdir(parents=True);frames=[];images=[]
+    surfaces=_load_surfaces(rig);destination.mkdir(parents=True);frames=[];images=[]
     lower=np.full(3,np.inf);upper=np.full(3,-np.inf);deadline=clock.monotonic()+rig.manifest['limits']['timeout_seconds']
     for i in range(count):
         require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
@@ -116,7 +323,7 @@ def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,cam
         require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
         pose=evaluate_animation(rig,clip,i/fps)['pose']
         name=f'frame-{i:04d}.png';image=render_rig_preview(rig,destination/name,pose=pose,width=width,height=height,
-                                                        camera=camera,transparent=transparent,bounds=bounds)
+                                                        camera=camera,transparent=transparent,bounds=bounds,surfaces=surfaces)
         frames.append(dict(path=name,sha256=sha256(destination/name),time=i/fps,duration=min(1/fps,duration-i/fps)));images.append(image)
     if images:images[0].save(destination/'animation.webp',save_all=True,append_images=images[1:],duration=round(1000/fps),loop=0,lossless=True)
     report=dict(schema_version=1,kind='hatch-3d-rendered-frames',rig_sha256=rig_signature(rig.manifest),
