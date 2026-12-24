@@ -1,11 +1,30 @@
-"""Exercise the exported HTML in a real local browser with a controlled clock."""
+"""Exercise exported HTML metadata and playback in a real local browser."""
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
 
-from fixture_workflow import build_run, hatch
+from fixture_workflow import build_run, hatch, small_profile
 from browser_runtime import launch_chromium
+
+
+class ExportMetadataTests(unittest.TestCase):
+    def test_preview_preserves_literal_template_markers(self):
+        profile = small_profile()
+        purpose = 'Explain __PLAYBACK__ and __METADATA__ in the guide'
+        profile['states'][0]['purpose'] = purpose
+        profile['events']['__PLAYBACK__'] = 'jump'
+        with tempfile.TemporaryDirectory(prefix='hatch-preview-metadata-') as td:
+            root = Path(td) / 'run'
+            data = build_run(root, profile)
+            exported = Path(td) / 'export'
+            hatch.export(root, data, exported)
+
+            document = (exported / 'preview.html').read_text(encoding='utf-8')
+            embedded, _ = json.JSONDecoder().raw_decode(document.split('const metadata = ', 1)[1])
+            self.assertEqual(embedded['states'][0]['purpose'], purpose)
+            self.assertEqual(embedded, hatch.read(exported / 'animation.json'))
 
 
 @unittest.skipUnless(importlib.util.find_spec('playwright'), 'optional local Playwright is not installed')
