@@ -9,6 +9,7 @@ and measurable pole changes must still steer interior joints.
 from copy import deepcopy
 import math
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -142,6 +143,26 @@ class RigFabrikNestedFoldMatchingTests(unittest.TestCase):
             with self.subTest(documented_skip=True, translation=translation, angle=angle):
                 error = self.steering_error(3, translation, bend, angle, 1., along)
                 self.assertAlmostEqual(error, 1., delta=1e-3)
+
+    def test_straight_chain_with_target_on_its_own_line_still_steers(self):
+        # Rounding is all that starts the bend here, so skipping unresolved
+        # steering would leave the chain straight. Which poles succeed depends
+        # on rounding, so compare with a solve that never skips.
+        skeleton = chain_skeleton(4)
+        declaration = dict(boundaries.chain(4), solver='fabrik')
+        converged = 0
+        for angle in (.61, .7, 1.1, 2.3):
+            pose = neutral_pose(skeleton)
+            pose['bones']['b0'] = dict(rotation=quaternion([1, 0, 0], angle))
+            target = (.9*np.array([0., math.cos(angle), math.sin(angle)])).tolist()
+            for pole in ([2., 0., 0.], [0., .6, 2.], [-2., 4., 1.]):
+                with self.subTest(angle=angle, pole=pole):
+                    result = solve_ik(skeleton, pose, declaration, target, pole=pole)
+                    with mock.patch('rig_ik._pole_steering_unresolved', return_value=False):
+                        steered = solve_ik(skeleton, pose, declaration, target, pole=pole)
+                    self.assertEqual(result.report(), steered.report())
+                    converged += result.converged
+        self.assertGreater(converged, 0)
 
 if __name__ == '__main__':
     unittest.main()

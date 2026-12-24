@@ -506,6 +506,10 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
         iterations = 1
     else:
         for iterations in range(1, limit+1):
+            # Only a pass that starts on its target can protect an authored pose.
+            # A chain that still has to move, such as a straight one with its
+            # target on its own line, needs even unresolved steering to bend.
+            on_target = np.linalg.norm(points[-1]-target) <= tolerance
             if distance >= lengths.sum():
                 for i, length in enumerate(lengths):points[i+1] = points[i]+direction*length
             else:
@@ -521,7 +525,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
                 for i in range(1, len(points)-1):
                     axis = points[i+1]-points[i-1]
                     if np.linalg.norm(axis) < 1e-8:continue
-                    if _pole_steering_unresolved(points[i-1], points[i], points[i+1], pole):continue
+                    if on_target and _pole_steering_unresolved(points[i-1], points[i], points[i+1], pole):continue
                     axis = unit(axis);delta = points[i]-points[i-1]
                     projection = axis*np.dot(delta, axis)
                     radius = np.linalg.norm(delta-projection)

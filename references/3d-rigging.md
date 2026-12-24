@@ -471,7 +471,8 @@ an attainable azimuth when different world coordinates have different precision.
 Bounded normalization makes the folded steering independent of finite pole
 distance even when squaring the supplied components would overflow.
 
-FABRIK pole steering skips an interior joint only when the requested rotation
+FABRIK pole steering skips an interior joint only when the pass starts with the
+endpoint already within tolerance of its target, and the requested rotation
 about its neighbour axis is no larger than a first-order rounding bound,
 `4*eps*(s/|axis|*|cot_point - cot_pole| + s/|point_perp| + p/|pole_perp|)`.
 Here `s` is the largest absolute coordinate of the joint and its two neighbours,
@@ -479,12 +480,15 @@ Here `s` is the largest absolute coordinate of the joint and its two neighbours,
 axis and perpendicular lengths are Euclidean, and each cotangent is the along-axis
 component of the point or pole offset from the previous joint divided by its
 perpendicular length. A bound of one radian or more means a perpendicular is not
-resolved at all, so the joint is never steered by such an arbitrary angle. This preserves matched seeds at
+resolved at all, so a chain already on its target is never steered by such an
+arbitrary angle. This preserves matched seeds at
 nested near-pi folds, where a single matching pole cannot be exactly consistent
 with the rounded seed geometry; at least twice the first-order estimate is needed
 there. A smaller request is left unsteered, and the solve still reports its
 residual and convergence normally; a point or pole exactly on the axis is also
 left unsteered instead of being rotated toward an arbitrary fallback axis.
+A chain that still has to move is always steered: a straight chain whose target
+lies on its own line has only rounding to start its bend.
 
 On an untranslated unit chain the bound is about `5e-15/bend` radians: roughly
 `2e-15` at a bend of 2, `6e-15` at 0.8 and `5e-13` at `1e-2`, so `1e-12` radians
