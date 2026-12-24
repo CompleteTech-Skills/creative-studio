@@ -21,7 +21,8 @@ from rig_models import rig_signature
 from rig_skeleton import evaluate_fk, neutral_pose
 from rig_skinning import evaluate_deformation
 
-_NEAREST,_REPEAT,_CLAMP,_MIRROR=9728,10497,33071,33648
+_REPEAT,_CLAMP,_MIRROR=10497,33071,33648
+_NEAREST_FILTERS=(9728,9984,9986)
 
 
 def _encode_srgb(linear):
@@ -61,10 +62,15 @@ class _Surface:
         texel=self.pixels[wrap(y,height,self.sampler.get('wrapT',_REPEAT)),wrap(x,width,self.sampler.get('wrapS',_REPEAT))]
         return np.column_stack([_LINEAR[texel[:,:3]],texel[:,3]/255])
 
-    def sample(self,uv):
+    def minified(self,tri,uv):
+        """Tell whether one pixel step crosses more than one texel of this triangle."""
+        step=np.linalg.solve(tri[1:,:2]-tri[0,:2],(uv[1:]-uv[0])*self.pixels.shape[1::-1])
+        return bool(np.linalg.norm(step,axis=1).max()>1)
+
+    def sample(self,uv,minified):
         """Return linear RGB and coverage for Nx2 coordinates, without mipmaps."""
         height,width=self.pixels.shape[:2];x=uv[:,0]*width;y=uv[:,1]*height
-        if self.sampler.get('magFilter')==_NEAREST:value=self._texels(np.floor(x),np.floor(y))
+        if self.sampler.get('minFilter' if minified else 'magFilter') in _NEAREST_FILTERS:value=self._texels(np.floor(x),np.floor(y))
         else:
             x=x-.5;y=y-.5;x0=np.floor(x);y0=np.floor(y);fx=(x-x0)[:,None];fy=(y-y0)[:,None]
             value=((self._texels(x0,y0)*(1-fx)+self._texels(x0+1,y0)*fx)*(1-fy)
@@ -86,9 +92,13 @@ def texture_shading(geometry):
     return 'base-color-texture' if _textured_materials(geometry) else 'base-color-only'
 
 
+def _limits(rig):
+    return {**DEFAULT_LIMITS,**rig.manifest.get('limits',{})}
+
+
 def _decoded_texture_bytes(rig):
     """Admit the sampled images by their headers, before any pixel is decoded."""
-    limits={**DEFAULT_LIMITS,**rig.manifest.get('limits',{})};pixels=0
+    limits=_limits(rig);pixels=0
     for source in set(_textured_materials(rig.geometry).values()):
         width,height=image_dimensions(rig.geometry.images[source].data);pixels+=width*height
         # The same per-image and aggregate bounds as texture import.
@@ -132,25 +142,65 @@ def _coverage(tri,width,height):
     return (slice(y0,y1+1),slice(x0,x1+1)),(wa,wb,wc),wa*a[2]+wb*b[2]+wc*c[2],inside
 
 
-def _draw_textured(rgba,depth,surface,tri,intensity,uv,*,separation=0.):
-    """Shade one textured triangle; discarded and fully transparent pixels leave no depth."""
+def _owned_pixels(tri,window):
+    """Cover pixel centers so that triangles sharing an edge never both claim one on it.
+
+    Each edge is evaluated from its lower to its higher endpoint, so both neighbors
+    compute the same value, and a center exactly on it goes to the positive side.
+    """
+    rows,columns=window;ys,xs=np.mgrid[rows,columns];xs=xs+.5;ys=ys+.5;inside=np.ones(xs.shape,dtype=bool)
+    for i in range(3):
+        (ax,ay),(bx,by)=sorted((tuple(tri[i,:2]),tuple(tri[(i+1)%3,:2])));cx,cy=tri[(i+2)%3,:2]
+        side=(bx-ax)*(ys-ay)-(by-ay)*(xs-ax)
+        inside&=side>=0 if (bx-ax)*(cy-ay)-(by-ay)*(cx-ax)>0 else side<0
+    return inside
+
+
+def _shade_textured(surface,tri,intensity,uv,weights,mask):
+    """Return linear lit RGB and coverage for the selected pixels of one triangle."""
+    weights=np.column_stack([w[mask] for w in weights]);value=surface.sample(weights@uv,surface.minified(tri,uv))
+    return np.clip(value[:,:3]*(weights@intensity)[:,None],0,1),value[:,3]
+
+
+def _draw_textured(rgba,depth,surface,tri,intensity,uv):
+    """Draw one OPAQUE or MASK triangle; discarded pixels leave no depth."""
     found=_coverage(tri,rgba.shape[1],rgba.shape[0])
     if found is None:return
-    window,weights,z,inside=found;region=depth[window];mask=inside&(z>region+separation)
+    window,weights,z,inside=found;region=depth[window];mask=inside&(z>region)
     if not np.any(mask):return
-    weights=np.column_stack([w[mask] for w in weights]);value=surface.sample(weights@uv)
-    linear=np.clip(value[:,:3]*(weights@intensity)[:,None],0,1);alpha=value[:,3]
-    target=rgba[window][mask]
-    if surface.alpha_mode=='BLEND':
-        # Source-over in linear light with straight alpha, as the output PNG stores it.
-        keep=alpha>0;under=target[:,3]/255*(1-alpha);total=alpha+under
-        linear=(linear*alpha[:,None]+_LINEAR[target[:,:3]]*under[:,None])/np.where(keep,total,1)[:,None]
-        alpha=total
-    else:
-        keep=alpha>=surface.cutoff if surface.alpha_mode=='MASK' else np.ones(len(alpha),dtype=bool)
-        alpha=np.ones(len(alpha))
-    colors=np.rint(np.column_stack([_encode_srgb(linear),alpha])*255).astype(np.uint8)
-    rgba[window][mask]=np.where(keep[:,None],colors,target);region[mask]=np.where(keep,z[mask],region[mask])
+    linear,alpha=_shade_textured(surface,tri,intensity,uv,weights,mask)
+    if surface.alpha_mode=='MASK':
+        keep=alpha>=surface.cutoff;mask[mask]=keep;linear=linear[keep]
+    rgba[window][mask]=np.rint(np.column_stack([_encode_srgb(linear),np.ones(len(linear))])*255).astype(np.uint8)
+    region[mask]=z[mask]
+
+
+def _draw_blended(rgba,depth,items,memory_bytes):
+    """Composite BLEND triangles over the opaque image in exact depth order at every pixel."""
+    height,width=depth.shape;fragments=[];count=0
+    for surface,screen,intensity,uv,triangles in items:
+        for triangle in triangles:
+            tri=screen[triangle];found=_coverage(tri,width,height)
+            if found is None:continue
+            window,weights,z,_=found;mask=_owned_pixels(tri,window)&(z>depth[window])
+            if not np.any(mask):continue
+            linear,alpha=_shade_textured(surface,tri,intensity[triangle],uv[triangle],weights,mask);keep=alpha>0
+            rows,columns=np.nonzero(mask);pixel=(rows+window[0].start)*width+columns+window[1].start
+            count+=int(np.count_nonzero(keep))
+            # About 36 bytes per stored fragment, doubled while joining and sorting them.
+            require(count*72<=memory_bytes//2,'RIG_RENDER_BUDGET','Overlapping transparent surfaces exceed the processing memory budget.')
+            fragments.append((pixel[keep],z[mask][keep],np.column_stack([linear,alpha])[keep].astype(np.float32)))
+    if not count:return
+    pixel,z,color=(np.concatenate(part) for part in zip(*fragments));del fragments
+    order=np.lexsort((z,pixel));pixel=pixel[order];color=color[order];flat=rgba.reshape(-1,4)
+    used,start,layers=np.unique(pixel,return_index=True,return_counts=True)
+    # Source-over in linear light with straight alpha, as the output PNG stores it.
+    linear=_LINEAR[flat[used,:3]];total=flat[used,3]/255
+    for layer in range(layers.max()):
+        active=layers>layer;source=color[start[active]+layer];alpha=source[:,3].astype(np.float64)
+        under=total[active]*(1-alpha);total[active]=alpha+under
+        linear[active]=(source[:,:3]*alpha[:,None]+linear[active]*under[:,None])/(alpha+under)[:,None]
+    flat[used]=np.rint(np.column_stack([_encode_srgb(np.clip(linear,0,1)),np.clip(total,0,1)])*255).astype(np.uint8)
 
 
 def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
@@ -199,16 +249,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
             rgba[window][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
             rgba[window][:,:,3][mask]=round(base[3]*255);region[mask]=z[mask]
-    if blended:
-        # Blend far to near over everything opaque. The separation stops the shared
-        # edge of two adjacent triangles from being composited twice.
-        separation=1e-5*float(np.linalg.norm(upper-lower))
-        order=np.concatenate([screen[triangles][:,:,2].mean(axis=1) for _,screen,_,_,triangles in blended])
-        owner=np.repeat(np.arange(len(blended)),[len(item[4]) for item in blended])
-        local=np.concatenate([np.arange(len(item[4])) for item in blended])
-        for i in np.argsort(order,kind='stable'):
-            surface,screen,intensity,uv,triangles=blended[owner[i]];triangle=triangles[local[i]]
-            _draw_textured(rgba,depth,surface,screen[triangle],intensity[triangle],uv[triangle],separation=separation)
+    if blended:_draw_blended(rgba,depth,blended,_limits(rig)['memory_bytes'])
     result=Image.fromarray(rgba)
     if skeleton:
         draw=ImageDraw.Draw(result);world=evaluate_fk(rig.skeleton,pose)

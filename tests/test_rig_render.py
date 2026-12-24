@@ -57,7 +57,7 @@ def lit(color):return encoded(linear(color[:3])*LIGHT)
 
 
 class RigTextureRenderTests(unittest.TestCase):
-    def render(self,rig,**options):return np.asarray(render_rig_preview(rig,width=128,height=128,camera='front',**{'transparent':True,**options}))
+    def render(self,rig,**options):return np.asarray(render_rig_preview(rig,width=128,height=128,**{'camera':'front','transparent':True,**options}))
     # The front view maps the card to about 100 pixels centered at (64, 63).
     def quadrants(self,image):return [image[y,x].astype(int) for y in (38,88) for x in (39,89)]
     def assertColor(self,pixel,expected,tolerance=1):np.testing.assert_allclose(pixel[:len(expected)],expected,atol=tolerance)
@@ -85,6 +85,26 @@ class RigTextureRenderTests(unittest.TestCase):
             image=self.render(card_rig(*(cards[i] for i in order)))
             # Covers the diagonal shared by both triangles of every card.
             self.assertColor(image[30:96,31:97].reshape(-1,4),np.broadcast_to([*encoded(expected*LIGHT),255],(66*66,4)),tolerance=2)
+    def test_blend_orders_every_pixel_by_depth_not_by_triangle_or_mesh_center(self):
+        # In this view the far card's center is nearer to the camera than the near card's center.
+        near=(.1,texture([(*RED[:3],128)]),dict(alphaMode='BLEND'));far=(0,texture([(*BLUE[:3],128)]),dict(alphaMode='BLEND'))
+        images=[]
+        for cards,index in (((near,far),1),((far,near),0)):
+            rig=card_rig(*cards);rig.geometry.meshes[index].positions[:,0]=[.4,1,1,.4]
+            images.append(self.render(rig,camera='three-quarter'))
+        np.testing.assert_array_equal(*images)
+        self.assertGreater(np.count_nonzero(images[0][:,:,3]>150),500)
+        overlap=images[0][images[0][:,:,3]>150].astype(int);self.assertTrue(np.all(overlap[:,0]>overlap[:,2]))
+    def test_blend_keeps_surfaces_separated_by_a_tiny_gap(self):
+        overlay=lambda color:(1e-5,texture([(*color[:3],128)]),dict(alphaMode='BLEND'))
+        for mode in ('OPAQUE','BLEND'):
+            rig=card_rig((0,texture([BLUE]),dict(alphaMode=mode)),overlay(RED))
+            expected=linear(RED[:3])*128/255+linear(BLUE[:3])*127/255
+            with self.subTest(mode=mode):self.assertColor(self.render(rig)[63,64],[*encoded(expected*LIGHT),255],tolerance=2)
+    def test_blend_fragment_budget_fails_explicitly(self):
+        rig=card_rig((0,texture([(*RED[:3],128)]),dict(alphaMode='BLEND')));rig.manifest['limits']['memory_bytes']=4096
+        with self.assertRaises(RigError) as caught:self.render(rig)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
     def test_blend_keeps_straight_alpha_on_a_transparent_background(self):
         rig=card_rig((0,texture([(*RED[:3],128),CLEAR]),dict(alphaMode='BLEND')));a,b,_,_=self.quadrants(self.render(rig))
         self.assertColor(a,[*lit(RED),128]);self.assertEqual(b[3],0)
@@ -101,6 +121,11 @@ class RigTextureRenderTests(unittest.TestCase):
                 with self.subTest(wrap=wrap,x=x):self.assertColor(image[63,x],lit(color))
         rig=card_rig((0,texture(rows),{}),sampler=dict(wrapS=33071));middle=self.render(rig)[63,64]
         self.assertColor(middle,encoded((linear(RED[:3])+linear(BLUE[:3]))/2*LIGHT),tolerance=3)
+    def test_minification_filter_is_used_when_the_texture_shrinks(self):
+        rng=np.random.default_rng(3);pixels=np.where(rng.random((512,512,1))<.5,RED,BLUE).astype(np.uint8)
+        distinct=lambda sampler:len(np.unique(self.render(card_rig((0,png(pixels),{}),sampler=sampler))[20:100,20:100].reshape(-1,4),axis=0))
+        self.assertEqual(distinct(dict(minFilter=9728,magFilter=9729)),2);self.assertEqual(distinct(dict(minFilter=9984,magFilter=9729)),2)
+        self.assertGreater(distinct(dict(minFilter=9729,magFilter=9728)),50)
     def test_texture_transform_matches_the_published_quadrant_example(self):
         # KHR_texture_transform's example: only the lower-left quadrant, rotated clockwise by 90 degrees.
         transform=dict(offset=[0,1],rotation=np.pi/2,scale=[.5,.5])
