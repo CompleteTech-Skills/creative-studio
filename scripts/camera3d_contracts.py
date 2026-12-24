@@ -214,9 +214,135 @@ def _validator(kind):
     return jsonschema.Draft202012Validator(schemas()['camera3d-' + kind + '.schema.json'])
 
 
+_TYPES = {
+    'object': lambda value: isinstance(value, dict),
+    'array': lambda value: isinstance(value, list),
+    'string': lambda value: isinstance(value, str),
+    'boolean': lambda value: isinstance(value, bool),
+    'null': lambda value: value is None,
+    'number': lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
+    # JSON Schema counts 24.0 as an integer, and never counts true as a number.
+    'integer': lambda value: (isinstance(value, int) and not isinstance(value, bool)
+                              or isinstance(value, float) and value.is_integer()),
+}
+_LIMITS = {
+    'minimum': ('number', lambda value, limit: value >= limit),
+    'maximum': ('number', lambda value, limit: value <= limit),
+    'exclusiveMinimum': ('number', lambda value, limit: value > limit),
+    'minLength': ('string', lambda value, limit: len(value) >= limit),
+    'maxLength': ('string', lambda value, limit: len(value) <= limit),
+    'pattern': ('string', lambda value, limit: re.search(limit, value) is not None),
+    'minItems': ('array', lambda value, limit: len(value) >= limit),
+    'maxItems': ('array', lambda value, limit: len(value) <= limit),
+}
+_KEYWORDS = {'$ref', 'type', 'const', 'enum', 'properties', 'required', 'additionalProperties',
+             'items', 'allOf', 'anyOf', 'oneOf', *_LIMITS}
+
+
+def _require_supported(schema, names):
+    """Refuse a schema the built-in check cannot fully enforce, unused branches included."""
+    if not isinstance(schema, dict):
+        raise ValueError('camera3d built-in validation requires object schemas')
+    def scalar(value):
+        return value is None or isinstance(value, (str, int, float))
+    unsupported = sorted(set(schema) - _KEYWORDS)
+    # A known keyword can still hold a form with a meaning not implemented here.
+    for keyword, supported in (
+            ('type', lambda v: isinstance(v, str) and v in _TYPES),
+            ('$ref', lambda v: v.startswith('#/$defs/') and v[8:] in names),
+            ('additionalProperties', lambda v: v is False),
+            ('const', scalar), ('enum', lambda v: all(map(scalar, v)))):
+        if keyword in schema and not supported(schema[keyword]):
+            unsupported.append(keyword)
+    if unsupported:
+        raise ValueError('camera3d built-in validation does not support schema keyword: ' + unsupported[0])
+    children = [*schema.get('properties', {}).values(), *([schema['items']] if 'items' in schema else [])]
+    for keyword in ('allOf', 'anyOf', 'oneOf'):
+        children.extend(schema.get(keyword, ()))
+    for child in children:
+        _require_supported(child, names)
+
+
+@lru_cache(maxsize=len(KINDS))
+def _builtin_schema(kind):
+    """Checked root schema and definitions for the validator without jsonschema."""
+    root = dict(schemas()['camera3d-' + kind + '.schema.json'])
+    del root['$schema'], root['title']
+    names = root.pop('$defs')
+    for schema in (root, *names.values()):
+        _require_supported(schema, names)
+    return root, names
+
+
+def _same(value, expected):
+    """JSON equality: 1 equals 1.0, but true never equals 1."""
+    if isinstance(value, bool) or isinstance(expected, bool):
+        return value is expected
+    return value == expected
+
+
+def _problem(value, schema, names, where):
+    """First schema violation, or None. Names declared fields only, never input text."""
+    if 'type' in schema and not _TYPES[schema['type']](value):
+        return where + ' must have type ' + schema['type']
+    if 'const' in schema and not _same(value, schema['const']):
+        return where + ' does not hold its required value'
+    if 'enum' in schema and not any(_same(value, item) for item in schema['enum']):
+        return where + ' is not one of its allowed values'
+    for keyword, (kind, holds) in _LIMITS.items():
+        if keyword in schema and _TYPES[kind](value) and not holds(value, schema[keyword]):
+            return where + ' violates ' + keyword
+    if '$ref' in schema:
+        problem = _problem(value, names[schema['$ref'][8:]], names, where)
+        if problem:
+            return problem
+    if isinstance(value, dict):
+        properties = schema.get('properties', {})
+        for name in schema.get('required', ()):
+            if name not in value:
+                return where + ' lacks required field ' + name
+        if 'additionalProperties' in schema and not set(value) <= set(properties):
+            return where + ' has an unsupported field'
+        for name, child in properties.items():
+            problem = name in value and _problem(value[name], child, names, where + '.' + name)
+            if problem:
+                return problem
+    if isinstance(value, list) and 'items' in schema:
+        for index, item in enumerate(value):
+            problem = _problem(item, schema['items'], names, f'{where}[{index}]')
+            if problem:
+                return problem
+    for child in schema.get('allOf', ()):
+        problem = _problem(value, child, names, where)
+        if problem:
+            return problem
+    for keyword in ('anyOf', 'oneOf'):
+        if keyword in schema:
+            matches = sum(_problem(value, child, names, where) is None for child in schema[keyword])
+            if not matches or keyword == 'oneOf' and matches != 1:
+                return where + ' does not match its allowed forms'
+    return None
+
+
+def _validate_schema(value, kind):
+    """Use jsonschema when installed; Blender's bundled Python does not have it."""
+    try:
+        import jsonschema
+    except ImportError:
+        jsonschema = None
+    if jsonschema is None:
+        problem = _problem(value, *_builtin_schema(kind), kind)
+        if problem:
+            raise ValueError('camera3d schema: ' + problem)
+        return
+    try:
+        _validator(kind).validate(value)
+    except jsonschema.ValidationError as exc:
+        raise ValueError('camera3d schema: ' + exc.message) from exc
+
+
 def validate(value, kind=None):
     """Structural plus semantic admission; not proof a renderer supports a resource."""
-    import jsonschema
     finite_json(value)
     if len(canonical_bytes(value)) > MAX_BYTES:
         raise ValueError('camera3d document exceeds 8 MiB')
@@ -224,10 +350,7 @@ def validate(value, kind=None):
     kind = kind or (declared[9:] if isinstance(declared,str) and declared.startswith('camera3d-') else '')
     if kind not in KINDS:
         raise ValueError('unsupported camera3d kind')
-    try:
-        _validator(kind).validate(value)
-    except jsonschema.ValidationError as exc:
-        raise ValueError('camera3d schema: ' + exc.message) from exc
+    _validate_schema(value, kind)
     for item in _walk(value):
         if isinstance(item, dict):
             if 'fps' in item and isinstance(item['fps'],dict):
