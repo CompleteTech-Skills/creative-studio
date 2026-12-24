@@ -70,6 +70,8 @@ Run `python scripts/model3d.py mesh capabilities` for supported boundaries or
 for eighteen real format roundtrips. Original import bytes remain in exported
 source inventories; fixture checks do not grant production-art approval.
 
+The additive [PBR material presets](references/pbr-material-presets.md) contract records physical material values with their published sources and rejects impossible ones. `python scripts/pbr_library_contracts.py validate --file PRESET` checks one preset. It renders nothing, and the preset library itself is not included yet.
+
 The additive [cinematic authoring contracts](references/cinematics3d-contracts.md) define versioned effect stacks, immutable references and explicit capability admission. These are authoring contracts; effect execution and final silent cinematic delivery remain separate acceptance work.
 
 ## Explicit silent video exports

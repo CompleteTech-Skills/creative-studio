@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "kind": "pbr-material-preset",
+  "id": "reference_fused_silica",
+  "version": "1.0.0",
+  "name": "Fused silica (reference)",
+  "category": "soft_optics",
+  "base_color_space": "linear-srgb",
+  "base_color_linear": [
+    1,
+    1,
+    1
+  ],
+  "metallic": 0,
+  "roughness": 0.01,
+  "ior": 1.45846,
+  "specular_ior_level": 0.5,
+  "subsurface": null,
+  "transmission": {
+    "weight": 1,
+    "attenuation_distance_meters": null,
+    "attenuation_color": null
+  },
+  "clearcoat": null,
+  "sheen": null,
+  "anisotropy": null,
+  "density_kg_m3": 2200,
+  "texture_recipe": null,
+  "agx_luminance_range": [
+    1.0,
+    1.0
+  ],
+  "evidence": {
+    "base_color_linear": {
+      "basis": "estimated",
+      "references": [],
+      "note": "A white tint: visible absorption in optical-grade fused silica is treated as zero."
+    },
+    "metallic": {
+      "basis": "convention",
+      "references": [],
+      "note": "A dielectric."
+    },
+    "roughness": {
+      "basis": "estimated",
+      "references": [],
+      "note": "Chosen for an optical polish. No measurement was used."
+    },
+    "ior": {
+      "basis": "derived",
+      "references": [
+        "malitson-1965"
+      ],
+      "note": "The published Sellmeier equation at the helium d line, 587.56 nm and 20 degrees C."
+    },
+    "specular_ior_level": {
+      "basis": "convention",
+      "references": [],
+      "note": "0.5 leaves the reflectance to the index of refraction."
+    },
+    "transmission": {
+      "basis": "estimated",
+      "references": [],
+      "note": "Clear and colorless. No attenuation is recorded, because none was measured."
+    },
+    "density_kg_m3": {
+      "basis": "published",
+      "references": [
+        "corning-hpfs"
+      ],
+      "note": "Listed as 2.20 g/cm3."
+    }
+  },
+  "references": [
+    {
+      "id": "malitson-1965",
+      "citation": "I. H. Malitson, Interspecimen comparison of the refractive index of fused silica, J. Opt. Soc. Am. 55, 1205-1208 (1965)",
+      "url": "https://doi.org/10.1364/JOSA.55.001205"
+    },
+    {
+      "id": "corning-hpfs",
+      "citation": "Corning HPFS 7979, 7980, 8655 Fused Silica, Optical Materials Product Information",
+      "url": "https://www.corning.com/media/worldwide/csm/documents/HPFS_Product_Brochure_All_Grades_2025_11.pdf"
+    }
+  ]
+}
