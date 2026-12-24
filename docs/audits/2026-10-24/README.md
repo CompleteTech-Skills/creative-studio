@@ -22,7 +22,7 @@ REST issue totals were separated from PRs and independently reconciled with Grap
 Machine-readable and tabular deliverables:
 
 - [Every issue: CSV](issue-ledger.csv) and [full JSON](issue-ledger.json).
-- [Every PR: CSV](pr-ledger.csv) and [full JSON](pr-ledger.json), including exact reviewed heads, CI and review boundaries.
+- [Every PR: CSV](pr-ledger.csv) and [full JSON](pr-ledger.json), including exact reviewed heads, CI and review boundaries. Nine API links derived from the review bot's retained `url` were removed later because scanners read them as personal home paths (#563); no assessment changed.
 - [All dependency and parent edges](dependency-graph.json), [branch ledger](branch-ledger.csv), [labels and usage](labels.json).
 - [Every registered workflow](workflow-audit.json) and [redacted secret-scan triage](gitleaks-triage.json).
 - [Mutation audit](mutations.json), [snapshot reconciliation](snapshot.json), [full parent-source coverage](parent-source-coverage.json).

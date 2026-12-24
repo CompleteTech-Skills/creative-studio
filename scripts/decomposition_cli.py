@@ -109,11 +109,12 @@ def dispatch(root, args):
     command = args.command
     if command == 'decompose':
         _require(args, 'source')
+        threshold = args.key_threshold or 0
         value = create_decomposition(args.source, root, annotations=args.annotations, background=args.background or 'auto',
             foreground_mask=args.foreground_mask, selection=_numbers(args.select, 4, '--select'),
             name=args.pet_name or args.display_name or None, character_id=args.pet_id, pixel_art=args.pixel_art,
             origin=args.origin or 'User supplied image; attribution not provided', fixture=args.fixture_mode,
-            mode=args.decomposition_mode, chroma_key=args.chroma_key, key_threshold=args.key_threshold or 0)
+            mode=args.decomposition_mode, chroma_key=args.chroma_key, key_threshold=threshold)
         return _status(root, value)
     if command == 'decompose-import':
         _require(args, 'source')

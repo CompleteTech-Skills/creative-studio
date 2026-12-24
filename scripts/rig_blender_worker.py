@@ -54,11 +54,11 @@ def inspect_scene(job):
             evaluated=obj.evaluated_get(depsgraph);mesh=evaluated.to_mesh()
             indices=request.get('vertices',{}).get(obj.name)
             if indices is not None:
-                sample['meshes'][obj.name]=[canonical(evaluated.matrix_world@mesh.vertices[i].co) for i in indices]
+                sample['meshes'][obj.name]=[canonical(evaluated.matrix_world @ mesh.vertices[i].co) for i in indices]
             evaluated.to_mesh_clear()
         for arm in armatures:
             for name in request.get('bones',[]):
-                if name in arm.pose.bones:sample['bones'][name]=canonical(arm.matrix_world@arm.pose.bones[name].head)
+                if name in arm.pose.bones:sample['bones'][name]=canonical(arm.matrix_world @ arm.pose.bones[name].head)
         report['samples'].append(sample)
     return report
 

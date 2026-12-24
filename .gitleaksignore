@@ -1,0 +1,3 @@
+# False positives, as <file>:<rule>:<line>. Never list a real credential here.
+# Frozen audit prose about the animation editor, read as an assignment because of "key".
+docs/audits/2026-10-24/parents-16-18-audit.md:generic-api-key:53
