@@ -213,6 +213,34 @@ completed output samples. Exact-time seeking may interpolate verified completed
 solver brackets for DIRECT, or completed output samples for Blender; provenance
 labels the interpolation and extrapolation is rejected. See the timing guide.
 
+## Trajectory check on a finished Blender bake
+
+Discrete Bullet steps can carry a small body across a thin slab, or return a
+bounce with more energy than the drop had, without reporting an error. After the
+bake, the Blender worker reads its own samples and fails the run with
+`PHYSICS_NUMERICAL_INSTABILITY` and the last valid frame in these two cases. No
+sample file or cache is written.
+
+- **Static box crossing:** the center of a dynamic body entered a static box by one
+  face and left by the opposite face, in any direction. When that happened between
+  two samples, it counts only if the body could not have traveled around the box in
+  that time. Starting below or beside a slab, rolling off its edge, falling through
+  a gap, or sinking in briefly and coming back out all pass.
+- **Energy gain:** in a world with gravity and no force, joint or kinematic body, a group
+  of bodies that can touch each other gained more than 3% of the energy it had
+  released, beyond one solver step of travel. A group authored overlapping, which
+  the solver pushes apart from the first frame, is left out.
+
+Most measured drops with `restitution` 1 gained that much, at 24 to 480 solver
+steps per second; none did at .9 or below. To fix a refused world, raise
+`substeps`, make the slab thicker or lower the restitution.
+
+The check sees output samples, not solver steps. It can miss a crossing close to a
+slab's edge or at a low frame rate, where going around was possible, and energy
+that only shows as spin or stays below the limit. Crossings of static spheres,
+kinematic bodies and other dynamic bodies are not checked, and the DIRECT adapter
+does not run it.
+
 ## Reproduce inspectable outputs
 
 ```bash
