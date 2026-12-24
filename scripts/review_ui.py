@@ -10,7 +10,7 @@ def build_decomposition_review(root, destination):
     return build_decomposition(root, destination)
 
 
-def build_review(root, data, destination):
+def build_review(root, data, destination, *, onion_skin=False):
     import hatch
     from export_assets import export_assets
     template = hatch.review_template(root, data)
@@ -33,7 +33,11 @@ def build_review(root, data, destination):
     hatch.atomic(out / 'identity.json', hatch.read(root / 'pet_request.json').get('identity', {}))
     style = hatch.style_provenance(root, data)
     hatch.atomic(out / 'style-provenance.json', style)
-    payload = json.dumps({'template': template, 'evidence': evidence,
+    skins = {}
+    if onion_skin:
+        from puppet2d_onionskin import render_profile_states
+        skins = {'onion_skin': render_profile_states(root / 'frames', profile, out / 'onion-skin')}
+    payload = json.dumps({**skins, 'template': template, 'evidence': evidence,
         'state_guidance': {state['id']: {'purpose': state['purpose'],
             'generation': state['generation'], 'playback': state.get('playback', {}),
             'durations': state['durations']} for state in profile['states']},
