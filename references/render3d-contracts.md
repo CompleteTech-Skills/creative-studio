@@ -46,6 +46,8 @@ A snapshot includes original source/identity, native geometry, skin arrays, anim
 
 Frame planning verifies the request-bound snapshot file bytes and the full owner-validated frozen closure first. Output index `n` has presentation time `n/fps`; source time uses the request's explicit source start and its local selection index. Blender frame one represents zero seconds; integer frame and subframe remain exact rational values until the backend API boundary. Frame fingerprints bind exact project/scene/shot versions, timing, camera ID, source closure, snapshot and settings. Shots sharing a camera and time retain different cache identities. Frame plans created by pre-release snapshots without the required project/scene/shot selection fields are rejected and must be regenerated from their request; source documents and legacy 2D formats are unchanged. Destination is excluded from the pixel identity, so relocation does not invalidate the semantic cache key. This foundation does not read or accept cached pixels.
 
+Large Cycles frames can be split, resumed and joined with the [tiled render tool](render3d-tiler.md).
+
 ## Validation and remaining acceptance
 
 Run:
