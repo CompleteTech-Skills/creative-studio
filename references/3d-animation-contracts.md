@@ -49,6 +49,42 @@ Canonical transforms reuse `rig_math`: right-handed Y-up meters, XYZW unit rotat
 
 Executed channel interpolation is step, linear, Hermite and quaternion SLERP. Boolean tracks are step-only; rotations are step or SLERP. Hermite tangents are values per frame: an incoming tangent belongs to the preceding Hermite segment, an outgoing tangent to the following one. Tangents unused by either segment reject. Only hold extrapolation currently executes. Other declared interpolation kinds, unused controls and unsupported value combinations reject explicitly. Core standalone Bézier/Catmull-Rom mathematics does not make corresponding track modes available. Key and sampled scale/morph bounds are checked, including Hermite overshoot and narrower registered scalar ranges.
 
+## Play node tracks in a Scene3D shot
+
+Nothing samples a `node` track directly. `convert_node_tracks` turns node tracks into the shot tracks that `scene3d_evaluate.evaluate_scene` plays:
+
+```python
+from scene3d_track_conversion import convert_node_tracks
+shot['tracks'] += convert_node_tracks(tracks, scene, shot=shot)
+```
+
+`tracks` is a list of nested track records, `scene` is the Scene3D scene document, and frame N of a track becomes frame N of the shot. Inputs stay unchanged. Expand prefab instances first: a scene that still has one is refused with `SCENE3D_PREFAB`. `shot` is optional. With it, the shot's own tracks, clips, constraints and camera override are checked for conflicts, and keys must fit its duration. Without it, only the scene and the given tracks are checked.
+
+Every translation, rotation and scale track must set `coordinate_space`:
+
+| Space | Meaning of a value |
+| --- | --- |
+| `local` | The node's own channel, copied as it is. The node's pivot applies on top, as for any shot track. |
+| `parent` | The node's pose relative to its parent. The pivot is accounted for. |
+| `world` | The node's pose in the scene. The parent's evaluated matrix and the pivot are accounted for. |
+
+A channel without a track keeps the node's authored value, so a rotation track alone turns the node about its pivot. `visibility` becomes `visible`. A track without keys becomes one key with its default value.
+
+**Values match at whole keys.** The world matrix equals the source at every key of the node's tracks, within 1e-6. Where one channel depends on another, such as the translation of a node with a pivot that also rotates, the converted track gets a key at each key of both. Between keys the motion can differ when the node has a pivot, because rotation then changes the translation too. Add source keys where that matters. Also add a key inside a half turn, which has no shorter way round.
+
+These are refused with a structured `RigError`:
+
+| Code | Reason |
+| --- | --- |
+| `SCENE3D_TRACK_UNSUPPORTED` | A key between frames, `hermite` interpolation, mixed interpolation in one track, or a disabled track. The last key's interpolation has no segment to act on and is ignored. |
+| `SCENE3D_DRIVEN` | For `world` values: the node or any node above it has a constraint, an attachment, a Scene3D clip or a transform track of its own. For `parent` values: the same, for the node itself. Native rig clips deform a mesh without moving its node, so they are allowed. |
+| `SCENE3D_UNREPRESENTABLE` | The result needs shear, because a parent is scaled unevenly at an angle to the node, or the parent matrix cannot be inverted reliably. |
+| `SCENE3D_TRACK_LIMIT` | More than 10,000 keys in a track, counting the added ones, or more than 4,096 tracks. |
+| `SCENE3D_TRACK_SPACE`, `SCENE3D_TRACK_TARGET` | No `coordinate_space`, a target that is not a node of the scene, two tracks for one channel, or a shot of another scene. |
+| `SCENE3D_TRACK_RANGE`, `SCENE3D_TRACK_PRECISION` | A converted value outside the shot contract, or positions so large that 1e-6 cannot be kept. |
+
+Contract errors in the tracks, scene or shot keep the codes of their own validators. Camera, light and material tracks, rig clips and blending are not converted.
+
 ## Remaining scope
 
 Cross-file project graph/dependency closure, full per-owner target resolution, clips/layers/state execution, retarget solving, constraints/contacts, ownership transfer, camera/light/material evaluation, overlap/dissolve sequencing, editor persistence, exports and rendering remain downstream work. The current logical relationship checks do not replace these owner-specific or geometric checks. No source approval, rendered production acceptance, hosted CI result or human visual signoff is inferred from a local test pass. Keep #67 open until its remaining integration acceptance is reconciled; keep #13 open until its full A01–A42 and demonstrations are verified.

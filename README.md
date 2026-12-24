@@ -44,7 +44,7 @@ Deterministic scripts preserve motion, validate provenance, compose the atlas, a
 
 ## Animation3D foundation
 
-Validate separately versioned animation documents with `python scripts/animation3d.py validate --file FILE`; inspect supported operations with `python scripts/animation3d.py capabilities`. The [foundation guide](references/3d-animation-contracts.md) covers exact rational time, strict contracts and native rig channel sampling. Full timeline, scene evaluation and cinematic rendering remain downstream work.
+Validate separately versioned animation documents with `python scripts/animation3d.py validate --file FILE`; inspect supported operations with `python scripts/animation3d.py capabilities`. The [foundation guide](references/3d-animation-contracts.md) covers exact rational time, strict contracts, native rig channel sampling and [playing node tracks in a Scene3D shot](references/3d-animation-contracts.md#play-node-tracks-in-a-scene3d-shot). Full timeline, scene evaluation and cinematic rendering remain downstream work.
 
 ## Model3D contract and payload verification
 
