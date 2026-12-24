@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "kind": "lens-distortion-profile",
+  "id": "mild-barrel",
+  "version": "1.0.0",
+  "calibration": null,
+  "focal_length_widths": 1.0,
+  "center": [
+    0.5,
+    0.5
+  ],
+  "anamorphic_ratio": 1.0,
+  "k1": -0.08,
+  "k2": 0.01,
+  "k3": 0.0,
+  "p1": 0.0,
+  "p2": 0.0,
+  "scale_r": 0.9995,
+  "scale_g": 1.0,
+  "scale_b": 1.0005
+}

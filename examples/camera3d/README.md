@@ -17,3 +17,7 @@ SHA-256 values, identities and complete exact-reference closure. Neither command
 renders an image or implies Blender/browser execution. See
 [contract semantics](../../references/camera3d-contracts.md) for the ownership,
 coordinate, timing and downstream execution boundaries.
+
+The two `*.lens.json` files are illustrative lens profiles for the
+[lens pass](../../references/camera3d-lens-fx.md). They were not measured from a
+lens.
