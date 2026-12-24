@@ -5,12 +5,14 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
+from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import numpy as np
 from PIL import Image
-from rig_test_helpers import fixture
+from rig_test_helpers import fixture, single_bone_fixture
 from rig_errors import RigError,atomic_json,sha256
 from rig_gltf import export_gltf,export_geometry,read_gltf,GltfBuilder
 from rig_import import load_character_model
@@ -20,6 +22,7 @@ from rig_jobs import create_run, save_rig
 from rig_contracts import DEFAULT_LIMITS
 from rig_skinning import generate_skin_weights, evaluate_deformation
 from rig_skeleton import neutral_pose
+from test_rig_math import chain_skeleton
 from test_rig_skinning import pruning_fixture
 
 
@@ -224,6 +227,67 @@ class KhronosReportTests(unittest.TestCase):
                 with self.assertRaises(RigError) as caught:
                     self.validate_report(report)
                 self.assertEqual(caught.exception.report['code'], 'RIG_VALIDATOR_REPORT')
+
+
+class BrowserBoneSelectionTests(unittest.TestCase):
+    """Run verify_browser without Chromium; the scripted page is not rendering evidence."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def verify_with_scripted_page(self, rig):
+        from rig_animation import evaluate_animation
+        from rig_browser import verify_browser
+        from rig_viewer import create_review_ui
+        create_review_ui(rig, self.root/'viewer')
+        state = {'time': 0.}
+        page = MagicMock()
+        page.input_value.return_value = ''
+
+        def click(selector):
+            if selector in ('#play', '#step'):
+                state['time'] += .1
+
+        def evaluate(script, argument=None):
+            if 'hatchReview.sample' in script:
+                name, seconds, indices = argument
+                pose = evaluate_animation(rig, rig.clips[name], seconds)['pose']
+                native = evaluate_deformation(rig, pose)
+                return {'meshes': {mesh: native[mesh]['positions'][rows].tolist()
+                                   for mesh, rows in indices.items()}}
+            return state['time'] if script == 'window.hatchReview.time' else None
+
+        page.click.side_effect = click
+        page.evaluate.side_effect = evaluate
+        api = ModuleType('playwright.sync_api')
+        api.sync_playwright = MagicMock()
+        browser = api.sync_playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        browser.new_page.return_value = page
+        browser.version = 'scripted'
+        with patch.dict(sys.modules, {'playwright': ModuleType('playwright'), 'playwright.sync_api': api}):
+            report = verify_browser(rig, self.root/'viewer')
+        selected = [call.args[1] for call in page.select_option.call_args_list if call.args[0] == '#bone']
+        return report, selected
+
+    def test_single_bone_morph_rig_completes_with_its_only_bone_selected(self):
+        rig = single_bone_fixture(self.root)
+        self.assertEqual([bone['id'] for bone in rig.skeleton['bones']], ['b0'])
+        self.assertEqual({track['path'] for track in rig.clips['billow']['tracks']}, {'weights'})
+        report, selected = self.verify_with_scripted_page(rig)
+        self.assertTrue(report['ok'])
+        self.assertGreater(report['compared_vertices'], 0)
+        self.assertEqual(selected, ['b0'])
+
+    def test_longer_skeletons_keep_selecting_the_second_bone_and_empty_ones_fail(self):
+        from rig_browser import inspected_bone
+        for count in (2, 3):
+            with self.subTest(bones=count):
+                self.assertEqual(inspected_bone(chain_skeleton(count)), 'b1')
+        with self.assertRaises(RigError) as caught:
+            inspected_bone({'bones': []})
+        self.assertEqual(caught.exception.report['code'], 'RIG_BROWSER_BONES')
 
 
 class RigExternalIntegrationTests(unittest.TestCase):
