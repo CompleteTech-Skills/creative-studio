@@ -50,9 +50,9 @@ def import_snapshot(path, *, scale=1., limits=None, blender=None):
     """Import one frozen local closure, preserving source bytes and identities.
 
     Explicit scale is meters per source unit. Rig/skin/morph/clip conversion
-    remains entirely within the existing native importer. This API never starts
-    Blender unless an explicitly selected .blend input requires the existing
-    packed-project adapter.
+    remains entirely within the existing native importer. This API starts an
+    external tool only for an explicitly selected .blend input or a compressed
+    glTF with an authorized decoder, and always on the private snapshot.
     """
     from rig_import import load_character_model
     from rig_errors import open_payload
@@ -122,7 +122,8 @@ def import_snapshot(path, *, scale=1., limits=None, blender=None):
             # libraries; only the immutable source copy reaches that worker.
             capture(entry, limits['source_bytes'])
         else:
-            discovered = load_character_model(entry, scale=scale, limits=limits, source_reader=capture)
+            discovered = load_character_model(entry, scale=scale, limits=limits, source_reader=capture,
+                                              _closure_only=True)
             names = {p.absolute().relative_to(source_root).as_posix() for p in discovered.source_files}
             require(names == set(records), 'RIG_SOURCE_INVENTORY', 'Decoded source closure and captured files disagree.')
             del discovered

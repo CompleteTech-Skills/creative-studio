@@ -26,6 +26,9 @@ MATERIAL_EXTENSIONS = {'KHR_materials_unlit', 'KHR_materials_clearcoat', 'KHR_ma
                        'KHR_materials_ior', 'KHR_materials_iridescence', 'KHR_materials_sheen',
                        'KHR_materials_specular', 'KHR_materials_transmission', 'KHR_materials_volume',
                        'KHR_texture_transform', 'KHR_materials_anisotropy'}
+QUANTIZATION = 'KHR_mesh_quantization'
+# Never readable natively; see rig_gltf_compression for authorized decoding.
+COMPRESSION_CODECS = frozenset({'KHR_draco_mesh_compression', 'EXT_meshopt_compression'})
 
 
 def _index(value, size: int, label: str) -> int:
@@ -126,7 +129,8 @@ class GltfDocument:
         return data
 
 
-def read_gltf(path: str | Path, limits=None, *, source_reader=None) -> GltfDocument:
+def read_gltf(path: str | Path, limits=None, *, source_reader=None, codecs=frozenset()) -> GltfDocument:
+    """Read a bounded document; ``codecs`` admits compressed ones whose accessors stay unreadable."""
     limits = dict(limits or DEFAULT_LIMITS)
     path = Path(path)
     require(path.is_file() and not path.is_symlink(), 'RIG_SOURCE', 'Model must be a regular local file.')
@@ -157,7 +161,7 @@ def read_gltf(path: str | Path, limits=None, *, source_reader=None) -> GltfDocum
         document = decode_json(raw)
     require(isinstance(document, dict) and document.get('asset', {}).get('version') == '2.0',
             'RIG_GLTF_VERSION', 'Only glTF 2.0 is supported.')
-    missing = set(document.get('extensionsRequired', []))-MATERIAL_EXTENSIONS
+    missing = set(document.get('extensionsRequired', []))-MATERIAL_EXTENSIONS-{QUANTIZATION}-set(codecs)
     require(not missing, 'RIG_GLTF_EXTENSION', 'Decode required unsupported extensions before import.', observed=sorted(missing))
     result = GltfDocument(path, document, [], limits, [path], source_reader=source_reader,
                           source_sha256=hashlib.sha256(raw).hexdigest())
@@ -166,6 +170,9 @@ def read_gltf(path: str | Path, limits=None, *, source_reader=None) -> GltfDocum
     total = sum(_count(b.get('byteLength'), 'buffer byte length', limits['dependency_bytes']) for b in buffers)
     require(total <= limits['dependency_bytes'], 'RIG_LIMIT_DEPENDENCIES', 'Declared buffers exceed the byte budget.')
     for i, buffer in enumerate(buffers):
+        if codecs and 'uri' not in buffer and buffer.get('extensions', {}).get('EXT_meshopt_compression', {}).get('fallback') is True:
+            result.buffers.append(b'')  # Declares decoded size only; there are no stored bytes to read.
+            continue
         content = result.uri(buffer['uri'], limits['dependency_bytes']) if 'uri' in buffer else binary if i == 0 else None
         require(content is not None and len(content) >= buffer['byteLength'], 'RIG_GLTF_BUFFER', 'Buffer content is missing or truncated.')
         if 'uri' not in buffer:require(len(content)-buffer['byteLength'] <= 3, 'RIG_GLB_PADDING', 'GLB BIN padding exceeds three bytes.')

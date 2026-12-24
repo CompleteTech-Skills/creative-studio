@@ -81,6 +81,15 @@ def import_blend(path,*,scale=1.,limits=None,executable=None):
         return imported
 
 
+def decode_gltf(path,output,*,executable,timeout):
+    """Re-export a compressed glTF as plain GLB; Blender may split or reorder vertices."""
+    with tempfile.TemporaryDirectory(prefix='hatch-blender-decode-') as temporary:
+        report=_run(dict(mode='decode',input=str(path),export=str(output),report=str(Path(temporary)/'report.json'),samples=[]),
+                    executable=executable,timeout=timeout)
+        require(report['ok'] and Path(output).is_file(),'RIG_BLENDER_FAILED','Blender found no mesh in the compressed model.')
+        return report
+
+
 def render_blender_preview(rig,destination,*,clip=None,times=None,pose=None,blend_path=None,
                            width=256,height=256,camera='three-quarter',executable=None):
     """Render real Cycles CPU PNGs with one shared camera and exact source provenance."""
