@@ -13,7 +13,7 @@ def parser():
     sub.add_parser('doctor');t=sub.add_parser('templates');t.add_argument('action',choices=['list'],default='list',nargs='?')
     commands=['import','analyze','auto','weights','validate','test-motion','status','resume','configure','inspect','bone-edit','weights-inspect',
               'correct','review-ui','review-apply','pose','solve-ik','animate','animation-import','animation-bake','retarget','state-map',
-              'render','export','export-validate','archive','restore','compare','facial-controls','demo','serve']
+              'render','export','export-validate','archive','restore','compare','facial-controls','facial-facs','demo','serve']
     for name in commands:
         q=sub.add_parser(name);q.add_argument('--run-dir');q.add_argument('--destination');q.add_argument('--file');q.add_argument('--blender')
         if name=='import':
@@ -82,6 +82,9 @@ def dispatch(args):
     if name=='facial-controls':
         from rig_facial import expression_catalog
         return expression_catalog(rig)
+    if name=='facial-facs':
+        from rig_facs import facs_coverage
+        return facs_coverage(rig)
     if name=='resume':return resume(args.run_dir)
     if name in ('analyze','validate','test-motion'):return mutate(args.run_dir,name,dict(require_animation=getattr(args,'require_animation',False)))
     if name=='auto':

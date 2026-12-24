@@ -143,6 +143,18 @@ The programmatic facial layer mixes authored morph/bone expressions with explici
 
 `facial-controls --run-dir RUN` reports availability for neutral, smile, sadness, anger, surprise, fear, squint, blink, independent winks, brows, jaw and mouth-corner controls, plus the 15-symbol viseme vocabulary `sil PP FF TH DD kk CH SS nn RR aa E ih oh ou`. Only existing labelled morphs are mapped; the report explicitly identifies unavailable controls. Author actual targets with `create_morph_target` / `edit_morph_target`, or a `morph` correction containing exact topology-matched deltas/positions. A target-count change invalidates affected weight-animation channels. Qualified expression keys such as `eye-white-left::blink` provide independent left/right control. Resetting expressions clears their controlled morphs/bones; `reset=False` applies a partial overlay. Passing `None` to `gaze_at` releases gaze back to neutral.
 
+`facial-facs --run-dir RUN` reports how far existing morph targets cover the 52 ARKit face channels defined in `scripts/rig_facs.py`. It reads the rig and changes nothing. Names match without regard to case or the separators space, `_`, `.` and `-`; a trailing `L`, `R`, `Left` or `Right` gives the side, so `eyeBlinkLeft`, `eye_blink_l` and `blink.L` are one channel. Any other name stays unmapped.
+
+| Field | Meaning |
+| --- | --- |
+| `mapped`, `empty`, `missing` | Every channel appears in exactly one list. An `empty` channel has a matching morph whose deltas are all zero. |
+| `skeletal` | Channels that an existing `jaw` joint or configured eye joint can perform. They stay in `missing` when no morph provides them. |
+| `unmapped_morphs` | Each remaining morph with its reason: `no-channel`, `both-sides` (one shape moves both sides, so neither side is separately available) or `duplicate`. `controls` names any `facial-controls` entry that uses it. |
+| `channels` | Range `[0, 1]`, mirror partner, exact mesh/morph targets, the eye that owns a gaze-driven eyelid target, joints, and a `control`. |
+| `expressions`, `visemes` | How each `facial-controls` name is available: `authored` in the rig, `direct` from a labelled morph, `composed` from mapped channels, `rest`, `partial` or `unavailable`, with the channels still missing. |
+
+An unsided eye shape such as `blink` counts for one eye only when its mesh region is that eye's joint. A `control` is an ordinary expression for the correction envelope's `expression` edit; until it is installed it has no effect. It inherits the incompatibilities of authored expressions that move the same shapes, and gaze keeps ownership of its eyelid targets while gaze is active. A control is `null` when shapes are missing or one expression cannot address them all (more than 128 targets, or a mesh ID containing `::`). The channel mixes behind composed expressions and visemes are starting points that need visual review on the actual character; they do not create the missing shapes.
+
 Sockets use actual evaluated bone transforms and local offsets. Object-relative grasping solves both endpoint position and orientation while accounting for the hand socket. Attach/detach can preserve world position. A handoff requires the current owner and measured world-space contact with the destination hand. Ownership is single-valued; a claimed contact never moves an unrelated prop implicitly.
 
 ## Clips, layering, contacts and retargeting
