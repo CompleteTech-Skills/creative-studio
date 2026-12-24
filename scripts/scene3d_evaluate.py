@@ -198,7 +198,12 @@ def evaluate_scene(project, scene, shot, frame, *, source_root=None,
     evaluated = graph.evaluate_base()
     for identifier, state in evaluated.items():
         node = nodes[identifier]
-        state.update(type=node['type'], visible=state['render_visible'],
+        # Local (bind-pose) bounds with their matrix keep a rotated box tight, unlike world bounds.
+        bounds = node['bounds']
+        if bounds is None and 'asset' in node:
+            bounds = asset_bounds.get(node['asset']['id']+'@'+node['asset']['version'])
+        state.update(type=node['type'], parent=node['parent'], local_bounds=deepcopy(bounds),
+                     visible=state['render_visible'],
                      channels=deepcopy(node['transform']),
                      medium='projected-2d' if node['type'] == 'billboard_2d' else '3d',
                      material_overrides=deepcopy(node['material_overrides']),

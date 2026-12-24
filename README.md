@@ -98,6 +98,8 @@ The additive [Scene3D contract foundation](references/scene3d-contracts.md) defi
 
 The [physics integration audit](references/physics-3d-audit.md) records current subsystem ownership, coordinate and timing decisions, and the executed compatibility baseline for future simulation work. No physics solver is implemented by that audit.
 
+The [camera staging checks](references/camera3d-staging-qa.md) report blocked sight lines and cuts that break the 180-degree rule across Scene3D and Camera3D shots, with the exact frame and a tested camera offset.
+
 <div align="center">
 <img src="assets/art/story-1-ready.jpg" width="24%" alt="Chapter 1: an egg in a nest of sketches and swatches">
 <img src="assets/art/story-2-imagine.jpg" width="24%" alt="Chapter 2: the egg dreams of Pip's silhouette">
