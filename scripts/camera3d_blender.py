@@ -11,6 +11,16 @@ import math
 from camera3d_contracts import validate
 from camera3d_math import optical_gate, world_transform, blender_camera_transform, _matrix
 
+# Blender 4.5.3 RNA hard limits that an admitted Camera3D document can exceed:
+# plan key -> (authored setting, lowest, highest). Blender would silently clamp.
+BLENDER_LIMITS = {
+    'lens': ('focal_length_mm', 1.0, None),
+    'sensor_width': ('sensor_width_mm after fit and overscan', 1.0, None),
+    'clip_start': ('near_clip_m', 1e-6, None),
+    'aperture_blades': ('aperture_blades', None, 16),
+    'aperture_ratio': ('anamorphic_ratio', 0.01, None),
+}
+
 
 def camera_world(camera, *, parent_world=None, rig=None):
     """Compose an already resolved scene parent and optional Camera3D rig mount.
@@ -41,9 +51,16 @@ node transforms. A rig mount's full ancestor chain precedes camera-local TRS.
     return world_transform(camera['transform'], parent)
 
 
+def _wrap_rotation(radians):
+    """Return the same angle within Blender's [-pi, +pi]; keep one already there."""
+    if -math.pi <= radians <= math.pi:
+        return radians
+    return math.atan2(math.sin(radians), math.cos(radians))
+
+
 def optical_plan(optics, render, *, exposure=0.0, motion_blur=False, shutter_frames=0.5):
     """Validate and derive Blender's optical controls without importing bpy."""
-    width, height = optical_gate(optics, render)
+    width, _ = optical_gate(optics, render)
     for value, low, high, label in ((exposure, -32, 32, 'exposure'),
                                    (shutter_frames, 0, 1, 'shutter_frames')):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
@@ -55,8 +72,10 @@ def optical_plan(optics, render, *, exposure=0.0, motion_blur=False, shutter_fra
         raise ValueError('camera3d Blender orthographic physical DOF is unsupported')
     if dof['aperture_blades'] in (1, 2):
         raise ValueError('camera3d Blender aperture blades must be zero or at least three')
-    aspect = width / height
-    return dict(type='PERSP' if p['type'] == 'perspective' else 'ORTHO',
+    # Every gate has the raster's aspect; dividing tiny gates could underflow.
+    pixel = render['pixel_aspect']
+    aspect = render['width'] * pixel['numerator'] / (render['height'] * pixel['denominator'])
+    plan = dict(type='PERSP' if p['type'] == 'perspective' else 'ORTHO',
                 lens=p.get('focal_length_mm'),
                 # Blender's sensor width is always millimeters, even when its
                 # orthographic scale expresses world-space meter coverage.
@@ -66,9 +85,18 @@ def optical_plan(optics, render, *, exposure=0.0, motion_blur=False, shutter_fra
                 shift_y=-p['shift_y'] / (render['overscan'] * aspect),
                 clip_start=p['near_clip_m'], clip_end=p['far_clip_m'],
                 use_dof=dof['enabled'], focus_distance=dof['focus_distance_m'],
-                aperture_fstop=dof['f_stop'], aperture_blades=dof['aperture_blades'],
-                aperture_rotation=dof['aperture_rotation_rad'], aperture_ratio=dof['anamorphic_ratio'],
+                aperture_fstop=dof['f_stop'], aperture_blades=int(dof['aperture_blades']),
+                aperture_rotation=_wrap_rotation(dof['aperture_rotation_rad']), aperture_ratio=dof['anamorphic_ratio'],
                 exposure=float(exposure), motion_blur=motion_blur, shutter_frames=float(shutter_frames))
+    for key, (setting, low, high) in BLENDER_LIMITS.items():
+        value = plan[key]
+        if value is None:  # An orthographic camera has no lens.
+            continue
+        if low is not None and value < low:
+            raise ValueError(f'camera3d Blender supports {setting} of at least {low:g}')
+        if high is not None and value > high:
+            raise ValueError(f'camera3d Blender supports {setting} of at most {high:g}')
+    return plan
 
 
 def _set_exact(owner, attribute, value):
@@ -87,7 +115,8 @@ def _preflight(owner, attribute, value):
     property_ = owner.bl_rna.properties[attribute]
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if not property_.hard_min <= value <= property_.hard_max:
-            raise ValueError(f'camera3d Blender cannot represent {attribute}={value}')
+            raise ValueError(f'camera3d Blender supports {attribute} from '
+                             f'{property_.hard_min:g} to {property_.hard_max:g}')
 
 
 def _configure_camera(camera, plan):
