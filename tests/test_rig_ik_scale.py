@@ -1,0 +1,144 @@
+"""Non-uniform bone scale must never surface from IK as a mesh defect (#662)."""
+from copy import deepcopy
+import unittest
+
+import numpy as np
+
+from test_rig_math import chain_skeleton
+from rig_errors import RigError
+from rig_ik import match_fk_to_ik, solve_ik
+from rig_math import axis_angle, decompose
+from rig_skeleton import evaluate_fk, neutral_pose
+from test_rig_controls import ik_chain
+
+SOLVERS = ('two-bone', 'fabrik')
+
+
+def scaled_pose(skeleton, scales, bends=()):
+    pose = neutral_pose(skeleton)
+    for name, scale in scales.items():
+        pose['bones'].setdefault(name, {})['scale'] = scale
+    for name, (axis, angle) in dict(bends).items():
+        pose['bones'].setdefault(name, {})['rotation'] = axis_angle(axis, angle).tolist()
+    return pose
+
+
+class RigIkScaleTests(unittest.TestCase):
+    def assert_scale_error(self, *args, **options):
+        with self.assertRaises(RigError) as caught:
+            solve_ik(*args, **options)
+        self.assertEqual(caught.exception.report['code'], 'RIG_IK_SCALE')
+        self.assertNotIn('mesh repair', str(caught.exception))
+        self.assertIn('uniform scale', caught.exception.report['correction'])
+        return caught.exception
+
+    def assert_joints(self, skeleton, result, lengths, target, tolerance=1e-5):
+        self.assertTrue(result.converged, result.report())
+        world = evaluate_fk(skeleton, result.pose)
+        points = np.array([world[f'b{i}'][:3, 3] for i in range(3)])
+        np.testing.assert_allclose(points[2], target, atol=tolerance)
+        np.testing.assert_allclose(np.linalg.norm(np.diff(points, axis=0), axis=1), lengths, atol=1e-9)
+
+    def test_length_changing_scale_is_rejected_by_both_solvers(self):
+        skeleton = chain_skeleton()
+        pose = scaled_pose(skeleton, dict(b0=[1., 2., 1.]))
+        original = deepcopy(pose)
+        for solver in SOLVERS:
+            for target in ([1., 1., 0.], [1.2, .9, 0.], [0., 0., 1.5]):
+                with self.subTest(solver=solver, target=target):
+                    error = self.assert_scale_error(skeleton, pose, ik_chain(solver=solver), target)
+                    self.assertEqual(error.report['asset'], 'b1')
+                    self.assertEqual(pose, original)
+
+    def test_rest_and_ancestor_scale_are_rejected_like_pose_scale(self):
+        rest = chain_skeleton()
+        rest['bones'][0]['rest']['scale'] = [1., 2., 1.]
+        for solver in SOLVERS:
+            with self.subTest(solver=solver, source='rest'):
+                self.assert_scale_error(rest, neutral_pose(rest), ik_chain(solver=solver), [1., 1., 0.])
+            with self.subTest(solver=solver, source='ancestor'):
+                skeleton = chain_skeleton(4)
+                declaration = dict(ik_chain(solver=solver), bones=['b1', 'b2', 'b3'])
+                self.assert_scale_error(skeleton, scaled_pose(skeleton, dict(b0=[1., 2., 1.])),
+                                        declaration, [1., 2., 0.])
+
+    def test_longer_fabrik_chain_is_rejected(self):
+        skeleton = chain_skeleton(5)
+        pose = scaled_pose(skeleton, dict(b1=[1., 2., 1.]))
+        self.assert_scale_error(skeleton, pose, ik_chain(5, 'fabrik'), [2., 2., 0.])
+
+    def test_scale_that_does_not_reach_a_solved_segment_is_solved(self):
+        # The last solved bone only scales the endpoint offset, and the
+        # endpoint scales nothing in the chain. Neither length depends on pose.
+        skeleton = chain_skeleton()
+        for solver in SOLVERS:
+            for bone, lengths in (('b1', [1., 2.]), ('b2', [1., 1.])):
+                with self.subTest(solver=solver, bone=bone):
+                    target = [1.2, .9, 0.]
+                    result = solve_ik(skeleton, scaled_pose(skeleton, {bone: [1., 2., 1.]}),
+                                      ik_chain(solver=solver), target)
+                    self.assert_joints(skeleton, result, lengths, target)
+
+    def test_scale_across_the_bend_plane_is_solved(self):
+        # A Z stretch commutes with every rotation in the XY bend plane.
+        skeleton = chain_skeleton()
+        target = [1.2, .9, 0.]
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                result = solve_ik(skeleton, scaled_pose(skeleton, dict(b0=[1., 1., 2.])),
+                                  ik_chain(solver=solver), target, pole=[2., 0., 0.])
+                self.assert_joints(skeleton, result, [1., 1.], target)
+                self.assertAlmostEqual(evaluate_fk(skeleton, result.pose)['b1'][2, 3], 0.)
+
+    def test_already_matched_seed_keeps_its_pose(self):
+        skeleton = chain_skeleton()
+        # The root rotates freely. Only bends below its scale are constrained.
+        pose = scaled_pose(skeleton, dict(b0=[1., 2., 1.]), dict(b0=([1., 2., 3.], .7)))
+        expected = evaluate_fk(skeleton, pose)
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                declaration = ik_chain(solver=solver)
+                match = match_fk_to_ik(skeleton, pose, declaration)
+                result = solve_ik(skeleton, pose, declaration, match['target'], pole=match['pole'])
+                self.assertTrue(result.converged, result.report())
+                for name, matrix in evaluate_fk(skeleton, result.pose).items():
+                    np.testing.assert_allclose(matrix, expected[name], atol=1e-7, err_msg=name)
+
+    def test_seed_that_is_already_sheared_reports_scale(self):
+        skeleton = chain_skeleton()
+        pose = scaled_pose(skeleton, dict(b0=[1., 2., 1.]), dict(b1=([0., 0., 1.], .6)))
+        with self.assertRaisesRegex(RigError, 'mesh repair'):
+            decompose(evaluate_fk(skeleton, pose)['b1'])
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                self.assert_scale_error(skeleton, pose, ik_chain(solver=solver), [1.2, .9, 0.])
+
+    def test_orientation_and_constraint_shear_reports_scale(self):
+        # The endpoint position is reachable, but turning its frame below the
+        # scaled bone is not representable as a rotation and scale.
+        skeleton = chain_skeleton()
+        pose = scaled_pose(skeleton, dict(b1=[1., 2., 1.]))
+        aim = dict(schema_version=1, id='aim', bone='b2', type='aim', axis=[0., 1., 0.], point=[3., 3., 0.])
+        for solver in SOLVERS:
+            declaration = ik_chain(solver=solver)
+            with self.subTest(solver=solver, goal='orientation'):
+                self.assert_scale_error(skeleton, pose, declaration, [1.2, .9, 0.],
+                                        orientation=axis_angle([1., 0., 0.], .5).tolist())
+            with self.subTest(solver=solver, goal='constraint'):
+                bent = deepcopy(pose)
+                bent['bones']['b2'] = dict(rotation=axis_angle([1., 0., 0.], .5).tolist())
+                self.assert_scale_error(skeleton, bent, declaration, [1.2, .9, 0.], constraints=[aim])
+
+    def test_uniform_scale_still_solves(self):
+        skeleton = chain_skeleton()
+        target = [1.2, .9, 0.]
+        for solver in SOLVERS:
+            for bone, lengths in (('b0', [2., 2.]), ('b1', [1., 2.]), ('b2', [1., 1.])):
+                with self.subTest(solver=solver, bone=bone):
+                    result = solve_ik(skeleton, scaled_pose(skeleton, {bone: [2., 2., 2.]}),
+                                      ik_chain(solver=solver), target)
+                    self.assert_joints(skeleton, result, lengths, target)
+
+
+if __name__ == '__main__':
+    unittest.main()
