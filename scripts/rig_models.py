@@ -13,7 +13,7 @@ from typing import Any
 import zipfile
 import numpy as np
 
-from rig_contracts import COORDINATES, DEFAULT_LIMITS, valid_import_scale, validate_contract
+from rig_contracts import COORDINATES, DEFAULT_LIMITS, merge_limits, valid_import_scale, validate_contract
 from rig_errors import (atomic_bytes, decode_json, finite_json, object_hash, require,
                         safe_path, sha256, normalize_root)
 
@@ -225,7 +225,7 @@ def _validate_materials(geometry: Geometry) -> list[set[int]]:
 
 
 def validate_geometry(geometry: Geometry, limits: dict | None = None) -> None:
-    limits = limits or DEFAULT_LIMITS
+    limits = merge_limits(limits)
     require(bool(geometry.meshes) and len(geometry.meshes) <= 4096, 'RIG_GEOMETRY', 'Expected 1–4096 mesh primitives.')
     require(geometry.vertex_count <= limits['vertices'], 'RIG_LIMIT_VERTICES', 'Vertex budget exceeded.',
             expected=limits['vertices'], observed=geometry.vertex_count)
@@ -351,7 +351,7 @@ def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
 
 
 def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max_total_morph_targets=None) -> Geometry:
-    limits = limits or DEFAULT_LIMITS
+    limits = merge_limits(limits)
     path = safe_path(root, descriptor['data']['path'], exists=True)
     meta, arrays = _read_bundle(path, limits, budget, 'geometry', descriptor['data']['sha256'], descriptor,
                                 max_total_morph_targets)
@@ -384,8 +384,9 @@ def save_weights(root: Path, weights: SkinWeights, version='1.0.0') -> dict:
 
 
 def load_weights(root: Path, descriptor: dict, limits=None, *, budget=None) -> SkinWeights:
+    limits = merge_limits(limits)
     path = safe_path(root, descriptor['data']['path'], exists=True)
-    meta, arrays = _read_bundle(path, limits or DEFAULT_LIMITS, budget, 'skin', descriptor['data']['sha256'], descriptor)
+    meta, arrays = _read_bundle(path, limits, budget, 'skin', descriptor['data']['sha256'], descriptor)
     require(meta == dict(schema_version=1, mesh=descriptor['mesh'], joints=descriptor['joints']),
             'RIG_SKIN', 'Skin metadata differs from the rig.')
     require(set(arrays) == {'indices', 'weights', 'inverse_bind', 'locked'}, 'RIG_SKIN', 'Skin arrays are incomplete.')

@@ -19,10 +19,11 @@ import numpy as np
 from PIL import Image, PngImagePlugin
 
 from rig_errors import RigError, sha256, directory_capability
-from rig_models import (TextureImage, load_rig, rig_signature, save_geometry,
-                        _binary_bundle, _read_bundle, save_weights)
+from rig_models import (TextureImage, load_geometry, load_rig, load_weights, rig_signature, save_geometry,
+                        _binary_bundle, _read_bundle, save_weights, validate_geometry)
 from rig_contracts import DEFAULT_LIMITS
 from rig_load_limits import LoadBudget, effective_limits, image_dimensions
+from rig_skeleton import validate_skeleton
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -694,6 +695,93 @@ for method in ('json', 'hash', 'bundle'):
                 _read_bundle(path, dict(DEFAULT_LIMITS, archive_files=1))
             self.assertEqual(caught.exception.report['code'], 'RIG_BINARY')
 
+
+class PartialLimitTests(unittest.TestCase):
+    """Direct validators and loaders accept the same partial overrides as load_rig."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = ROOT / 'examples/rig-3d/robotic'
+        cls.rig = load_rig(cls.root)
+        # Every public rig_skeleton/rig_models function that takes limits directly.
+        manifest = cls.rig.manifest
+        cls.readers = {
+            'validate_skeleton': lambda limits: validate_skeleton(cls.rig.skeleton, limits),
+            'validate_geometry': lambda limits: validate_geometry(cls.rig.geometry, limits),
+            'load_geometry': lambda limits: load_geometry(cls.root, manifest['geometry'], limits),
+            'load_weights': lambda limits: load_weights(cls.root, manifest['skins'][0], limits),
+        }
+
+    def assert_code(self, code, function, *args):
+        with self.assertRaises(RigError) as caught:
+            function(*args)
+        self.assertEqual(caught.exception.report['code'], code)
+        return caught.exception.report
+
+    def test_every_single_key_override_merges_onto_defaults(self):
+        for name, reader in self.readers.items():
+            for key, value in DEFAULT_LIMITS.items():
+                with self.subTest(reader=name, key=key):
+                    limits = {key: value}
+                    reader(limits)
+                    self.assertEqual(limits, {key: value})
+
+    def test_missing_and_empty_limits_use_defaults(self):
+        for name, reader in self.readers.items():
+            for limits in (None, {}):
+                with self.subTest(reader=name, limits=limits):
+                    reader(limits)
+
+    def test_whole_number_floats_are_accepted(self):
+        for name, reader in self.readers.items():
+            with self.subTest(reader=name):
+                reader({'bones': 64.0, 'fps': 24.0})
+
+    def test_partial_override_is_enforced_exactly(self):
+        bones = len(self.rig.skeleton['bones'])
+        vertices, triangles = self.rig.geometry.vertex_count, self.rig.geometry.triangle_count
+        for name, key, exact, code in (
+                ('validate_skeleton', 'bones', bones, 'RIG_LIMIT_BONES'),
+                ('validate_geometry', 'vertices', vertices, 'RIG_LIMIT_VERTICES'),
+                ('validate_geometry', 'triangles', triangles, 'RIG_LIMIT_TRIANGLES'),
+                ('load_geometry', 'vertices', vertices, 'RIG_LIMIT_VERTICES'),
+                ('load_weights', 'bones', len(self.rig.manifest['skins'][0]['joints']), 'RIG_LIMIT_BONES')):
+            with self.subTest(reader=name, key=key):
+                self.readers[name]({key: exact})
+                if exact > 1:
+                    self.assert_code(code, self.readers[name], {key: exact - 1})
+
+    def test_omitted_keys_keep_their_default_ceiling(self):
+        with patch.dict(DEFAULT_LIMITS, bones=len(self.rig.skeleton['bones']) - 1):
+            self.assert_code('RIG_LIMIT_BONES', validate_skeleton, self.rig.skeleton, {'fps': 24})
+
+    def test_unknown_keys_are_structured_errors(self):
+        for name, reader in self.readers.items():
+            for key in ('invented_limit', 'Bones', '', 5, None):
+                with self.subTest(reader=name, key=key):
+                    report = self.assert_code('RIG_LIMIT', reader, {'bones': 64, key: 5})
+                    self.assertEqual(report['asset'], str(key))
+
+    def test_invalid_values_are_structured_errors(self):
+        for name, reader in self.readers.items():
+            for value in (0, -1, -.5, 1.5, True, False, None, '64', [64], float('nan'), float('inf'), -float('inf')):
+                with self.subTest(reader=name, value=repr(value)):
+                    report = self.assert_code('RIG_LIMIT', reader, {'bones': value})
+                    self.assertEqual(report['asset'], 'bones')
+
+    def test_non_mapping_limits_are_structured_errors(self):
+        for name, reader in self.readers.items():
+            for limits in ([], [('bones', 64)], 'bones', 0, 64, False):
+                with self.subTest(reader=name, limits=limits):
+                    self.assert_code('RIG_LIMIT', reader, limits)
+
+    def test_save_geometry_accepts_partial_limits_and_rejects_before_writing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.assert_code('RIG_LIMIT', save_geometry, root, self.rig.geometry, {'invented_limit': 5})
+            self.assertEqual(list(root.iterdir()), [])
+            descriptor = save_geometry(root, self.rig.geometry, {'fps': 24})
+            self.assertEqual(descriptor['vertices'], self.rig.geometry.vertex_count)
 
 
 if __name__ == '__main__':
