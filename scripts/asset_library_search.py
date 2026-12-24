@@ -130,6 +130,19 @@ def _filters(value):
     return value
 
 
+def _combine(name, explicit, parsed):
+    """Require both constraints; refuse only a pair that no asset can satisfy."""
+    if name == 'max_triangles':
+        return min(explicit, parsed)
+    if name in ALL_FILTERS:
+        return explicit + [value for value in parsed if value not in explicit]
+    # An empty any-of filter excludes nothing.
+    both = [value for value in explicit if value in parsed] if explicit else parsed
+    if not both:
+        fail('REQUEST', 'Explicit filter contradicts the parsed query constraint: ' + name)
+    return both
+
+
 class EmbeddingProvider(Protocol):
     model_id: str
     model_version: str
@@ -324,9 +337,22 @@ class SearchIndex:
     def _usage(self):
         return {p:self.usage_resolver.bindings(p) for p in self.project_ids}
 
+    def _annotations(self, alias, references):
+        library=self.libraries[alias]
+        # Native owners verify a whole capture against one history read.
+        if isinstance(library,AssetLibrary): return library.annotations_for(references)
+        return [library.annotations(reference) for reference in references]
+
+    def _collections(self, alias, references):
+        owner=self.versions.get(alias)
+        if owner is None: return [dict(revision=0,collections=[]) for _ in references]
+        if isinstance(owner,AssetVersions) and isinstance(owner.library,AssetLibrary):
+            return owner.collections_for(references)
+        return [owner.collections(reference) for reference in references]
+
     def _capture(self, locations):
         self._admit_owners()
-        entries=[];diagnostics=[];size=0
+        resolved=[];references={};entries=[];diagnostics=[];size=0
         usage=self._usage()
         for location in locations:
             _location(location)
@@ -346,15 +372,21 @@ class SearchIndex:
                     raise
                 diagnostics.append(dict(location=location,code=code,complete=False))
                 continue
-            # Annotation projection failures belong to the mutable native
-            # owner, even when they share an error code with corrupt payloads.
-            # They must abort capture before a verified cache is replaced.
-            annotations=library.annotations(location['reference'])
-            collections=(self.versions[alias].collections(location['reference']) if alias in self.versions
-                         else dict(revision=0,collections=[]))
+            size+=len(canonical_bytes(manifest))
+            if size>MAX_INDEX_BYTES//4: fail('LIMIT','Metadata exceeds 16 MiB.')
+            resolved.append((location,manifest))
+            references.setdefault(alias,[]).append(location['reference'])
+        # Annotation projection failures belong to the mutable native
+        # owner, even when they share an error code with corrupt payloads.
+        # They must abort capture before a verified cache is replaced.
+        annotations={alias:iter(self._annotations(alias,selected)) for alias,selected in references.items()}
+        collections={alias:iter(self._collections(alias,selected)) for alias,selected in references.items()}
+        size=0
+        for location,manifest in resolved:
+            alias=location['library']
             used=sorted(p for p,state in usage.items() if location in state['bindings'].values())
-            entry=dict(location=location,manifest=manifest,annotations=annotations,
-                       collections=collections,used_by=used)
+            entry=dict(location=location,manifest=manifest,annotations=next(annotations[alias]),
+                       collections=next(collections[alias]),used_by=used)
             size+=len(canonical_bytes(entry))
             if size>MAX_INDEX_BYTES//4: fail('LIMIT','Metadata exceeds 16 MiB.')
             entries.append(entry)
@@ -517,9 +549,7 @@ class SearchIndex:
         if filters is not None and not isinstance(filters,dict):fail('REQUEST','Filters must be an object.')
         filters=_filters(dict(filters) if filters is not None else {})
         for name,value in parsed['constraints'].items():
-            if name in filters and filters[name] != value:
-                fail('REQUEST','Explicit filter contradicts the parsed query constraint: '+name)
-            if name not in filters: filters[name]=value
+            filters[name]=_combine(name,filters[name],value) if name in filters else value
         if sort not in ('relevance','name','created_at','version'):fail('REQUEST','Unknown sort.')
         _integer(limit,1,MAX_RESULTS)
         if 'collections' in filters and set(self.versions)!=set(self.libraries):

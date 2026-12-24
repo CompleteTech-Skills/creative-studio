@@ -498,26 +498,36 @@ class AssetLibrary:
             return cast(bytes, row[0])
 
     def annotations(self, reference: AssetRef) -> AssetAnnotations:
+        return self.annotations_for([reference])[0]
+
+    def annotations_for(self, references: list[AssetRef]) -> list[AssetAnnotations]:
+        """Verify annotations in request order against one durable-history read."""
+        results: list[AssetAnnotations] = []
         with self._connect() as db:
             # Canonical append precedes SQLite commit. Join the writer lock so
             # active publication cannot look like a crashed split transaction.
             self._begin_writer(db)
-            self._lookup(db, reference)
-            row = db.execute('SELECT document FROM annotations WHERE id=? AND version=?',
-                             (reference['id'], reference['version'])).fetchone()
-            if not row: _fail('CORRUPT', 'Mutable annotation record is absent.')
-            result = cast(AssetAnnotations, validate(decode_json(row[0]), 'AssetAnnotations'))
-            if result['asset'] != reference: _fail('CORRUPT', 'Annotation identity differs from its asset.')
-            if self.storage:
+            for reference in references:
+                self._lookup(db, reference)
+                row = db.execute('SELECT document FROM annotations WHERE id=? AND version=?',
+                                 (reference['id'], reference['version'])).fetchone()
+                if not row: _fail('CORRUPT', 'Mutable annotation record is absent.')
+                result = cast(AssetAnnotations, validate(decode_json(row[0]), 'AssetAnnotations'))
+                if result['asset'] != reference: _fail('CORRUPT', 'Annotation identity differs from its asset.')
+                results.append(result)
+            if self.storage and references:
                 _, history, _ = self.storage.records()
-                versions = [(revision, value) for (identity, version, revision), value in history.items()
-                            if (identity, version) == (reference['id'], reference['version'])]
-                if not versions:
-                    _fail('DURABILITY', 'Canonical annotation history is missing.')
-                expected = {k: v for k, v in max(versions, key=lambda x: x[0])[1].items() if k != '_checkpoint'}
-                if result != expected:
-                    _fail('DURABILITY', 'Annotation index differs from durable history; run recover.')
-            return result
+                latest: dict[tuple[str, str], int] = {}
+                for identity, version, revision in history:
+                    latest[identity, version] = max(revision, latest.get((identity, version), 0))
+                for reference, result in zip(references, results):
+                    key = (reference['id'], reference['version'])
+                    if key not in latest:
+                        _fail('DURABILITY', 'Canonical annotation history is missing.')
+                    expected = {k: v for k, v in history[(*key, latest[key])].items() if k != '_checkpoint'}
+                    if result != expected:
+                        _fail('DURABILITY', 'Annotation index differs from durable history; run recover.')
+        return results
 
     def update_annotations(self, reference: AssetRef, *, expected_revision: int | float,
                            tags: list[str], favorite: bool, note: str) -> AssetAnnotations:
@@ -649,17 +659,28 @@ class AssetLibrary:
             return self.storage.rebuild(db)
 
     def events(self, stream):
+        return self.events_for([stream])[0]
+
+    def events_for(self, streams):
+        """Verify event streams in request order against one durable-history read."""
         from asset_library_storage import validate_stream
-        validate_stream(stream)
+        for stream in streams:
+            validate_stream(stream)
+        results = []
         with self._connect() as db:
             self._begin_writer(db)
-            rows = db.execute('SELECT revision,document FROM asset_events WHERE stream=? ORDER BY revision', (stream,)).fetchall()
-            if len(rows) > 65536 or [r for r, _ in rows] != list(range(1, len(rows) + 1)):
-                _fail('CORRUPT', 'Event stream is unbounded or has missing revisions.')
-            result = [dict(stream=stream, revision=revision, document=decode_json(payload)) for revision, payload in rows]
-            if self.storage and result != [value for value in self.storage.event_records() if value['stream'] == stream]:
-                _fail('DURABILITY', 'Event index differs from durable history; run recover.')
-            return result
+            for stream in streams:
+                rows = db.execute('SELECT revision,document FROM asset_events WHERE stream=? ORDER BY revision', (stream,)).fetchall()
+                if len(rows) > 65536 or [r for r, _ in rows] != list(range(1, len(rows) + 1)):
+                    _fail('CORRUPT', 'Event stream is unbounded or has missing revisions.')
+                results.append([dict(stream=stream, revision=revision, document=decode_json(payload)) for revision, payload in rows])
+            if self.storage and streams:
+                durable = {}
+                for value in self.storage.event_records():
+                    durable.setdefault(value['stream'], []).append(value)
+                if any(result != durable.get(stream, []) for stream, result in zip(streams, results)):
+                    _fail('DURABILITY', 'Event index differs from durable history; run recover.')
+        return results
 
     def append_event(self, stream, *, expected_revision, document):
         from asset_library_storage import validate_stream

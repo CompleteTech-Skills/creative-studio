@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from asset_library import AssetLibrary
 from asset_library_contracts import seal
@@ -408,6 +409,68 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(reopened_library.resolve(reference),manifest)
         for path,payload in payloads.items():
             self.assertEqual(reopened_library.read_file(reference,path),payload)
+
+    def test_history_reads_do_not_grow_with_the_number_of_assets(self):
+        from asset_library_storage import Storage
+        from asset_library_versions import AssetVersions
+        index=SearchIndex(self.root/'counted',{'local':self.library},create=True,
+                          versions={'local':AssetVersions(self.library)})
+        native=Storage._records
+        def reads(operation):
+            with patch.object(Storage,'_records',autospec=True,side_effect=native) as counted:
+                operation()
+            return counted.call_count
+        observed=[]
+        for names in (['first'],['second','third','fourth','fifth']):
+            for name in names:self.register(name,keywords=['matching'])
+            observed.append((reads(index.rebuild),reads(lambda:index.search('matching'))))
+        self.assertGreater(min(observed[0]),0)
+        self.assertEqual(observed[0],observed[1])
+
+    def test_grouped_owner_reads_equal_single_reads_and_keep_refusals(self):
+        from asset_library_versions import AssetVersions
+        versions=AssetVersions(self.library)
+        refs=[self.register(name)['reference'] for name in ('first','second','third')]
+        for revision,tags in enumerate((['old'],['new'])):
+            self.library.update_annotations(refs[1],expected_revision=revision,tags=tags,favorite=True,note='')
+        versions.set_collections(refs[2],expected_revision=0,collections=['chosen'])
+        order=[refs[2],refs[0],refs[1]]
+        annotations=self.library.annotations_for(order)
+        self.assertEqual(annotations,[self.library.annotations(ref) for ref in order])
+        self.assertEqual([value['tags'] for value in annotations],[[],[],['new']])
+        collections=versions.collections_for(order)
+        self.assertEqual(collections,[versions.collections(ref) for ref in order])
+        self.assertEqual([value['collections'] for value in collections],[['chosen'],[],[]])
+        self.assertEqual((self.library.annotations_for([]),versions.collections_for([])),([],[]))
+        # One stale projection row refuses the whole group.
+        with closing(sqlite3.connect(self.library.database)) as db, db:
+            db.execute('UPDATE annotations SET document=replace(document,?,?) WHERE id=?',
+                       ('"new"','"old"','second'))
+            db.execute("DELETE FROM asset_events WHERE stream LIKE 'asset-collections.%'")
+        for operation in (self.library.annotations_for,versions.collections_for):
+            with self.subTest(operation=operation.__name__),self.assertRaises(RigError) as raised:
+                operation(order)
+            self.assertEqual(raised.exception.report['code'],'LIBRARY_DURABILITY')
+
+    def test_explicit_filters_narrow_parsed_constraints_unless_contradictory(self):
+        small=self.register('small-robot',keywords=['robot'],triangles=4000,capabilities=['walk','run'])
+        medium=self.register('medium-robot',keywords=['robot'],triangles=8000,capabilities=['walk'])
+        self.register('large-robot',keywords=['robot'],triangles=20000,capabilities=['run'])
+        self.index.rebuild()
+        for query,filters,expected in [
+                ('low-poly robot',{'max_triangles':5000},[small]),
+                ('low-poly robot',{'max_triangles':30000},[medium,small]),
+                ('robot that can walk',{'capabilities':['walk','run']},[small]),
+                ('robot that can walk',{'capabilities':['run']},[small]),
+                ('robot that can walk',{'capabilities':[]},[medium,small]),
+                ('robot props',{'kind':['character','prop'],'max_triangles':5000},[small]),
+                ('robot props',{'kind':[],'max_triangles':5000},[small])]:
+            with self.subTest(query=query,filters=filters):
+                original=deepcopy(filters)
+                response=self.index.search(query,filters=filters,sort='name')
+                self.assertEqual([row['location'] for row in response['results']],expected)
+                self.assertEqual(filters,original)
+        self.assert_code('REQUEST',lambda:self.index.search('robot props',filters={'kind':['character']}))
 
     def test_collection_event_gap_aborts_rebuild_and_preserves_search_cache(self):
         from asset_library_versions import AssetVersions

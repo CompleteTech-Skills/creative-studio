@@ -209,6 +209,8 @@ encoding. Missing or nonboolean runtime, credential and transmission declaration
 refuse dispatch. Local/provider test doubles do not establish real inference.
 The documented `compatible with this animation rig` clause (also `this rig`) is
 query syntax requiring explicit compatibility requirements and an authority;
-other words remain lexical terms. A structured filter that contradicts a parsed
-constraint raises `LIBRARY_SEARCH_REQUEST`, so explanations never claim a
-discarded constraint matched.
+other words remain lexical terms. A structured filter on a parsed constraint
+applies together with it: the lower triangle budget, every requested capability,
+or the kinds named by both. Kinds with nothing in common raise
+`LIBRARY_SEARCH_REQUEST`, so explanations never claim a discarded constraint
+matched.
