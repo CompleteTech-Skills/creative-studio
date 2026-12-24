@@ -3,6 +3,7 @@ import io
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import numpy as np
 from PIL import Image
 from rig_test_helpers import fixture
@@ -11,6 +12,7 @@ from rig_contracts import DEFAULT_LIMITS
 from rig_gltf import export_geometry
 from rig_jobs import create_run
 from rig_models import Geometry,Mesh,RigAsset,TextureImage,validate_geometry
+import rig_render
 from rig_render import render_rig_preview,render_frame_sequence,render_pose_sheet,texture_shading
 from rig_errors import RigError,sha256
 from rig_skinning import generate_skin_weights
@@ -105,6 +107,29 @@ class RigTextureRenderTests(unittest.TestCase):
         rig=card_rig((0,texture([(*RED[:3],128)]),dict(alphaMode='BLEND')));rig.manifest['limits']['memory_bytes']=4096
         with self.assertRaises(RigError) as caught:self.render(rig)
         self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+    def test_invisible_blend_triangles_store_no_fragments(self):
+        collect=rig_render._blend_fragments;stored=[]
+        def record(*args):stored.append(collect(*args));return stored[-1]
+        with patch.object(rig_render,'_blend_fragments',record):
+            image=self.render(card_rig((0,texture([CLEAR]),dict(alphaMode='BLEND'))))
+            self.render(card_rig((0,texture([(*RED[:3],1)]),dict(alphaMode='BLEND'))))
+        self.assertFalse(np.any(image));self.assertEqual(len(stored[0]),0);self.assertEqual(len(stored[1]),2)
+    def test_blend_work_follows_fragments_not_pixels_times_deepest_overlap(self):
+        class Counted(np.ndarray):
+            visited=0
+            def __array_ufunc__(self,ufunc,method,*inputs,**options):
+                Counted.visited+=sum(i.size for i in inputs if isinstance(i,Counted))
+                return getattr(ufunc,method)(*(np.asarray(i) if isinstance(i,Counted) else i for i in inputs),**options)
+        # One pixel is 500 layers deep, one three, and 4,000 have a single layer.
+        layers=np.ones(4002,dtype=np.int64);layers[7]=500;layers[2000]=3;start=np.cumsum(layers)-layers
+        color=np.random.default_rng(5).random((layers.sum(),4)).astype(np.float32);before=np.full((len(layers),3),.25)
+        linear_rgb=before.copy();total=np.ones(len(layers))
+        rig_render._composite_layers(linear_rgb,total,color,start,layers.view(Counted))
+        for pixel in (0,7,2000,4001):
+            expected=before[pixel]
+            for *rgb,alpha in color[start[pixel]:start[pixel]+layers[pixel]].astype(float):expected=np.array(rgb)*alpha+expected*(1-alpha)
+            np.testing.assert_allclose(linear_rgb[pixel],expected,atol=1e-6)
+        np.testing.assert_allclose(total,1);self.assertLess(Counted.visited,10*len(layers))
     def test_blend_keeps_straight_alpha_on_a_transparent_background(self):
         rig=card_rig((0,texture([(*RED[:3],128),CLEAR]),dict(alphaMode='BLEND')));a,b,_,_=self.quadrants(self.render(rig))
         self.assertColor(a,[*lit(RED),128]);self.assertEqual(b[3],0)

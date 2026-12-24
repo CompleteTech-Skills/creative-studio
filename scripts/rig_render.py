@@ -175,8 +175,8 @@ def _draw_textured(rgba,depth,surface,tri,intensity,uv):
     region[mask]=z[mask]
 
 
-def _draw_blended(rgba,depth,items,memory_bytes):
-    """Composite BLEND triangles over the opaque image in exact depth order at every pixel."""
+def _blend_fragments(depth,items,memory_bytes):
+    """Collect (pixel, depth, color) arrays for each BLEND triangle that is visible somewhere."""
     height,width=depth.shape;fragments=[];count=0
     for surface,screen,intensity,uv,triangles in items:
         for triangle in triangles:
@@ -185,21 +185,42 @@ def _draw_blended(rgba,depth,items,memory_bytes):
             window,weights,z,_=found;mask=_owned_pixels(tri,window)&(z>depth[window])
             if not np.any(mask):continue
             linear,alpha=_shade_textured(surface,tri,intensity[triangle],uv[triangle],weights,mask);keep=alpha>0
+            if not np.any(keep):continue
             rows,columns=np.nonzero(mask);pixel=(rows+window[0].start)*width+columns+window[1].start
-            count+=int(np.count_nonzero(keep))
-            # About 36 bytes per stored fragment, doubled while joining and sorting them.
-            require(count*72<=memory_bytes//2,'RIG_RENDER_BUDGET','Overlapping transparent surfaces exceed the processing memory budget.')
             fragments.append((pixel[keep],z[mask][keep],np.column_stack([linear,alpha])[keep].astype(np.float32)))
-    if not count:return
+            count+=len(fragments[-1][0])
+            # About 36 bytes per fragment, doubled while joining and sorting, and the array objects of each triangle.
+            require(count*72+len(fragments)*512<=memory_bytes//2,'RIG_RENDER_BUDGET',
+                    'Overlapping transparent surfaces exceed the processing memory budget.')
+    return fragments
+
+
+def _composite_layers(linear,total,color,start,layers):
+    """Blend each pixel's run of far-to-near fragments into its linear RGB and alpha.
+
+    Pixels are visited deepest first, so the work follows the number of fragments
+    and not the number of pixels times the deepest overlap.
+    """
+    deepest=np.argsort(-layers,kind='stable');start=start[deepest];finished=-layers[deepest]
+    under_color=linear[deepest];under_alpha=total[deepest]
+    for layer in range(-finished[0]):
+        active=np.searchsorted(finished,-layer)
+        source=color[start[:active]+layer];alpha=source[:,3].astype(np.float64)
+        under=under_alpha[:active]*(1-alpha);under_alpha[:active]=alpha+under
+        under_color[:active]=(source[:,:3]*alpha[:,None]+under_color[:active]*under[:,None])/(alpha+under)[:,None]
+    linear[deepest]=under_color;total[deepest]=under_alpha
+
+
+def _draw_blended(rgba,depth,items,memory_bytes):
+    """Composite BLEND triangles over the opaque image in exact depth order at every pixel."""
+    fragments=_blend_fragments(depth,items,memory_bytes)
+    if not fragments:return
     pixel,z,color=(np.concatenate(part) for part in zip(*fragments));del fragments
     order=np.lexsort((z,pixel));pixel=pixel[order];color=color[order];flat=rgba.reshape(-1,4)
     used,start,layers=np.unique(pixel,return_index=True,return_counts=True)
     # Source-over in linear light with straight alpha, as the output PNG stores it.
     linear=_LINEAR[flat[used,:3]];total=flat[used,3]/255
-    for layer in range(layers.max()):
-        active=layers>layer;source=color[start[active]+layer];alpha=source[:,3].astype(np.float64)
-        under=total[active]*(1-alpha);total[active]=alpha+under
-        linear[active]=(source[:,:3]*alpha[:,None]+linear[active]*under[:,None])/(alpha+under)[:,None]
+    _composite_layers(linear,total,color,start,layers)
     flat[used]=np.rint(np.column_stack([_encode_srgb(np.clip(linear,0,1)),np.clip(total,0,1)])*255).astype(np.uint8)
 
 
