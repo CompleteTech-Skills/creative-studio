@@ -15,8 +15,8 @@
         "sha256": "3360e766a48dc880537c61d11a42e0ff108e1eccdf56e7fad24b58a95fd90737"
       },
       "current": {
-        "git_blob": "f4c4031fbfe8414e8d2c32131eff89ce3ca1c346",
-        "sha256": "2ea1ca7e665745ccba60d1790e973a379434d8abc5e5925878dc057df1a61e91"
+        "git_blob": "06498debad2019921c7ae7ba468ef4e94fbf67f2",
+        "sha256": "866ea7d890893bd7030f77dcc61bb9e731d0649856b886988c21247595d3e1f0"
       },
       "byte_identical_to_archived_transport": false
     },
@@ -26,8 +26,8 @@
         "sha256": "241be2510045a641edc85dc9cbeb900175693501a3f7ee846b1dbbb863f57a47"
       },
       "current": {
-        "git_blob": "b91c11d50cdc73614fb58b8059b7a953d8b38b45",
-        "sha256": "12379ef0f3cf8d0d1bc82fb1b4c841351e990bb2625fdd378db50c4145cbc877"
+        "git_blob": "6e90a3190e6893d6d3345c5b1a8d9ceb45ce5cdc",
+        "sha256": "86f216b318b5ec70bffb8dfa7bc89bddeca6cff241a7945c1aed4fd99f1d44e6"
       },
       "byte_identical_to_archived_transport": false
     },
@@ -48,15 +48,15 @@
         "sha256": "79f9275e180c67003e89220051b911c5fba35f116f8ed73c0b407dcd5ddccdf2"
       },
       "current": {
-        "git_blob": "e92a262c9c657aa662fa7ac895962fab6aa75f3b",
-        "sha256": "2ec658c9f1daab35870edeee378fcd875ac95eac40e42d73c847efa0d07ed256"
+        "git_blob": "1132fcb570b02a8a3b00fd601230d257bd2f1969",
+        "sha256": "da619fbf7df5f521981b4b48c81fb9632b3bdd5a7e0ae7707ecc7c12e8684441"
       },
       "byte_identical_to_archived_transport": false
     }
   },
   "review_history": "Retained original independent source review: coordination scene-program/review-scene62-initial.md; whole integration candidate requires new independent review.",
   "scope": "Canonical query transport first prepared for Director38. Current recovery covers the query and sweep modules.",
-  "tests": "Current spatial and sweep suites retain the archived cases and add regressions for first-contact roots, oriented-overlap scene evaluations, thin triangles, translated sphere clearance and snapping overflow. Geometry review regressions exercise rotated mesh boxes in both directions, exact ray edge and vertex decisions, and closed prism clearance after translation. Precision regressions cover a positive sub-tolerance coplanar gap, exact axis-aligned tangency, the preserved order of first contacts sharing one public fraction, long-path hit and miss with small geometric offsets, bounded shell traversal, and exact half-step grid choices. Independent follow-up adds a bounded long-thin triangle edge case, exact ray and nearest winners when displayed distances tie, a positive one-ULP box gap with exact-contact control, a finite extreme box midpoint, a noncollinear triangle whose squared area underflows binary64, and stationary sphere gap and contact controls. A moving-corner regression preserves a strictly positive near root when the initial distance rounds to the radius. Two independent native-OBJ stationary cases preserve exact separation and initial overlap signs; closed-tetrahedron variants exercise exact initial candidate ordering and pruning.",
+  "tests": "Current spatial and sweep suites retain the archived cases and add regressions for first-contact roots, oriented-overlap scene evaluations, thin triangles, translated sphere clearance and snapping overflow. Geometry review regressions exercise rotated mesh boxes in both directions, exact ray edge and vertex decisions, and closed prism clearance after translation. Precision regressions cover a positive sub-tolerance coplanar gap, exact axis-aligned tangency, the preserved order of first contacts sharing one public fraction, long-path hit and miss with small geometric offsets, bounded shell traversal, and exact half-step grid choices. Independent follow-up adds a bounded long-thin triangle edge case, exact ray and nearest winners when displayed distances tie, a positive one-ULP box gap with exact-contact control, a finite extreme box midpoint, a noncollinear triangle whose squared area underflows binary64, and stationary sphere gap and contact controls. A moving-corner regression preserves a strictly positive near root when the initial distance rounds to the radius. Two independent native-OBJ stationary cases preserve exact separation and initial overlap signs; closed-tetrahedron variants exercise exact initial candidate ordering and pruning. Small-sphere crossings of ten-kilometre and kilometre-long thin triangles require the near-side entry, with a near-miss control.",
   "resource_limits": {
     "vertices": 1000000,
     "triangles": 1000000,
@@ -69,7 +69,7 @@
     "clearance": "Positive clearance exists only for conservative AABB overlap; no exact positive triangle-distance guarantee",
     "query_budget": "One _QueryBudget can be shared across mesh_overlap calls using _budget; reject when cumulative operation exceeds the limit",
     "bounds_only": "Never treated as actual triangles; consumer must verify actual collider inventory before claiming collision-free state",
-    "sphere_sweep": "Unsupported nested/cavity or interior-overlapping closed components explicitly reject; this limit does not replace separate solid mesh_overlap containment. Long paths are recentered using exact endpoint values; stable internal time ordering precedes conversion to the returned float fraction. Face and edge candidate polynomials use exact original endpoint and triangle terms before bounded time conversion. Near-entry output centers are reconstructed from those original endpoints. Initial membership, nearest-point selection and closed-mesh initial candidate pruning compare exact squared distances from original world inputs; zero-time outputs reuse that exact contact geometry. Nonzero contact directions are scaled before normalization and before exact displacement conversion to floating output.",
+    "sphere_sweep": "Unsupported nested/cavity or interior-overlapping closed components explicitly reject; this limit does not replace separate solid mesh_overlap containment. Long paths are recentered using exact endpoint values; stable internal time ordering precedes conversion to the returned float fraction. Face and edge candidate polynomials use exact original endpoint and triangle terms before bounded time conversion. Near-entry output centers are reconstructed from those original endpoints. Initial membership, nearest-point selection and closed-mesh initial candidate pruning compare exact squared distances from original world inputs; zero-time outputs reuse that exact contact geometry. Later contacts resolve their nearest point exactly from the rational root, without a rounded distance tolerance. Nonzero contact directions are scaled before normalization and before exact displacement conversion to floating output.",
     "oriented_bounds": "Exact binary projections of transformed local boxes retain finite midpoints, inclusive touching, and positive separation. Broad phase uses the transformed box.",
     "ray_and_nearest_order": "Ray hits are ordered by exact source-coordinate ray parameters before distance rounding. Ambiguous nearest distances and range boundaries compare squared distances calculated from the source triangle and query coordinates."
   },
@@ -85,6 +85,7 @@
     "frozen_source": "0b11426b0616e8b7908b68f76a4e3d111325d166",
     "test_only_commit": "6d1e10c333e426cce18d915848c80da698beaa25"
   },
+  "small_sphere_entry_review_base": "19198c0e5efd09b5e89e6dfe10289b9266b43579",
   "initial_contact_review_base": "86dd8e6e845f0055fdddc245a2e31894879571c8",
   "independent_initial_contact_regressions": {
     "path": "tests/test_rig_scene3d_initial_contact_precision.py",

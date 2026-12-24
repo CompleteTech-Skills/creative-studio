@@ -33,8 +33,11 @@ mesh overlap does not promise positive triangle clearance. Sphere sweeps reject
 nested, cavity or interior-overlapping closed components.
 
 `nearest` projects onto the triangle face and checks its edges, including on
-thin triangles. Sphere sweeps validate contact in the triangle's coordinate
-frame before returning world-space points. The sweep accepts endpoints and
+thin triangles. Sphere sweeps resolve each candidate contact to the exact nearest
+point on the triangle, relative to a nearby vertex, before returning world-space
+points. No rounded distance tolerance can therefore discard the entry contact of a
+small sphere on a very large or very thin triangle and report the exit side
+instead. The sweep accepts endpoints and
 geometry coordinates with absolute values up to 10¹² metres and positive radii
 up to 10¹² metres. Face-plane, edge-cylinder and vertex-sphere sweep coefficients
 are formed from the actual endpoint and transformed triangle floats using rational
@@ -77,6 +80,11 @@ adjacent-radius miss, and subnormal-motion misses. Existing corner, oriented-box
 long-sweep, geometry-domain and budget assertions remain in the suites. This is
 synthetic geometric regression coverage, not full #62 or #12 acceptance, renderer
 validation, or a production collision-freedom claim.
+
+The small-sphere regressions cross ten-kilometre triangles with a one-millimetre
+sphere, and kilometre-long triangles one metre and one centimetre wide. Each path
+must report the near side one third of the way along; a path that stops 1.05 radii
+away must miss.
 
 The initial-contact regressions independently establish both signs of stationary
 clearance through real synthetic OBJ imports: a separated sphere must miss and an

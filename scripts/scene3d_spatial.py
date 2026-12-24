@@ -142,8 +142,11 @@ def _triangle_frame(triangle):
 
 
 def _exact_closest_triangle(point, triangle, face_only):
-    point = _fraction_vector(point)
-    vertices = tuple(map(_fraction_vector, triangle))
+    return _exact_closest(_fraction_vector(point), tuple(map(_fraction_vector, triangle)), face_only)
+
+
+def _exact_closest(point, vertices, face_only):
+    """Nearest point and squared distance for coordinates that are already rational."""
     edges = tuple(_subtract3(vertices[(i + 1) % 3], v) for i, v in enumerate(vertices))
     normal = _cross3(edges[0], edges[1])
     normal_squared = _dot3(normal, normal)
@@ -168,11 +171,11 @@ def _exact_closest_triangle(point, triangle, face_only):
     return nearest[1], nearest[0]
 
 
-def _closest_triangle(point, triangle, *, frame=None, face_only=False):
+def _closest_triangle(point, triangle):
     # Project onto the face, then test its three edge half-planes in the
     # dominant coordinate plane. Gram determinants can lose the entire area
     # of a long, thin triangle when they subtract nearly equal dot products.
-    edges, scaled_edges, exponents, normal = _triangle_frame(triangle) if frame is None else frame
+    edges, scaled_edges, exponents, normal = _triangle_frame(triangle)
     outside_face = False
     if np.any(normal):
         projected = point - ((point - triangle[0]) @ normal) * normal
@@ -190,10 +193,7 @@ def _closest_triangle(point, triangle, *, frame=None, face_only=False):
             return projected
         outside_face = np.any(sides < -error)
     if not outside_face:
-        exact = _exact_closest_triangle(point, triangle, face_only)
-        return None if exact is None else np.asarray(exact[0], dtype=float)
-    if face_only:
-        return None
+        return np.asarray(_exact_closest_triangle(point, triangle, False)[0], dtype=float)
 
     # Outside the face, or on a degenerate triangle, select the nearest
     # point on its three finite segments. A zero-length segment is a vertex.

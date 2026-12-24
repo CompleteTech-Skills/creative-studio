@@ -1,7 +1,7 @@
 """Continuous sphere versus native world triangles, without temporal sampling.
 
 Face planes, finite edge cylinders and vertex spheres form the triangle's
-Minkowski sum. Candidate analytic roots are checked against its actual nearest
+Minkowski sum. Candidate analytic roots are resolved to its exact nearest
 point. Open meshes are two-sided surfaces; closed meshes also reject initial
 solid containment. Work is bounded by the spatial owner's query budget.
 """
@@ -97,60 +97,53 @@ def _unit_vector(vector):
 
 
 def _triangle_hit(start, end, delta, radius, triangle):
-    from scene3d_spatial import (_closest_triangle, _nearest_vertex, _triangle_frame,
-                                 _fraction_vector, _subtract3, _exact_closest_triangle)
-    # Center near the swept segment so a distant authored vertex cannot
-    # erase a small positive gap during contact validation.
-    start_world, triangle_world = start, triangle
+    from scene3d_spatial import (_nearest_vertex, _triangle_frame, _fraction_vector,
+                                 _subtract3, _exact_closest, _exact_closest_triangle)
+    # Center near the swept segment to keep the rational coefficients short.
     exact_start = _fraction_vector(start)
     exact_motion = _subtract3(_fraction_vector(end), exact_start)
     anchor = _nearest_vertex(start + .5 * delta, triangle)
-    triangle = triangle - anchor
-    initial_center = start - anchor
     exact_anchor = _fraction_vector(anchor)
     pivot = _sweep_pivot(_subtract3(exact_start, exact_anchor), exact_motion, radius)
     lower, upper = -pivot, 1 - pivot
     exact_origin = tuple(s + pivot*v - a for s, v, a in zip(exact_start, exact_motion, exact_anchor))
-    exact_vertices = [_subtract3(_fraction_vector(vertex), exact_anchor) for vertex in triangle_world]
-    frame = _triangle_frame(triangle)
+    exact_vertices = [_subtract3(_fraction_vector(vertex), exact_anchor) for vertex in triangle]
+    normal = _triangle_frame(triangle - anchor)[3]
     # Radius-only ULP bands cannot bound nearest-point or anchor-subtraction
     # error. Classify every initial contact from the original world floats.
-    initial_point, initial_squared = _exact_closest_triangle(start_world, triangle_world, False)
+    initial_point, initial_squared = _exact_closest_triangle(start, triangle, False)
     initially_touching = initial_squared <= Fraction(radius)**2
     candidates = [(lower, False)] if initially_touching else []
-    normal = frame[3]
     if not initially_touching:
         candidates.extend(_feature_candidates(exact_origin, exact_motion, exact_vertices,
                                               radius, lower, upper))
     for t, face_only in sorted(candidates):
         if not lower <= t <= upper:
             continue
-        travel = delta*float(t)
-        center = np.array([float(s + t*v) for s, v in zip(exact_origin, exact_motion)])
         if t == lower:
             if not initially_touching:
                 continue
-            center, time, world_center = initial_center, 0., start_world
-        elif t == upper:
-            center, time, world_center = end - anchor, 1., end
-        else:
-            time = pivot + t
-            world_center = np.array([float(s + time*v) for s, v in zip(exact_start, exact_motion)])
-        if t == lower:
             # Reusing the exact nearest point prevents rounded local geometry
             # from undoing the overlap decision, including stationary spheres.
+            time, world_center = 0., start
             world_point = list(map(float, initial_point))
             separation = _subtract3(exact_start, initial_point)
         else:
-            point = _closest_triangle(center, triangle, frame=frame, face_only=face_only)
-            if point is None:
+            # Each root already places the sphere at its radius from a feature,
+            # so only the face-interior decision remains. Rounded distances can
+            # reject that contact on a triangle much larger than the sphere, or
+            # on a thin one, and report the exit side instead.
+            center = tuple(s + t*v for s, v in zip(exact_origin, exact_motion))
+            nearest = _exact_closest(center, exact_vertices, face_only)
+            if nearest is None:
                 continue  # A plane crossing outside the triangle is never a face hit.
-            separation = center - point
-            distance = math.hypot(*separation)
-            tolerance = max(radius*1e-9, 8*np.finfo(float).eps*float(np.max(np.abs(travel))))
-            if distance > radius+tolerance:
-                continue
-            world_point = (point+anchor).tolist()
+            separation = _subtract3(center, nearest[0])
+            world_point = [float(p + a) for p, a in zip(nearest[0], exact_anchor)]
+            if t == upper:
+                time, world_center = 1., end
+            else:
+                time = pivot + t
+                world_center = np.array([float(c + a) for c, a in zip(center, exact_anchor)])
         outward = _unit_vector(separation)
         if outward is None:
             if np.any(normal):

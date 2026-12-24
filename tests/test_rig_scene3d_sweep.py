@@ -417,5 +417,49 @@ class SphereSweepTests(unittest.TestCase):
                     self.assertEqual(hit['triangle'], 0)
                     self.assertEqual(hit['center'], center)
 
+    def assert_enters_near_side(self, triangle, start, end, radius):
+        # Each path starts three radii in front of a face-interior point and
+        # ends three radii behind it, so contact begins one third of the way.
+        hit = self.index(triangle).sweep_sphere(start, end, radius)
+        self.assertIsNotNone(hit)
+        self.assertAlmostEqual(hit['fraction'], 1/3, places=6)
+        toward_start = (np.asarray(start)-end)/math.dist(start, end)
+        np.testing.assert_allclose(hit['normal'], toward_start, atol=1e-6)
+        self.assertAlmostEqual(math.dist(hit['center'], hit['point'])/radius, 1, places=6)
+
+    def test_small_sphere_enters_large_triangle_on_near_side(self):
+        cases = [
+            ([[8794.1,3916.7,-248.1],[3119.2,-5689.3,-5380.9],[6881.8,-5077.0,-7627.7]],
+             [6160.123890556142,-3340.416595045263,-5377.107207992253],
+             [6160.121038998326,-3340.4128972703415,-5377.1109756279375]),
+            ([[-13710.1,5032.9,13650.2],[-12512.2,-19326.4,564.8],[7644.5,-11235.6,-19019.2]],
+             [1345.2671258382532,-9290.055425816981,-10751.717462293997],
+             [1345.2627817822706,-9290.053635066075,-10751.721193565736])]
+        for triangle, start, end in cases:
+            with self.subTest(triangle=triangle):
+                self.assert_enters_near_side(triangle, start, end, .001)
+
+    def test_small_sphere_misses_large_triangle_beyond_radius(self):
+        triangle = [[-13710.1,5032.9,13650.2],[-12512.2,-19326.4,564.8],[7644.5,-11235.6,-19019.2]]
+        start = np.array([1345.2671258382532,-9290.055425816981,-10751.717462293997])
+        end = np.array([1345.2627817822706,-9290.053635066075,-10751.721193565736])
+        # Stop 1.05 radii in front of the same face.
+        near = start+(end-start)*(1.95/6)
+        self.assertIsNone(self.index(triangle).sweep_sphere(start, near, .001))
+
+    def test_small_sphere_enters_kilometre_long_thin_triangle_on_near_side(self):
+        cases = [
+            # One metre wide: the rounded distance check reported the exit side.
+            ([[287.7,-386.3,424.6],[760.585,309.8963,-115.4838],[524.9103,-38.8281,154.423]],
+             [524.397136455255,-38.41165239087064,154.51057456299606],
+             [524.3997302114118,-38.409547609129376,154.5155587703373], .001),
+            # One centimetre wide: the face contact was dropped for a later edge.
+            ([[305.0,307.9,15.3],[650.6726,1241.9102,105.496],[546.8658,961.3958,78.4103]],
+             [500.85502000028305,837.0681443284686,66.37345119001894],
+             [500.8372466663835,837.0691890048647,66.43074880998107], .01)]
+        for triangle, start, end, radius in cases:
+            with self.subTest(triangle=triangle):
+                self.assert_enters_near_side(triangle, start, end, radius)
+
 
 if __name__=='__main__':unittest.main()
