@@ -1,0 +1,700 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch synthetic-dataset-spec v1",
+  "description": "Structural validation only; runtime also checks references, ranges, physics and paths.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "synthetic-dataset-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "scene": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!~)[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1073741824
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    },
+    "coordinate_system": {
+      "const": {
+        "handedness": "right",
+        "right": "+X",
+        "up": "+Y",
+        "forward": "+Z",
+        "unit": "meter",
+        "angles": "radian",
+        "quaternion": "XYZW",
+        "matrices": "column-vectors",
+        "time": "second"
+      }
+    },
+    "camera": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "axes": {
+          "const": {
+            "right": "+X",
+            "up": "+Y",
+            "view": "-Z"
+          }
+        },
+        "intrinsics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "model": {
+              "const": "pinhole"
+            },
+            "width_px": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16384,
+              "description": "Image side in pixels."
+            },
+            "height_px": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16384,
+              "description": "Image side in pixels."
+            },
+            "fx_px": {
+              "type": "number",
+              "minimum": 1e-09,
+              "maximum": 1000000000.0,
+              "description": "Focal length in pixels."
+            },
+            "fy_px": {
+              "type": "number",
+              "minimum": 1e-09,
+              "maximum": 1000000000.0,
+              "description": "Focal length in pixels."
+            },
+            "cx_px": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16384,
+              "description": "Principal point in pixels from the top-left image corner."
+            },
+            "cy_px": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16384,
+              "description": "Principal point in pixels from the top-left image corner."
+            }
+          },
+          "required": [
+            "model",
+            "width_px",
+            "height_px",
+            "fx_px",
+            "fy_px",
+            "cx_px",
+            "cy_px"
+          ]
+        },
+        "extrinsics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "translation_m": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": -1000000.0,
+                "maximum": 1000000.0
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "Camera position in meters, in world axes."
+            },
+            "rotation_xyzw": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": -1,
+                "maximum": 1
+              },
+              "minItems": 4,
+              "maxItems": 4,
+              "description": "Unit quaternion, camera axes to world axes."
+            }
+          },
+          "required": [
+            "translation_m",
+            "rotation_xyzw"
+          ],
+          "description": "Camera-to-world transform."
+        },
+        "near_m": {
+          "type": "number",
+          "minimum": 1e-09,
+          "maximum": 1000000.0,
+          "description": "Near clipping distance in meters."
+        },
+        "far_m": {
+          "type": "number",
+          "minimum": 1e-09,
+          "maximum": 1000000.0,
+          "description": "Far clipping distance in meters."
+        }
+      },
+      "required": [
+        "axes",
+        "intrinsics",
+        "extrinsics",
+        "near_m",
+        "far_m"
+      ]
+    },
+    "modalities": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "rgb",
+          "depth_m_f32",
+          "semantic_mask",
+          "instance_mask",
+          "coco_bbox_2d",
+          "bbox_3d"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 6,
+      "uniqueItems": true
+    },
+    "annotations": {
+      "const": {
+        "pixel_origin": "top-left-corner-of-top-left-pixel",
+        "depth": "meters-along-view-axis",
+        "depth_no_surface_m": 0,
+        "mask_background_id": 0,
+        "bbox_2d": "x-y-width-height-in-pixels-around-visible-instance-mask-pixels",
+        "bbox_3d": "eight-oriented-box-corners-in-meters-in-world-axes"
+      }
+    },
+    "minimum_visible_fraction": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Visible pixels divided by the pixels the object would cover alone. Objects below this get no box."
+    },
+    "categories": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "category_id": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "Category ID and value in the semantic mask; 0 is the background."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[^\\x00-\\x1f\\x7f\\ud800-\\udfff]+(?![\\s\\S])"
+          }
+        },
+        "required": [
+          "category_id",
+          "name"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 1024
+    },
+    "instances": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "node": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "instance_id": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "Value in the mask; 0 is the background."
+          },
+          "category_id": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "Category ID and value in the semantic mask; 0 is the background."
+          }
+        },
+        "required": [
+          "node",
+          "instance_id",
+          "category_id"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 65535
+    },
+    "randomization": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "object_offset_m": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "minimum": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": -1000000.0,
+                "maximum": 1000000.0
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "Corner in meters."
+            },
+            "maximum": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": -1000000.0,
+                "maximum": 1000000.0
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "Corner in meters."
+            }
+          },
+          "required": [
+            "minimum",
+            "maximum"
+          ],
+          "description": "Offset added to each object position, in meters, in world axes."
+        },
+        "object_rotation_max_rad": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 3.141592653589793,
+          "description": "Largest extra object rotation, in radians."
+        },
+        "base_color_linear": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "minimum": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "maximum": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          },
+          "required": [
+            "minimum",
+            "maximum"
+          ],
+          "description": "Linear RGB base color."
+        },
+        "roughness": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "minimum": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "maximum": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "required": [
+            "minimum",
+            "maximum"
+          ],
+          "description": "Perceptual roughness."
+        },
+        "light_direction_max_rad": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 3.141592653589793,
+          "description": "Largest light direction change, in radians."
+        },
+        "light_temperature_k": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "minimum": {
+              "type": "number",
+              "minimum": 1000,
+              "maximum": 40000
+            },
+            "maximum": {
+              "type": "number",
+              "minimum": 1000,
+              "maximum": 40000
+            }
+          },
+          "required": [
+            "minimum",
+            "maximum"
+          ],
+          "description": "Light color temperature in kelvin."
+        },
+        "light_intensity_scale": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "minimum": {
+              "type": "number",
+              "minimum": 1e-09,
+              "maximum": 1000000.0,
+              "description": "Factor on the authored intensity."
+            },
+            "maximum": {
+              "type": "number",
+              "minimum": 1e-09,
+              "maximum": 1000000.0,
+              "description": "Factor on the authored intensity."
+            }
+          },
+          "required": [
+            "minimum",
+            "maximum"
+          ],
+          "description": "Factor on the authored light intensity."
+        },
+        "camera": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "target_m": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": -1000000.0,
+                "maximum": 1000000.0
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "Point that the camera looks at, in meters, in world axes."
+            },
+            "distance_m": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "minimum": {
+                  "type": "number",
+                  "minimum": 1e-09,
+                  "maximum": 1000000.0,
+                  "description": "Distance in meters."
+                },
+                "maximum": {
+                  "type": "number",
+                  "minimum": 1e-09,
+                  "maximum": 1000000.0,
+                  "description": "Distance in meters."
+                }
+              },
+              "required": [
+                "minimum",
+                "maximum"
+              ],
+              "description": "Camera distance from the target."
+            },
+            "azimuth_rad": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "minimum": {
+                  "type": "number",
+                  "minimum": -6.283185307179586,
+                  "maximum": 6.283185307179586,
+                  "description": "Angle in radians."
+                },
+                "maximum": {
+                  "type": "number",
+                  "minimum": -6.283185307179586,
+                  "maximum": 6.283185307179586,
+                  "description": "Angle in radians."
+                }
+              },
+              "required": [
+                "minimum",
+                "maximum"
+              ],
+              "description": "Angle around +Y, from +Z toward +X."
+            },
+            "elevation_rad": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "minimum": {
+                  "type": "number",
+                  "minimum": -1.57,
+                  "maximum": 1.57,
+                  "description": "Angle in radians."
+                },
+                "maximum": {
+                  "type": "number",
+                  "minimum": -1.57,
+                  "maximum": 1.57,
+                  "description": "Angle in radians."
+                }
+              },
+              "required": [
+                "minimum",
+                "maximum"
+              ],
+              "description": "Angle above the horizontal plane."
+            }
+          },
+          "required": [
+            "target_m",
+            "distance_m",
+            "azimuth_rad",
+            "elevation_rad"
+          ]
+        },
+        "distractors": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "count": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "minimum": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1024,
+                  "description": "Objects per frame."
+                },
+                "maximum": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1024,
+                  "description": "Objects per frame."
+                }
+              },
+              "required": [
+                "minimum",
+                "maximum"
+              ],
+              "description": "Extra objects per frame."
+            },
+            "region_m": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "minimum": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": -1000000.0,
+                    "maximum": 1000000.0
+                  },
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "description": "Corner in meters."
+                },
+                "maximum": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": -1000000.0,
+                    "maximum": 1000000.0
+                  },
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "description": "Corner in meters."
+                }
+              },
+              "required": [
+                "minimum",
+                "maximum"
+              ],
+              "description": "Box that holds every distractor, in meters, in world axes."
+            },
+            "clearance_m": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1000000.0,
+              "description": "Least gap to every labeled object, in meters."
+            },
+            "category_id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 65535,
+              "description": "Category ID and value in the semantic mask; 0 is the background."
+            }
+          },
+          "required": [
+            "count",
+            "region_m",
+            "clearance_m",
+            "category_id"
+          ]
+        }
+      },
+      "required": [
+        "object_offset_m",
+        "object_rotation_max_rad",
+        "base_color_linear",
+        "roughness",
+        "light_direction_max_rad",
+        "light_temperature_k",
+        "light_intensity_scale",
+        "camera",
+        "distractors"
+      ]
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!~)[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1073741824
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "scene",
+    "coordinate_system",
+    "camera",
+    "modalities",
+    "annotations",
+    "minimum_visible_fraction",
+    "categories",
+    "instances",
+    "randomization"
+  ]
+}
