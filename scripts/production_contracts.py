@@ -346,14 +346,15 @@ def safe_path(root, relative, *, must_exist=True):
     return path
 
 
-def read_json(path):
+def read_json(path, label=None):
     path = Path(path)
+    label = str(path) if label is None else label
     if path.stat().st_size > MAX_MANIFEST_BYTES:
-        raise ValueError('manifest exceeds 16 MiB: ' + str(path))
+        raise ValueError('manifest exceeds 16 MiB: ' + label)
     try:
-        return _decode_manifest(path.read_text(encoding='utf-8'), str(path))
+        return _decode_manifest(path.read_text(encoding='utf-8'), label)
     except UnicodeError as exc:
-        raise ValueError('invalid UTF-8 JSON manifest: ' + str(path)) from exc
+        raise ValueError('invalid UTF-8 JSON manifest: ' + label) from exc
 
 
 def _decode_manifest(text, label):
@@ -838,7 +839,7 @@ def load_project_at(root_fd, *, expected_project_sha256=None):
 def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=None, expected_project_sha256=None):
     def read_manifest(target, expected_sha256=None):
         if open_file is None:
-            return read_json(target)
+            return read_json(target, target.relative_to(root).as_posix())
         with open_file(target) as (stream, info):
             if info.st_size > MAX_MANIFEST_BYTES:
                 raise ValueError('manifest exceeds 16 MiB: ' + target)
