@@ -1,4 +1,5 @@
 """Real rigid controls: no authored dynamic trajectories and no fake solver."""
+import ast
 from copy import deepcopy
 from fractions import Fraction
 import hashlib
@@ -131,6 +132,179 @@ class RigidContractTests(unittest.TestCase):
         physics.BlenderBackend('/missing').validate_scene(world)
         world['bodies'][1]['authority']='physics'
         with self.assertRaises(physics.BackendError):physics.BlenderBackend('/missing').validate_scene(world)
+
+
+def worker_trajectory_checks():
+    """Load only the pure trajectory checks; importing the worker needs bpy."""
+    source=(Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text(encoding='utf-8')
+    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','to_local','slab_faces','trajectory_motion',
+           'static_box_crossing','energy_gain','check_trajectories'}
+    body=[node for node in ast.parse(source).body if getattr(node,'name',None) in names or
+          isinstance(node,ast.Assign) and node.targets[0].id in names]
+    namespace={'math':math}
+    exec(compile(ast.Module(body=body,type_ignores=[]),'<real-worker-trajectory-checks>','exec'),namespace)
+    return namespace
+
+
+class TrajectoryCheckTests(unittest.TestCase):
+    """The worker's check on finished samples. The recorded heights come from
+    Blender 4.5.3 runs; every other path here is a check input, not evidence."""
+    # 1 mm sphere dropped 2 m on a 2 mm slab, sampled at 24 fps.
+    TUNNEL_24=[2.,1.98297,1.94891,1.89781,1.82969,1.74453,1.64234,1.52312,1.38687,1.23359,1.06328,.87594,.67156,.45016,.21172,-.04375,-.31625]
+    TUNNEL_240=[2.,1.99063,1.96423,1.9208,1.86034,1.78285,1.68833,1.57677,1.44819,1.30257,1.13992,.96024,.76353,.54979,.31902,.07121,-.19363,-.47549]
+    # .25 m sphere dropped from 2 m at 240 solver steps a second.
+    FALL=[2.,1.99063,1.96423,1.9208,1.86034,1.78285,1.68833,1.57677,1.44819,1.30257,1.13992,.96024,.76353,.54979,.31902]
+    BOUNCE_1=FALL+[.41832,.64936,.86336,1.06034,1.24028,1.40319,1.54907,1.67792,1.78974,1.88452,1.96228,2.023,2.0667,2.09336,2.10299,2.09559]
+    BOUNCE_9=FALL+[.38593,.57069,.73842,.88912,1.02279,1.13943,1.23904,1.32161,1.38716,1.43567,1.46715,1.4816,1.47902,1.45941]
+
+    def setUp(self):
+        self.worker=worker_trajectory_checks()
+
+    def body(self,identifier,mode,shape,translation,*,rotation=(0,0,0,1),mass=1):
+        shape=dict(type='box',size=list(shape)) if isinstance(shape,(tuple,list)) else dict(type='sphere',radius=shape)
+        return dict(id=identifier,mode=mode,transform=dict(translation=list(translation),rotation=list(rotation)),
+            mass=dict(kilograms=mass if mode=='dynamic' else 0),colliders=[dict(shape=shape)])
+
+    def check(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240):
+        """Return the failure and its last valid frame, or None when accepted."""
+        world=dict(bodies=bodies,gravity=list(gravity),forces=list(forces),joints=list(joints),fps=dict(numerator=fps,denominator=1),
+            solver=dict(fixed_step=dict(numerator=1,denominator=step),substeps=1))
+        count=len(next(iter(paths.values())))
+        states=[dict(frame=k,bodies=[dict(id=b['id'],translation=list(paths[b['id']][k]) if b['id'] in paths else b['transform']['translation'],
+            rotation=b['transform']['rotation']) for b in bodies]) for k in range(count)]
+        self.worker['LAST_VALID_FRAME']=count-1
+        try:
+            self.worker['check_trajectories'](world,states)
+        except self.worker['NativeFailure'] as failure:
+            self.assertEqual(failure.code,'PHYSICS_NUMERICAL_INSTABILITY')
+            return str(failure),self.worker['LAST_VALID_FRAME']
+        self.assertEqual(self.worker['LAST_VALID_FRAME'],count-1)
+
+    def drop(self,heights,*,shape=.25,slab=(10,.2,10),x=0,**options):
+        bodies=[self.body('ball','dynamic',shape,(x,heights[0],0)),self.body('floor','static',slab,(0,-slab[1]/2,0))]
+        return self.check(bodies,dict(ball=[(x,y,0) for y in heights]),**options)
+
+    @staticmethod
+    def elastic(height,floor,fps,count,gain=1.):
+        """Exact drop from rest; every bounce reaches gain times the drop."""
+        fall=math.sqrt(2*(height-floor)/9.81);path=[]
+        for k in range(count):
+            t=k/fps
+            if t<=fall:path.append(height-9.81*t*t/2);continue
+            speed=9.81*fall*math.sqrt(gain);t=(t-fall)%(2*speed/9.81)
+            path.append(floor+speed*t-9.81*t*t/2)
+        return path
+
+    def test_recorded_tunneling_through_a_thin_slab_is_refused(self):
+        for heights,last in [(self.TUNNEL_24,14),(self.TUNNEL_240,15)]:
+            message,frame=self.drop(heights,shape=.001,slab=(4,.002,4))
+            self.assertIn('ball passed through static box floor',message)
+            self.assertEqual(frame,last)
+
+    def test_crossing_is_found_in_any_direction_and_over_several_samples(self):
+        tilt=(math.sin(math.radians(20)),0,0,math.cos(math.radians(20)))
+        normal=(0,math.cos(math.radians(40)),math.sin(math.radians(40)))
+        along=lambda values,axis=(0,1,0):[tuple(v*a for a in axis) for v in values]
+        for name,rotation,path in [
+                ('down',(0,0,0,1),along([.9,.6,-.6,-.9])),('up',(0,0,0,1),along([-.9,-.6,.6,.9])),
+                ('sinking',(0,0,0,1),along([.9,.6,.2,0,-.2,-.6])),('tilted',tilt,along([.9,.6,-.6,-.9],normal))]:
+            with self.subTest(name):
+                bodies=[self.body('ball','dynamic',.1,path[0]),self.body('slab','static',(8,.5,8),(0,0,0),rotation=rotation)]
+                self.assertIn('passed through',self.check(bodies,dict(ball=path),gravity=(0,0,0))[0])
+        # Fast along a narrow beam: that speed is no way around its sides.
+        bodies=[self.body('ball','dynamic',.1,(0,1.8,-2)),self.body('beam','static',(.8,.05,40),(0,0,0))]
+        path=[(0,y,z) for y,z in [(1.8,-2),(.6,-1),(-.6,0),(-1.8,1)]]
+        self.assertIn('passed through',self.check(bodies,dict(ball=path),gravity=(0,0,0))[0])
+        # A quarter turn about y takes local z to x; a half turn about x+y swaps them.
+        half=math.sqrt(.5)
+        for rotation,local in [((0,half,0,half),(-3,2,1)),((half,half,0,0),(2,1,-3))]:
+            for value,expected in zip(self.worker['to_local'](rotation,(1,2,3)),local):self.assertAlmostEqual(value,expected)
+        # A force does not excuse a crossing, here sideways through a wall.
+        bodies=[self.body('ball','dynamic',.1,(-1,0,0)),self.body('wall','static',(.1,4,4),(0,0,0))]
+        push=dict(vector=[1,0,0],strength=5)
+        self.assertIn('passed through',self.check(bodies,dict(ball=[(x,0,0) for x in (-1,-.6,-.2,.2,.6)]),forces=[push])[0])
+
+    def test_paths_beside_below_and_around_a_slab_are_accepted(self):
+        fall=[2-9.81*(k/24)**2/2 for k in range(24)]
+        # Starts under the slab, falls past its side, or drops through a gap.
+        self.assertIsNone(self.drop([y-3 for y in fall],slab=(4,.2,4)))
+        self.assertIsNone(self.drop(fall,slab=(4,.2,4),x=2.3))
+        bodies=[self.body('ball','dynamic',.25,(0,2,0)),*(self.body(name,'static',(2,.2,4),(x,-.1,0)) for name,x in [('left',-1.3),('right',1.3)])]
+        self.assertIsNone(self.check(bodies,dict(ball=[(0,y,0) for y in fall])))
+        # Rolls off the edge. At 2 fps the straight line between two samples
+        # cuts through the slab although the ball went around its corner.
+        for fps in (2,4,24):
+            path=[]
+            for k in range(3*fps):
+                t=k/fps-1.2
+                path.append((.8+k/fps,.25,0) if t<=0 else (2+t,.25-9.81*t*t/2,0))
+            with self.subTest(fps=fps):
+                bodies=[self.body('ball','dynamic',.25,path[0]),self.body('table','static',(4,.05,4),(0,-.025,0))]
+                self.assertIsNone(self.check(bodies,dict(ball=path)))
+        bodies=[self.body('ball','dynamic',.25,(1.9,.25,0)),self.body('table','static',(4,.05,4),(0,-.025,0))]
+        around=dict(ball=[(1.9,.25,0),(1.9,.25,0),(2.1,-4,0),(2.3,-14,0)])
+        self.assertIsNotNone(self.worker['slab_faces']((1.9,.275,0),(2.1,-3.975,0),(2,.025,2)))
+        self.assertIsNone(self.check(bodies,around,fps=1))
+        self.assertIsNone(self.check(bodies,dict(ball=around['ball'][:3]),fps=1))
+        # Thrown around the edge and back by a wall: only the neighboring
+        # intervals show how fast it was. Both edges of the table count.
+        for side in (1,-1):
+            path=[(side*x,y,0) for x,y in [(-.7,.3),(.55,.3),(1.8,.3),(1.8,-.35),(.55,-.35)]]
+            self.assertIsNone(self.check(bodies,dict(ball=path),gravity=(0,0,0)))
+        # Authored motion may pass through a static box; it is not solved.
+        lift=self.body('lift','kinematic',(1,.1,1),(0,1,0))
+        self.assertIsNone(self.check([lift,bodies[1]],dict(lift=[(0,y,0) for y in (1,.5,-.5,-1)])))
+
+    def test_a_dip_into_a_thin_slab_is_not_a_crossing(self):
+        # Discrete contact lets a thin plate sink for a step before it is pushed out.
+        self.assertIsNone(self.drop([.05,.0415,.016,-.0015,.0005,.001,.001],shape=(1,.002,1),slab=(4,.01,4)))
+        self.assertIsNone(self.drop([-.005,-.004,-.002,0,.001],shape=.001,slab=(4,.01,4)))
+
+    def test_recorded_bounce_above_the_drop_is_refused_and_lossy_bounce_accepted(self):
+        self.assertAlmostEqual(max(self.BOUNCE_1),2.10299)
+        message,frame=self.drop(self.BOUNCE_1)
+        self.assertIn('ball gained at least 5.9',message)
+        self.assertEqual(frame,15)
+        self.assertIsNone(self.drop(self.BOUNCE_9))
+        self.assertIsNone(self.drop([.25]*25))
+
+    def test_energy_limit_accepts_exact_elastic_bounces_at_every_rate(self):
+        for fps in (1,3,24,60,240):
+            for height in (.3,1.,2.,20.):
+                for gain in (.5,1.):
+                    with self.subTest(fps=fps,height=height,gain=gain):
+                        self.assertIsNone(self.drop(self.elastic(height,.25,fps,4*fps+2,gain),fps=fps))
+        # One solver step of travel is allowed beside the 3 percent.
+        self.assertIsNone(self.drop(self.elastic(2,.25,24,60,1.02),step=2400))
+        self.assertIsNotNone(self.drop(self.elastic(2,.25,24,60,1.05),step=2400))
+        self.assertIsNone(self.drop(self.elastic(2,.25,24,60,1.05),step=60))
+        # A sideways launch at the old height is a gain too: speed counts.
+        heights=self.elastic(2,.25,24,30,.9)
+        path=[(max(0,k-15)*.25,y,0) for k,y in enumerate(heights)]
+        bodies=[self.body('ball','dynamic',.25,path[0]),self.body('floor','static',(40,.2,40),(0,-.1,0))]
+        self.assertIn('gained',self.check(bodies,dict(ball=path))[0])
+
+    def test_energy_check_leaves_driven_and_overlapping_worlds_alone(self):
+        push=dict(vector=[0,1,0],strength=1)
+        self.assertIsNone(self.drop(self.BOUNCE_1,forces=[push]))
+        self.assertIsNone(self.drop(self.BOUNCE_1,joints=[dict(type='hinge',motor_velocity=1)]))
+        self.assertIsNone(self.drop(self.BOUNCE_1,gravity=(0,0,0)))
+        ball=self.body('ball','dynamic',.25,(0,2,0));floor=self.body('floor','kinematic',(10,.2,10),(0,-.1,0))
+        self.assertIsNone(self.check([ball,floor],dict(ball=[(0,y,0) for y in self.BOUNCE_1])))
+        # Authored 5 cm inside the floor: pushed out from the first interval on.
+        self.assertIsNone(self.drop([.2,.215,.226,.234,.24,.244,.247,.249,.25,.25]))
+
+    def test_energy_is_counted_per_group_of_bodies_that_can_touch(self):
+        floor=self.body('floor','static',(40,.2,40),(0,-.1,0));count=len(self.BOUNCE_1)
+        heavy=[max(5-9.81*(k/24)**2/2,.5) for k in range(count)]
+        ball=[(0,y,0) for y in self.BOUNCE_1]
+        bodies=[self.body('ball','dynamic',.25,ball[0]),self.body('crate','dynamic',(1,1,1),(9,5,0),mass=100),floor]
+        # A heavy crate landing far away must not pay for the ball's gain.
+        message,_=self.check(bodies,dict(ball=ball,crate=[(9,y,0) for y in heavy]))
+        self.assertIn('Bodies ball gained',message)
+        # A crate landing on the ball's side can hand it that energy.
+        bodies[1]=self.body('crate','dynamic',(1,1,1),(1,5,0),mass=100)
+        self.assertIsNone(self.check(bodies,dict(ball=ball,crate=[(1,y,0) for y in heavy])))
 
 
 @unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Explicit actual solver gate required')
@@ -340,3 +514,46 @@ class NativeRigidTests(unittest.TestCase):
                     self.assertAlmostEqual(pose['translation'][1],height,delta=.03)
                     self.assertLess(abs(pose['translation'][0]),.03)
                     self.assertLess(abs(pose['translation'][2]),.03)
+
+    def run_worker(self,shape,height,slab,*,restitution=0,substeps=1):
+        """Run the packaged worker on one drop, without the parent's admission.
+
+        The worker must find a tunneled body itself, whatever worlds admission
+        already refuses. Returns heights, or raises as simulate() would.
+        """
+        from physics_backend_example import _box,_sphere
+        adapter=physics.BlenderBackend(os.environ['HATCH_BLENDER'])
+        world,_=build_inputs();ball,floor=world['bodies']
+        ball['colliders'][0]['shape']=dict(type='sphere',radius=shape);ball['transform']['translation']=[0,height,0]
+        ball['mass']['kilograms']=.001 if shape<.01 else 1
+        floor['colliders'][0]['shape']=dict(type='box',size=slab);floor['transform']['translation']=[0,-slab[1]/2,0]
+        world['materials'][0]['restitution']=restitution;world['solver']['substeps']=substeps
+        meshes={name:dict(vertices=mesh[0],triangles=mesh[1]) for name,mesh in [('ball',_sphere(shape)),('floor',_box(slab))]}
+        with tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-') as name:
+            root=Path(name);worker=physics._worker_bytes('blender');(root/'worker.py').write_bytes(worker)
+            (root/'worker-job.json').write_bytes(physics.canonical(dict(protocol=1,mode='simulate',world=world,meshes=meshes,
+                world_sha256=physics.digest(physics.canonical(world)),worker_sha256=physics.digest(worker),fixture=True)))
+            try:
+                physics._run_process(adapter._command(root),root,timeout=60,memory_bytes=2*1024**3,output_bytes=64*1024**2)
+            except physics.BackendError:
+                self.assertFalse((root/'states.json').exists(),'A refused bake must not leave samples to publish.')
+                raise
+            return [self.pose(physics.parse((root/'states.json').read_bytes()),k)['translation'][1] for k in range(49)]
+
+    def test_real_tunneling_and_bounce_gain_are_refused(self):
+        for options,text,last in [(dict(shape=.001,height=2,slab=[4,.002,4]),'passed through static box floor',15),
+                                  (dict(shape=.25,height=2,slab=[10,.2,10],restitution=1),'gained at least',15)]:
+            with self.subTest(text),self.assertRaises(physics.BackendError) as raised:self.run_worker(**options)
+            self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
+            self.assertEqual(raised.exception.report['last_valid_frame'],last)
+            self.assertIn(text,str(raised.exception))
+        # The same drops, solved finely enough or with a lossy material.
+        self.assertAlmostEqual(self.run_worker(.001,2,[4,.002,4],substeps=10)[-1],.001,delta=1e-4)
+        self.assertLess(max(self.run_worker(.25,2,[10,.2,10],restitution=.9)[15:]),2)
+
+    def test_real_bounce_gain_fails_the_complete_simulation(self):
+        world,payloads=build_inputs(frames=49);world['materials'][0]['restitution']=1
+        with self.assertRaises(physics.BackendError) as raised:self.run_world('blender',world,payloads)
+        self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
+        self.assertEqual(raised.exception.report['category'],'numerical-instability')
+        self.assertIn('gained at least',str(raised.exception))

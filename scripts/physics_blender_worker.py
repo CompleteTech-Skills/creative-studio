@@ -20,6 +20,8 @@ from mathutils import Matrix, Quaternion, Vector
 
 PROTOCOL = 1
 LAST_VALID_FRAME = None
+# Energy a gravity-only world may gain, as a share of the energy it released.
+ENERGY_GAIN_LIMIT = .03
 BASIS = Matrix(((1., 0., 0., 0.), (0., 0., -1., 0.),
                 (0., 1., 0., 0.), (0., 0., 0., 1.)))
 
@@ -159,6 +161,183 @@ def samples(scene, bodies, frames):
         result.append(dict(frame=frame, bodies=states))
         LAST_VALID_FRAME=frame
     return result
+
+
+def to_local(rotation, vector):
+    """Rotate a canonical vector by the inverse of an XYZW unit quaternion."""
+    x, y, z, w = rotation
+    a, b, c = vector
+    # t = 2 * (-q.xyz x v); v' = v + w*t + (-q.xyz x t)
+    t = (2*(z*b-y*c), 2*(x*c-z*a), 2*(y*a-x*b))
+    return (a+w*t[0]+z*t[1]-y*t[2], b+w*t[1]+x*t[2]-z*t[0], c+w*t[2]+y*t[0]-x*t[1])
+
+
+def slab_faces(start, end, half):
+    """The (axis, side) by which a segment enters and leaves a centered box.
+
+    None means a miss. A face is None when that end of the segment is inside.
+    """
+    low, high, entry, leave = 0., 1., None, None
+    for axis in range(3):
+        delta = end[axis]-start[axis]
+        if delta == 0.:
+            if abs(start[axis]) >= half[axis]:
+                return None
+            continue
+        side = -1 if delta > 0 else 1
+        first = (side*half[axis]-start[axis])/delta
+        last = (-side*half[axis]-start[axis])/delta
+        if first > low:
+            low, entry = first, (axis, side)
+        if last < high:
+            high, leave = last, (axis, -side)
+    return (entry, leave) if low < high else None
+
+
+def trajectory_motion(world, tracks):
+    """Seconds per output frame and each body's possible travel per interval.
+
+    An interval that hides a bounce has a short chord, but the speed on either
+    side shows in the neighboring chords. Gravity and forces add one term.
+    """
+    dt = world['fps']['denominator']/world['fps']['numerator']
+    travel = {}
+    for body in world['bodies']:
+        track = tracks[body['id']]
+        chords = [math.dist(a, b) for a, b in zip(track, track[1:])]
+        push = math.hypot(*world['gravity'])
+        if body['mode'] == 'dynamic':
+            push += sum(math.hypot(*force['vector'])*abs(force['strength']) for force in world['forces']
+                        )/body['mass']['kilograms']
+        travel[body['id']] = [max(chords[max(0, k-1):k+2])+push*dt*dt for k in range(len(chords))]
+    return dt, travel
+
+
+def static_box_crossing(world, tracks, travel):
+    """First dynamic center that went through a static box to its opposite face.
+
+    Rolling off an edge or falling through a gap can also put two successive
+    samples on opposite sides, so a crossing between two samples counts only
+    when the body could not have gone around the box in that time.
+    """
+    found = None
+    for body in world['bodies']:
+        if body['mode'] != 'dynamic':
+            continue
+        shape = body['colliders'][0]['shape']
+        inner = shape['radius'] if shape['type'] == 'sphere' else min(shape['size'])/2
+        for slab in world['bodies']:
+            box = slab['colliders'][0]['shape']
+            if slab['mode'] != 'static' or box['type'] != 'box':
+                continue
+            half = [value/2 for value in box['size']]
+            origin = slab['transform']['translation']
+            local = [to_local(slab['transform']['rotation'], [a-b for a, b in zip(point, origin)])
+                     for point in tracks[body['id']]]
+            entered = None
+            for k, (start, end) in enumerate(zip(local, local[1:])):
+                if found is not None and k >= found[0]:
+                    break
+                faces = slab_faces(start, end, half)
+                if faces is None:
+                    entered = None
+                    continue
+                direct = faces[0] is not None
+                entered = faces[0] if direct else entered
+                if entered is None or faces[1] is None:
+                    continue
+                axis, side = entered
+                entered = None
+                if faces[1] != (axis, -side):
+                    continue
+                if direct:
+                    around = math.inf
+                    for other in {0, 1, 2}-{axis}:
+                        along = end[3-axis-other]-start[3-axis-other]
+                        for edge in (half[other]+inner, -half[other]-inner):
+                            path = (math.hypot(start[other]-edge, start[axis]) +
+                                    math.hypot(end[other]-edge, end[axis]))
+                            around = min(around, math.hypot(path, along))
+                    if around <= travel[body['id']][k]:
+                        continue
+                found = (k, 'Dynamic body '+body['id']+' passed through static box '+slab['id'])
+                break
+    return found
+
+
+def energy_gain(world, tracks, dt, travel):
+    """First unexplained energy gain in a world that only gravity drives.
+
+    Every body starts at rest, so bodies that never come near another group
+    keep a fixed energy budget. For any path between two samples, the average
+    kinetic plus potential energy per kilogram is at least
+    |chord/dt|^2/2 + mean end potential - (g*dt)^2/24, whatever it hit.
+    """
+    gravity = world['gravity']
+    pull = math.hypot(*gravity)
+    if not pull or world['forces'] or world['joints'] or any(body['mode'] == 'kinematic' for body in world['bodies']):
+        return None
+    bodies = [body for body in world['bodies'] if body['mode'] == 'dynamic']
+    count = len(tracks[bodies[0]['id']])
+    group = {body['id']: body['id'] for body in bodies}
+    shapes = {body['id']: body['colliders'][0]['shape'] for body in bodies}
+    radius = {name: shape['radius'] if shape['type'] == 'sphere' else math.hypot(*shape['size'])/2
+              for name, shape in shapes.items()}
+    for index, left in enumerate(bodies):
+        for right in bodies[index+1:]:
+            a, b = left['id'], right['id']
+            if group[a] != group[b] and any(
+                    math.dist(tracks[a][k], tracks[b][k]) <= radius[a]+radius[b]+travel[a][k]+travel[b][k]
+                    for k in range(count-1)):
+                old, new = group[b], group[a]
+                group = {name: new if value == old else value for name, value in group.items()}
+    solver = world['solver']
+    step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
+    found = None
+    for name in sorted(set(group.values())):
+        members = [body for body in bodies if group[body['id']] == name]
+        mass = sum(body['mass']['kilograms'] for body in members)
+        weights = [(tracks[body['id']], body['mass']['kilograms']/mass) for body in members]
+        # Native poses are single precision; a chord carries two such errors.
+        rounding = 2.**-22*max(1., max(abs(v) for track, _ in weights for point in track for v in point))
+        potential = [-sum(share*sum(g*(a-b) for g, a, b in zip(gravity, track[k], track[0]))
+                          for track, share in weights) for k in range(count)]
+        released = 0.
+        for k in range(count-1):
+            kinetic = sum(share*math.dist(track[k], track[k+1])**2 for track, share in weights)/(2*dt*dt)
+            energy = kinetic+(potential[k]+potential[k+1])/2-(pull*dt)**2/24
+            if k == 0 and (energy > pull*rounding or any(
+                    sum(g*(b-a) for g, a, b in zip(gravity, track[0], track[1])) < -pull*rounding
+                    for track, _ in weights)):
+                # A body at rest cannot start by rising: this group was authored
+                # overlapping and is being pushed apart, so it has no budget.
+                break
+            released = max(released, -potential[k+1], kinetic)
+            speed = math.sqrt(2*released)
+            tolerance = ENERGY_GAIN_LIMIT*released+pull*(speed*step+rounding)+speed*rounding/dt
+            if energy > tolerance:
+                if found is None or k < found[0]:
+                    found = (k, 'Bodies '+', '.join(body['id'] for body in members)+' gained at least '
+                             '%.3g%% energy in a world with gravity only' % (100*energy/released))
+                break
+    return found
+
+
+def check_trajectories(world, states):
+    """Refuse a completed bake whose samples cannot be a rigid-body motion."""
+    global LAST_VALID_FRAME
+    tracks = {body['id']: [] for body in world['bodies']}
+    for sample in states:
+        for pose in sample['bodies']:
+            tracks[pose['id']].append(pose['translation'])
+    dt, travel = trajectory_motion(world, tracks)
+    faults = [fault for fault in (static_box_crossing(world, tracks, travel),
+                                  energy_gain(world, tracks, dt, travel)) if fault is not None]
+    if faults:
+        frame, message = min(faults, key=lambda fault: fault[0])
+        LAST_VALID_FRAME = frame
+        raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY', message[:1024]+' between frames '+str(frame)+
+                            ' and '+str(frame+1)+'; use a smaller solver step, thicker geometry or lower restitution.')
 
 
 def preview(root,scene,bodies, replay_framing=None):
@@ -311,6 +490,7 @@ def create(root, job):
     if outcome != {'FINISHED'} or not cache.is_baked:
         raise ValueError('Native rigid-body point cache bake did not complete.')
     values = samples(scene, world['bodies'], range(scene.frame_end))
+    check_trajectories(world, values)
     (root / 'states.json').write_bytes(canonical(dict(schema_version=1,
         kind='hatch-physics-samples', world_sha256=job['world_sha256'],
         frame_range=world['frame_range'], fps=world['fps'],
