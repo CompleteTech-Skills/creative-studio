@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "kind": "pano360-spec",
+  "id": "panorama",
+  "version": "1.0.0",
+  "camera": {
+    "id": "camera",
+    "version": "1.0.0",
+    "path": "main-camera.json",
+    "sha256": "d598bc983bdf1a1e0fe372cf19a3ebe0b3c5daab717ebc55b0adcefea6e5d547",
+    "kind": "camera3d-camera"
+  },
+  "layout": "equirectangular_2_1",
+  "view_projection": "equirectangular",
+  "view_width_px": 4096,
+  "view_height_px": 2048,
+  "packing": null,
+  "horizon": {
+    "level": true,
+    "tilt_rad": null
+  }
+}

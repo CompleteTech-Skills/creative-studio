@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "kind": "pano360-spec",
+  "id": "vr180",
+  "version": "1.0.0",
+  "camera": {
+    "id": "stereo-rig",
+    "version": "1.0.0",
+    "path": "stereo-rig.json",
+    "sha256": "5977263c097f8abe4850c45e8c51dc5ae3a3c2baaee5ee5cfc368db0084930ab",
+    "kind": "stereo-camera-rig"
+  },
+  "layout": "vr180_sbs",
+  "view_projection": "half_equirectangular",
+  "view_width_px": 2880,
+  "view_height_px": 2880,
+  "packing": null,
+  "horizon": {
+    "level": true,
+    "tilt_rad": null
+  }
+}

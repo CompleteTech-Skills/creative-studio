@@ -123,6 +123,9 @@ already match Blender's camera-local axes, so `blender_camera_transform(W)` is
 roundtrips this exactly. glTF's Y-up basis is identity. These numerical adapters are
 not evidence of a real Blender or browser camera export/render.
 
+[Stereo and 360 panorama contracts](camera3d-stereo-contracts.md) add an eye pair, cubemaps
+and panoramas in these same axes.
+
 ## Timing and editorial boundaries
 
 Evaluated `time` is **shot-local**, not a global editorial frame. Global presentation time in exact million ticks is `shot.start_frame * 1000000 + time.frame * 1000000 + time.subframe_ticks`. Two 24-frame shots starting at 0 and 22 overlap for global frames 22 and 23: global frame 22 maps simultaneously to local frame 22 of the first shot and local frame 0 of the second. At global 24 the first shot is at its labelled terminal boundary while the second is at local 2. A transition renderer combines those states later; it must not emit two events or reinterpret local time as global time.
