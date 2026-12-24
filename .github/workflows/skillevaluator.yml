@@ -1,0 +1,87 @@
+name: SkillEvaluator Tier 1
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+env:
+  # advisory: report a failed or incomplete scan without failing the job.
+  # enforce: fail the job unless Tier 1 passes. Change this once #562 to #566 are
+  # merged, then add "SkillEvaluator Tier 1" to the required checks on main.
+  # A repository variable would not work: fork pull requests cannot read it.
+  TIER1_MODE: advisory
+  # The evaluator compares the folder name with the name in SKILL.md, so mount the
+  # checkout under the documented installation name, not the repository name.
+  SKILL_NAME: hatch-pet
+  # Public image pinned by `skillevaluator ci init` 1.5.0. It needs no API key.
+  IMAGE: ghcr.io/nvidia/skillevaluator-tier1@sha256:5c75c7fbb74be9a5c38648031a15a29c6e7ac8a79234cb8c37edfa1ae580e011
+jobs:
+  tier1:
+    name: SkillEvaluator Tier 1
+    # The scanner ships as a container, so this job needs a runner with Docker.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write # Code Scanning upload from main only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Pull the pinned scanner without credentials
+        run: |
+          mkdir -p "$RUNNER_TEMP/anonymous-docker"
+          docker --config "$RUNNER_TEMP/anonymous-docker" pull --quiet "$IMAGE"
+      - name: Scan the complete skill
+        id: scan
+        run: |
+          reports="$RUNNER_TEMP/skillevaluator"
+          mkdir -p "$reports"
+          skill="/skills/$SKILL_NAME"
+          waivers=()
+          # The evaluator reads reviewed exceptions only when they are passed.
+          if [[ -f pii-waivers.yaml ]]; then
+            waivers=(--pii-waivers "$skill/pii-waivers.yaml")
+          fi
+          status=0
+          docker run --rm --pull=never --user "$(id -u):$(id -g)" \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,noexec,size=1g \
+            --tmpfs /audit-tmp:rw,nosuid,noexec,mode=1777,size=1g \
+            --env HOME=/tmp --env TMPDIR=/audit-tmp --env PYTHONSAFEPATH=1 --env NO_COLOR=1 \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=$skill,readonly" \
+            --mount "type=bind,src=$reports,dst=/reports" \
+            --workdir "$skill" --entrypoint skillevaluator "$IMAGE" \
+            validate . --type skill --profile default --tiers 1 -c --no-llm \
+            -r json,markdown,sarif -o /reports --min-score 80 "${waivers[@]}" \
+            > "$reports/console.log" 2>&1 || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+      - name: Retain the JSON, Markdown and SARIF reports
+        if: ${{ !cancelled() && steps.scan.outputs.status != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: skillevaluator-tier1-${{ github.sha }}
+          path: ${{ runner.temp }}/skillevaluator/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Check the evidence and apply the verdict
+        id: gate
+        env:
+          SCAN_STATUS: ${{ steps.scan.outputs.status }}
+        run: python3 -I .github/scripts/skillevaluator_gate.py "$RUNNER_TEMP/skillevaluator" "$SCAN_STATUS" "$TIER1_MODE"
+      # Pull requests keep SARIF in the artifact. Uploading it there would open a review
+      # conversation per finding, and main requires every conversation to be resolved.
+      - name: Publish complete results from main to Code Scanning
+        if: ${{ !cancelled() && steps.gate.outputs.sarif != '' && github.ref == 'refs/heads/main' }}
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: ${{ steps.gate.outputs.sarif }}
+          category: skillevaluator-tier1
