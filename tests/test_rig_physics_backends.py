@@ -226,12 +226,54 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                     release.set();thread.join(5)
                     backend.cleanup(prepared)
 
+    @staticmethod
+    def living(pid):
+        # A process reaped before the open raises FileNotFoundError; one reaped
+        # between the open and the read raises ProcessLookupError. Z and X are
+        # an exited process waiting for, or in the middle of, that reaping.
+        try:value=Path('/proc',str(pid),'status').read_text()
+        except (FileNotFoundError,ProcessLookupError):return False
+        return not any(line.startswith(('State:\tZ','State:\tX')) for line in value.splitlines())
+
+    @classmethod
+    def kill_survivor(cls,pid):
+        if cls.living(pid):
+            try:os.kill(pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+
+    @unittest.skipUnless(Path('/proc/self/status').is_file(),'Requires Linux procfs.')
+    def test_process_exit_during_status_check_is_not_a_survivor(self):
+        # Real children are killed and reaped at the exact point where each
+        # race was lost, so the kernel raises the errors, not a mock.
+        original=Path.read_text
+        def start():
+            process=subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(30)'])
+            self.addCleanup(process.wait);self.addCleanup(process.kill)
+            return process
+        def between_open_and_read(path,*args,**kwargs):
+            with path.open() as stream:
+                process.kill();process.wait()
+                with self.assertRaises(ProcessLookupError) as raised:stream.read()
+                raise raised.exception
+        def after_read(path,*args,**kwargs):
+            value=original(path,*args,**kwargs)
+            process.kill();process.wait()
+            return value
+        process=start()
+        with patch.object(Path,'read_text',between_open_and_read):self.assertFalse(self.living(process.pid))
+        self.assertFalse(self.living(process.pid))
+        process=start()
+        with patch.object(Path,'read_text',after_read):self.kill_survivor(process.pid)
+        # A child that really survives is still reported, and still killed.
+        process=start()
+        self.assertTrue(self.living(process.pid))
+        self.kill_survivor(process.pid)
+        self.assertEqual(process.wait(5),-signal.SIGKILL)
+        for state,expected in (('S (sleeping)',True),('T (stopped)',True),('Z (zombie)',False),('X (dead)',False)):
+            with self.subTest(state=state),patch.object(Path,'read_text',return_value='Name:\tpython\nState:\t'+state+'\n'):
+                self.assertIs(self.living(1),expected)
+
     def test_owned_descendant_is_killed_even_when_leader_exits_on_term(self):
-        def living(pid):
-            try:
-                value=Path('/proc',str(pid),'status').read_text()
-                return not any(line.startswith('State:') and '\tZ' in line for line in value.splitlines())
-            except FileNotFoundError:return False
         for mode in ('timeout','cancel'):
             folder=self.root/mode;folder.mkdir()
             child='import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);open("child.pid","w").write(str(os.getpid()));time.sleep(30)'
@@ -246,12 +288,12 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                 pid=int((folder/'child.pid').read_text())
                 try:
                     deadline=time.monotonic()+1
-                    while living(pid) and time.monotonic()<deadline:time.sleep(.025)
-                    self.assertFalse(living(pid),'Owned descendant survived after its leader exited on TERM.')
+                    while self.living(pid) and time.monotonic()<deadline:time.sleep(.025)
+                    self.assertFalse(self.living(pid),'Owned descendant survived after its leader exited on TERM.')
                 finally:
                     # If regression control fails, terminate only this test's
                     # recorded child, never an unrelated PID or desktop service.
-                    if living(pid):os.kill(pid,signal.SIGKILL)
+                    self.kill_survivor(pid)
             finally:
                 if timer:timer.cancel()
 
