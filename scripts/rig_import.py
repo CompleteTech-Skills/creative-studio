@@ -305,12 +305,16 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
 def _compressed_model(document, codecs, *, scale, blender, closure_only) -> ImportedModel:
     """Decode with an authorized tool, keeping the original bytes as the identity."""
     from rig_gltf_compression import admit_geometry, decode_compressed
-    admit_geometry(document, codecs)
-    _images(document)  # Bound textures and resolve every local dependency before a tool reads them.
+
+    def admit(source):
+        admit_geometry(source, codecs)
+        _images(source)  # Bound textures and resolve every local dependency before a tool reads them.
+
+    admit(document)
     if closure_only:return ImportedModel(None, document.dependencies)
     require(document.source_reader is None, 'RIG_SOURCE_READER', 'Compressed glTF must be decoded from a frozen source closure.')
-    imported, decoded = decode_compressed(document, codecs, blender=blender,
-        load=lambda output: _gltf_model(output, scale=scale, limits=document.limits))
+    imported, decoded = decode_compressed(document, codecs, admit=admit, blender=blender,
+        load=lambda output: _gltf_model(output, scale=scale, limits=document.limits, codecs=frozenset()))
     imported.source_files = document.dependencies
     imported.report.update(import_format=document.path.suffix.lower(), source_sha256=document.source_sha256, decoded=decoded)
     for clip in imported.clips.values():clip['provenance']['input_hashes']['source'] = document.source_sha256
@@ -318,10 +322,11 @@ def _compressed_model(document, codecs, *, scale, blender, closure_only) -> Impo
 
 
 def _gltf_model(path, *, scale=1., limits=None, blender=None, source_reader=None, _animation_targets=None,
-                _closure_only=False) -> ImportedModel:
+                _closure_only=False, codecs=COMPRESSION_CODECS) -> ImportedModel:
+    """``codecs`` is empty for decoder output, which must never start a decoder again."""
     from rig_gltf_compression import dequantize, required_codecs
-    document = read_gltf(path, limits, source_reader=source_reader, codecs=COMPRESSION_CODECS)
-    codecs = required_codecs(document)
+    document = read_gltf(path, limits, source_reader=source_reader, codecs=codecs)
+    codecs = codecs and required_codecs(document)
     if codecs:
         return _compressed_model(document, codecs, scale=scale, blender=blender, closure_only=_closure_only)
     dequantize(document)

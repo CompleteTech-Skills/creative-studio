@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -161,16 +162,15 @@ class QuantizationTests(CompressionCase):
 
 
 class CompressedTests(CompressionCase):
-    def decoder(self, *, exit_code=0, touch_source=False):
-        """Authorize a recording stand-in that writes the known decoded grid."""
+    def decoder(self, *steps, exit_code=0):
+        """Authorize a recording stand-in that runs ``steps``, then writes the known decoded grid."""
         builder = GltfBuilder()
         scene(builder, dict(attributes=dict(POSITION=builder.accessor(POINTS, 'VEC3', bounds=True)),
                             indices=builder.accessor(TRIANGLES, 'SCALAR', 5123)))
         plain = self.write(builder, 'plain.glb');log = self.root/'decoder.log';tool = self.root/'gltf-transform'
         tool.write_text('\n'.join(['#!'+sys.executable, 'import shutil, sys',
             f'open({str(log)!r}, "a").write(repr(sys.argv[1:]) + "\\n")',
-            'open(sys.argv[2], "ab").write(b"x")' if touch_source else '',
-            f'shutil.copy({str(plain)!r}, sys.argv[3])' if not exit_code else 'sys.stderr.write("cannot decode")',
+            *steps, f'shutil.copy({str(plain)!r}, sys.argv[3])' if not exit_code else 'sys.stderr.write("cannot decode")',
             f'sys.exit({exit_code})']))
         tool.chmod(0o755);os.environ['HATCH_GLTF_TRANSFORM'] = str(tool)
         return log
@@ -195,18 +195,76 @@ class CompressedTests(CompressionCase):
             report = snapshot.model.report
             self.assertEqual((report['source_sha256'], report['import_format']), (sha256(path), '.glb'))
             self.assertEqual(report['decoded'], dict(tool='glTF Transform', extensions=[DRACO], decoded_sha256=sha256(self.root/'plain.glb')))
-            # One start, on the private snapshot rather than the caller's file.
-            calls = log.read_text().splitlines();self.assertEqual(len(calls), 1)
-            self.assertIn(repr(str(snapshot.root/'packed.glb')), calls[0])
+            self.assertEqual(len(log.read_text().splitlines()), 1)
         self.assertEqual(path.read_bytes(), original)
 
     @unittest.skipIf(os.name == 'nt', 'The stand-in decoder is a POSIX script.')
     def test_decoder_failures_are_typed(self):
         path = self.write(draco());self.decoder(exit_code=3)
         self.assertIn('cannot decode', self.fails('RIG_GLTF_DECODER_FAILED', load_character_model, path)['observed'])
-        self.decoder(touch_source=True);self.fails('RIG_SOURCE_CHANGED', load_character_model, path)
+        self.decoder()
+        copy = shutil.copyfile
+        with patch('rig_gltf_compression.shutil.copyfile', side_effect=lambda source, target: (
+                copy(source, target), target.write_bytes(target.read_bytes().replace(b'POSITION', b'POSITIOM')))):
+            self.fails('RIG_SOURCE_CHANGED', load_character_model, path)
         os.environ['HATCH_GLTF_TRANSFORM'] = str(self.root/'absent')
         self.fails('RIG_GLTF_DECODER_MISSING', load_character_model, self.write(draco()))
+
+    @unittest.skipIf(os.name == 'nt', 'The stand-in decoder is a POSIX script.')
+    def test_decoder_sees_only_a_private_copy_under_a_generated_name(self):
+        path = self.write(draco(), 'chair&calc&.gltf');value = json.loads(path.read_text())
+        data = base64.b64decode(value['buffers'][0]['uri'].split(',', 1)[1])
+        value['buffers'][0]['uri'] = 'source.gltf';(self.root/'source.gltf').write_bytes(data)
+        path.write_text(json.dumps(value));original = path.read_bytes()
+        # The tool damages everything beside its input; the caller's files must not notice.
+        log = self.decoder('import pathlib', 'root = pathlib.Path(sys.argv[2]).parent',
+                           'assert sorted(p.name for p in root.iterdir()) == ["_source.gltf", "source.gltf"]',
+                           '[p.write_bytes(b"x") for p in root.iterdir()]')
+        for load in (load_character_model, import_mesh):
+            loaded = load(path)
+            model = loaded if load is load_character_model else loaded.model
+            self.assertEqual(len(model.geometry.meshes[0].triangles), len(TRIANGLES))
+            self.assertEqual([item.name for item in model.source_files], ['chair&calc&.gltf', 'source.gltf'])
+            self.assertEqual(model.report['source_sha256'], sha256(path))
+            if load is import_mesh:loaded.close()
+        self.assertEqual((path.read_bytes(), (self.root/'source.gltf').read_bytes()), (original, data))
+        self.assertNotIn('&', log.read_text());self.assertNotIn(str(self.root), log.read_text())
+
+    @unittest.skipIf(os.name == 'nt', 'The stand-in decoder is a POSIX script.')
+    def test_a_dependency_changed_after_admission_is_checked_again(self):
+        path = self.write(draco(), 'model.gltf');value = json.loads(path.read_text())
+        data = base64.b64decode(value['buffers'][0]['uri'].split(',', 1)[1]);faces = data.index(b'\x08', 11)
+        value['buffers'][0]['uri'] = 'model.bin';path.write_text(json.dumps(value));(self.root/'model.bin').write_bytes(data)
+        log = self.decoder();copy = shutil.copyfile
+        def swap(source, target):
+            copy(source, target)
+            if target.name == 'model.bin':target.write_bytes(data[:faces]+b'\xff\xff\xff\x7f'+data[faces+4:])
+        with patch('rig_gltf_compression.shutil.copyfile', side_effect=swap):
+            self.fails('RIG_GLTF_DRACO', load_character_model, path)
+        self.assertFalse(log.exists())
+
+    @unittest.skipIf(os.name == 'nt', 'The stand-in decoder is a POSIX script.')
+    def test_output_that_is_still_compressed_fails_after_one_start(self):
+        for required in (True, False):
+            with self.subTest(required=required):
+                builder = draco()
+                if not required:del builder.json['extensionsRequired']
+                path = self.write(builder);log = self.decoder('shutil.copy(sys.argv[2], sys.argv[3])', 'sys.exit(0)')
+                self.fails('RIG_GLTF_EXTENSION', load_character_model, path)
+                self.assertEqual(len(log.read_text().splitlines()), 1);log.unlink()
+
+    @unittest.skipUnless(sys.platform == 'linux' and Path('/usr/bin/prlimit').is_file(), 'Needs Linux prlimit.')
+    def test_decoder_memory_is_capped(self):
+        path = self.write(draco());self.decoder('data = bytearray(3*1024**3)')
+        self.assertIn('MemoryError', self.fails('RIG_GLTF_DECODER_FAILED', load_character_model, path)['observed'])
+
+    def test_blender_only_expansion_is_refused_before_it_starts(self):
+        instanced = draco();instanced.json['nodes'][0]['extensions'] = {'EXT_mesh_gpu_instancing': dict(attributes={})}
+        long = draco();times = long.accessor([0, DEFAULT_LIMITS['duration']+1], 'SCALAR')
+        long.json['animations'] = [dict(channels=[], samplers=[dict(input=times, output=times)])]
+        with patch('subprocess.run', side_effect=AssertionError('Blender started before admission')):
+            self.fails('RIG_GLTF_EXTENSION', load_character_model, self.write(instanced), blender=sys.executable)
+            self.fails('RIG_LIMIT_DURATION', load_character_model, self.write(long), blender=sys.executable)
 
     def test_limits_and_lying_streams_stop_before_a_decoder_starts(self):
         os.environ['HATCH_GLTF_TRANSFORM'] = sys.executable
@@ -227,6 +285,15 @@ class CompressedTests(CompressionCase):
         morphs = draco(vertices=DEFAULT_LIMITS['vertices'])
         morphs.json['meshes'][0]['primitives'][0]['targets'] = [dict(POSITION=1)]*DEFAULT_LIMITS['morphs']
         cases += [('RIG_LIMIT_MEMORY', morphs, None), ('RIG_LIMIT_MEMORY', draco(), dict(memory_bytes=600))]
+        # Decoders also expand optional meshopt views and accessors that nothing uses.
+        optional = draco();optional.json['extensionsUsed'].append(MESHOPT)
+        for length, code in ((16, 'RIG_GLTF_MESHOPT'), (2**32, 'RIG_LIMIT_MEMORY')):
+            view = deepcopy(optional);view.json['bufferViews'].append(dict(buffer=0, byteLength=length, extensions={MESHOPT: dict(
+                buffer=0, byteLength=16, byteStride=256, count=2**24, mode='ATTRIBUTES')}))
+            cases.append((code, view, None))
+        for count, code in ((2**28, 'RIG_GLTF_COUNT'), (DEFAULT_LIMITS['keyframes']*128, 'RIG_LIMIT_MEMORY')):
+            spare = draco();spare.json['accessors'].append(dict(componentType=5126, count=count, type='MAT4'))
+            cases.append((code, spare, None))
         with patch('subprocess.run', side_effect=AssertionError('decoder started before admission')):
             for index, (code, builder, limits) in enumerate(cases):
                 with self.subTest(case=index):
