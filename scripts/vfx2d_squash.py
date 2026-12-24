@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Squash and stretch a transparent RGBA sprite without changing its area.
+
+A squash factor of 0.8 makes the drawing 0.8 times as tall and 1 / 0.8 = 1.25 times
+as wide around a pivot, by default the ground under its feet. An optional lattice of
+control points bends the drawing first, along Catmull-Rom curves that pass through
+every point.
+
+Coordinates are pixels, X right and Y down; pixel (x, y) covers x to x + 1 and y to
+y + 1. Only Pillow and the standard library are needed.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+
+from PIL import Image, ImageDraw, __version__ as PILLOW_VERSION
+
+from asset_contracts import MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS
+
+MIN_FACTOR, MAX_FACTOR = .25, 4.
+MAX_SHEAR = 2.
+MAX_PADDING = 1024
+MAX_LATTICE = 16                # control points per side
+MAX_OFFSET = 10_000.            # pixels a control point may move
+MAX_LATTICE_BYTES = 65_536
+ALPHA_THRESHOLD = 16            # fainter rows do not count as the feet
+AREA_TOLERANCE = .02
+_PATCH, _BENT_PATCH = 256, 8    # largest piece drawn with one flat mapping, straight and bent
+
+
+def _number(value, low, high, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ValueError(f'{label} must be a number from {low:g} to {high:g}')
+    return float(value)
+
+
+def _offsets(lattice):
+    """Check a lattice: rows from top to bottom, each a list of [dx, dy] from left to right."""
+    sides = range(2, MAX_LATTICE + 1)
+    if (not isinstance(lattice, (list, tuple)) or len(lattice) not in sides
+            or any(not isinstance(row, (list, tuple)) or len(row) not in sides for row in lattice)
+            or len({len(row) for row in lattice}) != 1):
+        raise ValueError(f'a lattice is 2 to {MAX_LATTICE} rows of 2 to {MAX_LATTICE} points, all rows the same length')
+    if any(not isinstance(point, (list, tuple)) or len(point) != 2 for row in lattice for point in row):
+        raise ValueError('each lattice point is a pair: pixels to the right, pixels down')
+    return [[tuple(_number(value, -MAX_OFFSET, MAX_OFFSET, 'a lattice offset') for value in point) for point in row]
+            for row in lattice]
+
+
+def _spline(count, position):
+    """Weight of each of count evenly spaced points at position 0 to 1 on the curve through them."""
+    place = position * (count - 1)
+    first = min(int(place), count - 2)
+    t = place - first
+    weights = [0.] * count
+    for index, weight in enumerate(((-t + 2 * t ** 2 - t ** 3) / 2, (2 - 5 * t ** 2 + 3 * t ** 3) / 2,
+                                    (t + 4 * t ** 2 - 3 * t ** 3) / 2, (t ** 3 - t ** 2) / 2), first - 1):
+        # The curve needs one point beyond each end; continue the last two in a straight line.
+        if index < 0:
+            weights[0] += 2 * weight
+            weights[1] -= weight
+        elif index == count:
+            weights[-1] += 2 * weight
+            weights[-2] -= weight
+        else:
+            weights[index] += weight
+    return weights
+
+
+def _lines(low, high, step):
+    return [*range(low, high, step), high]
+
+
+def _bend(xs, ys, offsets):
+    """Move every crossing of the grid lines xs and ys by the lattice, which spans the whole grid."""
+    across = [_spline(len(offsets[0]), (x - xs[0]) / (xs[-1] - xs[0])) for x in xs]
+    down = [_spline(len(offsets), (y - ys[0]) / (ys[-1] - ys[0])) for y in ys]
+    grid = []
+    for y, rows in zip(ys, down):
+        line = [[math.fsum(weight * row[column][axis] for weight, row in zip(rows, offsets)) for axis in (0, 1)]
+                for column in range(len(offsets[0]))]
+        grid.append([tuple(at + math.fsum(weight * point[axis] for weight, point in zip(columns, line))
+                           for axis, at in ((0, x), (1, y))) for x, columns in zip(xs, across)])
+    return grid
+
+
+def _triangles(grid, row, column):
+    """The two halves of a grid cell: (corner, end along X, end along Y, direction)."""
+    top, bottom = grid[row], grid[row + 1]
+    return ((top[column], top[column + 1], bottom[column], 1), (bottom[column + 1], bottom[column], top[column + 1], -1))
+
+
+def _cross(corner, right, below):
+    """Twice the area of a triangle; negative once it is turned over."""
+    return ((right[0] - corner[0]) * (below[1] - corner[1]) - (right[1] - corner[1]) * (below[0] - corner[0]))
+
+
+def _draw(source, box, xs, ys, grid, inked, extent, detail):
+    """Draw every inked cell at its new place, detail samples per pixel along each axis."""
+    left, top, right, bottom = extent
+    canvas = Image.new('RGBa', ((right - left) * detail, (bottom - top) * detail))
+    for row, column in inked:
+        width, height = xs[column + 1] - xs[column], ys[row + 1] - ys[row]
+        for corner, along, below, way in _triangles(grid, row, column):
+            points = [((x - left) * detail, (y - top) * detail) for x, y in (corner, along, below)]
+            start = [math.floor(min(point[i] for point in points)) - 2 for i in (0, 1)]
+            size = tuple(math.ceil(max(point[i] for point in points)) + 2 - start[i] for i in (0, 1))
+            (x, y), (ax, ay), (bx, by) = [(u - start[0], v - start[1]) for u, v in points]
+            ax, ay, bx, by, twice = ax - x, ay - y, bx - x, by - y, _cross(*points)
+            u = way * by * width / twice, -way * bx * width / twice
+            v = -way * ay * height / twice, way * ax * height / twice
+            home = (xs[column + (way < 0)] - box[0], ys[row + (way < 0)] - box[1])
+            piece = source.transform(size, Image.Transform.AFFINE,
+                                     (*u, home[0] - u[0] * x - u[1] * y, *v, home[1] - v[0] * x - v[1] * y),
+                                     Image.Resampling.NEAREST)
+            # Neighbors agree along their border, and outside the drawing a piece is clear. So each may
+            # cover one more sample all round, which leaves no gap where Pillow rounds an outline inward.
+            mask, corners = Image.new('1', size), [(x - .5, y - .5), (x + ax - .5, y + ay - .5), (x + bx - .5, y + by - .5)]
+            pen = ImageDraw.Draw(mask)
+            pen.polygon(corners, fill=1)
+            pen.line([*corners, corners[0]], fill=1, width=3)
+            canvas.paste(piece, tuple(start), mask)
+    return (canvas.reduce(detail) if detail > 1 else canvas).convert('RGBA')
+
+
+def _baseline(alpha):
+    """The lower edge of the lowest row that is more than a faint trace."""
+    box = alpha.point([0] * ALPHA_THRESHOLD + [255] * (256 - ALPHA_THRESHOLD)).getbbox()
+    return box and box[3]
+
+
+def squash(image, squash_factor=1., *, shear_x=0., pivot_xy=None, lattice=None, padding=0):
+    """Return (RGBA image, summary).
+
+    squash_factor scales the height, and its inverse the width. shear_x moves a point
+    to the right by that many pixels for each pixel it ends up above the pivot.
+    lattice holds the offset of each control point; the points are spread evenly over
+    the bounds of the drawing. padding adds clear pixels on every side of the canvas.
+    """
+    factor = _number(squash_factor, MIN_FACTOR, MAX_FACTOR, 'squash_factor')
+    shear = _number(shear_x, -MAX_SHEAR, MAX_SHEAR, 'shear_x')
+    if type(padding) is not int or not 0 <= padding <= MAX_PADDING:
+        raise ValueError(f'padding must be an integer from 0 to {MAX_PADDING}')
+    offsets = None if lattice is None else _offsets(lattice)
+    if (image.width + 2 * padding) * (image.height + 2 * padding) > MAX_SOURCE_PIXELS:
+        raise ValueError(f'canvas exceeds {MAX_SOURCE_PIXELS} pixels')
+    image = image.convert('RGBA')
+    alpha = image.getchannel('A')
+    box, ground = alpha.getbbox(), _baseline(alpha)
+    if ground is None:
+        raise ValueError(f'nothing to squash: no pixel reaches alpha {ALPHA_THRESHOLD}')
+    if pivot_xy is None:
+        # Averaging the rows leaves the drawing's weight in each column.
+        weights = [sum(alpha.crop((x, 0, x + 1, image.height)).tobytes()) for x in range(box[0], box[2])]
+        pivot = math.fsum((x + .5) * weight for x, weight in enumerate(weights, box[0])) / sum(weights), float(ground)
+    elif not isinstance(pivot_xy, (list, tuple)) or len(pivot_xy) != 2:
+        raise ValueError('pivot_xy must be an X and a Y')
+    else:
+        pivot = tuple(_number(value, 0, side, f'pivot {axis}') for value, side, axis in zip(pivot_xy, image.size, 'XY'))
+
+    step = _PATCH
+    if offsets:
+        spans = (box[2] - box[0]) / (len(offsets[0]) - 1), (box[3] - box[1]) / (len(offsets) - 1)
+        step = max(1, min(_BENT_PATCH, int(min(spans) / 4)))
+    xs, ys = _lines(box[0], box[2], step), _lines(box[1], box[3], step)
+    grid = _bend(xs, ys, offsets) if offsets else [[(x, y) for x in xs] for y in ys]
+    inked, bent_area = [], []
+    for row in range(len(ys) - 1):
+        for column in range(len(xs) - 1):
+            cell = (xs[column], ys[row], xs[column + 1], ys[row + 1])
+            size = (cell[2] - cell[0]) * (cell[3] - cell[1])
+            halves = [_cross(*half[:3]) for half in _triangles(grid, row, column)]
+            if min(halves) < .01 * size:
+                raise ValueError('the lattice folds the drawing over or flattens it; move its points less')
+            ink = sum(alpha.crop(cell).tobytes())
+            if ink:
+                inked.append((row, column))
+                bent_area.append(ink * sum(halves) / (2 * size))
+    # Bending changes the area; the width takes that back, so the height and the feet stay put.
+    area = sum(alpha.tobytes())
+    wide = area / math.fsum(bent_area) / factor if offsets else 1 / factor
+    grid = [[(pivot[0] + (x - pivot[0]) * wide - shear * factor * (y - pivot[1]), pivot[1] + (y - pivot[1]) * factor)
+             for x, y in line] for line in grid]
+
+    corners = [grid[row + down][column + right] for row, column in inked for down in (0, 1) for right in (0, 1)]
+    extent = [pick(corner[i] for corner in corners) for pick in (min, max) for i in (0, 1)]
+    extent = [math.floor(side) - 1 for side in extent[:2]] + [math.ceil(side) + 1 for side in extent[2:]]
+    pixels = (extent[2] - extent[0]) * (extent[3] - extent[1])
+    if pixels > MAX_SOURCE_PIXELS:
+        raise ValueError(f'the result would cover more than {MAX_SOURCE_PIXELS} pixels')
+    hard = not any(alpha.histogram()[1:255])
+    drawn = _draw(image.crop(box).convert('RGBa'), box, xs, ys, grid, inked, extent,
+                  1 if hard else 8 if pixels <= MAX_SOURCE_PIXELS // 4 else 4)
+    inside = drawn.getbbox()
+    if inside is None:
+        raise ValueError('nothing is left of the drawing; its lines are too thin for this change')
+    left, top = extent[:2]
+    reach = max(-left - inside[0], -top - inside[1], left + inside[2] - image.width, top + inside[3] - image.height)
+    if reach > padding:
+        raise ValueError(f'the result would be cut off at the edge of the canvas; it needs a padding of {reach}')
+    result = Image.new('RGBA', (image.width + 2 * padding, image.height + 2 * padding))
+    result.paste(drawn, (left + padding, top + padding))
+    after, new_ground = sum(result.getchannel('A').tobytes()), _baseline(result.getchannel('A'))
+    lowest = None if new_ground is None else new_ground - padding
+    warnings = []
+    if abs(after / area - 1) > AREA_TOLERANCE:
+        warnings.append(f'the area changed by {100 * (after / area - 1):+.1f}%: small or thin shapes round to whole pixels, '
+                        'and a strongly bent drawing can cover itself')
+    if pivot_xy is None and lowest != ground:
+        warnings.append('the lowest row of the drawing moved: the lattice moves it, or it is too thin for this change')
+    return result, {
+        'squash_factor': factor, 'width_factor': wide, 'shear_x': shear, 'pivot_xy': list(pivot), 'lattice': lattice,
+        'padding': padding, 'edges': 'hard' if hard else 'antialiased',
+        'area_px': [round(area / 255, 3), round(after / 255, 3)],
+        'baseline_y': [ground, lowest], 'warnings': warnings}
+
+
+def _read(path, limit, label):
+    path = Path(path)
+    if not path.is_file():    # a pipe or device has no size to check
+        raise ValueError(f'{path.name}: not a regular file')
+    with path.open('rb') as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f'{path.name}: {label} exceeds {limit} bytes')
+    return data
+
+
+def _load(path):
+    data, name = _read(path, MAX_SOURCE_BYTES, 'file'), Path(path).name
+    try:
+        with Image.open(io.BytesIO(data), formats=('PNG', 'WEBP')) as opened:
+            if getattr(opened, 'n_frames', 1) != 1:
+                raise ValueError('animated files are not single drawings')
+            if opened.width * opened.height > MAX_SOURCE_PIXELS:
+                raise ValueError(f'drawing exceeds {MAX_SOURCE_PIXELS} pixels')
+            if opened.mode.startswith('I'):
+                raise ValueError('16-bit grayscale is not supported; save the drawing as 8-bit RGBA')
+            image = opened.convert('RGBA')
+    except Image.UnidentifiedImageError:
+        raise ValueError(f'{name}: not a readable PNG or WebP drawing') from None
+    except (ValueError, OSError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
+        raise ValueError(f'{name}: {exc}') from exc
+    return image, hashlib.sha256(data).hexdigest()
+
+
+def load_lattice(path):
+    """Read {"schema_version": 1, "offsets": [...]} and return the offsets, which squash() checks."""
+    data, name = _read(path, MAX_LATTICE_BYTES, 'lattice'), Path(path).name
+    try:
+        value = json.loads(data)
+    except (ValueError, RecursionError):
+        raise ValueError(f'{name}: not readable JSON') from None
+    if not isinstance(value, dict) or set(value) != {'schema_version', 'offsets'}:
+        raise ValueError(f'{name}: a lattice file holds schema_version and offsets, nothing else')
+    if type(value['schema_version']) is not int or value['schema_version'] != 1:
+        raise ValueError(f'{name}: schema_version must be 1')
+    return value['offsets']
+
+
+def write_squash(source, destination, squash_factor=1., **options):
+    """Write sprite.png and squash.json into a new folder, or nothing, and return the record."""
+    from atomic_publish import _rename_no_replace
+    destination = Path(destination)
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f'output already exists: {destination.name}; choose a new folder')
+    image, source_hash = _load(source)
+    result, summary = squash(image, squash_factor, **options)
+    encoded = io.BytesIO()
+    result.save(encoded, format='PNG')
+    record = {'schema_version': 1, 'kind': 'vfx2d-squash', 'source_sha256': source_hash, **summary,
+              'pillow': PILLOW_VERSION,
+              'image': {'path': 'sprite.png', 'size': list(result.size),
+                        'sha256': hashlib.sha256(encoded.getvalue()).hexdigest(),
+                        'pixels_sha256': hashlib.sha256(result.tobytes()).hexdigest()}}
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    holder = Path(tempfile.mkdtemp(prefix='.vfx2d-', dir=destination.parent))
+    try:
+        stage = holder / 'payload'
+        stage.mkdir()
+        (stage / 'sprite.png').write_bytes(encoded.getvalue())
+        (stage / 'squash.json').write_bytes((json.dumps(record, indent=2) + '\n').encode('utf-8'))
+        _rename_no_replace(stage, destination)
+    finally:
+        shutil.rmtree(holder, ignore_errors=True)
+    return record
+
+
+def _pivot(text):
+    match = re.fullmatch(r'([0-9]{1,5}(?:\.[0-9]{1,9})?),([0-9]{1,5}(?:\.[0-9]{1,9})?)', text)
+    if not match:
+        raise argparse.ArgumentTypeError('write the pivot as X,Y in pixels, for example 96,203')
+    return float(match[1]), float(match[2])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Squash or stretch a transparent sprite without changing its area.')
+    parser.add_argument('--input', required=True, help='transparent PNG or WebP drawing; it is never changed')
+    parser.add_argument('--output', required=True, help='new folder for sprite.png and squash.json')
+    parser.add_argument('--squash-factor', type=float, default=1., metavar='F',
+                        help='new height as a share of the old, 0.25 to 4; the width becomes 1/F (default: 1)')
+    parser.add_argument('--shear-x', type=float, default=0., metavar='S',
+                        help='pixels to the right per pixel above the pivot, -2 to 2 (default: 0)')
+    parser.add_argument('--pivot', type=_pivot, metavar='X,Y',
+                        help='point that stays put (default: under the middle of the drawing, at its lowest row)')
+    parser.add_argument('--lattice', metavar='FILE', help='JSON file with control point offsets that bend the drawing first')
+    parser.add_argument('--padding', type=int, default=0, metavar='N', help='clear pixels to add on every side (default: 0)')
+    args = parser.parse_args(argv)
+    try:
+        record = write_squash(args.input, args.output, args.squash_factor, shear_x=args.shear_x, pivot_xy=args.pivot,
+                              lattice=None if args.lattice is None else load_lattice(args.lattice), padding=args.padding)
+    except (ValueError, OSError) as exc:
+        print(json.dumps({'ok': False, 'error': str(exc)}), file=sys.stderr)
+        return 1
+    print(json.dumps({'ok': True, **record}, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

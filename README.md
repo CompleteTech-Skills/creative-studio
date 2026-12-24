@@ -386,6 +386,7 @@ flowchart LR
 | `scripts/compose_atlas.py` | Builds the `1536×1872` PNG + WebP atlas |
 | `scripts/validate_atlas.py` | Checks geometry, used and unused cells, and transparency |
 | `scripts/make_contact_sheet.py` | Lays out every frame on one sheet for a human-eye check |
+| `scripts/vfx2d_squash.py` | [Squashes, stretches and bends a sprite](references/vfx2d-squash.md) without changing its area, feet on the ground |
 | `scripts/render_animation_previews.py` | Renders one GIF per row so motion can be judged |
 | `scripts/export_assets.py` | Frames, atlas, stills, GIF/WebP and bounded browser state-machine playback |
 | `scripts/asset_exporters.py` | Printable cards, flipbooks, boards, stimuli, Xcursor and craft grids |

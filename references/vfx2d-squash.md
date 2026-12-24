@@ -1,0 +1,59 @@
+# 2D squash and stretch
+
+[`vfx2d_squash.py`](../scripts/vfx2d_squash.py) squashes or stretches a transparent sprite without changing its area: a drawing that gets shorter gets wider by the same factor, and its feet stay on the ground. Use it for the crouch before a jump, the landing after it, or a breathing idle. A lattice of control points can also bend the drawing.
+
+Only Pillow is required; NumPy is not used.
+
+## Squash a sprite
+
+```bash
+python scripts/vfx2d_squash.py --input idle.png --squash-factor 0.8 --output work/crouch
+```
+
+This writes `sprite.png`, here 0.8 times as tall and 1 / 0.8 = 1.25 times as wide, and `squash.json`, which records the settings, the measurements below and the SHA-256 of the image. The input file is never changed. The output must be a new folder, and it appears complete or not at all. The command prints the same record; errors go to stderr as JSON with exit code 1, or as a usage message with exit code 2.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--squash-factor` | 1 | New height as a share of the old, 0.25 to 4. Below 1 squashes, above 1 stretches. |
+| `--shear-x` | 0 | Leans the drawing: pixels to the right for each pixel above the pivot, -2 to 2. Write a negative number as `--shear-x=-0.2`. |
+| `--pivot` | ground | The point `X,Y` that stays put. By default Y is the lower edge of the lowest row with alpha 16 or more, and X the middle of the drawing's mass. |
+| `--lattice` | none | A JSON file with control points, see below. |
+| `--padding` | 0 | Clear pixels added on every side, 0 to 1024. |
+
+The canvas keeps its size. If the changed drawing does not fit, the command stops and names the padding it needs. Give all frames of one animation the same padding, so that they stay aligned, and the same `--pivot` if the pose changes between them.
+
+From Python, `squash(image, 0.8, shear_x=0, pivot_xy=None, lattice=None, padding=0)` returns the image and the record without the file hashes.
+
+## Bend it with a lattice
+
+```json
+{"schema_version": 1, "offsets": [
+  [[14, 0], [14, 0], [14, 0]],
+  [[-8, 0], [-8, 0], [-8, 0]],
+  [[0, 0], [0, 0], [0, 0]]
+]}
+```
+
+The points form an even grid over the bounds of the drawing, 2 to 16 rows from top to bottom and 2 to 16 points per row from left to right. Each pair says how many pixels its point moves right and down; the drawing between the points follows smooth Catmull-Rom curves through them. This example sways the head to the right and the belly to the left. The bend comes first, then the squash and the lean.
+
+- Keep the last row at `[0, 0]` to keep the feet on the ground.
+- A bend can add or remove area. The width is scaled around the pivot to take that back, so points can land a little to the side of where you put them. `width_factor` in the record is the total change of width.
+- A lattice that folds the drawing over, or flattens a part of it, is refused.
+
+## What the result guarantees
+
+- **Area:** `area_px` lists it before and after, counting a half-transparent pixel as half. It stays within 2% unless `warnings` says otherwise.
+- **Ground:** `baseline_y` lists the lowest row before and after, in the coordinates of the input. With the default pivot and no lattice it does not move, unless `warnings` says so.
+- **Edges:** antialiased drawings keep antialiased edges without a dark fringe. If the drawing has only fully opaque and fully clear pixels, so does the result, and it gains no new colors.
+- **Repeatable:** the same file and settings give the same bytes with the same Pillow build.
+
+## What it cannot do
+
+- **Pixel art loses thin lines.** Each new pixel copies one old pixel, so a one-pixel line can vanish or double, and a pointed foot can lose its tip when stretched. Touch up the result by hand, or draw the pose.
+- **Everything bends together.** Eyes and markings are squashed with the body.
+- **A bent drawing can cover itself**, for example when a tail curls past its own start. The area then drops, and the record warns.
+- **It draws one pose.** Timing and easing come from the factors you choose for each frame.
+
+Input is a single-frame PNG or WebP up to 64 MiB; 16-bit grayscale is refused. The input, the canvas and the changed drawing are limited to 2,000,000 pixels each. A 192×208 sprite takes about a tenth of a second, a bent 1400×1400 drawing about 1 second and 110 MB.
+
+Review the result in motion; a finished command says nothing about how the movement looks.
