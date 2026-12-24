@@ -18,48 +18,53 @@ env:
   # merged, then add "SkillEvaluator Tier 1" to the required checks on main.
   # A repository variable would not work: fork pull requests cannot read it.
   TIER1_MODE: advisory
-  # The evaluator compares the folder name with the name in SKILL.md, so mount the
-  # checkout under the documented installation name, not the repository name.
+  # The evaluator compares the folder name with the name in SKILL.md, so check out
+  # into the documented installation name, not the repository name.
   SKILL_NAME: hatch-pet
-  # Public image pinned by `skillevaluator ci init` 1.5.0. It needs no API key.
-  IMAGE: ghcr.io/nvidia/skillevaluator-tier1@sha256:5c75c7fbb74be9a5c38648031a15a29c6e7ac8a79234cb8c37edfa1ae580e011
+  # Published by NVIDIA on PyPI. It needs no API key or Docker, and downloads its own
+  # checksum-verified SkillSpector and Gitleaks.
+  SKILLEVALUATOR: skillevaluator==1.5.0
 jobs:
   tier1:
     name: SkillEvaluator Tier 1
-    # The scanner ships as a container, so this job needs a runner with Docker.
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, cs-linux]
+    # The security scanner alone may take 20 minutes before it reports itself incomplete.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Pull the pinned scanner without credentials
-        run: |
-          mkdir -p "$RUNNER_TEMP/anonymous-docker"
-          docker --config "$RUNNER_TEMP/anonymous-docker" pull --quiet "$IMAGE"
+          path: ${{ env.SKILL_NAME }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.12'
       - name: Scan the complete skill
         id: scan
+        working-directory: ${{ env.SKILL_NAME }}
+        env:
+          PYTHONSAFEPATH: '1'
+          NO_COLOR: '1'
         run: |
           reports="$RUNNER_TEMP/skillevaluator"
+          scanner="$RUNNER_TEMP/skillevaluator-venv"
           mkdir -p "$reports"
-          skill="/skills/$SKILL_NAME"
+          if ! { python -m venv "$scanner" &&
+                 "$scanner/bin/python" -m pip install --only-binary :all: "$SKILLEVALUATOR"
+               } > "$reports/console.log" 2>&1; then
+            # Nothing was scanned. The verdict step says so and never reports a pass.
+            echo "status=unavailable" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           waivers=()
           # The evaluator reads reviewed exceptions only when they are passed.
           if [[ -f pii-waivers.yaml ]]; then
-            waivers=(--pii-waivers "$skill/pii-waivers.yaml")
+            waivers=(--pii-waivers pii-waivers.yaml)
           fi
           status=0
-          docker run --rm --pull=never --user "$(id -u):$(id -g)" \
-            --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /tmp:rw,nosuid,noexec,size=1g \
-            --tmpfs /audit-tmp:rw,nosuid,noexec,mode=1777,size=1g \
-            --env HOME=/tmp --env TMPDIR=/audit-tmp --env PYTHONSAFEPATH=1 --env NO_COLOR=1 \
-            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=$skill,readonly" \
-            --mount "type=bind,src=$reports,dst=/reports" \
-            --workdir "$skill" --entrypoint skillevaluator "$IMAGE" \
+          PATH="$scanner/bin:$PATH" skillevaluator \
             validate . --type skill --profile default --tiers 1 -c --no-llm \
-            -r json,markdown,sarif -o /reports --min-score 80 "${waivers[@]}" \
-            > "$reports/console.log" 2>&1 || status=$?
+            -r json,markdown,sarif -o "$reports" --min-score 80 "${waivers[@]}" \
+            >> "$reports/console.log" 2>&1 || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       # Repository policy allows only listed actions/* actions, so SARIF is kept here
       # and not sent to Code Scanning.
@@ -74,4 +79,5 @@ jobs:
       - name: Check the evidence and apply the verdict
         env:
           SCAN_STATUS: ${{ steps.scan.outputs.status }}
-        run: python3 -I .github/scripts/skillevaluator_gate.py "$RUNNER_TEMP/skillevaluator" "$SCAN_STATUS" "$TIER1_MODE"
+        working-directory: ${{ env.SKILL_NAME }}
+        run: python -I .github/scripts/skillevaluator_gate.py "$RUNNER_TEMP/skillevaluator" "$SCAN_STATUS" "$TIER1_MODE"

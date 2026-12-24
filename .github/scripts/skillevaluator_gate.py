@@ -5,7 +5,8 @@ usage: skillevaluator_gate.py REPORTS_DIR SCAN_STATUS advisory|enforce
 
 The evaluator exits 1 both for a failed verdict and for its own crash, so the
 exit status alone proves nothing. Missing, malformed or contradictory reports
-fail the job in both modes. Advisory mode only downgrades a genuine verdict.
+fail the job in both modes. Advisory mode only downgrades a genuine verdict or
+the status "unavailable", which means that the scanner could not be installed.
 """
 import json
 import os
@@ -69,18 +70,28 @@ def summarize(report, mode):
     return '\n'.join([*lines, '', 'The full reports are in this run\'s artifact.', ''])
 
 
+def write_summary(text):
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
+            stream.write(text)
+
+
 def main(directory, status, mode):
     if mode not in ('advisory', 'enforce'):
         print('::error::TIER1_MODE must be advisory or enforce.')
         return 2
+    if status == 'unavailable':
+        write_summary(f'## SkillEvaluator Tier 1: NOT SCANNED ({mode})\n\nThe scanner could not be installed, '
+                      'so this run says nothing about the skill. A green check here is not a pass.\n')
+        level = 'error' if mode == 'enforce' else 'warning'
+        print(f'::{level}::NOT SCANNED: SkillEvaluator could not be installed. See console.log in the artifact.')
+        return 1 if mode == 'enforce' else 0
     try:
         report = read_reports(directory, status)
     except EvidenceError as error:
         print(f'::error::SkillEvaluator did not complete: {error}. See console.log in the artifact.')
         return 2
-    if os.environ.get('GITHUB_STEP_SUMMARY'):
-        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
-            stream.write(summarize(report, mode))
+    write_summary(summarize(report, mode))
     if report['overall_passed']:
         print('SkillEvaluator Tier 1 passed.')
         return 0

@@ -65,6 +65,17 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(code, expected)
                 self.assertIn('Incomplete scanners: skillspector', summary)
 
+    def test_missing_scanner_is_reported_as_not_scanned(self):
+        # Even leftover passing reports must not turn a skipped scan into a pass.
+        self.write()
+        for mode, expected in (('advisory', 0), ('enforce', 1)):
+            with self.subTest(mode=mode):
+                code, summary = self.gate('unavailable', mode)
+                self.assertEqual(code, expected)
+                self.assertIn(f'NOT SCANNED ({mode})', summary)
+                self.assertIn('not a pass', summary)
+                self.assertNotIn('passed', summary)
+
     def test_missing_or_contradictory_evidence_fails_even_when_advisory(self):
         def without(suffix):
             self.write(status='failed')
@@ -80,7 +91,7 @@ class GateTests(unittest.TestCase):
 
         cases = {
             'crash without reports': (lambda: None, '1'),
-            'docker failure': (lambda: self.write(status='failed'), '125'),
+            'scanner killed': (lambda: self.write(status='failed'), '137'),
             'no exit status': (lambda: self.write(), ''),
             'no JSON': (lambda: without('.json'), '1'),
             'no Markdown': (lambda: without('.md'), '1'),
@@ -115,15 +126,19 @@ class WorkflowTests(unittest.TestCase):
     def test_scan_is_keyless_and_pinned(self):
         self.assertNotIn('secrets.', self.text)
         self.assertNotIn('pull_request_target', self.text)
-        self.assertRegex(self.text, r'(?m)^  IMAGE: ghcr\.io/nvidia/skillevaluator-tier1@sha256:[0-9a-f]{64}$')
+        self.assertRegex(self.text, r'(?m)^  SKILLEVALUATOR: skillevaluator==\d+\.\d+\.\d+$')
         uses = re.findall(r'uses: (\S+)', self.text)
         self.assertTrue(uses)
         for action in uses:
             # Repository policy refuses to start a workflow that uses any other action.
-            self.assertRegex(action, r'^actions/(?:checkout|upload-artifact)@[0-9a-f]{40}$')
+            self.assertRegex(action, r'^actions/(?:checkout|setup-python|upload-artifact)@[0-9a-f]{40}$')
         command = ' '.join(self.text.replace('\\\n', ' ').split())
         self.assertIn('validate . --type skill --profile default --tiers 1 -c --no-llm '
-                      '-r json,markdown,sarif -o /reports --min-score 80', command)
+                      '-r json,markdown,sarif -o "$reports" --min-score 80', command)
+
+    def test_job_uses_the_self_hosted_linux_runners_without_docker(self):
+        self.assertEqual(re.findall(r'(?m)^ *runs-on: (.+)$', self.text), ['[self-hosted, linux, x64, cs-linux]'])
+        self.assertNotRegex(self.text, r'(?m)^ *docker ')
 
     def test_all_reports_stay_in_a_read_only_job(self):
         self.assertEqual(re.findall(r'(?m)^ *permissions:\n((?: +\S.*\n)+?)(?=\S)', self.text), ['  contents: read\n'])
