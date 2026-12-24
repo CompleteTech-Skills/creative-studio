@@ -36,6 +36,50 @@ def density_mass(body, density):
     return result
 
 
+def overlap(first, second):
+    """Return how deep two bodies' colliders are inside each other, in meters.
+
+    Zero is exact contact; a negative value means they are apart. The depth is
+    the shortest push that separates them. It is exact for spheres and boxes at
+    any rotation: every direction that can give the shortest push is measured.
+    """
+    offset = [b-a for a,b in zip(first['transform']['translation'], second['transform']['translation'])]
+    shapes = [body['colliders'][0]['shape'] for body in (first,second)]
+    axes = [[] if shape['type'] == 'sphere' else _axes(body['transform']['rotation']) for body,shape in zip((first,second),shapes)]
+    directions = [*axes[0], *axes[1]]
+    if not directions:
+        directions = [offset]
+    elif all(axes):
+        directions += [[a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]] for a in axes[0] for b in axes[1]]
+    else:
+        # The sphere may touch an edge or corner: add the way to the box's nearest point.
+        box = 0 if axes[0] else 1
+        excess = []
+        for axis,size in zip(axes[box], shapes[box]['size']):
+            along = sum(a*b for a,b in zip(axis, offset))
+            excess.append(math.copysign(max(0., abs(along)-size/2), along))
+        directions.append([sum(axis[i]*x for axis,x in zip(axes[box], excess)) for i in range(3)])
+    depths = []
+    for direction in directions:
+        length = math.hypot(*direction)
+        if length < 1e-9:
+            continue  # Parallel edges, or a center inside the box; the faces decide.
+        reach = sum(length*shape['radius'] if not own else
+                    sum(abs(sum(a*b for a,b in zip(axis, direction)))*size/2 for axis,size in zip(own, shape['size']))
+                    for own,shape in zip(axes, shapes))
+        depths.append((reach-abs(sum(a*b for a,b in zip(direction, offset))))/length)
+    # Only spheres that share a center have no direction left.
+    return min(depths, default=sum(shape.get('radius', 0) for shape in shapes))
+
+
+def _axes(rotation):
+    norm = math.hypot(*rotation)
+    x,y,z,w = (value/norm for value in rotation)
+    return [[1-2*(y*y+z*z), 2*(x*y+z*w), 2*(x*z-y*w)],
+            [2*(x*y-z*w), 1-2*(x*x+z*z), 2*(y*z+x*w)],
+            [2*(x*z+y*w), 2*(y*z-x*w), 1-2*(x*x+y*y)]]
+
+
 def sleep_settings(body):
     return body.get('sleep', dict(enabled=False, initially_sleeping=False,
         linear_threshold=.4, angular_threshold=.5))
