@@ -116,6 +116,17 @@ than the world schema.
   DIRECT admits bounded initial velocities, shifted centers of mass and validated
   positive physical inertia tensors, with native readback and pose conversion.
   Unsupported requests are rejected instead of discarded.
+- Dynamic masses may differ by at most20:1 across the world; more fails with
+  `PHYSICS_MASS_UNSUPPORTED`. The bound does not make every impact inside it exact:
+  in Blender a0.5m box dropped2m or more could still sink through a0.2m box at
+  ratios as low as6:1, and smaller steps did not prevent it.
+- One solver step may carry a body across at most2/3 of the combined thickness of
+  it and any collider it could meet; otherwise admission fails with
+  `PHYSICS_TIME_UNSUPPORTED` and names a sufficient `substeps`. Bullet tests contact
+  once per step, so faster travel can skip a thin collider. Speed is bounded from
+  gravity, drop, initial velocity, forces and impulses. Kinematic motion, spin and
+  speed passed on by collisions are not predicted. In measured drops nothing passed
+  through at or below1/2; between1/2 and2/3 about one drop in six still did.
 - One collider per body with identity local transform, no sensor, group1 and
   mask`0xffffffff`. Both declared friction coefficients must agree and be<=1;
   Blender's single coefficient is not misrepresented as separate static/dynamic
