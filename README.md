@@ -70,6 +70,8 @@ Run `python scripts/model3d.py mesh capabilities` for supported boundaries or
 for eighteen real format roundtrips. Original import bytes remain in exported
 source inventories; fixture checks do not grant production-art approval.
 
+The additive [Geometry Nodes contracts](references/geonodes-contracts.md) define data-only procedural graphs, slider presets and build receipts with an explicit node allowlist. `python scripts/geonodes.py capabilities` reports local Blender support; compiling a graph remains separate work.
+
 The additive [cinematic authoring contracts](references/cinematics3d-contracts.md) define versioned effect stacks, immutable references and explicit capability admission. These are authoring contracts; effect execution and final silent cinematic delivery remain separate acceptance work.
 
 ## Explicit silent video exports
