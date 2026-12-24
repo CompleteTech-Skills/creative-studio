@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
-from fractions import Fraction
 from itertools import permutations, product
 import math
 import numpy as np
@@ -249,7 +248,10 @@ def _fold_root_transform(parent, root, seed, first_offset, target, target_resolu
         error_budget = 128 * eps * (1 + left_weight * local_bound + right_weight * world_bound)
         if not np.all(np.abs(difference) <= error_budget):
             return math.inf
-        if not np.all(np.abs(world / column_scales - turn @ scaled_root) <= 128 * eps):
+        # A root column that nearly cancels the parent's large axis amplifies the
+        # rounding of its local quaternion, by an amount that also varies with
+        # the BLAS kernel. The bound still fixes the accepted world accuracy.
+        if not np.all(np.abs(world / column_scales - turn @ scaled_root) <= 512 * eps):
             return math.inf
         if np.linalg.det(turn) > 0 and np.max(np.abs(turn.T @ turn - identity)) <= 128 * eps:
             segment = world @ first_offset
@@ -420,6 +422,8 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
 # cutoff in _pole_perpendicular. Ordinary matches keep their reach distance.
 MIN_MATCHING_POLE_DISTANCE = 1e-6
 POLE_BEND_CUTOFF = 1e-8
+# A first joint this close to the chain axis, relative to reach, is straight.
+STRAIGHT_BEND_RATIO = 1e-6
 
 
 def _pole_perpendicular(direction, origin, pole):
@@ -455,15 +459,15 @@ def _pole_keeps_bend(axis, origin, pole, bend, *, two_links):
     return math.dist(decoded, bend) <= 64 * np.finfo(float).eps
 
 
-def _two_link_is_collinear(points):
+def _two_link_is_straight(axis, points, reach):
     # Only matching poles that failed both numerical checks reach this path.
-    # Exact differences of the represented FK positions avoid inventing a
-    # bend during projection or concealing one beneath a large translation.
-    root, elbow, end = [list(map(Fraction, point)) for point in points]
-    first = [m - r for r, m in zip(root, elbow)]
-    second = [e - m for m, e in zip(elbow, end)]
-    return all(first[i] * second[j] == first[j] * second[i]
-               for i, j in ((0, 1), (0, 2), (1, 2)))
+    # FK rounds an authored straight limb off its axis once the root is far
+    # from the world origin, so exact collinearity would refuse it. A bend
+    # below this ratio cannot move the elbow visibly if the solver's own
+    # fallback replaces it; a tiny chain's resolved bend stays far above it.
+    elbow = points[1] - points[0]
+    offset = math.dist(elbow, axis * np.dot(elbow, axis))
+    return offset <= STRAIGHT_BEND_RATIO * reach
 
 
 def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str) -> int:
@@ -647,7 +651,7 @@ def match_fk_to_ik(skeleton: dict, pose: dict, chain: dict) -> dict:
             if _pole_keeps_bend(axis, origin, points[1], bend, two_links=two_links):
                 pole = points[1]
             else:
-                require(two_links and _two_link_is_collinear(points), 'RIG_IK_POLE',
+                require(two_links and _two_link_is_straight(axis, points, reach), 'RIG_IK_POLE',
                         'FK-to-IK pole cannot represent the measured bend in world coordinates.')
     require(np.isfinite(pole).all(), 'RIG_NONFINITE',
             'FK-to-IK pole exceeds finite world-coordinate representation.')

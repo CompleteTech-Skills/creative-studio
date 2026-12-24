@@ -254,6 +254,57 @@ class StraightChainMatchingPoleTests(unittest.TestCase):
                     np.testing.assert_array_equal([after[name][:3, 3] for name in chain['bones']],
                                                   [before[name][:3, 3] for name in chain['bones']])
 
+    def test_turned_straight_limb_far_from_origin_still_matches(self):
+        # FK rounds a turned straight limb off its own axis as the root moves
+        # away, so its represented joints are no longer exactly collinear.
+        skeleton = chain_skeleton(4)
+        validate_skeleton(skeleton)
+        names = ['b1', 'b2', 'b3']
+        turns = (([1., 2., 3.], .7), ([-2., .3, 1.], 2.1), ([.4, -1., .2], 1.3))
+        for upper, lower in ((.28, .25), (.014, .0125)):
+            for distance in (5e2, 1e3, 1e4, 1e6, 1e8):
+                for axis, angle in turns:
+                    pose = neutral_pose(skeleton)
+                    pose['bones']['b0'] = dict(translation=[distance, -.6 * distance, .3 * distance],
+                                               rotation=axis_angle(axis, angle).tolist())
+                    pose['bones']['b1'] = dict(translation=[0.] * 3)
+                    pose['bones']['b2'] = dict(translation=[0., upper, 0.])
+                    pose['bones']['b3'] = dict(translation=[0., lower, 0.])
+                    validate_contract(pose, 'Pose')
+                    before = evaluate_fk(skeleton, pose)
+                    # Two units in the last place of the root, plus the
+                    # two-bone conditioning of a straight unit chain.
+                    atol = 2 * np.spacing(distance) + 1e-8
+                    for solver in ('two-bone', 'fabrik'):
+                        with self.subTest(upper=upper, distance=distance, angle=angle, solver=solver):
+                            chain = dict(schema_version=1, id='arm', bones=names, solver=solver,
+                                         pole=[0., 0., 1.], tolerance=1e-6, iterations=32)
+                            matched = match_fk_to_ik(skeleton, pose, chain)
+                            result = solve_ik(skeleton, pose, chain, **matched)
+                            self.assertTrue(result.converged, result.report())
+                            after = evaluate_fk(skeleton, result.pose)
+                            np.testing.assert_allclose([after[name][:3, 3] for name in names],
+                                                       [before[name][:3, 3] for name in names],
+                                                       rtol=0., atol=atol)
+
+    def test_small_bend_above_the_straight_ratio_is_still_refused(self):
+        # A 5 nm offset on a 0.2 mm chain is a measured bend, not a straight
+        # limb, although no pole at this origin can represent it.
+        skeleton = chain_skeleton(4)
+        pose = neutral_pose(skeleton)
+        pose['bones']['b0'] = dict(scale=[1e8] * 3)
+        pose['bones']['b1'] = dict(translation=[0., 0., 1e9], scale=[1e-8] * 3)
+        pose['bones']['b2'] = dict(translation=[5e-9, 1e-4, 0.])
+        pose['bones']['b3'] = dict(translation=[-5e-9, 1e-4, 0.])
+        validate_contract(pose, 'Pose')
+        for solver in ('two-bone', 'fabrik'):
+            with self.subTest(solver=solver):
+                chain = dict(schema_version=1, id='arm', bones=['b1', 'b2', 'b3'], solver=solver,
+                             pole=[0., 0., 1.], tolerance=1e-6, iterations=32)
+                with self.assertRaises(RigError) as failure:
+                    match_fk_to_ik(skeleton, pose, chain)
+                self.assertEqual(failure.exception.report['code'], 'RIG_IK_POLE')
+
     def test_exactly_straight_chain_with_rounded_elbow_offset_still_matches(self):
         # Bounded scales place an exactly collinear chain about 1e22 from the
         # origin. The elbow's axis offset there is rounding above the absolute

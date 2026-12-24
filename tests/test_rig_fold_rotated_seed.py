@@ -148,8 +148,39 @@ class FoldRotatedSeedTests(unittest.TestCase):
                     solution = solve_ik(skeleton, pose, chain, target, pole=pole)
                     self.assertTrue(solution.converged)
                     actual = evaluate_fk(skeleton, solution.pose)
-                    np.testing.assert_allclose(actual['b2'][:3, 3], pole, rtol=0, atol=1e-14)
-                    np.testing.assert_allclose(actual['b3'][:3, 3], target, rtol=0, atol=1e-14)
+                    np.testing.assert_allclose(actual['b2'][:3, 3], pole, rtol=0, atol=3e-14)
+                    np.testing.assert_allclose(actual['b3'][:3, 3], target, rtol=0, atol=3e-14)
+
+    def test_cancelling_root_columns_admit_known_turns_on_every_blas_kernel(self):
+        # These root columns nearly cancel the parent's large axis, so ordinary
+        # quaternion rounding moves the unit-scaled world columns by more than
+        # 128 eps whichever kernel numpy selects for the running processor.
+        cases = (
+            (([-.18, -.38, 1.96], 1.8), ([-1.45, .27, .17], 1.81), 1, 44, [-.47, 0., -1.89]),
+            (([.86, .45, -2.04], 1.56), ([-.57, -.46, .03], 1.57), 2, 17, [1.41, .23, 0.]),
+        )
+        for parent, seed, axis, power, turn_axis in cases:
+            with self.subTest(axis=axis, power=power):
+                large = 2.**power
+                scales = [.125] * 3
+                scales[axis] = large
+                skeleton, pose, chain = nested_parent(scales, [1./large, 0., 0.])
+                seed_rotation = axis_angle(*seed)
+                pose['bones']['extra']['rotation'] = axis_angle(*parent).tolist()
+                pose['bones']['b1']['rotation'] = seed_rotation.tolist()
+                validate_skeleton(skeleton)
+                validate_contract(pose, 'Pose')
+                witness = deepcopy(pose)
+                witness['bones']['b1']['rotation'] = qmul(
+                    axis_angle(turn_axis, math.pi), seed_rotation).tolist()
+                native = evaluate_fk(skeleton, witness)
+                pole = native['b2'][:3, 3]
+                target = native['b3'][:3, 3]
+                solution = solve_ik(skeleton, pose, chain, target, pole=pole)
+                self.assertTrue(solution.converged)
+                actual = evaluate_fk(skeleton, solution.pose)
+                np.testing.assert_allclose(actual['b2'][:3, 3], pole, rtol=0, atol=3e-14)
+                np.testing.assert_allclose(actual['b3'][:3, 3], target, rtol=0, atol=3e-14)
 
     def test_near_parallel_root_columns_do_not_hide_transverse_shear(self):
         large = 2.**50
