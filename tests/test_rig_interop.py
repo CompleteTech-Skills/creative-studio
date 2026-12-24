@@ -18,6 +18,8 @@ from rig_interop import compare_imported,validate_gltf
 from rig_models import TextureImage, RigAsset
 from rig_jobs import create_run, save_rig
 from rig_contracts import DEFAULT_LIMITS
+from rig_animation import evaluate_track
+from rig_math import axis_angle, qangle
 from rig_skinning import generate_skin_weights, evaluate_deformation
 from rig_skeleton import neutral_pose
 from test_rig_skinning import pruning_fixture
@@ -35,6 +37,40 @@ class RigInterchangeTests(unittest.TestCase):
             doc=read_gltf(output).json;attrs=doc['meshes'][0]['primitives'][0]['attributes']
             self.assertIn('JOINTS_0',attrs);self.assertIn('WEIGHTS_0',attrs);self.assertIn('inverseBindMatrices',doc['skins'][0])
             self.assertGreater(len(doc['animations'][0]['channels']),0)
+    def test_exported_cubic_rotation_keys_share_a_hemisphere_and_play_like_the_native_clip(self):
+        times = [0., .25, .5, 1.]
+        signs = np.array([1., -1., 1., 1.])[:, None]
+        near = np.array([axis_angle([0, 0, 1], angle) for angle in (0., .7, 1.2, .4)])
+        slopes = np.array([[.1, 0, .3, 0], [0, .2, .4, -.1], [.1, 0, -.3, .2], [0, 0, .2, 0]])
+        clip = deepcopy(self.rig.clips['bend'])
+        clip['tracks'] = [
+            dict(schema_version=1, target='b1', path='rotation', interpolation='CUBICSPLINE', times=times,
+                 values=(signs*near).tolist(), in_tangents=(signs*slopes).tolist(), out_tangents=(2*signs*slopes).tolist()),
+            dict(schema_version=1, target='b1', path='translation', interpolation='CUBICSPLINE', times=[0., 1.],
+                 values=[[0, 1, 0], [0, -1, 0]], in_tangents=[[0, 0, 0]]*2, out_tangents=[[0, 0, 0]]*2)]
+        self.rig.clips = {'bend': clip}
+        saved = deepcopy(clip)
+        for bake in (False, True):
+            with self.subTest(bake=bake):
+                output = Path(self.temp.name)/'cubic.glb'
+                export_gltf(self.rig, output, bake=bake)
+                document = read_gltf(output)
+                samplers = document.json['animations'][0]['samplers']
+                self.assertEqual([s['interpolation'] for s in samplers], ['CUBICSPLINE']*2)
+                rotation = document.accessor(samplers[0]['output']).reshape(-1, 3, 4)
+                self.assertTrue(np.all(np.sum(rotation[1:, 1]*rotation[:-1, 1], axis=1) >= 0))
+                np.testing.assert_allclose(rotation, np.stack([slopes, near, 2*slopes], axis=1), atol=1e-6)
+                translation = document.accessor(samplers[1]['output']).reshape(-1, 3, 3)
+                np.testing.assert_array_equal(translation[:, 1], [[0, 1, 0], [0, -1, 0]])
+                # A glTF player blends the stored keys as they are, then normalizes.
+                for i in range(len(times)-1):
+                    dt = times[i+1]-times[i]
+                    for u in (.25, .5, .75):
+                        raw = ((2*u**3-3*u**2+1)*rotation[i, 1]+(u**3-2*u**2+u)*dt*rotation[i, 2]
+                               +(-2*u**3+3*u**2)*rotation[i+1, 1]+(u**3-u**2)*dt*rotation[i+1, 0])
+                        native = evaluate_track(clip['tracks'][0], times[i]+u*dt)
+                        self.assertLess(qangle(raw/np.linalg.norm(raw), native), 1e-5)
+        self.assertEqual(clip, saved)
     def test_embedded_texture_bytes_and_uv_preserved(self):
         geometry=deepcopy(self.rig.geometry);buffer=io.BytesIO();Image.new('RGBA',(2,2),(255,30,50,255)).save(buffer,format='PNG')
         geometry.images=[TextureImage('fixture.png','image/png',buffer.getvalue())];geometry.textures=[dict(source=0)]
