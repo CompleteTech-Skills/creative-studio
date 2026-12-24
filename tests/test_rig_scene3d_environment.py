@@ -1,4 +1,5 @@
 """Real generated geometry, spatial limits and immutable save/reopen regressions."""
+from collections import Counter
 from copy import deepcopy
 import json
 import hashlib
@@ -45,7 +46,7 @@ class GeometryTests(unittest.TestCase):
     def test_integer_json_vertices_emit_finite_unit_normals(self):
         mesh=Mesh([[0,0,0],[1,0,0],[0,1,0]],[[0,1,2]])
         mesh.validate();payload=mesh.obj()
-        self.assertIn(b'f 1/1/1 2/2/1 3/3/1',payload)
+        self.assertIn(b'f 1//1 2//1 3//1',payload)
         normals=[line for line in payload.decode().splitlines() if line.startswith('vn ')]
         self.assertEqual(len(normals),1)
         self.assertAlmostEqual(np.linalg.norm([float(v) for v in normals[0].split()[1:]]),1)
@@ -53,6 +54,52 @@ class GeometryTests(unittest.TestCase):
         numeric_strings=Mesh([['0','0','0'],['1','0','0'],['0','1','0']],[[0,1,2]])
         self.assertEqual(numeric_strings.bounds,dict(minimum=[0.,0.,0.],maximum=[1.,1.,0.]))
         self.assertEqual(numeric_strings.obj(),payload)
+
+    def test_default_obj_import_splits_corners_only_at_creases(self):
+        from rig_import import load_character_model
+
+        def imported(mesh):
+            with tempfile.TemporaryDirectory() as temporary:
+                path=Path(temporary)/'mesh.obj';path.write_bytes(mesh.obj())
+                return load_character_model(path).geometry.meshes[0]
+
+        def edge_uses(triangles):
+            return Counter(tuple(sorted(edge)) for a,b,c in np.asarray(triangles).tolist()
+                           for edge in ((a,b),(b,c),(c,a)))
+
+        source=primitive('box');mesh=imported(source)
+        # Three creased sides meet at each of the eight corners; each quad keeps its diagonal.
+        self.assertEqual(len(mesh.positions),24)
+        self.assertEqual(Counter(edge_uses(mesh.triangles).values()),{1:24,2:6})
+        self.assertNotIn('TEXCOORD_0',mesh.attributes)
+        corners=np.asarray(source.vertices)
+        np.testing.assert_array_equal(mesh.positions[mesh.triangles],corners[source.triangles])
+        welded={tuple(p):i for i,p in enumerate(corners.tolist())}
+        shared=[[welded[tuple(mesh.positions[i].tolist())] for i in face] for face in mesh.triangles]
+        self.assertEqual(set(edge_uses(shared).values()),{2})
+
+        # A flat surface stays one connected piece.
+        flat=imported(Heightfield(width=2,depth=2,resolution=5,elevation=1,heights=np.zeros((5,5))).mesh())
+        self.assertEqual(len(flat.positions),25)
+        # Rotated coplanar quads share normals despite cross-product rounding.
+        for kind in ('sphere','torus'):
+            with self.subTest(kind=kind):
+                source=primitive(kind);mesh=imported(source)
+                face_normals=np.asarray(mesh.attributes['NORMAL'])[mesh.triangles]
+                np.testing.assert_array_equal(face_normals,face_normals[:,:1].repeat(3,axis=1))
+                v=np.asarray(source.vertices);f=np.asarray(source.triangles)
+                expected=np.cross(v[f[:,1]]-v[f[:,0]],v[f[:,2]]-v[f[:,0]])
+                expected/=np.linalg.norm(expected,axis=1)[:,None]
+                np.testing.assert_allclose(face_normals[:,0],expected,rtol=0,atol=2e-9)
+                quads=sum(1 for uses in edge_uses(mesh.triangles).values() if uses==2)
+                caps=48 if kind=='sphere' else 0
+                self.assertEqual(quads,(len(source.triangles)-caps)//2)
+
+    def test_authored_texture_coordinates_keep_exact_obj_records(self):
+        mesh=Mesh([[0,0,0],[0,0,1],[1,0,1],[1,0,0]],[[0,1,2],[0,2,3]],[[0,0],[0,1],[1,1],[1,0]])
+        self.assertEqual(mesh.obj().decode().splitlines()[1:],[
+            'v 0 0 0','v 0 0 1','v 1 0 1','v 1 0 0','vn 0 1 0','vn 0 1 0',
+            'vt 0 0','vt 0 1','vt 1 1','vt 1 0','f 1/1/1 2/2/1 3/3/1','f 1/1/2 3/3/2 4/4/2'])
 
     def test_custom_coordinate_overflow_is_rejected_before_normals(self):
         for coordinate in (1e100,1e155):
