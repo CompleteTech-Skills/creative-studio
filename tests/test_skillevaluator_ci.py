@@ -136,6 +136,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('validate . --type skill --profile default --tiers 1 -c --no-llm '
                       '-r json,markdown,sarif -o "$reports" --min-score 80', command)
 
+    def test_pull_requests_scan_only_when_they_change_the_check(self):
+        triggers = re.search(r'(?ms)^on:\n(.*?)^concurrency:', self.text).group(1)
+        lines = [line for line in triggers.splitlines() if not line.lstrip().startswith('#')]
+        paths = [path.relative_to(ROOT).as_posix() for path in (WORKFLOW, GATE)]
+        filtered = ['  pull_request:', '    paths:', *(f'      - {path}' for path in paths)]
+        everywhere = ['  push:', '    branches: [main]', '  workflow_dispatch:']
+        # Once enforced, the check must report on every pull request.
+        enforced = re.search(r'(?m)^  TIER1_MODE: (\w+)$', self.text).group(1) == 'enforce'
+        self.assertEqual(lines, (['  pull_request:'] if enforced else filtered) + everywhere)
+
     def test_job_uses_the_self_hosted_linux_runners_without_docker(self):
         self.assertEqual(re.findall(r'(?m)^ *runs-on: (.+)$', self.text), ['[self-hosted, linux, x64, cs-linux]'])
         self.assertNotRegex(self.text, r'(?m)^ *docker ')

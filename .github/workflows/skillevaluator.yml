@@ -1,6 +1,12 @@
 name: SkillEvaluator Tier 1
 on:
+  # A scan holds a self-hosted Linux runner for about 14 minutes, so pull requests run it
+  # only when they change the check itself. Remove this filter before making the check
+  # required: a filtered check never reports on other pull requests and would block them.
   pull_request:
+    paths:
+      - .github/workflows/skillevaluator.yml
+      - .github/scripts/skillevaluator_gate.py
   push:
     branches: [main]
   workflow_dispatch:
@@ -14,8 +20,9 @@ defaults:
     shell: bash --noprofile --norc -eo pipefail {0}
 env:
   # advisory: report a failed or incomplete scan without failing the job.
-  # enforce: fail the job unless Tier 1 passes. Change this once #562 to #566 are
-  # merged, then add "SkillEvaluator Tier 1" to the required checks on main.
+  # enforce: fail the job unless Tier 1 passes. Change this once #562 to #566 are merged,
+  # remove the pull_request path filter, then add "SkillEvaluator Tier 1" to the required
+  # checks on main.
   # A repository variable would not work: fork pull requests cannot read it.
   TIER1_MODE: advisory
   # The evaluator compares the folder name with the name in SKILL.md, so check out
@@ -44,6 +51,9 @@ jobs:
         env:
           PYTHONSAFEPATH: '1'
           NO_COLOR: '1'
+          # The evaluator checks a scanner's checksum only when it downloads it, so never
+          # reuse a copy that an earlier job left on the runner.
+          SKILLEVALUATOR_RUNTIME_DIR: ${{ runner.temp }}/skillevaluator-runtime
         run: |
           reports="$RUNNER_TEMP/skillevaluator"
           scanner="$RUNNER_TEMP/skillevaluator-venv"
