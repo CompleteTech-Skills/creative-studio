@@ -37,3 +37,30 @@ foundation does not implement reconstruction, model providers or artistic review
 ## Cinematic authoring contracts
 
 For cinematic effect configurations, read [cinematic contracts](cinematics3d-contracts.md). Use `cinematics3d_contracts.py` for strict validation and `cinematics3d_example.py` for native-source and relocation checks. Reuse native scene/camera/material/animation/render owners. Registry entries describe parameters, not available renderer features; admission never proves execution. Final cinematic media require independently verified zero audio streams, while legacy audio-capable workflows remain unchanged.
+
+## Project dependency graphs
+
+`scripts/studio_graph_viz.py` draws what a manifest depends on, as Mermaid or Graphviz DOT text. It reads Model3D, Scene3D, Director, OpenCAD, asset-library and look-development manifests and follows each file they name that is such a manifest itself.
+
+```sh
+python scripts/studio_graph_viz.py --file MANIFEST --root PROJECT_ROOT
+python scripts/studio_graph_viz.py --file MANIFEST --file ANOTHER --format dot --output graph.dot
+```
+
+Arrows run from a dependency to the record that uses it, and from a job, export, build or other processing record to the files it made. Other records, Director results included, are drawn as users of every file they name. Each box shows the ID, kind, path relative to the root, first 12 characters of the SHA-256 and one status, which also sets its color:
+
+| Status | Meaning |
+| --- | --- |
+| `verified` | The bytes match every hash recorded for them. A manifest also passed its own contract. |
+| `stale` | A record expects different bytes. The dashed `hash differs` arrow shows which one. |
+| `missing` | There is no regular file at the recorded path. |
+| `invalid` | The file cannot be read safely, for example a symbolic link, or it is broken JSON or a manifest that its contract rejects. |
+| `affected` | It depends, directly or not, on something above. A record that already pins the new bytes of a stale file is not affected. |
+| `unchecked` | Nothing was compared: `--no-check` was used, or an asset-library version was named without its manifest. |
+| `step` | A planned Director operation, not a file. |
+
+- **Input:** paths are relative to `--root`, which defaults to the folder of the first manifest. Asset-library payload paths are relative to their own manifest. Pass the manifests of library dependencies with `--file` to link them. A named manifest that is broken is an error with exit status 2. Validation needs `requirements-rig.txt`, and OpenCAD records also need `scripts/opencad_contracts.py`.
+- **Output:** the same files give the same text on any machine. Graphviz is not needed to write DOT. `--output` never replaces a file, and prints a JSON summary with a count for each status. Punctuation in Mermaid labels is written as `#N;` codes, and control or text-direction characters appear as `U+N`.
+- **Limits:** 4,096 files, 1 GiB read, 8,192 boxes and 32,768 arrows. Mermaid itself refuses more than 500 arrows or 50,000 characters unless its `maxEdges` and `maxTextSize` settings are raised; use DOT for larger projects.
+
+The graph works at file level. It does not draw parts inside a model, nodes inside a scene or nodes inside a material graph. `verified` means unchanged, not reviewed or approved.
