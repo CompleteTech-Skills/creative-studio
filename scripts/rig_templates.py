@@ -5,7 +5,7 @@ from copy import deepcopy
 from pathlib import Path
 import numpy as np
 from rig_contracts import validate_contract
-from rig_errors import read_json, require
+from rig_errors import object_hash, read_json, require
 from rig_geometry import analyze_geometry
 from rig_models import Geometry
 from rig_skeleton import skeleton_from_heads, validate_skeleton
@@ -111,6 +111,14 @@ def list_templates(directory=None) -> list[dict]:
     return result
 
 
+def fitted_anatomy_uncertainty(name, origin):
+    if origin['source'] in ('geometry-fit', 'semantic-part', 'import-metadata') or origin['confidence'] < .9:
+        return dict(element=name, code='RIG_ANATOMY_UNCERTAIN',
+                    message='Inspect joint position, direction and anatomical role before production approval.',
+                    evidence=origin, resolution='pending')
+    return None
+
+
 def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=None,
                        existing=None, character_id='character') -> dict:
     """Fit approved landmarks first, then semantic parts, then measured bounds.
@@ -121,7 +129,7 @@ def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=Non
     if existing is not None:
         validate_skeleton(existing)
         return dict(skeleton=deepcopy(existing), controllers=dict(ik=[], constraints=[]),
-                    attachments=[], uncertainties=[], status='preserved-existing-rig')
+                    attachments=[], uncertainties=[], fitted_uncertainties=[], status='preserved-existing-rig')
     template = load_rig_template(template) if isinstance(template, (str, Path)) else deepcopy(template)
     _validate_template_semantics(template)
     analysis = analyze_geometry(geometry)
@@ -167,10 +175,9 @@ def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=Non
     # actual annotations before computing status or returning the fitted rig.
     validate_skeleton(skeleton)
     for name, origin in evidence.items():
-        if origin['source'] in ('geometry-fit', 'semantic-part', 'import-metadata') or origin['confidence'] < .9:
-            uncertainties.append(dict(element=name, code='RIG_ANATOMY_UNCERTAIN',
-                message='Inspect joint position, direction and anatomical role before production approval.',
-                evidence=origin, resolution='pending'))
+        observation = fitted_anatomy_uncertainty(name, origin)
+        if observation is not None:
+            uncertainties.append(observation)
     controllers = dict(ik=deepcopy(template['ik']), constraints=deepcopy(template['constraints']))
     for chain in controllers['ik']:
         chain['pole'] = (np.asarray(chain['pole'])*factor+offset).tolist()
@@ -185,5 +192,6 @@ def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=Non
         socket['owner'] = character_id
         socket['transform']['translation'] = (np.asarray(socket['transform']['translation'])*float(factor[1])).tolist()
     return dict(skeleton=skeleton, controllers=controllers, attachments=attachments,
-                uncertainties=uncertainties, status='needs-correction' if uncertainties else 'skeleton-generated',
+                uncertainties=uncertainties, fitted_uncertainties=[object_hash(issue) for issue in uncertainties],
+                status='needs-correction' if uncertainties else 'skeleton-generated',
                 analysis=analysis, template_id=template['id'], template_version=template['version'])
