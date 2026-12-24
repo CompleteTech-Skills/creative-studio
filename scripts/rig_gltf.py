@@ -453,18 +453,21 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
     return mesh_nodes
 
 
-def export_geometry(geometry, destination: str | Path, *, provenance=None) -> dict:
-    """Export actual unrigged input geometry for reproducible import demonstrations."""
+def export_geometry(geometry, destination: str | Path, *, provenance=None, variants=None) -> dict:
+    """Export actual unrigged input geometry, optionally with several material looks."""
     from rig_errors import sha256
     builder = GltfBuilder()
     nodes = _export_geometry(builder, geometry)
+    if variants is not None:
+        from lookdev_gltf_variants import write_variants
+        write_variants(builder.json, geometry, variants)
     builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
     if provenance:builder.json['asset']['extras'] = dict(hatchSource=provenance)
     builder.write(destination)
     return dict(path=str(destination), sha256=sha256(destination), vertices=geometry.vertex_count, skinned=False)
 
 
-def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
+def export_gltf(rig, destination: str | Path, *, bake=True, variants=None) -> dict:
     """Export evaluated channels; Blender/IK constraints are not claimed to survive."""
     from rig_animation import bake_clip, validate_animation
     from rig_errors import sha256
@@ -486,6 +489,9 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
         builder.json['nodes'].append(node)
     root_node = bone_nodes[rig.skeleton['root']]
     mesh_nodes = _export_geometry(builder, rig.geometry, weights=rig.weights, bone_nodes=bone_nodes, root_node=root_node)
+    if variants is not None:
+        from lookdev_gltf_variants import write_variants
+        write_variants(builder.json, rig.geometry, variants)
     builder.json['scenes'] = [dict(nodes=[root_node, *mesh_nodes.values()])]
     key_count = 0
     for clip in rig.clips.values():

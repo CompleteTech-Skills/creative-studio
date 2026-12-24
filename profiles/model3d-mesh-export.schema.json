@@ -187,6 +187,16 @@
       },
       "minItems": 1,
       "maxItems": 128
+    },
+    "material_variants": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 4096,
+        "pattern": "^[^\\ud800-\\udfff]*(?![\\s\\S])"
+      },
+      "minItems": 1,
+      "maxItems": 1024
     }
   },
   "required": [
