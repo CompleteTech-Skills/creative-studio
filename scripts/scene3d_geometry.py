@@ -103,14 +103,19 @@ def plane(width=1, depth=1):
 def revolve(profile, segments=24):
     count(segments,'segments')
     require(len(profile) >= 2 and all(math.isfinite(r) and math.isfinite(y) and r >= 0 for r,y in profile), 'Invalid revolution profile.')
+    # Repeating the first point closes the profile: the last band joins the first
+    # ring instead of a coincident copy that would leave an open seam. The tolerance
+    # only absorbs rounding; two distinct points enclose nothing and stay open.
+    tolerance = 1e-12*max(max(abs(r),abs(y)) for r,y in profile)
+    closed = len(profile) >= 4 and all(abs(a-b) <= tolerance for a,b in zip(profile[0],profile[-1]))
     vertices, rings, faces = [], [], []
-    for radius,y in profile:
+    for radius,y in profile[:-1] if closed else profile:
         if radius == 0:
             rings.append([len(vertices)]); vertices.append([0,y,0])
         else:
             rings.append(list(range(len(vertices),len(vertices)+segments)))
             vertices += [[radius*math.cos(2*math.pi*i/segments), y, radius*math.sin(2*math.pi*i/segments)] for i in range(segments)]
-    for a,b in zip(rings,rings[1:]):
+    for a,b in zip(rings,rings[1:]+rings[:1] if closed else rings[1:]):
         require(len(a)>1 or len(b)>1, 'Adjacent axis points make no surface.')
         for i in range(segments):
             j=(i+1)%segments
