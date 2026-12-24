@@ -14,7 +14,7 @@ from rig_errors import atomic_json, require, sha256
 from rig_facial import apply_expressions, appendage_controls, finger_controls, gaze_at
 from rig_geometry import vertex_normals
 from rig_gltf import export_geometry, export_gltf
-from rig_ik import solve_ik
+from rig_ik import carried_pole,solve_ik
 from rig_jobs import create_run, save_rig
 from rig_math import axis_angle, decompose, unit
 from rig_models import Geometry, Mesh, load_rig
@@ -156,7 +156,9 @@ def author_motions(rig,archetype,*,fps=12):
         clips[name]=clip;return clip
     def rotate(pose,name,axis,value):return rotate_bone(skeleton,pose,name,axis_angle(axis,value))
     def foot_target(pose,chain,target):
-        return solve_ik(skeleton,pose,chain,target,orientation=decompose(world[chain['bones'][-1]])['rotation'],constraints=constraints).pose
+        # The same pole as a live contact, so a limb keeps its bend where it plants.
+        return solve_ik(skeleton,pose,chain,target,pole=carried_pole(skeleton,pose,chain),
+                        orientation=decompose(world[chain['bones'][-1]])['rotation'],constraints=constraints).pose
     authored('neutral',lambda t:neutral_pose(skeleton),loop=True)
     if archetype=='robotic':
         def hinge(t):

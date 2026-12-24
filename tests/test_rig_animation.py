@@ -5,9 +5,10 @@ import unittest
 import numpy as np
 from rig_test_helpers import fixture
 from rig_animation import (evaluate_track,evaluate_animation,validate_animation,blend_poses,crossfade,bake_clip,reduce_keys,clip_from_poses)
-from rig_skeleton import neutral_pose,rotate_bone,evaluate_fk
+from rig_ik import carried_pole,solve_ik
+from rig_skeleton import neutral_pose,rotate_bone,evaluate_fk,skeleton_from_heads
 from rig_math import decompose
-from rig_math import axis_angle,qangle
+from rig_math import axis_angle,matrix_quaternion,qangle,qmatrix,qmul
 from rig_facial import apply_expressions
 from rig_retarget import build_retarget_profile,retarget_animation,retarget_pose
 from rig_skinning import evaluate_deformation
@@ -126,3 +127,145 @@ class RigAnimationTests(unittest.TestCase):
                 profile['morph_mapping']=mapping
                 with self.assertRaises(RigError) as caught:retarget_pose(source,target,pose,profile)
                 self.assertEqual(caught.exception.report['code'],'RIG_RETARGET_MORPH')
+
+
+class TravellingContactTests(unittest.TestCase):
+    """Limbs held by live contacts keep their bend wherever the character goes."""
+    # Joints off the plane of root, target and pole, so a wrong pole shows in every direction.
+    HEADS = dict(root=(None, [0, 0, 0], [0, .1, 0]), pelvis=('root', [0, .9, 0], [0, 1.1, 0]),
+                 thigh=('pelvis', [.14, .9, 0], [.15, .5, .05]), shin=('thigh', [.15, .5, .05], [.16, .1, 0]),
+                 foot=('shin', [.16, .1, 0], [.16, .05, .1]), chest=('pelvis', [0, 1.1, 0], [0, 1.4, 0]),
+                 upper=('chest', [.2, 1.4, 0], [.45, 1.2, .02]), fore=('upper', [.45, 1.2, .02], [.65, 1., .06]),
+                 hand=('fore', [.65, 1., .06], [.7, .95, .07]))
+    CHAINS = dict(leg=(['thigh', 'shin', 'foot'], [.2, .5, .8], [.2, .16, .12]),
+                  arm=(['upper', 'fore', 'hand'], [.6, 1., -.8], [.5, 1.15, .25]))
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.rig = fixture(self.temp.name, animated=False)
+        self.rig.manifest['skeleton'] = skeleton_from_heads(
+            [dict(id=name, role=name, parent=parent, head=head, tail=tail)
+             for name, (parent, head, tail) in self.HEADS.items()])
+        self.set_solver('two-bone')
+
+    def set_solver(self, solver):
+        self.rig.manifest['controllers']['ik'] = [
+            dict(schema_version=1, id=name, bones=bones, solver=solver, pole=pole, tolerance=1e-6, iterations=128)
+            for name, (bones, pole, _) in self.CHAINS.items()]
+
+    def root_values(self, placement):
+        """Local root channels that move the whole rest character by a similarity."""
+        rest = next(b['rest'] for b in self.rig.skeleton['bones'] if b['id'] == 'root')
+        scale = float(np.linalg.norm(placement[:3, 0]))
+        rotation = matrix_quaternion(placement[:3, :3]/scale)
+        return dict(translation=(placement[:3, :3] @ rest['translation']+placement[:3, 3]).tolist(),
+                    rotation=qmul(rotation, rest['rotation']).tolist(), scale=(scale*np.asarray(rest['scale'])).tolist())
+
+    def held(self, placement=None, bones=None):
+        """Evaluate one frame with a planted foot and hand on a character at `placement`."""
+        placement = np.eye(4) if placement is None else placement
+        pose = neutral_pose(self.rig.skeleton);pose['bones'].update(deepcopy(bones or {}))
+        if not np.array_equal(placement, np.eye(4)):pose['bones']['root'] = self.root_values(placement)
+        clip = clip_from_poses(self.rig, 'held', [0., 1.], [pose, pose])
+        clip['contacts'] = [dict(schema_version=1, id=name, chain=name, start=0., end=1., kind='foot',
+                                 target=(placement @ [*target, 1.])[:3].tolist())
+                            for name, (_, _, target) in self.CHAINS.items()]
+        result = evaluate_animation(self.rig, clip, .5)
+        self.assertEqual(len(result['contacts']), 2)
+        self.assertTrue(all(row['converged'] for row in result['contacts']))
+        return evaluate_fk(self.rig.skeleton, result['pose'])
+
+    def assert_same_character(self, near, placement, bones=None):
+        far = self.held(placement, bones)
+        # Two-bone solves allow only for rounding of the world coordinates. FABRIK
+        # stops anywhere within the chain's tolerance, which does not scale.
+        tolerance = 1e-9*(1+float(np.linalg.norm(placement[:3, 3])))
+        if self.rig.manifest['controllers']['ik'][0]['solver'] == 'fabrik':tolerance += 1e-5
+        for name in near:
+            np.testing.assert_allclose(far[name], placement @ near[name], rtol=0, atol=tolerance, err_msg=name)
+
+    def test_far_limbs_match_the_origin_in_every_direction(self):
+        directions = [d for d in np.ndindex(3, 3, 3) if d != (1, 1, 1)]
+        for solver, distances in (('two-bone', (1000.,)), ('fabrik', (12.,))):
+            self.set_solver(solver);near = self.held()
+            for distance in distances:
+                for direction in directions:
+                    step = np.array(direction, float)-1
+                    placement = np.eye(4);placement[:3, 3] = distance*step/np.linalg.norm(step)
+                    with self.subTest(solver=solver, distance=distance, direction=step.tolist()):
+                        self.assert_same_character(near, placement)
+
+    def test_turned_and_scaled_characters_match_the_origin(self):
+        # The pelvis and chest are turned as well, so the limb's own parent is not at rest.
+        bones = {}
+        for name, axis, angle in (('pelvis', [0, 1, 0], .3), ('chest', [1, 0, 0], -.25)):
+            rest = next(b['rest']['rotation'] for b in self.rig.skeleton['bones'] if b['id'] == name)
+            bones[name] = dict(rotation=qmul(rest, axis_angle(axis, angle)).tolist())
+        for solver in ('two-bone', 'fabrik'):
+            self.set_solver(solver);near = self.held(bones=bones)
+            for axis, angle, scale in (([0, 1, 0], math.pi/2, 1.), ([0, 1, 0], math.pi, 1.), ([0, 1, 0], -2.2, 1.7),
+                                       ([1, 0, 0], math.pi, 1.), ([1, 2, -1], 1.9, .6)):
+                for travel in ([0, 0, 0], [-7, 3, 11]):
+                    placement = np.eye(4);placement[:3, 3] = travel
+                    placement[:3, :3] = scale*qmatrix(axis_angle(axis, angle))
+                    with self.subTest(solver=solver, axis=axis, angle=angle, scale=scale, travel=travel):
+                        self.assert_same_character(near, placement, bones)
+
+    def test_pose_without_root_motion_keeps_the_stored_pole(self):
+        skeleton = self.rig.skeleton;pose = neutral_pose(skeleton)
+        rest = next(b['rest']['rotation'] for b in skeleton['bones'] if b['id'] == 'pelvis')
+        pose['bones']['pelvis'] = dict(rotation=qmul(rest, axis_angle([0, 1, 0], .4)).tolist())
+        actual = self.held(bones=pose['bones'])
+        for chain in self.rig.manifest['controllers']['ik']:
+            pose = solve_ik(skeleton, pose, chain, self.CHAINS[chain['id']][2]).pose
+        expected = evaluate_fk(skeleton, pose)
+        for name in expected:np.testing.assert_array_equal(actual[name], expected[name], err_msg=name)
+
+    def test_long_travel_keeps_every_bend_live_looped_and_baked(self):
+        skeleton = self.rig.skeleton;stride = .4
+        for heading in (0., math.pi/2, -2.4):
+            turn = np.eye(4);turn[:3, :3] = qmatrix(axis_angle([0, 1, 0], heading))
+            def frame(travel):
+                placement = turn.copy();placement[:3, 3] = turn[:3, :3] @ [0, 0, travel]
+                pose = neutral_pose(skeleton);pose['bones']['root'] = self.root_values(placement)
+                return pose
+            def contacts(steps):
+                # Each limb holds a point for one stride while the body passes over it.
+                return [dict(schema_version=1, id=f'{name}-{step}', chain=name, start=step*.5, end=(step+1)*.5, kind='foot',
+                             target=(turn[:3, :3] @ (np.array(target)+[0, 0, (step+.5)*stride])).tolist())
+                        for step in range(steps) for name, (_, _, target) in self.CHAINS.items()]
+            def bends(result):
+                world = evaluate_fk(skeleton, result['pose']);values = []
+                for bones, _, _ in self.CHAINS.values():
+                    first, middle, last = (world[name][:3, 3] for name in bones)
+                    values.append(float((turn[:3, :3].T @ (middle-(first+last)/2))[2]))
+                return values
+            loop = clip_from_poses(self.rig, 'loop', [0., .5], [frame(0), frame(stride)], loop=True, contacts=contacts(1))
+            steps = 26  # 10.4 meters
+            long = clip_from_poses(self.rig, 'long', [0., steps*.5], [frame(0), frame(steps*stride)], contacts=contacts(steps))
+            baked = bake_clip(self.rig, long, fps=8);self.assertEqual(baked['contacts'], [])
+            for step in (0, 2, 11, 25):
+                for phase in (.1, .4):
+                    time = step*.5+phase
+                    for label, result in (('loop', evaluate_animation(self.rig, loop, time, loop=True)),
+                                          ('long', evaluate_animation(self.rig, long, time)),
+                                          ('baked', evaluate_animation(self.rig, baked, time))):
+                        with self.subTest(heading=heading, time=time, playback=label):
+                            leg, arm = bends(result)
+                            self.assertGreater(leg, .05);self.assertLess(arm, -.05)
+                            self.assertTrue(all(row['residual_m'] <= 1e-6 for row in result['contacts']))
+
+    def test_limb_that_starts_at_the_root_takes_only_its_travel(self):
+        chain = dict(self.rig.manifest['controllers']['ik'][0], bones=['root', 'pelvis', 'thigh'], pole=[1., 2., 3.])
+        rest = next(b['rest'] for b in self.rig.skeleton['bones'] if b['id'] == 'root')
+        pose = neutral_pose(self.rig.skeleton)
+        pose['bones']['root'] = dict(rotation=qmul(rest['rotation'], axis_angle([0, 0, 1], 1.)).tolist())
+        np.testing.assert_array_equal(carried_pole(self.rig.skeleton, pose, chain), [1., 2., 3.])
+        pose['bones']['root']['translation'] = (np.asarray(rest['translation'])+[4, 5, 6]).tolist()
+        np.testing.assert_allclose(carried_pole(self.rig.skeleton, pose, chain), [5., 7., 9.], atol=1e-12)
+
+    def test_unrepresentable_carried_pole_is_refused(self):
+        chain = dict(self.rig.manifest['controllers']['ik'][0], pole=[1e308, 0., 0.])
+        pose = neutral_pose(self.rig.skeleton);pose['bones']['root'] = dict(translation=[1e308, 0., 0.])
+        with self.assertRaises(RigError) as caught:carried_pole(self.rig.skeleton, pose, chain)
+        self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
