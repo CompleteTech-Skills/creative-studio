@@ -184,6 +184,36 @@ class CreaseNormals(unittest.TestCase):
             self.assertShaded(result, source)
             self.assertEqual(len(result.positions), 7)
 
+    def test_skinny_valid_faces_keep_their_own_normal(self):
+        for height in (1e-15, 1e-300):
+            with self.subTest(height=height):
+                source = Mesh('skinny', np.array([[0., 0, 0], [1, 0, 0], [1, height, 0]]), np.array([[0, 1, 2]]))
+                self.assertEqual(topology_report(source)['degenerate_faces'], [])
+                result = split_normals_by_angle(source)
+                self.assertShaded(result, source)
+                np.testing.assert_array_equal(result.attributes['NORMAL'], [[0, 0, 1]]*3)
+
+    def test_faces_sharing_one_edge_pair_by_angle_not_by_order(self):
+        # Stored neighbours are far apart; 0 with 20 and 180 with 200 degrees are close.
+        turns = np.radians([0, 180, 20, 200])
+        wings = np.stack((0*turns, np.cos(turns), np.sin(turns)), axis=1)
+        source = Mesh('wings', np.concatenate(([[0., 0, 0], [1, 0, 0]], wings)),
+                      np.array([[0, 1, 2 + i] for i in range(4)]))
+        result = split_normals_by_angle(source, 30)
+        self.assertShaded(result, source)
+        self.assertEqual(len(result.positions), 8)
+        shared = result.triangles[:, :2]
+        np.testing.assert_array_equal(shared[0], shared[2])
+        np.testing.assert_array_equal(shared[1], shared[3])
+        self.assertFalse(set(shared[0]) & set(shared[1]))
+
+    def test_coplanar_faces_meeting_at_one_vertex_keep_it_shared(self):
+        source = Mesh('bowtie', np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]]),
+                      np.array([[0, 1, 2], [0, 3, 4]]))
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        np.testing.assert_array_equal(result.triangles, source.triangles)
+
     def test_source_is_unchanged_and_result_is_repeatable(self):
         source = primitive('cylinder').mesh
         before = copy.deepcopy(source)

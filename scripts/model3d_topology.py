@@ -478,9 +478,12 @@ def split_normals_by_angle(mesh: Mesh, crease_angle_deg=30.0, *, limits=None) ->
             set(target) - {'POSITION'} for target in mesh.morphs.values()),
             'MODEL3D_TOPOLOGY_ATTRIBUTE', 'Splitting authored tangent/directional morph frames is unsupported.')
     cross, _ = _face_vectors(mesh)
-    measurable = np.max(np.abs(cross), axis=1) > np.finfo(np.float64).eps * 64
+    scale = np.max(np.abs(cross), axis=1)
+    measurable = ~_degenerate(mesh) & (scale > 0)
     unit = np.zeros(cross.shape)
-    unit[measurable] = cross[measurable] / np.linalg.norm(cross[measurable], axis=1)[:, None]
+    # Scale first: squaring a skinny face's tiny cross product would underflow.
+    unit[measurable] = cross[measurable] / scale[measurable, None]
+    unit[measurable] /= np.linalg.norm(unit[measurable], axis=1)[:, None]
     parent = _smooth_corners(mesh, unit, measurable, float(crease_angle_deg))
 
     source = mesh.triangles.reshape(-1).tolist()
