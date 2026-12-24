@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch cnc-toolpath-spec v1",
+  "description": "Structural validation only; runtime also checks sizes against each other, IDs and paths.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "cnc-toolpath-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "basis": "right-handed-z-up",
+        "unit": "mm",
+        "angles": "degree",
+        "spindle_axis": "+Z",
+        "tab_width": "material-left-along-the-part-edge",
+        "tab_height": "up-from-the-bottom-of-the-cut"
+      }
+    },
+    "dialect": {
+      "enum": [
+        "grbl",
+        "linuxcnc"
+      ]
+    },
+    "stock_bounds_mm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "minimum": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number",
+            "minimum": -1000000.0,
+            "maximum": 1000000.0
+          }
+        },
+        "maximum": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number",
+            "minimum": -1000000.0,
+            "maximum": 1000000.0
+          }
+        }
+      },
+      "required": [
+        "minimum",
+        "maximum"
+      ],
+      "description": "Raw material before cutting, as [x, y, z] corners in work coordinates."
+    },
+    "safe_z_mm": {
+      "type": "number",
+      "minimum": -1000000.0,
+      "maximum": 1000000.0,
+      "description": "Height for moves between cuts, in work coordinates. Above the stock."
+    },
+    "cutter_diameter_mm": {
+      "type": "number",
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Diameter of the flat end mill."
+    },
+    "step_over_fraction": {
+      "type": "number",
+      "minimum": 1e-06,
+      "maximum": 0.9,
+      "description": "Distance between two passes, divided by the cutter diameter."
+    },
+    "step_down_mm": {
+      "type": "number",
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Largest depth that one pass removes."
+    },
+    "pocket_strategy": {
+      "enum": [
+        "spiral",
+        "zigzag"
+      ]
+    },
+    "feed_rate_mm_min": {
+      "type": "number",
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Speed of the cutter while it cuts sideways."
+    },
+    "plunge_rate_mm_min": {
+      "type": "number",
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Speed of the cutter while it moves down into material."
+    },
+    "rapid_rate_mm_min": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Speed of the machine between cuts. Null when not known."
+    },
+    "spindle_speed_rpm": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Spindle speed. Null when the operator sets it on the machine."
+    },
+    "holding_tabs": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tab_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024,
+          "description": "Tabs on each outline that is cut out."
+        },
+        "tab_width_mm": {
+          "type": "number",
+          "minimum": 1e-06,
+          "maximum": 1000000.0,
+          "description": "Length of material left along the edge of the part. The cutter stays up for this length plus its own diameter."
+        },
+        "tab_height_mm": {
+          "type": "number",
+          "minimum": 1e-06,
+          "maximum": 1000000.0,
+          "description": "Thickness of material left, up from the bottom of the cut."
+        }
+      },
+      "required": [
+        "tab_count",
+        "tab_width_mm",
+        "tab_height_mm"
+      ],
+      "description": "Bridges that hold a part in the stock. Null when the parts are held another way."
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "dialect",
+    "stock_bounds_mm",
+    "safe_z_mm",
+    "cutter_diameter_mm",
+    "step_over_fraction",
+    "step_down_mm",
+    "pocket_strategy",
+    "feed_rate_mm_min",
+    "plunge_rate_mm_min",
+    "rapid_rate_mm_min",
+    "spindle_speed_rpm",
+    "holding_tabs"
+  ]
+}
