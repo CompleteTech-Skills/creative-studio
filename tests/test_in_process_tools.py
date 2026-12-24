@@ -83,7 +83,7 @@ class InProcessToolTests(unittest.TestCase):
             prepared = Path(td).resolve() / 'prepared'
             build_run(prepared, ROOT / 'examples/game-npc.json', validate=False)
             trees = []
-            for name, in_process in (('separate', False), ('shared', True)):
+            for name, in_process in (('separate', False), ('together', True)):
                 run = Path(td).resolve() / name / 'run'  # Same length and shape of path.
                 shutil.copytree(prepared, run)
                 with tools.in_process_scripts() if in_process else contextlib.nullcontext():

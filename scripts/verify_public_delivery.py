@@ -47,6 +47,7 @@ SCENES = (('seed-exchange', 432, 36), ('garden-promise', 264, 22))  # Name, fram
 # waiting for child processes, and at most 6.
 MIN_TEST_WORKERS, MAX_TEST_WORKERS = 4, 6
 REGRESSION_SECONDS = 25 * 60  # Below the 45 minute CI job limit, so a hang is reported.
+STOP_SECONDS = 30  # Longest wait for killed workers to be gone.
 # These tests give a real child process 0.2 to 3 seconds, so a busy computer could
 # fail them. They run one at a time after the shared work is done.
 EXCLUSIVE_MODULES = frozenset({'test_decomposition_analysis.py', 'test_silent_video.py'})
@@ -213,8 +214,12 @@ def _run_shards(shards, directory, logs, deadline):
         raise
     finally:
         if late:
-            for child in multiprocessing.active_children():
+            children = multiprocessing.active_children()
+            for child in children:
                 child.kill()
+            gone = time.monotonic() + STOP_SECONDS
+            for child in children:  # Windows keeps a dying worker's log file open.
+                child.join(max(0, gone - time.monotonic()))
         for pool in pools:
             pool.shutdown(wait=not late, cancel_futures=True)
     for shard in pending:

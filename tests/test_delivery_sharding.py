@@ -1,5 +1,6 @@
 """Splitting the regression scope over processes must never lose or hide a test."""
 from functools import partial
+import multiprocessing
 from pathlib import Path
 import re
 import sys
@@ -106,7 +107,15 @@ class ShardedRegressionTests(unittest.TestCase):
 
     def test_hung_worker_is_stopped_at_the_time_limit(self):
         hang = PASSING.format(name='hang').replace('pass\n', '__import__("time").sleep(600)\n')
-        report, _ = self.run_gate({'test_shard_h.py': hang}, workers=1, time_limit=2)
+        stopped, kill = [], multiprocessing.process.BaseProcess.kill
+
+        def slow_kill(process):  # Windows also returns before the process is gone.
+            stopped.append(process)
+            threading.Timer(.3, kill, (process,)).start()
+        with patch.object(multiprocessing.process.BaseProcess, 'kill', slow_kill):
+            report, _ = self.run_gate({'test_shard_h.py': hang}, workers=1, time_limit=2)
+            # Windows can't delete a log that a dying worker still has open.
+            self.assertEqual([process.is_alive() for process in stopped], [False])
         self.assertFalse(report['ok'])
         self.assertLess(report['seconds'], 60)
         self.assertIn('still running at the time limit', report['failure_details'][0]['traceback'])
