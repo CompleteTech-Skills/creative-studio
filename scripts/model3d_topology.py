@@ -10,12 +10,16 @@ from __future__ import annotations
 import copy
 import math
 from collections import deque
+from dataclasses import replace
 from fractions import Fraction
 import numpy as np
 
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
 from rig_models import Geometry, Mesh, validate_geometry
+
+# Float32 storage moves a face angle that equals the crease by about this much.
+_CREASE_TOLERANCE_DEG = 1e-4
 
 
 def _limits(limits):
@@ -383,6 +387,154 @@ def shade_mesh(mesh: Mesh, *, mode='smooth', limits=None) -> Mesh:
         result = copy.deepcopy(mesh)
     result.attributes['NORMAL'] = _normals(result)
     _check(result, limits)
+    return result
+
+
+def _smooth_pairs(refs, unit):
+    """Return the pairs of edge uses that can smooth, nearest face angle first."""
+    if len(refs) == 2:
+        return [(refs[0], refs[1])]
+    if len(refs) < 2:
+        return []
+    # Faces around one edge have normals on one circle. Neighbours in that order
+    # connect every pair within the crease angle without comparing all pairs.
+    normals = unit[[ref[0] for ref in refs]]
+    turns = np.cross(normals[0], normals)
+    side = np.cross(turns[np.argmax(np.sum(turns * turns, axis=1))], normals[0])
+    length = float(np.linalg.norm(side))
+    around = np.arctan2(normals @ (side / length if length else side), normals @ normals[0])
+    order = [refs[i] for i in np.argsort(around, kind='stable')]
+    return list(zip(order, order[1:] + order[:1]))
+
+
+def _smooth_corners(mesh, unit, measurable, crease_angle_deg):
+    """Group face corners joined through edges no sharper than the crease angle."""
+    edges = {}
+    for face in np.flatnonzero(measurable).tolist():
+        tri = mesh.triangles[face].tolist()
+        for i in range(3):
+            j = (i + 1) % 3
+            low, high = (i, j) if tri[i] < tri[j] else (j, i)
+            edges.setdefault((tri[low], tri[high]), []).append((face, face*3+low, face*3+high))
+    # Attribute seams and unwelded faces have separate indices at one position.
+    # Only open indexed edges pair this way, so closed touching shells stay apart.
+    _, position = np.unique(mesh.positions, axis=0, return_inverse=True)
+    position = position.reshape(-1).tolist()
+    seams, pairs = {}, []
+    for (a, b), refs in edges.items():
+        if len(refs) == 1:
+            face, low, high = refs[0]
+            if position[a] > position[b]:
+                a, b, low, high = b, a, high, low
+            seams.setdefault((position[a], position[b]), []).append((face, low, high))
+        else:
+            pairs += _smooth_pairs(refs, unit)
+    for refs in seams.values():
+        pairs += _smooth_pairs(refs, unit)
+    parent = list(range(len(mesh.triangles) * 3))
+    if pairs:
+        a = unit[[first[0] for first, _ in pairs]]
+        b = unit[[second[0] for _, second in pairs]]
+        angle = np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b), axis=1), np.sum(a * b, axis=1)))
+        for i in np.flatnonzero(angle <= crease_angle_deg + _CREASE_TOLERANCE_DEG).tolist():
+            first, second = pairs[i]
+            _join(parent, first[1], second[1])
+            _join(parent, first[2], second[2])
+    return parent
+
+
+def _root(parent, item):
+    while parent[item] != item:
+        parent[item] = parent[parent[item]]
+        item = parent[item]
+    return item
+
+
+def _join(parent, a, b):
+    a, b = _root(parent, a), _root(parent, b)
+    parent[max(a, b)] = min(a, b)
+
+
+def split_normals_by_angle(mesh: Mesh, crease_angle_deg=30.0, *, limits=None) -> Mesh:
+    """Recompute unit normals, splitting vertices only across sharp edges.
+
+    An edge is sharp when its face normals differ by more than crease_angle_deg.
+    Every triangle keeps its order, winding, corner positions, UVs, colors and
+    position morphs; authored normals are replaced. Vertices that still agree in
+    every value stay shared, so a surface without sharp edges keeps its indexing.
+    Open edges that coincide exactly also smooth, which carries normals across UV
+    seams without merging them and welds unindexed smooth faces.
+
+    Zero-area faces never join two smooth regions. A vertex used by no measurable
+    face keeps its supplied normal, or +Y without a usable one, because it has no
+    visible shading. Authored tangents and directional morphs are rejected, as in
+    shade_mesh, and exactly cancelling faces have no normal and fail.
+    """
+    limits = _check(mesh, limits)
+    require(isinstance(crease_angle_deg, (int, float, np.integer, np.floating))
+            and not isinstance(crease_angle_deg, bool) and 0 <= crease_angle_deg <= 180,
+            'MODEL3D_TOPOLOGY', 'Crease angle must be a finite number of degrees from 0 to 180.')
+    require('TANGENT' not in mesh.attributes and not any(
+            set(target) - {'POSITION'} for target in mesh.morphs.values()),
+            'MODEL3D_TOPOLOGY_ATTRIBUTE', 'Splitting authored tangent/directional morph frames is unsupported.')
+    cross, _ = _face_vectors(mesh)
+    measurable = np.max(np.abs(cross), axis=1) > np.finfo(np.float64).eps * 64
+    unit = np.zeros(cross.shape)
+    unit[measurable] = cross[measurable] / np.linalg.norm(cross[measurable], axis=1)[:, None]
+    parent = _smooth_corners(mesh, unit, measurable, float(crease_angle_deg))
+
+    source = mesh.triangles.reshape(-1).tolist()
+    corners = np.flatnonzero(np.repeat(measurable, 3)).tolist()
+    normals = {}
+    if corners:
+        roots, group = np.unique([_root(parent, c) for c in corners], return_inverse=True)
+        shading = Mesh(mesh.id, mesh.positions[[source[root] for root in roots]], group.reshape(-1, 3))
+        normals = dict(zip(roots.tolist(), _normals(shading)))
+    # Regions meeting only at this vertex need no split when their normals agree.
+    agreeing = {}
+    for corner in corners:
+        root = _root(parent, corner)
+        key = (source[corner], *(np.round(normals[root], 6) + 0.).tolist())
+        _join(parent, agreeing.setdefault(key, root), root)
+
+    arrays = [mesh.positions] + [values for name, values in sorted(mesh.attributes.items()) if name != 'NORMAL']
+    arrays += [target['POSITION'] for _, target in sorted(mesh.morphs.items())]
+    seen = {}
+    identical = [seen.setdefault(tuple(x for values in arrays for x in values[i].tolist()), i)
+                 for i in range(len(mesh.positions))]
+    # Each output vertex is one distinct source value within one smooth region.
+    output = sorted({(identical[source[c]], _root(parent, c)) for c in corners})
+    shaded = {vertex for vertex, _ in output}
+    output = sorted(output + [(vertex, -1) for vertex in set(identical) - shaded])
+    require(len(output) <= limits['vertices'], 'MODEL3D_TOPOLOGY_LIMIT',
+            'Topology output exceeds vertex/triangle budget.')
+    index, first = {}, {}
+    result_normals = np.empty((len(output), 3))
+    for i, (vertex, root) in enumerate(output):
+        index[vertex, root] = i
+        first.setdefault(vertex, i)
+        if root >= 0:
+            result_normals[i] = normals[root]
+            continue
+        supplied = mesh.attributes['NORMAL'][vertex].astype(np.float64) if 'NORMAL' in mesh.attributes else np.zeros(3)
+        scale = np.max(np.abs(supplied))
+        supplied = supplied / scale if scale > 0 else np.array([0., 1., 0.])
+        result_normals[i] = supplied / np.linalg.norm(supplied)
+    triangles = np.array([first[identical[vertex]] for vertex in source], dtype=np.int64)
+    for corner in corners:
+        triangles[corner] = index[identical[source[corner]], _root(parent, corner)]
+    result = _select(mesh, [vertex for vertex, _ in output], triangles.reshape(-1, 3))
+    result.attributes['NORMAL'] = result_normals
+    _check(result, limits)
+    return result
+
+
+def split_geometry_normals(geometry: Geometry, crease_angle_deg=30.0, *, limits=None) -> Geometry:
+    """Apply split_normals_by_angle to each mesh; separate meshes never smooth together."""
+    require(isinstance(geometry, Geometry), 'MODEL3D_TOPOLOGY', 'Expected native Geometry.')
+    result = replace(geometry, meshes=[split_normals_by_angle(mesh, crease_angle_deg, limits=limits)
+                                       for mesh in geometry.meshes])
+    validate_geometry(result, _limits(limits))
     return result
 
 

@@ -24,6 +24,10 @@ The primitive library provides box, plane, cylinder, cone, sphere and torus with
 
 `model3d_topology` exposes measured reports, face components, explicit cleanup, winding orientation, flat/smooth shading, linear subdivision, and explicit convex supporting-plane hole caps. Cleanup is opt-in and does not merge attribute seams or remove disconnected semantic parts. General hole filling/remeshing and robust self-intersection solving are unavailable. Operations return copies; cases whose attributes/morphs cannot be preserved fail explicitly.
 
+`split_normals_by_angle(mesh, crease_angle_deg=30.0)` recomputes unit normals and splits vertices only across edges whose face normals differ by more than the angle, so a cylinder cap shades flat while its wall stays smooth. Positions, triangle order, UVs, colors, position morphs and the material slot are kept; authored normals are replaced. Matching vertices stay shared: a smooth sphere keeps its indexing, and an unwelded triangle mesh becomes compact. Exactly coincident open edges smooth together, so a UV seam keeps separate vertices with equal normals. Zero-area faces never join two smooth regions. A vertex that no measurable face uses keeps its supplied normal, or +Y without a usable one. Tangents and directional morphs are rejected. Separate meshes never smooth together.
+
+Splitting is off by default. `--crease-angle-deg 30` on the `primitive` and `import` commands, or `export_mesh(..., crease_angle_deg=30)`, applies it to the encoded copy only. `editable.json` and `source/` keep the unsplit source, the manifest records the angle, and flat primitives reject the option.
+
 `model3d_mesh_import.import_mesh` returns a context-managed `MeshImport` owning its private source snapshot. Geometry, weights, skeleton, morphs and clips use the existing native importer. Keep the context alive while using its source paths. The import CLI preserves exact originals under `source/` and writes `source.json` alongside the derived mesh. The export hash inventory covers both.
 
 `import_canonical(library, ref)` reads exact versions through `AssetLibrary.resolve/read_file` and retains the original provenance. It supports #138 runtime geometry and the native #139 GLB/glTF producer's `normalized.glb` payload. Automatic selection of that payload requires native producer provenance. For #139, the adapter checks the inventory and conversion report, reproduces the producer's packing at the reported source scale, and checks the registered GLB with the pinned offline Khronos validator. The returned mesh uses the units already baked into the GLB. A manually registered GLB with the same filename can still be selected explicitly at unit scale. The Blender-produced #139 fixture remains outside this adapter.
@@ -38,6 +42,7 @@ OBJ preserves semantic object/material names, UV0, normals, explicit diffuse col
 |---|---|
 | Six real primitives, indexed triangulation, original polygon loops, flat/smooth normals, analytic volumes/winding and allocation boundaries | test_model3d_primitives.py |
 | Duplicate/degenerate/isolation/edge/component measurements, explicit seam-safe cleanup/orientation/subdivision/hole cap | test_model3d_topology.py |
+| Crease splitting, smooth-surface indexing, UV seams, degenerate faces and the export flag | test_model3d_crease_normals.py |
 | Basis/unit/pivot roundtrips, reflection, normal/tangent morph math and converted real three-format outputs | test_model3d_coordinates.py |
 | Genuine OBJ/MTL/GLB/glTF output, material/UV/normal/source-byte preservation, unsupported loss rejection and destination races | test_model3d_interchange.py |
 | Native immutable snapshots, invalid inputs/resources and retained real rig/skin/morph/clip identity | test_model3d_mesh_import.py |
