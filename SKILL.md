@@ -1,9 +1,16 @@
 ---
 name: hatch-pet
-description: Create, import, decompose, rig, animate and review reusable characters, Codex pets, layered 2D casts or genuine 3D meshes. Bind real skeletons, edit FK/IK, retarget motion, and export animated GLB or editable Blender projects. Extract source-bound 2D components, combine character state packs, render scenes, or produce illustrations, pictograms, research stimuli, cursors and craft grids. Uses installed imagegen for raster artwork, separate versioned 2D/3D contracts and explicit review. Does not install, publish or certify external integrations implicitly.
+description: Use to create, import, decompose, rig, animate and review characters, Codex pets, layered 2D casts, 3D meshes (GLB, Blender) and styled raster art. Does not install or publish implicitly.
+metadata:
+  author: CompleteTech LLC
+  tags: [characters, animation, sprites, 3d-rigging, image-generation]
 ---
 
 # Hatch Pet
+
+## Purpose
+
+Turn a concept, reference or existing asset into reusable characters, scenes, illustrations, pictograms, research stimuli, cursors or craft grids, with source and review evidence kept.
 
 Use `profiles/codex-v1.json` for a Codex pet. Its state order, counts, durations, 192×208 cells, 8 columns, transparency rules and package contract are fixed. Existing `examples/*.json` remain supported. For another purpose, use a validated profile or one of the ten [purpose-specific presets](references/additional-uses.md).
 
@@ -89,6 +96,38 @@ Start a model-free regression project with `python scripts/production_regression
 Installation is a separate, explicitly requested action with verified backups and rollback. Package creation, exported adapters, local browser exercises, installation and live integration are different outcomes. Do not claim an external consumer was exercised without evidence. No live installation, publishing or deployment is implied. Never shut down or terminate WSL.
 
 When authorized to delegate, one worker may own one existing generation claim or visual review; keep a single manifest owner. Handoffs retain token, prompt, image roles/hashes, identity and failure history. Workers follow imagegen's required output behavior and return the selected original source plus a QA note. Without delegation, execute sequentially.
+
+## Prerequisites
+
+- Python 3.10+ and Pillow 10.1+. Run `python scripts/doctor.py` first; it reports what is missing.
+- The installed `$imagegen` skill for new raster artwork. The scripts themselves call no image model.
+- Optional: `requirements-rig.txt` and Blender for 3D work, FFmpeg/ffprobe for movies, Playwright for browser checks.
+
+## Available Scripts
+
+| Script | Use it to |
+| --- | --- |
+| `scripts/hatch.py` | Prepare, import, decompose, validate, review and export; `rig` and `states` subcommands |
+| `scripts/production.py` | Build casts, clips, scenes and renders |
+| `scripts/animation3d.py` | Validate and sample 3D animation documents |
+| `scripts/model3d.py` | Validate 3D models; `mesh` creates, imports and exports geometry |
+| `scripts/scene3d_edit.py` | Edit and evaluate 3D scenes |
+
+Run each from this skill's directory: `python scripts/hatch.py doctor`. If the harness has a `run_script` tool, pass it the same script path and arguments. Add `--help` for flags.
+
+## Limitations
+
+- Catalog states, presets and validated contracts are definitions, not finished or approved artwork.
+- Passing validation is not visual approval; a changed artifact needs a fresh review.
+- GLB keeps evaluated motion, not every native control or constraint.
+
+## Troubleshooting
+
+| Error | Cause | Solution |
+| --- | --- | --- |
+| `Pillow is missing` or `Pillow >=10.1 is required` | Missing or old Pillow | Install it in the interpreter that runs the scripts |
+| `RIG_DEPENDENCY` | 3D packages missing | Install `requirements-rig.txt` |
+| `run exists; use resume` | The run directory holds an earlier run | Run `resume`, or choose a new `--run-dir` |
 
 ## Reference map
 
