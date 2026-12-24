@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import numpy as np
-from rig_contracts import DEFAULT_LIMITS, validate_contract
+from rig_contracts import merge_limits, validate_contract
 from rig_errors import require
 from rig_math import (IDENTITY_Q, bone_matrix, decompose, qmul, quaternion,
                       transform_matrix, transform_points, vector)
@@ -51,8 +51,9 @@ def evaluate_fk(skeleton: dict, pose: dict | None = None) -> dict[str, np.ndarra
 
 
 def validate_skeleton(skeleton: dict, limits=None) -> dict:
+    limits = merge_limits(limits)
     validate_contract(skeleton, 'Skeleton')
-    require(len(skeleton['bones']) <= (limits or DEFAULT_LIMITS)['bones'], 'RIG_LIMIT_BONES', 'Bone budget exceeded.')
+    require(len(skeleton['bones']) <= limits['bones'], 'RIG_LIMIT_BONES', 'Bone budget exceeded.')
     world = evaluate_fk(skeleton)
     bones = {b['id']: b for b in skeleton['bones']}
     for bone in bones.values():
