@@ -15,7 +15,7 @@ defaults:
 jobs:
   windows-handle-publication:
     name: Actual Windows pinned publication and SQLite
-    runs-on: windows-latest
+    runs-on: [self-hosted, windows, x64, cs-windows]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

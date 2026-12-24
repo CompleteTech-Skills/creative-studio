@@ -16,7 +16,7 @@ defaults:
 jobs:
   compatibility-2d:
     name: Existing 2D compatibility
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, cs-linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -36,7 +36,7 @@ jobs:
           path: rig-compatibility-2d.log
   schema-math:
     name: 3D contracts and mathematical expectations
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, cs-linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -63,7 +63,7 @@ jobs:
           path: rig-schema-math.log
   rig-generation-skinning:
     name: Rig generation and real skinning
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, cs-linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -81,7 +81,7 @@ jobs:
           path: rig-rig-generation-skinning.log
   animation-ik:
     name: Animation, constraints, contacts and IK
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, cs-linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -98,7 +98,7 @@ jobs:
           path: rig-animation-ik.log
   interchange:
     name: Import/export and Khronos interoperability
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, cs-linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -121,7 +121,7 @@ jobs:
           path: rig-interchange.log
   blender:
     name: Blender headless save/reopen and deformation
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, cs-linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -197,7 +197,7 @@ jobs:
   browser:
     name: Three.js browser playback and vertex comparison
     # Playwright 1.55.0 supports Ubuntu 24.04; ubuntu-latest now selects 26.04.
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, cs-linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -217,7 +217,7 @@ jobs:
             /tmp/rig-browser-gate/**/preview/*.png
   demonstrations:
     name: Three-character and mechanical demonstrations
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, cs-linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -240,7 +240,7 @@ jobs:
             /tmp/rig-demo-gate/**/preview/*.png
   artifact-integrity:
     name: Operations, local API and archive restoration
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, cs-linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
