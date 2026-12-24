@@ -23,9 +23,15 @@ jobs:
     runs-on: ${{ fromJSON('{"ubuntu-latest":["self-hosted","linux","x64","cs-linux"],"ubuntu-24.04":["self-hosted","linux","x64","cs-linux"],"windows-latest":["self-hosted","windows","x64","cs-windows"],"macos-latest":"macos-latest"}')[matrix.os] }}
     timeout-minutes: 45
     env:
+      # FFmpeg links to Gyan's Windows builds. Pin the release archive and its asset SHA-256.
+      WINDOWS_FFMPEG_VERSION: '9.0.2'
+      WINDOWS_FFMPEG_SHA256: 60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba
       PYTHONUTF8: '1'
       HATCH_DECOMPOSITION_BROWSER_TEST: '1'
     steps:
+      - name: Configure Playwright browser cache path
+        shell: bash
+        run: echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/ms-playwright" >> "$GITHUB_ENV"
       - name: Fresh public checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -35,10 +41,22 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
-      - name: Install declared dependencies and actual Chromium
-        run: |
-          python -m pip install -r requirements-delivery.txt
-          python -m playwright install --with-deps chromium
+          cache: pip
+          cache-dependency-path: requirements-delivery.txt
+      - name: Cache Playwright Chromium browser
+        id: playwright-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('requirements-delivery.txt') }}
+      - name: Install declared Python dependencies
+        run: python -m pip install -r requirements-delivery.txt
+      - name: Install actual Chromium (cache miss)
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: python -m playwright install --with-deps chromium
+      - name: Ensure Linux Chromium system dependencies (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true' && runner.os == 'Linux'
+        run: python -m playwright install-deps chromium
       - name: Install FFmpeg on Linux if absent
         if: runner.os == 'Linux'
         shell: bash
@@ -54,29 +72,45 @@ jobs:
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             brew install ffmpeg
           fi
-      - name: Install FFmpeg on Windows if absent
+      - name: Look for FFmpeg on Windows
+        id: windows-ffmpeg
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
-            # FFmpeg links to Gyan's Windows builds. Pin the release archive and its asset SHA-256.
-            $release = 'ffmpeg-9.0.2-essentials_build'
-            $uri = "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/$release.zip"
-            $sha256 = '60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba'
-            $archive = Join-Path $env:RUNNER_TEMP "$release.zip"
+          $absent = !(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)
+          "absent=$($absent.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Cache the pinned Windows FFmpeg archive
+        if: runner.os == 'Windows' && steps.windows-ffmpeg.outputs.absent == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg-${{ env.WINDOWS_FFMPEG_VERSION }}-essentials_build.zip
+          key: windows-ffmpeg-${{ env.WINDOWS_FFMPEG_SHA256 }}
+      - name: Install FFmpeg on Windows if absent
+        if: runner.os == 'Windows' && steps.windows-ffmpeg.outputs.absent == 'true'
+        shell: pwsh
+        run: |
+          $release = "ffmpeg-$env:WINDOWS_FFMPEG_VERSION-essentials_build"
+          $uri = "https://github.com/GyanD/codexffmpeg/releases/download/$env:WINDOWS_FFMPEG_VERSION/$release.zip"
+          $archive = Join-Path $env:RUNNER_TEMP "$release.zip"
+          function Test-Archive {
+            (Test-Path -LiteralPath $archive -PathType Leaf) -and
+              (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -eq $env:WINDOWS_FFMPEG_SHA256
+          }
+          # A restored archive passes the same check as a downloaded one, or is replaced.
+          if (!(Test-Archive)) {
             Invoke-WebRequest -Uri $uri -OutFile $archive -TimeoutSec 120 -MaximumRetryCount 2 -RetryIntervalSec 2
-            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $sha256) {
+            if (!(Test-Archive)) {
               throw 'FFmpeg release archive failed SHA-256 verification.'
             }
-            Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
-            $bin = Join-Path $env:RUNNER_TEMP "$release/bin"
-            foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
-              if (!(Test-Path -LiteralPath (Join-Path $bin $tool) -PathType Leaf)) {
-                throw "FFmpeg archive is missing $tool."
-              }
-            }
-            $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          $bin = Join-Path $env:RUNNER_TEMP "$release/bin"
+          foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
+            if (!(Test-Path -LiteralPath (Join-Path $bin $tool) -PathType Leaf)) {
+              throw "FFmpeg archive is missing $tool."
+            }
+          }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Required runtime versions
         run: |
           python --version
