@@ -1,0 +1,98 @@
+# Procedural HDR environments
+
+`scripts/lookdev_hdri_gen.py` makes equirectangular environment maps from a recipe: a
+preset, a width and a few numbers. It needs only Python, also to write the Radiance `.hdr`
+and OpenEXR `.exr` files. It uses no photo, model or network, and does not judge how a
+scene looks.
+
+```sh
+python scripts/lookdev_hdri_gen.py presets
+python scripts/lookdev_hdri_gen.py generate --preset physical_sky_day --name noon --output noon \
+  --parameter sun_elevation_degrees=60 --parameter turbidity=4
+```
+
+Success prints a JSON report, failure prints a JSON error to stderr and exits with status 2.
+An option that cannot be parsed, such as `--width abc`, prints plain usage text instead,
+also with status 2.
+
+`--output` is a new folder, which appears only when it is complete. An existing path is
+never replaced. It holds:
+
+| File | Content |
+| --- | --- |
+| `environment.hdr` | Radiance RGBE, run-length coded |
+| `environment.exr` | Uncompressed RGB, 32-bit float, or 16-bit with `--exr-bits 16` |
+| `environment-hdr.json`, `environment-exr.json` | A `texture3d` record for each file, with the role `environment` |
+| `report.json` | The recipe, and the measured values of each file |
+
+Widths go from 128 to 2048 in steps of 16, 1024 by default, and the height is half the
+width. 2048 is the largest size that `lookdev_textures.py` reads with its default limits.
+Values are scene-linear with sRGB primaries.
+
+## Presets
+
+| Preset | Content |
+| --- | --- |
+| `studio_softbox_3point` | Warm key softbox, cool fill card, sharp rim strip, dark neutral floor |
+| `physical_sky_day` | Clear sky, solar disk and a gray matte ground |
+| `calibration_checker_dome` | Rings of known luminance for exposure and reflection checks |
+
+**Studio.** The image center is where the camera stands, seen from the subject. The key is
+right of the camera and above it, the fill left of it, and the rim strip behind the subject.
+
+**Sky.** `sun_elevation_degrees`, `sun_azimuth_degrees`, `turbidity` and `ground_albedo` are
+adjustable. A white matte surface that faces the sun outside the atmosphere has radiance 1.
+The sky is light scattered once by air (Rayleigh) and haze (Mie, Henyey-Greenstein) at 680,
+550 and 440 nm, which stand for red, green and blue. Light scattered more than once is left
+out, so the real sky is brighter, above all near the horizon with a low sun. The solar disk
+is 0.533 degrees wide. Where it covers only part of a pixel, the pixel gets that share, so
+the sunlight in the map does not depend on the width. The ground reflects the measured light
+of the sky and the sun evenly.
+
+**Checker dome.** Eight rings of 22.5 degrees go from the bottom to the top. Ring `n`, from
+0, has the luminance `2^(n - 3)`, so 1/8 to 16 in steps of one stop. Each ring has 16 cells.
+Counted from the left edge, cell `s` is lit when `n + s` is even and has 3/16 of the ring's
+luminance otherwise. Every format stores these values exactly.
+
+## Directions
+
+Rows go from the top (up) to the bottom (down). Azimuth 0 is the image center, 90 degrees
+is to its right, and the left and right edges meet at the back. In Blender, with a default
+`Environment Texture`, center is +X, right is -Y and up is +Z.
+
+## Measured values
+
+The report describes the stored pixels of each file, so the two files differ slightly.
+
+| Value | Meaning |
+| --- | --- |
+| `peak_luminance` | Highest Rec. 709 luminance of a pixel |
+| `peak_channel`, `minimum_channel` | Highest and lowest value of a channel |
+| `sphere_irradiance` | Radiance integrated over all directions. A quarter of it is the mean irradiance of a surface over all orientations. |
+| `plane_irradiance` | Irradiance of a surface that faces the center, right, back, left, up or down |
+
+Each pixel counts as a patch of constant radiance, and its solid angle and cosine are
+integrated in closed form. A renderer that blends between pixels differs a little.
+
+A recipe gives the same bytes on every platform: the pixels use only operations that IEEE
+754 rounds exactly, and the `.exr` file is not compressed, because zlib builds differ. RGBE
+keeps 8 bits per channel with one exponent per pixel, so a channel may be off by 1/255 of the
+brightest channel of its pixel. Each file is decoded and compared with the image before it is
+returned.
+
+The records hold the recipe as JSON in `description`, and its SHA-256 in
+`provenance.source_hashes`. Only `created_at` comes from the clock, unless `--created-at` is
+given. The license is `NOASSERTION` unless `--license` is given.
+
+## Python
+
+```python
+from lookdev_hdri_gen import synthesize, texture_records, write_set
+
+spec, files = synthesize('physical_sky_day', width=512, parameters={'turbidity': 4})
+records = texture_records(spec, files, 'noon', folder='textures/noon')
+write_set('textures/noon', spec, files, records)
+files['exr'].measured['plane_irradiance']['up']['luminance']
+```
+
+`folder` is the path of the set below the project root, as a `light3d` registry expects it.

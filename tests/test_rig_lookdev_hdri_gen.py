@@ -1,0 +1,594 @@
+"""Procedural HDR environments: fixed bytes, valid files, exact irradiance and safe failures."""
+import contextlib
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import traceback
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import numpy as np
+
+from lookdev_contracts import Registry, canonical_bytes, validate_resource
+import lookdev_hdri_gen as hdri
+from lookdev_textures import decode_texture, verify_texture_document
+from rig_errors import RigError
+
+TIME = '2026-01-31T12:00:00Z'
+STUDIO, SKY, CHECKER = 'studio_softbox_3point', 'physical_sky_day', 'calibration_checker_dome'
+# SHA-256 of the .hdr, the 32-bit .exr and the 16-bit .exr at width 128. A change here means that
+# existing recipes give other files, so VERSION must go up as well.
+DIGESTS = {
+    STUDIO: ('2fdcd399f9e5f0b4d9a083bcace6965febbe705b5a6d4d569949625009dfd896',
+        '11c2b7fb56a9b82827491ff08412ab0f6ce325638358243e5e64d6c46099abf8',
+        'f3355ade29d5102d6dfa918ea154627418b0547704efad21b8412fa783268dc3'),
+    SKY: ('d614b3c086e68c4947f4ca0d6e2b43b2e83651f447c9c904a44f52036fa949a0',
+        'bf07dec436c3bcf3e1ab156a78403a7d45a31f71d66d87558291b6f7e25b5b5e',
+        '8bd0bd97fee55a3f4c8f2996583b6970e39436225528241b1d3569cd917d30df'),
+    CHECKER: ('ef117cf45bb5b13650f01d9f06ca31cfbf49027a0c3f467e44c4b1796f946f3c',
+        '76760ff9dc20b9eb925c15f8ea94bc430b33bfaccde9f213a6007c486dc9d52d',
+        '7ff9325277cfd2cf789683f646f93e7c2e9f7b8df3bca04367b58e602d3831d1'),
+}
+
+
+def pixels(data):
+    """Pixels by the decoder of lookdev_textures.py, which shares no code with the generator."""
+    return decode_texture(data, role='environment', encoding='linear-srgb').pixels[..., :3].astype(float)
+
+
+def rendered(preset, width=128, **parameters):
+    rows = hdri.render(hdri.recipe(preset, width=width, parameters=parameters))
+    return np.array(rows).reshape(width // 2, width, 3)
+
+
+def rows_of(image):
+    return [hdri.array('d', row.ravel().tolist()) for row in np.asarray(image, float)]
+
+
+def directions(width, fine=1):
+    """Independent (center, right, up) vectors and solid angles of a grid with fine x fine samples per pixel."""
+    height = width // 2
+    azimuth = ((np.arange(width * fine) + .5) / (width * fine) - .5) * 2 * np.pi
+    elevation = (.5 - (np.arange(height * fine) + .5) / (height * fine)) * np.pi
+    azimuth, elevation = np.meshgrid(azimuth, elevation)
+    level = np.cos(elevation)
+    vectors = np.stack((level * np.cos(azimuth), level * np.sin(azimuth), np.sin(elevation)), -1)
+    return vectors, level * (np.pi / height / fine)**2
+
+
+class FileTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sets = {preset: hdri.synthesize(preset, width=128) for preset in hdri.PRESETS}
+
+    def test_the_files_are_the_recorded_ones(self):
+        actual = {preset: (hashlib.sha256(files['hdr'].data).hexdigest(), hashlib.sha256(files['exr'].data).hexdigest(),
+                           hashlib.sha256(hdri.synthesize(preset, width=128, exr_bits=16)[1]['exr'].data).hexdigest())
+                  for preset, (_, files) in self.sets.items()}
+        self.assertEqual(actual, DIGESTS)
+
+    def test_another_decoder_reads_the_same_image(self):
+        for preset, (spec, files) in self.sets.items():
+            image = np.array(hdri.render(spec)).reshape(64, 128, 3)
+            brightest = image.max(axis=-1, keepdims=True)
+            np.testing.assert_array_equal(pixels(files['exr'].data), image.astype(np.float32))
+            half = hdri.synthesize(preset, width=128, exr_bits=16)[1]['exr']
+            np.testing.assert_array_equal(pixels(half.data), image.astype(np.float16))
+            self.assertLessEqual((np.abs(pixels(files['hdr'].data) - image) / brightest).max(), 1 / 255)
+            self.assertGreater(len(half.data), 2 * 3 * 64 * 128)
+            self.assertEqual((files['hdr'].bit_depth, files['exr'].bit_depth, half.bit_depth), (32, 32, 16))
+
+    def test_every_preset_is_brighter_than_10_in_every_file(self):
+        for preset in hdri.PRESETS:
+            for width in (128, 1024):
+                for name, item in hdri.synthesize(preset, width=width, exr_bits=16)[1].items():
+                    image = pixels(item.data)
+                    peak = (image @ hdri.LUMINANCE).max()
+                    self.assertGreater(peak, 10, (preset, width, name))
+                    self.assertAlmostEqual(item.measured['peak_luminance'] / peak, 1, places=12)
+                    self.assertEqual(item.measured['peak_channel'], image.max())
+                    self.assertEqual(item.measured['minimum_channel'], image.min())
+                    self.assertGreater(image.min(), 0)
+
+    def test_the_own_decoder_agrees_with_the_shared_one(self):
+        for _, files in self.sets.values():
+            own = np.array(hdri.decode_hdr(files['hdr'].data)).reshape(64, 128, 3)
+            np.testing.assert_array_equal(own, pixels(files['hdr'].data))
+
+    def test_radiance_rounding_runs_and_extremes(self):
+        generator = np.random.default_rng(3)
+        image = np.exp(generator.uniform(-12, 11, (64, 128, 3)))
+        image[0] = 0
+        image[1] = 1e-45
+        # 255.75 rounds up to 256, which needs the next exponent.
+        image[2] = (255.75, 1, 0)
+        image[3, ::2] = image[3, 1::2] = 5
+        image[4, 3:] = 7
+        image[5] = 2.0**-127
+        data = hdri.encode_hdr(rows_of(image))
+        back = pixels(data)
+        np.testing.assert_array_equal(np.array(hdri.decode_hdr(data)).reshape(64, 128, 3), back)
+        self.assertEqual(np.abs(back[:2]).max(), 0)
+        self.assertEqual(back[2, 0].tolist(), [256, 2, 0])
+        self.assertEqual(back[3].min(), 5)
+        self.assertGreater(back[5].min(), 0)
+        bright = image[6:].max(axis=-1, keepdims=True)
+        self.assertLessEqual((np.abs(back[6:] - image[6:]) / bright).max(), 1 / 255)
+        # Rounding to the nearest step has no bias; cutting off would lose about half a step.
+        self.assertLess(abs(np.mean((back[6:] - image[6:]) / bright)), 2e-4)
+
+    def test_runs_are_packed_for_every_length(self):
+        for length in (1, 2, 3, 4, 126, 127, 128, 129, 131, 254, 255, 256, 257, 700):
+            image = np.ones((512, 1024, 3)) * (np.arange(1024) % 2 + 1)[None, :, None]
+            image[:, 5:5 + length] = 1.5
+            image = image[:1]
+            line = hdri.encode_hdr(rows_of(image))
+            # One row is no complete map, so the shared decoder reads it.
+            np.testing.assert_array_equal(pixels(line), image)
+
+    def test_damaged_radiance_files_are_refused(self):
+        data = self.sets[CHECKER][1]['hdr'].data
+        start = data.index(b'+X 128\n') + 7
+        broken = [data[:cut] for cut in (0, 10, start, start + 2, start + 5, len(data) - 1)] + [data + b'\0']
+        for position, value in ((start, 1), (start + 3, 127), (start + 4, 0), (start + 4, 255)):
+            broken.append(data[:position] + bytes((value,)) + data[position + 1:])
+        broken += [data.replace(b'+X 128', b'+X 256'), data.replace(b'-Y 64 +X 128', b'-Y 99999 +X 99999')]
+        # The first row as runs that cross from one color into the next, although their total fits.
+        runs = b''.join(bytes((128 + count, 7)) for count in (127, 127, 127, 127, 4))
+        flat = hdri.encode_hdr(rows_of(np.ones((64, 128, 3))))
+        row = (len(flat) - start) // 64
+        broken.append(flat[:start + 4] + runs + flat[start + row:])
+        for item in broken:
+            with self.assertRaises(RigError) as caught:
+                hdri.decode_hdr(item)
+            self.assertEqual(caught.exception.report['code'], 'HDRI_DECODE')
+
+    def test_a_file_that_lost_pixels_is_never_returned(self):
+        for name in ('encode_hdr', 'encode_exr'):
+            encode = getattr(hdri, name)
+
+            def wrong(rows, *args):
+                return encode([*rows[:-1], hdri.array('d', [value * 1.01 for value in rows[-1]])], *args)
+
+            with mock.patch.object(hdri, name, wrong), self.assertRaises(RigError) as caught:
+                hdri.synthesize(CHECKER, width=128)
+            self.assertEqual(caught.exception.report['code'], 'HDRI_INTERNAL')
+
+    def test_exr_header_has_the_attributes_that_the_format_requires(self):
+        for bits, kind in ((16, 1), (32, 2)):
+            data = hdri.synthesize(CHECKER, width=128, exr_bits=bits)[1]['exr'].data
+            self.assertEqual(data[:8], b'v/1\x01\x02\0\0\0')
+            cursor, found = 8, {}
+            while data[cursor]:
+                name, form = data[cursor:].split(b'\0', 2)[:2]
+                cursor += len(name) + len(form) + 2
+                size = struct.unpack_from('<I', data, cursor)[0]
+                found[name.decode()] = (form.decode(), data[cursor + 4:cursor + 4 + size])
+                cursor += 4 + size
+            window = struct.pack('<4i', 0, 0, 127, 63)
+            channel = struct.pack('<iIii', kind, 0, 1, 1)
+            self.assertEqual(found, {
+                'channels': ('chlist', b'B\0' + channel + b'G\0' + channel + b'R\0' + channel + b'\0'),
+                'chromaticities': ('chromaticities', struct.pack('<8f', .64, .33, .3, .6, .15, .06, .3127, .329)),
+                'compression': ('compression', b'\0'), 'dataWindow': ('box2i', window),
+                'displayWindow': ('box2i', window), 'envmap': ('envmap', b'\0'), 'lineOrder': ('lineOrder', b'\0'),
+                'pixelAspectRatio': ('float', struct.pack('<f', 1)), 'screenWindowCenter': ('v2f', bytes(8)),
+                'screenWindowWidth': ('float', struct.pack('<f', 1))})
+
+
+class MeasureTests(unittest.TestCase):
+    def test_a_constant_environment_has_the_textbook_irradiance(self):
+        result = hdri.measure(rows_of(np.ones((64, 128, 3)) * (1, 2, 3)))
+        for value, expected in zip(result['sphere_irradiance']['rgb'], (1, 2, 3)):
+            self.assertAlmostEqual(value, 4 * math.pi * expected, places=11)
+        self.assertEqual(tuple(result['plane_irradiance']), hdri.DIRECTIONS)
+        for side in result['plane_irradiance'].values():
+            for value, expected in zip(side['rgb'], (1, 2, 3)):
+                self.assertAlmostEqual(value, math.pi * expected, places=11)
+            self.assertAlmostEqual(side['luminance'], math.pi * (.2126 + 2 * .7152 + 3 * .0722), places=11)
+        self.assertAlmostEqual(result['peak_luminance'], .2126 + 2 * .7152 + 3 * .0722, places=14)
+
+    def test_irradiance_matches_a_fine_numerical_integral(self):
+        image = np.random.default_rng(1).uniform(0, 5, (64, 128, 3))
+        vectors, solid = directions(128, 16)
+        fine = image.repeat(16, axis=0).repeat(16, axis=1)
+        result = hdri.measure(rows_of(image))
+        np.testing.assert_allclose(result['sphere_irradiance']['rgb'], np.einsum('yxc,yx->c', fine, solid), rtol=1e-5)
+        sides = dict(center=(1, 0, 0), right=(0, 1, 0), back=(-1, 0, 0), left=(0, -1, 0), up=(0, 0, 1), down=(0, 0, -1))
+        for name, axis in sides.items():
+            cosine = np.maximum(vectors @ np.array(axis, float), 0)
+            np.testing.assert_allclose(result['plane_irradiance'][name]['rgb'],
+                                       np.einsum('yxc,yx->c', fine, solid * cosine), rtol=1e-5, err_msg=name)
+
+    def test_the_report_describes_each_stored_file(self):
+        _, files = hdri.synthesize(SKY, width=128, exr_bits=16)
+        for item in files.values():
+            self.assertEqual(item.measured, hdri.measure(rows_of(pixels(item.data))))
+        self.assertNotEqual(files['hdr'].measured, files['exr'].measured)
+
+    def test_sine_cosine_and_exponential(self):
+        for turns in np.linspace(-1.5, 1.5, 4001).tolist():
+            sine, cosine = hdri._sin_cos(turns)
+            self.assertAlmostEqual(sine, math.sin(2 * math.pi * turns), delta=2e-15)
+            self.assertAlmostEqual(cosine, math.cos(2 * math.pi * turns), delta=2e-15)
+        self.assertEqual([hdri._sin_cos(n / 4) for n in range(-1, 4)], [(-1, 0), (0, 1), (1, 0), (0, -1), (-1, 0)])
+        for value in np.linspace(-60, 5, 2001).tolist():
+            self.assertAlmostEqual(hdri._exp(value) / math.exp(value), 1, delta=2e-14)
+        self.assertEqual(hdri._fading(0.0), 1)
+        for value in (1e-300, 1e-12, -1e-7, .01, -.5, .5, .51, -.51, 9.0, -9.0):
+            self.assertAlmostEqual(hdri._fading(value) / (-math.expm1(-value) / value), 1, delta=1e-14)
+
+
+class SceneTests(unittest.TestCase):
+    def test_checker_values_are_exact_and_lie_where_the_guide_says(self):
+        image = rendered(CHECKER, 256)
+        for ring in range(8):
+            for sector in range(16):
+                block = image[16 * (7 - ring):16 * (8 - ring), 16 * sector:16 * (sector + 1)]
+                expected = 2.0**(ring - 3) * (1 if (ring + sector) % 2 == 0 else 3 / 16)
+                self.assertEqual(np.unique(block).tolist(), [expected])
+        for item in hdri.synthesize(CHECKER, width=256, exr_bits=16)[1].values():
+            np.testing.assert_array_equal(pixels(item.data), image)
+            edges = [2 * math.pi * math.sin((n - 4) * math.pi / 8) for n in range(9)]
+            expected = sum((edges[n + 1] - edges[n]) * 2.0**(n - 3) * (1 + 3 / 16) / 2 for n in range(8))
+            self.assertAlmostEqual(item.measured['sphere_irradiance']['luminance'], expected, places=11)
+
+    def test_studio_lights_have_the_stated_place_color_and_contrast(self):
+        image = rendered(STUDIO, 512)
+
+        def at(azimuth, elevation):
+            return image[int((.5 - elevation / 180) * 256), int((azimuth / 360 + .5) * 512)]
+
+        for box in hdri.SOFTBOXES:
+            np.testing.assert_allclose(at(box.azimuth, box.elevation), box.color)
+            # Softboxes are flat, so their middle axes keep the nominal size.
+            self.assertGreater(at(box.azimuth, box.elevation + box.height / 2 - 3).min(), .7 * min(box.color))
+            self.assertLess(at(box.azimuth, box.elevation + box.height / 2 + 9).max(), .1)
+        key, fill, rim = (box.color for box in hdri.SOFTBOXES)
+        self.assertTrue(key[0] > key[1] > key[2] and fill[0] < fill[1] < fill[2] and rim[0] == rim[1] == rim[2])
+        floor = image[128:]
+        self.assertEqual(np.unique(floor[40:]).tolist(), [.02])
+        self.assertAlmostEqual(at(-150, 1)[0], .04, delta=.002)
+        self.assertAlmostEqual(at(-150, 89)[0], .08, delta=.002)
+        # The rim strip is sharp: it fades within two pixels, the key within a quarter of its half width.
+        row = image[int((.5 - 38 / 180) * 256), :, 0]
+        self.assertLessEqual(((row[448:] > .1) & (row[448:] < 29.9)).sum(), 4)
+        row = image[int((.5 - 40 / 180) * 256), 256:400, 0]
+        self.assertGreater(((row > .1) & (row < 21.9)).sum(), 12)
+
+    def test_irradiance_hardly_depends_on_the_resolution(self):
+        for preset, tolerance in ((STUDIO, .02), (SKY, .01), (CHECKER, 1e-12)):
+            fine, coarse = (hdri.measure(rows_of(rendered(preset, width))) for width in (1024, 128))
+            for one, other in ((coarse['sphere_irradiance'], fine['sphere_irradiance']),
+                               *((coarse['plane_irradiance'][name], fine['plane_irradiance'][name])
+                                 for name in ('up', 'left', 'right'))):
+                np.testing.assert_allclose(one['rgb'], other['rgb'], rtol=tolerance, err_msg=preset)
+
+    def test_the_sun_stands_where_it_was_asked_to_and_keeps_its_light(self):
+        radius = math.radians(hdri.SUN_RADIUS_DEGREES)
+        area = 2 * math.pi * (1 - math.cos(radius))
+        for width in (128, 512):
+            vectors, _ = directions(width)
+            solid = np.array(hdri._weights(width)[0])
+            for elevation, azimuth in ((35, -60), (1, 180), (1, -180), (60, 0), (89.9, 10), (90, 0), (20, 1.7)):
+                a, e = math.radians(azimuth), math.radians(elevation)
+                sun = np.array((math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)))
+                shares = hdri._sun_pixels(width, tuple(sun.tolist()))
+                total = sum(share * solid[row] for (row, _), share in shares.items())
+                self.assertAlmostEqual(total / area, 1, places=12)
+                self.assertLess(max(shares.values()), 1.02)
+                middle = sum(share * solid[row] * vectors[row, column] for (row, column), share in shares.items())
+                # Only as exact as pixel centers allow.
+                self.assertLess(math.acos(min(1, middle @ sun / np.linalg.norm(middle))), 2 * math.pi / width)
+                self.assertTrue(all(row < width // 4 for row, _ in shares))
+
+    def test_solar_disk_shares_match_a_fine_count(self):
+        width, sun = 1024, hdri._direction(-60 / 360, 35 / 360)
+        shares = hdri._sun_pixels(width, sun)
+        fine = 64
+        azimuth = ((np.arange(width * fine) + .5) / (width * fine) - .5) * 2 * np.pi
+        total = {}
+        for row in sorted({row for row, _ in shares} | {min(shares)[0] - 1, max(shares)[0] + 1}):
+            elevation = (.5 - (row + (np.arange(fine) + .5) / fine) / 512) * np.pi
+            cosine = np.cos(elevation)[:, None] * (np.cos(azimuth) * sun[0] + np.sin(azimuth) * sun[1])
+            inside = cosine + np.sin(elevation)[:, None] * sun[2] >= math.cos(math.radians(hdri.SUN_RADIUS_DEGREES))
+            for column, share in enumerate(inside.reshape(fine, width, fine).mean(axis=(0, 2))):
+                if share:
+                    total[row, column] = share
+        for place in set(shares) | set(total):
+            self.assertAlmostEqual(shares.get(place, 0), total.get(place, 0), delta=.04)
+
+    def test_sky_light_is_single_scattering_along_the_path(self):
+        values = dict(sun_elevation_degrees=25.0, sun_azimuth_degrees=70.0, turbidity=3.0, ground_albedo=.3)
+        image = rendered(SKY, 128, **values)
+        vectors, _ = directions(128)
+        sun = np.array(hdri._direction(70 / 360, 25 / 360))
+        haze = 2 * hdri.RAYLEIGH[1]
+
+        def mass(up):
+            return math.sqrt((6371 / 8 * up)**2 + 2 * 6371 / 8 + 1) - 6371 / 8 * up
+
+        # The two rows around the height of the sun and the horizon row are the delicate ones.
+        for row, column in ((2, 5), (22, 90), (23, 17), (31, 64), (12, 100)):
+            view, toward = mass(vectors[row, column, 2]), vectors[row, column] @ sun
+            for channel, clean in enumerate(hdri.RAYLEIGH):
+                depth = clean + haze
+                steps = (np.arange(20000) + .5) / 20000 * depth
+                path = (np.exp(-steps * mass(sun[2]) - (depth - steps) * view)).mean() * depth * view
+                phase = (clean * 3 / (16 * math.pi) * (1 + toward**2)
+                         + haze * (1 - .76**2) / (4 * math.pi * (1 + .76**2 - 2 * .76 * toward)**1.5)) / depth
+                self.assertAlmostEqual(image[row, column, channel] / (math.pi * path * phase), 1, places=5)
+
+    def test_sky_and_ground_look_like_a_clear_day(self):
+        image = rendered(SKY, 256)
+        # Blue overhead away from the sun, and one gray-brown ground lit by the whole sky.
+        self.assertGreater(image[5, 200, 2], 1.5 * image[5, 200, 0])
+        self.assertEqual(len(np.unique(image[64:].reshape(-1, 3), axis=0)), 1)
+        up = hdri.measure(rows_of(image))['plane_irradiance']['up']['rgb']
+        np.testing.assert_allclose(image[100, 0], np.array(up) * .2 / math.pi, rtol=1e-12)
+        self.assertEqual(rendered(SKY, ground_albedo=0)[32:].max(), 0)
+        # A low sun is red, haze dims the sun, and the sun moves with its azimuth.
+        low = hdri.measure(rows_of(rendered(SKY, sun_elevation_degrees=3)))['plane_irradiance']['left']['rgb']
+        self.assertGreater(low[0], 2 * low[2])
+        self.assertLess(rendered(SKY, turbidity=6).max(), .7 * rendered(SKY, turbidity=1).max())
+        for azimuth, name in ((0, 'center'), (90, 'right'), (180, 'back'), (-90, 'left')):
+            sides = hdri.measure(rows_of(rendered(SKY, sun_azimuth_degrees=azimuth)))['plane_irradiance']
+            self.assertEqual(max(sides, key=lambda key: sides[key]['luminance'] * (key != 'up')), name)
+
+    def test_extreme_skies_fit_every_format(self):
+        for parameters in (dict(sun_elevation_degrees=90, turbidity=1), dict(sun_elevation_degrees=1, turbidity=10),
+                           dict(sun_elevation_degrees=1, turbidity=1, ground_albedo=1)):
+            for item in hdri.synthesize(SKY, width=128, exr_bits=16, parameters=parameters)[1].values():
+                self.assertTrue(np.isfinite(pixels(item.data)).all())
+        # The disk covers whole pixels here, so nothing dilutes its radiance.
+        brightest = max(map(max, hdri.render(hdri.recipe(SKY, width=2048, parameters=dict(
+            sun_elevation_degrees=90, turbidity=1)))))
+        self.assertTrue(40000 < brightest < 65504, brightest)
+
+
+class RecipeTests(unittest.TestCase):
+    def refuses(self, code, preset=SKY, **options):
+        with self.assertRaises(RigError) as caught:
+            hdri.synthesize(preset, **options)
+        self.assertEqual(caught.exception.report['code'], 'HDRI_' + code, options)
+        self.assertNotIn('secret', json.dumps(caught.exception.report))
+        return caught.exception.report
+
+    def test_the_complete_recipe_is_recorded(self):
+        self.assertEqual(hdri.recipe(SKY, parameters=dict(turbidity=3)), dict(
+            generator='lookdev_hdri_gen', version='1.0.0', preset=SKY, width=1024, height=512, parameters=dict(
+                sun_elevation_degrees=35, sun_azimuth_degrees=-60, turbidity=3, ground_albedo=.2)))
+        self.assertEqual(hdri.recipe(STUDIO, width=128)['parameters'], {})
+
+    def test_equal_recipes_have_one_spelling_and_can_be_used_again(self):
+        first = hdri.recipe(SKY, width=128.0, parameters=dict(sun_azimuth_degrees=-0.0, turbidity=2))
+        second = hdri.recipe(SKY, width=128, parameters=dict(sun_azimuth_degrees=0, turbidity=2.0))
+        self.assertEqual(hdri.recipe_text(first), hdri.recipe_text(second))
+        spec, files = hdri.synthesize(SKY, width=128, parameters=dict(turbidity=4))
+        again = json.loads(hdri.recipe_text(spec))
+        self.assertEqual(hdri.synthesize(again['preset'], width=again['width'], parameters=again['parameters']),
+                         (spec, files))
+
+    def test_bad_values_are_refused(self):
+        for value in (float('nan'), float('inf'), 10**400, True, None, '512', [512], 256.5, 0, 112, 2064, 4096):
+            self.refuses('NUMBER', width=value)
+        for value in (136, 1000, 2047):
+            self.refuses('WIDTH', width=value)
+        for name, item in hdri.PRESETS[SKY].parameters.items():
+            for value in (float('nan'), item.minimum - .1, item.maximum + .1, 10**400, 'x', True, None):
+                self.assertEqual(self.refuses('NUMBER', parameters={name: value})['asset'], name)
+        for value in (8, 24, 64, 16.0, True, '16', None):
+            self.refuses('BITS', width=128, exr_bits=value)
+
+    def test_unknown_names_are_refused_without_repeating_them(self):
+        for value in ('secret-name', None, [SKY], {}):
+            self.refuses('PRESET', value)
+        for value in ({'secret-name': 1}, {5: 1}, [], 'turbidity'):
+            self.refuses('PARAMETER', parameters=value)
+        self.refuses('PARAMETER', STUDIO, parameters=dict(turbidity=2))
+
+
+class RecordTests(unittest.TestCase):
+    def test_records_are_valid_and_match_the_files(self):
+        for bits in (16, 32):
+            spec, files = hdri.synthesize(SKY, width=128, exr_bits=bits)
+            records = hdri.texture_records(spec, files, 'noon', folder='textures/noon', created_at=TIME)
+            self.assertEqual(list(records), ['hdr', 'exr'])
+            for key, record in records.items():
+                validate_resource(record)
+                verify_texture_document(record, files[key].data)
+                fields = ('id', 'role', 'encoding', 'width', 'height', 'channels', 'bit_depth', 'wrap', 'filter')
+                self.assertEqual(tuple(record[field] for field in fields), (
+                    'noon-' + key, 'environment', 'linear-srgb', 128, 64, 3, bits if key == 'exr' else 32,
+                    'repeat', 'linear'))
+                self.assertEqual(record['file']['path'], 'textures/noon/environment.' + key)
+                self.assertEqual(json.loads(record['description']), spec)
+                self.assertEqual(record['provenance']['source_hashes'],
+                                 [hashlib.sha256(record['description'].encode('utf-8')).hexdigest()])
+                self.assertEqual(record['provenance']['license']['identifier'], 'NOASSERTION')
+
+    def test_an_environment_light_can_use_a_file(self):
+        spec, files = hdri.synthesize(CHECKER, width=128)
+        record = hdri.texture_records(spec, files, 'dome', created_at=TIME)['exr']
+        document = canonical_bytes(record)
+        reference = dict(id='dome-exr', version='1.0.0', kind='texture3d', path='dome.json',
+                         sha256=hashlib.sha256(document).hexdigest())
+        light = dict(schema_version=1, id='sky', version='1.0.0', kind='light3d', capabilities=[],
+                     dependencies=[reference], provenance=record['provenance'], validation_status='unvalidated',
+                     type='environment', transform=dict(translation_meters=[0, 0, 0], rotation_xyzw=[0, 0, 0, 1]),
+                     color=dict(value=[1, 1, 1], encoding='linear-srgb'), environment=reference, casts_shadow=True,
+                     intensity=dict(value=files['exr'].measured['sphere_irradiance']['luminance'] / 4,
+                                    unit='watt-per-square-meter'),
+                     render_policy=dict(
+                         strict=True, allow_approximations=False, fallback='reject', required_features=[]))
+        library = Registry([('dome.json', document), ('sky.json', canonical_bytes(light))],
+                           payloads={'environment.exr': files['exr'].data})
+        self.assertEqual(library.get(library.reference('sky', '1.0.0'))['environment'], reference)
+
+    def test_bad_record_details_are_refused_without_repeating_them(self):
+        spec, files = hdri.synthesize(CHECKER, width=128)
+        for code, options in (
+                ('NAME', dict(name='../secret')), ('NAME', dict(name='')), ('NAME', dict(name='a' * 101)),
+                ('NAME', dict(name='secret\n')), ('NAME', dict(name=None)),
+                ('PATH', dict(folder='../secret')), ('PATH', dict(folder='/secret')), ('PATH', dict(folder='secret/')),
+                ('PATH', dict(folder='C:/secret')), ('PATH', dict(folder=None)),
+                ('PATH', dict(folder='secret/' * 584 + 'end')),
+                ('TIME', dict(created_at='secret')), ('TIME', dict(created_at=TIME + '\n')),
+                ('TIME', dict(created_at=5)),
+                ('TIME', dict(created_at='2026-02-31T12:00:00Z')),
+                ('TEXT', dict(license_id='')), ('TEXT', dict(license_source='secret\x00')),
+                ('TEXT', dict(license_id='secret' * 50)), ('TEXT', dict(attribution='secret\ud800')),
+                ('TEXT', dict(attribution=5))):
+            with self.assertRaises(RigError) as caught:
+                hdri.texture_records(spec, files, **{'name': 'dome', 'created_at': TIME, **options})
+            self.assertEqual(caught.exception.report['code'], 'HDRI_' + code, options)
+            self.assertNotIn('secret', json.dumps(caught.exception.report))
+            self.assertTrue(caught.exception.__cause__ is None and (
+                caught.exception.__context__ is None or caught.exception.__suppress_context__), options)
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='private-folder-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.output = self.root / 'set'
+
+    def run_cli(self, *args):
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = hdri.main(list(args))
+        return status, json.loads((errors if status else output).getvalue())
+
+    def generate(self, *extra, output=None):
+        return self.run_cli('generate', '--preset', SKY, '--output', str(output or self.output),
+                            '--name', 'noon', '--width', '128', '--created-at', TIME, *extra)
+
+    def rejects(self, code, *extra, output=None):
+        before = sorted(path.name for path in self.root.iterdir())
+        status, result = self.generate(*extra, output=output)
+        self.assertEqual((status, result['ok'], result['error']['code']), (2, False, code), result)
+        for hidden in ('private-folder', 'secret'):
+            self.assertNotIn(hidden, json.dumps(result))
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), before)
+
+    def test_generate_writes_a_complete_set(self):
+        status, result = self.generate('--parameter', 'turbidity=4', '--parameter', 'sun_azimuth_degrees=30',
+                                       '--exr-bits', '16', '--license', 'CC0-1.0',
+                                       '--license-source', 'Chosen by the author', '--attribution', 'Example')
+        self.assertEqual(status, 0, result)
+        self.assertEqual(sorted(path.name for path in self.output.iterdir()), [
+            'environment-exr.json', 'environment-hdr.json', 'environment.exr', 'environment.hdr', 'report.json'])
+        self.assertEqual([path.name for path in self.root.iterdir()], ['set'])
+        spec, files = hdri.synthesize(SKY, width=128, exr_bits=16, parameters=dict(turbidity=4, sun_azimuth_degrees=30))
+        self.assertEqual(result, json.loads((self.output / 'report.json').read_bytes()))
+        self.assertEqual((result['ok'], result['recipe'], result['network_calls']), (True, spec, False))
+        for key, item in result['files'].items():
+            data = (self.output / item['file']).read_bytes()
+            self.assertEqual(data, files[key].data)
+            self.assertEqual((item['sha256'], item['bytes']), (hashlib.sha256(data).hexdigest(), len(data)))
+            self.assertEqual({name: item[name] for name in files[key].measured}, files[key].measured)
+            record = json.loads((self.output / item['record']).read_bytes())
+            verify_texture_document(record, data)
+            self.assertEqual((record['id'], record['file']['path'], record['bit_depth']),
+                             ('noon-' + key, item['file'], item['bit_depth']))
+            self.assertEqual(record['provenance']['attribution'], 'Example')
+            self.assertEqual(record['provenance']['license'],
+                             dict(identifier='CC0-1.0', source='Chosen by the author'))
+
+    def test_the_defaults_are_those_of_the_recipe(self):
+        status, result = self.run_cli('generate', '--preset', CHECKER, '--output', str(self.output), '--name', 'dome')
+        self.assertEqual((status, result['recipe']), (0, hdri.recipe(CHECKER)))
+        self.assertEqual(result['files']['exr']['bit_depth'], 32)
+
+    def test_no_installed_package_is_needed(self):
+        # -S leaves out every installed package.
+        def run(*args):
+            return subprocess.run([sys.executable, '-S', '-E', str(ROOT / 'scripts/lookdev_hdri_gen.py'), *args],
+                                  capture_output=True, text=True, timeout=120, cwd=self.root)
+
+        result = run('generate', '--preset', SKY, '--name', 'noon', '--output', 'set', '--width', '128')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report['files']['hdr']['sha256'], report['files']['exr']['sha256']), DIGESTS[SKY][:2])
+        listing = json.loads(run('presets').stdout)
+        self.assertEqual(list(listing['presets']), [STUDIO, SKY, CHECKER])
+        self.assertEqual(listing['presets'][SKY]['parameters']['turbidity']['default'], 2.5)
+
+    def test_an_existing_output_is_kept(self):
+        self.output.mkdir()
+        self.rejects('HDRI_EXISTS')
+        self.output.rmdir()
+        self.output.write_bytes(b'mine')
+        self.rejects('HDRI_EXISTS')
+        self.assertEqual(self.output.read_bytes(), b'mine')
+
+    def test_a_folder_that_appears_meanwhile_is_kept(self):
+        publish = hdri._rename_no_replace
+
+        def late(stage, destination):
+            destination.mkdir()
+            (destination / 'mine').write_bytes(b'mine')
+            publish(stage, destination)
+
+        with mock.patch.object(hdri, '_rename_no_replace', late):
+            status, result = self.generate()
+        self.assertEqual((status, result['error']['code']), (2, 'HDRI_IO'), result)
+        self.assertNotIn('private-folder', json.dumps(result))
+        self.assertEqual([path.name for path in self.output.iterdir()], ['mine'])
+        self.assertEqual([path.name for path in self.root.iterdir()], ['set'])
+
+    def test_python_callers_get_no_local_path(self):
+        spec, files = hdri.synthesize(CHECKER, width=128)
+        records = hdri.texture_records(spec, files, 'dome', created_at=TIME)
+
+        def late(stage, destination):
+            raise FileExistsError(17, 'File exists', str(destination))
+
+        for name, replaced in (('x' * 300, hdri._rename_no_replace), ('set', late)):
+            with mock.patch.object(hdri, '_rename_no_replace', replaced), self.assertRaises(RigError) as caught:
+                hdri.write_set(self.root / name, spec, files, records)
+            self.assertEqual(caught.exception.report['code'], 'HDRI_IO')
+            text = ''.join(traceback.format_exception(caught.exception))
+            self.assertNotIn('private-folder', text + json.dumps(caught.exception.report))
+            self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_bad_output_locations_are_refused(self):
+        (self.root / 'file').write_bytes(b'')
+        for output in (self.root / 'secret/set', self.root / 'file/set', self.root / '..'):
+            self.rejects('HDRI_OUTPUT', output=output)
+        with self.assertRaises(RigError):
+            hdri.write_set('secret\0', {}, {}, {})
+
+    if os.name == 'posix':
+        def test_links_are_never_followed_or_replaced(self):
+            loop, dangling = self.root / 'loop', self.root / 'dangling'
+            loop.symlink_to(loop)
+            dangling.symlink_to(self.root / 'missing')
+            for output in (loop, dangling):
+                self.rejects('HDRI_EXISTS', output=output)
+            self.rejects('HDRI_OUTPUT', output=loop / 'set')
+            self.assertTrue(loop.is_symlink() and dangling.is_symlink())
+
+    def test_bad_arguments_are_refused_without_repeating_them(self):
+        for code, *extra in (
+                ('PARAMETER', '--parameter', 'secret=1'), ('ARGUMENT', '--parameter', 'secret'),
+                ('ARGUMENT', '--parameter', 'turbidity=secret'), ('NUMBER', '--parameter', 'turbidity=nan'),
+                ('ARGUMENT', '--parameter', 'turbidity=2', '--parameter', 'turbidity=2'),
+                ('PRESET', '--preset', 'secret'),
+                ('NAME', '--name', '../secret'), ('TIME', '--created-at', 'secret'), ('NUMBER', '--width', '5000'),
+                ('WIDTH', '--width', '130'), ('BITS', '--exr-bits', '8'), ('TEXT', '--license', '')):
+            self.rejects('HDRI_' + code, *extra)
+
+
+if __name__ == '__main__':
+    unittest.main()
