@@ -163,6 +163,9 @@ class LookdevContractTests(unittest.TestCase):
         instance['dependencies'] = [instance['base_material']]
         registry = Registry([('ceramic.json', source), ('blue-coat.json', canonical_bytes(instance))])
         self.assertEqual(registry.get(reference(base, payload=source)), base)
+        self.assertEqual(registry.source_bytes(reference(base, payload=source)), source)
+        with self.assertRaises(RigError):
+            registry.source_bytes(reference(base))
 
     def test_missing_dependency_wrong_hash_kind_version_path_and_duplicate_id(self):
         base, instance = fixtures()[:2]

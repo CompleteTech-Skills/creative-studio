@@ -477,7 +477,7 @@ class Registry:
     Consumers receive defensive copies. All declared dependencies must be present.
     """
     def __init__(self, entries, *, payloads=None):
-        self._values, self._refs = {}, {}
+        self._values, self._refs, self._sources = {}, {}, {}
         require(payloads is None or isinstance(payloads, dict), 'LOOKDEV_PAYLOAD', 'Payloads must map portable paths to bytes.')
         payloads = {} if payloads is None else payloads
         payload_total, payload_aliases = 0, set()
@@ -507,6 +507,7 @@ class Registry:
             key = (value['id'], value['version'])
             require(key not in self._values, 'LOOKDEV_DUPLICATE', 'Conflicting resource identity/version.')
             self._values[key] = value
+            self._sources[key] = payload
             self._refs[key] = dict(id=value['id'], version=value['version'], kind=value['kind'],
                                    path=path, sha256=hashlib.sha256(payload).hexdigest())
         require(not paths.intersection(payload_aliases), 'LOOKDEV_DUPLICATE', 'Resource and payload paths overlap.')
@@ -589,12 +590,19 @@ class Registry:
         elif value['kind'] == 'light3d' and value['type'] == 'environment':
             role(value['environment'], 'environment')
 
-    def get(self, reference):
+    def _key(self, reference):
         require(isinstance(reference, dict) and isinstance(reference.get('id'), str) and
                 isinstance(reference.get('version'), str), 'LOOKDEV_REFERENCE', 'Expected an exact resource reference.')
         key = (reference['id'], reference['version'])
         require(self._refs.get(key) == reference, 'LOOKDEV_REFERENCE', 'Exact resource reference mismatch.')
-        return deepcopy(self._values[key])
+        return key
+
+    def get(self, reference):
+        return deepcopy(self._values[self._key(reference)])
+
+    def source_bytes(self, reference):
+        """Return the immutable original JSON bytes bound by an exact reference."""
+        return self._sources[self._key(reference)]
 
     def reference(self, identifier, version):
         require(isinstance(identifier, str) and isinstance(version, str),
