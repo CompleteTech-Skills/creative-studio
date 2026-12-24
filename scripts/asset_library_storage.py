@@ -28,7 +28,9 @@ def _fail(message):
 
 
 def _os_fail(action, exc):
-    raise RigError('LIBRARY_DURABILITY', action + ': ' + str(exc)) from exc
+    from asset_library import _os_reason
+    # No text or cause from the host failure: both can show a local path.
+    raise RigError('LIBRARY_DURABILITY', action + ': ' + _os_reason(exc)) from None
 
 
 def validate_stream(stream):
@@ -67,7 +69,7 @@ class Storage:
                 _sync_directory(library.root)
                 _sync_directory(self.root)
             except OSError as exc:
-                raise RigError('LIBRARY_DURABILITY', 'Canonical storage layout could not be created: ' + str(exc)) from exc
+                _os_fail('Canonical storage layout could not be created', exc)
         self._check()
 
     def _check(self):
@@ -77,7 +79,7 @@ class Storage:
             try:
                 info = path.lstat()
             except OSError as exc:
-                raise RigError('LIBRARY_DURABILITY', 'Canonical storage layout is incomplete; run upgrade_storage to finish migration: ' + str(exc)) from exc
+                _os_fail('Canonical storage layout is incomplete; run upgrade_storage to finish migration', exc)
             if path == self.library.root and hasattr(self.library, '_root_identity') and (info.st_dev, info.st_ino) != self.library._root_identity:
                 _fail('Canonical library root was replaced.')
             if (not stat.S_ISDIR(info.st_mode) or path.is_symlink() or
@@ -119,7 +121,7 @@ class Storage:
                 _fail('Published bytes differ from the verified staged bytes.')
         except OSError as exc:
             # Disk-full, permission and exclusive-rename failures stay typed.
-            raise RigError('LIBRARY_DURABILITY', 'Canonical record publication failed: ' + str(exc)) from exc
+            _os_fail('Canonical record publication failed', exc)
         finally:
             if temporary is not None:
                 try:
@@ -228,7 +230,10 @@ class Storage:
 
     def _records(self):
         self._check()
-        paths = sorted((self.root / 'commits').iterdir())
+        try:
+            paths = sorted((self.root / 'commits').iterdir())
+        except OSError as exc:
+            _os_fail('Canonical commit inventory could not be scanned', exc)
         if len(paths) > MAX_RECORDS:
             _fail('Canonical commit history limit exceeded.')
         manifests, annotations, digest_rows, events = {}, {}, [], {}

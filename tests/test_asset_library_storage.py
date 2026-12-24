@@ -1,5 +1,6 @@
 """Actual durable storage, crash recovery, index loss and protected GC checks."""
 from copy import deepcopy
+import errno
 import hashlib
 import json
 import os
@@ -9,11 +10,12 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import traceback
 import unittest
 from contextlib import closing
 from unittest.mock import patch
 
-from asset_library import AssetLibrary
+from asset_library import AssetLibrary, file_record, read_source_bytes
 from asset_library_contracts import canonical_bytes, seal
 from rig_errors import RigError
 import test_asset_library as foundation_fixture
@@ -682,6 +684,173 @@ library.register(json.loads(Path(sys.argv[2]).read_text()),json.loads(Path(sys.a
         self.addCleanup(os.chmod, self.library.database, 0o600)
         self.assertEqual(self.library.resolve(reference), self.fixture.manifest)
         self.assertEqual(self.library.read_file(reference, 'mesh/triangle.obj'), self.fixture.mesh.read_bytes())
+
+
+class PathFreeFailureTests(unittest.TestCase):
+    """Opening and reading failures are typed and never show a local path."""
+
+    def setUp(self):
+        fixture = foundation_fixture.AssetLibraryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.fixture = fixture
+        self.library = fixture.library
+        self.private = fixture.root / 'private-marker'
+        self.private.mkdir(mode=0o700)
+
+    def assert_path_free(self, code, operation, *, asset=None):
+        try:
+            operation()
+        except RigError as error:
+            shown = [str(error), json.dumps(error.report), traceback.format_exc()]
+            self.assertEqual(error.report['code'], code)
+            self.assertEqual(error.report['asset'], asset)
+        else:
+            self.fail('The operation must fail')
+        for text in shown:
+            self.assertNotIn('private-marker', text)
+            self.assertNotIn(self.fixture.root.name, text)
+        return shown[0]
+
+    def denied(self, method, name):
+        """Fail one Path method as the host would, for paths with this name."""
+        original = getattr(Path, method)
+        def fail(path, *args, **kwargs):
+            if path.name == name:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+            return original(path, *args, **kwargs)
+        return patch.object(Path, method, fail)
+
+    def test_missing_or_invalid_roots_are_typed(self):
+        plain = self.private / 'file'
+        plain.write_bytes(b'not a directory')
+        for root in (self.private / 'absent', self.private / 'absent' / 'library',
+                     plain, plain / 'library', self.private / 'null\0byte'):
+            for operation in (AssetLibrary, AssetLibrary.rebuild_index):
+                with self.subTest(root=root.name, operation=operation):
+                    self.assert_path_free('LIBRARY_ROOT', lambda: operation(root))
+        message = self.assert_path_free('LIBRARY_ROOT', lambda: AssetLibrary(self.private / 'absent'))
+        self.assertIn(os.strerror(errno.ENOENT), message)
+
+    def test_creation_failures_are_typed(self):
+        self.assert_path_free('LIBRARY_ROOT', lambda: AssetLibrary(self.private, create=True))
+        self.assert_path_free('LIBRARY_ROOT', lambda: AssetLibrary(self.private / 'absent' / 'library', create=True))
+        original = os.open
+        def denied(path, *args, **kwargs):
+            if Path(path).name == 'library.sqlite3':
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+            return original(path, *args, **kwargs)
+        with patch('asset_library.os.open', denied):
+            self.assert_path_free('LIBRARY_DATABASE', lambda: AssetLibrary(self.private / 'new', create=True))
+
+    def test_deleted_or_unreadable_libraries_are_typed(self):
+        reference = self.fixture.register()
+        root = self.private / 'library'
+        self.library.root.rename(root)
+        library = AssetLibrary(root)
+        def operations():
+            return (lambda: AssetLibrary(root), lambda: library.resolve(reference),
+                    library.list_references, library.storage_status)
+        for name, code in (('library', 'LIBRARY_ROOT'), ('library.sqlite3', 'LIBRARY_DATABASE')):
+            with self.denied('lstat', name):
+                for operation in operations():
+                    self.assert_path_free(code, operation)
+        with self.denied('exists', 'READY'):
+            self.assert_path_free('LIBRARY_STORAGE', lambda: AssetLibrary(root))
+        with self.denied('iterdir', 'commits'):
+            self.assert_path_free('LIBRARY_DURABILITY', library.storage_status)
+        with self.denied('iterdir', 'staging'):
+            self.assert_path_free('LIBRARY_STORAGE', library.storage_status)
+        with patch('asset_library.sqlite3.connect',
+                   side_effect=sqlite3.OperationalError('unable to open database file')):
+            for operation in operations():
+                self.assert_path_free('LIBRARY_DATABASE', operation)
+        self.assertEqual(library.resolve(reference), self.fixture.manifest)
+
+        library.database.write_bytes(b'damaged index ' * 512)
+        for operation in operations():
+            self.assert_path_free('LIBRARY_STORAGE', operation)
+        library.database.unlink()
+        for operation in operations():
+            self.assert_path_free('LIBRARY_DATABASE', operation)
+        shutil.rmtree(root)
+        for operation in operations():
+            self.assert_path_free('LIBRARY_ROOT', operation)
+
+    def test_damaged_storage_layout_and_publication_do_not_show_paths(self):
+        root = self.private / 'library'
+        library = AssetLibrary(root, create=True)
+        full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(root))
+        with patch('asset_library_storage.tempfile.mkstemp', side_effect=full):
+            self.assert_path_free('LIBRARY_DURABILITY', lambda: library.storage._publish(
+                library.storage.root / 'blobs', 'f' * 64, b'payload'))
+        with self.denied('mkdir', 'records'):
+            self.assert_path_free('LIBRARY_DURABILITY', lambda: AssetLibrary(self.private / 'new', create=True))
+        (root / 'records' / 'staging').rmdir()
+        self.assert_path_free('LIBRARY_DURABILITY', lambda: AssetLibrary(root))
+
+    def test_backup_and_index_recovery_failures_are_typed(self):
+        self.fixture.register()
+        self.assert_path_free('LIBRARY_PATH', lambda: self.library.backup(self.private / 'absent' / 'backup'))
+        # Python before 3.13 reports a symlink loop as RuntimeError.
+        loop = RuntimeError('Symlink loop from ' + repr(str(self.private)))
+        with patch.object(Path, 'resolve', side_effect=loop):
+            self.assert_path_free('LIBRARY_PATH', lambda: self.library.backup(self.private / 'backup'))
+        full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(self.private))
+        with patch('tempfile.mkdtemp', side_effect=full):
+            self.assert_path_free('LIBRARY_STORAGE', lambda: self.library.backup(self.private / 'backup'))
+        self.assertEqual(list(self.private.iterdir()), [])
+        root = self.private / 'library'
+        self.library.root.rename(root)
+        (root / 'library.sqlite3').unlink()
+        with patch('atomic_publish._rename_no_replace', side_effect=full):
+            self.assert_path_free('LIBRARY_STORAGE', lambda: AssetLibrary.rebuild_index(root))
+        self.assertEqual(AssetLibrary.rebuild_index(root)['versions'], 1)
+
+    def test_source_failures_name_only_the_file(self):
+        plain = self.private / 'plain'
+        plain.write_bytes(b'payload')
+        for path in (self.private / 'asset.glb', self.private / 'absent' / 'asset.glb',
+                     plain / 'asset.glb', self.private / 'null\0.glb'):
+            for source in (path, str(path)):
+                for operation in (lambda: read_source_bytes(source),
+                                  lambda: file_record(source, 'mesh/asset.glb')):
+                    with self.subTest(source=path.name):
+                        self.assert_path_free('LIBRARY_SOURCE', operation, asset=path.name)
+        with self.denied('lstat', 'plain'):
+            message = self.assert_path_free('LIBRARY_SOURCE', lambda: read_source_bytes(plain), asset='plain')
+        self.assertIn(os.strerror(errno.EACCES), message)
+        with self.assertRaises(RigError) as raised:
+            read_source_bytes(plain, 1)
+        self.assertEqual((raised.exception.report['code'], raised.exception.report['asset']),
+                         ('LIBRARY_PAYLOAD', 'plain'))
+        self.assert_path_free('LIBRARY_SOURCE', lambda: read_source_bytes(os.fsencode(plain)))
+
+    def test_logical_paths_stay_complete(self):
+        reference = self.fixture.register()
+        self.assert_path_free('LIBRARY_MISSING', lambda: self.library.read_file(reference, 'mesh/absent.obj'),
+                              asset='mesh/absent.obj')
+
+    # Public delivery treats unexpected skips as failures, and Windows accounts
+    # may not create symlinks, so define these controls only on POSIX.
+    if os.name == 'posix':
+        def test_self_referencing_links_are_typed(self):
+            loop = self.private / 'loop'
+            loop.symlink_to(loop)
+            for root in (loop, loop / 'library'):
+                for operation in (AssetLibrary, AssetLibrary.rebuild_index):
+                    self.assert_path_free('LIBRARY_ROOT', lambda: operation(root))
+            self.assert_path_free('LIBRARY_SYMLINK', lambda: read_source_bytes(loop), asset='loop')
+            self.assert_path_free('LIBRARY_SOURCE', lambda: read_source_bytes(loop / 'asset.glb'), asset='asset.glb')
+            self.assert_path_free('LIBRARY_PATH', lambda: self.library.backup(loop / 'backup'))
+
+        def test_linked_source_folder_is_not_named(self):
+            target = self.private / 'target'
+            target.mkdir()
+            (target / 'asset.glb').write_bytes(b'payload')
+            link = self.fixture.root / 'private-marker-link'
+            link.symlink_to(target, target_is_directory=True)
+            self.assert_path_free('LIBRARY_SYMLINK', lambda: read_source_bytes(link / 'asset.glb'), asset='asset.glb')
 
 
 if __name__ == '__main__':
