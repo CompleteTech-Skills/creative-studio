@@ -67,7 +67,7 @@ def mutate(root,operation,parameters=None):
             fitted=generate_skeleton(rig.geometry,template,landmarks=landmarks,character_id=rig.manifest['id'])
             old=rig.manifest['skeleton']
             if old:fitted['skeleton']['version']=next_version(old['version'])
-            for key in ('skeleton','controllers','attachments','uncertainties'):rig.manifest[key]=fitted[key]
+            for key in ('skeleton','controllers','attachments','uncertainties','fitted_uncertainties'):rig.manifest[key]=fitted[key]
             rig.manifest['archetype']=fitted['template_id'];rig.weights={};rig.clips={};rig.manifest['state_mapping']={}
             rig.manifest['facial']['eyes']=[b['id'] for b in rig.skeleton['bones'] if b['role'].startswith('eye.')]
             if 'eyelids' in rig.manifest['facial']:

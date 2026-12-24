@@ -274,6 +274,8 @@ class ReplacementArchetypeTests(unittest.TestCase):
         original = self.native_rig()
         fitted_observation = deepcopy(original.manifest["uncertainties"][0])
         original.manifest["uncertainties"].append(deepcopy(fitted_observation))
+        # Manifests saved before fit ownership was recorded cannot tell these apart.
+        del original.manifest["fitted_uncertainties"]
         save_rig(original, operation="synthetic-legacy-duplicate-anatomy")
         correction = self.correction(original, "custom", "quadruped")
         correction["edits"][1]["value"]["landmarks"] = {
@@ -282,6 +284,63 @@ class ReplacementArchetypeTests(unittest.TestCase):
         result, _ = apply_rig_corrections(original, correction)
         observations = load_rig(result.root).manifest["uncertainties"]
         self.assertEqual(observations.count(fitted_observation), 2)
+
+    def replace(self, rig, *edits):
+        correction = self.correction(rig)
+        correction["edits"] = list(edits)
+        apply_rig_corrections(rig, correction)
+        return load_rig(rig.root)
+
+    def refit(self, rig, template):
+        return self.replace(rig, dict(operation="template", target="skeleton", value={"template": template}))
+
+    def test_refit_after_bone_edit_leaves_no_observation_for_a_removed_bone(self):
+        edits = (dict(operation="bone-update", target="paw.front.left", value={"id": "renamed"}),
+                 dict(operation="bone-update", target="paw.front.left", value={"roll": .1}),
+                 dict(operation="bone-remove", target="tail.4", value=None))
+        for legacy in (False, True):
+            for number, edit in enumerate(edits):
+                with self.subTest(legacy=legacy, operation=edit["operation"], value=edit["value"]):
+                    rig = self.native_rig(f"bone-edit-{legacy}-{number}", "quadruped")
+                    if legacy:
+                        rig.manifest.pop("fitted_uncertainties", None)
+                        save_rig(rig, operation="synthetic-legacy-manifest")
+                    rig = self.refit(self.replace(rig, edit), "humanoid")
+                    bones = {bone["id"] for bone in rig.skeleton["bones"]}
+                    self.assertEqual([issue["element"] for issue in rig.manifest["uncertainties"]
+                                      if issue["element"] not in bones], [])
+                    self.assertEqual(len(rig.manifest["uncertainties"]), len(bones))
+
+    def test_repeated_saved_refits_do_not_accumulate_identical_observations(self):
+        note = next(issue for issue in self.native_rig("reference", "quadruped").manifest["uncertainties"]
+                    if issue["element"] == "pelvis")
+        for route in ("native", "http"):
+            with self.subTest(route=route):
+                rig = self.native_rig() if route == "native" else self.http_rig()
+                rig.manifest["uncertainties"].append(deepcopy(note))
+                save_rig(rig, operation="synthetic-identical-observation")
+                counts = []
+                for _ in range(3):
+                    if route == "native":
+                        rig = self.refit(rig, "quadruped")
+                    else:
+                        code, response = self.request("PATCH", "/v1/rigs/http", self.correction(rig, "quadruped"))
+                        self.assertEqual(code, 200, response)
+                        rig = load_rig(rig.root)
+                    counts.append(rig.manifest["uncertainties"].count(note))
+                self.assertEqual(counts, [2, 2, 2])
+                # Leaving the template retires its own copy, never the independent one.
+                self.assertEqual(self.refit(rig, "custom").manifest["uncertainties"].count(note), 1)
+
+    def test_automatic_refit_refreshes_observation_ownership(self):
+        # A saved correction has already recorded the earlier fit's ownership.
+        rig = self.refit(self.native_rig(), "quadruped")
+        self.assertEqual(mutate(rig.root, "auto", {"template": "humanoid", "replace": True})["status"], "succeeded")
+        rig = load_rig(rig.root)
+        rig = self.replace(rig, dict(operation="bone-update", target="pelvis", value={"id": "renamed"}))
+        rig = self.refit(rig, "quadruped")
+        self.assertEqual([issue["element"] for issue in rig.manifest["uncertainties"]],
+                         [bone["id"] for bone in rig.skeleton["bones"]])
 
     def test_last_admitted_template_determines_identity(self):
         rig = self.native_rig()

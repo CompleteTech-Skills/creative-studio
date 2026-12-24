@@ -5,7 +5,7 @@ from copy import deepcopy
 from pathlib import Path
 import numpy as np
 from rig_contracts import validate_contract
-from rig_errors import read_json, require
+from rig_errors import object_hash, read_json, require
 from rig_geometry import analyze_geometry
 from rig_models import Geometry
 from rig_skeleton import skeleton_from_heads, validate_skeleton
@@ -129,7 +129,7 @@ def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=Non
     if existing is not None:
         validate_skeleton(existing)
         return dict(skeleton=deepcopy(existing), controllers=dict(ik=[], constraints=[]),
-                    attachments=[], uncertainties=[], status='preserved-existing-rig')
+                    attachments=[], uncertainties=[], fitted_uncertainties=[], status='preserved-existing-rig')
     template = load_rig_template(template) if isinstance(template, (str, Path)) else deepcopy(template)
     _validate_template_semantics(template)
     analysis = analyze_geometry(geometry)
@@ -192,5 +192,6 @@ def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=Non
         socket['owner'] = character_id
         socket['transform']['translation'] = (np.asarray(socket['transform']['translation'])*float(factor[1])).tolist()
     return dict(skeleton=skeleton, controllers=controllers, attachments=attachments,
-                uncertainties=uncertainties, status='needs-correction' if uncertainties else 'skeleton-generated',
+                uncertainties=uncertainties, fitted_uncertainties=[object_hash(issue) for issue in uncertainties],
+                status='needs-correction' if uncertainties else 'skeleton-generated',
                 analysis=analysis, template_id=template['id'], template_version=template['version'])

@@ -4620,6 +4620,15 @@
           },
           "minItems": 0,
           "maxItems": 250000
+        },
+        "fitted_uncertainties": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "minItems": 0,
+          "maxItems": 1024
         }
       },
       "required": [
