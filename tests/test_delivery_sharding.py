@@ -165,6 +165,21 @@ class ShardedRegressionTests(unittest.TestCase):
             self.assertEqual(gate.plan_shards({'also_slow.py': 1, 'many.py': 100, 'slow.py': 1}, 2),
                              [['slow.py'], ['also_slow.py', 'many.py']])
 
+    def test_each_system_plans_with_its_own_costs(self):
+        windows, posix = gate.WINDOWS_MODULE_SECONDS, gate.POSIX_MODULE_SECONDS
+        self.assertIs(gate.MODULE_SECONDS, windows if sys.platform == 'win32' else posix)
+        modules = dict.fromkeys(gate.regression_modules(), 20)
+        for table in (windows, posix):
+            slowest = sorted(table, key=table.get, reverse=True)
+            for workers in range(gate.MIN_TEST_WORKERS, gate.MAX_TEST_WORKERS + 1):
+                with self.subTest(slowest=slowest[0], workers=workers), \
+                        patch.object(gate, 'MODULE_SECONDS', table):
+                    shards = gate.plan_shards(modules, workers)
+                    self.assertEqual(sorted(name for shard in shards for name in shard), sorted(modules))
+                    # The slowest files must not wait for each other.
+                    for shard in shards:
+                        self.assertLessEqual(len(set(shard) & set(slowest[:workers])), 1)
+
     def test_every_module_that_must_run_alone_still_exists(self):
         modules = set(gate.regression_modules())
         self.assertIn(Path(__file__).name, modules)
