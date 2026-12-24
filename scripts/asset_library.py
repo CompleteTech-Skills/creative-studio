@@ -217,14 +217,27 @@ class AssetLibrary:
                 db.execute('CREATE TABLE durability(canonical INTEGER NOT NULL)')
                 db.execute('INSERT INTO durability VALUES(1)')
 
-    @contextmanager
-    def _connect(self, initial: bool = False) -> Iterator[sqlite3.Connection]:
+    def _check_root(self) -> None:
+        """Validate the original native directory before trusting this handle."""
         info = self.root.lstat()
         if ((info.st_dev, info.st_ino) != self._root_identity or not stat.S_ISDIR(info.st_mode) or
             self.root.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400):
             _fail('ROOT', 'Library directory was replaced.')
         if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('ROOT', 'Library directory no longer has private ownership.')
+
+    def same_owner(self, other: AssetLibrary) -> bool:
+        """Compare live native owners without reading or changing their indexes."""
+        if not isinstance(other, AssetLibrary):
+            _fail('REQUEST', 'Native owner comparison requires another library handle.')
+        self._check_root()
+        other._check_root()
+        return (self._root_identity == other._root_identity and
+                self.root.resolve() == other.root.resolve())
+
+    @contextmanager
+    def _connect(self, initial: bool = False) -> Iterator[sqlite3.Connection]:
+        self._check_root()
         info = self.database.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('DATABASE', 'Library database must be a regular unlinked-owned file.')
@@ -437,9 +450,23 @@ class AssetLibrary:
                 self._verify_payloads(db, manifest)
             return manifest
 
-    def list_references(self, *, limit: int | float = MAX_VERSIONS) -> list[AssetRef]:
+    def list_references(self, *, limit: int | float = MAX_VERSIONS,
+                        verify_projection: bool = False) -> list[AssetRef]:
+        """List indexed references, optionally checking the complete durable inventory.
+
+        The inventory check joins the publication lock so a publisher's canonical
+        append cannot be mistaken for a crashed SQLite projection. It reads the
+        existing storage owner's records without repairing or publishing them.
+        """
         count = _bounded_integer(limit, 1, MAX_VERSIONS, code='LIMIT', label='Reference limit')
+        if type(verify_projection) is not bool:
+            _fail('REQUEST', 'verify_projection must be boolean.')
         with self._connect() as db:
+            if verify_projection:
+                db.execute('BEGIN IMMEDIATE')
+                self._refresh_mode(db)
+                if self.storage is not None:
+                    self.storage.check_projection(db)
             rows = db.execute('SELECT id,version,sha256 FROM versions ORDER BY id,version LIMIT ?', (count,)).fetchall()
             return [AssetRef(id=identity, version=version, sha256=digest)
                     for identity, version, digest in rows]
@@ -471,26 +498,36 @@ class AssetLibrary:
             return cast(bytes, row[0])
 
     def annotations(self, reference: AssetRef) -> AssetAnnotations:
+        return self.annotations_for([reference])[0]
+
+    def annotations_for(self, references: list[AssetRef]) -> list[AssetAnnotations]:
+        """Verify annotations in request order against one durable-history read."""
+        results: list[AssetAnnotations] = []
         with self._connect() as db:
             # Canonical append precedes SQLite commit. Join the writer lock so
             # active publication cannot look like a crashed split transaction.
             self._begin_writer(db)
-            self._lookup(db, reference)
-            row = db.execute('SELECT document FROM annotations WHERE id=? AND version=?',
-                             (reference['id'], reference['version'])).fetchone()
-            if not row: _fail('CORRUPT', 'Mutable annotation record is absent.')
-            result = cast(AssetAnnotations, validate(decode_json(row[0]), 'AssetAnnotations'))
-            if result['asset'] != reference: _fail('CORRUPT', 'Annotation identity differs from its asset.')
-            if self.storage:
+            for reference in references:
+                self._lookup(db, reference)
+                row = db.execute('SELECT document FROM annotations WHERE id=? AND version=?',
+                                 (reference['id'], reference['version'])).fetchone()
+                if not row: _fail('CORRUPT', 'Mutable annotation record is absent.')
+                result = cast(AssetAnnotations, validate(decode_json(row[0]), 'AssetAnnotations'))
+                if result['asset'] != reference: _fail('CORRUPT', 'Annotation identity differs from its asset.')
+                results.append(result)
+            if self.storage and references:
                 _, history, _ = self.storage.records()
-                versions = [(revision, value) for (identity, version, revision), value in history.items()
-                            if (identity, version) == (reference['id'], reference['version'])]
-                if not versions:
-                    _fail('DURABILITY', 'Canonical annotation history is missing.')
-                expected = {k: v for k, v in max(versions, key=lambda x: x[0])[1].items() if k != '_checkpoint'}
-                if result != expected:
-                    _fail('DURABILITY', 'Annotation index differs from durable history; run recover.')
-            return result
+                latest: dict[tuple[str, str], int] = {}
+                for identity, version, revision in history:
+                    latest[identity, version] = max(revision, latest.get((identity, version), 0))
+                for reference, result in zip(references, results):
+                    key = (reference['id'], reference['version'])
+                    if key not in latest:
+                        _fail('DURABILITY', 'Canonical annotation history is missing.')
+                    expected = {k: v for k, v in history[(*key, latest[key])].items() if k != '_checkpoint'}
+                    if result != expected:
+                        _fail('DURABILITY', 'Annotation index differs from durable history; run recover.')
+        return results
 
     def update_annotations(self, reference: AssetRef, *, expected_revision: int | float,
                            tags: list[str], favorite: bool, note: str) -> AssetAnnotations:
@@ -622,17 +659,28 @@ class AssetLibrary:
             return self.storage.rebuild(db)
 
     def events(self, stream):
+        return self.events_for([stream])[0]
+
+    def events_for(self, streams):
+        """Verify event streams in request order against one durable-history read."""
         from asset_library_storage import validate_stream
-        validate_stream(stream)
+        for stream in streams:
+            validate_stream(stream)
+        results = []
         with self._connect() as db:
             self._begin_writer(db)
-            rows = db.execute('SELECT revision,document FROM asset_events WHERE stream=? ORDER BY revision', (stream,)).fetchall()
-            if len(rows) > 65536 or [r for r, _ in rows] != list(range(1, len(rows) + 1)):
-                _fail('CORRUPT', 'Event stream is unbounded or has missing revisions.')
-            result = [dict(stream=stream, revision=revision, document=decode_json(payload)) for revision, payload in rows]
-            if self.storage and result != [value for value in self.storage.event_records() if value['stream'] == stream]:
-                _fail('DURABILITY', 'Event index differs from durable history; run recover.')
-            return result
+            for stream in streams:
+                rows = db.execute('SELECT revision,document FROM asset_events WHERE stream=? ORDER BY revision', (stream,)).fetchall()
+                if len(rows) > 65536 or [r for r, _ in rows] != list(range(1, len(rows) + 1)):
+                    _fail('CORRUPT', 'Event stream is unbounded or has missing revisions.')
+                results.append([dict(stream=stream, revision=revision, document=decode_json(payload)) for revision, payload in rows])
+            if self.storage and streams:
+                durable = {}
+                for value in self.storage.event_records():
+                    durable.setdefault(value['stream'], []).append(value)
+                if any(result != durable.get(stream, []) for stream, result in zip(streams, results)):
+                    _fail('DURABILITY', 'Event index differs from durable history; run recover.')
+        return results
 
     def append_event(self, stream, *, expected_revision, document):
         from asset_library_storage import validate_stream
