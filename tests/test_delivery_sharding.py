@@ -160,10 +160,15 @@ class ShardedRegressionTests(unittest.TestCase):
         first, second = (name for name, _, _ in gate.SCENES)
         self.assertEqual(seen, [[first], [first, second], [first]])
 
-    def test_every_listed_module_still_exists(self):
+    def test_costs_only_order_the_work_and_may_be_outdated(self):
+        with patch.object(gate, 'MODULE_SECONDS', {'gone.py': 900, 'slow.py': 51.0, 'also_slow.py': 46.5}):
+            self.assertEqual(gate.plan_shards({'also_slow.py': 1, 'many.py': 100, 'slow.py': 1}, 2),
+                             [['slow.py'], ['also_slow.py', 'many.py']])
+
+    def test_every_module_that_must_run_alone_still_exists(self):
         modules = set(gate.regression_modules())
         self.assertIn(Path(__file__).name, modules)
-        self.assertEqual((gate.EXCLUSIVE_MODULES | set(gate.MODULE_SECONDS)) - modules, set())
+        self.assertEqual(gate.EXCLUSIVE_MODULES - modules, set())
 
 
 if __name__ == '__main__':
