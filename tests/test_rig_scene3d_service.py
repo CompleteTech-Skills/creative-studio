@@ -19,7 +19,7 @@ from asset_library import AssetLibrary
 from rig_errors import RigError
 from rig_gltf import GltfBuilder, export_gltf
 from rig_math import axis_angle
-from rig_test_helpers import fixture as rig_fixture
+from rig_test_helpers import fixture as rig_fixture, single_bone_fixture
 from scene3d_contracts import canonical_bytes, load_project, schemas, validate_document
 from scene3d_example import build_example, node, TRANSFORM
 from scene3d_graph import SceneGraph, transform_for_matrix
@@ -1368,6 +1368,20 @@ class RealSceneImportTests(unittest.TestCase):
         result = self.native_evidence('browser-rest', lambda: verify_browser(rig, self.root/'viewer'))
         self.assertTrue(result['ok'])
         self.assertTrue(result['ui_playback'])
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST') == '1',
+                         'Enable actual Chromium to verify a single-bone morph rig.')
+    def test_actual_single_bone_morph_rig_threejs_vertex_comparison(self):
+        from rig_browser import verify_browser
+        from rig_viewer import create_review_ui
+        rig = single_bone_fixture(self.root)
+        self.assertEqual(len(rig.skeleton['bones']), 1)
+        create_review_ui(rig, self.root/'single-bone-viewer')
+        result = self.native_evidence('browser-single-bone', lambda: verify_browser(rig, self.root/'single-bone-viewer'))
+        self.assertTrue(result['ok'])
+        self.assertGreater(result['compared_vertices'], 0)
+        self.assertTrue(result['ui_playback'])
+        self.assertTrue(result['ui_weights'])
 
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST') == '1',
                          'Enable actual Chromium to verify version-scoped clip label mappings.')

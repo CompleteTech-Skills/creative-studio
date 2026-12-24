@@ -11,6 +11,13 @@ class QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self,*args):pass
 
 
+def inspected_bone(skeleton):
+    """Return the second listed bone, or the only bone of a valid single-bone rig."""
+    bones=skeleton['bones']
+    require(len(bones)>0,'RIG_BROWSER_BONES','Browser verification needs at least one bone.')
+    return bones[1 if len(bones)>1 else 0]['id']
+
+
 def verify_browser(rig,viewer,*,screenshot=None,headless=True):
     from playwright.sync_api import sync_playwright
     from rig_animation import evaluate_animation
@@ -26,6 +33,7 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
     reduced=viewer_config.get('reduced_motion_clip',aliases.get('neutral','neutral' if 'neutral' in rig.clips else None))
     require(reduced is None or isinstance(reduced,str) and reduced in rig.clips,
             'RIG_BROWSER_REDUCED','Reduced-motion target is absent from this rig version.')
+    bone=inspected_bone(rig.skeleton)
     server=ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=str(viewer)))
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     try:
@@ -54,7 +62,7 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
             selected='walk' if 'walk' in rig.clips else list(rig.clips)[-1]
             page.select_option('#clip',selected);page.click('#play');page.wait_for_timeout(200);page.click('#play')
             advanced=page.evaluate('window.hatchReview.time');require(advanced>0,'RIG_BROWSER_PLAYBACK','Play did not advance animation time.')
-            page.check('#skeleton');page.check('#wireframe');page.check('#weights');page.select_option('#bone',rig.skeleton['bones'][1]['id'])
+            page.check('#skeleton');page.check('#wireframe');page.check('#weights');page.select_option('#bone',bone)
             page.click('#step');step_time=page.evaluate('window.hatchReview.time');require(step_time>advanced,'RIG_BROWSER_STEP','Frame stepping did not advance time.')
             page.uncheck('#weights');page.uncheck('#wireframe');page.uncheck('#skeleton')
             expressions=[name for name,value in rig.manifest['facial']['expressions'].items() if value['morphs'] or value['bones']]

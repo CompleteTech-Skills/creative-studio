@@ -26,3 +26,15 @@ def fixture(parent,*,name='fixture',animated=True):
         rig.clips['bend']=clip_from_poses(rig,'bend',[0.,.5,1.],poses,fps=12,loop=True)
         rig.clips['neutral']=clip_from_poses(rig,'neutral',[0.,1.],[poses[0],poses[0]],fps=12,loop=True)
     save_rig(rig,operation='test-fixture');return rig
+
+
+def single_bone_fixture(parent,*,name='single-bone'):
+    """A cape-like rig: one bone, no IK, and motion that comes only from a morph."""
+    parent=Path(parent);geometry=test_geometry();delta=np.zeros_like(geometry.meshes[0].positions);delta[2:,2]=.4
+    geometry.meshes[0].morphs['billow']={'POSITION':delta}
+    source=parent/(name+'.glb');export_geometry(geometry,source,provenance={'fixture':True})
+    rig=create_run(source,parent/name,identifier=name);rig.manifest['skeleton']=chain_skeleton(1)
+    rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+    poses=[neutral_pose(rig.skeleton) for _ in range(3)];poses[1]['morphs']={'strip':{'billow':1.}}
+    rig.clips['billow']=clip_from_poses(rig,'billow',[0.,.5,1.],poses,fps=12,loop=True)
+    save_rig(rig,operation='test-fixture');return rig
