@@ -18,7 +18,7 @@ GENERIC_KEY = re.compile(r'''key[\w.-]{0,20}\s*=\s*[\w.=-]{10,150}(?:['"\s;]|$)'
 
 
 def lines(path):
-    return (ROOT / path).read_bytes().decode('utf-8').split('\n')
+    return (ROOT / path).read_bytes().decode('utf-8').replace('\r\n', '\n').split('\n')
 
 
 def waivers():
@@ -55,7 +55,9 @@ class ScannerExceptions(unittest.TestCase):
         entries = [row for row in lines('.gitleaksignore') if row and not row.startswith('#')]
         self.assertEqual(entries, ['docs/audits/2026-10-24/parents-16-18-audit.md:generic-api-key:53'])
         path, _, number = entries[0].rsplit(':', 2)
-        self.assertIn('autokey, quaternion/discrete interpolation', lines(path)[int(number) - 1])
+        # Gitleaks ignores the whole line, so pin its text: a key added there would go unreported.
+        digest = hashlib.sha256(lines(path)[int(number) - 1].encode()).hexdigest()
+        self.assertEqual(digest, '85f9ec4537a0d043e8d1e7553cceeb1d0c981063979fd0e30d2100ef2bfa361d')
 
     def test_fixed_sources_do_not_look_like_personal_data_or_keys(self):
         for path in ('scripts/rig_blender_worker.py', 'tests/test_model3d_coordinates.py'):
