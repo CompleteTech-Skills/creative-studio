@@ -183,7 +183,7 @@ class RigOwner(OwnerAdapter):
         from rig_geometry import analyze_geometry
         from rig_skeleton import evaluate_fk, neutral_pose
         from rig_skinning import evaluate_deformation
-        from rig_render import render_rig_preview
+        from rig_render import render_rig_preview, texture_shading
         from rig_models import rig_signature
         cap = self.capability
         import numpy as np
@@ -221,7 +221,7 @@ class RigOwner(OwnerAdapter):
             stream = io.BytesIO(); image.save(stream, format='PNG')
             evidence.append(self._emit(stream.getvalue(), 'png'))
             measurements.update(width=64, height=64, device='cpu', renderer='native-rig-z-buffer',
-                                texture_shading='base-color-only', camera='three-quarter')
+                                texture_shading=texture_shading(rig.geometry), camera='three-quarter')
         artifact = dict(schema_version=VERSION, kind='continuity-native-capability-evidence',
                         capability=cap, source=self.bound, measurements=measurements)
         evidence.append(self._emit(canonical_bytes(artifact)))
