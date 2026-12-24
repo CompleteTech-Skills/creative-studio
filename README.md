@@ -439,3 +439,10 @@ closures for later consumption. Scene requests bind the frozen project, scene,
 shot and camera identities. It preserves existing 2D rendering; the planned
 production renderer remains separate unfinished work. See the guide for exact
 commands, ownership boundaries and remaining acceptance gates.
+
+## 3D characters as 2D sprites
+
+The [3D-to-2D bridge contracts](references/bridge-2d3d.md) plan one orthographic
+camera size, ground line and pixel scale for every state of a sprite atlas, from a
+rigged character or a Model3D prop. `python scripts/bridge_2d3d.py plan` measures the
+source and prints that camera. It does not render frames or build an atlas yet.
