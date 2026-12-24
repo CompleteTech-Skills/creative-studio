@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "kind": "usd-export-spec",
+  "id": "robot-usd",
+  "format": "usda",
+  "upAxis": "Y",
+  "metersPerUnit": 1.0,
+  "materialMode": "UsdPreviewSurface",
+  "include": {
+    "UsdSkel": true,
+    "UsdGeomCamera": false,
+    "UsdLux": false
+  }
+}

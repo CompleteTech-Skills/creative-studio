@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "kind": "interop-loss-report",
+  "id": "robot-usda-loss",
+  "direction": "export",
+  "format": "usda",
+  "source": {
+    "path": "robot/model.json",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "features": [
+    {
+      "feature": "mesh.triangles",
+      "disposition": "preserved",
+      "count": 3
+    },
+    {
+      "feature": "material.toon-ramp",
+      "disposition": "approximated",
+      "count": 1,
+      "reason": "Written as a constant UsdPreviewSurface diffuseColor."
+    },
+    {
+      "feature": "controller.ik",
+      "disposition": "unsupported",
+      "count": 4,
+      "reason": "UsdSkel stores evaluated joints, not IK controllers."
+    }
+  ]
+}
