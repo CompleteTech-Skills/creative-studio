@@ -310,7 +310,7 @@ class AssetLibraryTests(unittest.TestCase):
             with self.assertRaises(RigError) as rejection:
                 read_source_bytes(junction / source.name, len(payload))
             self.assertEqual(rejection.exception.report['code'], 'LIBRARY_SYMLINK')
-            self.assertEqual(rejection.exception.report['asset'], str(junction))
+            self.assertEqual(rejection.exception.report['asset'], source.name)
             self.assertEqual(read_source_bytes(source, len(payload)), payload)
 
     def test_public_source_reader_rejects_invalid_bounds_and_nonregular_files(self):
