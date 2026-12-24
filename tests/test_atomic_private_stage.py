@@ -22,6 +22,22 @@ class PortablePublicationTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):atomic._rename_no_replace(source,target)
             self.assertEqual(source.read_bytes(),b'preserve source');self.assertEqual(target.read_bytes(),b'legacy source')
 
+    def test_null_byte_in_either_path_is_refused_before_any_change(self):
+        # The system call stops at the null byte, so 'out\0tail' would become 'out'.
+        for occupied in (False,True):
+            for convert in (str,Path,os.fsencode):
+                for source_tail,target_tail in (('','\0tail'),('\0tail',''),('','\0tail/nested')):
+                    with (self.subTest(occupied=occupied,convert=convert.__name__,source=source_tail,target=target_tail),
+                          tempfile.TemporaryDirectory() as directory):
+                        root=Path(directory);(root/'source').write_bytes(b'staged')
+                        expected={'source':b'staged'}
+                        if occupied:(root/'out').write_bytes(b'existing');expected['out']=b'existing'
+                        with self.assertRaisesRegex(ValueError,'null byte') as caught:
+                            atomic._rename_no_replace(convert(str(root/'source')+source_tail),
+                                                      convert(str(root/'out')+target_tail))
+                        self.assertNotIn(str(root),str(caught.exception))
+                        self.assertEqual({p.name:p.read_bytes() for p in root.iterdir()},expected)
+
     def test_unsupported_capability_never_creates_staging_or_falls_back(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);(root/'original').write_text('user data')

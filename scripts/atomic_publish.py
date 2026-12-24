@@ -15,6 +15,8 @@ def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_di
     macOS: Apple's sys/stdio.h and renamex_np(2) (RENAME_EXCL).
     Optional directory descriptors pin both parents across path replacement;
     this mode accepts basenames only and fails closed where unsupported.
+    A null byte in either path is refused on every platform: the system call
+    reads a C string, so it would silently use the shortened name instead.
     """
     relative = source_dir_fd is not None or destination_dir_fd is not None
     if relative:
@@ -27,6 +29,8 @@ def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_di
             raw = os.fspath(name)
             if not isinstance(raw, str) or raw in ('', '.', '..') or '/' in raw or '\\' in raw or '\0' in raw:
                 raise ValueError('descriptor-relative publication requires a single filename')
+    if any(b'\0' in os.fsencode(path) for path in (stage, destination)):
+        raise ValueError('publication path must not contain a null byte')
     if os.name == 'nt':
         if relative:
             raise OSError(errno.ENOTSUP, 'descriptor-relative publication is unavailable on Windows')
