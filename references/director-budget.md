@@ -79,6 +79,22 @@ usage observations per reservation, 256 providers, 128 evidence references per
 operation and four MiB per snapshot/evidence object. Full archival rotation and
 long-running production orchestration remain with their separate owners.
 
+A file that cannot be read or saved is a `RigError` with `stage='budget'`. Its
+code tells the two sides apart:
+
+- `DIRECTOR_BUDGET_SOURCE`: the file given to `retain_evidence` is missing,
+  unreadable, unsafe or changed while it was read. `asset` is its file name.
+- `DIRECTOR_BUDGET_STORAGE`: a ledger file, its retained evidence or the native
+  owner association is missing, unreadable or unsafe, or could not be saved.
+  `asset` is the ledger-relative name, such as `evidence/<sha256>`, when one
+  file is at fault. Existing ledgers are never replaced: `create` reports
+  `File exists` with this code.
+
+The message keeps the system's own reason, such as a full disk, and never holds
+a local path or the server of a network share. A failed cleanup of a staging
+file does not replace the first failure. These errors are `ValueError`, not
+`OSError`, so callers that caught `OSError` alone must catch `RigError` too.
+
 Validation covers real two-process reservation contention, forced process exit
 before publication, stale writes, exact retry accounting, uncertain outcomes,
 duplicate settlements, changed evidence and strict Director request adaptation.

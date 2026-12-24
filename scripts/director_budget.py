@@ -42,6 +42,64 @@ def _need(ok, code, message):
         raise RigError('DIRECTOR_BUDGET_' + code, message, stage='budget')
 
 
+def _host_reason(exc):
+    """Describe a failure without the text of a host error, which shows a local path."""
+    if isinstance(exc, RigError):
+        return str(exc)  # The shared reader's own messages never name a path.
+    if isinstance(exc, OSError):
+        return os.strerror(exc.errno) if type(exc.errno) is int else type(exc).__name__
+    return 'Invalid file path.'  # A wrong type, a null byte or an unencodable name.
+
+
+def _host_errors(message):
+    """Report host failures of ledger storage as one typed error without a path.
+
+    The error is raised after the handler, not inside it, so that the native
+    exception and its host path stay out of ``__context__`` as well.
+    """
+    def decorate(function):
+        @wraps(function)
+        def wrapped(*args, **kwargs):
+            try:
+                return function(*args, **kwargs)
+            except OSError as exc:
+                reason = _host_reason(exc)
+            raise RigError('DIRECTOR_BUDGET_STORAGE', message + ': ' + reason, stage='budget')
+        return wrapped
+    return decorate
+
+
+def _read(path, name, code='STORAGE', label='budget file'):
+    """Read bounded bytes; a failure gives its reason and only ``name``."""
+    try:
+        return _read_source_bytes(path, MAX_BYTES)
+    except (OSError, TypeError, ValueError) as exc:  # RigError is a ValueError.
+        reason = _host_reason(exc)
+    raise RigError('DIRECTOR_BUDGET_' + code, f'Cannot read {label}{" " + repr(name) if name else ""}: {reason}',
+                   stage='budget', asset=name)
+
+
+def _source_name(source):
+    """Name a caller's file, never the server or share of a Windows network path."""
+    from pathlib import PureWindowsPath
+    try:
+        text = os.fspath(source)
+        if re.fullmatch(r'[\\/]{2}([?.][\\/]UNC[\\/])?[^\\/]*[\\/]*[^\\/]*[\\/]*', text, re.IGNORECASE):
+            return None
+        # Windows rules split on both separators, so a foreign path is shortened too.
+        return PureWindowsPath(text).name or None
+    except TypeError:
+        return None
+
+
+def _discard(temporary):
+    """Remove an unpublished file; a failed cleanup never replaces the first failure."""
+    try:
+        temporary.unlink(missing_ok=True)
+    except OSError:
+        pass  # Like an interrupted write, it is ignored and never trusted.
+
+
 def _id(value):
     _need(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', value), 'INPUT', 'Invalid operation/provider identity.')
     return value
@@ -151,27 +209,31 @@ def _reservation_payload(*, operation_id, provider, estimate, retry_allowance,
 class BudgetLedger:
     """Immutable snapshots under one ownership lock; expected SHA is the CAS token."""
 
+    @_host_errors('Cannot open the ledger location')
     def __init__(self, root):
         self.root = Path(root).absolute()
         _need(self.root.parent.is_dir() and self.root.parent.resolve() == self.root.parent, 'PATH', 'Ledger parent must be a canonical existing directory.')
         _need(not self.root.is_symlink(), 'PATH', 'Ledger root cannot be a symlink.')
 
     @classmethod
+    @_host_errors('Cannot create the ledger')
     def create(cls, root, limits, *, provider_limits=None, currency=None):
         ledger = cls(root)
         state = {'schema_version': 1, 'kind': 'director-budget-ledger', 'revision': 0, 'parent': None,
                  'limits': _quantities(limits), 'provider_limits': {_id(k): _quantities(v) for k,v in (provider_limits or {}).items()},
                  'reservations': {}, 'events': [], 'currency': currency}
         _validate_state(state)
-        with tempfile.TemporaryDirectory(prefix='.director-budget-', dir=ledger.root.parent) as tmp:
+        with tempfile.TemporaryDirectory(prefix='.director-budget-', dir=ledger.root.parent,
+                                         ignore_cleanup_errors=True) as tmp:
             stage = Path(tmp) / 'ledger'; stage.mkdir(); (stage / 'evidence').mkdir()
             ledger._publish(state, stage)
             _rename_no_replace(stage, ledger.root)
         return ledger
 
+    @_host_errors('Cannot retain evidence in the ledger')
     def retain_evidence(self, source):
         """Copy bounded exact bytes to immutable owned storage before accounting."""
-        data = _read_source_bytes(source, MAX_BYTES)
+        data = _read(source, _source_name(source), 'SOURCE', 'evidence')
         digest = hashlib.sha256(data).hexdigest()
         root = self.root / 'evidence'
         _need(root.is_dir() and not root.is_symlink(), 'PATH', 'Unsafe evidence storage.')
@@ -184,11 +246,12 @@ class BudgetLedger:
                     stream.write(data); stream.flush(); os.fsync(stream.fileno())
                 try: _rename_no_replace(temporary, destination)
                 except FileExistsError: pass
-            finally: temporary.unlink(missing_ok=True)
+            finally: _discard(temporary)
         proof = {'path': 'evidence/' + digest, 'sha256': digest}
         _verify_evidence(self.root, [proof])
         return proof
 
+    @_host_errors('Cannot save the ledger')
     def _publish(self, state, root=None):
         root = self.root if root is None else root
         _validate_state(state)
@@ -207,9 +270,10 @@ class BudgetLedger:
                 try: os.fsync(directory)
                 finally: os.close(directory)
         finally:
-            temporary.unlink(missing_ok=True)
+            _discard(temporary)
         return digest
 
+    @_host_errors('Cannot read the ledger')
     def snapshot(self):
         _need(self.root.is_dir() and not self.root.is_symlink(), 'PATH', 'Ledger is absent or unsafe.')
         files = sorted(self.root.iterdir())
@@ -225,7 +289,7 @@ class BudgetLedger:
             match = re.fullmatch(r'([0-9]{8})-([0-9a-f]{64})\.json', path.name)
             _need(match is not None and path.is_file() and not path.is_symlink(), 'CORRUPT', 'Unexpected ledger entry.')
             _need(path.stat().st_size <= MAX_BYTES, 'LIMIT', 'Ledger snapshot exceeds byte bound.')
-            state = _validate_state(decode_json(_read_source_bytes(path, MAX_BYTES)))
+            state = _validate_state(decode_json(_read(path, path.name)))
             digest = object_hash(state)
             _need(digest == match[2] and state['revision'] == int(match[1]), 'CORRUPT', 'Ledger snapshot hash/sequence changed.')
             _need(state['revision'] == (0 if latest is None else latest['revision'] + 1) and state['parent'] == prior,
@@ -238,6 +302,7 @@ class BudgetLedger:
         _verify_evidence(self.root, list(proofs.values()))
         return {'sha256': prior, 'state': deepcopy(latest)}
 
+    @_host_errors('Cannot update the ledger')
     def _change(self, expected_revision, key, action, payload, mutate):
         _id(key)
         with job_lock(self.root):
@@ -329,10 +394,11 @@ def _evidence(evidence):
 def _verify_evidence(root, evidence):
     for item in _evidence(evidence):
         _need(item['path'] == 'evidence/' + item['sha256'], 'EVIDENCE', 'Evidence must be retained in this ledger.')
-        data = _read_source_bytes(root / item['path'], MAX_BYTES)
+        data = _read(root / item['path'], item['path'])
         _need(hashlib.sha256(data).hexdigest() == item['sha256'], 'EVIDENCE', 'Retained accounting evidence changed.')
 
 
+@_host_errors('Cannot complete the budget request')
 @_exact
 def execute(ledger, request, *, evidence_root, provider='local', unknown_price_cap=None):
     """Adapt a strict Director BudgetLedger request to this native ledger.
@@ -347,7 +413,7 @@ def execute(ledger, request, *, evidence_root, provider='local', unknown_price_c
     data = request['input']; context = request['context']
     proof = []
     sources = data.get('rate_evidence', data.get('evidence', []))
-    with tempfile.TemporaryDirectory(prefix='budget-evidence-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='budget-evidence-', ignore_cleanup_errors=True) as temporary:
         for index, reference in enumerate(sources):
             payload = _read_artifact(evidence_root, reference)
             path = Path(temporary).resolve() / str(index); path.write_bytes(payload)
@@ -427,10 +493,11 @@ def _native_enrollment(root, data, *, recovery=False):
     return dict(run_id=data['run_id'], run_location_sha256=object_hash(str(Path(root).resolve())),
                 request_sha256=request_hash)
 
+@_host_errors('Cannot use the native owner association')
 def _read_native_owner(path):
     """Read a bounded owner association and its monotonic enrollment identities."""
     _need(not path.is_symlink(), 'PATH', 'Native owner association cannot be a link.')
-    value = decode_json(_read_source_bytes(path, MAX_BYTES))
+    value = decode_json(_read(path, NATIVE_OWNER_FILE))
     fields = {'schema_version', 'kind', 'owner_location_sha256', 'ledger_path', 'genesis', 'enrollments'}
     _need(isinstance(value, dict) and set(value) == fields and
           value['schema_version'] == 1 and value['kind'] == 'native-budget-owner',
@@ -453,6 +520,7 @@ def _read_native_owner(path):
     return value
 
 
+@_host_errors('Cannot use the native owner association')
 def _native_owner_binding(owner, ledger_root, genesis, *, create=False, enrollment=None):
     """One ledger association; enrollment append requires existing Hatch ownership."""
     import hatch
@@ -711,8 +779,10 @@ class NativeBudget:
         import hatch
         hatch.save(self.root, self.data)
 
+    @_host_errors('Cannot retain native accounting evidence')
     def _proof(self, value):
-        with tempfile.TemporaryDirectory(prefix='.native-budget-', dir=self.ledger.root.parent) as temporary:
+        with tempfile.TemporaryDirectory(prefix='.native-budget-', dir=self.ledger.root.parent,
+                                         ignore_cleanup_errors=True) as temporary:
             path = Path(temporary) / 'intent.json'
             path.write_text(json.dumps(value, sort_keys=True, allow_nan=False), encoding='utf-8')
             return self.ledger.retain_evidence(path)
