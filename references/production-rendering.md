@@ -63,6 +63,8 @@ Each source is hash-checked before use. An image-local mask multiplies alpha bef
 
 Layers draw in ascending Z, using declaration order to break ties. Character layers use instance Z plus component Z, so authored components may interleave with props or other actors. The camera maps a world point to `zoom * (point - camera_position)`. Scenery's parallax value multiplies camera translation, while its zoom remains the camera zoom. Camera pan and zoom are evaluated at exact frames and checked against declared bounds.
 
+Component layers move rigidly. To curve a single sprite across a joint instead, prepare its drawings with the separate [2D puppet mesh](puppet2d-mesh.md) tool.
+
 An attached prop follows its owner's evaluated world anchor. Its own source pivot is placed there, with its explicit prop rotation track. The prop keeps its own world scale and orientation; a hand's rotation does not automatically rotate the prop. This is intentional and requires authored rotation when a turning prop is desired. Ownership changes check both attachments at the change frame and reject a jump over two world pixels. A shared interaction additionally checks the prop and all participants against its explicit target and tolerance.
 
 Contact metadata does not solve inverse kinematics or automatically pin feet. Author stance compensation, then measure actual world-space sole drift through the composed clip root, shot root, hierarchy, and scale. The synthetic regression reel and pilot tests use that geometry. A visually convincing contact or grasp still needs inspection of the actual artwork.
