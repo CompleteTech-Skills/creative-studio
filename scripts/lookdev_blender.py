@@ -406,42 +406,5 @@ def gltf_material(plan):
     s = _validate_plan(plan)
     require(not s.get('subsurface', {}).get('weight', 0), 'LOOKDEV_GLTF_UNSUPPORTED',
             'Subsurface scattering has no supported glTF mapping; retain the native material.')
-    result = {'name': plan['reference']['id'], 'pbrMetallicRoughness': {
-        'baseColorFactor': [*s['base_color'][:3], s['base_color'][3] * s['opacity']],
-        'metallicFactor': s['metallic'], 'roughnessFactor': s['roughness']},
-        'alphaMode': s['alpha_mode'], 'doubleSided': s['double_sided'],
-        'extras': {'hatchLookdevReference': deepcopy(plan['reference']),
-                   'hatchEffectiveSha256': plan['effective_sha256']}}
-    if s['alpha_mode'] == 'MASK':
-        result['alphaCutoff'] = s['alpha_cutoff']
-    extensions = {}
-    if s['ior'] != 1.5:
-        extensions['KHR_materials_ior'] = {'ior': s['ior']}
-    spec = s.get('specular', {})
-    if spec:
-        extensions['KHR_materials_specular'] = {'specularFactor': spec['strength'], 'specularColorFactor': spec['color']}
-    if s.get('transmission', 0):
-        extensions['KHR_materials_transmission'] = {'transmissionFactor': s['transmission']}
-    coat = s.get('clearcoat', {})
-    if coat.get('weight', 0):
-        extensions['KHR_materials_clearcoat'] = {'clearcoatFactor': coat['weight'], 'clearcoatRoughnessFactor': coat['roughness']}
-    sheen = s.get('sheen', {})
-    if sheen.get('weight', 0):
-        extensions['KHR_materials_sheen'] = {'sheenColorFactor': [x * sheen['weight'] for x in sheen['color']],
-                                            'sheenRoughnessFactor': sheen['roughness']}
-    anisotropy = s.get('anisotropy', {})
-    if anisotropy.get('strength', 0):
-        angle = anisotropy['rotation_radians'] + math.atan2(anisotropy['direction'][1], anisotropy['direction'][0])
-        extensions['KHR_materials_anisotropy'] = {'anisotropyStrength': anisotropy['strength'], 'anisotropyRotation': angle}
-    film = s.get('iridescence', {})
-    if film.get('weight', 0):
-        extensions['KHR_materials_iridescence'] = {'iridescenceFactor': film['weight'], 'iridescenceIor': film['ior'],
-            'iridescenceThicknessMinimum': film['thickness_min_nanometers'],
-            'iridescenceThicknessMaximum': film['thickness_max_nanometers']}
-    emit = s.get('emission', {})
-    if emit.get('strength_watts_per_square_meter', 0):
-        result['emissiveFactor'] = emit['color']
-        extensions['KHR_materials_emissive_strength'] = {'emissiveStrength': emit['strength_watts_per_square_meter']}
-    if extensions:
-        result['extensions'] = extensions
-    return result
+    from lookdev_gltf_pbr import surface_material
+    return surface_material(s, plan['reference'], plan['effective_sha256'])
