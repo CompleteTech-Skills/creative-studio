@@ -5,7 +5,7 @@ import numpy as np
 from rig_contracts import validate_contract
 from rig_errors import atomic_json, job_lock, object_hash, read_json, require, safe_path, sha256
 from rig_jobs import next_version, save_rig
-from rig_models import rig_signature
+from rig_models import load_weights, rig_signature
 from rig_skeleton import skeleton_from_heads, validate_skeleton
 from rig_ik import validate_controllers
 from rig_skinning import edit_weights, copy_weights, smooth_weights, validate_skin
@@ -39,17 +39,41 @@ def _persist_correction(rig, correction):
     """Persist through the caller's existing native writer ownership boundary."""
     current = _validate_persisted_authority(rig)
     invalidated = []
-    if rig.manifest['skeleton'] != current['skeleton']:
+    # A run without a saved skeleton has no earlier identity or dependents to retire.
+    if current['skeleton'] is not None and rig.manifest['skeleton'] != current['skeleton']:
         # Every correction publishes the complete authored handle. Compare the
         # actual skeleton, including detached edits, rather than the last edit's
         # operation name. The saved identity is authoritative under this lock.
-        if current['skeleton'] is not None:
-            rig.skeleton['version'] = next_version(current['skeleton']['version'])
+        unsaved = _unsaved_skeleton_dependents(rig, current)
+        require(not unsaved, 'RIG_CORRECTION_ORDER',
+                'Publishing this skeleton change would discard unsaved dependent data. Publish the '
+                'skeleton without it, then rebuild it on the returned rig.', observed=unsaved)
+        rig.skeleton['version'] = next_version(current['skeleton']['version'])
         invalidated = _invalidate_skeleton_dependents(rig)
     digest = object_hash(correction)
     atomic_json(safe_path(rig.root, 'rig/corrections/' + digest + '.json'), correction)
     save_rig(rig, operation='manual-correction')
     return invalidated
+
+
+def _unsaved_skeleton_dependents(rig, current):
+    """Name dependent data on the handle that the saved rig does not already hold."""
+    skins = {skin['mesh']: skin for skin in current['skins']}
+    clips = {clip['id']: clip for clip in current['animations']}
+    unsaved = ['skin:' + key for key, skin in sorted(rig.weights.items())
+               if key not in skins or not _same_skin(skin, load_weights(rig.root, skins[key], current['limits']))]
+    unsaved += ['clip:' + key for key, clip in sorted(rig.clips.items())
+                if key not in clips or read_json(safe_path(rig.root, clips[key]['path'], exists=True)) != clip]
+    unsaved += ['state:' + key for key, state in sorted(rig.manifest['state_mapping'].items())
+                if current['state_mapping'].get(key) != state]
+    return unsaved
+
+
+def _same_skin(left, right):
+    return (left.joints == right.joints and left.method == right.method
+            and left.fallback_reason == right.fallback_reason
+            and all(np.array_equal(getattr(left, name), getattr(right, name))
+                    for name in ('indices', 'weights', 'inverse_bind', 'locked')))
 
 
 def _invalidate_skeleton_dependents(rig):

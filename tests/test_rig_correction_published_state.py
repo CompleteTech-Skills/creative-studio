@@ -230,6 +230,95 @@ class CorrectionPublishedStateTests(unittest.TestCase):
         self.assertFalse(saved.clips)
         self.assertFalse(saved.manifest['state_mapping'])
 
+    def author_dependents(self, rig, *, length=None):
+        """Author an unsaved skeleton with weights and a clip built for it."""
+        landmarks = None if length is None else {'root': {
+            'head': [0, 0, 0], 'tail': [0, length, 0], 'approved': True}}
+        fitted = generate_skeleton(rig.geometry, self.template_definition(),
+                                   character_id=rig.manifest['character']['id'], landmarks=landmarks)
+        for key in ('skeleton', 'controllers', 'attachments', 'uncertainties'):
+            rig.manifest[key] = fitted[key]
+        self.rebuild_dependents(rig)
+
+    @staticmethod
+    def rebuild_dependents(rig):
+        rig.weights = generate_skin_weights(rig.geometry, rig.skeleton, method='distance')
+        pose = neutral_pose(rig.skeleton)
+        rig.clips = {'rebuilt': clip_from_poses(rig, 'rebuilt', [0., 1.], [pose, pose])}
+
+    @staticmethod
+    def weight_edit(rig):
+        return [dict(operation='weights', target=rig.geometry.meshes[0].id,
+                     value={'assignments': {'0': {'root': 1.}}})]
+
+    def assert_refused_unsaved(self, handle, edits, expected):
+        before = self.snapshot(handle)
+        original = deepcopy(handle.manifest)
+        with self.assertRaises(RigError) as caught:
+            self.correct(handle, edits)
+        self.assertEqual(caught.exception.report['code'], 'RIG_CORRECTION_ORDER')
+        self.assertEqual(caught.exception.report['observed'], expected)
+        self.assertEqual(self.snapshot(handle), before)
+        self.assertEqual(handle.manifest, original)
+
+    def test_first_skeleton_publication_keeps_unsaved_weights_clips_and_weight_edit(self):
+        for edit_kind in ('expression', 'weights'):
+            with self.subTest(edit_kind=edit_kind):
+                rig = create_run(self.source, self.parent / ('first-' + edit_kind), fixture=True)
+                self.assertIsNone(rig.manifest['skeleton'])
+                self.author_dependents(rig)
+                edits = self.expression() if edit_kind == 'expression' else self.weight_edit(rig)
+                updated, report = self.correct(rig, edits)
+                saved = load_rig(updated.root)
+                self.assertEqual(saved.skeleton, rig.skeleton)
+                self.assertEqual(set(saved.weights), set(rig.weights))
+                self.assertEqual(saved.clips, rig.clips)
+                self.assertEqual(report['invalidated'], [])
+                if edit_kind == 'weights':
+                    self.assertIn(0, saved.weights[rig.geometry.meshes[0].id].locked)
+
+    def test_replacement_refuses_to_discard_unsaved_weights_or_clips(self):
+        current, _ = self.saved_history('unsaved-dependents')
+        mesh = current.geometry.meshes[0].id
+        with self.subTest(unsaved='clip'):
+            handle = load_rig(current.root)
+            self.author_dependents(handle, length=1.8)
+            self.assert_refused_unsaved(handle, self.expression(), ['clip:rebuilt'])
+        with self.subTest(unsaved='weights'):
+            handle = load_rig(current.root)
+            self.author_dependents(handle, length=1.8)
+            handle.clips = {}
+            handle.weights[mesh].locked = np.array([0])
+            self.assert_refused_unsaved(handle, self.expression(), ['skin:' + mesh])
+        with self.subTest(unsaved='state mapping'):
+            _, handle, _ = self.replacement('unsaved-mapping')
+            key = next(iter(handle.manifest['state_mapping']))
+            handle.manifest['state_mapping'][key]['reason'] = 'Unsaved artist decision'
+            self.assert_refused_unsaved(handle, self.expression(), ['state:' + key])
+
+    def test_weight_edit_carrying_unsaved_replacement_is_not_reported_as_applied(self):
+        _, handle, _ = self.replacement('lost-weight-edit')
+        mesh = handle.geometry.meshes[0].id
+        self.assert_refused_unsaved(handle, self.weight_edit(handle), ['skin:' + mesh])
+
+    def test_refused_replacement_can_publish_skeleton_then_rebuild_dependents(self):
+        current, _ = self.saved_history('recovery')
+        handle = load_rig(current.root)
+        self.author_dependents(handle, length=1.8)
+        with self.assertRaises(RigError):
+            self.correct(handle, self.expression())
+        handle.weights, handle.clips = {}, {}
+        updated, _ = self.correct(handle, self.expression())
+        self.assertEqual(updated.skeleton['version'], '1.0.3')
+        self.rebuild_dependents(updated)
+        save_rig(updated, operation='synthetic-dependent-authoring')
+        edited, report = self.correct(updated, self.weight_edit(updated))
+        saved = load_rig(edited.root)
+        self.assertEqual(saved.skeleton['version'], '1.0.3')
+        self.assertIn(0, saved.weights[updated.geometry.meshes[0].id].locked)
+        self.assertEqual(saved.clips, updated.clips)
+        self.assertEqual(report['invalidated'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

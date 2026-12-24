@@ -235,8 +235,12 @@ dependent skins, animations, state mappings, review and validation as ordinary
 skeletal corrections do; unchanged-skeleton edits retain their version and
 compatible skins, animations and mappings. Unsaved authored geometry and other
 edits remain part of the result; their generated version does not replace the
-saved successor identity. Detached previews continue to advance from the supplied
-handle's skeleton version.
+saved successor identity. A run whose saved manifest has no skeleton yet keeps the
+handle's skeleton version, weights, clips and mappings. If a changed skeleton
+would discard weights, clips or state mappings that are not in the saved rig, the
+correction raises `RIG_CORRECTION_ORDER` before writing and names them; publish the
+skeleton without them, then rebuild them on the returned rig. Detached previews
+continue to advance from the supplied handle's skeleton version.
 Earlier saved poses then fail the existing skeleton-version admission, while
 fresh compatible poses and weight-only edits retain their existing behavior.
 The synthetic regressions in `test_rig_correction_authority_regressions.py`,
