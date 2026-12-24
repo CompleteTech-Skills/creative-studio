@@ -10,7 +10,7 @@ from rig_contracts import validate_contract
 from rig_constraints import apply_constraints, constraint_order
 from rig_errors import RigError, require
 from rig_math import (compose, decompose, matrix_quaternion, qangle, qbetween, qinverse, qmatrix,
-                      qmul, quaternion, unit, vector)
+                      qmul, quaternion, transform_matrix, unit, vector)
 from rig_skeleton import evaluate_fk
 
 
@@ -327,6 +327,33 @@ def _pole_perpendicular(direction, origin, pole):
     if np.linalg.norm(perpendicular) < 1e-8:
         perpendicular = np.cross(direction, np.eye(3)[np.argmin(np.abs(direction))])
     return unit(perpendicular)
+
+
+def carried_pole(skeleton: dict, pose: dict | None, chain: dict) -> np.ndarray:
+    """World position of a chain's stored pole after the character's root has moved.
+
+    A stored pole is authored beside the rest pose. It belongs to the character,
+    so it takes the whole root transform (travel, turn and scale) since rest.
+    Without that, a limb that walks past the rest-pose point bends backwards.
+    """
+    pole = vector(chain['pole'])
+    root = skeleton['root']
+    bone = next(b for b in skeleton['bones'] if b['id'] == root)
+    local = {**bone['rest'], **(pose or {}).get('bones', {}).get(root, {})}
+    rest, moved = transform_matrix(bone['rest']), transform_matrix(local)
+    if chain['bones'][0] == root:
+        # The solver turns this root as a joint of the limb. Only its position
+        # is travel; following its rotation would steer the limb by itself.
+        moved[:3, :3] = rest[:3, :3]
+    if np.array_equal(rest, moved):
+        return pole
+    with np.errstate(over='ignore', invalid='ignore'):
+        offset = pole-rest[:3, 3]
+        if not np.array_equal(rest[:3, :3], moved[:3, :3]):
+            offset = moved[:3, :3] @ np.linalg.solve(rest[:3, :3], offset)
+        pole = moved[:3, 3]+offset
+    require(np.isfinite(pole).all(), 'RIG_NONFINITE', 'Carried IK pole exceeds finite representation.')
+    return pole
 
 
 def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str) -> int:

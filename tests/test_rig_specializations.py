@@ -4,7 +4,8 @@ import tempfile
 import unittest
 import numpy as np
 from rig_test_helpers import fixture
-from rig_demo import create_demo
+from rig_animation import evaluate_animation
+from rig_demo import author_motions,create_demo
 from rig_facial import apply_expressions,gaze_at,finger_controls,appendage_controls,validate_eyelid_bindings
 from rig_attachments import socket_world,attach_prop,detach_prop,transfer_prop,prop_world,solve_grasp
 from rig_skeleton import neutral_pose,evaluate_fk,mirror_pose
@@ -220,6 +221,15 @@ class RigSpecializationTests(unittest.TestCase):
         self.assertFalse(np.allclose(world['eye.right'],evaluate_fk(r.skeleton)['eye.right']))
         blink=apply_expressions(r,neutral,{'blink':1.});delta=evaluate_deformation(r,blink)['eye-white-right']['positions']-before['eye-white-right']['positions']
         self.assertGreater(np.max(np.abs(delta)),.05)
+    def test_authored_gait_and_its_live_contacts_bend_limbs_alike(self):
+        # Without this a knee snaps to another bend wherever a foot plants or lifts.
+        r=deepcopy(self.creature);r.clips=author_motions(r,'winged-creature')
+        for time in (.25,1.5,4.25,11.5):
+            authored,live=[evaluate_animation(r,'walk',time,loop=True,contacts=on) for on in (False,True)]
+            self.assertGreaterEqual(len(live['contacts']),3)
+            before,after=[evaluate_fk(r.skeleton,x['pose']) for x in (authored,live)]
+            for name in before:
+                with self.subTest(time=time,bone=name):np.testing.assert_allclose(after[name],before[name],atol=1e-9)
     def test_appendages_are_deterministic_seeded_and_capability_checked(self):
         r=self.creature;p=neutral_pose(r.skeleton)
         first=appendage_controls(r,p,time=.3,tail_curl=.5,wing_flap=.8,secondary=.5,seed=17)
