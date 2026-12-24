@@ -37,3 +37,9 @@ foundation does not implement reconstruction, model providers or artistic review
 ## Cinematic authoring contracts
 
 For cinematic effect configurations, read [cinematic contracts](cinematics3d-contracts.md). Use `cinematics3d_contracts.py` for strict validation and `cinematics3d_example.py` for native-source and relocation checks. Reuse native scene/camera/material/animation/render owners. Registry entries describe parameters, not available renderer features; admission never proves execution. Final cinematic media require independently verified zero audio streams, while legacy audio-capable workflows remain unchanged.
+
+## Volumetric effect contracts
+
+For cloud fields, god-ray rigs, particle splashes, heat haze, caustics or aerial haze, read
+[volumetric VFX contracts](vfx-volumetrics-contracts.md). Check a record and the files it declares with
+`python scripts/vfx_volumetrics.py validate --file SPEC.json`. No effect runs yet.
