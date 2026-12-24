@@ -1,0 +1,233 @@
+"""Wardrobe item and loadout validation, including hostile documents."""
+from copy import deepcopy
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from generate_schemas import build as generated_schemas
+from rig_errors import RigError
+from wardrobe_contracts import (BINDING_MODES, KINDS, LIMITS, PUSH_DIRECTIONS, SIDED_SLOTS, SLOTS, check_loadout_items,
+                                file_references, read_contract, schemas, validate_contract)
+
+# The guide's examples are the fixtures, so they cannot drift from the contract.
+GUIDE = (ROOT / 'references/wardrobe-contracts.md').read_text(encoding='utf-8')
+ITEM, LOADOUT = map(json.loads, re.findall(r'```json\n(.*?)```', GUIDE, re.S))
+
+
+def edit(value, path, new):
+    """Copy value and set (or, for new=KeyError, delete) the item at a slash-separated path."""
+    value = deepcopy(value)
+    *parents, last = [int(key) if key.isdigit() else key for key in path.split('/')]
+    target = value
+    for key in parents:
+        target = target[key]
+    if new is KeyError:
+        del target[last]
+    else:
+        target[last] = new
+    return value
+
+
+def record(path, size=1):
+    return dict(path=path, sha256='a' * 64, bytes=size)
+
+
+def entry(name, slot):
+    return dict(item=dict(id=name, version='1.0.0', manifest=record(f'items/{slot}.json')), offset=None)
+
+
+def leaves(value, path=''):
+    """Yield the path of every field, however deeply nested."""
+    for key, child in value.items():
+        yield path + key
+        if isinstance(child, dict):
+            yield from leaves(child, path + key + '/')
+
+
+class WardrobeContractTests(unittest.TestCase):
+    def rejects(self, value, code, check=validate_contract):
+        with self.assertRaises(RigError) as caught:
+            check(value)
+        self.assertEqual(caught.exception.report['code'], code, caught.exception.report)
+        json.dumps(caught.exception.report)
+
+    def test_valid_records(self):
+        for value in (ITEM, LOADOUT):
+            before = deepcopy(value)
+            self.assertIs(validate_contract(value), value)
+            self.assertEqual(value, before)
+        for slot in SLOTS:
+            for mode in BINDING_MODES:
+                validate_contract(dict(ITEM, slot_id=slot, binding_mode=mode))
+        for path, value in (('reference_bone/girth_m', None), ('fit_padding_m', 0),
+                            ('max_overlap_volume_cm3', 0), ('occluded_body_tags', []),
+                            ('archetype', 'my-custom-rig'), ('mesh/path', 'items/HELMET.GLB'),
+                            ('extensions', [dict(namespace='studio.notes', payload=record('notes.json'))])):
+            with self.subTest(path=path):
+                validate_contract(edit(ITEM, path, value))
+        validate_contract(edit(LOADOUT, 'slots', {}))
+        validate_contract(edit(LOADOUT, 'slots', {slot: entry('item-' + slot, slot) for slot in SLOTS}))
+
+    def test_every_field_is_required_and_unknown_fields_are_rejected(self):
+        for value in (ITEM, LOADOUT):
+            for path in leaves(value):
+                with self.subTest(kind=value['kind'], path=path):
+                    parent = path.rpartition('/')[0]
+                    self.rejects(edit(value, (parent + '/' if parent else '') + 'extra', 1), 'WARDROBE_SCHEMA')
+                    if path != 'slots/helmet':
+                        self.rejects(edit(value, path, KeyError),
+                                     'WARDROBE_KIND' if path == 'kind' else 'WARDROBE_SCHEMA')
+            for version in (0, 2, '1', True, None):
+                self.rejects(dict(value, schema_version=version), 'WARDROBE_SCHEMA')
+        for value in (None, [], 'wardrobe-item', {}, dict(ITEM, kind='hatch-3d-rig'), dict(ITEM, kind=['wardrobe-item'])):
+            self.rejects(value, 'WARDROBE_KIND')
+
+    def test_measurements_and_names_are_bounded(self):
+        for path, values in (
+                ('fit_padding_m', (-1e-9, -1, None, '0', True)), ('max_overlap_volume_cm3', (-1e-9, None, '0', True)),
+                ('reference_bone/span_m', (0, -1, None, 1e10)),
+                ('reference_bone/girth_m', (0, -1, False)), ('slot_id', ('hat', 'Helmet', None, ['helmet'])),
+                ('binding_mode', ('rigid', '')),
+                ('push_direction', ('+X', 'left', '', None, 1, [1, 0, 0])),
+                ('archetype', ('', 'two words', 'x' * 129, 'humanoid\n', None)),
+                ('reference_bone/role', ('', 'head\n')), ('version', ('1.0', '01.0.0', '1.0.0\n')),
+                ('occluded_body_tags', (['hair_top', 'hair_top'], [''], 'hair_top', [f't{i}' for i in range(129)])),
+                ('coordinate_system/up', ('+Z',)), ('coordinate_system/unit', ('centimeter',))):
+            for value in values:
+                with self.subTest(path=path, value=value):
+                    self.rejects(edit(ITEM, path, value), 'WARDROBE_SCHEMA')
+
+    def test_invalid_coordinates_are_rejected(self):
+        for value, parent, limit in ((ITEM, 'mesh_to_bone', 1e9), (LOADOUT, 'slots/helmet/offset', 1)):
+            for bad in ([0, 0], [0, 0, 0, 0], [0, 0, '0'], [0, 0, True], [0, 0, None], {}, [0, 0, limit * 1.01],
+                        [-limit * 1.01, 0, 0], [10 ** 400, 0, 0]):
+                with self.subTest(parent=parent, translation=bad):
+                    self.rejects(edit(value, parent + '/translation_m', bad), 'WARDROBE_SCHEMA')
+            for bad in ([0, 0, 0, 0], [0, 0, 0, 1.001], [1, 0, 0, 1], [1e9, 0, 0, 0]):
+                with self.subTest(parent=parent, rotation=bad):
+                    self.rejects(edit(value, parent + '/rotation', bad), 'WARDROBE_ROTATION')
+            self.rejects(edit(value, parent + '/rotation', [0, 0, 1]), 'WARDROBE_SCHEMA')
+            for field in ('translation_m/0', 'rotation/3'):
+                for bad in (math.nan, math.inf, -math.inf):
+                    with self.subTest(parent=parent, field=field, bad=bad):
+                        self.rejects(edit(value, parent + '/' + field, bad), 'RIG_NONFINITE')
+            # Rounding in a computed unit quaternion can put a component just above one.
+            validate_contract(edit(value, parent + '/rotation', [0, 0, 0, 1 + 2**-52]))
+            validate_contract(edit(value, parent + '/rotation', [0, math.sin(.3), 0, math.cos(.3)]))
+            validate_contract(edit(value, parent + '/translation_m', [limit, -limit, 0]))
+
+    def test_only_a_sided_slot_can_be_pushed_sideways(self):
+        self.assertEqual(SIDED_SLOTS, ('pauldron_left', 'pauldron_right', 'hand_left', 'hand_right'))
+        for slot in SLOTS:
+            for direction in PUSH_DIRECTIONS:
+                with self.subTest(slot=slot, direction=direction):
+                    value = dict(ITEM, slot_id=slot, push_direction=direction)
+                    if direction == 'lateral' and slot not in SIDED_SLOTS:
+                        self.rejects(value, 'WARDROBE_PUSH_DIRECTION')
+                    else:
+                        validate_contract(value)
+
+    def test_unsafe_and_colliding_paths_are_rejected(self):
+        for value, field, suffix in ((ITEM, 'mesh', '.glb'), (LOADOUT, 'slots/helmet/item/manifest', '.json')):
+            for path in ('../a', '/a', 'a/../b', './a', 'a//b', 'a\\b', 'C:/a', 'a:b', 'nul', 'a\x00', 'a\ud800'):
+                with self.subTest(field=field, path=path):
+                    self.rejects(edit(value, field + '/path', path + suffix), 'WARDROBE_SCHEMA')
+            for path in ('', 'a' + suffix + '\n', 'a' + suffix + ' '):
+                self.rejects(edit(value, field + '/path', path), 'WARDROBE_SCHEMA')
+            self.rejects(edit(value, field + '/path', 'cafe\u0301' + suffix), 'WARDROBE_PATH')
+            for digest in ('0' * 63, 'G' * 64, '0' * 64 + '\n'):
+                self.rejects(edit(value, field + '/sha256', digest), 'WARDROBE_SCHEMA')
+            for size in (0, -1, 1.5, 256 * 1024**2 + 1):
+                self.rejects(edit(value, field + '/bytes', size), 'WARDROBE_SCHEMA')
+        for name in ('helmet.obj', 'helmet.gltf', 'helmet.glb.zip', 'helmet'):
+            self.rejects(edit(ITEM, 'mesh/path', name), 'WARDROBE_FORMAT')
+        self.rejects(edit(LOADOUT, 'rig/manifest/path', 'milo/character.json'), 'WARDROBE_RIG')
+        collision = edit(LOADOUT, 'slots/belt', entry('rope-belt', 'belt'))
+        self.rejects(edit(collision, 'slots/belt/item/manifest/path', 'items/Helmet.json'), 'WARDROBE_PATH')
+        extension = dict(namespace='studio.notes', payload=record('ITEMS/helmet.glb'))
+        self.rejects(dict(ITEM, extensions=[extension]), 'WARDROBE_PATH')
+        payloads = [dict(namespace='big', payload=record(f'{i}.bin', 256 * 1024**2)) for i in range(4)]
+        self.assertGreater(sum(item['bytes'] for item in file_references(dict(ITEM, extensions=payloads))),
+                           LIMITS['total_bytes'])
+        self.rejects(dict(ITEM, extensions=payloads), 'WARDROBE_LIMIT')
+
+    def test_a_slot_or_item_cannot_be_occupied_twice(self):
+        value = edit(LOADOUT, 'slots', {slot: entry('pauldron', slot) for slot in ('pauldron_left', 'pauldron_right')})
+        self.rejects(value, 'WARDROBE_DUPLICATE')
+        self.rejects(edit(LOADOUT, 'slots/hat', entry('hat', 'hat')), 'WARDROBE_SCHEMA')
+        self.rejects(edit(LOADOUT, 'slots', [entry('hat', 'hat')]), 'WARDROBE_SCHEMA')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'loadout.json'
+            path.write_text(json.dumps(LOADOUT), encoding='utf-8')
+            self.assertEqual(read_contract(path), LOADOUT)
+            slot = '"helmet": ' + json.dumps(LOADOUT['slots']['helmet'])
+            text = json.dumps(LOADOUT)
+            self.assertEqual(text.count(slot), 1)
+            text = text.replace(slot, slot + ', ' + slot)
+            validate_contract(json.loads(text))  # An ordinary parser hides the second helmet.
+            path.write_text(text, encoding='utf-8')
+            self.rejects(path, 'RIG_JSON_DUPLICATE', read_contract)
+            path.write_text(json.dumps(ITEM).replace('0.005', '1e999'), encoding='utf-8')
+            self.rejects(path, 'RIG_NONFINITE', read_contract)
+            path.write_text('[' * 100_000, encoding='utf-8')
+            self.rejects(path, 'RIG_JSON', read_contract)
+
+    def test_items_must_fit_the_loadout_that_names_them(self):
+        items = {'helmet': ITEM}
+        self.assertIs(check_loadout_items(LOADOUT, items), LOADOUT)
+        for changes in (dict(slot_id='belt'), dict(archetype='quadruped'), dict(version='1.0.1'), dict(id='other')):
+            with self.subTest(changes=changes):
+                self.rejects({'helmet': dict(ITEM, **changes)}, 'WARDROBE_MISMATCH',
+                             lambda value: check_loadout_items(LOADOUT, value))
+        for bad, code in (({}, 'WARDROBE_ITEMS'), (dict(items, belt=ITEM), 'WARDROBE_ITEMS'),
+                          ({'helmet': LOADOUT}, 'WARDROBE_KIND'),
+                          ({'helmet': dict(ITEM, fit_padding_m=-1)}, 'WARDROBE_SCHEMA')):
+            self.rejects(bad, code, lambda value: check_loadout_items(LOADOUT, value))
+        self.rejects(ITEM, 'WARDROBE_KIND', lambda value: check_loadout_items(value, {}))
+
+    def test_generated_schemas_are_registered_valid_and_independent(self):
+        from jsonschema import Draft202012Validator
+        generated = {path.name: value for path, value in generated_schemas().items()}
+        self.assertEqual(set(schemas()), {kind + '.schema.json' for kind in KINDS})
+        for (name, schema), value in zip(schemas().items(), (ITEM, LOADOUT)):
+            with self.subTest(name=name):
+                self.assertEqual(generated[name], schema)
+                self.assertEqual(json.loads((ROOT / 'profiles' / name).read_text(encoding='utf-8')), schema)
+                Draft202012Validator.check_schema(schema)
+                Draft202012Validator(schema).validate(value)
+                schema['properties'].clear()
+                self.assertTrue(schemas()[name]['properties'])
+
+    def test_guide_describes_the_installed_rig_conventions(self):
+        from rig_math import bone_matrix
+        from rig_templates import load_rig_template
+        # The guide's reason for never reading a sign from a name: left is not one side of X.
+        sides = {name: next(bone['head'][0] for bone in load_rig_template(template)['bones'] if bone['role'] == name)
+                 for template, name in (('humanoid', 'upper-arm.left'), ('robotic', 'jaw.left'))}
+        self.assertLess(sides['upper-arm.left'], 0)
+        self.assertGreater(sides['jaw.left'], 0)
+        head = next(bone for bone in load_rig_template('humanoid')['bones']
+                    if bone['role'] == ITEM['reference_bone']['role'])
+        matrix = bone_matrix(head['head'], head['tail'], head.get('roll', 0))
+        self.assertEqual(matrix[:3, 3].tolist(), [float(x) for x in head['head']])
+        axis = [b - a for a, b in zip(head['head'], head['tail'])]
+        for actual, expected in zip(matrix[:3, 1], axis):
+            self.assertAlmostEqual(actual, expected / math.hypot(*axis))
+
+    def test_importing_the_contracts_loads_no_optional_package(self):
+        code = ('import sys; sys.path.insert(0, sys.argv[1]); import wardrobe_contracts; wardrobe_contracts.schemas();'
+                'print([n for n in ("numpy", "jsonschema", "bpy") if n in sys.modules])')
+        result = subprocess.run([sys.executable, '-c', code, str(ROOT / 'scripts')],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, '[]'), result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
