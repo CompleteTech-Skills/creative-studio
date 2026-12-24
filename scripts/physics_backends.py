@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from fractions import Fraction
+from itertools import combinations
+from physics_rigid import overlap
 from physics_timing import clock as timing_clock, interpolate as interpolate_state, rational
 import hashlib
 import json
@@ -55,6 +57,10 @@ SUPPORTED_BLENDER = (4, 5, 3)
 SUPPORTED_BLENDER_BUILD = '67807e1800cc'
 SUPPORTED_CATEGORIES = ('rigid-body',)
 ALL_CATEGORIES = ('rigid-body', 'character', 'cloth', 'soft-body', 'hair', 'particles', 'gas', 'liquid', 'fracture')
+# Blender's Bullet removes a fifth of an overlap in one step and keeps that push as
+# speed, so this bound limits it to .05 m/s at any step length (.02 in PyBullet).
+MAX_OVERLAP_SPEED = .25
+MAX_OVERLAP_SHARE = .1  # of the thinner collider
 Status = Literal['available', 'unavailable', 'unsupported', 'experimental', 'degraded', 'failed-validation']
 
 
@@ -640,6 +646,7 @@ def _admit_world(value, backend):
                     target = expected[i] if i == j else 0.
                     require(abs(observed-target) <= max(expected)*1e-6,
                             'PHYSICS_INERTIA_UNSUPPORTED', 'Requested inertia differs from the native uniform primitive.', category='capability-gap')
+    _admit_initial_overlap(world)
     _admit_rigid_controls(world, backend)
     return world, math.ceil(steps_per_frame)
 
@@ -675,6 +682,25 @@ def _admit_rigid_controls(world, backend):
         if backend == 'blender':
             require(force['type'] == 'force' and application == 'center' and force['point'] == [0,0,0] and set(force['bodies']) == dynamic,
                     'PHYSICS_FORCE_UNSUPPORTED', 'Blender native effectors expose global central force only; off-center wrenches, torque and impulse are unavailable.', category='capability-gap')
+
+
+def _admit_initial_overlap(world):
+    """Refuse bodies that start inside each other: the solver throws them apart."""
+    # Joints are refused by _admit_world; an adapter that adds them must skip pairs joined without collision.
+    step = float(_ratio(world['solver']['fixed_step']) / world['solver']['substeps'])
+    slop = world['solver'].get('stability', {}).get('contact_penetration_tolerance', 0)
+    thickness = {}
+    for body in world['bodies']:
+        shape = body['colliders'][0]['shape']
+        thickness[body['id']] = 2*shape['radius'] if shape['type'] == 'sphere' else min(shape['size'])
+    for first, second in combinations(world['bodies'], 2):
+        if 'dynamic' not in (first['mode'], second['mode']):
+            continue
+        depth = overlap(first, second)
+        allowed = slop + min(step*MAX_OVERLAP_SPEED, min(thickness[first['id']], thickness[second['id']])*MAX_OVERLAP_SHARE)
+        require(depth <= allowed, 'PHYSICS_INITIAL_OVERLAP',
+                'Bodies %s and %s start %.6g m inside each other; at most %.6g m is allowed at this solver step. Move them apart.' % (
+                    first['id'], second['id'], depth, allowed), category='invalid-input')
 
 
 def _source_admission(root, world, project_manifest):

@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -23,6 +24,7 @@ import venv
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as physics
 from physics_backend_example import build_inputs
+from physics_rigid import overlap
 
 
 def error_code(test,expected,operation):
@@ -297,6 +299,149 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         for code,state in [('PHYSICS_BACKEND_VERSION_UNSUPPORTED','unsupported'),('PHYSICS_BUSY','degraded'),
                            ('PHYSICS_TIMEOUT','failed-validation')]:
             self.assertEqual(physics._failure_state(code),state)
+
+
+class InitialOverlapTests(unittest.TestCase):
+    """Bodies that start inside each other are thrown apart, so admission refuses them."""
+    CUBE=dict(type='box',size=[1,1,1])
+    BALL=dict(type='sphere',radius=.5)
+
+    @staticmethod
+    def turn(degrees,axis):
+        half=math.radians(degrees)/2;norm=math.hypot(*axis)
+        return [math.sin(half)*x/norm for x in axis]+[math.cos(half)]
+
+    @staticmethod
+    def placed(shape,position=(0,0,0),rotation=(0,0,0,1)):
+        return dict(transform=dict(translation=list(position),rotation=list(rotation)),colliders=[dict(shape=shape)])
+
+    def world(self,shape,position,*,rotation=(0,0,0,1),backend='blender',rate=240,floor=None):
+        world,_=build_inputs(backend=backend,dynamic_shape=shape['type'])
+        world['solver']['fixed_step']=dict(numerator=1,denominator=rate)
+        body,ground=world['bodies']
+        body['transform']=dict(translation=list(position),rotation=list(rotation))
+        body['colliders'][0]['shape']=deepcopy(shape)
+        moments=physics._primitive_inertia(body)
+        body['mass']['inertia']=[[moments[i] if i==j else 0 for j in range(3)] for i in range(3)]
+        if floor:ground['colliders'][0]['shape']['size']=floor;ground['transform']['translation']=[0,-floor[1]/2,0]
+        return world
+
+    def admit(self,world):
+        return physics._admit_world(world,world['solver']['backend'])
+
+    def refuse(self,world):
+        return error_code(self,'PHYSICS_INITIAL_OVERLAP',lambda:self.admit(world))
+
+    def test_reported_overlaps_are_refused_and_contact_is_admitted_on_both_backends(self):
+        for backend in ('blender','pybullet'):
+            for shape in (self.CUBE,self.BALL):
+                for depth in (.05,.2,.01,.5,1):
+                    with self.subTest(backend=backend,shape=shape['type'],depth=depth):
+                        error=self.refuse(self.world(shape,[0,.5-depth,0],backend=backend))
+                        # Below the 0.2 m floor's middle, down is the shorter way out for a cube.
+                        self.assertIn('Bodies ball and floor start %.6g m inside'%min(depth,1.2-depth),str(error))
+                for height in (.5,.5000001,3):
+                    with self.subTest(backend=backend,shape=shape['type'],height=height):
+                        self.admit(self.world(shape,[0,height,0],backend=backend))
+
+    def test_refusal_comes_before_any_backend_is_started(self):
+        world=self.world(self.CUBE,[0,.45,0])
+        backend=physics.BlenderBackend('/not/an/installed/blender')
+        with patch.object(backend,'_discover') as discover:
+            error_code(self,'PHYSICS_INITIAL_OVERLAP',lambda:backend.prepare(world,{'project.json':b'{}'}))
+            discover.assert_not_called()
+
+    def test_allowed_depth_follows_the_solver_step_and_the_thinner_body(self):
+        for rate,allowed in [(24,.25/24),(240,.25/240),(2400,.25/2400)]:
+            with self.subTest(rate=rate):
+                self.admit(self.world(self.CUBE,[0,.5-allowed*.99,0],rate=rate))
+                self.refuse(self.world(self.CUBE,[0,.5-allowed*1.01,0],rate=rate))
+        substeps=self.world(self.CUBE,[0,.4995,0]);self.admit(substeps)
+        substeps['solver']['substeps']=10;self.refuse(substeps)
+        # A coarse step must not hide a small body, or a thin floor, inside the other.
+        for shape,floor in [(dict(type='sphere',radius=.001),[10,.2,10]),(self.CUBE,[10,.002,10])]:
+            rest=shape.get('radius',.5)
+            self.admit(self.world(shape,[0,rest-.00019,0],rate=24,floor=floor))
+            self.refuse(self.world(shape,[0,rest-.00021,0],rate=24,floor=floor))
+
+    def test_declared_contact_tolerance_is_allowed_on_top(self):
+        world=self.world(self.CUBE,[0,.45,0],backend='pybullet');self.refuse(world)
+        world['solver']['stability']=dict(contact_penetration_tolerance=.05);self.admit(world)
+        world['bodies'][0]['transform']['translation'][1]=.448;self.refuse(world)
+
+    def test_only_pairs_that_can_push_a_dynamic_body_are_compared(self):
+        world=self.world(self.CUBE,[0,3,0]);floor=world['bodies'][1]
+        wall=deepcopy(floor);wall['id']='wall';wall['colliders'][0]['id']='wall-collider'
+        world['bodies'].append(wall);self.admit(world)
+        other=deepcopy(world['bodies'][0]);other['id']='other';other['colliders'][0]['id']='other-collider'
+        other['transform']['translation']=[.9,3,0];world['bodies'].insert(1,other)
+        self.assertIn('Bodies ball and other',str(self.refuse(world)))
+        sunk=self.world(self.CUBE,[0,.4,0]);sunk['bodies'].reverse()
+        self.assertIn('Bodies floor and ball',str(self.refuse(sunk)))
+        other['transform']['translation']=[1,3,0];self.admit(world)
+        kinematic=self.world(self.CUBE,[0,.4,0])
+        kinematic['assets'].append(dict(id='floor-motion',version='1.0.0',kind='animation',path='floor-motion.json',sha256='0'*64))
+        kinematic['bodies'][1].update(mode='kinematic',authority='animation',animation='floor-motion')
+        self.refuse(kinematic)
+        kinematic['bodies'][0]['transform']['translation'][1]=.5;self.admit(kinematic)
+
+    def test_repository_stack_touches_and_a_sunk_stack_is_refused(self):
+        from physics_rigid_example import build_falling_inputs,build_stack_inputs
+        for backend in ('blender','pybullet'):
+            self.admit(build_falling_inputs(backend=backend)[0])
+            self.admit(build_stack_inputs(backend=backend)[0])
+            self.admit(build_stack_inputs(backend=backend,overlap=.001)[0])
+            sunk=build_stack_inputs(backend=backend,overlap=.002)[0]
+            self.assertIn('0.002 m inside',str(self.refuse(sunk)))
+
+    def test_depth_is_exact_for_each_shape_pair_and_rotation(self):
+        cube,ball=self.CUBE,self.BALL
+        edge,corner=.5**.5,.75**.5
+        on_edge=self.turn(45,[0,0,1]);on_corner=self.turn(math.degrees(math.acos(3**-.5)),[1,0,-1])
+        slab=dict(type='box',size=[10,1,10])
+        # Each second body touches the first at `reach` along `way`, then slides along the contact.
+        cases=dict(
+            spheres=(ball,None,dict(type='sphere',radius=.25),None,[1,2,-2],.75,[0,0,0]),
+            sphere_on_face=(slab,None,ball,None,[0,1,0],1,[3,0,-2]),
+            sphere_at_edge=(cube,None,ball,None,[-1,1,0],edge+.5,[0,0,.3]),
+            sphere_at_corner=(cube,None,ball,None,[1,-1,-1],corner+.5,[0,0,0]),
+            sphere_on_turned_box=(cube,on_edge,ball,None,[0,1,0],edge+.5,[0,0,-.3]),
+            box_on_face=(slab,None,cube,None,[0,1,0],1,[3,0,-2]),
+            box_on_edge=(slab,None,cube,on_edge,[0,1,0],.5+edge,[3,0,-2]),
+            box_on_corner=(slab,None,cube,on_corner,[0,1,0],.5+corner,[-3,0,2]),
+            crossed_edges=(cube,on_edge,cube,self.turn(45,[1,0,0]),[0,1,0],2*edge,[.2,0,-.3]))
+        for name,(first,first_turn,second,second_turn,way,reach,slide) in cases.items():
+            norm=math.hypot(*way)
+            for depth in (.1,.001,0,-.001,-.5):
+                with self.subTest(case=name,depth=depth):
+                    left=self.placed(first,(3,-2,5),first_turn or (0,0,0,1))
+                    right=self.placed(second,[a+b*(reach-depth)/norm+c for a,b,c in zip((3,-2,5),way,slide)],second_turn or (0,0,0,1))
+                    for pair in ((left,right),(right,left)):
+                        if depth>=0:self.assertAlmostEqual(overlap(*pair),depth,places=9)
+                        else:self.assertLess(overlap(*pair),0)
+
+    def test_depth_of_contained_bodies_is_the_shortest_way_out(self):
+        slab=self.placed(dict(type='box',size=[10,1,10]))
+        for shape,position,depth in [(self.BALL,(0,0,0),1),(self.BALL,(0,.2,0),.8),(self.BALL,(4.9,0,0),.6),(self.CUBE,(0,.2,0),.8)]:
+            with self.subTest(shape=shape['type'],position=position):
+                self.assertAlmostEqual(overlap(slab,self.placed(shape,position)),depth,places=12)
+        self.assertEqual(overlap(self.placed(self.BALL),self.placed(self.BALL)),1)
+
+    def test_rounding_in_a_quaternion_does_not_resize_a_box(self):
+        cube=self.placed(self.CUBE,(0,1,0));turn=self.turn(30,[1,2,3])
+        floor=dict(type='box',size=[1000,1,1000])
+        self.assertAlmostEqual(overlap(cube,self.placed(floor,rotation=turn)),
+            overlap(cube,self.placed(floor,rotation=[value*1.000004 for value in turn])),places=9)
+
+    def test_turned_bodies_beside_each_other_are_not_mistaken_for_overlap(self):
+        # Their upright bounding boxes overlap, but the bodies themselves do not.
+        beam=dict(type='box',size=[4,.1,.1]);tilt=self.turn(45,[0,0,1])
+        for shape,position in [(beam,(.2,-.2,0)),(self.BALL,(1,-1,0)),(self.CUBE,(1,-1,0))]:
+            with self.subTest(shape=shape['type'],position=position):
+                turned=self.placed(shape,position,tilt if shape is beam else (0,0,0,1))
+                self.assertLess(overlap(self.placed(beam,rotation=tilt),turned),0)
+        self.admit(self.world(self.CUBE,[0,.5**.5,0],rotation=self.turn(45,[0,0,1])))
+        self.refuse(self.world(self.CUBE,[0,.6,0],rotation=self.turn(45,[0,0,1])))
 
 
 @unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Explicit real physics backend test gate is not enabled.')

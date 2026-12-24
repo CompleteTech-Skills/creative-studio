@@ -126,6 +126,17 @@ than the world schema.
   which PyBullet reports separately. An actual box control stored0.05m in the
   native property yet retained the original resting height on both backends.
   Property readback is therefore not misrepresented as extra physical separation.
+- Bodies may not start inside each other. The solver pushes an overlapping pair
+  apart at a fifth of the depth per solver step (Blender; about.08 in DIRECT) and
+  the bodies keep that speed, so finer steps throw them harder. A pair with at least
+  one dynamic body fails with `PHYSICS_INITIAL_OVERLAP`, which names both bodies and
+  the depth, when it starts deeper than0.25m/s times the solver step (10.4mm at24,
+  1.04mm at240 and0.104mm at2400 steps per second) or deeper than a tenth of the
+  thinner collider. That keeps the push of one pair at or below.05m/s; pushes add up
+  along a stack. An explicit DIRECT `contact_penetration_tolerance` is allowed on top,
+  because the solver leaves that depth alone. Exact contact passes. The depth is exact
+  for spheres and boxes at any rotation. Kinematic bodies count at their starting pose
+  only, and two bodies that are both static or kinematic are not compared.
 - Explicit body mass is authoritative; material density does not override it.
   Seed is retained in the immutable identity, but this adapter has no stochastic
   solver control. Quality labels do not secretly retune explicit solver settings.
