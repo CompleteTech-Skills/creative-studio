@@ -19,6 +19,7 @@ import warnings
 import secrets
 import sys
 import ctypes
+import errno
 
 from lookdev_contracts import canonical_bytes, portable_path
 from rig_errors import RigError, require
@@ -722,6 +723,43 @@ def atlas_udim(tiles, *, limits=Limits()):
             "columns":columns,"rows":rows}
 
 
+def _destination_failure(number, code, action):
+    """Typed error for an errno; the operating system's own text would show the local path."""
+    if number==errno.EEXIST:return RigError("TEXTURE_EXISTS","Destination already exists.")
+    if number==errno.ENAMETOOLONG:
+        return RigError("TEXTURE_PATH","Destination name or path is too long for this file system.")
+    if number==errno.EILSEQ:
+        return RigError("TEXTURE_PATH","Destination name can't be encoded on this file system.")
+    return RigError(code,f"{action}: {os.strerror(number)}.")
+
+
+def _entry_mode(path):
+    """Mode of a path itself, not of a link's target; None when nothing is there."""
+    try:return os.lstat(path).st_mode
+    except (FileNotFoundError,NotADirectoryError,ValueError):return None
+    except OSError as error:number=error.errno
+    # Raised outside the handler, so the chained error can't show the path either.
+    raise _destination_failure(number,"TEXTURE_PATH","Destination can't be checked")
+
+
+def _check_destination(destination):
+    """Refuse a destination that can't be created, or that exists, before anything is staged."""
+    # Linux allows 255 bytes and macOS 255 UTF-16 units, so more than 255
+    # characters never fits. Shorter names are left to the file system.
+    require(all(len(part)<=255 for part in destination.parts),
+            "TEXTURE_PATH","Destination names must be at most 255 characters long.")
+    encodable=True
+    try:
+        # Windows' own encoding lets lone surrogates through; UTF-8 gives every platform one answer.
+        for part in destination.parts:os.fsencode(part);part.encode("utf-8","surrogateescape")
+    except UnicodeEncodeError:encodable=False
+    require(encodable,"TEXTURE_PATH","Destination names must be encodable as file names.")
+    for part in destination.parents:
+        mode=_entry_mode(part)
+        require(mode is not None and stat.S_ISDIR(mode),"TEXTURE_PATH","Destination parents must be existing real directories.")
+    require(_entry_mode(destination) is None,"TEXTURE_EXISTS","Destination already exists.")
+
+
 def publish_texture(source, destination, *, role, encoding, attribution, license_id, operations=(), limits=Limits()):
     """Exclusive immutable source package. Existing/racing paths are never replaced.
 
@@ -739,9 +777,7 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
     require("\0" not in destination.name,"TEXTURE_PATH","Destination name must not contain a null byte.")
     # Reject every parent symlink before creating files. Publication callers own
     # this parent; the returned receipt makes later byte verification explicit.
-    for part in (parent,*parent.parents):
-        require(not part.is_symlink() and part.is_dir(),"TEXTURE_PATH","Destination parents must be existing real directories.")
-    require(not destination.exists() and not destination.is_symlink(),"TEXTURE_EXISTS","Destination already exists.")
+    _check_destination(destination)
     receipt={"schema_version":1,"generator_version":VERSION,"source":{"sha256":texture.source_sha256,"bytes":len(source),
              "file":"source.bin","format":texture.format,"width":texture.width,"height":texture.height,"role":role,"encoding":encoding},
              "attribution":attribution,"license":license_id,"operations":list(operations),"review_status":"unreviewed"}
@@ -776,8 +812,7 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
         else:
             raise RigError('TEXTURE_PLATFORM', 'Atomic relative no-replace publication is unavailable.')
         if status:
-            error=ctypes.get_errno()
-            raise OSError(error, os.strerror(error), str(destination))
+            raise _destination_failure(ctypes.get_errno(), 'TEXTURE_PUBLISH', 'Texture package could not be published')
         created = False
         os.fsync(fd)
     finally:
