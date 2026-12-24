@@ -1,0 +1,453 @@
+"""Procedural texture sets: exact repeat, fixed pixels, real records and safe failures."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import numpy as np
+from PIL import Image
+
+from lookdev_contracts import Registry, canonical_bytes, default_surface
+import lookdev_procedural_textures as proc
+from lookdev_textures import linear_to_srgb, verify_texture_document
+from rig_errors import RigError
+
+TIME = '2026-01-31T12:00:00Z'
+# Small recipes that still use every branch of a pattern.
+SMALL = {
+    'brushed_metal': dict(strands=12, streaks=3, octaves=3),
+    'grid_tile': dict(columns=3, rows=2, gap=.05, bevel=.04),
+    'wood_grain': dict(rings=5, fibers=12),
+    'woven_fabric': dict(warp_threads=8, weft_threads=4, over=3, under=1),
+    'micro_noise': dict(cells=4, octaves=4),
+}
+# SHA-256 of the pixels of all six maps at 96x64 and seed 5. A change here means that
+# existing recipes give other textures, so VERSION must go up as well.
+PIXELS = {
+    'brushed_metal': '5255d376d6d32dd49d958f151161538b73a555747abfd489bd20d548d0d1a164',
+    'grid_tile': '532f1f69138761abab24415e913eba8b1c471ccde353427b963c8eb3adbf1d65',
+    'wood_grain': '8b78d3c43016469b7ed17cb69302eb5e1ddc83da69d9b607191f8179059985fe',
+    'woven_fabric': '491584e27e01c21edc4095f76a3203035b48ca13776dd2fac7db43a1242eab88',
+    'micro_noise': '945653dc4fff193dc1113bcdc6bcef28d2d5e8620a4820ba7e05310c740e9117',
+}
+
+
+def small(pattern, *, width=96, height=64, seed=5, parameters=None, **options):
+    return proc.synthesize(pattern, width=width, height=height, seed=seed,
+                           parameters={**SMALL[pattern], **(parameters or {})}, **options)
+
+
+def decode(item):
+    with Image.open(io.BytesIO(item.png)) as image:
+        return np.array(image)
+
+
+def steps(pixels, axis):
+    """Largest change between neighbors inside the texture, and across its seam."""
+    values = np.moveaxis(pixels.astype(int), axis, 0)
+    return np.abs(np.diff(values, axis=0)).max(), np.abs(values[0] - values[-1]).max()
+
+
+class PixelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sets = {pattern: small(pattern) for pattern in proc.PATTERNS}
+
+    def test_every_pattern_gives_every_map(self):
+        self.assertEqual(set(self.sets), {'brushed_metal', 'grid_tile', 'wood_grain', 'woven_fabric', 'micro_noise'})
+        for pattern, (_, maps) in self.sets.items():
+            self.assertEqual(list(maps), ['base_color', 'normal', 'roughness', 'metallic', 'height', 'ao'])
+            for name, item in maps.items():
+                pixels = decode(item)
+                self.assertEqual(pixels.shape, (64, 96, 3) if name in ('base_color', 'normal') else (64, 96))
+                self.assertEqual(hashlib.sha256(pixels.tobytes()).hexdigest(), item.pixels_sha256)
+            for name in ('base_color', 'normal', 'height'):
+                self.assertGreater(np.ptp(decode(maps[name])), 8, (pattern, name))
+
+    def test_pixels_are_the_recorded_ones(self):
+        actual = {pattern: hashlib.sha256(''.join(item.pixels_sha256 for item in maps.values()).encode()).hexdigest()
+                  for pattern, (_, maps) in self.sets.items()}
+        self.assertEqual(actual, PIXELS)
+
+    def test_same_recipe_gives_the_same_files_and_another_seed_does_not(self):
+        for pattern, (_, maps) in self.sets.items():
+            self.assertEqual(small(pattern)[1], maps)
+            self.assertNotEqual(small(pattern, seed=6)[1]['base_color'].png, maps['base_color'].png)
+
+    def test_result_does_not_depend_on_the_band_size(self):
+        for rows in (1, 7, 64, 65):
+            with mock.patch.object(proc, 'BAND_ROWS', rows):
+                for pattern in ('wood_grain', 'woven_fabric'):
+                    self.assertEqual(small(pattern)[1], self.sets[pattern][1], rows)
+
+    def test_pattern_repeats_exactly_beyond_its_edges(self):
+        rows, columns = np.arange(64), np.arange(96)
+        for pattern, (spec, maps) in self.sets.items():
+            field = proc._Field(np, spec)
+            here = field.pattern(rows, columns)
+            for down, right in ((64, 0), (0, 96), (-64, -96), (640, 960)):
+                for first, second in zip(here, field.pattern(rows + down, columns + right)):
+                    np.testing.assert_array_equal(first, second, pattern)
+            self.assertEqual({item.edge_delta for item in maps.values()}, {0})
+
+    def test_no_step_at_the_seam_is_larger_than_inside(self):
+        # A texture that merely copies its first column would still jump here.
+        for pattern in proc.PATTERNS:
+            for seed in range(4):
+                for name, item in small(pattern, seed=seed)[1].items():
+                    for axis in (0, 1):
+                        inside, seam = steps(decode(item), axis)
+                        self.assertLessEqual(seam, inside, (pattern, seed, name, axis))
+
+    def test_a_pattern_that_does_not_repeat_is_refused(self):
+        original = proc._Field._cells
+        for pattern in proc.PATTERNS:
+            for broken in (96, 64):
+                def stretched(position, cells, size):
+                    return original(position, cells, size * 5 // 4 if size == broken else size)
+
+                # With 64 rows per band, the row that repeats the first one needs a band of its own.
+                with mock.patch.object(proc._Field, '_cells', staticmethod(stretched)), \
+                        mock.patch.object(proc, 'BAND_ROWS', 64), self.assertRaises(RigError) as caught:
+                    small(pattern)
+                self.assertEqual(caught.exception.report['code'], 'PROC_TEXTURE_SEAM')
+
+    def test_normals_are_unit_vectors_that_point_out(self):
+        steep = {pattern: small(pattern, tile_size_meters=1, parameters=dict(relief_meters=128 / 96))
+                 for pattern in proc.PATTERNS}
+        for pattern, (_, maps) in [*self.sets.items(), *steep.items()]:
+            pixels = decode(maps['normal'])
+            length = np.linalg.norm(pixels / 255 * 2 - 1, axis=-1)
+            self.assertLessEqual(np.abs(length - 1).max(), .02, pattern)
+            self.assertGreater(pixels[..., 2].min(), 128, pattern)
+
+    def test_normals_follow_the_opengl_direction(self):
+        _, maps = small('grid_tile', width=96, height=96,
+                         parameters=dict(columns=1, rows=1, gap=.2, bevel=.2, relief_meters=.05))
+        normal = decode(maps['normal']).astype(int)
+        # On the left slope the surface rises to the right, so the normal leans left.
+        self.assertLess(normal[48, 19, 0], 120)
+        self.assertGreater(normal[48, 96 - 19, 0], 135)
+        # On the upper slope it leans up in the image, which is positive green in OpenGL.
+        self.assertGreater(normal[19, 48, 1], 135)
+        self.assertLess(normal[96 - 19, 48, 1], 120)
+        self.assertEqual(normal[48, 48].tolist(), [128, 128, 255])
+
+    def test_slopes_come_from_real_sizes(self):
+        _, first = small('micro_noise', tile_size_meters=.5, parameters=dict(relief_meters=.01))
+        _, second = small('micro_noise', tile_size_meters=1, parameters=dict(relief_meters=.02))
+        self.assertEqual(first['normal'], second['normal'])
+        self.assertEqual(first['ao'], second['ao'])
+        # The slope of a bevel is known: 1 cm of relief over 10 cm, steepest at 1.5 times the average.
+        _, maps = small('grid_tile', width=512, height=512, tile_size_meters=1,
+                        parameters=dict(columns=1, rows=1, gap=.2, bevel=.1, relief_meters=.01))
+        lean = (decode(maps['normal'])[256, :256, 0].min() / 255 * 2 - 1)
+        self.assertAlmostEqual(lean, -.15 / (1 + .15**2)**.5, delta=.006)
+
+    def test_cavity_shading_darkens_joints_and_needs_relief(self):
+        options = dict(columns=2, rows=2, gap=.04, bevel=.02, ao_radius=.0625)
+        _, flat = small('grid_tile', parameters=dict(options, relief_meters=0))
+        self.assertEqual(set(np.unique(decode(flat['ao']))), {255})
+        self.assertEqual(np.unique(decode(flat['normal']).reshape(-1, 3), axis=0).tolist(), [[128, 128, 255]])
+        joints = []
+        for relief in (.01, .05):
+            shade = decode(small('grid_tile', parameters=dict(options, relief_meters=relief))[1]['ao'])
+            self.assertEqual(shade[16, 24], 255)
+            joints.append(int(shade[16, 0]))
+        self.assertLess(joints[1], joints[0])
+        self.assertLess(joints[0], 255)
+
+    def test_cavity_shading_matches_a_direct_calculation(self):
+        parameters = dict(columns=1, rows=1, gap=.25, bevel=.0625, relief_meters=.0625, ao_radius=.0625)
+        _, maps = small('grid_tile', width=64, height=64, tile_size_meters=1, parameters=parameters)
+        # Texel (32, 6) is 2 texels from the slope. Rise over run in texels, horizon at 1, 2 and 4 texels.
+        height = lambda column: max(0, min(1, (column - 8) / 4))
+        height = (lambda raw: lambda column: raw(column) ** 2 * (3 - 2 * raw(column)))(height)
+        slope = lambda unit: max((height(6 + step) - height(6)) * 4 / (step * unit) for step in (1, 2, 4))
+        expected = (5 + 1 / (1 + slope(1)**2) + 2 / (1 + slope(2**.5)**2)) / 8
+        self.assertEqual(decode(maps['ao'])[32, 6], round(expected * 255))
+
+    def test_colors_and_ranges_follow_the_tone(self):
+        low, high = [.02, .5, 1], [.9, .5, 0]
+        options = dict(roughness_low=1, roughness_high=0, metallic_low=.2, metallic_high=1, contrast=0)
+        # Without contrast, the bias alone sets the tone of the whole texture to 0 or 1.
+        for bias, color, roughness, metallic, height in ((-1, low, 255, 51, 0), (1, high, 0, 255, 255)):
+            _, maps = small('micro_noise', color_low=low, color_high=high, parameters=dict(options, bias=bias))
+            codes = np.rint(linear_to_srgb(np.array(color, float)) * 255).tolist()
+            self.assertEqual(np.unique(decode(maps['base_color']).reshape(-1, 3), axis=0).tolist(), [codes])
+            for name, code in (('roughness', roughness), ('metallic', metallic), ('height', height)):
+                self.assertEqual(np.unique(decode(maps[name])).tolist(), [code])
+
+    def test_srgb_codes_match_the_shared_conversion(self):
+        values = np.linspace(0, 1, 100_003)
+        codes = np.searchsorted(np.array(proc._srgb_thresholds()), values, side='right')
+        np.testing.assert_array_equal(codes, np.rint(linear_to_srgb(values) * 255))
+
+    def test_weave_follows_over_under_and_step(self):
+        # One texel at the middle of each crossing; threads are 8 texels wide.
+        def tops(**parameters):
+            _, maps = proc.synthesize('woven_fabric', width=64, height=64, color_low=(0, 0, 0), color_high=(1, 1, 1),
+                                      parameters=dict(warp_threads=8, weft_threads=8, variation=0, **parameters))
+            return (decode(maps['base_color'])[4::8, 4::8, 0] == 255).astype(int)
+
+        plain, twill = tops(over=1, under=1), tops(over=3, under=1)
+        self.assertEqual(plain[0].tolist(), [1, 0] * 4)
+        np.testing.assert_array_equal(plain[1], 1 - plain[0])
+        self.assertEqual(twill[0].tolist(), [1, 1, 1, 0] * 2)
+        for row in range(7):
+            np.testing.assert_array_equal(twill[row + 1], np.roll(twill[row], 1))
+
+    def test_layers_too_fine_to_draw_are_left_out(self):
+        fine = dict(cells=8, contrast=1)
+        _, five = small('micro_noise', width=32, height=32, parameters=dict(fine, octaves=2))
+        _, eight = small('micro_noise', width=32, height=32, parameters=dict(fine, octaves=8))
+        ranges = [np.ptp(decode(item['height']).astype(int)) for item in (five, eight)]
+        self.assertGreater(ranges[1], 0)
+        # Their average remains, so the visible part only gets weaker.
+        self.assertLess(ranges[1], ranges[0])
+
+
+class RecipeTests(unittest.TestCase):
+    def refuses(self, code, pattern='micro_noise', **options):
+        with self.assertRaises(RigError) as caught:
+            proc.recipe(pattern, **options)
+        self.assertEqual(caught.exception.report['code'], 'PROC_TEXTURE_' + code, options)
+        return caught.exception.report
+
+    def test_equal_recipes_have_one_spelling(self):
+        first = proc.recipe('micro_noise', seed=3, parameters=dict(cells=8.0, bias=-0.0, contrast=2))
+        second = proc.recipe('micro_noise', seed=3.0, width=512.0, parameters=dict(cells=8, bias=0, contrast=2.0))
+        self.assertEqual(proc.recipe_text(first), proc.recipe_text(second))
+
+    def test_a_recipe_can_be_used_again(self):
+        spec, maps = small('wood_grain')
+        again = {key: value for key, value in json.loads(proc.recipe_text(spec)).items()
+                 if key not in ('generator', 'version')}
+        self.assertEqual(proc.synthesize(**again), (spec, maps))
+
+    def test_defaults_are_valid_up_to_the_largest_size(self):
+        for pattern in proc.PATTERNS:
+            for size in (512, 1024, 2048, 4096):
+                self.assertEqual(proc.recipe(pattern, width=size, height=size)['width'], size)
+
+    def test_bad_numbers_are_refused(self):
+        for value in (float('nan'), float('inf'), -float('inf'), 10**400, -10**400, True, None, '8', [8], 8.5, 0, 4097):
+            self.refuses('NUMBER', width=value)
+            self.refuses('NUMBER', height=value)
+        for value in (-1, 2**32, .5, float('nan'), False):
+            self.refuses('NUMBER', seed=value)
+        for value in (0, -1, float('nan'), 1e5):
+            self.refuses('NUMBER', tile_size_meters=value)
+        for name, item in proc.PATTERNS['micro_noise'].parameters.items():
+            for value in (float('nan'), item.minimum - 1, item.maximum + 1, 10**400, 'x', True):
+                self.assertEqual(self.refuses('NUMBER', parameters={name: value})['asset'], name)
+        for value in ('red', [1, 1], 5):
+            self.assertEqual(self.refuses('COLOR', color_low=value)['asset'], 'color_low')
+        for value in ([0, 0, 1.1], [0, 0, float('nan')], [0, 0, None]):
+            self.assertEqual(self.refuses('NUMBER', color_high=value)['asset'], 'color_high')
+
+    def test_unknown_names_are_refused_without_repeating_them(self):
+        for value in ('secret-name', None, ['wood_grain'], {}):
+            self.assertNotIn('secret', json.dumps(self.refuses('PATTERN', value)))
+        for value in ({'secret-name': 1}, {5: 1}, {'rings': 4}, [], 'cells'):
+            self.assertNotIn('secret', json.dumps(self.refuses('PARAMETER', parameters=value)))
+
+    def test_impossible_layouts_are_refused(self):
+        self.refuses('RESOLUTION', width=64, height=512, parameters=dict(cells=17))
+        self.refuses('RESOLUTION', width=512, height=64, parameters=dict(cells=17))
+        self.refuses('RESOLUTION', 'woven_fabric', width=512, height=32)
+        self.refuses('GAP', 'grid_tile', parameters=dict(gap=.25))
+        self.refuses('GAP', 'grid_tile', width=512, height=128, parameters=dict(rows=8, gap=.03))
+        self.refuses('REPEAT', 'woven_fabric', parameters=dict(over=2, under=1))
+        self.refuses('REPEAT', 'woven_fabric', parameters=dict(warp_threads=18, weft_threads=16, over=2, under=1))
+        self.refuses('REPEAT', 'woven_fabric', parameters=dict(warp_threads=16, weft_threads=18, over=2, under=1))
+        # A step can close a weave whose thread count alone would not.
+        proc.recipe('woven_fabric', parameters=dict(warp_threads=18, weft_threads=16, over=2, under=1, step=3))
+        # At most 128 texels of relief; one texel here is 1/512 m.
+        self.refuses('RELIEF', tile_size_meters=1, parameters=dict(relief_meters=.2501))
+        proc.recipe('micro_noise', tile_size_meters=1, parameters=dict(relief_meters=.25))
+
+
+class RecordTests(unittest.TestCase):
+    def test_records_match_the_files_and_name_the_recipe(self):
+        spec, maps = small('woven_fabric')
+        records = proc.texture_records(spec, maps, 'canvas', folder='textures/canvas', created_at=TIME)
+        for name, record in records.items():
+            decoded = verify_texture_document(record, maps[name].png)
+            self.assertEqual((decoded.width, decoded.height), (96, 64))
+            self.assertEqual(record['file']['path'], 'textures/canvas/' + name + '.png')
+            self.assertEqual(record['wrap'], 'repeat')
+            self.assertEqual(json.loads(record['description']), spec)
+            self.assertEqual(record['provenance']['source_hashes'],
+                             [hashlib.sha256(record['description'].encode('utf-8')).hexdigest()])
+            self.assertEqual(record['provenance']['license']['identifier'], 'NOASSERTION')
+        self.assertEqual(records['ao']['role'], 'occlusion')
+        self.assertEqual(records['normal']['normal_orientation'], 'opengl-positive-y')
+        self.assertEqual(records, proc.texture_records(spec, maps, 'canvas', folder='textures/canvas', created_at=TIME))
+
+    def test_a_material_can_use_every_map(self):
+        spec, maps = small('brushed_metal')
+        records = proc.texture_records(spec, maps, 'steel', folder='textures', created_at=TIME)
+        documents = {name: canonical_bytes(record) for name, record in records.items()}
+        references = {name: dict(id=record['id'], version=record['version'], kind='texture3d',
+                                 path='records/' + name + '.json', sha256=hashlib.sha256(documents[name]).hexdigest())
+                      for name, record in records.items()}
+        slots = {slot: dict(texture=references[name], texcoord=0, scale=[1, 1, 1], offset=[0, 0, 0], rotation_radians=0,
+                            channels='rgb' if slot in ('base_color', 'normal') else 'r',
+                            strength=spec['parameters']['relief_meters'] if slot == 'height' else 1)
+                 for slot, name in (('base_color', 'base_color'), ('normal', 'normal'), ('roughness', 'roughness'),
+                                    ('metallic', 'metallic'), ('height', 'height'), ('occlusion', 'ao'))}
+        material = dict(schema_version=1, id='steel', version='1.0.0', kind='material3d', capabilities=[],
+                        dependencies=list(references.values()), provenance=records['ao']['provenance'],
+                        validation_status='unvalidated', workflow='metallic-roughness', surface=default_surface(),
+                        texture_slots=slots, variants={}, render_policy=dict(
+                            strict=True, allow_approximations=False, fallback='reject', required_features=[]))
+        library = Registry([(reference['path'], documents[name]) for name, reference in references.items()] +
+                           [('steel.json', canonical_bytes(material))],
+                           payloads={record['file']['path']: maps[name].png for name, record in records.items()})
+        effective = library.effective_material(library.reference('steel', '1.0.0'))
+        self.assertEqual(set(effective['texture_slots']), set(slots))
+
+    def test_bad_record_details_are_refused_without_repeating_them(self):
+        spec, maps = small('grid_tile')
+        for code, options in (
+                ('NAME', dict(name='../secret')), ('NAME', dict(name='')), ('NAME', dict(name='a' * 101)),
+                ('NAME', dict(name='secret\n')), ('NAME', dict(name=None)),
+                ('PATH', dict(folder='../secret')), ('PATH', dict(folder='/secret')), ('PATH', dict(folder='secret/')),
+                ('PATH', dict(folder='C:/secret')), ('PATH', dict(folder=None)),
+                ('TIME', dict(created_at='secret')), ('TIME', dict(created_at=TIME + '\n')),
+                ('TEXT', dict(license_id='')), ('TEXT', dict(license_source='secret\x00')),
+                ('TEXT', dict(attribution='secret\ud800')), ('TEXT', dict(attribution=5))):
+            with self.assertRaises(RigError) as caught:
+                proc.texture_records(spec, maps, **{'name': 'tiles', 'created_at': TIME, **options})
+            self.assertEqual(caught.exception.report['code'], 'PROC_TEXTURE_' + code, options)
+            self.assertNotIn('secret', json.dumps(caught.exception.report))
+        with self.assertRaises(RigError):
+            proc.texture_records(spec, maps, 'tiles', created_at='2026-02-31T12:00:00Z')
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='private-folder-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.output = self.root / 'set'
+
+    def run_cli(self, *args):
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = proc.main(list(args))
+        return status, json.loads((errors if status else output).getvalue())
+
+    def generate(self, *extra, output=None):
+        return self.run_cli('generate', '--pattern', 'grid_tile', '--output', str(output or self.output),
+                            '--name', 'tiles', '--width', '96', '--height', '64', '--created-at', TIME, *extra)
+
+    def rejects(self, code, *extra, output=None):
+        before = sorted(path.name for path in self.root.iterdir())
+        status, result = self.generate(*extra, output=output)
+        self.assertEqual((status, result['ok'], result['error']['code']), (2, False, code), result)
+        for hidden in ('private-folder', 'secret'):
+            self.assertNotIn(hidden, json.dumps(result))
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), before)
+
+    def test_generate_writes_a_complete_set(self):
+        status, result = self.generate('--parameter', 'columns=2', '--parameter', 'rows=2', '--seed', '9',
+                                       '--color-low', '0,0,0', '--color-high', '1,1,1', '--license', 'CC0-1.0',
+                                       '--license-source', 'Chosen by the author', '--attribution', 'Example')
+        self.assertEqual(status, 0, result)
+        self.assertEqual(sorted(path.name for path in self.output.iterdir()),
+                         sorted(name + suffix for name in proc.MAPS for suffix in ('.json', '.png')))
+        self.assertEqual([path.name for path in self.root.iterdir()], ['set'])
+        self.assertEqual(result['recipe']['parameters']['columns'], 2)
+        for name, item in result['maps'].items():
+            record = json.loads((self.output / item['record']).read_bytes())
+            verify_texture_document(record, (self.output / record['file']['path']).read_bytes())
+            self.assertEqual((record['file'], record['id']), (item['file'], 'tiles-' + proc.MAPS[name].role))
+            self.assertEqual(record['provenance']['license'],
+                             dict(identifier='CC0-1.0', source='Chosen by the author'))
+            self.assertEqual(item['edge_delta'], 0)
+        self.assertNotIn('private-folder', json.dumps(result))
+        self.assertEqual(self.generate(output=self.root / 'other')[0], 0)
+
+    def test_an_existing_output_is_kept(self):
+        self.output.mkdir()
+        self.rejects('PROC_TEXTURE_EXISTS')
+        self.output.rmdir()
+        self.output.write_bytes(b'mine')
+        self.rejects('PROC_TEXTURE_EXISTS')
+        self.assertEqual(self.output.read_bytes(), b'mine')
+
+    def test_a_folder_that_appears_meanwhile_is_kept(self):
+        publish = proc._rename_no_replace
+
+        def late(stage, destination):
+            destination.mkdir()
+            (destination / 'mine').write_bytes(b'mine')
+            publish(stage, destination)
+
+        with mock.patch.object(proc, '_rename_no_replace', late):
+            status, result = self.generate()
+        self.assertEqual((status, result['error']['code']), (2, 'PROC_TEXTURE_IO'), result)
+        self.assertNotIn('private-folder', json.dumps(result))
+        self.assertEqual([path.name for path in self.output.iterdir()], ['mine'])
+        self.assertEqual([path.name for path in self.root.iterdir()], ['set'])
+
+    def test_bad_output_locations_are_refused(self):
+        (self.root / 'file').write_bytes(b'')
+        for output in (self.root / 'secret/set', self.root / 'file/set', self.root / '..'):
+            self.rejects('PROC_TEXTURE_OUTPUT', output=output)
+        with self.assertRaises(RigError):
+            proc.write_set('secret\0', {}, {})
+
+    if os.name == 'posix':
+        def test_links_are_never_followed_or_replaced(self):
+            loop, dangling = self.root / 'loop', self.root / 'dangling'
+            loop.symlink_to(loop)
+            dangling.symlink_to(self.root / 'missing')
+            for output in (loop, dangling):
+                self.rejects('PROC_TEXTURE_EXISTS', output=output)
+            self.rejects('PROC_TEXTURE_OUTPUT', output=loop / 'set')
+            self.assertTrue(loop.is_symlink() and dangling.is_symlink())
+
+    def test_bad_arguments_are_refused_without_repeating_them(self):
+        for code, *extra in (
+                ('PARAMETER', '--parameter', 'secret=1'), ('ARGUMENT', '--parameter', 'secret'),
+                ('ARGUMENT', '--parameter', 'gap=secret'), ('NUMBER', '--parameter', 'gap=nan'),
+                ('ARGUMENT', '--parameter', 'gap=.1', '--parameter', 'gap=.1'), ('PATTERN', '--pattern', 'secret'),
+                ('COLOR', '--color-low', 'secret'), ('COLOR', '--color-high', '1,1'),
+                ('NUMBER', '--color-low', '1,1,inf'),
+                ('NAME', '--name', '../secret'), ('TIME', '--created-at', 'secret'), ('NUMBER', '--width', '5000')):
+            self.rejects('PROC_TEXTURE_' + code, *extra)
+
+    def test_missing_libraries_are_reported(self):
+        for library in ('numpy', 'PIL'):
+            blocked = self.root / library
+            blocked.mkdir()
+            (blocked / (library + '.py')).write_text('raise ModuleNotFoundError("absent")\n', encoding='utf-8')
+            path = os.pathsep.join(filter(None, (str(blocked), os.environ.get('PYTHONPATH'))))
+
+            def run(*args):
+                return subprocess.run([sys.executable, str(ROOT / 'scripts/lookdev_procedural_textures.py'), *args],
+                                      capture_output=True, text=True, timeout=60, env=dict(os.environ, PYTHONPATH=path))
+
+            result = run('generate', '--pattern', 'grid_tile', '--name', 'tiles', '--output', str(self.output))
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(json.loads(result.stderr)['error']['code'], 'PROC_TEXTURE_DEPENDENCY')
+            self.assertFalse(self.output.exists())
+            listing = run('patterns')
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            self.assertEqual(set(json.loads(listing.stdout)['patterns']), set(proc.PATTERNS))
+
+
+if __name__ == '__main__':
+    unittest.main()
