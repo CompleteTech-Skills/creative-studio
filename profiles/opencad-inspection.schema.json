@@ -95,6 +95,18 @@
       "minItems": 1,
       "maxItems": 32
     },
+    "weld_tolerance_m": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000000.0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "summary": {
       "type": "object",
       "additionalProperties": false,
@@ -143,6 +155,18 @@
           "type": "integer",
           "minimum": -6000000,
           "maximum": 3000000
+        },
+        "self_intersections": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "watertight": {
           "type": "boolean"
@@ -203,6 +227,7 @@
         "degenerate_triangles",
         "connected_components",
         "euler_characteristic",
+        "self_intersections",
         "watertight",
         "two_manifold",
         "signed_volume_m3",
@@ -270,6 +295,18 @@
             "minimum": -6000000,
             "maximum": 3000000
           },
+          "self_intersections": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2000000000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "watertight": {
             "type": "boolean"
           },
@@ -331,6 +368,7 @@
           "degenerate_triangles",
           "connected_components",
           "euler_characteristic",
+          "self_intersections",
           "watertight",
           "two_manifold",
           "signed_volume_m3",
@@ -339,6 +377,28 @@
       },
       "minItems": 1,
       "maxItems": 4096
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
     }
   },
   "required": [
@@ -349,6 +409,7 @@
     "target",
     "build",
     "tools",
+    "weld_tolerance_m",
     "summary",
     "parts"
   ]

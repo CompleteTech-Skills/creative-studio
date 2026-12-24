@@ -63,8 +63,11 @@ def _definitions():
                     additionalProperties=values, maxProperties=LIMITS['parameters'])
 
     def document(name, fields):
-        return obj(dict(schema_version={'const': 1}, kind={'const': KINDS[name]},
-                        id=identifier, version=version, **fields))
+        fields = dict(schema_version={'const': 1}, kind={'const': KINDS[name]},
+                      id=identifier, version=version, **fields)
+        # The Model3D extension list: later work can attach payloads without a new version.
+        return obj(dict(fields, extensions=arr(obj(dict(namespace=identifier, payload=ref('file'))), 0, 32)),
+                   list(fields))
 
     source = obj(dict(format={'enum': list(SOURCE_SUFFIXES)}, file=ref('file')))
     dependencies = arr(ref('file'), 0, LIMITS['files'] - 1)
@@ -96,10 +99,12 @@ def _definitions():
                     degenerate_triangles=count('triangles'), connected_components=count('vertices', 1),
                     euler_characteristic=dict(type='integer', minimum=-3 * LIMITS['triangles'],
                                               maximum=LIMITS['vertices'] + LIMITS['triangles']),
+                    self_intersections=_nullable(dict(type='integer', minimum=0, maximum=2_000_000_000)),
                     watertight=boolean, two_manifold=boolean,
                     signed_volume_m3=_nullable(dict(type='number', minimum=-1e27, maximum=1e27)), bounds_m=bounds)
     inspection = document('inspection', dict(
-        target=ref('file'), build=_nullable(ref('file')), tools=arr(tool, 1, 32), summary=obj(topology),
+        target=ref('file'), build=_nullable(ref('file')), tools=arr(tool, 1, 32),
+        weld_tolerance_m=_nullable(nonnegative), summary=obj(topology),
         parts=arr(obj(dict(id=identifier, name=label, **topology)), 1, LIMITS['parts'])))
     status = {'enum': ['passed', 'failed', 'not-assessed']}
     checks = obj(dict(
@@ -137,6 +142,7 @@ def file_references(value):
     else:
         files = [value.get('spec'), value['source']['file'], *value['dependencies'],
                  *(item['file'] for item in value.get('artifacts', []))]
+    files += [item['payload'] for item in value.get('extensions', [])]
     return [item for item in files if item is not None]
 
 
@@ -179,8 +185,9 @@ def _build(value):
     for artifact in value['artifacts']:
         _suffix(artifact, ARTIFACT_SUFFIXES)
     outputs = [artifact['file']['path'] for artifact in value['artifacts']]
-    inputs = {item['path'] for item in file_references(value)[:-len(outputs)]}
-    require(len(outputs) == len(set(outputs)) and not inputs.intersection(outputs), 'OPENCAD_ARTIFACT',
+    inputs = [value['source']['file'], *value['dependencies'], *([value['spec']] if value['spec'] else [])]
+    require(len(outputs) == len(set(outputs)) and not {item['path'] for item in inputs}.intersection(outputs),
+            'OPENCAD_ARTIFACT',
             'Each artifact needs its own path, separate from every input.', stage='opencad')
     mesh = any(artifact['format'] == 'glb' for artifact in value['artifacts'])
     require(mesh == bool(value['parts']), 'OPENCAD_PARTS',
@@ -204,10 +211,16 @@ def _topology(value, label):
 
     check(value['euler_characteristic'] == value['vertices'] - value['edges'] + value['triangles'],
           'Euler characteristic must equal vertices - edges + triangles.')
-    check(all(value[name] <= value['edges'] for name in
-              ('boundary_edges', 'nonmanifold_edges', 'inconsistent_winding_edges')) and
+    boundary, nonmanifold = value['boundary_edges'], value['nonmanifold_edges']
+    # One, more than two, and exactly two incident triangles: no edge is in two of these groups.
+    check(boundary + nonmanifold + value['inconsistent_winding_edges'] <= value['edges'] and
           value['degenerate_triangles'] <= value['triangles'] and
           value['connected_components'] <= value['vertices'], 'A defect count exceeds its element count.')
+    # Every triangle has three sides. Two-sided edges account for two each, boundary edges for
+    # one and nonmanifold edges for at least three. A degenerate triangle may repeat a vertex.
+    spare = 3 * value['triangles'] - (2 * value['edges'] - boundary + nonmanifold)
+    check(value['degenerate_triangles'] > 0 or (spare >= 0 if nonmanifold else spare == 0),
+          'Triangle and edge counts cannot belong to one mesh.')
     check(value['watertight'] == (value['boundary_edges'] == 0), 'Watertight means exactly zero boundary edges.')
     # Zero nonmanifold edges is necessary only: two surfaces may still share one vertex.
     check(not value['two_manifold'] or value['nonmanifold_edges'] == 0,
@@ -256,8 +269,8 @@ def _tolerance(value):
               'The build-plate normal must be a unit vector.', 'overhang')
         check((area is None) == (overhang['measured_rad'] is None),
               'Overhang angle and area must be measured together.', 'overhang')
-        check(not area or overhang['measured_rad'] > overhang['threshold_rad'],
-              'Overhang area needs an angle above the threshold.', 'overhang')
+        check(area is None or (area > 0) == (overhang['measured_rad'] > overhang['threshold_rad']),
+              'Overhang area must be above zero exactly when the angle is above the threshold.', 'overhang')
         expected['overhang'] = status(area, lambda: area <= overhang['maximum_area_fraction'])
     if clearance is not None:
         gap = clearance['minimum_m']

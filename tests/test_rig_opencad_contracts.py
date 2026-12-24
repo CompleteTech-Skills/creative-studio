@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import opencad
 from generate_schemas import build as generated_schemas
 from opencad_contracts import (ARTIFACT_SUFFIXES, KINDS, LIMITS, SOURCE_BASES, SOURCE_SUFFIXES, UNIT_METERS,
-                               schemas, validate_contract)
+                               file_references, schemas, validate_contract)
 from rig_contracts import COORDINATES
 from rig_errors import RigError
 
@@ -63,13 +63,14 @@ def topology(**changes):
     # A closed cube: V - E + F = 8 - 18 + 12 = 2.
     return dict(dict(vertices=8, edges=18, triangles=12, boundary_edges=0, nonmanifold_edges=0,
                      inconsistent_winding_edges=0, degenerate_triangles=0, connected_components=1,
+                     self_intersections=None,
                      euler_characteristic=2, watertight=True, two_manifold=True, signed_volume_m3=1.,
                      bounds_m=bounds()), **changes)
 
 
 def inspection():
     return dict(header('inspection'), target=record('bracket.glb'), build=None,
-                tools=[dict(name='fixture', version='1')], summary=topology(),
+                tools=[dict(name='fixture', version='1')], weld_tolerance_m=0, summary=topology(),
                 parts=[dict(id='body', name='Body', **topology())])
 
 
@@ -170,6 +171,14 @@ class ContractTests(unittest.TestCase):
                 self.rejects(edit(spec(), path, value), 'OPENCAD_SCHEMA')
         self.rejects(edit(build(), 'parameters/width', [1]), 'OPENCAD_SCHEMA')
 
+    def test_extensions_are_optional_checked_payloads(self):
+        for value in (spec(), build(), inspection(), report()):
+            with self.subTest(kind=value['kind']):
+                extended = dict(value, extensions=[dict(namespace='studio.notes', payload=record('notes.json'))])
+                validate_contract(extended)
+                self.assertEqual(file_references(extended), [*file_references(value), record('notes.json')])
+                self.rejects(edit(extended, 'extensions/0/payload/path', '../notes.json'), 'OPENCAD_SCHEMA')
+
     def test_formats_and_tessellation(self):
         for form, suffixes in SOURCE_SUFFIXES.items():
             for suffix in suffixes:
@@ -189,6 +198,10 @@ class ContractTests(unittest.TestCase):
 
     def test_build_outputs_and_parts(self):
         self.rejects(edit(build(), 'artifacts/1/file', record('bracket.step')), 'OPENCAD_ARTIFACT')
+        library = edit(build(), 'dependencies', [record('library.step')])
+        self.rejects(edit(library, 'artifacts/1/file', record('library.step')), 'OPENCAD_ARTIFACT')
+        self.rejects(edit(build(), 'spec', record('out/bracket.glb')), 'OPENCAD_ARTIFACT')
+        validate_contract(edit(build(), 'spec', None))
         self.rejects(edit(build(), 'artifacts/1', build()['artifacts'][0]), 'OPENCAD_ARTIFACT')
         self.rejects(edit(build(), 'artifacts', []), 'OPENCAD_SCHEMA')
         self.rejects(edit(build(), 'parts', []), 'OPENCAD_PARTS')
@@ -217,12 +230,33 @@ class ContractTests(unittest.TestCase):
                     value = inspection()
                     base = value['summary'] if path == 'summary' else value['parts'][0]
                     self.rejects(edit(value, path, dict(base, **changes)), 'OPENCAD_TOPOLOGY')
-        for changes in (dict(boundary_edges=3, watertight=False, signed_volume_m3=None),
-                        dict(inconsistent_winding_edges=3, signed_volume_m3=None),
-                        dict(two_manifold=False), dict(signed_volume_m3=-1.)):
+        # Removing one triangle from the cube opens three boundary edges.
+        opened = dict(triangles=11, euler_characteristic=1, boundary_edges=3, watertight=False, signed_volume_m3=None)
+        # Three triangles on one edge: seven edges, six of them on the boundary.
+        fan = dict(vertices=5, edges=7, triangles=3, euler_characteristic=1, boundary_edges=6, nonmanifold_edges=1,
+                   watertight=False, two_manifold=False, signed_volume_m3=None)
+        # A triangle that repeats a vertex has fewer than three distinct sides.
+        collapsed = dict(vertices=2, edges=1, triangles=1, euler_characteristic=2, boundary_edges=1,
+                         degenerate_triangles=1, watertight=False, signed_volume_m3=None)
+        for changes in (opened, fan, collapsed, dict(inconsistent_winding_edges=3, signed_volume_m3=None),
+                        dict(two_manifold=False), dict(signed_volume_m3=-1.), dict(self_intersections=0),
+                        dict(self_intersections=4)):
             with self.subTest(valid=changes):
-                validate_contract(edit(inspection(), 'summary', topology(**changes)))
-        larger = topology(triangles=13, edges=19)
+                value = edit(inspection(), 'summary', topology(**changes))
+                value['parts'][0].update(topology(**changes))
+                validate_contract(value)
+        for changes in (dict(edges=100, euler_characteristic=-80), dict(opened, boundary_edges=4),
+                        dict(fan, triangles=2, euler_characteristic=0),
+                        dict(opened, watertight=True, signed_volume_m3=1.), dict(fan, two_manifold=True),
+                        dict(degenerate_triangles=1, boundary_edges=10, nonmanifold_edges=9, watertight=False,
+                             two_manifold=False, signed_volume_m3=None)):
+            with self.subTest(contradictory=changes):
+                self.rejects(edit(inspection(), 'summary', topology(**changes)), 'OPENCAD_TOPOLOGY')
+        for tolerance in (None, 0, 1e-6):
+            validate_contract(edit(inspection(), 'weld_tolerance_m', tolerance))
+        for path, value in (('weld_tolerance_m', -1), ('summary/self_intersections', KeyError)):
+            self.rejects(edit(inspection(), path, value), 'OPENCAD_SCHEMA')
+        larger = topology(vertices=9, edges=21, triangles=14)
         self.rejects(edit(inspection(), 'summary', larger), 'OPENCAD_PARTS')
         self.rejects(edit(inspection(), 'parts', inspection()['parts'] * 2), 'OPENCAD_DUPLICATE')
         for box in (bounds(-1, 1), bounds(0, 2), bounds(1, 0)):
@@ -248,7 +282,7 @@ class ContractTests(unittest.TestCase):
         validate_contract(dict(unknown, status='not-assessed'))
         for path, value in (('wall_thickness/samples', 0), ('wall_thickness/violations', 1),
                             ('overhang/build_plate_normal', [0, 1, 1]), ('overhang/measured_rad', None),
-                            ('overhang/area_fraction', .1)):
+                            ('overhang/area_fraction', .1), ('overhang/measured_rad', 1.4)):
             with self.subTest(path=path):
                 self.rejects(edit(report(), 'checks/' + path, value), 'OPENCAD_TOLERANCE')
         for name, value in (('wall_thickness', dict(thin, violations=101)),
@@ -339,7 +373,7 @@ class CommandTests(unittest.TestCase):
         def snapshot(present):
             with mock.patch.dict(os.environ), \
                     mock.patch.object(opencad.shutil, 'which', lambda name: '/private/' + name if present else None), \
-                    mock.patch.object(opencad.importlib.util, 'find_spec', lambda name: object() if present else None), \
+                    mock.patch.object(opencad.importlib.util, 'find_spec', lambda name: mock.Mock(origin='fixture') if present else None), \
                     mock.patch.object(opencad, '_version', lambda names: '1.2.3' if present else None):
                 os.environ.pop('HATCH_BLENDER', None)
                 first, second = self.run_cli('capabilities'), self.run_cli('capabilities')
@@ -364,10 +398,19 @@ class CommandTests(unittest.TestCase):
         self.assertTrue(absent['implemented'] and absent['not_implemented'])
         self.assertFalse(set(absent['implemented']) & set(absent['not_implemented']))
 
-    def test_configured_blender_is_probed(self):
-        with mock.patch.dict(os.environ, HATCH_BLENDER='custom-blender'), \
-                mock.patch.object(opencad.shutil, 'which', lambda name: name if name == 'custom-blender' else None):
-            self.assertTrue(opencad.capabilities()['executables']['blender']['available'])
+    def test_configured_blender_must_be_a_file(self):
+        with mock.patch.object(opencad.shutil, 'which', lambda name: name):
+            for value, available in ((str(self.manifest), True), ('blender', False), (str(self.root), False)):
+                with self.subTest(value=value), mock.patch.dict(os.environ, HATCH_BLENDER=value):
+                    self.assertIs(opencad.capabilities()['executables']['blender']['available'], available)
+
+    def test_a_leftover_directory_is_not_an_installed_package(self):
+        (self.root / 'trimesh/__pycache__').mkdir(parents=True)
+        with mock.patch.object(sys, 'path', [str(self.root)]), mock.patch.object(opencad, '_version', lambda _: None):
+            self.assertFalse(opencad.capabilities()['packages']['trimesh']['installed'])
+        # A real namespace package has distribution metadata.
+        with mock.patch.object(sys, 'path', [str(self.root)]), mock.patch.object(opencad, '_version', lambda _: '1'):
+            self.assertTrue(opencad.capabilities()['packages']['trimesh']['installed'])
 
     def test_discovery_never_imports_an_optional_package(self):
         # Importable stand-ins that fail when executed prove that discovery only finds them.

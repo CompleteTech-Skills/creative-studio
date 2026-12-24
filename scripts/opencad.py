@@ -32,14 +32,19 @@ def _version(distributions):
 
 def capabilities():
     """Report what can be found, without importing a package or starting a tool."""
-    executables = {}
-    for tool, names in EXECUTABLES.items():
-        if tool == 'blender' and os.environ.get('HATCH_BLENDER'):
-            names = (os.environ['HATCH_BLENDER'],)
-        # Report no path: installation directories can identify a user.
-        executables[tool] = dict(available=any(shutil.which(name) for name in names))
-    packages = {name: dict(installed=importlib.util.find_spec(name) is not None, version=_version(distributions))
-                for name, distributions in PACKAGES.items()}
+    # Report no path: installation directories can identify a user.
+    executables = {tool: dict(available=any(shutil.which(name) for name in names))
+                   for tool, names in EXECUTABLES.items()}
+    configured = os.environ.get('HATCH_BLENDER')
+    if configured:
+        # As in rig_blender.find_blender: a file path, never a name to look up.
+        executables['blender'] = dict(available=Path(configured).is_file())
+    packages = {}
+    for name, distributions in PACKAGES.items():
+        specification, version = importlib.util.find_spec(name), _version(distributions)
+        # A leftover directory without package files also yields a specification, but no origin.
+        installed = specification is not None and (specification.origin is not None or version is not None)
+        packages[name] = dict(installed=installed, version=version)
     return dict(schema_version=1, implementation_version=VERSION, discovery_only=True,
                 executables=executables, packages=packages, limits=LIMITS, contracts=list(KINDS.values()),
                 implemented=['strict-contract-validation', 'hash-bound-payload-verification',

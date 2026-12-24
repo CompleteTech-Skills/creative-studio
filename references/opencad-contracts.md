@@ -10,7 +10,7 @@ python scripts/opencad.py validate --file MANIFEST --root PROJECT_ROOT
 ```
 
 `capabilities` needs only the Python standard library. It looks tools up on `PATH`
-(`HATCH_BLENDER` overrides `blender`) and packages by their import specification. It
+(`HATCH_BLENDER`, a file path, overrides `blender`) and packages by their import specification. It
 imports none of them, starts nothing and reports no installation path. Available means
 found, not known to work.
 
@@ -32,19 +32,38 @@ writes the matching `profiles/opencad-*.schema.json` files, and CI runs it with 
 | `opencad-inspection` | Topology counts, Euler characteristic, signed volume and bounds for the whole mesh and for each part | See below. |
 | `opencad-tolerance-report` | Wall thickness, overhang and clearance: threshold, measurement and status | Each status follows from its measurement. The overall status is `failed` if any check failed, then `not-assessed` if any was not measured, otherwise `passed`. |
 
+Every record may also carry `extensions`, a list of namespaced payload files as in the
+Model3D records. `validate` checks those files but does not interpret them.
+
 Geometry is recorded in canonical coordinates: `+Y` up, `+Z` forward, meters, radians.
 `source_basis` uses the names accepted by `model3d_coordinates.conversion_matrix`, and
 `opencad_contracts.UNIT_METERS` gives the matching `unit_scale`.
 
 Inspection terms:
 
+- `weld_tolerance_m` states how coincident vertices were treated, because it decides the
+  other counts. Null means measured as indexed, zero means that exactly equal positions
+  were merged, and a positive number is the merge distance. `vertices` is the count after
+  merging, so it can be lower than `parts[].vertices` in the build record.
+- `boundary_edges` have one triangle and `nonmanifold_edges` more than two.
+  `inconsistent_winding_edges` have two triangles that run along the edge in the same
+  direction. The three groups do not overlap.
+- `self_intersections` counts intersecting triangle pairs. Null means not assessed.
 - `euler_characteristic` equals `vertices - edges + triangles`.
 - `watertight` means `boundary_edges` is zero.
 - `two_manifold` requires `nonmanifold_edges` to be zero. That alone does not prove it,
   because two surfaces can share a single vertex.
 - `signed_volume_m3` is a number only for a watertight, consistently wound mesh and null
   otherwise. A negative volume means that every face points inward.
-- `clearance.minimum_m` in a tolerance report is negative when the parts interfere.
+
+Tolerance terms:
+
+- `overhang.measured_rad` is the steepest angle of any downward-facing surface, measured
+  from the build direction (`build_plate_normal`). A vertical wall is 0 and a flat ceiling
+  is pi/2, so 60 degrees fails a 45 degree threshold. `area_fraction` is the share of the
+  surface area above the threshold, and is above zero exactly when `measured_rad` is above
+  `threshold_rad`.
+- `clearance.minimum_m` is negative when the parts interfere.
 
 A valid record is a consistent claim. It does not prove that a tool ran or that a
 measurement is correct.
