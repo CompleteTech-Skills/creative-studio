@@ -71,6 +71,23 @@ class RigInterchangeTests(unittest.TestCase):
                         native = evaluate_track(clip['tracks'][0], times[i]+u*dt)
                         self.assertLess(qangle(raw/np.linalg.norm(raw), native), 1e-5)
         self.assertEqual(clip, saved)
+    def test_exported_cubic_half_turn_after_a_flipped_key_keeps_its_direction(self):
+        # The second pair is exactly 180 degrees apart, so its dot product cannot pick a sign.
+        clip = deepcopy(self.rig.clips['bend'])
+        track = dict(schema_version=1, target='b1', path='rotation', interpolation='CUBICSPLINE', times=[0., .5, 1.],
+                     values=[[0, 0, 0, 1], [0, 0, 0, -1], [0, 0, 1, 0]], in_tangents=[[0]*4]*3, out_tangents=[[0]*4]*3)
+        clip['tracks'] = [track]
+        self.rig.clips = {'bend': clip}
+        output = Path(self.temp.name)/'half-turn.glb'
+        export_gltf(self.rig, output)
+        document = read_gltf(output)
+        sampler = document.json['animations'][0]['samplers'][0]
+        keys = document.accessor(sampler['output']).reshape(-1, 3, 4)[:, 1]
+        np.testing.assert_array_equal(keys, [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, -1, 0]])
+        middle = (keys[1]+keys[2])/np.linalg.norm(keys[1]+keys[2])
+        self.assertLess(qangle(middle, evaluate_track(track, .75)), 1e-6)
+        imported = load_character_model(output).clips['bend']['tracks'][0]
+        self.assertLess(qangle(evaluate_track(imported, .75), evaluate_track(track, .75)), 1e-6)
     def test_embedded_texture_bytes_and_uv_preserved(self):
         geometry=deepcopy(self.rig.geometry);buffer=io.BytesIO();Image.new('RGBA',(2,2),(255,30,50,255)).save(buffer,format='PNG')
         geometry.images=[TextureImage('fixture.png','image/png',buffer.getvalue())];geometry.textures=[dict(source=0)]
