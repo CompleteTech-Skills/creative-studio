@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import math
 
+from rig_errors import require
+
 
 def _numeric():
     import numpy as np
@@ -69,8 +71,8 @@ def look_at(position, target, up=(0,1,0)):
     position, target, up = rig.vector(position),rig.vector(target),rig.unit(up)
     backward = rig.unit(position-target)
     right = np.cross(up,backward)
-    if np.linalg.norm(right) < 1e-8:
-        raise ValueError('camera3d target direction is parallel to up')
+    require(np.linalg.norm(right) >= 1e-8, 'RIG_DIRECTION', 'camera3d target direction is parallel to up',
+            correction='Choose an up vector that is not parallel to the line from the camera to its target.')
     right = rig.unit(right)
     rotation = np.column_stack((right,np.cross(backward,right),backward))
     return rig.matrix_quaternion(rotation)
