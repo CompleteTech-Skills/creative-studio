@@ -93,6 +93,12 @@ class GeometryTests(unittest.TestCase):
             volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
             self.assertGreater(volume,0,kind)
 
+    def test_opening_has_no_crossing_triangles(self):
+        mesh=wall(5,3,.2,[dict(x=2,y=0,width=1,height=2)])
+        for tri in np.array(mesh.vertices)[mesh.triangles]:
+            center=tri.mean(axis=0)
+            self.assertFalse(-.5<center[0]<.5 and 0<center[1]<2)
+
     def test_capsule_hemispheres_are_symmetric_for_odd_and_even_rings(self):
         segments=16
         for radius,height in ((1,4),(1,2),(.3,1.7)):
@@ -120,12 +126,6 @@ class GeometryTests(unittest.TestCase):
                     self.assertEqual({(b,a) for a,b in edges},set(edges))
                     volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
                     self.assertGreater(volume,0)
-
-    def test_opening_has_no_crossing_triangles(self):
-        mesh=wall(5,3,.2,[dict(x=2,y=0,width=1,height=2)])
-        for tri in np.array(mesh.vertices)[mesh.triangles]:
-            center=tri.mean(axis=0)
-            self.assertFalse(-.5<center[0]<.5 and 0<center[1]<2)
 
     def test_invalid_dimensions_and_profiles_rejected(self):
         for kwargs in (dict(width=0),dict(width=float('nan')),dict(no_such_parameter=1)):
