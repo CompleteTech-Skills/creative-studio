@@ -1,6 +1,8 @@
 """Independent Three.js loading, playback and actual skinned-vertex verification."""
+import base64
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import io
 from pathlib import Path
 import threading
 import numpy as np
@@ -82,12 +84,53 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
             page.evaluate('window.hatchReview.evaluate(.65)')
             if screenshot:
                 Path(screenshot).parent.mkdir(parents=True,exist_ok=True);page.screenshot(path=str(screenshot),full_page=True)
+            # Bundles made before renderer backends existed keep their own viewer.
+            backends=verify_backends(browser,f'http://127.0.0.1:{server.server_port}/',selected) if 'backend' in viewer_config else None
             version=browser.version
             require(not errors,'RIG_BROWSER_ERRORS','Browser execution errors occurred.',observed=errors)
             report=dict(reader='Three.js',version='0.180.0',browser=version,independent=True,ok=maximum<=.01,rig_sha256=rig_signature(rig.manifest),
                         max_vertex_error_m=maximum,tolerance_m=.01,compared_vertices=compared,clips=clip_reports,
                         ui_playback=True,ui_frame_step=True,ui_skeleton=True,ui_weights=True,ui_ik=ik_edit,ui_expressions=expression_edit,ui_reduced_motion=True,
-                        errors=errors,asset_sha256=sha256(Path(viewer)/'character.glb'))
+                        errors=errors,backends=backends,asset_sha256=sha256(Path(viewer)/'character.glb'))
             if screenshot:report['screenshot_sha256']=sha256(screenshot)
             browser.close();return report
     finally:server.shutdown();server.server_close();thread.join(timeout=2)
+
+
+def verify_backends(browser,url,clip):
+    """Open the viewer once per renderer request: the scene, the picture and a clean console must not depend on it."""
+    from PIL import Image
+    def check(condition,message,**details):require(condition,'RIG_BROWSER_BACKEND',message,**details)
+    def open_page(request):
+        page=browser.new_page(viewport=dict(width=1400,height=1000),device_scale_factor=1);errors=[]
+        page.on('pageerror',lambda error:errors.append(str(error)))
+        # Some Chromium builds ask for an icon that the bundle does not have.
+        page.on('console',lambda message:errors.append(message.text) if message.type=='error'
+                and not message.location.get('url','').endswith('/favicon.ico') else None)
+        page.goto(url+'?backend='+request);return page,errors
+    results={}
+    for request in ('webgl2','auto'):
+        page,errors=open_page(request)
+        try:page.wait_for_function('window.hatchReady === true',timeout=30000)
+        except Exception:check(False,'The viewer did not start.',asset=request,observed=errors)
+        results[request]=page.evaluate("""clip=>{const review=window.hatchReview,lights=[];review.selectClip(clip);review.evaluate(.65);
+            review.scene.traverse(item=>{if(item.isLight)lights.push([item.type,item.color.getHex(),item.intensity,...item.position.toArray()]);});
+            const picture=review.snapshot(),{backend,requestedBackend,fallbackReason,capabilities,telemetry}=review;
+            return {backend,requestedBackend,fallbackReason,capabilities,telemetry,lights,picture,status:document.getElementById('status').textContent};}""",clip)
+        check(not errors and page.evaluate('window.hatchReady === true'),'The viewer reported errors.',asset=request,observed=errors);page.close()
+    classic,auto=results['webgl2'],results['auto']
+    check(classic['backend']=='webgl2' and classic['fallbackReason'] is None and classic['capabilities']['webgpu'] is None,
+          'WebGL 2 was not used exactly as asked.')
+    if auto['backend']=='webgl2':
+        check(auto['fallbackReason'] and auto['fallbackReason'] in auto['status'],'The fallback reason is not shown.')
+        check(auto['picture']==classic['picture'],'The fallback drew another picture.')
+    else:check(auto['backend']=='webgpu' and auto['fallbackReason'] is None,'The automatic choice is inconsistent.')
+    check(auto['lights']==classic['lights'] and len(auto['lights'])==2,'The lighting depends on the renderer.')
+    for request,result in results.items():
+        check(result['requestedBackend']==request and result['telemetry']['drawCalls']>0,'The viewer reports another request, or drew nothing.',asset=request)
+        with Image.open(io.BytesIO(base64.b64decode(result.pop('picture').partition(',')[2]))) as image:
+            check(image.convert('RGBA').getchannel('A').getextrema()[1]>0,'The picture is empty.',asset=request)
+    page,_=open_page('unknown-renderer');page.wait_for_function("document.getElementById('errors').textContent !== ''",timeout=30000)
+    check(page.evaluate('window.hatchReady !== true && !window.hatchReview') and 'unknown-renderer' not in page.locator('#errors').inner_text(),
+          'An unknown renderer was accepted, or repeated on the page.');page.close()
+    return {request:{key:result[key] for key in ('backend','fallbackReason','capabilities','telemetry')} for request,result in results.items()}
