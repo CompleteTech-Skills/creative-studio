@@ -50,6 +50,26 @@ python scripts/hatch.py calibrate --run-dir work/run --receipt work/body-measure
 
 The common multiplier is the median measured target/source ratio; measurements disagreeing by over 5% fail for inspection. Set relevant profile states to `scale_policy: "shared"` using `revise-profile`. Ratios require comparable source resolution and a consistent definition of body height. Neither silhouette area nor a numeric scale proves physical identity. A later extraction still checks all viewport bounds.
 
+## Onion skins and motion arcs
+
+`scripts/puppet2d_onionskin.py` renders inspection previews from a folder of numbered RGBA PNG or WebP frames. Each preview has the exact source dimensions. Earlier frames sit beneath the inspected frame with a blue tint, later frames with an amber tint, and every further step multiplies the ghost opacity by `--falloff`.
+
+```bash
+python scripts/puppet2d_onionskin.py --frames work/run/frames/jump --output work/jump-onion --before 2 --after 2 --motion-arc
+python scripts/puppet2d_onionskin.py --frames work/shot/frames --output work/hand-arc --frame 12 --points work/hand.json
+```
+
+`--motion-arc` draws the alpha-weighted center of mass of every frame. `--points` instead follows a tracked socket from `{"points": [[x, y], null, ...]}`, one entry per frame in top-left image pixels; `null` leaves a gap. `--frame` selects one preview by its file number and `--loop` wraps neighbours between the last and first frame. `onion-skin.json` records the options, source hashes, neighbours, measured points and `arc_step_px`, the distance from the previous frame's point, which helps locate spacing pops and timing hitches. The numbers do not decide whether a change is intended.
+
+The output must be a new folder. Missing frame numbers, mixed sizes, animated files and unreadable images are rejected. A fully opaque frame hides its ghosts and has no measurable silhouette, so render production shots with a transparent background when you need ghosts; a tracked `--points` arc still works on opaque shots.
+
+Two existing steps offer the same previews for every state, wrapping only states whose playback loops:
+
+- `inspect_frames.py --onion-skin` writes a new `<json-out name>-onion-skin` folder beside its report.
+- `hatch.py review-ui --onion-skin` adds a frame slider with the previews to each state in the review desk.
+
+Both are off by default. The previews stay outside reviewed artifacts, exports and packages, and never alter `spritesheet.webp`.
+
 ## Review desk and receipts
 
 `review-ui --destination NEW_DIRECTORY` exports an offline snapshot with canonical/reference roles, source strips, contact sheet, indexed frames and the actual exported playback consumer. Use previous/next, pause/play, state selection, timing display, reduced-motion still and checker/light/dark/green backgrounds. Images play at declared cell size; enlarged source links support detail inspection.

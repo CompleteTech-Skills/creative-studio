@@ -1552,7 +1552,7 @@ def main():
     for flag in ('job', 'token', 'source', 'receipt', 'destination', 'package-path', 'out'):
         p.add_argument('--' + flag)
     p.add_argument('--note', default='')
-    for flag in ('test-destination', 'fixture-mode', 'fixture', 'replace-inputs', 'apply', 'approve-mirror', 'accept-color-warning'):
+    for flag in ('test-destination', 'fixture-mode', 'fixture', 'replace-inputs', 'apply', 'approve-mirror', 'accept-color-warning', 'onion-skin'):
         p.add_argument('--' + flag, action='store_true')
     p.add_argument('--mode', choices=['repair', 'minimal-delivery'], default='repair')
     p.add_argument('--pet-name', default='')
@@ -1643,7 +1643,7 @@ def main():
                 elif args.command == 'review-template': result = review_template(root, data)
                 elif args.command == 'review-ui':
                     from review_ui import build_review
-                    result = build_review(root, data, args.destination)
+                    result = build_review(root, data, args.destination, onion_skin=args.onion_skin)
                 elif args.command == 'archive':
                     from portable_runs import archive_run
                     result = archive_run(root, data, args.destination)
