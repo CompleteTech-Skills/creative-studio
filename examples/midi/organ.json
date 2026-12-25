@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "kind": "synth-patch-spec",
+  "id": "organ",
+  "version": "1.0.0",
+  "conventions": {
+    "pitch": "equal-temperament-with-a4-at-pitch-69",
+    "velocity": "amplitude-is-(velocity/127)^(2*sensitivity)",
+    "envelope": "straight-attack-then-60-dB-falls-that-end-on-time",
+    "voice_level": "at-most-1-before-the-filter"
+  },
+  "engine": "additive",
+  "max_voices": 8,
+  "velocity_sensitivity": 0.5,
+  "a4_hz": 440,
+  "envelope": {"attack_s": 0.03, "decay_s": 0.1, "sustain_level": 0.9, "release_s": 0.2},
+  "filter": null,
+  "additive": {
+    "partials": [
+      {"ratio": 0.5, "level": 0.5},
+      {"ratio": 1, "level": 1},
+      {"ratio": 2, "level": 0.6},
+      {"ratio": 3, "level": 0.25},
+      {"ratio": 4, "level": 0.3}
+    ]
+  },
+  "two_op_fm": null,
+  "subtractive_svf": null,
+  "karplus_strong": null,
+  "drum_kit": null
+}

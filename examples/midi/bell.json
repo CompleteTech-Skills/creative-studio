@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "kind": "synth-patch-spec",
+  "id": "bell",
+  "version": "1.0.0",
+  "conventions": {
+    "pitch": "equal-temperament-with-a4-at-pitch-69",
+    "velocity": "amplitude-is-(velocity/127)^(2*sensitivity)",
+    "envelope": "straight-attack-then-60-dB-falls-that-end-on-time",
+    "voice_level": "at-most-1-before-the-filter"
+  },
+  "engine": "two_op_fm",
+  "max_voices": 8,
+  "velocity_sensitivity": 1,
+  "a4_hz": 440,
+  "envelope": {"attack_s": 0.002, "decay_s": 1.5, "sustain_level": 0, "release_s": 0.4},
+  "filter": null,
+  "additive": null,
+  "two_op_fm": {"modulator_ratio": 3.5, "modulation_index": 1.2},
+  "subtractive_svf": null,
+  "karplus_strong": null,
+  "drum_kit": null
+}

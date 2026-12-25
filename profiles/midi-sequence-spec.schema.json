@@ -1,0 +1,444 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch midi-sequence-spec v1",
+  "description": "Structural validation only; runtime checks order, overlaps, bars, keys, engines and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "midi-sequence-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "time_zero": "tick-0-is-second-0",
+        "tempo": "quarter-notes-per-minute-as-whole-microseconds-per-quarter",
+        "middle_c": 60,
+        "channels": "0-to-15",
+        "programs": "0-to-127",
+        "note_end": "first-tick-after-the-note"
+      }
+    },
+    "ppqn": {
+      "type": "integer",
+      "minimum": 48,
+      "maximum": 960,
+      "description": "Ticks in a quarter note."
+    },
+    "length_ticks": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 268435455,
+      "description": "Length of the piece, silence at the end included."
+    },
+    "tempo_events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "tick": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 268435455,
+            "description": "Ticks from the start of the sequence."
+          },
+          "bpm": {
+            "type": "number",
+            "minimum": 4,
+            "maximum": 1000,
+            "description": "Quarter notes per minute, whatever the time signature."
+          }
+        },
+        "required": [
+          "tick",
+          "bpm"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 50000,
+      "description": "Tempo changes in the order of tick, the first one at tick 0."
+    },
+    "time_signatures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "tick": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 268435455,
+            "description": "Ticks from the start of the sequence."
+          },
+          "numerator": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64,
+            "description": "Beats in a bar."
+          },
+          "denominator": {
+            "type": "integer",
+            "enum": [
+              1,
+              2,
+              4,
+              8,
+              16,
+              32
+            ],
+            "description": "The note that is one beat: 4 for a quarter, 8 for an eighth."
+          }
+        },
+        "required": [
+          "tick",
+          "numerator",
+          "denominator"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 50000,
+      "description": "Time signatures in the order of tick, the first one at tick 0. Each one starts a bar."
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "tick": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 268435455,
+            "description": "Ticks from the start of the sequence."
+          },
+          "tonic": {
+            "enum": [
+              "Cb",
+              "Gb",
+              "Db",
+              "Ab",
+              "Eb",
+              "Bb",
+              "F",
+              "C",
+              "G",
+              "D",
+              "A",
+              "E",
+              "B",
+              "F#",
+              "C#",
+              "G#",
+              "D#",
+              "A#"
+            ]
+          },
+          "scale": {
+            "enum": [
+              "major",
+              "minor",
+              "harmonic_minor",
+              "dorian",
+              "phrygian",
+              "lydian",
+              "mixolydian",
+              "major_pentatonic",
+              "minor_pentatonic"
+            ]
+          }
+        },
+        "required": [
+          "tick",
+          "tonic",
+          "scale"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 50000,
+      "description": "Keys in the order of tick. Empty when no key is known. A key forbids no note."
+    },
+    "tracks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Free text for a person, or null."
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "tick": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 268435455,
+                  "description": "Ticks from the start of the sequence."
+                },
+                "duration_ticks": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 268435455,
+                  "description": "Length of the note until it is released."
+                },
+                "channel": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15,
+                  "description": "As in the file, counted from 0. Channel 10 of a device, the drums, is 9."
+                },
+                "pitch": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 127,
+                  "description": "Middle C is 60, and each step is a semitone."
+                },
+                "velocity": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 127,
+                  "description": "How hard the note is struck. In MIDI, 0 would end a note."
+                }
+              },
+              "required": [
+                "tick",
+                "duration_ticks",
+                "channel",
+                "pitch",
+                "velocity"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 50000,
+            "description": "Notes in the order of tick, then channel, then pitch."
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "tick": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 268435455,
+                  "description": "Ticks from the start of the sequence."
+                },
+                "channel": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15,
+                  "description": "As in the file, counted from 0. Channel 10 of a device, the drums, is 9."
+                },
+                "controller": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 119,
+                  "description": "Controller number. 120 to 127 are commands and not controllers."
+                },
+                "value": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 127,
+                  "description": "The new value."
+                }
+              },
+              "required": [
+                "tick",
+                "channel",
+                "controller",
+                "value"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 50000,
+            "description": "Controller changes in the order of tick. They are kept, not applied."
+          },
+          "programs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "tick": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 268435455,
+                  "description": "Ticks from the start of the sequence."
+                },
+                "channel": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15,
+                  "description": "As in the file, counted from 0. Channel 10 of a device, the drums, is 9."
+                },
+                "program": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 127,
+                  "description": "As in the file, counted from 0. Program 1 of a printed list is 0."
+                }
+              },
+              "required": [
+                "tick",
+                "channel",
+                "program"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 50000,
+            "description": "Program changes in the order of tick. They are kept and choose no patch."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "notes",
+          "controls",
+          "programs"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 64
+    },
+    "beat_grid": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "file": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 8388608
+                }
+              },
+              "required": [
+                "path",
+                "sha256",
+                "bytes"
+              ],
+              "description": "The audio-beat-grid that this sequence follows."
+            },
+            "tick_0_s": {
+              "type": "number",
+              "minimum": -3600,
+              "maximum": 3600,
+              "description": "Where tick 0 lies in the time of the grid, in seconds."
+            }
+          },
+          "required": [
+            "file",
+            "tick_0_s"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The beats of a recording that the sequence follows, or null."
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 536870912
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "ppqn",
+    "length_ticks",
+    "tempo_events",
+    "time_signatures",
+    "keys",
+    "tracks",
+    "beat_grid"
+  ]
+}

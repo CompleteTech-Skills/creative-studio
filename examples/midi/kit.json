@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "kind": "synth-patch-spec",
+  "id": "kit",
+  "version": "1.0.0",
+  "conventions": {
+    "pitch": "equal-temperament-with-a4-at-pitch-69",
+    "velocity": "amplitude-is-(velocity/127)^(2*sensitivity)",
+    "envelope": "straight-attack-then-60-dB-falls-that-end-on-time",
+    "voice_level": "at-most-1-before-the-filter"
+  },
+  "engine": "drum_kit",
+  "max_voices": 16,
+  "velocity_sensitivity": 1,
+  "a4_hz": null,
+  "envelope": null,
+  "filter": null,
+  "additive": null,
+  "two_op_fm": null,
+  "subtractive_svf": null,
+  "karplus_strong": null,
+  "drum_kit": {
+    "drums": [
+      {
+        "pitch": 36,
+        "sound": "kick",
+        "tone": {"start_hz": 160, "end_hz": 48, "sweep_s": 0.12},
+        "decay_s": 0.45,
+        "gain_db": 0
+      },
+      {
+        "pitch": 38,
+        "sound": "snare",
+        "tone": {"start_hz": 240, "end_hz": 180, "sweep_s": 0.05},
+        "decay_s": 0.25,
+        "gain_db": -4
+      },
+      {"pitch": 42, "sound": "hihat", "tone": null, "decay_s": 0.08, "gain_db": -12}
+    ]
+  }
+}

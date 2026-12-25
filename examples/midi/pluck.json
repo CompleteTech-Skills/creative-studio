@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "kind": "synth-patch-spec",
+  "id": "pluck",
+  "version": "1.0.0",
+  "conventions": {
+    "pitch": "equal-temperament-with-a4-at-pitch-69",
+    "velocity": "amplitude-is-(velocity/127)^(2*sensitivity)",
+    "envelope": "straight-attack-then-60-dB-falls-that-end-on-time",
+    "voice_level": "at-most-1-before-the-filter"
+  },
+  "engine": "karplus_strong",
+  "max_voices": 12,
+  "velocity_sensitivity": 1,
+  "a4_hz": 440,
+  "envelope": {"attack_s": 0.001, "decay_s": 0.001, "sustain_level": 1, "release_s": 0.15},
+  "filter": null,
+  "additive": null,
+  "two_op_fm": null,
+  "subtractive_svf": null,
+  "karplus_strong": {"ring_s": 2.5, "brightness": 0.4},
+  "drum_kit": null
+}
