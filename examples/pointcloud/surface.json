@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "kind": "pointcloud-recon-spec",
+  "id": "bracket-scan-surface",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-x-right-y-up-z-forward",
+    "grid": "samples-along-the-longest-side-with-two-empty-cells-at-each-end",
+    "field": "negative-inside",
+    "kernel": "(1-(distance/smoothing_radius_m)^2)^4",
+    "triangles": "counterclockwise-from-outside",
+    "colors": "linear"
+  },
+  "grid_resolution": 64,
+  "smoothing_radius_m": 0.004,
+  "screening_weight": 10,
+  "interpolate_colors": true,
+  "require_manifold": true
+}

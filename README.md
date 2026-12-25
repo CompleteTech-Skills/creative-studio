@@ -163,6 +163,10 @@ python scripts/validate_atlas.py assets/pet/spritesheet.webp
 
 That check does not recreate generation provenance or prove current app integration. New runs use the review and packaging gates described in [the workflow](references/workflow.md).
 
+## Point-cloud contracts
+
+The [point-cloud contracts](references/pointcloud-contracts.md) define records for cleaning a 3D scan, laying one scan over another and building a surface through the points. `python scripts/pointcloud.py validate --file FILE` checks one. No cloud is processed yet.
+
 ## Optional image analysis
 
 [Resumable decomposition analysis](references/decomposition-analysis.md) can run a local OpenCV human face/eye detector or validate externally supplied proposals. It preserves original pixels and pending review. The local detector produces coarse photographic regions, not complete semantic character segmentation; the existing offline manual route remains available.

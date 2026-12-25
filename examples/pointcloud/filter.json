@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "kind": "pointcloud-filter-spec",
+  "id": "bracket-scan-filter",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-x-right-y-up-z-forward",
+    "order": "voxels-then-outliers-then-normals",
+    "voxels": "centered-on-whole-multiples-of-voxel_size_m-one-mean-point-each",
+    "outliers": "mean-distance-to-the-sor_k-nearest-other-points-above-mean-plus-ratio-times-population-std",
+    "normals": "length-1-out-of-the-solid-or-toward-the-side-that-was-scanned",
+    "colors": "linear"
+  },
+  "max_points": 200000,
+  "voxel_size_m": 0.002,
+  "outlier_removal": {
+    "sor_k": 16,
+    "sor_std_ratio": 1,
+    "sor_passes": 2
+  },
+  "normals": {
+    "normal_k": 16,
+    "normal_radius_m": 0.005
+  }
+}

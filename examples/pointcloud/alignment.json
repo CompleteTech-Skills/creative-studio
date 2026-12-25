@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "kind": "pointcloud-icp-spec",
+  "id": "bracket-scan-alignment",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-x-right-y-up-z-forward",
+    "transform": "source-to-target-4x4-rows-for-column-vectors",
+    "pairs": "each-source-point-with-its-nearest-target-point",
+    "trim": "keep-the-closest-trim_quantile-of-the-pairs",
+    "iteration": "pair-trim-solve-move-then-rmse-of-the-same-pairs"
+  },
+  "registration_mode": "point_to_plane",
+  "initial_alignment": "none",
+  "max_iterations": 50,
+  "trim_quantile": 0.9,
+  "rmse_epsilon_m": 1e-07
+}
