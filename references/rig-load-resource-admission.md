@@ -55,6 +55,17 @@ reserve, encoded bundle snapshots, ZIP directory/entry overhead, four times expa
 bundle bytes, 64 times retained JSON bytes, and four times decoded RGBA texture
 bytes. PNG IHDR and JPEG SOF dimension-only probes follow the [PNG specification](https://www.w3.org/TR/png/#11IHDR) and [ITU-T T.81 frame header](https://www.w3.org/Graphics/JPEG/itu-t81.pdf). They do not instantiate image decoders or decompress ancillary text, and do not certify raster integrity. Repeated image records share one immutable encoded byte copy per native data key; locked-index header length must match its descriptor before any array/list allocation.
 
+Every axis of a geometry or skin array is limited to 2,000,000 elements. An embedded
+image is one byte vector, so that limit does not apply to it: its length is an encoded
+file size, bounded by `archive_bytes` (expanded bundle) and `memory_bytes` (the charges
+above). Only a one-dimensional `uint8` array that an image record names is exempt. With
+the default 2 GiB the charges admit one incompressible image of about 429 MB when little
+else is loaded; import is stricter, at 256 MiB for the whole source file. Shared image
+bytes are read and probed once, while every record is charged its decoded pixels. An
+error over a budget gives the limit and the observed value. It names the largest bundle
+member, where `image3.npy` is the model's image 3 counted from 0, or the image itself
+with its source name.
+
 All geometry, attributes, morphs, skins, clips and retained review JSON share
 one budget; per-file admission cannot waive the aggregate. Header-derived RGBA capacity counts even when the encoded PNG is tiny. JSON and NPY input sizes are
 bounded before materializing their payloads. Source/dependency bytes also have a
