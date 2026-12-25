@@ -1,0 +1,16 @@
+# Raft: a closed box, 2 m wide (x), 0.5 m high (y) and 3 m long (z), with its middle at the origin. Meters.
+o raft
+v -1 -0.25 -1.5
+v 1 -0.25 -1.5
+v 1 0.25 -1.5
+v -1 0.25 -1.5
+v -1 -0.25 1.5
+v 1 -0.25 1.5
+v 1 0.25 1.5
+v -1 0.25 1.5
+f 1 4 3 2
+f 5 6 7 8
+f 1 2 6 5
+f 4 8 7 3
+f 1 5 8 4
+f 2 3 7 6

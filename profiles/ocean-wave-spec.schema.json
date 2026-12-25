@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch ocean-wave-spec v1",
+  "description": "Structural validation only; runtime checks wavelengths, loops, buoyancy, inertia and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "ocean-wave-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "unit": "meter",
+        "axes": "right-handed-y-up-z-forward",
+        "gravity": "acceleration-along-plus-y-so-down-is-negative",
+        "azimuth": "about-plus-y-from-plus-z-toward-plus-x-where-wind-and-waves-go",
+        "height": "amplitude*cos(k.x-omega*t+phase)",
+        "dispersion": "deep-water-omega^2=g*k-in-whole-cycles-per-loop",
+        "wind": "10-meters-above-the-water",
+        "level": "y=0-is-calm-water",
+        "time_zero": "start-of-the-loop"
+      }
+    },
+    "solver": {
+      "enum": [
+        "gerstner_trochoid",
+        "phillips_fft",
+        "jonswap_fft"
+      ],
+      "description": "How the waves are chosen and what sets their height."
+    },
+    "grid_resolution": {
+      "type": "integer",
+      "minimum": 8,
+      "maximum": 256,
+      "description": "Samples along each side of the square tile."
+    },
+    "domain_extent_m": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 10000,
+      "description": "Side of the tile, which repeats along X and Z."
+    },
+    "loop_period_s": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 3600,
+      "description": "The surface repeats exactly after this many seconds."
+    },
+    "gravity_m_s2": {
+      "type": "number",
+      "minimum": -50,
+      "maximum": -0.1,
+      "description": "Acceleration along +Y in meters per second squared. -9.80665 on Earth."
+    },
+    "wind_speed_m_s": {
+      "type": "number",
+      "minimum": 0.5,
+      "maximum": 50,
+      "description": "Speed 10 m above the water. It sets the length of the waves."
+    },
+    "wind_azimuth_rad": {
+      "type": "number",
+      "minimum": -6.283185307179586,
+      "maximum": 6.283185307179586,
+      "description": "Where wind and waves go: 0 is +Z, pi/2 is +X."
+    },
+    "directional_spread_rad": {
+      "type": "number",
+      "minimum": 0.2,
+      "maximum": 1.4,
+      "description": "Standard deviation of the directions of the waves around the wind."
+    },
+    "min_wavelength_m": {
+      "type": "number",
+      "minimum": 0.05,
+      "maximum": 1000,
+      "description": "Shorter waves are left out of the surface."
+    },
+    "fetch_m": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 5000000,
+          "description": "Length of open water that the wind has blown over. Only for jonswap_fft, otherwise null."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "peak_enhancement": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 7,
+          "description": "The factor gamma of the peak, 3.3 on average. Only for jonswap_fft, otherwise null."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "choppiness": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Share of the sideways motion of real water. 1 is a real wave, 0 only moves up and down. Only for phillips_fft and jonswap_fft, otherwise null."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "wave_count": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "description": "Number of waves. Only for gerstner_trochoid, otherwise null."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "steepness": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.95,
+          "description": "Sum of wavenumber times amplitude over all waves. 0 is calm water, and crests would fold from 1 on. Only for gerstner_trochoid, otherwise null."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "The only source of randomness. It sets the phases."
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435456
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "solver",
+    "grid_resolution",
+    "domain_extent_m",
+    "loop_period_s",
+    "gravity_m_s2",
+    "wind_speed_m_s",
+    "wind_azimuth_rad",
+    "directional_spread_rad",
+    "min_wavelength_m",
+    "fetch_m",
+    "peak_enhancement",
+    "choppiness",
+    "wave_count",
+    "steepness",
+    "seed"
+  ]
+}

@@ -1,0 +1,255 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch buoyancy-body-spec v1",
+  "description": "Structural validation only; runtime checks wavelengths, loops, buoyancy, inertia and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "buoyancy-body-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "unit": "meter",
+        "axes": "right-handed-y-up-z-forward",
+        "gravity": "acceleration-along-plus-y-so-down-is-negative",
+        "hull": "bow-plus-z-and-port-plus-x-in-the-coordinates-of-its-file",
+        "buoyancy": "-density*gravity*submerged_volume-along-plus-y-at-the-center-of-buoyancy",
+        "torque": "(center_of_buoyancy-center_of_mass)-cross-force",
+        "inertia": "about-the-center-of-mass",
+        "drag": "against-the-motion-relative-to-the-water"
+      }
+    },
+    "hull": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 268435456
+            }
+          },
+          "required": [
+            "path",
+            "sha256",
+            "bytes"
+          ],
+          "description": "A .glb or .obj file with the closed outer surface of the hull, in meters."
+        },
+        "min_corner_m": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1000,
+            "maximum": 1000
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Smallest x, y and z of the mesh."
+        },
+        "max_corner_m": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1000,
+            "maximum": 1000
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Greatest x, y and z of the mesh."
+        }
+      },
+      "required": [
+        "file",
+        "min_corner_m",
+        "max_corner_m"
+      ]
+    },
+    "fluid_density_kg_m3": {
+      "type": "number",
+      "minimum": 50,
+      "maximum": 20000,
+      "description": "Seawater has about 1025, fresh water 1000."
+    },
+    "gravity_m_s2": {
+      "type": "number",
+      "minimum": -50,
+      "maximum": -0.1,
+      "description": "Acceleration along +Y in meters per second squared. -9.80665 on Earth."
+    },
+    "mass_kg": {
+      "type": "number",
+      "minimum": 0.0001,
+      "maximum": 1000000000.0,
+      "description": "Everything that floats, cargo and trapped air included."
+    },
+    "center_of_mass_m": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": -1000,
+        "maximum": 1000
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "x, y and z in the coordinates of the mesh, not from its middle."
+    },
+    "inertia_kg_m2": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1000000000000000.0,
+              "maximum": 1000000000000000.0
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "One row."
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Inertia tensor about the center of mass, along the axes of the mesh. Null for a hull that is filled evenly."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "linear_drag_area_m2": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1000000.0
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "Drag coefficient times area for motion along x, y and z of the hull, all of it under water."
+    },
+    "angular_drag_m5": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1000000000000.0
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "The same for turning about x, y and z of the hull."
+    },
+    "linear_damping_per_s": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 100
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "Resistance in proportion to the speed along x, y and z of the hull, per mass. It lets a body come to rest."
+    },
+    "angular_damping_per_s": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 100
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "The same for turning about x, y and z of the hull, per inertia."
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435456
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "hull",
+    "fluid_density_kg_m3",
+    "gravity_m_s2",
+    "mass_kg",
+    "center_of_mass_m",
+    "inertia_kg_m2",
+    "linear_drag_area_m2",
+    "angular_drag_m5",
+    "linear_damping_per_s",
+    "angular_damping_per_s"
+  ]
+}
