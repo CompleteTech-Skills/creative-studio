@@ -128,6 +128,23 @@ Before a correction writes history or a revision, it validates every declared IK
 
 The viewer downloads a correction bound to the current revision. A later edit makes that correction stale. `bone-edit --bone ID --file fields.json --author NAME --reason TEXT` creates the same bound operation from CLI fields. Use `weights-inspect --mesh ID --vertex N`; JSON weight edits can assign normalized weights, smooth, copy, explicitly mirror reviewed vertex pairs, lock or unlock vertices. Mirroring never silently invents symmetry.
 
+### Split and mirror morph targets
+
+Model a two-sided shape once and derive its sides, or model one side and derive the other:
+
+```bash
+python scripts/rig.py split-morph --run-dir output/character --mesh head --morph mouthSmile --falloff-m 0.01
+python scripts/rig.py mirror-morph --run-dir output/character --mesh head --morph browDownLeft
+```
+
+`split-morph` adds `mouthSmileLeft` and `mouthSmileRight`; `--left` and `--right` choose other names. A smoothstep blends the halves across `--falloff-m` (0.01 by default) on each side of `X = 0`, and each vertex on the plane goes half to each side. Stored deltas satisfy `Left + Right == Original` exactly, for normals and tangents too. The original target stays, so do not drive it together with its halves. A target that moves only one side is refused.
+
+`mirror-morph` reflects a target across `X = 0` and negates its X deltas. It finds the new name by swapping a trailing `Left`/`Right`, `_L`/`_R` or similar; `--to` names it directly. Vertices pair when one lies within `--tolerance-m` (at most and by default `1e-4`) of the other's mirrored position. Vertices that share a position, as at texture seams and closed lips, pair by the surface around them. The command refuses a moving vertex without a partner, and coincident vertices that move apart when nothing tells them apart. It never matches one mesh to another, so separate left and right eye meshes need their own shapes.
+
+Both commands report `unmatched_vertices`: the count and the first 20 indices without a mirrored partner. `--replace` updates existing targets. Left is the side of the skeleton's `.left` joints. Without paired `.left`/`.right` joint roles it is `-X`, as in the coordinate contract above. `--left-side negative-x|positive-x` overrides both, and the report states which side was used and why.
+
+The commands write a `morph` correction with the action `split` or `mirror`, so the usual rules apply: the run needs a skeleton, the correction is stored, and a new target invalidates that mesh's weight-animation clips. `split_morph`, `mirror_morph` and `split_deltas` in `scripts/rig_morph_mirror.py` do the same on a `Mesh` in memory.
+
 ## Pose, IK, face and objects
 
 FK evaluates parent-to-child TRS without mutating the rest pose. Analytical two-bone IK uses a pole target; FABRIK handles longer chains. Both measure the actual evaluated endpoint, handle unreachable targets and obey bounded iterations. Constraints include hinges, swing/twist, ball limits, locked rotation axes, translation limits, aiming and transform copying, with dependency-cycle rejection.
