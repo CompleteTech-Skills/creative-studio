@@ -1,0 +1,501 @@
+"""Hardened SVG layers and their transparent PNGs. Every fixture is a synthetic document."""
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PIL import Image, ImageChops
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import vector_svg
+from rig_errors import RigError
+from vector_svg import Group, Paint, Shape, load_svg, omitted, parse_svg, rasterize
+
+XMLNS = 'xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"'
+INKSCAPE = 'xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"'
+CHARACTER = f'''<?xml version="1.0" encoding="UTF-8"?>
+<svg {XMLNS} {INKSCAPE} width="40" height="40" viewBox="0 0 40 40">
+  <title>Synthetic fixture</title>
+  <metadata><x:note xmlns:x="urn:example" resource="http://example.invalid/">ignored</x:note></metadata>
+  <style>.ink {{ fill: #102030 }}</style>
+  <g id="torso" inkscape:label="Torso"><rect x="10" y="20" width="20" height="15" fill="#c04020"/></g>
+  <g id="head" transform="translate(20 12)"><circle r="8" fill="#ffcc99"/>
+    <g id="eyes"><rect class="ink" x="-4" y="-2" width="2" height="2"/><rect class="ink" x="2" y="-2" width="2" height="2"/></g></g>
+  <g id="hat" style="display:none"><polygon points="12,6 28,6 20,0" fill="blue"/></g>
+  <path d="M0 38h40v2H0z" fill="green"/>
+</svg>'''
+
+
+def svg(body, attributes='width="20" height="20"'):
+    return f'<svg {XMLNS} {attributes}>{body}</svg>'.encode()
+
+
+def draw(body, attributes='width="20" height="20"', **options):
+    return rasterize(parse_svg(svg(body, attributes)), **options)
+
+
+class VectorSvgTests(unittest.TestCase):
+    def refuses(self, code, action, *args, **options):
+        with self.assertRaises(RigError) as caught:
+            action(*args, **options)
+        self.assertEqual(caught.exception.report['code'], code, caught.exception)
+        return caught.exception
+
+    def same(self, first, second):
+        self.assertEqual(first.size, second.size)
+        self.assertIsNone(ImageChops.difference(first, second).getbbox(alpha_only=False))
+
+    # ---- layers
+
+    def test_layers_keep_their_ids_order_labels_and_visibility(self):
+        document = parse_svg(CHARACTER.encode())
+        self.assertEqual([(layer.id, layer.svg_id, layer.label, layer.tag, layer.visible) for layer in document.layers],
+                         [('torso', 'torso', 'Torso', 'g', True), ('head', 'head', None, 'g', True),
+                          ('hat', 'hat', None, 'g', False), ('layer-4', None, None, 'path', True)])
+        self.assertEqual((document.width, document.height, document.view_box), (40, 40, (0, 0, 40, 40)))
+        self.assertEqual(document.unsupported, ())
+        self.assertEqual(document.sha256, hashlib.sha256(CHARACTER.encode()).hexdigest())
+        head = document.layers[1].node
+        self.assertEqual(head.matrix, (1, 0, 0, 1, 20, 12))
+        self.assertIsInstance(head.children[1], Group)
+        self.assertEqual(head.children[1].svg_id, 'eyes')
+        self.assertIsInstance(head.children[0], Shape)
+
+    def test_separate_layers_share_the_canvas_and_stack_to_the_composite(self):
+        document = parse_svg(CHARACTER.encode())
+        for options in ({}, {'dpi': 240}, {'width': 97}):
+            with self.subTest(options=options):
+                whole = rasterize(document, **options)
+                stacked = Image.new('RGBA', whole.size)
+                for name in ('torso', 'head', 'layer-4'):
+                    layer = rasterize(document, name, **options)
+                    self.assertEqual(layer.size, whole.size)
+                    stacked.alpha_composite(layer)
+                self.same(stacked, whole)
+        self.assertEqual(rasterize(document, 'torso').getbbox(), (10, 20, 30, 35))
+        self.assertEqual(rasterize(document, 'torso', dpi=192).getbbox(), (20, 40, 60, 70))
+        self.assertEqual(rasterize(document, 'head').getbbox(), (12, 4, 28, 20))
+        self.assertEqual(rasterize(document, 'head').getpixel((17, 11)), (0x10, 0x20, 0x30, 255))
+
+    def test_hidden_layers_are_left_out_unless_named(self):
+        document = parse_svg(CHARACTER.encode())
+        self.assertEqual(rasterize(document).getpixel((20, 3)), (0, 0, 0, 0))
+        self.assertEqual(rasterize(document, 'hat').getpixel((20, 3)), (0, 0, 255, 255))
+        nested = draw('<g id="a"><rect width="9" height="9" display="none"/>'
+                      '<g visibility="hidden"><rect width="5" height="5"/><rect x="9" width="5" height="5" visibility="visible"/></g></g>')
+        self.assertEqual(nested.getbbox(), (9, 0, 14, 5))
+
+    def test_named_layers_paint_in_document_order(self):
+        body = '<g id="a"><rect width="9" height="9" fill="red"/></g><g id="b"><rect width="9" height="9" fill="blue"/></g>'
+        image = draw(body, layer_ids=['b', 'a'])
+        self.assertEqual(image.getpixel((4, 4)), (0, 0, 255, 255))
+
+    def test_layer_names_are_unique(self):
+        self.refuses('SVG_LAYER_ID', parse_svg, svg('<g id="a"/><g id="a"/>'))
+        document = parse_svg(svg('<path/><g id="layer-1"/><g id=""/>'))
+        self.assertEqual([layer.id for layer in document.layers], ['layer-1_', 'layer-1', 'layer-3'])
+        self.refuses('SVG_LAYER_ID', rasterize, document, 'missing')
+        self.refuses('SVG_LAYER_ID', rasterize, document, [])
+
+    def test_empty_artwork_is_a_transparent_canvas(self):
+        self.assertIsNone(draw('<defs><rect width="9" height="9"/></defs><title>x</title>').getbbox())
+
+    # ---- hostile input
+
+    def test_doctypes_and_entities_are_refused_in_every_encoding(self):
+        root = f'<svg {XMLNS} width="1" height="1">%s</svg>'
+        payloads = ('<!DOCTYPE svg>', '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://example.invalid/svg11.dtd">',
+                    '<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/passwd">]>', '<!DOCTYPE svg [<!ENTITY a "aaaa">]>')
+        for encoding in ('utf-8', 'utf-16'):
+            header = f'<?xml version="1.0" encoding="{encoding}"?>'
+            self.assertEqual(parse_svg((header + root % '').encode(encoding)).width, 1)
+            for payload in payloads:
+                with self.subTest(encoding=encoding, payload=payload):
+                    self.refuses('SVG_DOCTYPE', parse_svg, (header + payload + root % '&x;').encode(encoding))
+        self.refuses('SVG_XML', parse_svg, (root % '&x;').encode())
+
+    def test_scripts_are_refused_wherever_they_hide(self):
+        for body in ('<script>alert(1)</script>', '<defs><script/></defs>', '<SCRIPT/>',
+                     '<metadata><h:script xmlns:h="http://www.w3.org/1999/xhtml"/></metadata>',
+                     '<foreignObject/>', '<g><foreignObject><p/></foreignObject></g>', '<rect onclick="x()"/>',
+                     '<g ONLOAD="x()"/>', '<rect><set attributeName="href" to="#a"/></rect>',
+                     '<rect><animate attributeName="xlink:href" values="#a"/></rect>',
+                     '<rect><set attributeName="onclick" to="x()"/></rect>'):
+            with self.subTest(body=body):
+                self.refuses('SVG_SCRIPT', parse_svg, svg(body))
+
+    def test_references_may_not_leave_the_document(self):
+        for body in ('<image href="http://example.invalid/a.png"/>', '<image xlink:href="file:///etc/passwd"/>',
+                     '<image xlink:href="data:image/png;base64,AAAA"/>', '<use href="other.svg#a"/>',
+                     '<a href="javascript:alert(1)"><rect/></a>', '<defs><use xlink:href="//example.invalid/#a"/></defs>',
+                     '<rect fill="url(http://example.invalid/#a)"/>', '<rect style="mask: URL( \'x.svg#a\' )"/>',
+                     '<rect style="fill:url(/* */x.svg#a)"/>', '<style>.a{fill:url("http://example.invalid/")}</style>',
+                     '<style>@import "x.css";</style>', '<h:style xmlns:h="http://www.w3.org/1999/xhtml">@import "x.css";</h:style>',
+                     '<g xml:base="http://example.invalid/"/>', '<h:iframe xmlns:h="http://www.w3.org/1999/xhtml" src="x"/>'):
+            with self.subTest(body=body):
+                self.refuses('SVG_EXTERNAL_REFERENCE', parse_svg, svg(body))
+        self.refuses('SVG_EXTERNAL_REFERENCE', parse_svg, b'<?xml-stylesheet href="x.css"?>' + svg(''))
+        for body in (r'<rect style="fill:u\72l(x)"/>', r'<rect fill="u\72l(x)"/>', r'<style>.a{fill:\75rl(x)}</style>'):
+            with self.subTest(body=body):
+                self.refuses('SVG_STYLE', parse_svg, svg(body))
+        self.assertEqual(len(parse_svg(svg('<a href="#b"><rect/></a><rect fill="url(#g)"/>')).layers), 2)
+
+    def test_errors_give_the_line_and_never_the_value(self):
+        error = self.refuses('SVG_EXTERNAL_REFERENCE', parse_svg, svg('\n<image href="file:///private/secret.png"/>'))
+        self.assertIn('(line 2)', str(error))
+        self.assertNotIn('secret', json.dumps(error.report))
+        self.assertEqual(error.report['stage'], 'vector-svg')
+
+    def test_malformed_documents_are_refused(self):
+        for data in (b'', b'<svg', b'\x1f\x8b\x08', svg('<g>'), b'<?xml version="1.0" encoding="nope"?><svg/>'):
+            with self.subTest(data=data):
+                self.refuses('SVG_XML', parse_svg, data)
+        for data in (b'<svg width="1" height="1"/>', b'<html xmlns="http://www.w3.org/1999/xhtml"/>'):
+            with self.subTest(data=data):
+                self.refuses('SVG_ROOT', parse_svg, data)
+        with self.assertRaises(TypeError):
+            parse_svg('<svg/>')
+
+    def test_invalid_values_are_refused(self):
+        cases = {
+            'SVG_PATH': ('<path d="10 10"/>', '<path d="L1 1"/>', '<path d="M1"/>', '<path d="M0 0L1 1 2"/>',
+                         '<path d="M0 0a1 1 0 2 0 1 1"/>', '<path d="M0 0zz1"/>', '<path d="M0 0 X"/>'),
+            'SVG_NUMBER': ('<path d="M0 1e999"/>', '<path d="M2000000 0"/>', '<polygon points="a"/>', '<g opacity="x"/>'),
+            'SVG_TRANSFORM': ('<g transform="rotate()"/>', '<g transform="spin(4)"/>', '<g transform="matrix(1 2 3)"/>',
+                              '<g transform="translate(1),"/>', '<g transform="scale(1000000)scale(1000000)scale(10)"/>',
+                              '<g transform-origin="left left"/>', '<g transform-origin=","/>',
+                              '<g transform-origin="1 1" style="transform-box:fill-box"/>'),
+            'SVG_LENGTH': ('<rect width="1em" height="1"/>', '<circle r="x"/>'),
+            'SVG_GEOMETRY': ('<rect width="-1" height="1"/>', '<circle r="-1"/>', '<polygon points="1 2 3"/>'),
+            'SVG_COLOR': ('<rect fill="nope"/>', '<rect fill="#12345"/>', '<rect fill="rgb(1,2)"/>', '<rect fill="var(--x)"/>'),
+            'SVG_STYLE': ('<rect style="fill"/>', '<rect style="fill:red!important"/>', '<g style="transform:none"/>',
+                          '<style>g rect{fill:red}</style>', '<style>.a{fill:red</style>', '<style>@media print{}</style>',
+                          '<style>/* open</style>', '<rect stroke="red" stroke-linecap="odd"/>', '<rect fill-rule="odd"/>'),
+        }
+        for code, bodies in cases.items():
+            for body in bodies:
+                with self.subTest(body=body):
+                    self.refuses(code, parse_svg, svg(body))
+        for attributes in ('', 'width="5"', 'viewBox="0 0 0 9"', 'viewBox="0 0 9"', 'width="0" height="5"',
+                           'viewBox="0 0 9 9" preserveAspectRatio="middle"'):
+            with self.subTest(attributes=attributes):
+                self.refuses('SVG_CANVAS', parse_svg, svg('', attributes))
+
+    def test_size_limits_and_work_budgets_stop_hostile_files(self):
+        self.refuses('SVG_LIMIT', parse_svg, svg('<g>' * 64 + '</g>' * 64))
+        self.refuses('SVG_LIMIT', parse_svg, f'<a:svg xmlns:a="{"x" * 2000}"/>'.encode())
+        lines = svg('<path d="M0 0' + 'L20 20L0 0' * 20 + '" stroke="red"/>')
+        fades = svg('<g opacity=".5">' * 6 + '<path/><path/>' + '</g><path/>' * 6)
+        for limit, value, data in (('file_bytes', 10, svg('')), ('elements', 1, svg('<g/>')), ('segments', 9, lines),
+                                   ('edges', 60, lines), ('shape_edges', 20, lines), ('crossings', 99, lines),
+                                   ('painted_pixels', 500, lines), ('buffer_pixels', 2400, fades), ('pixels', 399, lines),
+                                   ('pixels_per_side', 19, lines)):
+            with self.subTest(limit=limit), patch.dict(vector_svg.LIMITS, {limit: value}):
+                self.refuses('SVG_LIMIT', lambda: rasterize(parse_svg(data)))
+        for data in (lines, fades):
+            rasterize(parse_svg(data))
+        # Only nested groups add up. The next group reuses the space of the last one.
+        with patch.dict(vector_svg.LIMITS, buffer_pixels=800):
+            draw('<g opacity=".5"><path/><path/></g>' * 5)
+
+    def test_long_values_are_refused_in_linear_time(self):
+        # Each of these took minutes with a pattern that can match the same text in two ways.
+        size = 300_000
+        self.refuses('SVG_PATH', parse_svg, svg('<path d="M0 0' + ' ' * size + '!"/>'))
+        self.refuses('SVG_LENGTH', parse_svg, svg('<rect width="' + '9' * size + '!"/>'))
+        self.refuses('SVG_STYLE', parse_svg, svg('<style>' + '/*' * size + '</style>'))
+
+    # ---- drawing
+
+    def test_unsupported_artwork_is_refused_or_listed(self):
+        cases = {'gradient': '<linearGradient id="p"/><rect id="x" fill="url(#p)" width="9" height="9"/>',
+                 'pattern': '<defs><pattern id="p"/></defs><rect id="x" stroke="url(#p)" width="9" height="9"/>',
+                 'text': '<text id="x">a</text>', 'image': '<image id="x" href="#a"/>', 'use': '<use id="x" href="#a"/>',
+                 'switch': '<switch id="x"><rect/></switch>', 'nested-svg': '<svg id="x"/>',
+                 'clip-path': '<g id="x" clip-path="url(#c)"/>', 'mask': '<g id="x" style="mask:url(#c)"/>',
+                 'filter': '<rect id="x" filter="blur(2px)"/>', 'blend-mode': '<g id="x" style="mix-blend-mode:multiply"/>',
+                 'marker': '<path id="x" style="marker:url(#m)"/>', 'conditional': '<g id="x" systemLanguage="en"/>',
+                 'dash-pattern': '<path id="x" stroke="red" stroke-dasharray="4 0"/>',
+                 'paint-order': '<path id="x" stroke="red" paint-order="stroke"/>',
+                 'vector-effect': '<path id="x" stroke="red" vector-effect="non-scaling-stroke"/>'}
+        self.assertEqual({*cases, 'root-transform'}, set(vector_svg.UNSUPPORTED_FEATURES))
+        for feature, body in cases.items():
+            with self.subTest(feature=feature):
+                document = parse_svg(svg('<g id="ok"><rect width="5" height="5"/></g>' + body))
+                self.assertEqual([(item.feature, item.layer, item.svg_id) for item in document.unsupported],
+                                 [(feature, 'x', 'x')])
+                self.assertIn(feature, str(self.refuses('SVG_UNSUPPORTED', rasterize, document)))
+                self.assertEqual(rasterize(document, 'ok').getbbox(), (0, 0, 5, 5))
+                self.assertEqual(rasterize(document, allow_unsupported=True).getpixel((2, 2)), (0, 0, 0, 255))
+        rooted = parse_svg(svg('<g id="ok"/>', 'width="9" height="9" transform="scale(2)"'))
+        self.assertEqual([item.feature for item in omitted(rooted, 'ok')], ['root-transform'])
+        # What is never drawn, or has no effect, is no obstacle.
+        self.assertEqual(parse_svg(svg('<text display="none"/><rect stroke-dasharray="4"/><g><text style="display:none"/></g>'
+                                       '<path stroke="red" stroke-dasharray="0 0" marker-end="none"/>'
+                                       '<defs><linearGradient id="a"/><text/></defs>')).unsupported[1:], ())
+
+    def test_basic_shapes_and_their_paths_agree(self):
+        pairs = {
+            '<rect x="2" y="3" width="10.5" height="9.25"/>': '<path d="M2 3h10.5v9.25H2z"/>',
+            '<rect x="2" y="3" width="14" height="12" rx="4"/>':
+                '<path d="M6 3h6a4 4 0 0 1 4 4v4a4 4 0 01-4 4H6a4 4 0 0 1-4-4V7a4 4 0 0 1 4-4z"/>',
+            '<circle cx="10" cy="9" r="7"/>': '<path d="M3 9a7 7 0 1 0 14 0a7 7 0 1 0-14 0"/>',
+            '<ellipse cx="10" cy="9" rx="7" ry="4"/>': '<path d="M3 9A7 4 0 0 0 17 9 7 4 0 0 0 3 9"/>',
+            '<polygon points="1,1 15,2 8,17"/>': '<path d="M1 1 15 2 8 17Z"/>',
+            '<polyline points="1 1 15 2 8 17"/>': '<path d="m1 1 14 1-7 15"/>',
+            '<line x1="2" y1="2" x2="15" y2="9" stroke="red"/>': '<path d="M2 2L15 9" stroke="red"/>',
+            '<path d="M1 9Q5 1 10 9T19 9"/>': '<path d="M1 9q4-8 9 0q5 8 9 0"/>',
+            '<path d="M1 9C1 1 9 1 10 9S18 17 19 9"/>': '<path d="M1 9c0-8 8-8 9 0c1 8 8 8 9 0"/>',
+            '<path d="M1 9S9 1 10 9"/>': '<path d="M1 9C1 9 9 1 10 9"/>',
+            '<path d="M1 1.5.5 9 9 9"/>': '<path d="M1,1.5L.5,9L9,9"/>',
+            '<path d="M1 1h5v5zl9 9h-5"/>': '<path d="M1 1h5v5zM1 1l9 9h-5"/>',
+        }
+        for shape, path in pairs.items():
+            with self.subTest(shape=shape):
+                first, second = draw(shape), draw(path)
+                self.assertGreater(sum(first.getchannel('A').histogram()[1:]), 10)
+                # An arc may be split at other places, so allow the last rounding step.
+                self.assertLessEqual(max(high for _, high in ImageChops.difference(first, second).getextrema()), 1)
+
+    def test_arc_flags_choose_the_right_arc(self):
+        for flags, box in {'01': (6, 8, 14, 10), '11': (5, 2, 15, 10), '00': (6, 10, 14, 12), '10': (5, 10, 15, 18)}.items():
+            with self.subTest(flags=flags):
+                self.assertEqual(draw(f'<path d="M6 10A5 5 0 {flags}14 10"/>').getbbox(), box)
+        # Radii that are too small grow until the arc fits.
+        self.assertEqual(draw('<path d="M6 10A1 1 0 0 1 14 10"/>').getbbox(), (6, 6, 14, 10))
+
+    def test_coverage_matches_the_exact_area(self):
+        def area(body, **options):
+            return sum(draw(body, **options).getchannel('A').tobytes()) / 255
+
+        self.assertAlmostEqual(area('<circle cx="10" cy="10" r="7.3"/>', width=400), math.pi * 146 ** 2, delta=60)
+        self.assertAlmostEqual(area('<path d="M2 2 17 5 6 18z"/>'), 114, delta=.1)
+        self.assertAlmostEqual(area('<circle cx="10" cy="10" r="6" fill="none" stroke="red" stroke-width="3"/>', width=200),
+                               36 * math.pi * 100, delta=20)
+        half = draw('<rect x="2.5" y="3" width="4" height="4" fill="#fff"/>')
+        self.assertEqual([half.getpixel((x, 5))[3] for x in (1, 2, 3, 6, 7)], [0, 128, 255, 128, 0])
+        self.assertEqual(draw('<rect x="2" y="3.25" width="4" height="4"/>').getpixel((3, 3))[3], 191)
+
+    def test_fill_rules_and_holes(self):
+        star = 'd="M10 1 15.5 17.5 1.5 7H18.5L4.5 17.5z"'
+        ring = 'd="M2 2h16v16H2z M6 6h8v8H6z"'
+        self.assertEqual(draw(f'<path {star}/>').getpixel((10, 10))[3], 255)
+        self.assertEqual(draw(f'<path {star} fill-rule="evenodd"/>').getpixel((10, 10))[3], 0)
+        self.assertEqual(draw(f'<path {ring}/>').getpixel((10, 10))[3], 255)
+        self.assertEqual(draw(f'<path {ring} style="fill-rule:evenodd"/>').getpixel((10, 10))[3], 0)
+        self.assertEqual(draw('<path d="M2 2h16v16H2z M6 6v8h8V6z"/>').getpixel((10, 10))[3], 0)
+
+    def test_transforms_apply_right_to_left(self):
+        box = '<rect width="4" height="2"/>'
+        cases = {'translate(5 6)': (5, 6, 9, 8), 'translate(5)': (5, 0, 9, 2), 'scale(2)': (0, 0, 8, 4),
+                 'scale(2 3)': (0, 0, 8, 6), 'translate(9 1) rotate(90)': (7, 1, 9, 5), 'rotate(90 8 8)': (14, 0, 16, 4),
+                 'translate(9,3),scale(2)': (9, 3, 17, 7), 'scale(2) translate(4 1)': (8, 2, 16, 6),
+                 'matrix(1 0 0 1 3 4)': (3, 4, 7, 6), 'translate(9)scale(-1 1)': (5, 0, 9, 2), 'skewX(45)': (0, 0, 6, 2),
+                 'skewY(-45) translate(1 9)': (1, 4, 5, 10), 'none': (0, 0, 4, 2)}
+        for transform, box_drawn in cases.items():
+            with self.subTest(transform=transform):
+                self.assertEqual(draw(f'<g transform="{transform}">{box}</g>').getbbox(), box_drawn)
+        self.assertIsNone(draw(f'<g transform="scale(0)">{box}</g>').getbbox())
+        self.assertEqual(parse_svg(svg('<g transform="rotate(-270)"/>')).layers[0].node.matrix, (0, 1, -1, 0, 0, 0))
+        self.refuses('SVG_TRANSFORM', draw, '<g transform="scale(1000000)">' * 3 + box + '</g>' * 3)
+
+    def test_transform_origin_is_applied_and_reported(self):
+        for origin in ('10 10', '10px,10px', '50% 50%', 'center', 'center center', '10 10 0'):
+            with self.subTest(origin=origin):
+                body = f'<g id="a" transform="rotate(180)" style="transform-origin:{origin.replace(",", " ")}"><rect width="4" height="2"/></g>'
+                self.assertEqual(draw(body).getbbox(), (16, 18, 20, 20))
+                self.assertEqual(parse_svg(svg(body)).layers[0].node.transform_origin, (10, 10))
+        for origin, point in (('top', (10, 0)), ('left', (0, 10)), ('bottom right', (20, 20)), ('center left', (0, 10))):
+            with self.subTest(origin=origin):
+                self.assertEqual(parse_svg(svg(f'<g transform-origin="{origin}"/>')).layers[0].node.transform_origin, point)
+        self.assertIsNone(parse_svg(svg('<g/>')).layers[0].node.transform_origin)
+
+    def test_colors_and_opacity(self):
+        colors = {'#f00': (255, 0, 0, 255), '#00ff0080': (0, 255, 0, 128), '#00f8': (0, 0, 255, 136),
+                  'rebeccapurple': (102, 51, 153, 255), 'RGB(1, 2,3)': (1, 2, 3, 255), 'rgb(100% 0% 20% / 50%)': (255, 0, 51, 128),
+                  'rgba(9,8,7,.2)': (9, 8, 7, 51), 'hsl(120, 100%, 25%)': (0, 128, 0, 255), 'transparent': (0, 0, 0, 0),
+                  'currentColor': (255, 165, 0, 255), 'none': (0, 0, 0, 0)}
+        for color, pixel in colors.items():
+            with self.subTest(color=color):
+                self.assertEqual(draw(f'<g color="orange"><rect width="9" height="9" fill="{color}"/></g>').getpixel((4, 4)), pixel)
+        self.assertEqual(draw('<rect width="9" height="9" opacity="50%" fill-opacity=".5"/>').getpixel((4, 4)), (0, 0, 0, 64))
+        self.assertEqual(draw('<rect width="9" height="9"/>', 'width="9" height="9" opacity=".2"').getpixel((4, 4)), (0, 0, 0, 51))
+
+    def test_group_opacity_fades_overlapping_parts_together(self):
+        parts = '<rect width="9" height="9" fill="red"/><rect width="9" height="9" fill="blue"/>'
+        self.assertEqual(draw(f'<g opacity=".5">{parts}</g>').getpixel((4, 4)), (0, 0, 255, 128))
+        both = draw('<rect x="4" y="4" width="9" height="9" fill="red" stroke="blue" stroke-width="4" opacity=".5"/>')
+        self.assertEqual(both.getpixel((5, 8)), (0, 0, 255, 128))
+
+    def test_css_precedence_and_inheritance(self):
+        style = '<style>*{fill:#010101} rect{fill:#020202} .b{fill:#040404}.a{fill:#030303} #x, #y {fill:#050505}</style>'
+        cases = (('<rect {} fill="red"/>', 2), ('<circle {} r="9" fill="red"/>', 1), ('<rect {} class="a"/>', 3),
+                 ('<rect {} class="a b"/>', 3), ('<rect {} class="b" id="y"/>', 5), ('<rect {} id="x" style="fill:#060606"/>', 6))
+        for body, value in cases:
+            with self.subTest(body=body):
+                image = draw(style + body.format('width="9" height="9"'))
+                self.assertEqual(image.getpixel((2, 2)), (value, value, value, 255))
+        many = ''.join(f'.c{index}{{fill:#0{index}0000}}' for index in range(10))
+        image = draw(f'<style>{many}</style><rect width="9" height="9" class="{" ".join(f"c{index}" for index in range(10))}"/>')
+        self.assertEqual(image.getpixel((2, 2)), (9, 0, 0, 255))
+        for body, pixel in (('<g fill="red"><rect width="9" height="9"/></g>', (255, 0, 0, 255)),
+                            ('<g fill="red"><rect width="9" height="9" fill="inherit"/></g>', (255, 0, 0, 255)),
+                            ('<g fill="red"><rect width="9" height="9" fill="initial"/></g>', (0, 0, 0, 255)),
+                            ('<g fill="red"><rect width="9" height="9" fill=""/></g>', (255, 0, 0, 255)),
+                            ('<style media="print">rect{fill:red}</style><rect width="9" height="9"/>', (0, 0, 0, 255))):
+            with self.subTest(body=body):
+                self.assertEqual(draw(body).getpixel((2, 2)), pixel)
+
+    def test_stroke_caps_joins_and_miter_limit(self):
+        def line(cap, d='M6 10H14'):
+            return draw(f'<path d="{d}" stroke="red" stroke-width="4" stroke-linecap="{cap}"/>')
+
+        self.assertEqual([line(cap).getbbox() for cap in ('butt', 'square', 'round')],
+                         [(6, 8, 14, 12), (4, 8, 16, 12), (4, 8, 16, 12)])
+        self.assertEqual((line('square').getpixel((4, 8))[3], line('round').getpixel((4, 8))[3] < 128), (255, True))
+        # A path of no length is a dot, unless its ends are flat. A move alone draws nothing.
+        self.assertEqual([line(cap, 'M10 10z').getbbox() for cap in ('butt', 'square', 'round')],
+                         [None, (8, 8, 12, 12), (8, 8, 12, 12)])
+        self.assertIsNone(line('round', 'M10 10').getbbox())
+
+        def corner(join, limit=4):
+            image = draw(f'<path d="M4 18V6H18" fill="none" stroke="red" stroke-width="4" stroke-linejoin="{join}" '
+                         f'stroke-miterlimit="{limit}"/>')
+            return image.getpixel((2, 4))[3]
+
+        self.assertEqual((corner('miter'), corner('bevel'), corner('miter', 1.4)), (255, 0, 0))
+        self.assertTrue(0 < corner('round') < 255)
+        self.assertEqual(corner('miter', 1.42), 255)
+
+    def test_smooth_curves_get_no_join(self):
+        # The ends of a thin ellipse turn sharply, but they are curves and not corners.
+        for join in ('miter', 'bevel', 'round'):
+            with self.subTest(join=join):
+                image = draw(f'<ellipse cx="10" cy="10" rx="6" ry=".05" stroke="red" stroke-width="6" stroke-linejoin="{join}"/>', width=200)
+                self.assertEqual(image.getbbox(), (10, 69, 190, 131))
+                self.assertLess(image.getpixel((14, 80))[3], 10)
+
+    def test_overlapping_stroke_parts_never_cancel(self):
+        body = '<g transform="scale({} 1) translate({} 0)"><path d="M3 10C3-6 17-6 17 10S3 26 3 10" fill="none" stroke="#000" stroke-width="{}"/></g>'
+        for flip, shift in ((1, 0), (-1, -20)):
+            with self.subTest(flip=flip):
+                self.assertEqual(draw(body.format(flip, shift, 16)).getchannel('A').crop((2, 4, 18, 16)).getextrema(), (255, 255))
+
+        for corner in ('M4 18V6H18', 'M18 6H4V18'):
+            with self.subTest(corner=corner):
+                image = draw(f'<path d="{corner}M0 6H8" fill="none" stroke="#000" stroke-width="4"/>')
+                self.assertEqual(image.getchannel('A').crop((2, 4, 8, 8)).getextrema(), (255, 255))
+
+    def test_a_rounding_gap_at_the_end_of_a_path_is_no_corner(self):
+        closed = '<path d="M4 10a6 6 0 0 1 12 0a6 6 0 0 1-12 {}z" stroke="red" stroke-width="4" stroke-miterlimit="99"/>'
+        self.same(draw(closed.format('0'), width=200), draw(closed.format('.000000001'), width=200))
+
+    def test_strokes_scale_with_their_transform(self):
+        image = draw('<path transform="scale(1 4)" d="M4 3H16" stroke="red" stroke-width="2"/>')
+        self.assertEqual(image.getbbox(), (4, 8, 16, 16))
+
+    def test_canvas_size_units_and_aspect(self):
+        for attributes, size in (('width="1in" height="2.54cm"', (96, 96)), ('width="72pt" height="25.4mm"', (96, 96)),
+                                 ('viewBox="0 0 30 20"', (30, 20)), ('viewBox="0 0 30 20" width="60"', (60, 40)),
+                                 ('viewBox="0 0 30 20" width="100%" height="100%"', (30, 20)), ('width="9.2" height="3"', (10, 3))):
+            with self.subTest(attributes=attributes):
+                self.assertEqual(draw('', attributes).size, size)
+        document = parse_svg(svg('<rect x="10" y="10" width="20" height="10"/>', 'viewBox="10 10 20 10"'))
+        for options, box in (({}, (0, 0, 20, 10)), ({'dpi': 144}, (0, 0, 30, 15)), ({'height': 30}, (0, 0, 60, 30)),
+                             ({'width': 20, 'height': 20}, (0, 5, 20, 15))):
+            with self.subTest(options=options):
+                self.assertEqual(rasterize(document, **options).getbbox(), box)
+        for aspect, box in (('xMinYMin', (0, 0, 20, 10)), ('xMaxYMax meet', (0, 10, 20, 20)), ('none', (0, 0, 20, 20)),
+                            ('xMidYMid slice', (0, 0, 20, 20))):
+            with self.subTest(aspect=aspect):
+                fitted = draw('<rect width="20" height="10"/>', f'viewBox="0 0 20 10" preserveAspectRatio="{aspect}"', width=20, height=20)
+                self.assertEqual(fitted.getbbox(), box)
+        for options in ({'width': 0}, {'width': 2.5}, {'width': True}, {'dpi': 0}, {'dpi': math.nan}, {'dpi': 96, 'width': 9}):
+            with self.subTest(options=options):
+                self.refuses('SVG_CANVAS', rasterize, document, **options)
+
+    def test_transparent_pixels_have_no_color(self):
+        image = draw('<g opacity=".004"><circle cx="9" cy="9" r="7" fill="red"/><circle cx="9" cy="9" r="5" fill="red"/></g>'
+                     '<circle cx="9" cy="9" r="6.5" fill="blue" opacity=".5"/>', 'width="20" height="20" opacity=".01"')
+        data = image.tobytes()
+        self.assertEqual({data[index:index + 3] for index in range(0, len(data), 4) if not data[index + 3]}, {bytes(3)})
+
+    def test_the_drawing_is_the_same_on_every_run_and_platform(self):
+        body = ('<g transform="rotate(17 10 10)"><path d="M2 9C2 1 18 1 18 9S10 19 6 15" fill="#c83" stroke="#123456" '
+                'stroke-width="1.5" stroke-linejoin="round"/></g><circle cx="13" cy="7" r="3.3" fill="teal" opacity=".6"/>')
+        image = draw(body, width=64)
+        self.assertEqual(hashlib.sha256(image.tobytes()).hexdigest(), '40a279645198242b33235e84e7e79e720801414c23dad6b8fb305b8d90aa15f1')
+
+    def test_parsed_shapes_expose_paint_and_geometry(self):
+        shape = parse_svg(svg('<path id="p" d="M1 2L3 4C5 6 7 8 9 9z" fill="#010203" fill-opacity=".5"/>')).layers[0].node
+        self.assertEqual((shape.svg_id, shape.fill, shape.stroke), ('p', Paint((1, 2, 3), .5), None))
+        subpath, = shape.subpaths
+        self.assertEqual((subpath.start, subpath.segments, subpath.closed),
+                         ((1, 2), (((3, 4),), ((5, 6), (7, 8), (9, 9))), True))
+
+    # ---- files and commands
+
+    def run_main(self, *arguments):
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            status = vector_svg.main(list(map(str, arguments)))
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_commands_inspect_and_render(self):
+        with tempfile.TemporaryDirectory(prefix='vector-svg-') as folder:
+            source, target = Path(folder) / 'hero.svg', Path(folder) / 'hero.png'
+            source.write_bytes(CHARACTER.encode())
+            status, output, _ = self.run_main('inspect', '--file', source)
+            report = json.loads(output)
+            self.assertEqual(status, 0)
+            self.assertEqual([(layer['id'], layer['shapes']) for layer in report['layers']],
+                             [('torso', 1), ('head', 3), ('hat', 1), ('layer-4', 1)])
+            status, output, _ = self.run_main('render', '--file', source, '--output', target, '--layer', 'head', '--dpi', 192)
+            report = json.loads(output)
+            self.assertEqual((status, report['layers'], report['width'], report['height'], report['omitted']), (0, ['head'], 80, 80, []))
+            self.assertEqual(report['png_sha256'], hashlib.sha256(target.read_bytes()).hexdigest())
+            with Image.open(target) as image:
+                self.same(image, rasterize(load_svg(source), 'head', dpi=192))
+            before = target.read_bytes()
+            status, output, errors = self.run_main('render', '--file', source, '--output', target)
+            self.assertEqual((status, output, json.loads(errors)['error']['code']), (2, '', 'SVG_OUTPUT'))
+            self.assertEqual(target.read_bytes(), before)
+
+    def test_file_errors_hide_the_local_path(self):
+        with tempfile.TemporaryDirectory(prefix='vector-svg-private-') as folder:
+            root = Path(folder)
+            (root / 'bad.svg').write_bytes(svg('<script/>'))
+            (root / 'good.svg').write_bytes(svg('<rect/><text id="t"/>'))
+            commands = {'SVG_FILE': (('inspect', '--file', root / 'missing.svg'), ('inspect', '--file', root),
+                                     ('inspect', '--file', root / 'missing' / 'a.svg'), ('inspect', '--file', 'a\0b.svg')),
+                        'SVG_SCRIPT': (('inspect', '--file', root / 'bad.svg'),),
+                        'SVG_UNSUPPORTED': (('render', '--file', root / 'good.svg', '--output', root / 'a.png'),),
+                        'SVG_OUTPUT': (('render', '--file', root / 'good.svg', '--output', root / 'missing' / 'a.png',
+                                        '--allow-unsupported'),)}
+            for code, runs in commands.items():
+                for arguments in runs:
+                    with self.subTest(arguments=arguments):
+                        status, output, errors = self.run_main(*arguments)
+                        self.assertEqual((status, output, json.loads(errors)['error']['code']), (2, '', code))
+                        self.assertNotIn('vector-svg-private-', errors)
+            with patch.object(vector_svg.Path, 'is_symlink', return_value=True):
+                self.refuses('SVG_FILE', load_svg, root / 'good.svg')
+
+            class FullDisk(io.FileIO):
+                def write(self, _):
+                    raise OSError(28, 'No space left on device', 'vector-svg-private-')
+
+            with patch.object(vector_svg.Path, 'open', lambda path, mode: FullDisk(path, mode[0])):
+                error = self.refuses('SVG_OUTPUT', vector_svg.render_file, root / 'good.svg', root / 'full.png', 'layer-1')
+            self.assertNotIn('vector-svg-private-', json.dumps(error.report))
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ['bad.svg', 'good.svg'])
+
+
+if __name__ == '__main__':
+    unittest.main()
