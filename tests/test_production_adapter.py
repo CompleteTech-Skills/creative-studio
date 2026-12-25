@@ -17,6 +17,7 @@ from test_production_render import fixture_project
 from production_render import atomic_json, file_hash, render_shot
 from production_adapter import (exercise_krita, export_editor_handoff, export_openraster,
                                 read_openraster, validate_handoff)
+from symlink_fixtures import symlink_or_skip
 
 
 class ProductionAdapterTests(unittest.TestCase):
@@ -103,8 +104,8 @@ class ProductionAdapterTests(unittest.TestCase):
                                  ("consumer-integration.json", sentinel)):
             path = destination/relative
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.symlink_to(target, target_is_directory=target.is_dir())
             with self.subTest(path=relative):
+                symlink_or_skip(self, path, target, target_is_directory=target.is_dir())
                 with self.assertRaisesRegex(ValueError, "symlink"):
                     validate_handoff(destination)
                 with patch("production_adapter.subprocess.run") as run:
@@ -113,7 +114,7 @@ class ProductionAdapterTests(unittest.TestCase):
                     run.assert_not_called()
                 self.assertEqual((sentinel.read_bytes(), sentinel.stat().st_mtime_ns), expected)
                 self.assertEqual(list(external.iterdir()), [sentinel])
-            path.unlink()
+            path.unlink(missing_ok=True)  # Absent when the fixture was skipped.
         self.assertTrue(validate_handoff(destination)["ok"])
 
     def test_handoff_metadata_is_bound_to_retained_render_and_audio(self):

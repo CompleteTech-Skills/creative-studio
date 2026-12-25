@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import production_sources as sources
+from symlink_fixtures import require_symlinks, symlink_or_skip
 
 
 class ProductionSourcesTests(unittest.TestCase):
@@ -221,20 +222,18 @@ class ProductionSourcesTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 sources.restore_source_bundle(self.index, self.home / 'restored')
             self.assert_no_destination()
-        self.write(original)
-        part = self.parts / original['parts'][0]['path']
-        outside = self.home / 'outside.bin'
-        part.rename(outside)
-        part.symlink_to(outside)
-        with self.assertRaisesRegex(ValueError, 'outside|symlink'):
-            sources.verify_source_bundle(self.index)
-        part.unlink()
-        outside.rename(part)
         value = copy.deepcopy(original)
         value['files'][0]['path'] = 'parent'
         value['files'][1]['path'] = 'parent/child'
         self.write(value)
         with self.assertRaisesRegex(ValueError, 'parent file'):
+            sources.verify_source_bundle(self.index)
+        self.write(original)
+        part = self.parts / original['parts'][0]['path']
+        outside = self.home / 'outside.bin'
+        part.rename(outside)
+        symlink_or_skip(self, part, outside)
+        with self.assertRaisesRegex(ValueError, 'outside|symlink'):
             sources.verify_source_bundle(self.index)
 
     def test_resource_limits_apply_to_parts_original_files_references_and_total_bytes(self):
@@ -281,13 +280,13 @@ class ProductionSourcesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'must not exist'):
                 operation()
             self.assertEqual(marker.read_text('utf-8'), 'Do not replace')
-        dangling = self.home / 'dangling'
-        dangling.symlink_to(self.home / 'missing')
-        with self.assertRaisesRegex(ValueError, 'must not exist'):
-            sources.restore_source_bundle(self.index, dangling)
         with self.assertRaisesRegex(ValueError, 'subset'):
             sources.create_source_bundle(self.original, self.paths, self.home / 'bad-provenance',
                 fixture=True, origin='Synthetic', provenance_paths=['not-in-inventory.json'])
+        dangling = self.home / 'dangling'
+        symlink_or_skip(self, dangling, self.home / 'missing')
+        with self.assertRaisesRegex(ValueError, 'must not exist'):
+            sources.restore_source_bundle(self.index, dangling)
 
     def test_source_changes_during_creation_cannot_publish_a_mixed_snapshot(self):
         original_hash = sources._hash_bounded
@@ -304,6 +303,7 @@ class ProductionSourcesTests(unittest.TestCase):
         self.assertFalse(list(self.home.glob('.hatch-source-parts-*')))
 
     def test_source_writers_preserve_a_destination_link_racing_normalization(self):
+        require_symlinks(self, self.home)
         original_check = Path.is_symlink
         for operation in ('create', 'restore'):
             with self.subTest(operation=operation):
@@ -367,7 +367,7 @@ class ProductionSourcesTests(unittest.TestCase):
     def test_index_symlink_cannot_hide_an_external_inventory(self):
         outside = self.home / 'outside-index.json'
         self.index.rename(outside)
-        self.index.symlink_to(outside)
+        symlink_or_skip(self, self.index, outside)
         with self.assertRaisesRegex(ValueError, 'symlink'):
             sources.verify_source_bundle(self.parts)
 

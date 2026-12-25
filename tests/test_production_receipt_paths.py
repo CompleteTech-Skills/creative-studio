@@ -8,6 +8,7 @@ from unittest.mock import patch
 import hatch
 import production_workflow as workflow
 import test_production_workflow as fixture
+from symlink_fixtures import require_symlinks
 
 
 class ProductionReceiptPathTests(unittest.TestCase):
@@ -16,6 +17,7 @@ class ProductionReceiptPathTests(unittest.TestCase):
     import_spec = fixture.ProductionWorkflowTests.import_spec
 
     def test_owned_temporary_alias_preserves_native_receipt_and_adoption_history(self):
+        require_symlinks(self, self.home)
         run, _ = self.acquisition()
         handoff = workflow.claim_generation(self.root, 'a', 'base')
         source = self.home / 'synthetic-source.png'

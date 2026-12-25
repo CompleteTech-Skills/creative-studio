@@ -22,6 +22,7 @@ from production_contracts import load_project
 from production_fixture import build_fixture_project, refresh_project_hashes
 from production_render import render_shot, render_scene
 from fixture_workflow import small_profile
+from symlink_fixtures import symlink_or_skip
 
 
 class ProductionWorkflowTests(unittest.TestCase):
@@ -501,14 +502,13 @@ class ProductionWorkflowTests(unittest.TestCase):
         self.assertFalse(workflow.review_status(self.root, self.character_target)['current_pass'])
 
     def test_archive_rejects_symlinks_and_destinations_inside_project(self):
-        outside = self.home / 'outside.txt'
-        outside.write_text('Do not include through a link', encoding='utf-8')
-        (self.root / 'linked.txt').symlink_to(outside)
-        with self.assertRaisesRegex(ValueError, 'outside|symlink'):
-            workflow.archive_project(self.root, self.home / 'linked.zip')
-        (self.root / 'linked.txt').unlink()
         with self.assertRaisesRegex(ValueError, 'outside the project'):
             workflow.archive_project(self.root, self.root / 'recursive.zip')
+        outside = self.home / 'outside.txt'
+        outside.write_text('Do not include through a link', encoding='utf-8')
+        symlink_or_skip(self, self.root / 'linked.txt', outside)
+        with self.assertRaisesRegex(ValueError, 'outside|symlink'):
+            workflow.archive_project(self.root, self.home / 'linked.zip')
 
     def test_cli_creates_valid_fixture_and_resumes_partial_render(self):
         destination = self.home / 'cli-fixture'
