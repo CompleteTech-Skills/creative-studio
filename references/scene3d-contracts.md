@@ -144,7 +144,7 @@ has no independent pivot field.
 world position, orientation and scale, decomposability and inherited visibility.
 World orientation/scale are `None` when nonuniform ancestor scale induces shear;
 the exact matrix remains available. The evaluator rejects unexpanded prefabs,
-constraints, attachments and animation bindings, whose owning evaluators are not
+constraints, attachments, pose links and animation bindings, whose owning evaluators are not
 implemented by this foundation. It does not silently ignore those declarations.
 
 `to_blender` maps `(x,y,z)` to `(x,−z,y)` via the existing rig basis and conjugates

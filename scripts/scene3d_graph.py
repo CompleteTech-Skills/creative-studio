@@ -415,15 +415,18 @@ class SceneGraph:
 
         Identity, parenting, transforms and visibility have dedicated operations;
         this operation cannot smuggle replacements for those authorities.
+        A ``pose_binding`` of None removes the pose link.
         """
         self._editable(identifier)
         require(isinstance(properties, dict) and properties and
-                set(properties) <= {'name', 'camera', 'light', 'material_overrides', 'metadata'},
+                set(properties) <= {'name', 'camera', 'light', 'material_overrides', 'metadata', 'pose_binding'},
                 'Unsupported node property update.', 'SCENE3D_COMMAND')
         finite_json(properties)
         candidate = self.document()
         target = next(n for n in candidate['nodes'] if n['id'] == identifier)
         target.update(deepcopy(properties))
+        if 'pose_binding' in target and target['pose_binding'] is None:
+            del target['pose_binding']
         return self._commit(candidate, expected_revision=expected_revision)
 
     def configure_world(self, properties, *, expected_revision=None):

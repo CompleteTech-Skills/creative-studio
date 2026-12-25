@@ -137,6 +137,8 @@ def definitions():
         prefab=typed_ref('scene3d-prefab'), prefab_overrides=instance_overrides, material_overrides=arr(override, maximum=128),
         animation_bindings=arr(ref('binding'), maximum=256), constraints=arr(constraint, maximum=256),
         attachment=attachment, bounds=nullable(ref('bounds')), locked=BOOL, selectable=BOOL,
+        pose_binding=obj(dict(rig=typed_ref('hatch-3d-rig'), pose=obj(dict(
+            id=reference['properties']['id'], rig_version=VERSION, file=ref('file'))))),
         render=obj(dict(visible=BOOL, cast_shadow=BOOL, receive_shadow=BOOL, camera_visible=BOOL),
                    ['visible', 'cast_shadow', 'receive_shadow']),
         source=nullable(ref('file')), metadata=meta, billboard=BOOL,
