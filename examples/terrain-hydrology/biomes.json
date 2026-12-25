@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "kind": "biome-splat-profile",
+  "id": "temperate-mountain",
+  "version": "1.0.0",
+  "moisture_source": {
+    "water_reach_m": 30,
+    "wetness_index": {
+      "dry": 4,
+      "wet": 14
+    }
+  },
+  "rules": [
+    {
+      "id": "cliff",
+      "elevation_m": null,
+      "slope_deg": {
+        "minimum": 45,
+        "maximum": null,
+        "falloff": 15
+      },
+      "aspect": null,
+      "moisture": null,
+      "weights": {
+        "rock": 1,
+        "alpine_snow": 0,
+        "forest": 0,
+        "meadow": 0,
+        "riparian_sand": 0
+      }
+    },
+    {
+      "id": "peak",
+      "elevation_m": {
+        "minimum": 140,
+        "maximum": null,
+        "falloff": 20
+      },
+      "slope_deg": {
+        "minimum": null,
+        "maximum": 30,
+        "falloff": 15
+      },
+      "aspect": null,
+      "moisture": null,
+      "weights": {
+        "rock": 0.1,
+        "alpine_snow": 0.9,
+        "forest": 0,
+        "meadow": 0,
+        "riparian_sand": 0
+      }
+    },
+    {
+      "id": "shaded-snow",
+      "elevation_m": {
+        "minimum": 120,
+        "maximum": 140,
+        "falloff": 20
+      },
+      "slope_deg": {
+        "minimum": 15,
+        "maximum": 30,
+        "falloff": 15
+      },
+      "aspect": {
+        "center_deg": 0,
+        "half_width_deg": 45,
+        "falloff_deg": 45
+      },
+      "moisture": null,
+      "weights": {
+        "rock": 0.3,
+        "alpine_snow": 0.7,
+        "forest": 0,
+        "meadow": 0,
+        "riparian_sand": 0
+      }
+    },
+    {
+      "id": "stream-bank",
+      "elevation_m": {
+        "minimum": null,
+        "maximum": 120,
+        "falloff": 20
+      },
+      "slope_deg": {
+        "minimum": null,
+        "maximum": 30,
+        "falloff": 15
+      },
+      "aspect": null,
+      "moisture": {
+        "minimum": 0.8,
+        "maximum": null,
+        "falloff": 0.1
+      },
+      "weights": {
+        "rock": 0,
+        "alpine_snow": 0,
+        "forest": 0,
+        "meadow": 0.3,
+        "riparian_sand": 0.7
+      }
+    },
+    {
+      "id": "damp-forest",
+      "elevation_m": {
+        "minimum": null,
+        "maximum": 120,
+        "falloff": 20
+      },
+      "slope_deg": {
+        "minimum": null,
+        "maximum": 30,
+        "falloff": 15
+      },
+      "aspect": null,
+      "moisture": {
+        "minimum": 0.3,
+        "maximum": 0.7,
+        "falloff": 0.1
+      },
+      "weights": {
+        "rock": 0,
+        "alpine_snow": 0,
+        "forest": 0.8,
+        "meadow": 0.2,
+        "riparian_sand": 0
+      }
+    }
+  ],
+  "default_weights": {
+    "rock": 0.1,
+    "alpine_snow": 0,
+    "forest": 0,
+    "meadow": 0.9,
+    "riparian_sand": 0
+  }
+}
