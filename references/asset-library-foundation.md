@@ -3,6 +3,8 @@
 New libraries now use [durable canonical records and a rebuildable SQLite index](asset-library-storage.md).
 The original SQLite-only foundation described below remains readable and can be
 explicitly migrated without changing source bytes or immutable references.
+The [command line](asset-operations.md) covers registration, metadata, selection
+and storage.
 
 This additive foundation follows the merged [baseline audit](asset-library-audit.md).
 It supplies the canonical new library contract and real-file registration/resolution
