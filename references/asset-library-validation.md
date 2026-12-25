@@ -1,8 +1,10 @@
-# Native verification of registered normalized GLB
+# Native verification of registered GLB, scene and prefab versions
+
+## Normalized GLB
 
 `asset_library_validation.validate_asset(library, reference, limits=None)`
 takes an exact `AssetRef` and returns a versioned technical report or raises a
-typed `RigError`. The supported input is an imported self-contained version
+typed `RigError`. The first supported input is an imported self-contained version
 with a single `payload` record named `normalized.glb` in GLB format. The
 verifier supports mesh-bearing props, characters, rigs, animations, materials,
 and textures. The registered category must match the capabilities actually
@@ -69,7 +71,68 @@ The `capabilities` list describes data observed in this normalized payload
 under the native format checks. Support for a particular renderer or original
 source format requires separate evidence. Verification leaves the library
 read-only and reports visual review as
-`unreviewed` and production approval as false. Prefabs, environments, linked
-assets, original/alternate payload formats, Blender, skeleton-free animation,
-and renderer execution remain outside this slice. The full #140 acceptance
-and its #139 prerequisite remain open.
+`unreviewed` and production approval as false.
+
+## Scenes and prefabs
+
+The same call verifies a version of category `prefab` or `environment`. A prefab
+version needs at least one `scene3d-prefab` document, an environment version at
+least one `scene3d-scene`. The library manifest names no main document, so every
+Scene3D document among the `.json` files of the version is checked. A `.json`
+file that is not strict JSON is refused. Projects, shots, render jobs, and
+material and texture documents have no adapter here and are refused too.
+
+A version must carry all its files. A version with library dependencies, parents
+or style references is refused, as for a GLB. Each file or document reference
+must match a file of the version by path and SHA-256, and a document also by
+kind, identity and version.
+
+What each part has to satisfy:
+
+- **Documents:** the Scene3D contract, unique identities, no reference cycle and
+  at most 128 levels.
+- **Prefab instances:** the prefab owner expands them, with their overrides and
+  parameters. The scene graph then evaluates the base pose, constraints and
+  attachments included. A prefab is evaluated inside an empty scene.
+- **Geometry:** the content of an asset is GLB, glTF or OBJ. GLB and glTF go
+  through the same preflight, Khronos check and decoder as above, but may use
+  data URIs and files of the same version. OBJ has only the native decoder.
+  Files under `meshes` and `collision` are decoded when they have such a format.
+- **Declarations:** `resources` must equal the decoded counts, and `bounds` must
+  agree to one millionth of the largest coordinate. Components and material
+  bindings must name decoded meshes, and an overridden slot must exist. A
+  `skinned_character` node needs content with a real skin.
+- **Native rigs:** the rig loader reads `rig.json` with all its files. Skeleton,
+  skins, clips, and every controller are checked, also those that no clip uses.
+  A native clip is accepted only with the rig that lists it, and a node can bind
+  it only at or above an asset that names it.
+- **Fixture mark:** a version with fixture content must be registered as a
+  fixture, and a scene that uses a fixture prefab must have the mark.
+
+The report has no single `payload`. It has these sections instead:
+
+- `scenes`: for each scene and prefab the authored and expanded node counts and
+  the world matrix of each authored node in the base pose.
+- `geometry`: the GLB measurements above for each decoded file. An OBJ entry has
+  an empty hierarchy and reports its Khronos check as `not-applicable`.
+- `rigs`: identity, counts, skeleton digests and clip lengths of each native rig.
+- `files.hashed_only`: every file whose bytes were compared with their digest and
+  nothing more. This covers original sources, licenses, previews, material and
+  texture files named by a document, and files that no document names.
+
+An error names the file or document where the check stopped, by its path in the
+version, or the asset ID if no single file is at fault.
+
+Limits hold for the whole version. The vertices, triangles and keys of all
+geometry files are added up, and those of all rigs separately. Files are decoded
+one after another. Parsed documents and finished measurements stay in memory, so
+their estimate is taken off the budget that the next file gets. The size of all
+prefab copies is estimated before the first is made. One graph can have 10,000
+expanded nodes, and all graphs of a version together 20,000. At that size the
+checks take minutes. `timeout_seconds` covers each Khronos run, not the total.
+
+Outside this verifier: animation is not sampled, so constraints are checked in
+the base pose only. The bounds that a node or scene declares, and the shot IDs
+of a scene, are not compared with anything. Linked assets, `.blend` content,
+skeleton-free animation, renderer execution and visual review also remain open,
+as do the rest of #140 and its #139 prerequisite.
