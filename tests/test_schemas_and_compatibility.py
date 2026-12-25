@@ -13,6 +13,7 @@ from profile_spec import load_profile, FORMATS
 from doctor import doctor, capabilities
 from generate_schemas import build
 from asset_contracts import generation_projection
+from in_process_tools import in_process_scripts
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -102,7 +103,7 @@ class LegacyExampleWorkflows(unittest.TestCase):
 
 def legacy_case(path):
     def test(self):
-        with tempfile.TemporaryDirectory(prefix='hatch-legacy-profile-') as td:
+        with tempfile.TemporaryDirectory(prefix='hatch-legacy-profile-') as td, in_process_scripts():
             root=Path(td)/'run';data=build_run(root,path);record_fixture_review(root,data)
             hatch.export(root,data,Path(td)/'export')
             self.assertTrue(hatch.status(root,data)['reviewed'])
