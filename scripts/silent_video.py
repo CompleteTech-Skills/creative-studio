@@ -593,6 +593,25 @@ def _fraction(value, label):
         raise ValueError('invalid '+label+' in probe') from exc
 
 
+# FFmpeg stores the overall length of most MP4 files in whole milliseconds. Some
+# versions round it up and others down, and ffprobe reports the result, so a
+# correct movie can seem up to one such step too long or too short.
+MP4_LENGTH_STEP = Fraction(1, 1000)
+
+
+def _presentation_duration_matches(duration, frame_count, fps, tick, container):
+    """Compare a reported length with the exact one, allowing only clock rounding.
+
+    The caller also checks the exact frame count and every timestamp. This check
+    finds a last frame that is shown too long or cut short. Rounding never
+    explains half a frame, so a whole one is refused even with a coarse clock.
+    """
+    rounding = 2*tick
+    if container == 'mp4':
+        rounding += MP4_LENGTH_STEP
+    return abs(duration - Fraction(frame_count, 1)/fps) <= min(rounding, 1/(2*fps))
+
+
 def _probe_integer(value, label):
     """Admit observed integral ffprobe fields without lossy float coercion."""
     if type(value) is int:
@@ -687,7 +706,7 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
             raise ValueError('encoded rational frame rate mismatch')
         tick = _fraction(video['time_base'], 'time base')
         duration = _fraction(container['duration'], 'duration')
-        if abs(duration - Fraction(expected_count, 1)/fps) > 2*tick:
+        if not _presentation_duration_matches(duration, expected_count, fps, tick, profile['container']):
             raise ValueError('encoded presentation duration mismatch')
     except (KeyError, TypeError, ZeroDivisionError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError('malformed/incomplete ffprobe evidence') from exc
