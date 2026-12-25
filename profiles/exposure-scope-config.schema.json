@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch exposure-scope-config v1",
+  "description": "Structural validation only; runtime also checks grid, exposure, levels and paths.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "exposure-scope-config"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$(?![\\s\\S])",
+      "maxLength": 64
+    },
+    "conventions": {
+      "const": {
+        "ire": "100-times-srgb-encoded-signal",
+        "clipping": "highest-of-the-three-channels",
+        "exposure": "already-in-the-image"
+      }
+    },
+    "scope_modes": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "false_color_ire",
+          "rgb_waveform",
+          "vectorscope"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 3,
+      "uniqueItems": true,
+      "description": "The pictures to make."
+    },
+    "ev100": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": -50,
+      "maximum": 50,
+      "description": "Exposure value at ISO 100 that the image was made with. Null when not known."
+    },
+    "camera_settings": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "f_stop": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 1024,
+          "description": "Focal length divided by the diameter of the aperture."
+        },
+        "shutter_s": {
+          "type": "number",
+          "minimum": 1e-06,
+          "maximum": 86400,
+          "description": "Exposure time in seconds; 1/125 second is 0.008."
+        },
+        "iso": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 10000000.0,
+          "description": "Sensitivity on the arithmetic ISO scale."
+        }
+      },
+      "required": [
+        "f_stop",
+        "shutter_s",
+        "iso"
+      ],
+      "description": "The settings that the image was made with. Null when there was no such camera."
+    },
+    "crushed_max_ire": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "A pixel at or below this level counts as crushed, in IRE, where 0 is black and 100 is the largest value of an sRGB image."
+    },
+    "clipped_min_ire": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "A pixel at or above this level counts as clipped, in IRE, where 0 is black and 100 is the largest value of an sRGB image."
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "pattern": "^(?!.*(?:^|/)(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Nn][Ii][Nn]\\$|[Cc][Oo][Nn][Oo][Uu][Tt]\\$|[Cc][Oo][Mm][1-9\u00b9\u00b2\u00b3]|[Ll][Pp][Tt][1-9\u00b9\u00b2\u00b3])(?:\\.|/|$))(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*[ .](?:/|$))[^/\\\\<>:\"|?*\\u0000-\\u001f\\u007f\\ud800-\\udfff]+(?:/[^/\\\\<>:\"|?*\\u0000-\\u001f\\u007f\\ud800-\\udfff]+)*$(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435456
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "scope_modes",
+    "ev100",
+    "camera_settings",
+    "crushed_max_ire",
+    "clipped_min_ire"
+  ]
+}

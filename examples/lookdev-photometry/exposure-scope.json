@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "kind": "exposure-scope-config",
+  "id": "sunny-exterior",
+  "version": "1.0.0",
+  "conventions": {
+    "ire": "100-times-srgb-encoded-signal",
+    "clipping": "highest-of-the-three-channels",
+    "exposure": "already-in-the-image"
+  },
+  "scope_modes": [
+    "false_color_ire",
+    "rgb_waveform",
+    "vectorscope"
+  ],
+  "ev100": 15.0,
+  "camera_settings": {
+    "f_stop": 16.0,
+    "shutter_s": 0.008,
+    "iso": 100
+  },
+  "crushed_max_ire": 5,
+  "clipped_min_ire": 95
+}
