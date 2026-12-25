@@ -497,6 +497,11 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
             interpolation = track['interpolation']
             if interpolation == 'CUBICSPLINE':
                 values = np.stack([track['in_tangents'], values, track['out_tangents']], axis=1)
+                if path == 'rotation':
+                    # Players blend stored keys as they are; flip whole keys to match evaluate_track.
+                    # Decide each sign from the authored neighbors, so exact half-turns keep their direction.
+                    signs = [-1. if np.dot(a, b) < 0 else 1. for a, b in zip(values[:-1, 1], values[1:, 1])]
+                    values *= np.cumprod([1., *signs])[:, None, None]
             if path == 'weights':kind, node = 'SCALAR', mesh_nodes[track['target']]
             else:kind, node = ('VEC4' if path == 'rotation' else 'VEC3'), bone_nodes[track['target']]
             sampler = dict(input=builder.accessor(track['times'], 'SCALAR', bounds=True),
