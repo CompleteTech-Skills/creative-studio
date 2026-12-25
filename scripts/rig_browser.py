@@ -1,6 +1,8 @@
 """Independent Three.js loading, playback and actual skinned-vertex verification."""
+import base64
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import io
 from pathlib import Path
 import threading
 import numpy as np
@@ -82,12 +84,64 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
             page.evaluate('window.hatchReview.evaluate(.65)')
             if screenshot:
                 Path(screenshot).parent.mkdir(parents=True,exist_ok=True);page.screenshot(path=str(screenshot),full_page=True)
+            # Bundles made before the four-view layout existed keep their own viewer.
+            view_error=None
+            if (Path(viewer)/'viewer-quadview.js').is_file():
+                native=evaluate_deformation(rig,evaluate_animation(rig,rig.clips[selected],min(.65,rig.clips[selected]['duration']))['pose'])
+                view_error=verify_views(page,np.concatenate([native[mesh.id]['positions'] for mesh in rig.geometry.meshes]))
             version=browser.version
             require(not errors,'RIG_BROWSER_ERRORS','Browser execution errors occurred.',observed=errors)
             report=dict(reader='Three.js',version='0.180.0',browser=version,independent=True,ok=maximum<=.01,rig_sha256=rig_signature(rig.manifest),
                         max_vertex_error_m=maximum,tolerance_m=.01,compared_vertices=compared,clips=clip_reports,
                         ui_playback=True,ui_frame_step=True,ui_skeleton=True,ui_weights=True,ui_ik=ik_edit,ui_expressions=expression_edit,ui_reduced_motion=True,
+                        ui_views=view_error is not None,max_view_outline_error_px=view_error,
                         errors=errors,asset_sha256=sha256(Path(viewer)/'character.glb'))
             if screenshot:report['screenshot_sha256']=sha256(screenshot)
             browser.close();return report
     finally:server.shutdown();server.server_close();thread.join(timeout=2)
+
+
+# The world axis, and its direction, that point right and up on screen in each flat view: +Y up, +Z forward, +X right.
+FLAT_VIEWS=dict(front=((0,1),(1,1)),right=((2,-1),(1,1)),top=((0,1),(2,-1)))
+
+
+def verify_views(page,positions,*,tolerance=2.):
+    """Compare the model's outline in the drawn front, right and top views with the native vertex positions."""
+    from PIL import Image,ImageChops
+    def check(condition,message,**details):require(condition,'RIG_BROWSER_VIEWS',message,**details)
+    def look(model):
+        # Wait for a drawn frame. The layout and the picture are then the same moment.
+        state=page.evaluate("""model=>new Promise(done=>{const review=window.hatchReview;
+            review.scene.traverse(item=>{if(item.isMesh)item.visible=model;});
+            requestAnimationFrame(()=>requestAnimationFrame(()=>{const canvas=review.renderer.domElement,{layout,target,shown}=review.views;
+                done({layout,target:target.toArray(),size:[canvas.width,canvas.height],picture:canvas.toDataURL('image/png'),
+                    views:shown.map(({id,rect,camera})=>({id,rect,meters:camera.isOrthographicCamera?(camera.right-camera.left)/camera.zoom:null}))});}));})""",model)
+        state['picture']=Image.open(io.BytesIO(base64.b64decode(state['picture'].partition(',')[2]))).convert('RGBA');return state
+    maximum=0.
+    def compare(layout,*names):
+        """Hide the model for one picture. What changes is its outline."""
+        nonlocal maximum
+        full,empty=look(True),look(False);width,height=full['size'];covered=np.zeros((height,width),dtype=int);scales=set()
+        changed=np.asarray(ImageChops.difference(full['picture'],empty['picture'])).max(axis=2)>8
+        check(full['layout']==layout and [view['id'] for view in full['views']]==list(names),'The viewer shows other views.',expected=list(names))
+        for view in full['views']:
+            name=view['id'];x,y,w,h=(view['rect'][key] for key in ('x','y','width','height'))
+            check(w>0 and h>0 and x>=0 and y>=0 and x+w<=width and y+h<=height,'A view leaves the canvas.',asset=name)
+            covered[y:y+h,x:x+w]+=1;rows,columns=np.nonzero(changed[y:y+h,x:x+w]);check(len(rows)>0,'A view does not show the model.',asset=name)
+            if name not in FLAT_VIEWS:continue
+            pixels=w/view['meters'];scales.add(round(pixels,9));(across,sign),(upward,up_sign)=FLAT_VIEWS[name];target=full['target']
+            # A pose may reach past the view's edge.
+            horizontal=np.clip(sign*(positions[:,across]-target[across])*pixels+w/2,0,w)
+            vertical=np.clip(-up_sign*(positions[:,upward]-target[upward])*pixels+h/2,0,h)
+            error=max(abs(float(expected)-observed) for expected,observed in (
+                (horizontal.min(),columns.min()),(horizontal.max(),columns.max()+1),(vertical.min(),rows.min()),(vertical.max(),rows.max()+1)))
+            maximum=max(maximum,error);check(error<=tolerance,'A flat view does not match the model.',asset=name,expected=tolerance,observed=error)
+        check(covered.max()==1 and not changed[covered==0].any(),'Views overlap or draw outside their areas.')
+        check(len(scales)<=1,'The flat views have different scales.')
+    contacts=page.is_checked('#contacts');page.uncheck('#contacts')
+    page.click('#view-quad');compare('quad','perspective','front','right','top')
+    for key,name in (('2','front'),('3','right'),('4','top'),('1','perspective')):
+        page.keyboard.press(key);compare('single',name)
+    look(True)
+    if contacts:page.check('#contacts')
+    return maximum
