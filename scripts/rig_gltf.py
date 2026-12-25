@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlsplit
 import numpy as np
 
 from rig_contracts import DEFAULT_LIMITS, validate_contract
-from rig_errors import RigError, atomic_bytes, decode_json, require, safe_path, normalize_root
+from rig_errors import MAX_JSON_BYTES, RigError, atomic_bytes, decode_json, require, safe_path, normalize_root
 from rig_math import compose, qmatrix, quaternion, vector
 
 DTYPES = {5120: np.dtype('i1'), 5121: np.dtype('u1'), 5122: np.dtype('<i2'),
@@ -36,6 +36,21 @@ def _index(value, size: int, label: str) -> int:
 def _count(value, label: str, maximum: int) -> int:
     require(type(value) is int and 0 <= value <= maximum, 'RIG_GLTF_COUNT', 'Invalid '+label+' count.', observed=value)
     return value
+
+
+def _size_warnings(path: str | Path) -> dict:
+    """Say when import refuses a written .glb for its size. Other programs can still read it."""
+    path = Path(path)
+    if path.suffix.lower() != '.glb':return {}
+    with path.open('rb') as stream:json_bytes = struct.unpack_from('<I', stream.read(16), 12)[0]
+    checks = [('RIG_LIMIT_SOURCE', path.stat().st_size, DEFAULT_LIMITS['source_bytes'],
+               'This .glb is {} bytes; import accepts at most {} by default.', 'use smaller images or split the model'),
+              ('RIG_LIMIT_JSON', json_bytes, MAX_JSON_BYTES,
+               'The JSON in this .glb is {} bytes; import accepts at most {}.', 'split the model')]
+    found = [dict(code=code, message=text.format(size, maximum)+' Other programs can use the file. '
+                  f'To import it here again, {advice}.', expected=maximum, observed=size)
+             for code, size, maximum, text, advice in checks if size > maximum]
+    return dict(warnings=found) if found else {}
 
 
 @dataclass
@@ -66,7 +81,9 @@ class GltfDocument:
             payload = self.source_reader(target, maximum)
             if target not in self.dependencies:self.dependencies.append(target)
             return payload
-        require(target.stat().st_size <= maximum, 'RIG_LIMIT_SOURCE', 'glTF dependency exceeds its byte budget.')
+        size = target.stat().st_size
+        require(size <= maximum, 'RIG_LIMIT_SOURCE', f'glTF dependency is {size} bytes; its limit is {maximum}.',
+                asset=target.name, expected=maximum, observed=size)
         if target not in self.dependencies:self.dependencies.append(target)
         require(sum(p.stat().st_size for p in self.dependencies) <= self.limits['dependency_bytes'],
                 'RIG_LIMIT_DEPENDENCIES', 'Expanded source dependency inventory exceeds its byte budget.')
@@ -132,7 +149,9 @@ def read_gltf(path: str | Path, limits=None, *, source_reader=None) -> GltfDocum
     require(path.is_file() and not path.is_symlink(), 'RIG_SOURCE', 'Model must be a regular local file.')
     path = path.absolute() if source_reader is not None else normalize_root(path.parent)/path.name
     if source_reader is None:
-        require(path.stat().st_size <= limits['source_bytes'], 'RIG_LIMIT_SOURCE', 'Encoded model exceeds the source byte limit.')
+        size, maximum = path.stat().st_size, limits['source_bytes']
+        require(size <= maximum, 'RIG_LIMIT_SOURCE', f'Encoded model is {size} bytes; the source limit is {maximum}.',
+                asset=path.name, expected=maximum, observed=size)
         raw = path.read_bytes()
     else:
         raw = source_reader(path, limits['source_bytes'])
@@ -461,7 +480,8 @@ def export_geometry(geometry, destination: str | Path, *, provenance=None) -> di
     builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
     if provenance:builder.json['asset']['extras'] = dict(hatchSource=provenance)
     builder.write(destination)
-    return dict(path=str(destination), sha256=sha256(destination), vertices=geometry.vertex_count, skinned=False)
+    return dict(path=str(destination), sha256=sha256(destination), vertices=geometry.vertex_count, skinned=False,
+                **_size_warnings(destination))
 
 
 def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
@@ -515,5 +535,5 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
     receipt = dict(schema_version=1, format=Path(destination).suffix[1:].lower(), path=str(destination), sha256=sha256(destination),
                 rig_sha256=rig_signature(rig.manifest), vertices=rig.geometry.vertex_count,
                 skins=len(rig.weights), joints=len(bones), animations=list(rig.clips), keyframes=key_count,
-                independently_verified=False)
+                independently_verified=False, **_size_warnings(destination))
     return validate_contract(receipt, 'RigExportReceipt')
