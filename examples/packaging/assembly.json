@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "kind": "packaging-fold-plan",
+  "id": "slotted-box-assembly",
+  "version": "1.0.0",
+  "conventions": {
+    "angles": "radian",
+    "time": "second",
+    "start": "every-hinge-flat-at-0",
+    "motion": "linear-in-the-fold-angle-then-held",
+    "end": "target_fold_rad-of-the-dieline"
+  },
+  "dieline": {
+    "path": "slotted-box.json",
+    "sha256": "6bcabf9c9a14ad866c96352fc6a08fc558ab8141aa40dfe88027215040b89b8a",
+    "bytes": 7409
+  },
+  "steps": [
+    {
+      "step_name": "turn-seam",
+      "start_s": 0,
+      "duration_s": 0.5,
+      "hinges": [
+        {"hinge": "left-seam", "end_fold_rad": 1.5707963267948966}
+      ]
+    },
+    {
+      "step_name": "close-tube",
+      "start_s": 0.5,
+      "duration_s": 1.5,
+      "hinges": [
+        {"hinge": "front-right", "end_fold_rad": 1.5707963267948966},
+        {"hinge": "front-left", "end_fold_rad": 1.5707963267948966},
+        {"hinge": "right-back", "end_fold_rad": 1.5707963267948966}
+      ]
+    },
+    {
+      "step_name": "base-inner",
+      "start_s": 2,
+      "duration_s": 0.5,
+      "hinges": [
+        {"hinge": "base-right", "end_fold_rad": 1.5707963267948966},
+        {"hinge": "base-left", "end_fold_rad": 1.5707963267948966}
+      ]
+    },
+    {
+      "step_name": "base-outer",
+      "start_s": 2.5,
+      "duration_s": 1,
+      "hinges": [
+        {"hinge": "base-front", "end_fold_rad": 1.5707963267948966},
+        {"hinge": "base-back", "end_fold_rad": 1.5707963267948966}
+      ]
+    },
+    {
+      "step_name": "lid-inner",
+      "start_s": 3.5,
+      "duration_s": 0.5,
+      "hinges": [
+        {"hinge": "lid-right", "end_fold_rad": 1.5707963267948966},
+        {"hinge": "lid-left", "end_fold_rad": 1.5707963267948966}
+      ]
+    },
+    {
+      "step_name": "lid-outer-ajar",
+      "start_s": 4,
+      "duration_s": 0.5,
+      "hinges": [
+        {"hinge": "lid-front", "end_fold_rad": 0.8},
+        {"hinge": "lid-back", "end_fold_rad": 0.8}
+      ]
+    },
+    {
+      "step_name": "lid-outer",
+      "start_s": 4.5,
+      "duration_s": 0.5,
+      "hinges": [
+        {"hinge": "lid-front", "end_fold_rad": 1.5707963267948966},
+        {"hinge": "lid-back", "end_fold_rad": 1.5707963267948966}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,246 @@
+{
+  "schema_version": 1,
+  "kind": "packaging-dieline-spec",
+  "id": "slotted-box",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "angles": "radian",
+    "plane": "x-right-y-up-seen-from-the-exterior",
+    "outline": "counterclockwise-in-the-middle-layer-of-the-board",
+    "edge": "from-its-vertex-to-the-next-the-last-closes-the-outline",
+    "fold": "about-the-parent-edge-right-handed-so-positive-keeps-the-exterior-outside",
+    "fixed": "a-panel-that-is-never-a-child-stays-as-drawn-with-its-exterior-toward-plus-z",
+    "grain": "counterclockwise-from-plus-x-in-the-drawing-for-both-faces"
+  },
+  "substrate": {
+    "preset": "e_flute",
+    "caliper_m": 0.0015,
+    "min_bend_radius_m": 0.03
+  },
+  "bleed_m": 0.003,
+  "panels": [
+    {
+      "id": "front",
+      "vertices_m": [
+        [-0.07075, -0.06225],
+        [0.07075, -0.06225],
+        [0.07075, -0.06075],
+        [0.07075, 0.06075],
+        [0.07075, 0.06225],
+        [-0.07075, 0.06225],
+        [-0.07075, 0.06075],
+        [-0.07075, -0.06075]
+      ],
+      "edges": ["crease", "cut", "crease", "cut", "crease", "cut", "crease", "cut"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "right",
+      "vertices_m": [
+        [0.07075, -0.06075],
+        [0.07225, -0.06075],
+        [0.17075, -0.06075],
+        [0.17225, -0.06075],
+        [0.17225, 0.06075],
+        [0.17075, 0.06075],
+        [0.07225, 0.06075],
+        [0.07075, 0.06075]
+      ],
+      "edges": ["cut", "crease", "cut", "crease", "cut", "crease", "cut", "crease"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "left",
+      "vertices_m": [
+        [-0.17075, -0.06075],
+        [-0.16925, -0.06075],
+        [-0.07225, -0.06075],
+        [-0.07075, -0.06075],
+        [-0.07075, 0.06075],
+        [-0.07225, 0.06075],
+        [-0.16925, 0.06075],
+        [-0.17075, 0.06075]
+      ],
+      "edges": ["cut", "crease", "cut", "crease", "cut", "crease", "cut", "glue_flap"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "back",
+      "vertices_m": [
+        [0.17225, -0.06225],
+        [0.31375, -0.06225],
+        [0.31375, 0.06225],
+        [0.17225, 0.06225],
+        [0.17225, 0.06075],
+        [0.17225, -0.06075]
+      ],
+      "edges": ["crease", "cut", "crease", "cut", "crease", "cut"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "seam",
+      "vertices_m": [[-0.17075, 0.06075], [-0.20075, 0.05075], [-0.20075, -0.05075], [-0.17075, -0.06075]],
+      "edges": ["cut", "cut", "cut", "glue_flap"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "top-front",
+      "vertices_m": [[-0.07075, 0.06225], [0.07075, 0.06225], [0.07075, 0.11225], [-0.07075, 0.11225]],
+      "edges": ["crease", "cut", "cut", "cut"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "bottom-front",
+      "vertices_m": [[-0.07075, -0.11225], [0.07075, -0.11225], [0.07075, -0.06225], [-0.07075, -0.06225]],
+      "edges": ["cut", "cut", "crease", "cut"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "top-right",
+      "vertices_m": [[0.07225, 0.06075], [0.17075, 0.06075], [0.17075, 0.11075], [0.07225, 0.11075]],
+      "edges": ["crease", "cut", "cut", "cut"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "bottom-right",
+      "vertices_m": [[0.07225, -0.11075], [0.17075, -0.11075], [0.17075, -0.06075], [0.07225, -0.06075]],
+      "edges": ["cut", "cut", "crease", "cut"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "top-left",
+      "vertices_m": [[-0.16925, 0.06075], [-0.07225, 0.06075], [-0.07225, 0.11075], [-0.16925, 0.11075]],
+      "edges": ["crease", "cut", "cut", "cut"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "bottom-left",
+      "vertices_m": [[-0.16925, -0.11075], [-0.07225, -0.11075], [-0.07225, -0.06075], [-0.16925, -0.06075]],
+      "edges": ["cut", "cut", "crease", "cut"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "top-back",
+      "vertices_m": [[0.17225, 0.06225], [0.31375, 0.06225], [0.31375, 0.11225], [0.17225, 0.11225]],
+      "edges": ["crease", "cut", "cut", "cut"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    },
+    {
+      "id": "bottom-back",
+      "vertices_m": [[0.17225, -0.11225], [0.31375, -0.11225], [0.31375, -0.06225], [0.17225, -0.06225]],
+      "edges": ["cut", "cut", "crease", "cut"],
+      "exterior_grain_rad": 1.5707963267948966,
+      "interior_grain_rad": 1.5707963267948966
+    }
+  ],
+  "hinges": [
+    {
+      "id": "front-right",
+      "parent_panel": "front",
+      "child_panel": "right",
+      "hinge_edge": 2,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "front-left",
+      "parent_panel": "front",
+      "child_panel": "left",
+      "hinge_edge": 6,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "right-back",
+      "parent_panel": "right",
+      "child_panel": "back",
+      "hinge_edge": 3,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "left-seam",
+      "parent_panel": "left",
+      "child_panel": "seam",
+      "hinge_edge": 7,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "lid-front",
+      "parent_panel": "front",
+      "child_panel": "top-front",
+      "hinge_edge": 4,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "base-front",
+      "parent_panel": "front",
+      "child_panel": "bottom-front",
+      "hinge_edge": 0,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "lid-right",
+      "parent_panel": "right",
+      "child_panel": "top-right",
+      "hinge_edge": 5,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "base-right",
+      "parent_panel": "right",
+      "child_panel": "bottom-right",
+      "hinge_edge": 1,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "lid-left",
+      "parent_panel": "left",
+      "child_panel": "top-left",
+      "hinge_edge": 5,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "base-left",
+      "parent_panel": "left",
+      "child_panel": "bottom-left",
+      "hinge_edge": 1,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "lid-back",
+      "parent_panel": "back",
+      "child_panel": "top-back",
+      "hinge_edge": 2,
+      "target_fold_rad": 1.5707963267948966
+    },
+    {
+      "id": "base-back",
+      "parent_panel": "back",
+      "child_panel": "bottom-back",
+      "hinge_edge": 0,
+      "target_fold_rad": 1.5707963267948966
+    }
+  ],
+  "glue_joints": [
+    {
+      "id": "side-seam",
+      "flap_panel": "seam",
+      "target": {
+        "panel": "back",
+        "edge": 1,
+        "face": "interior"
+      }
+    }
+  ]
+}

@@ -321,6 +321,10 @@ The fixed Codex atlas, millisecond timing, example profiles and package/install 
 
 <br>
 
+## Packaging dieline contracts
+
+The [packaging contracts](references/packaging-contracts.md) define records for a flat blank with cut and crease lines, and for the order in which it folds into a box or a paper model. `python scripts/packaging_cli.py validate --file FILE` checks one. No dieline is drawn and no box is folded yet.
+
 ## Character decomposition: from a finished image back to editable layers
 
 Hatch Pet supports both directions of character creation:
