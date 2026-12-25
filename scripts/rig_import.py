@@ -13,7 +13,7 @@ import numpy as np
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, require, slug, timestamp
 from rig_geometry import analyze_geometry, vertex_normals
-from rig_gltf import GltfDocument, _index, node_matrix, read_gltf, scene_graph
+from rig_gltf import GltfDocument, _index, extras_object, node_matrix, read_gltf, scene_graph
 from rig_math import decompose, transform_points
 from rig_models import Geometry, Mesh, SkinWeights, TextureImage, validate_geometry
 from rig_skeleton import validate_skeleton
@@ -222,7 +222,7 @@ def _import_skeleton(document: GltfDocument, parents, world, order, scale):
     order = [i for i in order if i in needed]
     ids, used = {}, set()
     for i in order:
-        extra = nodes[i].get('extras', {}).get('hatchBone', {})
+        extra = extras_object(nodes[i], 'hatchBone')
         name = extra.get('id', f'node-{i}-'+slug(nodes[i].get('name', 'joint')))
         require(isinstance(name, str) and name not in used, 'RIG_DUPLICATE_BONE', 'Imported bone identity is repeated.')
         ids[i] = name;used.add(name)
@@ -235,7 +235,7 @@ def _import_skeleton(document: GltfDocument, parents, world, order, scale):
                           rest=decompose(np.eye(4)), head=[0., 0., 0.], tail=[0., .01, 0.], length=.01,
                           roll=0., deform=False, mirror=None, evidence=dict(source='existing-rig', reference='Common scene root', confidence=1.)))
     for i in order:
-        n = nodes[i];extra = n.get('extras', {}).get('hatchBone', {})
+        n = nodes[i];extra = extras_object(n, 'hatchBone')
         head = normalized[i][:3, 3]
         children = [c for c in n.get('children', []) if c in normalized and np.linalg.norm(normalized[c][:3, 3]-head) > 1e-7]
         if 'tail' in extra:tail = np.asarray(extra['tail'], dtype=float)*scale
@@ -328,9 +328,9 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
             require(indices.dtype.kind in 'iu' and len(indices) % 3 == 0, 'RIG_TRIANGLES', 'Triangle indices must be unsigned scalar triplets.')
             triangles = indices.reshape(-1, 3).astype(np.int64)
             name = f'mesh-{node_id}-{primitive_index}'
-            native_id = source_mesh.get('extras', {}).get('hatchMeshId')
+            native_id = extras_object(source_mesh).get('hatchMeshId')
             if native_id and native_id not in geometry.by_id():name = native_id
-            region = source_mesh.get('extras', {}).get('hatchRegion', '')
+            region = extras_object(source_mesh).get('hatchRegion', '')
             matrix = np.diag([scale, scale, scale, 1.]) @ world[node_id]
             skin = None
             if 'skin' in node:
@@ -379,7 +379,8 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                     if semantic == 'TANGENT':values[:, 3] *= np.sign(np.linalg.det(matrix[:3, :3]))
                 elif semantic == 'COLOR_0' and values.shape[1] == 3:values = np.c_[values, np.ones(len(values))]
                 decoded_attributes[semantic] = values
-            morphs = {};target_names = source_mesh.get('extras', {}).get('targetNames', [])
+            morphs = {};target_names = extras_object(source_mesh).get('targetNames')
+            if not isinstance(target_names, list):target_names = []
             for i, target in enumerate(primitive.get('targets', [])):
                 morph_name = slug(target_names[i]) if i < len(target_names) else f'morph-{i}'
                 require(morph_name not in morphs, 'RIG_MORPH_NAME', 'Morph names collide after portable normalization.')
@@ -415,8 +416,8 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
     report.update(import_format=Path(path).suffix.lower(), scale_conversion=scale,
                   preserved_existing_rig=skeleton is not None, preserved_animation_clips=len(clips),
                   source_sha256=document.source_sha256, warnings=document.warnings)
-    extra = document.json.get('asset', {}).get('extras', {})
-    report['fixture'] = bool(extra.get('hatchSource', {}).get('fixture', False) or extra.get('hatchRig', {}).get('fixture', False))
+    report['fixture'] = any(bool(extras_object(document.json['asset'], key).get('fixture'))
+                            for key in ('hatchSource', 'hatchRig'))
     if _animation_targets is not None:
         _animation_targets.update(bones=ids, meshes=node_meshes)
     return ImportedModel(geometry, document.dependencies, skeleton, weights, clips, report)

@@ -173,6 +173,19 @@ def read_gltf(path: str | Path, limits=None, *, source_reader=None) -> GltfDocum
     return result
 
 
+def extras_object(item: dict, *keys: str) -> dict:
+    """Return the object at ``extras[key]...``, or an empty one if there is none.
+
+    glTF 2.0 allows any JSON value in extras, and other tools use the same
+    places. Only an object can hold a Hatch record, so anything else means that
+    the record is absent, not that the file is damaged.
+    """
+    value = item.get('extras')
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
 def node_matrix(node: dict) -> np.ndarray:
     if 'matrix' in node:
         require(not set(node) & {'translation', 'rotation', 'scale'}, 'RIG_GLTF_TRANSFORM', 'A node cannot combine matrix and TRS.')

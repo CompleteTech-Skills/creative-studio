@@ -42,6 +42,11 @@ native world-space bone tails. Camera clipping planes, orthographic camera
 magnitudes and punctual light ranges retain their declared values. The source and
 output convention is glTF right-handed Y-up. The retained conversion and
 `import-report.json` record the requested scale and checked hashes.
+A source's `extras` can hold any JSON value within the JSON limits, and it is
+kept. A wrong value inside a Hatch record, such as a number as `hatchMeshId`,
+can still stop the import. The test fixture mark needs an object at
+`asset.extras.hatchSource`, so for a fixture another value there is replaced in
+the GLB. The retained source file still has it.
 `diagnostic.png` shows the imported base mesh vertices before applying morph weights or skinning
 and ships as technical evidence. Reviewed preview production remains in #145.
 
