@@ -16,6 +16,7 @@ from rig_geometry import analyze_geometry, vertex_normals
 from rig_gltf import GltfDocument, _index, node_matrix, read_gltf, scene_graph
 from rig_math import decompose, transform_points
 from rig_models import Geometry, Mesh, SkinWeights, TextureImage, validate_geometry
+from rig_sides import VIEWER, first_version, imported_sides
 from rig_skeleton import validate_skeleton
 
 
@@ -250,8 +251,10 @@ def _import_skeleton(document: GltfDocument, parents, world, order, scale):
                           length=float(np.linalg.norm(tail-head)), roll=float(extra.get('roll', 0)),
                           deform=i in deform, mirror=mirror,
                           evidence=dict(source='existing-rig', reference=f'glTF node {i}', confidence=1.)))
-    result = dict(schema_version=1, id='imported-skeleton', version='1.0.0',
+    recorded = imported_sides([nodes[i] for i in order])
+    result = dict(schema_version=1, id='imported-skeleton', version=first_version(recorded or VIEWER),
                   root='import-root' if virtual else ids[roots[0]], bones=bones)
+    if recorded is not None:result['side_convention'] = recorded
     validate_skeleton(result, document.limits)
     return result, ids, normalized
 
@@ -417,6 +420,8 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                   source_sha256=document.source_sha256, warnings=document.warnings)
     extra = document.json.get('asset', {}).get('extras', {})
     report['fixture'] = bool(extra.get('hatchSource', {}).get('fixture', False) or extra.get('hatchRig', {}).get('fixture', False))
+    if skeleton is not None:
+        for clip in clips.values():clip['skeleton_version'] = skeleton['version']
     if _animation_targets is not None:
         _animation_targets.update(bones=ids, meshes=node_meshes)
     return ImportedModel(geometry, document.dependencies, skeleton, weights, clips, report)

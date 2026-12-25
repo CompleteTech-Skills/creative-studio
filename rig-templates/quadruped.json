@@ -2,7 +2,7 @@
   "schema_version": 1,
   "kind": "hatch-3d-rig-template",
   "id": "quadruped",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "extends": [
     "custom"
   ],
@@ -122,12 +122,12 @@
       "role": "upper-leg.front.left",
       "parent": "chest",
       "head": [
-        -0.22,
+        0.22,
         0.73,
         0.32
       ],
       "tail": [
-        -0.24,
+        0.24,
         0.41,
         0.365
       ],
@@ -140,12 +140,12 @@
       "role": "lower-leg.front.left",
       "parent": "upper-leg.front.left",
       "head": [
-        -0.24,
+        0.24,
         0.41,
         0.365
       ],
       "tail": [
-        -0.24,
+        0.24,
         0.1,
         0.32
       ],
@@ -158,12 +158,12 @@
       "role": "paw.front.left",
       "parent": "lower-leg.front.left",
       "head": [
-        -0.24,
+        0.24,
         0.1,
         0.32
       ],
       "tail": [
-        -0.24,
+        0.24,
         0.065,
         0.45
       ],
@@ -176,12 +176,12 @@
       "role": "upper-leg.front.right",
       "parent": "chest",
       "head": [
-        0.22,
+        -0.22,
         0.73,
         0.32
       ],
       "tail": [
-        0.24,
+        -0.24,
         0.41,
         0.365
       ],
@@ -194,12 +194,12 @@
       "role": "lower-leg.front.right",
       "parent": "upper-leg.front.right",
       "head": [
-        0.24,
+        -0.24,
         0.41,
         0.365
       ],
       "tail": [
-        0.24,
+        -0.24,
         0.1,
         0.32
       ],
@@ -212,12 +212,12 @@
       "role": "paw.front.right",
       "parent": "lower-leg.front.right",
       "head": [
-        0.24,
+        -0.24,
         0.1,
         0.32
       ],
       "tail": [
-        0.24,
+        -0.24,
         0.065,
         0.45
       ],
@@ -230,12 +230,12 @@
       "role": "upper-leg.rear.left",
       "parent": "pelvis",
       "head": [
-        -0.22,
+        0.22,
         0.73,
         -0.34
       ],
       "tail": [
-        -0.24,
+        0.24,
         0.41,
         -0.29500000000000004
       ],
@@ -248,12 +248,12 @@
       "role": "lower-leg.rear.left",
       "parent": "upper-leg.rear.left",
       "head": [
-        -0.24,
+        0.24,
         0.41,
         -0.29500000000000004
       ],
       "tail": [
-        -0.24,
+        0.24,
         0.1,
         -0.34
       ],
@@ -266,12 +266,12 @@
       "role": "paw.rear.left",
       "parent": "lower-leg.rear.left",
       "head": [
-        -0.24,
+        0.24,
         0.1,
         -0.34
       ],
       "tail": [
-        -0.24,
+        0.24,
         0.065,
         -0.21000000000000002
       ],
@@ -284,12 +284,12 @@
       "role": "upper-leg.rear.right",
       "parent": "pelvis",
       "head": [
-        0.22,
+        -0.22,
         0.73,
         -0.34
       ],
       "tail": [
-        0.24,
+        -0.24,
         0.41,
         -0.29500000000000004
       ],
@@ -302,12 +302,12 @@
       "role": "lower-leg.rear.right",
       "parent": "upper-leg.rear.right",
       "head": [
-        0.24,
+        -0.24,
         0.41,
         -0.29500000000000004
       ],
       "tail": [
-        0.24,
+        -0.24,
         0.1,
         -0.34
       ],
@@ -320,12 +320,12 @@
       "role": "paw.rear.right",
       "parent": "lower-leg.rear.right",
       "head": [
-        0.24,
+        -0.24,
         0.1,
         -0.34
       ],
       "tail": [
-        0.24,
+        -0.24,
         0.065,
         -0.21000000000000002
       ],
@@ -410,12 +410,12 @@
       "role": "eye.left",
       "parent": "head",
       "head": [
-        -0.1,
+        0.1,
         1.015,
         0.845
       ],
       "tail": [
-        -0.1,
+        0.1,
         1.015,
         0.92
       ],
@@ -428,12 +428,12 @@
       "role": "ear.left",
       "parent": "head",
       "head": [
-        -0.19,
+        0.19,
         1.055,
         0.52
       ],
       "tail": [
-        -0.27,
+        0.27,
         0.89,
         0.48
       ],
@@ -446,12 +446,12 @@
       "role": "eye.right",
       "parent": "head",
       "head": [
-        0.1,
+        -0.1,
         1.015,
         0.845
       ],
       "tail": [
-        0.1,
+        -0.1,
         1.015,
         0.92
       ],
@@ -464,12 +464,12 @@
       "role": "ear.right",
       "parent": "head",
       "head": [
-        0.19,
+        -0.19,
         1.055,
         0.52
       ],
       "tail": [
-        0.27,
+        -0.27,
         0.89,
         0.48
       ],
@@ -589,7 +589,7 @@
       ],
       "solver": "two-bone",
       "pole": [
-        -0.24,
+        0.24,
         0.4,
         1.12
       ],
@@ -606,7 +606,7 @@
       ],
       "solver": "two-bone",
       "pole": [
-        0.24,
+        -0.24,
         0.4,
         1.12
       ],
@@ -623,7 +623,7 @@
       ],
       "solver": "two-bone",
       "pole": [
-        -0.24,
+        0.24,
         0.4,
         0.46
       ],
@@ -640,7 +640,7 @@
       ],
       "solver": "two-bone",
       "pole": [
-        0.24,
+        -0.24,
         0.4,
         0.46
       ],
@@ -818,5 +818,6 @@
       0.95
     ]
   ],
-  "fitting_notes": "Approved 3D landmarks take precedence. Bounds and region centerlines need anatomical review."
+  "fitting_notes": "Approved 3D landmarks take precedence. Bounds and region centerlines need anatomical review.",
+  "side_convention": "character"
 }

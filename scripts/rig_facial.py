@@ -7,6 +7,7 @@ import numpy as np
 from rig_constraints import apply_constraints
 from rig_errors import require
 from rig_math import axis_angle, qmatrix, qmul, quaternion, unit
+from rig_sides import left_sign, role_side
 from rig_skeleton import evaluate_fk, hierarchy_order, rotate_bone
 
 
@@ -275,12 +276,14 @@ def appendage_controls(rig, pose: dict, *, time=0., tail_curl=0., tail_wag=0.,
     require(not (wing_flap or wing_fold or wing_twist) or wings, 'RIG_WING_UNAVAILABLE', 'Character has no requested wing joints.')
     phase = (int(seed) % 65536)*.013
     rest_world = evaluate_fk(rig.skeleton) if wing_twist else {}
+    left = left_sign(rig.skeleton)
     for i, bone in enumerate(tails):
         angle = tail_curl*.65+tail_wag*.38*math.sin(2*math.pi*time-i*.45)
         angle += secondary*.15*math.sin(time*7-i*.6+phase)*math.exp(-.35*time)
         result = rotate_bone(rig.skeleton, result, bone['id'], qmul(axis_angle([1, 0, 0], tail_curl*.4), axis_angle([0, 0, 1], angle)))
     for bone in wings:
-        sign = -1 if bone['role'].endswith('.left') else 1
+        # Both wings beat together: the one on +X turns the other way.
+        sign = {'left': left, 'right': -left}.get(role_side(bone['role']), 1)
         angle = sign*(wing_flap*.7*math.sin(2*math.pi*time)+wing_fold*.7)
         # rotate_bone composes Rrest * Rdelta * S, so the twist acts after
         # local rest scale. Undo the full rest world (including the parent),

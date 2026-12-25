@@ -25,6 +25,7 @@ examples/rig-3d/** -text linguist-generated
 assets/rig-viewer/** -text
 assets/rig-viewer/vendor/** linguist-vendored
 rig-templates/*.json text eol=lf
+rig-templates/v1/*.json text eol=lf
 
 # Scene3D example manifests hash the exact original JSON and mesh bytes.
 examples/scene3d-contracts/** -text

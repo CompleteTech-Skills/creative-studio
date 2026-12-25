@@ -135,6 +135,13 @@ def validate_rig(rig, *, require_animation=False) -> dict:
     except (RigError, ValueError, KeyError) as exc:
         _check(report, 'skin', False, str(exc));return report
     report['metrics'].update(weight_sum_max_error=weight_error, bind_pose_max_error_m=bind_error, nonfinite_vertices=0)
+    from rig_sides import side_report
+    sides = side_report(rig)
+    if sides['agree'] or sides['opposite']:
+        _check(report, 'side-names', not sides['opposite'],
+               'Side-named shapes move the side that the joints call left and right.' if not sides['opposite'] else
+               'These shapes move the opposite side from the joints of the same name: '+', '.join(sides['opposite'][:8])+'.',
+               len(sides['opposite']), warning=bool(sides['opposite']))
     height = max(m.positions[:, 1].max() for m in rig.geometry.meshes)-min(m.positions[:, 1].min() for m in rig.geometry.meshes)
     contact_tolerance = min(.01, max(height*.01, 1e-5));maximum = 0.;distinct = set();contact_max = 0.;drift_max = 0.;key_total = 0
     orientation_max, orientation_samples, orientation_ok = None, 0, True

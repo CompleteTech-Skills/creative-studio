@@ -81,7 +81,11 @@ def dispatch(args):
     rig=load_rig(args.run_dir)
     if name=='facial-controls':
         from rig_facial import expression_catalog
-        return expression_catalog(rig)
+        result=expression_catalog(rig)
+        if rig.manifest['skeleton']:
+            from rig_sides import side_report
+            result['side_names']=side_report(rig)
+        return result
     if name=='resume':return resume(args.run_dir)
     if name in ('analyze','validate','test-motion'):return mutate(args.run_dir,name,dict(require_animation=getattr(args,'require_animation',False)))
     if name=='auto':
@@ -93,7 +97,7 @@ def dispatch(args):
         require(args.file,'RIG_ARGUMENT','--file must contain limit overrides.');return mutate(args.run_dir,name,dict(limits=read_json(args.file)))
     if name=='inspect':
         from rig_skeleton import inspect_skeleton
-        return dict(skeleton=inspect_skeleton(rig.skeleton),controllers=rig.manifest['controllers'],attachments=rig.manifest['attachments'])
+        return dict(side_convention=rig.skeleton.get('side_convention'),skeleton=inspect_skeleton(rig.skeleton),controllers=rig.manifest['controllers'],attachments=rig.manifest['attachments'])
     if name=='weights-inspect':
         require(args.mesh in rig.weights,'RIG_MESH','Mesh is not bound.');skin=rig.weights[args.mesh]
         require(0<=args.vertex<len(skin.weights),'RIG_VERTEX_INDEX','Vertex index is out of range.')
@@ -138,6 +142,12 @@ def dispatch(args):
         from rig_import import load_character_model
         value=load_character_model(args.source,blender=args.blender,limits=rig.manifest['limits'])
         require(value.clips,'RIG_ANIMATION_IMPORT','Input contains no executable animation channels.')
+        from rig_sides import named_convention
+        names={b['id'] for b in rig.skeleton['bones']}
+        if value.skeleton is not None and any(b['id'] in names for b in value.skeleton['bones']):
+            sides={named_convention(value.skeleton),named_convention(rig.skeleton)}-{None}
+            require(len(sides)<2,'RIG_SIDES','These channels and this rig call opposite sides left.',
+                    correction='Import the source as its own rig and retarget its clip.')
         results=[]
         for clip in value.clips.values():
             clip['rig_id']=rig.manifest['id'];clip['skeleton_version']=rig.skeleton['version']

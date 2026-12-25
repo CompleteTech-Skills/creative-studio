@@ -433,7 +433,7 @@ class RigSpecializationTests(unittest.TestCase):
         with self.assertRaises(RigError):attach_prop(r,pose,attached,'grip.left')
         with self.assertRaises(RigError):transfer_prop(r,pose,other,pose,attached,'grip.left')
     def test_object_relative_grasp_meets_actual_socket(self):
-        r=self.humanoid;p=neutral_pose(r.skeleton);target=decompose(np.eye(4));target['translation']=[.35,1.25,.45]
+        r=self.humanoid;p=neutral_pose(r.skeleton);target=decompose(np.eye(4));target['translation']=[-.35,1.25,.45]
         result=solve_grasp(r,p,'arm.right','grip.right',target,decompose(np.eye(4)))
         self.assertTrue(result['reachable']);self.assertLess(result['residual_m'],.001)
     def test_mirroring_requires_explicit_symmetry_approval(self):
