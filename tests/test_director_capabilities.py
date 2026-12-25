@@ -100,6 +100,17 @@ class CapabilityTests(unittest.TestCase):
             self.assertFalse(result['success']);self.assertEqual(result['reason'],'timeout');self.assertEqual(text,'')
             self.assertFalse((Path(directory).resolve()/'worker-output.txt').exists())
 
+    def test_worker_inherits_only_the_named_variables(self):
+        import sys
+        script='import json,os;print(json.dumps(dict(os.environ)))'
+        inherited={'DISPLAY':':synthetic','SYNTHETIC_API_TOKEN':'synthetic','HTTPS_PROXY':'http://synthetic.invalid'}
+        with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,inherited):
+            result,text=cap._worker([sys.executable,'-c',script],directory,20)
+        self.assertTrue(result['success'])
+        environment=json.loads(text)
+        self.assertEqual(environment['DISPLAY'],':synthetic')
+        self.assertEqual({name for name in inherited if name in environment},{'DISPLAY'})
+
     def test_failed_gpu_explicit_cpu_fallback(self):
         import sys
         with tempfile.TemporaryDirectory() as directory,patch.object(cap,'_blender_probe',return_value={'success':False,'reason':'worker-failed'}):
