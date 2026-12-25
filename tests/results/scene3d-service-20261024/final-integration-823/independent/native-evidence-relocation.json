@@ -9,7 +9,7 @@
     {
       "original": "tests/results/scene3d-service-20261024/final-integration-823/independent/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_blender_reopens_and_deforms/blender.json",
       "relocated": "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/blender-reopen/blender.json",
-      "sha256": "284a22b0b99a318c44a1a1f31c61945fd163e3e75b87a50a6814f506fab451fd"
+      "sha256": "3eb095ba10374df454ce13ae4baf400f7ebbe7aff5d8007805b29e7d97f27d32"
     },
     {
       "original": "tests/results/scene3d-service-20261024/final-integration-823/independent/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_threejs_vertex_comparison/browser-rest.json",

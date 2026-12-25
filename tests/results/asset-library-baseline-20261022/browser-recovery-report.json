@@ -15,7 +15,7 @@
       ],
       "cwd": "/workspace/scratch/2a0543d2545a/hatch-pet",
       "environment_overrides": {
-        "HATCH_BROWSER_EXECUTABLE": "/root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
+        "HATCH_BROWSER_EXECUTABLE": "<cache-dir>/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
       },
       "started_at": "2026-10-22T18:34:54.770089+00:00",
       "duration_seconds": 2.559,
@@ -48,7 +48,7 @@
       ],
       "cwd": "/workspace/scratch/2a0543d2545a/hatch-pet",
       "environment_overrides": {
-        "HATCH_BROWSER_EXECUTABLE": "/root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
+        "HATCH_BROWSER_EXECUTABLE": "<cache-dir>/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
       },
       "started_at": "2026-10-22T18:34:57.329930+00:00",
       "duration_seconds": 23.342,
@@ -81,7 +81,7 @@
       ],
       "cwd": "/workspace/scratch/2a0543d2545a/hatch-pet",
       "environment_overrides": {
-        "HATCH_BROWSER_EXECUTABLE": "/root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
+        "HATCH_BROWSER_EXECUTABLE": "<cache-dir>/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
       },
       "started_at": "2026-10-22T18:35:20.672109+00:00",
       "duration_seconds": 4.256,

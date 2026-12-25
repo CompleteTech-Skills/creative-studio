@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject absolute local paths added since the merge base of two commits."""
+"""Reject absolute local paths in added lines, or in every tracked text file."""
 
 import argparse
 import re
@@ -15,6 +15,10 @@ LOCAL_PATH = re.compile(
 )
 HUNK_START = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 SAFE_FILENAME = re.compile(rb"[A-Za-z0-9._ /-]+")
+# Text that looks like a local path but is not one. Only the whole-tree scan
+# accepts it: reviewer IDs under a role label, and Blender's own build path.
+REVIEWER_LABEL = re.compile(rb"(?:assistant:|Reviewer: `)\Z")
+BLENDER_BUILD = b"/home/" + b"blender/git/"
 
 
 def git_output(*args):
@@ -40,6 +44,13 @@ def added_lines(patch):
             line_number += 1
 
 
+def report(filename, line_number, fallback):
+    location = fallback
+    if filename and SAFE_FILENAME.fullmatch(filename) and not LOCAL_PATH.search(b"/" + filename):
+        location = filename.decode("ascii")
+    print(f"{location}:{line_number}: absolute local path", file=sys.stderr)
+
+
 def report_paths(merge_base, head):
     matches = 0
     with subprocess.Popen(
@@ -55,30 +66,68 @@ def report_paths(merge_base, head):
             if not LOCAL_PATH.search(line):
                 continue
             matches += 1
-            location = "changed file"
-            if filename and SAFE_FILENAME.fullmatch(filename) and not LOCAL_PATH.search(b"/" + filename):
-                location = filename.decode("ascii")
-            print(f"{location}:{line_number}: absolute local path", file=sys.stderr)
+            report(filename, line_number, "changed file")
         if diff.wait():
             raise subprocess.CalledProcessError(diff.returncode, "git diff")
     return matches
 
 
+def is_known_text(line, start):
+    return line.startswith(BLENDER_BUILD, start) or bool(
+        line.startswith(b"/root", start) and REVIEWER_LABEL.search(line[:start])
+    )
+
+
+def report_tracked(commit):
+    # git grep finds candidate lines and skips binary files. It ends with 1
+    # when there are none.
+    grep = subprocess.run(
+        [
+            "git", "grep", "-I", "-i", "-n", "-z", "--no-color", "--full-name",
+            "-E", "-e", r"(home|users|root)[/\\]", commit, "--", ":/",
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    if grep.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(grep.returncode, "git grep")
+    matches = 0
+    for record in grep.stdout.split(b"\n"):
+        fields = record.split(b"\0", 2)
+        if len(fields) != 3:
+            continue
+        location, line_number, line = fields
+        if all(is_known_text(line, match.start()) for match in LOCAL_PATH.finditer(line)):
+            continue
+        matches += 1
+        report(location.removeprefix(commit + b":"), int(line_number), "tracked file")
+    return matches
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("base", help="target branch commit")
-    parser.add_argument("head", help="proposed branch commit")
+    parser.add_argument("base", nargs="?", help="target branch commit")
+    parser.add_argument("head", nargs="?", help="proposed branch commit")
+    parser.add_argument("--tracked", metavar="COMMIT", help="scan every text file of one commit")
     args = parser.parse_args()
+    if args.tracked is None and args.head is None:
+        parser.error("give a base and a head commit, or --tracked COMMIT")
+    if args.tracked is not None and args.base is not None:
+        parser.error("--tracked takes no base or head commit")
 
     try:
+        if args.tracked is not None:
+            commit = git_output("rev-parse", "--verify", "--end-of-options", args.tracked + "^{commit}")
+            return finish(report_tracked(commit))
         base = git_output("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}")
         head = git_output("rev-parse", "--verify", "--end-of-options", args.head + "^{commit}")
         merge_base = git_output("merge-base", base, head)
-        matches = report_paths(merge_base, head)
+        return finish(report_paths(merge_base, head))
     except (OSError, subprocess.CalledProcessError):
-        print("Evidence path check could not compare the Git commits.", file=sys.stderr)
+        print("Evidence path check could not read the Git commits.", file=sys.stderr)
         return 2
 
+
+def finish(matches):
     if matches:
         print("Use <local-work-dir>/ or a repository-relative path.", file=sys.stderr)
         return 1

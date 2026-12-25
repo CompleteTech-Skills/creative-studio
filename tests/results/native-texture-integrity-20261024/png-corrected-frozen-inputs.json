@@ -2,7 +2,7 @@
   "exit_code": 0,
   "wall_seconds": 24.017751932144165,
   "command": [
-    "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+    "<cache-dir>/hatch-fleet/rig-py312/bin/python",
     "-B",
     "-m",
     "unittest",

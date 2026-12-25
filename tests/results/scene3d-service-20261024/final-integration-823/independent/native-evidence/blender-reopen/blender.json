@@ -18,7 +18,7 @@
   "blender_version": "4.5.3 LTS",
   "bones": 3,
   "command": [
-    "/home/complete/.cache/hatch-fleet/blender-4.5.3-linux-x64/blender",
+    "<cache-dir>/hatch-fleet/blender-4.5.3-linux-x64/blender",
     "--background",
     "--factory-startup",
     "--disable-autoexec",

@@ -7,12 +7,13 @@ import tempfile
 import unittest
 
 
-CHECK = Path(__file__).resolve().parents[1] / "scripts" / "check_evidence_paths.py"
+ROOT = Path(__file__).resolve().parents[1]
+CHECK = ROOT / "scripts" / "check_evidence_paths.py"
 RECEIPT = "tests/results/synthetic/receipt.log"
 ACCOUNT = "synthetic-operator"
 LINUX = "/home/" + ACCOUNT + "/artifact"
 MACOS = "/Users/" + ACCOUNT + "/artifact"
-ROOT = "/root" + "/" + "synthetic-artifact"
+ROOT_PATH = "/root" + "/" + "synthetic-artifact"
 WINDOWS = "\\".join(("C:", "Users", ACCOUNT, "artifact"))
 
 
@@ -43,17 +44,17 @@ class EvidencePathGuard(unittest.TestCase):
         self.git("commit", "-qm", message)
         return self.git("rev-parse", "HEAD")
 
-    def scan(self, base, head="HEAD"):
+    def scan(self, *args, repo=None):
         return subprocess.run(
-            [sys.executable, str(CHECK), base, head], cwd=self.repo,
+            [sys.executable, str(CHECK), *args], cwd=repo or self.repo,
             capture_output=True, text=True, check=False,
         )
 
     def test_rejects_added_local_paths_across_committed_files(self):
         escaped_windows = WINDOWS.replace("\\", "\\\\")
-        variants = [LINUX, MACOS, ROOT, WINDOWS, escaped_windows, "file://" + LINUX]
+        variants = [LINUX, MACOS, ROOT_PATH, WINDOWS, escaped_windows, "file://" + LINUX]
         self.write("new evidence.log", "\n".join(f"++ {path}" for path in variants))
-        self.write("docs/other.txt", f"receipt: {ROOT}\n")
+        self.write("docs/other.txt", f"receipt: {ROOT_PATH}\n")
         result = self.scan(self.base, self.commit("Add synthetic paths"))
 
         self.assertEqual(result.returncode, 1)
@@ -81,13 +82,53 @@ class EvidencePathGuard(unittest.TestCase):
         self.assertEqual(self.scan(target, head).returncode, 0)
 
     def test_omits_sensitive_filename(self):
-        self.write("home/" + ACCOUNT + "/new.txt", ROOT)
+        self.write("home/" + ACCOUNT + "/new.txt", ROOT_PATH)
         result = self.scan(self.base, self.commit("Add a synthetic filename"))
         self.assertEqual(result.returncode, 1)
         self.assertIn("changed file:1:", result.stderr)
         self.assertNotIn(ACCOUNT, result.stderr)
 
     def test_missing_commit_returns_error_without_echoing_input(self):
-        result = self.scan("synthetic-missing-ref")
+        result = self.scan("synthetic-missing-ref", "HEAD")
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("synthetic-missing-ref", result.stderr)
+
+    def test_tracked_scan_reports_old_lines_of_each_path_form(self):
+        self.write(RECEIPT, f"kept\n{LINUX}\n")
+        self.write("docs/mac.md", f"`{MACOS}`\n")
+        self.write("windows.json", '{"path": "' + WINDOWS.replace("\\", "\\\\") + '"}\n')
+        self.write("home/" + ACCOUNT + "/log.txt", ROOT_PATH)
+        self.commit("Add synthetic paths")
+        self.write("unrelated.txt", "clean\n")
+        result = self.scan("--tracked", self.commit("Leave the old lines alone"))
+
+        self.assertEqual(result.returncode, 1)
+        for location in (RECEIPT + ":2:", "docs/mac.md:1:", "windows.json:1:", "tracked file:1:"):
+            self.assertIn(location, result.stderr)
+        self.assertEqual(result.stderr.count("absolute local path"), 4)
+        self.assertNotIn("synthetic-", result.stderr)
+
+    def test_tracked_scan_accepts_known_text_but_not_beside_a_local_path(self):
+        reviewer = "/root" + "/review_task"
+        blender = "/home" + "/blender/git/blender.git/source"
+        allowed = [
+            f'"id": "assistant:{reviewer}"', f"Reviewer: `{reviewer}`", f"map='{blender}'",
+            "<cache-dir>/tool", "<local-work-dir>/tool", "examples" + LINUX, "~/.cache/tool", "home/page",
+        ]
+        self.write(RECEIPT, "\n".join(allowed) + "\n")
+        self.write("picture.bin", "\0" + LINUX)
+        result = self.scan("--tracked", self.commit("Add allowed text"))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+        self.write(RECEIPT, f"assistant:{reviewer} {LINUX}\nReviewer: {reviewer}\nassistant:{LINUX}\n")
+        result = self.scan("--tracked", self.commit("Add local paths"))
+        self.assertEqual(result.stderr.count("absolute local path"), 3)
+
+    def test_tracked_scan_needs_one_commit(self):
+        self.assertEqual(self.scan("--tracked", "synthetic-missing-ref").returncode, 2)
+        self.assertEqual(self.scan("--tracked", "HEAD", self.base).returncode, 2)
+        self.assertEqual(self.scan(self.base).returncode, 2)
+
+    def test_this_repository_has_no_local_paths(self):
+        result = self.scan("--tracked", "HEAD", repo=ROOT)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))

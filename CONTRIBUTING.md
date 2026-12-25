@@ -43,10 +43,15 @@ solver behavior, external interoperability or artistic acceptance.
 
 Keep historical logs and receipts bound to their original revisions. New
 evidence supplements them; it does not rewrite an earlier failure or approval.
+The one exception is local path text, which #1158 replaced in place. Its
+[receipt](tests/results/local-path-scrub-20261225/receipt.json) lists each
+changed file with its checksum before and after.
 Use repository-relative paths in new evidence. For paths outside the repository,
 use a placeholder such as `<local-work-dir>/inputs/example.json`. Pull request
 CI checks added text lines for absolute home-directory paths, including any
 added lines in existing receipts.
+The tests also scan every tracked text file. Run
+`python scripts/check_evidence_paths.py --tracked HEAD` to check a commit first.
 The existing workflow files define independent 2D, rig/native and Model3D gates.
 Preserve optional dependency isolation and all applicable integration gates.
 Use PRs for substantial documentation or implementation changes. Check the
