@@ -134,6 +134,109 @@ class ProductionPreviewTests(unittest.TestCase):
         self.page.wait_for_function("!hatchPreview.playing && hatchPreview.renderedFrame === 23")
         self.assertEqual(self.page.locator("#play").inner_text(), "Play")
 
+    def hold_frame(self, frame):
+        """Seek to a frame, keep its picture loading, and return the held request."""
+        held = []
+        self.page.route("**/" + self.manifest["frames"][frame]["path"], lambda route: held.append(route))
+        self.page.evaluate("frame => hatchPreview.seek(frame)", frame)
+        for _ in range(3000):
+            if held:
+                break
+            self.page.wait_for_timeout(10)
+        self.assertTrue(held, "the browser never requested the picture")
+        self.assertEqual(self.page.evaluate("hatchPreview.frame"), frame)
+        self.assertNotEqual(self.page.evaluate("hatchPreview.renderedFrame"), frame)
+        return held[0]
+
+    def test_typed_frame_number_survives_a_frame_that_finishes_loading(self):
+        field = self.page.locator("#frame-number")
+        # Typing 0 changes nothing in the field, so the browser sends no change event for it.
+        for loading, typed, key in ((5, 22, "Tab"), (6, 0, "Tab"), (7, 0, "Enter")):
+            with self.subTest(typed=typed, key=key):
+                self.page.reload()
+                self.page.wait_for_function("window.hatchPreview && hatchPreview.renderedFrame === 0")
+                request = self.hold_frame(loading)
+                field.fill(str(typed))
+                request.continue_()
+                self.page.wait_for_function("value => hatchPreview.renderedFrame === value", arg=loading)
+                self.assertEqual(field.input_value(), str(typed))
+                field.press(key)
+                self.page.wait_for_function("value => hatchPreview.renderedFrame === value", arg=typed)
+                self.assertEqual(field.input_value(), str(typed))
+
+    def test_frame_painted_between_focus_and_typing_keeps_the_selection(self):
+        field = self.page.locator("#frame-number")
+        request = self.hold_frame(1)
+        field.focus()
+        field.select_text()
+        request.continue_()
+        self.page.wait_for_function("hatchPreview.renderedFrame === 1")
+        self.assertIn("1 / 23", self.page.locator("#frame-label").inner_text())
+        self.page.keyboard.type("10")
+        self.assertEqual(field.input_value(), "10")
+        field.press("Tab")
+        self.page.wait_for_function("hatchPreview.renderedFrame === 10")
+
+    def test_enter_escape_and_leaving_the_field_show_the_current_frame(self):
+        field = self.page.locator("#frame-number")
+        field.fill("999")
+        field.press("Enter")
+        self.page.wait_for_function("hatchPreview.renderedFrame === 23")
+        self.assertEqual(field.input_value(), "23")
+        self.assertTrue(field.evaluate("node => node === document.activeElement"))
+        field.fill("4")
+        field.press("Escape")
+        self.assertEqual(field.input_value(), "23")
+        self.assertEqual(self.page.evaluate("hatchPreview.frame"), 23)
+        # Focus alone holds the number still during playback. Escape and leaving let it follow again.
+        for leave in (lambda: field.press("Escape"), lambda: field.press("Tab")):
+            self.page.evaluate("hatchPreview.seek(20)")
+            self.page.wait_for_function("hatchPreview.renderedFrame === 20")
+            field.focus()
+            self.page.evaluate("hatchPreview.play()")
+            self.page.wait_for_function("!hatchPreview.playing && hatchPreview.renderedFrame === 23")
+            self.assertEqual(field.input_value(), "20")
+            leave()
+            self.assertEqual(field.input_value(), "23")
+            self.page.evaluate("hatchPreview.seek(2)")
+            self.page.wait_for_function("hatchPreview.renderedFrame === 2")
+            self.assertEqual(field.input_value(), "2")
+
+    def test_typed_frame_number_survives_playback(self):
+        field = self.page.locator("#frame-number")
+        self.page.locator("#play").click()
+        self.page.wait_for_function("hatchPreview.frame >= 1")
+        field.fill("10")
+        self.page.wait_for_function("!hatchPreview.playing && hatchPreview.renderedFrame === 23")
+        self.assertEqual(field.input_value(), "10")
+        field.press("Tab")
+        self.page.wait_for_function("hatchPreview.renderedFrame === 10")
+
+    def test_failed_picture_does_not_drop_a_newer_seek(self):
+        request = self.hold_frame(5)
+        self.page.evaluate("hatchPreview.seek(22)")
+        request.abort()
+        self.page.wait_for_function("hatchPreview.renderedFrame === 22")
+        # A picture that fails while its frame is still wanted is reported.
+        self.hold_frame(7).abort()
+        self.page.locator("#error", has_text=self.manifest["frames"][7]["path"]).wait_for()
+        self.assertEqual(self.page.evaluate("hatchPreview.renderedFrame"), 22)
+        self.page.evaluate("hatchPreview.seek(21)")
+        self.page.wait_for_function("hatchPreview.renderedFrame === 21")
+
+    def test_playback_stops_and_names_a_missing_picture(self):
+        # The picture fails after playback has moved past its frame, or has already ended.
+        for frame, moment in ((5, "hatchPreview.frame >= 7"), (6, "!hatchPreview.playing && hatchPreview.frame === 23")):
+            with self.subTest(moment=moment):
+                request = self.hold_frame(frame)
+                self.page.evaluate("hatchPreview.play()")
+                self.page.wait_for_function(moment)
+                request.abort()
+                self.page.locator("#error", has_text=self.manifest["frames"][frame]["path"]).wait_for()
+                self.assertFalse(self.page.evaluate("hatchPreview.playing"))
+                self.page.evaluate("hatchPreview.seek(1)")
+                self.page.wait_for_function("hatchPreview.renderedFrame === 1")
+
     def test_audio_seek_is_stable_and_reduced_motion_does_not_autoplay(self):
         self.assertIn("Reduced motion", self.page.locator("#status").inner_text())
         self.assertFalse(self.page.evaluate("hatchPreview.playing"))
