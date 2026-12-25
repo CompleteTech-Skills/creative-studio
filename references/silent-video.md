@@ -61,12 +61,42 @@ never rewritten in place. Six strict schemas are retained in
 The job schema defines downstream lifecycle admission; it does not claim the
 persistent scheduler/restart support tracked in #239.
 
+## Color information in PNG frames
+
+A frame may say nothing about its color, or say that it is sRGB. Reading the
+frames refuses anything else, before any encoding, and names the frame index
+and the PNG chunk. Convert such a frame to sRGB first. What counts as sRGB:
+
+| PNG chunk | Accepted value |
+| --- | --- |
+| `sRGB` | any of the four rendering intents |
+| `cICP` | 1, 13, 0, 1: BT.709 primaries, sRGB transfer, RGB, full range |
+| `gAMA` | 45455, give or take 100 |
+| `cHRM` | 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000, each give or take 100 |
+| `iCCP` | a profile that moves no test color by more than 2 of 255 on the way to sRGB; its name doesn't count |
+| `mDCV`, `cLLI` | none, they describe HDR pictures |
+
+Every one of these chunks in a file must pass, wherever it stands, because
+programs differ in which one they follow. `production.py render` writes `sRGB`.
+
+The encoder never sees these chunks. FFmpeg 4.1 and 4.2.2 ignored them, 6.1.1,
+7.0.2 and 9.0.2 copied most of them into the movie, and 9.0.2 also embedded an
+ICC profile and turned the picture by its EXIF orientation. So the private copy
+that FFmpeg reads holds only the header and the compressed pixels, byte for
+byte. The pixels are used as stored: an EXIF orientation has no effect. The
+source inventory still binds the complete original files.
+
+The movie therefore names no color space, transfer or primaries, and the
+verifier refuses one that does. It doesn't check for an embedded ICC profile or
+HDR metadata, which can only come from another encoder.
+
 ## Verification and publication
 
-The encoder copies each exact input into a private directory after checking
-hashes, file type, decoded dimensions and opaque alpha. POSIX source traversal
-uses directory descriptors and no-follow opens. Unsafe paths, aliases, symlinks,
-nonregular files, missing files and modified source hashes fail. Each source
+The encoder writes the picture of each input into a private directory after
+checking hashes, file type, decoded dimensions, opaque alpha and color. POSIX
+source traversal uses directory descriptors and no-follow opens. Unsafe paths,
+aliases, symlinks, nonregular files, missing files and modified source hashes
+fail. Each source
 inventory is limited to 18,000 frames, 2 GiB encoded total, 64 MiB per file and
 8,847,360 pixels per image; resolution axes cannot exceed 4096. Exact frame rates
 reuse the production rational validator (1–120 fps). Profiles reject odd sizes
