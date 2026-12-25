@@ -25,6 +25,8 @@ example, a project-relative `actors/hero/rig.json` yields the private
 `actors/hero` directory. It requires that exact manifest in the inventory.
 Consumers needing a Pose, scene or import report outside the native subtree use
 `capture_verified_files` with the complete selected closure instead.
+To read one whole imported asset, use the
+[import reader](scene3d-import-capture.md), which selects its files itself.
 
 The existing imported-asset `_load_verified_native` wrapper translates its
 registered native prefix and loads through this shared context, preserving its
