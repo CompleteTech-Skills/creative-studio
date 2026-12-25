@@ -1,0 +1,298 @@
+"""Angle-based normal splitting on real primitive, seamed and imported meshes."""
+import contextlib
+import copy
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from model3d_interchange import export_mesh
+from model3d_mesh import main
+from model3d_primitives import primitive
+from model3d_topology import shade_mesh, split_geometry_normals, split_normals_by_angle, topology_report
+from rig_errors import RigError
+from rig_import import load_character_model
+from rig_models import Geometry, Mesh
+
+
+def unwelded(mesh):
+    """Give every face corner its own vertex, as an STL-style source does."""
+    corners = mesh.triangles.reshape(-1)
+    return Mesh(mesh.id, mesh.positions[corners], np.arange(len(corners)).reshape(-1, 3))
+
+
+def dihedral(degrees):
+    """Two unit faces hinged on the X axis with the given angle between normals."""
+    turn = np.radians(degrees)
+    return Mesh('hinge', np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, -np.cos(turn), -np.sin(turn)]]),
+                np.array([[0, 1, 2], [1, 0, 3]]))
+
+
+class CreaseNormals(unittest.TestCase):
+    def assertCode(self, code, operation):
+        with self.assertRaises(RigError) as error:
+            operation()
+        self.assertEqual(error.exception.report['code'], code)
+
+    def assertShaded(self, result, source):
+        """Every triangle keeps its corners and every normal is a finite unit vector."""
+        np.testing.assert_array_equal(result.positions[result.triangles], source.positions[source.triangles])
+        normals = result.attributes['NORMAL']
+        self.assertTrue(np.isfinite(normals).all())
+        np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1, atol=1e-12)
+
+    def test_cylinder_caps_are_flat_and_walls_stay_smooth(self):
+        source = primitive('cylinder').mesh
+        caps = np.ptp(source.positions[source.triangles][:, :, 1], axis=1) == 0
+        # The shared vertices smear the cap: this is the defect being fixed.
+        self.assertLess(np.abs(source.attributes['NORMAL'][source.triangles[caps]][:, :, 1]).min(), .95)
+        result = split_normals_by_angle(source, crease_angle_deg=30.)
+        self.assertShaded(result, source)
+        corners = result.attributes['NORMAL'][result.triangles]
+        side = np.sign(result.positions[result.triangles[caps]][:, :, 1])
+        np.testing.assert_array_equal(corners[caps], np.stack((0*side, side, 0*side), axis=-1))
+        np.testing.assert_allclose(corners[~caps][:, :, 1], 0, atol=1e-12)
+        self.assertEqual((len(source.positions), len(result.positions)), (64, 128))
+
+    def test_box_faces_are_flat(self):
+        source = primitive('box', dict(width=2, height=3, depth=4)).mesh
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        points = result.positions[result.triangles]
+        faces = np.cross(points[:, 1]-points[:, 0], points[:, 2]-points[:, 0])
+        faces /= np.linalg.norm(faces, axis=1)[:, None]
+        np.testing.assert_array_equal(result.attributes['NORMAL'][result.triangles], np.repeat(faces[:, None], 3, axis=1))
+        self.assertEqual(len(result.positions), 24)
+
+    def test_smooth_surfaces_keep_their_indexing(self):
+        for kind in ('sphere', 'torus', 'plane'):
+            with self.subTest(kind=kind):
+                source = primitive(kind).mesh
+                result = split_normals_by_angle(source, crease_angle_deg=30.)
+                np.testing.assert_array_equal(result.positions, source.positions)
+                np.testing.assert_array_equal(result.triangles, source.triangles)
+                np.testing.assert_allclose(result.attributes['NORMAL'], source.attributes['NORMAL'], atol=1e-12)
+
+    def test_only_angles_above_the_crease_split(self):
+        for degrees, vertices in ((0, 4), (29.99, 4), (30, 4), (30.01, 6), (90, 6), (179, 6)):
+            with self.subTest(degrees=degrees):
+                source = dihedral(degrees)
+                result = split_normals_by_angle(source, 30)
+                self.assertShaded(result, source)
+                self.assertEqual(len(result.positions), vertices)
+        self.assertEqual(len(split_normals_by_angle(dihedral(179), 180).positions), 4)
+        self.assertEqual(len(split_normals_by_angle(dihedral(1), 0).positions), 6)
+        self.assertEqual(len(split_normals_by_angle(dihedral(0), 0).positions), 4)
+
+    def test_angle_equal_to_the_crease_survives_float32(self):
+        # Neighbouring walls of twelve segments meet at exactly thirty degrees.
+        source = primitive('cylinder', dict(segments=12)).mesh
+        source = Mesh('walls', source.positions.astype(np.float32), source.triangles)
+        self.assertEqual(len(split_normals_by_angle(source, 30).positions), 48)
+
+    def test_unwelded_faces_become_compact(self):
+        for kind, vertices in (('sphere', 482), ('cylinder', 128), ('box', 24)):
+            with self.subTest(kind=kind):
+                shared = primitive(kind).mesh
+                source = unwelded(shared)
+                result = split_normals_by_angle(source)
+                self.assertShaded(result, source)
+                self.assertEqual(len(result.positions), vertices)
+                expected = split_normals_by_angle(shared)
+                np.testing.assert_allclose(result.attributes['NORMAL'][result.triangles],
+                                           expected.attributes['NORMAL'][expected.triangles], atol=1e-12)
+
+    def test_signed_zero_positions_still_meet(self):
+        source = unwelded(dihedral(0))
+        source.positions = np.where(source.positions == 0, 0., source.positions)
+        source.positions[3:][source.positions[3:] == 0] = -0.
+        self.assertEqual(len(split_normals_by_angle(source).positions), 4)
+
+    def test_uv_seam_shares_normals_but_not_vertices(self):
+        source = unwelded(dihedral(20))
+        source.attributes = dict(TEXCOORD_0=np.array([[0, 0], [1, 0], [0, 1], [.5, .5], [.2, .5], [.5, .9]]),
+                                 COLOR_0=np.full((6, 4), .25))
+        source.material = 3
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        self.assertEqual((len(result.positions), result.material), (6, 3))
+        for name in ('TEXCOORD_0', 'COLOR_0'):
+            np.testing.assert_array_equal(result.attributes[name][result.triangles], source.attributes[name][source.triangles])
+        normals = result.attributes['NORMAL'][result.triangles]
+        np.testing.assert_array_equal(normals[0, [0, 1]], normals[1, [1, 0]])
+
+    def test_position_morph_values_follow_their_corners(self):
+        source = primitive('box').mesh
+        source = Mesh('box', source.positions, source.triangles, morph_defaults=dict(open=.5),
+                      morphs=dict(open=dict(POSITION=np.arange(24.).reshape(8, 3))))
+        result = split_normals_by_angle(source)
+        self.assertEqual((len(result.positions), result.morph_defaults), (24, dict(open=.5)))
+        np.testing.assert_array_equal(result.morphs['open']['POSITION'][result.triangles],
+                                      source.morphs['open']['POSITION'][source.triangles])
+
+    def test_degenerate_faces_have_unit_normals_and_do_not_bridge(self):
+        # A zero-area sliver on the cap-to-wall edge must not smooth across it.
+        source = primitive('box').mesh
+        source = Mesh('box', np.concatenate((source.positions, [[9., 9., 9.]])),
+                      np.concatenate((source.triangles, [[4, 5, 5], [4, 4, 4], [8, 8, 8]])))
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        self.assertEqual(len(result.positions), 25)
+        np.testing.assert_array_equal(np.max(np.abs(result.attributes['NORMAL']), axis=1), 1)
+        np.testing.assert_array_equal(result.attributes['NORMAL'][result.triangles[-1]], [[0, 1, 0]]*3)
+
+        line = Mesh('line', np.array([[0., 0, 0], [1, 0, 0], [2, 0, 0]]), np.array([[0, 1, 2]]),
+                    attributes=dict(NORMAL=np.array([[0., 0, 2], [0, 0, 0], [1, 0, 0]])))
+        result = split_normals_by_angle(line)
+        np.testing.assert_array_equal(result.attributes['NORMAL'], [[0, 0, 1], [0, 1, 0], [1, 0, 0]])
+
+    def test_unused_vertex_is_kept(self):
+        source = dihedral(90)
+        source.positions = np.concatenate((source.positions, [[5., 5, 5]]))
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        self.assertEqual(topology_report(result)['isolated_vertices'], [6])
+
+    def test_tiny_component_keeps_its_own_creases(self):
+        box = primitive('box').mesh
+        source = Mesh('two', np.concatenate((box.positions, box.positions*1e-9 + 3)),
+                      np.concatenate((box.triangles, box.triangles + 8)))
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        self.assertEqual(len(result.positions), 48)
+
+    def test_touching_closed_shells_stay_separate(self):
+        box = primitive('box').mesh
+        source = Mesh('two', np.concatenate((box.positions, box.positions + [1, 0, 0])),
+                      np.concatenate((box.triangles, box.triangles + 8)))
+        result = split_normals_by_angle(source)
+        self.assertEqual(len(result.positions), 48)
+        self.assertFalse(set(result.triangles[:12].flat) & set(result.triangles[12:].flat))
+
+    def test_nonmanifold_edge_smooths_only_its_flat_pair(self):
+        # A fin stands on a flat plate; three faces share one edge.
+        source = Mesh('fin', np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]]),
+                      np.array([[0, 1, 2], [1, 0, 3], [0, 1, 4]]))
+        for order in ([0, 1, 2], [2, 0, 1], [1, 2, 0]):
+            source.triangles = source.triangles[order]
+            result = split_normals_by_angle(source)
+            self.assertShaded(result, source)
+            self.assertEqual(len(result.positions), 7)
+
+    def test_skinny_valid_faces_keep_their_own_normal(self):
+        for height in (1e-15, 1e-300):
+            with self.subTest(height=height):
+                source = Mesh('skinny', np.array([[0., 0, 0], [1, 0, 0], [1, height, 0]]), np.array([[0, 1, 2]]))
+                self.assertEqual(topology_report(source)['degenerate_faces'], [])
+                result = split_normals_by_angle(source)
+                self.assertShaded(result, source)
+                np.testing.assert_array_equal(result.attributes['NORMAL'], [[0, 0, 1]]*3)
+
+    def test_faces_sharing_one_edge_pair_by_angle_not_by_order(self):
+        # Stored neighbours are far apart; 0 with 20 and 180 with 200 degrees are close.
+        turns = np.radians([0, 180, 20, 200])
+        wings = np.stack((0*turns, np.cos(turns), np.sin(turns)), axis=1)
+        source = Mesh('wings', np.concatenate(([[0., 0, 0], [1, 0, 0]], wings)),
+                      np.array([[0, 1, 2 + i] for i in range(4)]))
+        result = split_normals_by_angle(source, 30)
+        self.assertShaded(result, source)
+        self.assertEqual(len(result.positions), 8)
+        shared = result.triangles[:, :2]
+        np.testing.assert_array_equal(shared[0], shared[2])
+        np.testing.assert_array_equal(shared[1], shared[3])
+        self.assertFalse(set(shared[0]) & set(shared[1]))
+
+    def test_coplanar_faces_meeting_at_one_vertex_keep_it_shared(self):
+        source = Mesh('bowtie', np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]]),
+                      np.array([[0, 1, 2], [0, 3, 4]]))
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        np.testing.assert_array_equal(result.triangles, source.triangles)
+
+    def test_source_is_unchanged_and_result_is_repeatable(self):
+        source = primitive('cylinder').mesh
+        before = copy.deepcopy(source)
+        result = split_normals_by_angle(source)
+        np.testing.assert_array_equal(source.positions, before.positions)
+        np.testing.assert_array_equal(source.triangles, before.triangles)
+        np.testing.assert_array_equal(source.attributes['NORMAL'], before.attributes['NORMAL'])
+        again = split_normals_by_angle(result)
+        np.testing.assert_array_equal(again.triangles, result.triangles)
+        np.testing.assert_allclose(again.attributes['NORMAL'], result.attributes['NORMAL'], atol=1e-12)
+
+    def test_invalid_requests_fail(self):
+        source = primitive('box').mesh
+        for angle in (-1, 180.1, float('nan'), float('inf'), True, '30', None):
+            with self.subTest(angle=angle):
+                self.assertCode('MODEL3D_TOPOLOGY', lambda: split_normals_by_angle(source, angle))
+        self.assertCode('MODEL3D_TOPOLOGY_LIMIT', lambda: split_normals_by_angle(source, limits=dict(vertices=23)))
+        tangents = copy.deepcopy(source)
+        tangents.attributes['TANGENT'] = np.tile([1., 0, 0, 1], (8, 1))
+        self.assertCode('MODEL3D_TOPOLOGY_ATTRIBUTE', lambda: split_normals_by_angle(tangents))
+        # Opposite sheets cancel once the crease angle lets them smooth together.
+        sheets = Mesh('sheets', np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]]), np.array([[0, 1, 2], [0, 2, 1]]))
+        self.assertEqual(len(split_normals_by_angle(sheets).positions), 6)
+        self.assertCode('MODEL3D_TOPOLOGY_NORMAL', lambda: split_normals_by_angle(sheets, 180))
+
+    def test_geometry_total_vertex_budget(self):
+        first, second = primitive('box', name='a').mesh, primitive('box', name='b').mesh
+        geometry = Geometry([first, second], primitive('box').geometry().materials)
+        self.assertEqual(split_geometry_normals(geometry).vertex_count, 48)
+        self.assertCode('RIG_LIMIT_VERTICES', lambda: split_geometry_normals(geometry, limits=dict(vertices=47)))
+
+
+class CreaseExport(unittest.TestCase):
+    def invoke(self, args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(args)
+        return code, json.loads(out.getvalue() or err.getvalue())
+
+    def test_primitive_and_import_flags_split_encoded_vertices(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for suffix in ('glb', 'gltf', 'obj'):
+                with self.subTest(format=suffix):
+                    base = ['primitive', '--kind', 'cylinder', '--format', suffix]
+                    code, plain = self.invoke([*base, '--destination', str(root/(suffix+'-plain'))])
+                    self.assertEqual((code, plain['export']['vertices']), (0, 64))
+                    code, split = self.invoke([*base, '--destination', str(root/(suffix+'-split')), '--crease-angle-deg', '30'])
+                    self.assertEqual((code, split['export']['vertices'], split['topology'][0]['vertices']), (0, 128, 128))
+                    self.assertTrue(any('30 degrees' in text for text in split['export']['limitations']))
+                    self.assertFalse(any('degrees' in text for text in plain['export']['limitations']))
+                    encoded = load_character_model(root/(suffix+'-split')/('model.'+suffix)).geometry.meshes[0]
+                    normals = np.abs(encoded.attributes['NORMAL'][:, 1])
+                    self.assertTrue(np.all((normals < 1e-6) | (normals > 1-1e-6)))
+                    editable = [json.loads((root/(suffix+kind)/'editable.json').read_text()) for kind in ('-plain', '-split')]
+                    self.assertEqual(*editable)
+            source = root/'glb-plain/model.glb'
+            before = source.read_bytes()
+            code, report = self.invoke(['import', '--file', str(source), '--destination', str(root/'copy'), '--crease-angle-deg', '30'])
+            self.assertEqual((code, report['export']['vertices'], report['topology'][0]['vertices']), (0, 128, 128))
+            self.assertEqual((root/'copy/source/model.glb').read_bytes(), before)
+
+    def test_rejected_flags_publish_nothing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary)/'out'
+            base = ['primitive', '--kind', 'box', '--destination', str(destination), '--crease-angle-deg']
+            for extra, expected in ((['nan'], 'MODEL3D_TOPOLOGY'), (['181'], 'MODEL3D_TOPOLOGY'),
+                                    (['30', '--normal-mode', 'flat'], 'MODEL3D_PARAMETER')):
+                code, report = self.invoke([*base, *extra])
+                self.assertEqual((code, report['error']['code']), (2, expected))
+                self.assertFalse(destination.exists())
+
+    def test_export_does_not_change_the_source_geometry(self):
+        item = primitive('box')
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest = export_mesh(item.geometry(), Path(temporary)/'out', editable=item, crease_angle_deg=30)
+        self.assertEqual((manifest['vertices'], len(item.mesh.positions)), (24, 8))
+        np.testing.assert_array_equal(shade_mesh(item.mesh).attributes['NORMAL'], item.mesh.attributes['NORMAL'])
+
+
+if __name__ == '__main__':
+    unittest.main()

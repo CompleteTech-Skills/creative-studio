@@ -20,33 +20,40 @@ def main(argv=None):
     imported.add_argument('--scale',type=float,default=1.)
     for command in [primitive,imported]:
         command.add_argument('--destination',required=True,help='New export directory; never replaces a destination.')
+        command.add_argument('--crease-angle-deg',type=float,
+            help='Split vertex normals where face normals differ by more than this angle (0-180); omitted, vertices are not split.')
         command.add_argument('--format',choices=['glb','gltf','obj'],default='glb')
     args=parser.parse_args(argv)
     try:
         if args.command=='capabilities':
-            result=dict(schema_version=1,implemented=['bounded-primitives','editable-polygon-loops','native-import-snapshot','topology-measurement','explicit-coordinates','standalone-GLB-glTF-OBJ-export'],
+            result=dict(schema_version=1,implemented=['bounded-primitives','editable-polygon-loops','native-import-snapshot','topology-measurement','crease-angle-normals','explicit-coordinates','standalone-GLB-glTF-OBJ-export'],
                 geometry_authority='rig_models.Geometry',import_authority='rig_import.load_character_model',
                 unavailable=['general-remeshing','robust-self-intersections','provider-inference','human-production-approval'],
                 source_preservation='hash-bound snapshot; original bytes never rewritten',network_calls=False)
         else:
             from model3d_interchange import export_mesh
-            from model3d_topology import topology_report
+            from model3d_topology import split_geometry_normals,topology_report
+            def exported_topology(geometry):
+                if args.crease_angle_deg is not None:geometry=split_geometry_normals(geometry,args.crease_angle_deg)
+                return [topology_report(mesh) for mesh in geometry.meshes]
             if args.command=='primitive':
                 from model3d_primitives import primitive
                 item=primitive(args.kind,decode_json(args.parameters),name=args.name,normal_mode=args.normal_mode)
                 geometry=item.geometry()
-                result=dict(export=export_mesh(geometry,args.destination,format=args.format,editable=item),
+                result=dict(export=export_mesh(geometry,args.destination,format=args.format,editable=item,
+                        crease_angle_deg=args.crease_angle_deg),
                     editable_source=dict(positions=item.source_positions.tolist(),faces=item.faces),
-                    topology=[topology_report(mesh) for mesh in geometry.meshes])
+                    topology=exported_topology(geometry))
             else:
                 from model3d_mesh_import import import_mesh
                 from rig_errors import require
                 with import_mesh(args.file,scale=args.scale) as imported:
                     require(imported.model.skeleton is None and not imported.model.weights and not imported.model.clips,
                         'MODEL3D_EXPORT_LOSS','Standalone mesh CLI cannot export skins or animation; use their native owning exporter.')
-                    result=dict(export=export_mesh(imported.model.geometry,args.destination,format=args.format,source_snapshot=imported),
+                    result=dict(export=export_mesh(imported.model.geometry,args.destination,format=args.format,source_snapshot=imported,
+                            crease_angle_deg=args.crease_angle_deg),
                         sources=imported.source_records,provenance=imported.provenance,
-                        topology=[topology_report(mesh) for mesh in imported.model.geometry.meshes])
+                        topology=exported_topology(imported.model.geometry))
         print(json.dumps(result,indent=2,allow_nan=False));return 0
     except RigError as exc:
         print(json.dumps(dict(ok=False,error=exc.report)),file=sys.stderr);return 2
