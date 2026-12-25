@@ -109,6 +109,8 @@ Provide landmarks with `auto --landmarks landmarks.json`:
 
 Semantic mesh region IDs can come from imported `hatchRegion` extras or a `weights --regions` JSON mapping of mesh ID to allowed deform-bone IDs. These are explicit 3D annotations. A 2D mask or image decomposition does not supply hidden 3D geometry, depth, a joint position or approval.
 
+glTF allows any JSON value in `extras`. Where a file has text, a list, `null` or a number in the place of a Hatch record (`hatchSource`, `hatchRig`, `hatchBone`) or of the whole `extras`, the import goes on as if that record were not there. Bones, meshes and morph targets without a name then get a generic one. A model is a test fixture when `hatchSource` or `hatchRig` is an object that says so, whatever the other one holds.
+
 The primary weight method diffuses segment-distance seeds over actual mesh adjacency, then prunes and normalizes influences. Segmented regions constrain candidate bones. Rigid weighting serves mechanical parts. Large or unsuitable diffusion workloads use a recorded bounded distance fallback. Manual vertex locks survive regeneration. Four influences are the portable viewer profile; native data and glTF also support an explicitly configured eight-influence profile, which requires a compatible external consumer.
 
 ## Correct and version a rig

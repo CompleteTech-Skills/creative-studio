@@ -13,7 +13,7 @@ from asset_library import AssetLibrary, detect_format, file_record, read_source_
 from asset_library_contracts import MAX_FILE_BYTES, seal, validate
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, decode_json, require, timestamp
-from rig_gltf import MATERIAL_EXTENSIONS, preflight_gltf, read_gltf
+from rig_gltf import MATERIAL_EXTENSIONS, extras_object, preflight_gltf, read_gltf
 from rig_import import load_character_model
 from rig_interop import validate_gltf
 from rig_load_limits import _JSON_FACTOR, effective_limits
@@ -154,14 +154,16 @@ def _normalization_plan(document, images, scale, fixture, preflight):
                 scene['nodes'] = roots
         # Native bone tails are the one understood world-space extras field.
         for index, node in enumerate(document.json['nodes']):
-            extra = node.get('extras', {})
-            bone = extra.get('hatchBone', {}) if isinstance(extra, dict) else {}
-            if isinstance(bone, dict) and 'tail' in bone:
+            bone = extras_object(node, 'hatchBone')
+            if 'tail' in bone:
                 value['nodes'][index]['extras']['hatchBone']['tail'] = [
                     value * scale for value in bone['tail']
                 ]
     if fixture:
-        value['asset'].setdefault('extras', {}).setdefault('hatchSource', {})['fixture'] = True
+        # The mark needs objects to sit in. Other JSON values give way to it here;
+        # the retained source file still has them.
+        value['asset']['extras'] = {**extras_object(value['asset']),
+            'hatchSource': {**extras_object(value['asset'], 'hatchSource'), 'fixture': True}}
     container_bytes = 20 + (8 + packed_bytes if packed_bytes else 0)
     json_budget = (output_limit - container_bytes) // 4 * 4
     encoded = bytearray()
@@ -279,13 +281,11 @@ class ImportPipeline:
         document, images, inventory, embedded, preflight = _inspect(snapshot, self.limits)
         declarations = {name: len(document.json.get(name, []))
                         for name in ('skins', 'animations', 'materials', 'textures')}
-        extras = document.json['asset'].get('extras', {})
-        if isinstance(extras, dict):
-            fixture = fixture or any(isinstance(extras.get(key), dict) and
-                extras[key].get('fixture') is True for key in ('hatchSource', 'hatchRig'))
+        fixture = fixture or any(extras_object(document.json['asset'], key).get('fixture') is True
+                                 for key in ('hatchSource', 'hatchRig'))
         normalized = root / 'normalized.glb'
         plan = _normalization_plan(document, images, scale, fixture, preflight)
-        del document, images, extras
+        del document, images
         _write_glb(normalized, plan)
         del plan
         output_size = normalized.stat().st_size
