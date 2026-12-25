@@ -75,36 +75,22 @@ jobs:
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             brew install ffmpeg
           fi
-      - name: Look for FFmpeg on Windows
-        id: windows-ffmpeg
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $absent = !(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)
-          "absent=$($absent.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-      - name: Cache the pinned Windows FFmpeg archive
-        if: runner.os == 'Windows' && steps.windows-ffmpeg.outputs.absent == 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/ffmpeg-${{ env.WINDOWS_FFMPEG_VERSION }}-essentials_build.zip
-          key: windows-ffmpeg-${{ env.WINDOWS_FFMPEG_SHA256 }}
+      # Not cached: saving the archive takes longer than the whole install.
       - name: Install FFmpeg on Windows if absent
-        if: runner.os == 'Windows' && steps.windows-ffmpeg.outputs.absent == 'true'
+        if: runner.os == 'Windows'
+        # -TimeoutSec doesn't stop a download that stalls partway, so the step has its own limit.
+        timeout-minutes: 10
         shell: pwsh
         run: |
+          if ((Get-Command ffmpeg -ErrorAction SilentlyContinue) -and (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            exit 0
+          }
           $release = "ffmpeg-$env:WINDOWS_FFMPEG_VERSION-essentials_build"
           $uri = "https://github.com/GyanD/codexffmpeg/releases/download/$env:WINDOWS_FFMPEG_VERSION/$release.zip"
           $archive = Join-Path $env:RUNNER_TEMP "$release.zip"
-          function Test-Archive {
-            (Test-Path -LiteralPath $archive -PathType Leaf) -and
-              (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -eq $env:WINDOWS_FFMPEG_SHA256
-          }
-          # A restored archive passes the same check as a downloaded one, or is replaced.
-          if (!(Test-Archive)) {
-            Invoke-WebRequest -Uri $uri -OutFile $archive -TimeoutSec 120 -MaximumRetryCount 2 -RetryIntervalSec 2
-            if (!(Test-Archive)) {
-              throw 'FFmpeg release archive failed SHA-256 verification.'
-            }
+          Invoke-WebRequest -Uri $uri -OutFile $archive -TimeoutSec 120 -MaximumRetryCount 2 -RetryIntervalSec 2
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $env:WINDOWS_FFMPEG_SHA256) {
+            throw 'FFmpeg release archive failed SHA-256 verification.'
           }
           Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
           $bin = Join-Path $env:RUNNER_TEMP "$release/bin"
