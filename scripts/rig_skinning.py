@@ -6,7 +6,7 @@ from numbers import Integral, Real
 import numpy as np
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
-from rig_geometry import mesh_edges, vertex_normals
+from rig_geometry import connected_components, mesh_edges, seam_links, vertex_normals
 from rig_math import transform_points
 from rig_models import Geometry, Mesh, RigAsset, SkinWeights, validate_geometry
 from rig_skeleton import evaluate_fk, validate_skeleton
@@ -36,6 +36,45 @@ def _prune(dense: np.ndarray, count: int) -> tuple[np.ndarray, np.ndarray]:
     return selected.astype(np.uint16), values
 
 
+def _allowed_bones(mesh: Mesh, regions: dict[str, list[str]] | None, joint_ids: list[str]) -> list[str] | None:
+    allowed = (regions or {}).get(mesh.id)
+    return [mesh.region] if allowed is None and mesh.region in joint_ids else allowed
+
+
+def _rigid_owners(meshes: list[Mesh], heads: np.ndarray, tails: np.ndarray) -> list[np.ndarray]:
+    """One bone row per vertex of each mesh, the same across every connected part.
+
+    The meshes must share their candidate bones. They are read as one surface,
+    because an importer returns a mesh per material and often per CAD face. A
+    part follows the bone segment nearest its surface centroid. A vertex mean
+    would drift toward finely tessellated bores and fillets. Bones whose distance
+    differs by less than a millionth of the longest candidate count as tied, so
+    export rounding cannot decide; the first bone in the skeleton then wins.
+    """
+    offsets = np.cumsum([0]+[len(mesh.positions) for mesh in meshes])
+    surface = Mesh('surface', np.concatenate([np.asarray(mesh.positions, dtype=np.float64) for mesh in meshes]),
+                   np.concatenate([np.asarray(mesh.triangles, dtype=np.int64)+offset for mesh, offset in zip(meshes, offsets)]))
+    parts = connected_components(surface, seam_links(surface))
+    label = np.empty(offsets[-1], dtype=np.int64)
+    for i, part in enumerate(parts):label[part] = i
+    corners = surface.positions[surface.triangles]
+    area = np.linalg.norm(np.cross(corners[:, 1]-corners[:, 0], corners[:, 2]-corners[:, 0]), axis=1)
+    middle, member = corners.mean(axis=1), label[surface.triangles[:, 0]]
+    total = np.bincount(member, area, len(parts))
+    count = np.bincount(label, minlength=len(parts))
+    centers = np.empty((len(parts), 3))
+    for k in range(3):
+        # Loose vertices and parts without area have only their vertex mean.
+        mean = np.bincount(label, surface.positions[:, k], len(parts))/count
+        centers[:, k] = np.divide(np.bincount(member, area*middle[:, k], len(parts)), total, out=mean, where=total > 1e-24)
+    tolerance = 1e-6*float(np.linalg.norm(tails-heads, axis=1).max())
+    owner = np.empty(len(parts), dtype=np.int64)
+    for start in range(0, len(parts), 4096):
+        distances = _distances(centers[start:start+4096], heads, tails)
+        owner[start:start+4096] = np.argmax(distances <= distances.min(axis=1, keepdims=True)+tolerance, axis=1)
+    return np.split(owner[label], offsets[1:-1])
+
+
 def generate_skin_weights(geometry: Geometry, skeleton: dict, *, method='auto',
                           regions: dict[str, list[str]] | None = None, previous=None,
                           iterations=16, limits=None) -> dict[str, SkinWeights]:
@@ -49,9 +88,9 @@ def generate_skin_weights(geometry: Geometry, skeleton: dict, *, method='auto',
     world = evaluate_fk(skeleton)
     inverse = np.array([np.linalg.inv(world[name]) for name in joint_ids])
     result = {}
+    owners = {}
     for mesh in geometry.meshes:
-        allowed = (regions or {}).get(mesh.id)
-        if allowed is None and mesh.region in joint_ids:allowed = [mesh.region]
+        allowed = _allowed_bones(mesh, regions, joint_ids)
         require(allowed is None or (bool(allowed) and set(allowed) <= set(joint_ids)),
                 'RIG_WEIGHT_REGION', 'A semantic skin region references missing deform bones.', asset=mesh.id)
         indices = [i for i, b in enumerate(all_bones) if allowed is None or b['id'] in allowed]
@@ -71,10 +110,16 @@ def generate_skin_weights(geometry: Geometry, skeleton: dict, *, method='auto',
         dense_parts = []
         heads, tails = np.array([b['head'] for b in bones]), np.array([b['tail'] for b in bones])
         lengths = np.linalg.norm(tails-heads, axis=1)
+        if method == 'rigid' and len(bones) > 1 and mesh.id not in owners:
+            candidates = {b['id'] for b in bones}
+            shared = [other for other in geometry.meshes
+                      if set(_allowed_bones(other, regions, joint_ids) or joint_ids) == candidates]
+            owners.update(zip([other.id for other in shared], _rigid_owners(shared, heads, tails)))
+        owner = owners.get(mesh.id, np.zeros(len(mesh.positions), dtype=np.int64))
         for start in range(0, len(mesh.positions), 4096):
             distances = _distances(mesh.positions[start:start+4096], heads, tails)
             if method == 'rigid' or len(bones) == 1:
-                dense = np.zeros_like(distances);dense[np.arange(len(dense)), np.argmin(distances, axis=1)] = 1
+                dense = np.zeros_like(distances);dense[np.arange(len(dense)), owner[start:start+4096]] = 1
             else:
                 # Relative distances avoid underflow for vertices far from a thin segment.
                 sigma = max(.015, float(np.median(lengths))*.3)
