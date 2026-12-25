@@ -10,7 +10,9 @@ import codecs
 import copy
 from contextlib import contextmanager, ExitStack
 from fractions import Fraction
+from functools import lru_cache
 import hashlib
+import io
 import json
 import math
 import os
@@ -22,8 +24,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageCms
 from atomic_publish import (_rename_no_replace, pinned_directory, private_stage,
                             private_stage_supported)
 from production_contracts import _structural, read_json
@@ -152,7 +155,6 @@ def _read_frame(root, relative, *, index=None):
 
 
 def _image_unchecked(data, expected=None):
-    import io
     # Pillow exposes 16-bit RGB/RGBA PNGs as 8-bit RGB/RGBA. Inspect the
     # encoded IHDR before decoding so this boundary cannot silently discard
     # precision (or round nonopaque 16-bit alpha up to opaque).
@@ -183,6 +185,74 @@ def _image(data, expected=None):
         return _image_unchecked(data, expected)
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError('invalid or unsafe PNG frame') from exc
+
+
+# PNG stores these times 100000. The values are the ones the PNG specification
+# gives for sRGB; some writers round them differently in the last digits.
+SRGB_NUMBERS = {b'gAMA': (45455,),
+                b'cHRM': (31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000)}
+SRGB_NUMBER_TOLERANCE = 100
+# The mastering and light-level chunks only describe HDR pictures. The second
+# spelling of each is from the draft of the specification.
+COLOR_CHUNKS = {b'sRGB', b'cICP', b'iCCP', b'mDCV', b'mDCv', b'cLLI', b'cLLi', *SRGB_NUMBERS}
+MAX_ICC_BYTES = 1024**2
+
+
+@lru_cache(maxsize=8)
+def _icc_is_srgb(profile):
+    """Compare what the profile does to colors; its name proves nothing."""
+    levels = range(0, 256, 15)
+    colors = Image.new('RGB', (len(levels)**2, len(levels)))
+    colors.putdata([(r, g, b) for r in levels for g in levels for b in levels])
+    try:
+        transform = ImageCms.buildTransform(
+            ImageCms.ImageCmsProfile(io.BytesIO(profile)), ImageCms.createProfile('sRGB'),
+            'RGB', 'RGB', renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC)
+        converted = ImageCms.applyTransform(colors, transform)
+    except (ImageCms.PyCMSError, ImportError, OSError, TypeError, ValueError):
+        return False
+    return max(high for _, high in ImageChops.difference(colors, converted).getextrema()) <= 2
+
+
+def _chunk_is_srgb(kind, value):
+    if kind == b'sRGB':
+        return len(value) == 1 and value[0] <= 3
+    if kind == b'cICP':  # BT.709 primaries, sRGB transfer, RGB, full range
+        return value == bytes((1, 13, 0, 1))
+    if kind == b'iCCP':
+        packed = value.partition(b'\0')[2]
+        inflate = zlib.decompressobj()
+        try:
+            profile = inflate.decompress(packed[1:], MAX_ICC_BYTES)
+        except zlib.error:
+            return False
+        return packed[:1] == b'\0' and inflate.eof and _icc_is_srgb(profile)
+    expected = SRGB_NUMBERS.get(kind, ())
+    return bool(expected) and len(value) == 4*len(expected) and all(
+        abs(int.from_bytes(value[4*i:4*i+4], 'big') - number) <= SRGB_NUMBER_TOLERANCE
+        for i, number in enumerate(expected))
+
+
+def _encoder_png(data, index):
+    """Refuse a frame that says it isn't sRGB, and return only its picture.
+
+    FFmpeg versions differ in which optional chunks they read. Some copy the
+    color ones into the movie, which must stay untagged, and one turns the
+    picture by its EXIF orientation. So the encoder gets the header and the
+    compressed pixels, byte for byte, and nothing else. `_image` has already
+    decoded the frame.
+    """
+    kept, offset, kind = [data[:8]], 8, b''
+    while kind != b'IEND' and offset + 8 <= len(data):
+        end = offset + 12 + int.from_bytes(data[offset:offset+4], 'big')
+        kind = data[offset+4:offset+8]
+        if kind in (b'IHDR', b'IDAT', b'IEND'):
+            kept.append(data[offset:end])
+        elif kind in COLOR_CHUNKS and not _chunk_is_srgb(kind, data[offset+8:end-4]):
+            raise ValueError('source frame color is not sRGB at index '+str(index)+
+                             ' (PNG '+kind.decode()+' chunk); convert it to sRGB first')
+        offset = end
+    return b''.join(kept)
 
 
 def validate_source(source):
@@ -229,6 +299,7 @@ def build_source(root, frame_paths, fps, origin='synthetic'):
         im = _image(data, size)
         size = im.size
         im.close()
+        _encoder_png(data, index)
         frames.append({'index': index, 'path': relative, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)})
     source = {'schema_version': 1, 'kind': 'silent-frame-source', 'origin': origin,
               'format': 'png', 'precision': 8, 'alpha': 'opaque', 'color': 'untagged-sdr',
@@ -518,15 +589,21 @@ def capabilities(*, ffmpeg=None, ffprobe=None):
 
 
 def _snapshot(request, root, directory):
-    source = request['source']
+    """Check every source frame; with a directory, also write the encoder's copies."""
+    source, written = request['source'], []
     for frame in source['frames']:
         data = _read_frame(root, frame['path'], index=frame['index'])
         if len(data) != frame['bytes'] or hashlib.sha256(data).hexdigest() != frame['sha256']:
             raise ValueError('source frame missing/stale at index '+str(frame['index']))
         im = _image(data, (source['width'], source['height']))
         im.close()
+        picture = _encoder_png(data, frame['index'])
         if directory is not None:
-            (directory / ('%06d.png' % frame['index'])).write_bytes(data)
+            name = '%06d.png' % frame['index']
+            (directory / name).write_bytes(picture)
+            written.append({'path': name, 'bytes': len(picture),
+                            'sha256': hashlib.sha256(picture).hexdigest()})
+    return written
 
 
 def _input_snapshot_state(root, expected, *, hash_bytes=True):
@@ -714,7 +791,7 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
     pixel_checks = []
     if root is not None:
         _snapshot(request, root, None)
-        from PIL import ImageChops, ImageStat
+        from PIL import ImageStat
         with tempfile.TemporaryDirectory(prefix='silent-pixels-') as tmp:
             for index in sorted({0, expected_count//2, expected_count-1}):
                 output = Path(tmp)/('decoded-%d.png' % index)
@@ -913,15 +990,12 @@ def _encode_pinned(request, root, destination, parent_fd, *, ffmpeg=None, ffprob
         raise ValueError('insufficient free storage for bounded snapshot and output')
     with _private_stage(parent_fd) as (stage, source_fd), ExitStack() as input_scope:
         inputs = stage/'frames'; inputs.mkdir()
-        _snapshot(request, root, inputs)
+        expected_inputs = _snapshot(request, root, inputs)
         # The codec and guard use this same held directory, so replacing the
         # public frames basename cannot redirect codec reads away from the guard.
         input_fd = input_scope.enter_context(pinned_directory(inputs))
         input_authority = input_scope.enter_context(directory_capability(input_fd))
         inputs = input_authority.path
-        expected_inputs = [{'path': '%06d.png' % index, 'bytes': frame['bytes'],
-                            'sha256': frame['sha256']}
-                           for index, frame in enumerate(request['source']['frames'])]
         input_state = _input_snapshot_state(inputs, expected_inputs)
         output = stage/('output.partial'+profile['extension'])
         fps = fps_fraction(request['source']['fps'])
