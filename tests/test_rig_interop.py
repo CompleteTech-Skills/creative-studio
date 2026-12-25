@@ -52,6 +52,58 @@ class RigInterchangeTests(unittest.TestCase):
         with self.assertRaises(RigError):read_gltf(path)
         from rig_contracts import DEFAULT_LIMITS
         with self.assertRaises(RigError):load_character_model(self.rig.root/self.rig.manifest['source']['path'],limits={**DEFAULT_LIMITS,'source_bytes':8})
+    @staticmethod
+    def padded_png(size):
+        """A valid 1x1 PNG of exactly this many bytes; an ancillary chunk holds the padding."""
+        import zlib
+        chunk=lambda kind,data:struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+        head=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',1,1,8,2,0,0,0))
+        tail=chunk(b'IDAT',zlib.compress(b'\0\x10\x20\x30'))+chunk(b'IEND',b'')
+        return head+chunk(b'paDd',bytes(size-len(head)-len(tail)-12))+tail
+    def gltf_of_size(self,export,model,count,size):
+        """Give the model images that make its .gltf exactly this long, and return that export call."""
+        geometry=model.geometry if isinstance(model,RigAsset) else model
+        geometry.meshes[0].name='visage-\u00e9';geometry.textures=[dict(source=0)]
+        path=Path(self.temp.name)/'measure.gltf'
+        def images(total):
+            sizes=[total//count//4*4]*count;sizes[0]+=(total-sum(sizes))//4*4
+            geometry.images=[TextureImage(f'image{i}.png','image/png',self.padded_png(n)) for i,n in enumerate(sizes)]
+        images(1000*count);export(model,path);images(1000*count+(size-path.stat().st_size)*3//4-120)
+        export(model,path)
+        # Only plain ASCII is added, one byte of JSON for each character.
+        geometry.images[0].name='x'*(size-path.stat().st_size)+geometry.images[0].name
+        path.unlink();return lambda destination:export(model,destination)
+    def test_embedded_gltf_is_written_up_to_the_json_limit_and_refused_above_it(self):
+        from rig_errors import MAX_JSON_BYTES
+        for export,model,count in ((export_geometry,self.rig.geometry,1),(export_geometry,self.rig.geometry,14),
+                                   (export_gltf,self.rig,1),(export_gltf,self.rig,14)):
+            with self.subTest(export=export.__name__,images=count):
+                geometry=getattr(model,'geometry',model);path=Path(self.temp.name)/'limit.gltf'
+                write=self.gltf_of_size(export,model,count,MAX_JSON_BYTES);write(path)
+                self.assertEqual(path.stat().st_size,MAX_JSON_BYTES)
+                imported=load_character_model(path)
+                self.assertEqual(len(imported.geometry.images),count)
+                self.assertTrue(all(a.data==b.data for a,b in zip(imported.geometry.images,geometry.images)))
+                before=sha256(path);geometry.images[0].name+='x'
+                with self.assertRaises(RigError) as caught:write(path)
+                report=caught.exception.report
+                self.assertEqual((report['code'],report['asset'],report['expected'],report['observed']),
+                                 ('RIG_LIMIT_JSON','limit.gltf',MAX_JSON_BYTES,MAX_JSON_BYTES+1))
+                for text in (str(MAX_JSON_BYTES),str(MAX_JSON_BYTES+1),'.glb'):self.assertIn(text,report['message'])
+                self.assertIn('.glb',report['correction'])
+                self.assertEqual(sha256(path),before)
+                glb=path.with_suffix('.glb');write(glb)
+                self.assertEqual(load_character_model(glb).geometry.images[0].data,geometry.images[0].data)
+    def test_refused_embedded_gltf_leaves_no_files_and_costs_no_encoding(self):
+        import tracemalloc
+        from rig_errors import MAX_JSON_BYTES
+        builder=GltfBuilder();builder.view(bytes(MAX_JSON_BYTES));parent=Path(self.temp.name)/'exports'
+        tracemalloc.start();self.addCleanup(tracemalloc.stop)
+        with self.assertRaises(RigError) as caught:builder.write(parent/'large.gltf')
+        self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_JSON')
+        self.assertLess(tracemalloc.get_traced_memory()[1],1024*1024)
+        self.assertFalse(parent.exists())
+        builder.write(parent/'large.glb');self.assertEqual(len(read_gltf(parent/'large.glb').buffers[0]),MAX_JSON_BYTES)
     def test_sparse_accessor_and_interleaved_stride(self):
         builder=GltfBuilder();view=builder.view(np.array([[1,2,3,99],[4,5,6,99]],dtype='<f4').tobytes());builder.json['bufferViews'][view]['byteStride']=16
         builder.json['accessors']=[dict(bufferView=view,componentType=5126,count=2,type='VEC3')]
