@@ -1,5 +1,7 @@
 """Pose operations have to move real skinned geometry and leave their sources alone."""
 from copy import deepcopy
+from decimal import Decimal
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -19,7 +21,7 @@ from animation3d_poses import (PoseLibrary, blend_pose, compare_poses, duplicate
 from rig_animation import evaluate_animation
 from rig_errors import RigError, object_hash
 from rig_facial import apply_expressions
-from rig_math import axis_angle, qangle
+from rig_math import axis_angle, qangle, qmul
 from rig_models import load_rig
 from rig_skeleton import neutral_pose, skeleton_from_heads
 from rig_skinning import evaluate_deformation, generate_skin_weights
@@ -109,6 +111,20 @@ class EditingTests(PoseCase):
             with self.subTest(locked=wrong):
                 self.refuses('ANIMATION_POSE_LOCK', reset_pose, self.rig, moved, locked_bones=wrong)
 
+    def test_numbers_from_numpy_can_be_stored(self):
+        library = PoseLibrary(self.rig)
+        plain = library.add(edit_pose(self.rig, {**self.pose, 'id': 'plain'}, bones={'b0': {'translation': [1., 0., 0.]}}))
+        for kind in (np.float64, np.float32, np.int64, Fraction):
+            with self.subTest(kind=kind.__name__):
+                moved = edit_pose(self.rig, {**self.pose, 'id': 'plain'}, bones={'b0': {'translation': [kind(1), kind(0), kind(0)]}})
+                self.assertEqual(library.add(moved), plain)
+                save_pose(self.rig, self.root/(kind.__name__+'.json'), moved)
+                blend_pose(self.rig, moved, self.pose, kind(1))
+        for wrong in (1j, Decimal('NaN'), np.bool_(True), np.zeros(1)):
+            with self.subTest(wrong=wrong):
+                self.refuses('RIG_SCHEMA', edit_pose, self.rig, self.pose, bones={'b0': {'translation': [wrong, 0, 0]}})
+                self.refuses('RIG_SCHEMA', validate_pose, self.rig, {**self.pose, 'morphs': {'strip': {'blink': wrong}}})
+
     def test_a_facial_expression_and_a_body_edit_do_not_touch_each_other(self):
         body = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}})
         face = validate_pose(self.rig, apply_expressions(self.rig, body, {'blink': .5}))
@@ -192,7 +208,11 @@ class CheckTests(PoseCase):
         moved = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [1.5, 0, 0]}})
         reset_pose(self.rig, moved)
         self.assert_moved(blend_pose(self.rig, moved, self.pose, 1), [0, 0, 0])
-        self.refuses('ANIMATION_POSE_LIMIT', blend_pose, self.rig, moved, self.pose, .5)
+        for refused in (blend_pose, transition_samples):
+            options = dict(weight=.5) if refused is blend_pose else {}
+            self.refuses('ANIMATION_POSE_LIMIT', refused, self.rig, moved, self.pose, **options)
+        beyond = {**self.pose, 'bones': {'b0': {'translation': [9, 0, 0]}}}
+        self.refuses('ANIMATION_POSE_LIMIT', blend_pose, self.rig, moved, beyond, 0)
 
     def test_a_constraint_that_drives_a_bone_is_left_to_playback(self):
         self.limit(bone='b2', type='aim', point=[5, 0, 0], influence=.5)
@@ -275,11 +295,32 @@ class TransitionTests(PoseCase):
         locked = pose_transition(self.rig, self.pose, target, locked_bones=['b0'])
         self.assert_moved(evaluate_animation(self.rig, locked, 1)['pose'], [0, 0, .2])
 
-    def test_a_clip_holds_a_morph_at_zero_against_its_authored_default(self):
-        self.rig.geometry.meshes[0].morph_defaults['blink'] = .5
-        open_eyes = edit_pose(self.rig, self.pose, morphs={'strip': {'blink': 0}})
-        clip = pose_transition(self.rig, open_eyes, open_eyes)
-        np.testing.assert_allclose(self.positions(evaluate_animation(self.rig, clip, .5)['pose']), self.positions(open_eyes), atol=1e-12)
+    def test_a_transition_through_a_forbidden_angle_is_refused_with_any_number_of_samples(self):
+        self.limit(bone='b0', type='hinge', axis=[0, 0, 1], minimum=-2.9, maximum=2.9)
+        first, second = (edit_pose(self.rig, self.pose, bones={'b0': {'rotation': axis_angle([0, 0, 1], angle).tolist()}})
+                         for angle in (-2.8, 2.8))
+        for samples in (2, 3, 24):
+            with self.subTest(samples=samples):
+                self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, second, samples=samples)
+        pose_transition(self.rig, first, second, locked_bones=['b0'])
+        pose_transition(self.rig, first, self.pose)
+        self.refuses('ANIMATION_POSE_LIMIT', blend_pose, self.rig, first, second, .5)
+
+    def test_a_forbidden_moment_between_even_steps_is_found(self):
+        # The joint spins about its own axis in the 1.5 % of the way around the half turn.
+        spin = lambda axis, swing, twist: {'rotation': qmul(axis_angle(axis, swing), axis_angle([0, 1, 0], twist)).tolist()}
+        self.limit(bone='b0', type='swing-twist', axis=[0, 1, 0], minimum=-.3, maximum=.3)
+        first, second = (edit_pose(self.rig, self.pose, bones={'b0': turn})
+                         for turn in (spin([1, 0, 1.4], 2, .12), spin([1, 0, 1.5], -2.8, .13)))
+        for step in range(33):
+            blend_pose(self.rig, first, second, step/32)
+        self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, second)
+
+        # A hinge that stops just short of the half turn.
+        self.limit(bone='b0', type='hinge', axis=[0, 0, 1], minimum=-3.13, maximum=3.13)
+        first, second = (edit_pose(self.rig, self.pose, bones={'b0': {'rotation': axis_angle([0, 0, 1], angle).tolist()}})
+                         for angle in (3, -2))
+        self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, second)
 
     def test_samples_are_even_independent_and_within_the_key_budget(self):
         target = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}})

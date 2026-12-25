@@ -11,6 +11,7 @@ from copy import deepcopy
 from functools import partial
 import hashlib
 import json
+from numbers import Real
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +20,7 @@ from rig_animation import blend_poses, clip_from_poses, save_pose as write_pose
 from rig_constraints import apply_constraints
 from rig_contracts import validate_contract
 from rig_errors import MAX_JSON_BYTES, RigError, decode_json, open_payload, require as rig_require, safe_path
-from rig_math import qangle
+from rig_math import qangle, slerp
 from rig_models import RigAsset
 from rig_skeleton import evaluate_fk, mirror_pose as mirror_native_pose, neutral_pose
 from rig_skinning import evaluate_deformation
@@ -30,16 +31,27 @@ require = partial(rig_require, stage='animation3d')
 LIMIT_TYPES = ('hinge', 'ball', 'swing-twist', 'locked', 'translation')
 LIMIT_TOLERANCE = 1e-6  # radians and meters; imported clips hold 32-bit numbers
 MAX_SAMPLES = 256
+PATH_CHECKS = 32
 MAX_LIBRARY_POSES = 4096
 MAX_LIBRARY_BYTES = 64 * 1024 * 1024
 
 
+def _plain(pose):
+    """Check the contract and return a copy with plain numbers.
+
+    The contract also accepts NumPy and other number types, which a file cannot hold.
+    """
+    try:
+        return json.loads(json.dumps(validate_contract(pose, 'Pose'), default=float))
+    except (ArithmeticError, TypeError) as exc:
+        raise RigError('RIG_SCHEMA', 'Pose values must be finite real numbers.', stage='Pose') from exc
+
+
 def _evaluate(rig, pose):
     """Return a checked copy of the pose with its world matrices and geometry."""
-    validate_contract(pose, 'Pose')
+    pose = _plain(pose)
     require(pose['rig_version'] == rig.skeleton['version'], 'RIG_POSE_VERSION',
             'Pose targets a different skeleton version.')
-    pose = deepcopy(pose)
     world = evaluate_fk(rig.skeleton, pose)
     _check_limits(rig, pose)
     return pose, world, evaluate_deformation(rig, pose)
@@ -79,14 +91,18 @@ def _locked(rig, names):
     return set(names)
 
 
-def _keep_locked(rig, source, result, locked):
+def _put_back(source, result, locked):
     """Put the local channels of the locked bones back as the source had them."""
     for name in locked:
         if name in source['bones']:
             result['bones'][name] = source['bones'][name]
         else:
             result['bones'].pop(name, None)
-    return validate_pose(rig, result)
+    return result
+
+
+def _keep_locked(rig, source, result, locked):
+    return validate_pose(rig, _put_back(source, result, locked))
 
 
 def duplicate_pose(rig: RigAsset, pose: dict, identifier: str) -> dict:
@@ -108,7 +124,7 @@ def edit_pose(rig: RigAsset, pose: dict, *, bones=None, morphs=None, locked_bone
     """
     result, locked = validate_pose(rig, pose), _locked(rig, locked_bones)
     bones, morphs = ({} if value is None else value for value in (bones, morphs))
-    validate_contract({**result, 'bones': bones, 'morphs': morphs}, 'Pose')
+    _plain({**result, 'bones': bones, 'morphs': morphs})
     require(type(symmetric) is bool, 'ANIMATION_POSE_EDIT', 'Choose symmetric editing with true or false.')
     require(not set(bones) & locked, 'ANIMATION_POSE_LOCK', 'The edit changes a locked bone.',
             observed=sorted(set(bones) & locked))
@@ -198,18 +214,44 @@ def _complete(rig, pose):
 
 
 def _number(value, low, high):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high
+    return isinstance(value, Real) and not isinstance(value, bool) and low <= value <= high
 
 
 def blend_pose(rig: RigAsset, source: dict, target: dict, weight: float, *, locked_bones=()) -> dict:
     """Return the pose between ``source`` (weight 0) and ``target`` (weight 1)."""
     require(_number(weight, 0, 1), 'RIG_BLEND_WEIGHT', 'Blend weight must be within [0,1].')
     source, target, locked = validate_pose(rig, source), validate_pose(rig, target), _locked(rig, locked_bones)
-    return _keep_locked(rig, source, blend_poses(rig, source, _complete(rig, target), weight), locked)
+    return _keep_locked(rig, source, blend_poses(rig, source, _complete(rig, target), float(weight)), locked)
+
+
+def _half_turns(rig, source, target):
+    """Yield the blend weights at which a limited joint passes half a turn from rest.
+
+    There a joint can leave its range for so short a moment that even steps miss it.
+    """
+    rests = {bone['id']: bone['rest']['rotation'] for bone in rig.skeleton['bones']}
+    for limit in rig.manifest.get('controllers', {}).get('constraints', []):
+        if limit['type'] not in ('hinge', 'ball', 'swing-twist'):
+            continue
+        rest = rests[limit['bone']]
+        start = source['bones'].get(limit['bone'], {}).get('rotation', rest)
+        end = target['bones'][limit['bone']]['rotation']
+        # The product with the rest quaternion is zero at half a turn.
+        low, high, side = 0., 1., slerp(start, end, 0.) @ rest
+        if side*(slerp(start, end, 1.) @ rest) >= 0:
+            continue
+        for _ in range(60):
+            middle = (low+high)/2
+            low, high = (middle, high) if side*(slerp(start, end, middle) @ rest) > 0 else (low, middle)
+        yield middle
 
 
 def transition_samples(rig: RigAsset, source: dict, target: dict, *, samples=2, locked_bones=()) -> list[dict]:
-    """Return evenly spaced poses from ``source`` to ``target``, both included."""
+    """Return evenly spaced poses from ``source`` to ``target``, both included.
+
+    The way between them is checked too, however few samples are asked for,
+    because a clip moves through it.
+    """
     require(type(samples) is int and 2 <= samples <= MAX_SAMPLES, 'ANIMATION_POSE_TIME',
             f'Use 2 to {MAX_SAMPLES} transition samples.')
     channels = 3*len(rig.skeleton['bones']) + sum(len(mesh.morphs) for mesh in rig.geometry.meshes)
@@ -217,6 +259,8 @@ def transition_samples(rig: RigAsset, source: dict, target: dict, *, samples=2, 
             'The transition exceeds the key budget of the rig.')
     source, target, locked = validate_pose(rig, source), validate_pose(rig, target), _locked(rig, locked_bones)
     target = _complete(rig, target)
+    for weight in {*(step/PATH_CHECKS for step in range(1, PATH_CHECKS)), *_half_turns(rig, source, target)}:
+        _check_limits(rig, _put_back(source, blend_poses(rig, source, target, weight), locked))
     return [_keep_locked(rig, source, blend_poses(rig, source, target, index/(samples-1)), locked)
             for index in range(samples)]
 

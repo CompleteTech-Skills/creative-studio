@@ -37,7 +37,7 @@ A function returns a new pose and leaves its input alone. Both are checked: the 
 | `blend_pose(rig, source, target, weight)` | the pose in between. A channel that the target leaves out goes to rest |
 | `mirror_pose(rig, pose, approved=True)` | left and right swapped across X = 0, with `-mirrored` added to the ID |
 | `compare_poses(rig, first, second)` | the largest world matrix difference of each bone and the largest vertex distance of each mesh in meters |
-| `transition_samples(rig, source, target, samples=2)` | 2 to 256 evenly spaced poses, both ends included |
+| `transition_samples(rig, source, target, samples=2)` | 2 to 256 evenly spaced poses, both ends included. The whole way between them has to stay within the joint limits, whatever the number of samples |
 | `pose_transition(rig, source, target, duration_seconds=1.0, fps=24)` | a rig animation clip in seconds. Rational Animation3D frame rates need `transition_samples` and their own keys |
 
 **Locks.** `edit_pose`, `reset_pose`, `blend_pose`, `mirror_pose` and both transition functions take `locked_bones=['arm.left']`. A locked bone keeps its local channels, so it still travels with its parent. Editing a locked bone is an error.
@@ -50,6 +50,6 @@ A function returns a new pose and leaves its input alone. Both are checked: the 
 
 ## Pose library
 
-`PoseLibrary(rig)` holds named poses in memory, for one rig. `add` returns the SHA-256 of the pose, which is `rig_errors.object_hash(pose)`. A name never changes its content: adding the same pose again does nothing, and another pose under that name is refused. `entries()` lists the names with their hashes. `get`, `duplicate`, `save` and `compare` need both, so a stale hash is noticed.
+`PoseLibrary(rig)` holds named poses in memory, for one rig. `add` returns the SHA-256 of the pose, which is `rig_errors.object_hash(pose)`. A name never changes its content: adding the same pose again does nothing, and another pose under that name is refused. `entries()` lists the names with their hashes. `get`, `duplicate`, `save` and `compare` need both, so a stale hash is noticed. Add poses from one thread at a time.
 
 The library holds up to 4,096 poses and 64 MiB of JSON; `max_poses` and `max_bytes` lower that.
