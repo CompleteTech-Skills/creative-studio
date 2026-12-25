@@ -80,6 +80,9 @@ class FixtureProvenanceRegression(unittest.TestCase):
             self.assertTrue(any('fixture' in text for text in manifest['limitations']))
             path = self.root / first / f'model.{first}'
             self.assertTrue(marked(path))
+            if first == 'obj':
+                # Saved files hold these bytes, so the line can never change.
+                self.assertIn(b'\n# hatchSource {"fixture":true}\n', path.read_bytes())
             self.assertEqual((self.root / first / 'source/original.glb').read_bytes(), before)
             rig = create_run(path, self.root / f'rig-{first}')
             self.assertIs(rig.manifest['source']['fixture'], True)
@@ -185,7 +188,10 @@ class FixtureProvenanceRegression(unittest.TestCase):
             for name in FORMATS:
                 with self.subTest(order=order, format=name):
                     export_mesh(both, self.root / f'{order}-{name}', format=name)
-                    self.assertTrue(marked(self.root / f'{order}-{name}/model.{name}'))
+                    path = self.root / f'{order}-{name}/model.{name}'
+                    self.assertTrue(marked(path))
+                    # Every mesh, or taking the combined file apart would lose the mark.
+                    self.assertEqual([mesh.fixture for mesh in load_character_model(path).geometry.meshes], [True, True])
             both.meshes = [mesh for mesh in both.meshes if not mesh.fixture]
             export_mesh(both, self.root / order)
             self.assertFalse(marked(self.root / order / 'model.glb'))
@@ -198,6 +204,7 @@ class FixtureProvenanceRegression(unittest.TestCase):
                 ('windows', (FIXTURE_COMMENT + '\n' + TRIANGLE).replace('\n', '\r\n'), True),
                 ('after-byte-order-mark', '\ufeff# exported\n' + FIXTURE_COMMENT + '\n' + TRIANGLE, True),
                 ('plain', '# hatchSource\n# a fixture\n' + TRIANGLE, False),
+                ('quoted', '# not a fixture: ' + FIXTURE_COMMENT + '\n' + TRIANGLE, False),
                 ('false', '# hatchSource {"fixture":false}\n' + TRIANGLE, False),
                 ('name', TRIANGLE.replace('f ', 'o "' + FIXTURE_COMMENT + '"\nf '), False),
                 ('behind-data', TRIANGLE.replace('v 0 0 0', 'v 0 0 0 ' + FIXTURE_COMMENT), False)):
