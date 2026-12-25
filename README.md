@@ -167,6 +167,10 @@ That check does not recreate generation provenance or prove current app integrat
 
 [Resumable decomposition analysis](references/decomposition-analysis.md) can run a local OpenCV human face/eye detector or validate externally supplied proposals. It preserves original pixels and pending review. The local detector produces coarse photographic regions, not complete semantic character segmentation; the existing offline manual route remains available.
 
+## Layered SVG artwork
+
+`python scripts/vector_svg.py inspect --file ART.svg` lists the top-level layers of an SVG, and `render --file ART.svg --output ART.png` draws them, or one `--layer ID`, to an aligned transparent PNG at any DPI or pixel size. Scripts, DOCTYPEs and external references are refused, and so is artwork it cannot draw exactly, such as gradients and text. See [layered SVG artwork](references/vector-svg.md).
+
 ## Character state library
 
 Build custom character profiles from **416 canonical states across 16 categories**, with 408 aliases, sixteen composable packs, fifteen archetype presets, nine animation recipes and nine event/transition recipes. Discover states by action, emotion, family or tags, inspect their key poses and generation requirements, then compile only the states you need. The fixed Codex atlas above remains byte-for-byte unchanged; additional states are for custom profiles and exported consumers.
