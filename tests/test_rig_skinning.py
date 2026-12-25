@@ -15,6 +15,8 @@ from rig_skeleton import evaluate_fk, neutral_pose, rotate_bone, skeleton_from_h
 from rig_skinning import (copy_weights, edit_weights, evaluate_deformation, generate_skin_weights,
                           smooth_weights, validate_skin)
 
+RIG_GATE = 'skinning'
+
 
 def test_geometry():
     return Geometry([Mesh('strip', np.array([[.1, 0, 0], [-.1, 0, 0], [.1, 2, 0], [-.1, 2, 0.]]),

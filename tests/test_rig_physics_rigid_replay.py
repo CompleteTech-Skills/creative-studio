@@ -16,6 +16,8 @@ import physics_backends as p
 from physics_rigid_render import render_direct_cache, _check_report, _unchanged, _renderer_identity, _png
 from physics_backend_example import build_inputs
 
+RIG_GATE = 'workflow:physics-backends.yml'
+
 
 class ReplayAdmissionTests(unittest.TestCase):
     def test_missing_source_cannot_launch_renderer(self):

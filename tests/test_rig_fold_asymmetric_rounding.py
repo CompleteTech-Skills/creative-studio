@@ -9,6 +9,8 @@ from rig_ik import solve_ik
 from rig_skeleton import evaluate_fk
 from test_rig_fold_review_boundaries import closed
 
+RIG_GATE = 'animation-ik'
+
 
 class AsymmetricPoleRounding(unittest.TestCase):
     def test_pole_from_rigid_fk_remains_attainable_after_x_translation(self):

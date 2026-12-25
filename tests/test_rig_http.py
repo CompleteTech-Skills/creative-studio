@@ -11,6 +11,8 @@ from rig_test_helpers import fixture
 from rig_http import RigServer,RigHandler
 from rig_errors import RigError
 
+RIG_GATE = 'operations-archive'
+
 
 class RigHttpTests(unittest.TestCase):
     def setUp(self):

@@ -13,6 +13,8 @@ from animation3d_contracts import schemas,validate_contract,KINDS
 from animation3d_test_helpers import samples
 from rig_errors import RigError,decode_json
 
+RIG_GATE = 'schema-math'
+
 
 class AnimationContractTests(unittest.TestCase):
     def test_all_generated_schemas_and_structural_runtime_agree(self):

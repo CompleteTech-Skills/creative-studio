@@ -23,6 +23,8 @@ from rig_skeleton import neutral_pose, skeleton_from_heads
 from rig_skinning import generate_skin_weights
 from rig_validation import validate_rig
 
+RIG_GATE = 'schema-math'
+
 ROOT = Path(__file__).resolve().parents[1]
 
 

@@ -49,6 +49,11 @@ CI checks added text lines for absolute home-directory paths, including any
 added lines in existing receipts.
 The existing workflow files define independent 2D, rig/native and Model3D gates.
 Preserve optional dependency isolation and all applicable integration gates.
+A new `test_rig_*`, `test_render3d_*` or `test_animation3d_*` file names its gate
+after its imports, for example `RIG_GATE = 'animation-ik'`; the header of
+`scripts/test_rig_gate.py` lists the choices. `test_model3d_*` and `*lookdev*`
+files run in their own workflows and need no line. Every other test file runs in
+the compatibility gate; give it `RIG_GATE` only to run it in a rig gate as well.
 Use PRs for substantial documentation or implementation changes. Check the
 current head, discussions and CI again before deciding a PR is ready; a review
 or green run on an older head does not qualify a changed head.

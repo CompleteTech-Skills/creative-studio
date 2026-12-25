@@ -4,6 +4,8 @@ import subprocess
 import sys
 import unittest
 
+RIG_GATE = 'schema-math'
+
 ROOT=Path(__file__).resolve().parents[1]
 FROZEN={
  'profiles/codex-v1.json':'f4e0279f8634ea53ef544ecb49b9a71ec2565c61ec5b8e63163ecc5ead478a6b',

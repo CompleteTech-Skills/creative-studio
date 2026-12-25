@@ -14,6 +14,8 @@ from rig_skeleton import evaluate_fk, neutral_pose, rotate_bone
 from rig_skinning import evaluate_deformation
 from test_rig_specializations import eyelid_fixture
 
+RIG_GATE = 'animation-ik'
+
 
 def final_pose_fixture():
     rig = eyelid_fixture()

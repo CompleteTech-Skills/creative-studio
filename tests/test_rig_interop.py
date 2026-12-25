@@ -22,6 +22,8 @@ from rig_skinning import generate_skin_weights, evaluate_deformation
 from rig_skeleton import neutral_pose
 from test_rig_skinning import pruning_fixture
 
+RIG_GATE = 'interoperability'
+
 
 class RigInterchangeTests(unittest.TestCase):
     def setUp(self):self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.rig=fixture(self.temp.name)

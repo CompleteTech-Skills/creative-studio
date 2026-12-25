@@ -15,6 +15,8 @@ from render3d_contracts import (Render3DError, definitions, validate, schemas, l
     frame_times, blender_frame, make_frame_spec, snapshot_hash)
 from render3d_snapshot import NativeRigAdapter, Scene3DAdapter, create_snapshot, verify_snapshot
 
+RIG_GATE = 'schema-math'
+
 
 def file(path='snapshot.json', payload=b'fixture'):
     return dict(path=path, bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())

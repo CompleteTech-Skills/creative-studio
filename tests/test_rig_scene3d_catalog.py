@@ -10,6 +10,8 @@ from scene3d_catalog import PRESETS,catalog
 from scene3d_environment import plan,create_environment,load_meshes
 from scene3d_contracts import load_project
 
+RIG_GATE = 'interoperability'
+
 
 def recipe(preset,**parameters):
     return dict(id='catalog',version=1,seed=7,generator='template',parameters=dict(preset=preset,**parameters),budget=128)

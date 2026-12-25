@@ -15,6 +15,8 @@ import simplejpeg
 import rig_jpeg
 from rig_errors import RigError
 
+RIG_GATE = 'interoperability'
+
 ROOT = Path(__file__).resolve().parents[1]
 
 

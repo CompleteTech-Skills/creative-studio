@@ -12,6 +12,8 @@ from test_rig_fold_matching_boundaries import (
 )
 from test_rig_math import chain_skeleton
 
+RIG_GATE = 'animation-ik'
+
 
 POLE_DIRECTION = np.array([1., 2., 3.])
 

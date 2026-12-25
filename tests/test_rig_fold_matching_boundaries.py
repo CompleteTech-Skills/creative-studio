@@ -22,6 +22,8 @@ from rig_skeleton import evaluate_fk, neutral_pose
 from rig_skinning import evaluate_deformation, validate_skin
 from rig_validation import validate_rig
 
+RIG_GATE = 'animation-ik'
+
 
 def quaternion(axis, angle):
     vector = np.asarray(axis, dtype=float)

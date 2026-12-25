@@ -24,6 +24,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as physics
 from physics_backend_example import build_inputs
 
+RIG_GATE = 'workflow:physics-backends.yml'
+
 
 def error_code(test,expected,operation):
     with test.assertRaises(physics.BackendError) as raised:

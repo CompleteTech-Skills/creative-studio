@@ -7,6 +7,8 @@ from rig_ik import solve_ik
 from rig_skeleton import evaluate_fk,neutral_pose
 import numpy as np
 
+RIG_GATE = 'animation-ik'
+
 class Integration(unittest.TestCase):
     def test_translated_scaled(self):
         for solver in ('two-bone','fabrik'):
