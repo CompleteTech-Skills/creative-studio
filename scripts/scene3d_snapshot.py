@@ -1,8 +1,9 @@
 """Materialize complete Scene3D dependency snapshots to a new owned destination.
 
 This is a portable immutable snapshot, not a replacement for editor autosave or
-project revision storage. Existing scene/shot versions are retained exactly;
-edited versions receive new identities before any project is published.
+project revision storage. Existing scene/shot versions are retained exactly
+unless the caller leaves out the versions its edit replaces; edited versions
+receive new identities before any project is published.
 """
 from __future__ import annotations
 
@@ -35,6 +36,40 @@ def version_patch(version):
 def _file_reference(document, payload, path):
     return dict(kind=document['kind'], id=document['id'], version=document['version'],
                 path=path, sha256=hashlib.sha256(payload).hexdigest())
+
+
+def _reachable(project, documents):
+    """Every path the project needs, following each document it leads to."""
+    paths, pending = set(), [project]
+    while pending:
+        for reference in all_refs(pending.pop()):
+            path = reference['path']
+            if path not in paths:
+                paths.add(path)
+                if path in documents:
+                    pending.append(documents[path])
+    return paths
+
+
+def _leave_out_replaced(project, documents, replaced):
+    """Drop replaced manifests and the project history chain; return every path still needed.
+
+    A scene and its shots refer to each other, so ``replaced`` goes as a whole or,
+    when anything that stays refers to one of them, stays as a whole.
+    """
+    # Only the entries this module wrote itself: the name repeats the digest.
+    project['provenance']['inputs'] = [
+        r for r in project['provenance']['inputs'] if r['path'] != 'history/project-'+r['sha256']+'.json']
+    lists = ('scenes', 'shots', 'dependency_lock')
+    without = {**project, **{field: [r for r in project[field] if r['path'] not in replaced] for field in lists}}
+    needed = _reachable(without, documents)
+    if needed & replaced:
+        needed = _reachable(project, documents)
+    else:
+        project.update({field: without[field] for field in lists})
+    for path in documents.keys() - needed:
+        del documents[path]
+    return needed
 
 
 def _admit_destination(destination):
@@ -205,14 +240,21 @@ def _publish_snapshot_fd(destination, parent_identity, files, expected, legacy_p
 
 def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
                      scene_version=None, project_version=None, derived_documents=None,
-                     extra_payloads=None, max_bytes=1024**3, expected_project_sha256=None):
+                     extra_payloads=None, max_bytes=1024**3, expected_project_sha256=None,
+                     keep_replaced=True):
     """Copy and revalidate actual source bytes, then exclusively publish a closure.
 
     New scene versions coexist with original scene/shot versions. The return value
     selects the new scene explicitly; no hidden mutable ``latest`` binding exists.
     Additional derived documents must already reference complete input payloads.
     Graph edits require the exact source project digest used to prepare the graph.
+
+    ``keep_replaced=False`` is for callers that keep the source themselves. It leaves
+    out the scene and shot versions this edit replaces, unless something else in the
+    project refers to them, and the previous project manifests. The new scene and
+    project then name the SHA256 of their source in ``provenance.tool``.
     """
+    require(type(keep_replaced) is bool, 'Keeping replaced versions must be true or false.')
     require(type(max_bytes) is int and 0 < max_bytes <= 1024**3, 'Invalid snapshot byte budget.')
     require(expected_project_sha256 is None or type(expected_project_sha256) is str and
             len(expected_project_sha256) == 64 and all(c in '0123456789abcdef' for c in expected_project_sha256),
@@ -243,6 +285,8 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
         total += len(payload)
         require(total <= max_bytes, 'Snapshot byte budget exceeded.', 'SCENE3D_SNAPSHOT_LIMIT')
         files[path] = payload
+    # Linked 2D files and additional payloads are never left out.
+    removable = set(files) - {'project.json'} - set(extra_payloads or {})
     legacy = bundle['project']['linked_2d_project']
     legacy_prefix = None
     if legacy is not None:
@@ -268,6 +312,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
                                 'Legacy archive content failed exact-byte verification.', 'SCENE3D_LEGACY_SOURCE')
                         require(path not in files or files[path] == payload, 'Legacy/project path collision.')
                         files[path] = payload
+                        removable.discard(path)
                         require(sum(map(len, files.values())) <= max_bytes, 'Legacy closure exceeds snapshot byte budget.')
         except (ValueError, OSError, zipfile.BadZipFile) as exc:
             if isinstance(exc, RigError):
@@ -278,6 +323,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
     project = deepcopy(bundle['project'])
     active_scene = None
     additions = []
+    replaced = set()
     def add_document(document, path=None):
         if isinstance(document, bytes):
             require(0 < len(document) <= 16*1024*1024, 'Manifest bytes exceed the document bound.')
@@ -343,8 +389,12 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
         if replacement['provenance']['fixture']:
             project['provenance']['fixture'] = True
             project['status'] = 'fixture'
-        replacement['provenance']['inputs'].append(dict(path=scene_path,
-                                                     sha256=bundle['inventory'][scene_path]['sha256']))
+        original_sha256 = bundle['inventory'][scene_path]['sha256']
+        if keep_replaced:
+            replacement['provenance']['inputs'].append(dict(path=scene_path, sha256=original_sha256))
+        else:
+            replacement['provenance']['tool'] += ' from sha256:'+original_sha256
+        replaced.add(scene_path)
         active_scene = add_document(replacement)
         project['scenes'].append(active_scene)
         # Existing shots remain valid against the retained old scene; new exact
@@ -357,16 +407,24 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
             shot['version'] = version_patch(shot['version'])
             shot['scene'] = deepcopy(active_scene)
             project['shots'].append(add_document(shot))
+            replaced.add(reference['path'])
     original_project = files['project.json']
-    history = 'history/project-'+hashlib.sha256(original_project).hexdigest()+'.json'
-    files[history] = original_project
+    original_project_sha256 = hashlib.sha256(original_project).hexdigest()
     project['version'] = project_version or version_patch(project['version'])
     project['modified_at'] = timestamp()
     require(project['version'] != bundle['project']['version'], 'Snapshot needs a new project version.', 'SCENE3D_IMMUTABLE')
     project['provenance']['origin'] = 'derived'
     project['provenance']['tool'] = 'scene3d-complete-dependency-snapshot-v1'
-    project['provenance']['inputs'].append(dict(path=history, sha256=hashlib.sha256(original_project).hexdigest()))
+    if keep_replaced:
+        history = 'history/project-'+original_project_sha256+'.json'
+        files[history] = original_project
+        project['provenance']['inputs'].append(dict(path=history, sha256=original_project_sha256))
+    else:
+        project['provenance']['tool'] += ' from sha256:'+original_project_sha256
     project['dependency_lock'].extend(additions)
+    if not keep_replaced:
+        for path in removable - _leave_out_replaced(project, documents, replaced):
+            del files[path]
     # Lock any exact references added by expanded prefabs or imported assets.
     locked = {(r['kind'], r['id'], r['version']): r for r in project['dependency_lock']}
     for document in [project, *documents.values()]:

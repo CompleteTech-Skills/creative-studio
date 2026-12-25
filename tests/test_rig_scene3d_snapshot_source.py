@@ -1,4 +1,5 @@
-"""Actual snapshot source revision binding before any snapshot copy or publication."""
+"""Actual snapshot source revision binding, and what a snapshot leaves out after an edit."""
+from copy import deepcopy
 import hashlib
 from pathlib import Path
 import sys
@@ -11,6 +12,8 @@ from scene3d_example import build_example
 from scene3d_contracts import canonical_bytes, load_project
 from scene3d_graph import SceneGraph
 import scene3d_snapshot
+
+RIG_GATE = 'workflow:scene3d-service.yml'
 
 class SourceRevisionSnapshots(unittest.TestCase):
     def test_expected_raw_root_hash_admits_exact_source_and_preserves_original(self):
@@ -125,5 +128,303 @@ class SourceRevisionSnapshots(unittest.TestCase):
                 with self.subTest(value=invalid),self.assertRaises(RigError):
                     scene3d_snapshot.snapshot_project(source,root/'rejected',expected_project_sha256=invalid)
                 self.assertFalse((root/'rejected').exists())
+
+class ReplacedVersionSnapshots(unittest.TestCase):
+    """keep_replaced=False: repeated edits must not grow the project or lose what it still needs."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.source = self.root/'source'
+        build_example(self.source)
+
+    def files(self, folder):
+        return {path.relative_to(folder).as_posix(): path.read_bytes()
+                for path in folder.rglob('*') if path.is_file()}
+
+    def edit(self, source, name, *, scene='example-scene.json', x=3.0, default=False, **options):
+        """Move the mesh, publish the result and check it as a reader would."""
+        if not default:
+            options['keep_replaced'] = False
+        bundle = load_project(source)
+        graph = SceneGraph.from_bundle(bundle, scene, source_root=source)
+        transform = deepcopy(next(n for n in graph.document()['nodes'] if n['id'] == 'mesh')['transform'])
+        transform['translation'] = [x, 0, 0]
+        graph.set_transform('mesh', transform)
+        saved = scene3d_snapshot.snapshot_project(
+            source, self.root/name, graph, scene_path=scene,
+            expected_project_sha256=bundle['inventory']['project.json']['sha256'], **options)
+        published = {path: dict(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+                     for path, payload in self.files(self.root/name).items()}
+        self.assertEqual(published, saved['inventory'])
+        # The reader checks every file it can reach; only unreferenced caller payloads are not.
+        unreached = set(published) - set(load_project(self.root/name)['inventory'])
+        self.assertEqual(unreached, set(options.get('extra_payloads', ())) & unreached)
+        return self.root/name, saved
+
+    def rewrite(self, project, documents=()):
+        """Add documents to the source project and lock them."""
+        references = []
+        for document in documents:
+            path = f"{document['id']}-{document['version']}.json"
+            payload = canonical_bytes(document)
+            (self.source/path).write_bytes(payload)
+            references.append(scene3d_snapshot._file_reference(document, payload, path))
+        project['dependency_lock'].extend(references)
+        project['scenes'].extend(r for r in references if r['kind'] == 'scene3d-scene')
+        project['shots'].extend(r for r in references if r['kind'] == 'scene3d-shot')
+        (self.source/'project.json').write_bytes(canonical_bytes(project))
+        load_project(self.source)
+        return references
+
+    def remove_render(self):
+        """The example's render manifest pins the first shot; without it nothing does."""
+        project = load_project(self.source)['project']
+        project['dependency_lock'] = [r for r in project['dependency_lock'] if r['kind'] != 'scene3d-render']
+        (self.source/'example-render.json').unlink()
+        self.rewrite(project)
+
+    def add_second_scene(self):
+        """A second scene with its own shot, next to the example's."""
+        bundle = load_project(self.source)
+        scene = dict(deepcopy(bundle['documents']['example-scene.json']), id='other-scene', shots=['other-shot'])
+        payload = canonical_bytes(scene)
+        shot = dict(deepcopy(bundle['documents']['example-shot.json']), id='other-shot',
+                    scene=scene3d_snapshot._file_reference(scene, payload, 'other-scene-1.0.0.json'))
+        self.rewrite(bundle['project'], [scene, shot])
+
+    def test_forty_edits_need_no_more_files_than_the_first(self):
+        folder, scene, folders = self.source, 'example-scene.json', [self.source]
+        counts, contents = [], [self.files(self.source)]
+        for save in range(1, 41):
+            folder, saved = self.edit(folder, f'save-{save}', scene=scene, x=save)
+            scene = saved['active_scene']['path']
+            folders.append(folder)
+            contents.append(self.files(folder))
+            counts.append(len(saved['inventory']))
+        self.assertEqual(set(counts), {10})
+        # Every revision is still exactly what it was, and names the one before it.
+        for number, folder in enumerate(folders):
+            self.assertEqual(self.files(folder), contents[number])
+            bundle = load_project(folder)
+            newest = max(bundle['project']['scenes'], key=lambda r: [int(part) for part in r['version'].split('.')])
+            document = bundle['documents'][newest['path']]
+            mesh = next(n for n in document['nodes'] if n['id'] == 'mesh')
+            self.assertEqual(mesh['transform']['translation'][0], number or 2)
+            if number:
+                before = load_project(folders[number-1])['inventory']
+                self.assertEqual(bundle['project']['provenance']['tool'],
+                                 'scene3d-complete-dependency-snapshot-v1 from sha256:'+before['project.json']['sha256'])
+                self.assertEqual(document['provenance']['tool'],
+                                 'scene3d-edit-snapshot-v1 from sha256:'+before[scene_before]['sha256'])
+            scene_before = newest['path']
+
+    def test_default_still_keeps_every_earlier_version_and_project(self):
+        before = self.files(self.source)
+        digest = hashlib.sha256(before['project.json']).hexdigest()
+        folder, saved = self.edit(self.source, 'kept', default=True)
+        after = self.files(folder)
+        history = f'history/project-{digest}.json'
+        self.assertEqual(set(after) - set(before), {
+            'versions/example-scene/1.0.1.json', 'versions/example-shot/1.0.1.json', history})
+        self.assertEqual(after[history], before['project.json'])
+        self.assertEqual({p: after[p] for p in before if p != 'project.json'},
+                         {p: before[p] for p in before if p != 'project.json'})
+        bundle = load_project(folder)
+        self.assertEqual(bundle['project']['provenance']['tool'], 'scene3d-complete-dependency-snapshot-v1')
+        self.assertEqual(bundle['project']['provenance']['inputs'], [dict(path=history, sha256=digest)])
+        scene = bundle['documents'][saved['active_scene']['path']]
+        self.assertEqual(scene['provenance']['tool'], 'scene3d-edit-snapshot-v1')
+        self.assertEqual(scene['provenance']['inputs'], [
+            dict(path='example-scene.json', sha256=hashlib.sha256(before['example-scene.json']).hexdigest())])
+
+    def test_replaced_scene_and_all_its_shots_leave_together(self):
+        self.remove_render()
+        bundle = load_project(self.source)
+        scene = dict(deepcopy(bundle['documents']['example-scene.json']), version='1.0.1',
+                     shots=['example-shot', 'second-shot'])
+        reference = scene3d_snapshot._file_reference(scene, canonical_bytes(scene), 'example-scene-1.0.1.json')
+        shots = [dict(deepcopy(bundle['documents']['example-shot.json']), id=identifier, version='1.0.1', scene=reference)
+                 for identifier in scene['shots']]
+        self.rewrite(bundle['project'], [scene, *shots])
+        before = self.files(self.source)
+
+        folder, _ = self.edit(self.source, 'saved', scene=reference['path'])
+        after = self.files(folder)
+        self.assertEqual(set(before) - set(after), {
+            'example-scene-1.0.1.json', 'example-shot-1.0.1.json', 'second-shot-1.0.1.json'})
+        self.assertEqual(set(after) - set(before), {
+            'versions/example-scene/1.0.2.json', 'versions/example-shot/1.0.2.json', 'versions/second-shot/1.0.2.json'})
+        # The older version is registered on its own and was not what this edit replaced.
+        self.assertEqual({p: after[p] for p in ('example-scene.json', 'example-shot.json')},
+                         {p: before[p] for p in ('example-scene.json', 'example-shot.json')})
+
+    def test_other_scenes_shots_prefabs_and_assets_stay_byte_for_byte(self):
+        self.remove_render()
+        self.add_second_scene()
+        before = self.files(self.source)
+        folder, scene = self.source, 'example-scene.json'
+        for save in range(1, 4):
+            folder, saved = self.edit(folder, f'save-{save}', scene=scene, x=save)
+            scene = saved['active_scene']['path']
+            after = self.files(folder)
+            self.assertEqual(set(before) - set(after), {'example-scene.json', 'example-shot.json'})
+            self.assertEqual(set(after) - set(before),
+                             {f'versions/example-scene/1.0.{save}.json', f'versions/example-shot/1.0.{save}.json'})
+            for path in set(before) & set(after) - {'project.json'}:
+                self.assertEqual(after[path], before[path], path)
+        project = load_project(folder)['project']
+        self.assertEqual(sorted((r['id'], r['version']) for r in project['scenes'] + project['shots']), [
+            ('example-scene', '1.0.3'), ('example-shot', '1.0.3'), ('other-scene', '1.0.0'), ('other-shot', '1.0.0')])
+
+        # Editing the other scene now leaves the first one's newest version alone.
+        first = self.files(folder)
+        folder, _ = self.edit(folder, 'other', scene='other-scene-1.0.0.json')
+        self.assertEqual(self.files(folder)[scene], first[scene])
+        self.assertNotIn('other-scene-1.0.0.json', self.files(folder))
+
+    def test_replaced_versions_stay_while_something_else_refers_to_them(self):
+        before = self.files(self.source)
+        for name, path in (('render', 'example-shot.json'), ('validation', 'example-scene.json')):
+            with self.subTest(reference=name):
+                if name == 'validation':
+                    self.remove_render()
+                    project = load_project(self.source)['project']
+                    project['validation'].append(dict(path=path, sha256=hashlib.sha256(before[path]).hexdigest()))
+                    self.rewrite(project)
+                folder, saved = self.edit(self.source, name)
+                after = self.files(folder)
+                for kept in ('example-scene.json', 'example-shot.json'):
+                    self.assertEqual(after[kept], before[kept])
+                project = load_project(folder)['project']
+                self.assertEqual(len(project['scenes']), 2)
+                self.assertEqual(len(project['shots']), 2)
+                self.assertFalse([p for p in after if p.startswith('history/')])
+                # The next edit replaces a version that nothing else refers to.
+                folder, again = self.edit(folder, name+'-again', scene=saved['active_scene']['path'])
+                self.assertEqual(len(again['inventory']), len(saved['inventory']))
+                self.assertNotIn(saved['active_scene']['path'], again['inventory'])
+
+    def test_older_snapshot_with_its_history_opens_and_stops_growing(self):
+        self.remove_render()
+        folder, scene = self.source, 'example-scene.json'
+        for save in range(1, 4):
+            folder, saved = self.edit(folder, f'older-{save}', scene=scene, x=save, default=True)
+            scene = saved['active_scene']['path']
+        older = self.files(folder)
+        # A file that only looks like recorded history belongs to the project.
+        project = load_project(folder)['project']
+        lookalike = f"history/project-{'0'*64}.json"
+        (folder/lookalike).write_bytes(b'{}')
+        project['provenance']['inputs'].append(dict(path=lookalike, sha256=hashlib.sha256(b'{}').hexdigest()))
+        (folder/'project.json').write_bytes(canonical_bytes(project))
+        source = self.files(folder)
+
+        first, saved = self.edit(folder, 'compact-1', scene=scene)
+        self.assertEqual(self.files(folder), source)
+        after = self.files(first)
+        self.assertEqual({p for p in after if p.startswith('history/')}, {lookalike})
+        self.assertEqual(set(older) - set(after), {p for p in older if p.startswith('history/')} | {
+            'versions/example-scene/1.0.3.json', 'versions/example-shot/1.0.3.json'})
+        _, again = self.edit(first, 'compact-2', scene=saved['active_scene']['path'])
+        self.assertEqual(len(again['inventory']), len(saved['inventory']))
+
+    def test_caller_payloads_and_derived_documents_are_never_left_out(self):
+        self.remove_render()
+        bundle = load_project(self.source)
+        digest = bundle['inventory']['example-scene.json']['sha256']
+        payload = (self.source/'example-scene.json').read_bytes()
+        prefab = dict(deepcopy(bundle['documents']['example-prefab.json']), version='1.0.1')
+        folder, saved = self.edit(
+            self.source, 'saved', derived_documents={'prefabs/new.json': prefab},
+            extra_payloads={'notes/unreferenced.txt': b'kept', 'example-scene.json': payload})
+        after = self.files(folder)
+        self.assertEqual(after['notes/unreferenced.txt'], b'kept')
+        self.assertEqual(hashlib.sha256(after['example-scene.json']).hexdigest(), digest)
+        self.assertEqual(after['prefabs/new.json'], canonical_bytes(prefab))
+        self.assertNotIn('example-shot.json', after)
+        self.assertIn('prefabs/new.json', [r['path'] for r in load_project(folder)['project']['prefabs']])
+
+    def test_linked_2d_files_named_only_by_the_replaced_scene_stay(self):
+        from production_contracts import load_project as load_legacy_project
+        from production_fixture import build_fixture_project
+
+        self.remove_render()
+        build_fixture_project(self.source/'legacy')
+        legacy = load_legacy_project(self.source/'legacy')
+        linked = 'legacy/'+next(p for p in sorted(legacy['inventory']) if p != 'project.json')
+        manifest = (self.source/'legacy/project.json').read_bytes()
+        bundle = load_project(self.source)
+        project = bundle['project']
+        reference = dict(id=legacy['project']['id'], version=legacy['project']['version'], kind='project',
+                         path='legacy/project.json', sha256=hashlib.sha256(manifest).hexdigest())
+        project['linked_2d_project'] = reference
+        project['dependency_lock'].append(reference)
+        project['budgets'].update(max_files=512, max_bytes=64*1024*1024)
+        scene = deepcopy(bundle['documents']['example-scene.json'])
+        scene['recipes'] = [dict(path=linked, sha256=hashlib.sha256((self.source/linked).read_bytes()).hexdigest())]
+        (self.source/'example-scene.json').write_bytes(canonical_bytes(scene))
+        pinned = scene3d_snapshot._file_reference(scene, canonical_bytes(scene), 'example-scene.json')
+        shot = dict(deepcopy(bundle['documents']['example-shot.json']), scene=pinned)
+        (self.source/'example-shot.json').write_bytes(canonical_bytes(shot))
+        fresh = {r['path']: r for r in (pinned, scene3d_snapshot._file_reference(
+            shot, canonical_bytes(shot), 'example-shot.json'))}
+        for field in ('scenes', 'shots', 'dependency_lock'):
+            project[field] = [fresh.get(r['path'], r) for r in project[field]]
+        self.rewrite(project)
+
+        bundle = load_project(self.source)
+        graph = SceneGraph.from_bundle(bundle, 'example-scene.json', source_root=self.source)
+        scene = graph.document()
+        scene['recipes'] = []
+        graph.replace_document(scene, expected_revision=graph.revision)
+        saved = scene3d_snapshot.snapshot_project(
+            self.source, self.root/'hybrid', graph, scene_path='example-scene.json', keep_replaced=False,
+            expected_project_sha256=bundle['inventory']['project.json']['sha256'])
+        self.assertNotIn('example-scene.json', saved['inventory'])
+        self.assertEqual(self.files(self.root/'hybrid/legacy'), self.files(self.source/'legacy'))
+
+    def test_project_budgets_still_apply_to_what_is_published(self):
+        size = len(self.edit(self.source, 'measured')[1]['inventory'])
+        for max_files in (size, size-1):
+            project = load_project(self.source)['project']
+            project['budgets']['max_files'] = max_files
+            self.rewrite(project)
+            if max_files == size:
+                self.edit(self.source, 'fits')
+                continue
+            names = sorted(p.name for p in self.root.iterdir())
+            before = self.files(self.source)
+            with self.assertRaises(RigError) as refused:
+                self.edit(self.source, 'refused')
+            self.assertEqual(refused.exception.report['code'], 'SCENE3D_SNAPSHOT_LIMIT')
+            self.assertEqual(sorted(p.name for p in self.root.iterdir()), names)
+            self.assertEqual(self.files(self.source), before)
+
+    @unittest.skipIf(sys.platform == 'win32', 'Windows publishes through its own handle')
+    def test_interrupted_publication_keeps_the_source_and_can_be_repeated(self):
+        before = self.files(self.source)
+        with patch.object(scene3d_snapshot, '_rename_no_replace', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.edit(self.source, 'saved')
+        self.assertFalse((self.root/'saved').exists())
+        self.assertEqual(self.files(self.source), before)
+        self.edit(self.source, 'saved')
+        self.assertEqual(self.files(self.source), before)
+
+    def test_unedited_snapshot_can_leave_out_the_project_history(self):
+        folder, _ = self.edit(self.source, 'older', default=True)
+        saved = scene3d_snapshot.snapshot_project(folder, self.root/'plain', keep_replaced=False)
+        self.assertIsNone(saved['active_scene'])
+        self.assertEqual(set(load_project(folder)['inventory']) - set(saved['inventory']),
+                         {p for p in self.files(folder) if p.startswith('history/')})
+
+    def test_choice_must_be_a_boolean(self):
+        for invalid in (None, 0, 1, 'no'):
+            with self.subTest(value=invalid), self.assertRaises(RigError):
+                scene3d_snapshot.snapshot_project(self.source, self.root/'rejected', keep_replaced=invalid)
+            self.assertFalse((self.root/'rejected').exists())
+
 
 if __name__=='__main__':unittest.main()
