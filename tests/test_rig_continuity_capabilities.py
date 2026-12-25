@@ -29,6 +29,14 @@ class CapabilityTest(unittest.TestCase):
         (self.root/'evidence').mkdir()
         (self.root/'project.json').write_bytes(b'{"fixture":true}\n')
         self.project = pointer(self.root, self.root/'project.json', kind='project-revision')
+        self.hold_measured_peak()
+
+    def hold_measured_peak(self):
+        # A process peak never goes down, so the files that ran before this one would decide these tests.
+        # The real peak is measured in continuity_memory_probe.py, which has a process of its own.
+        peak = patch('continuity_capabilities._peak_memory_bytes', lambda: 64*1024*1024)
+        peak.start()
+        self.addCleanup(peak.stop)
 
     def tearDown(self): self.temp.cleanup()
 
@@ -250,6 +258,35 @@ class CapabilityTest(unittest.TestCase):
         self.assertEqual(result['outcome'],'failed')
         self.assertIn('disk reservation',result['checks'][0]['error'])
         self.assertEqual(before,set((self.root/'evidence').iterdir()))
+
+    def test_measured_peak_admits_native_work_and_refuses_waste(self):
+        # On Linux a child starts with the peak of the process that started it. The first process here is
+        # as large as a full test run, and the second one is small, so the probe starts clean.
+        relay = 'import subprocess, sys; raise SystemExit(subprocess.call(sys.argv[1:]))'
+        python = [sys.executable, '-I', '-S', '-c']
+        child = subprocess.run([*python, "b'x' * (300*1024*1024); " + relay, *python, relay,
+                                sys.executable, str(REPO/'tests/continuity_memory_probe.py')],
+                               capture_output=True, text=True, check=False)
+        # Name only the error type, because the child's own output shows local paths.
+        problem = child.stderr.strip().rpartition('\n')[2].partition(':')[0]
+        self.assertEqual(child.returncode, 0, f'{problem}: run tests/continuity_memory_probe.py to see why')
+        report = json.loads(child.stdout)
+        reservation = 256*1024*1024
+        self.assertEqual([(row['capability'], row['outcome'], row['error']) for row in report['native']],
+            [('geometry-inspection', 'partial', None), ('scene-animation-evaluation', 'partial', None),
+             ('rig-compatibility', 'partial', None), ('visual-reference', 'supported_fallback', None),
+             ('gpu-rendering', 'supported_fallback', None), ('video-encoding', 'partial', None)])
+        for row in report['native']:
+            self.assertGreater(row['peak'], 0)
+            self.assertLessEqual(row['peak'], reservation)
+        during, after = report['waste_during_work'], report['work_after_waste']
+        self.assertEqual((during['outcome'], during['gates'], during['executed']),
+                         ('failed', ['resource-memory_bytes'], True))
+        self.assertGreater(during['peak'], reservation)
+        self.assertEqual((after['outcome'], after['gates'], after['executed']),
+                         ('failed', ['resource-memory_bytes'], False))
+        self.assertRegex(after['error'], r'process peak memory \d+ bytes exceeds reservation 268435456 bytes')
+        self.assertTrue(report['other_tests_unaffected'])
 
     def test_visual_comparison_cannot_clear_visual_gate_by_omission(self):
         request=self.request('visual-comparison')

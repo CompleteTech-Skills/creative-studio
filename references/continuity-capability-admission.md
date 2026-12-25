@@ -111,4 +111,8 @@ completed checks can produce a partial result. Reports keep
 `python -m unittest discover -s tests -p test_rig_continuity_capabilities.py`
 checks the retained procedural rig, bound native loader calls, native geometry
 and pose evidence, CPU rendering, image masters, mixed availability, and
-typed integrity, GPU, resource, and permission outcomes.
+typed integrity, GPU, resource, and permission outcomes. These checks hold the
+measured peak at a fixed value, because a process peak includes everything that
+ran earlier. One test starts `tests/continuity_memory_probe.py` in a process of
+its own. The probe measures the real peak, runs every built-in owner within one
+256 MiB reservation, and confirms that wasted memory is refused.
