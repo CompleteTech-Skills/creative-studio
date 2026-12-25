@@ -15,7 +15,7 @@ import re
 import shutil
 import tempfile
 
-from asset_contracts import hash_object, reference_roles, sha, text, validate_identity
+from asset_contracts import hash_object, read_input_json, reference_roles, sha, text, validate_identity
 from decomposition_package import _copy_inventory, _inventory, _validated
 from profile_spec import load_profile
 
@@ -177,13 +177,13 @@ def prepare_from_decomposition(root, destination, args=None, component_ids=(), o
     if getattr(args, 'identity', None):
         # Explicit supplied fields override measured prepopulation. Normal strict
         # identity validation and constraint conflict detection still apply.
-        identity.update(_read(Path(args.identity).expanduser()))
+        identity.update(read_input_json(Path(args.identity).expanduser(), 'identity'))
         identity = validate_identity(identity, profile)
     fixture = manifest['source']['fixture']
     if getattr(args, 'fixture_mode', False) and not fixture:
         raise ValueError('forward reuse cannot change the decomposition source fixture label')
     original_references = list(getattr(args, 'reference', []))
-    user_roles = reference_roles(_read(args.reference_roles) if getattr(args, 'reference_roles', None) else None, len(original_references))
+    user_roles = reference_roles(read_input_json(args.reference_roles, 'reference roles') if getattr(args, 'reference_roles', None) else None, len(original_references))
     source_role = {'front': 'front', 'back': 'back', 'left': 'side', 'right': 'side'}.get(manifest['character']['orientation'], 'identity')
     source_note = 'Observed foreground of imported character; source SHA-256 ' + manifest['source']['sha256'] + '. Orientation: ' + manifest['character']['orientation'] + '. Semantic review: ' + manifest['review']['status'] + '.'
     references = [str(root / manifest['foreground']['path'])] + [str(root / component['asset']['path']) for component in selected] + original_references

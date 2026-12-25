@@ -580,6 +580,8 @@ def ingest(root, identifier, response_path):
     if request['backend'] == 'opencv-haar' and path.resolve() != (job / 'worker-response.json').resolve():
         raise ValueError('local responses must come from the fixed worker; use external backend for imports')
     response = _record_json(path)
+    from rig_errors import finite_json
+    finite_json(response)  # A literal such as 1e999 decodes to infinity.
     _validated_response(root, identifier, response)
     state = _record_json(job / 'state.json')
     if state['status'] in ('cancelled', 'applied') or (job / 'cancel').exists():

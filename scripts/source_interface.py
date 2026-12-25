@@ -1,7 +1,7 @@
 """Explicit imported-art interface. This module never calls an image model."""
 from pathlib import Path
 from PIL import Image
-from asset_contracts import check_image, sha, strict_keys, text, MAX_SOURCE_PIXELS
+from asset_contracts import check_image, read_input_json, sha, strict_keys, text, MAX_SOURCE_PIXELS
 
 
 def import_source(root, data, name, descriptor_path, note):
@@ -12,8 +12,8 @@ def import_source(root, data, name, descriptor_path, note):
         raise ValueError('reconcile the active generation token before importing; no claim is replaced')
     if job['status'] == 'generated':
         raise ValueError('repair the existing source before importing its replacement')
+    spec = read_input_json(descriptor_path, 'source descriptor')
     descriptor_path = Path(descriptor_path).resolve()
-    spec = hatch.read(descriptor_path)
     strict_keys(spec, {'schema_version', 'kind', 'layout', 'files', 'origin', 'fixture'}, 'source descriptor')
     if type(spec.get('schema_version')) is not int or spec['schema_version'] != 1 or spec.get('kind') != 'import':
         raise ValueError('source descriptor requires schema_version 1 and kind import')

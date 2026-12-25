@@ -9,7 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from asset_contracts import strict_keys
+from asset_contracts import read_input_json, strict_keys
 from profile_spec import profile_hash
 
 
@@ -17,10 +17,7 @@ def read_selection(path, profile, identity):
     """Validate a compiled sidecar and the independent production identity contract."""
     from state_catalog import validate_selection_manifest
 
-    source = Path(path).expanduser().resolve()
-    if source.stat().st_size > 8 * 1024 * 1024:
-        raise ValueError('state selection exceeds the 8 MiB metadata bound')
-    value = json.loads(source.read_text(encoding='utf-8'))
+    value = read_input_json(Path(path).expanduser(), 'state selection', 8 * 1024 * 1024)
     validate_selection_manifest(value, profile)
     approved = {item.casefold() for item in identity.get('approved_props', [])}
     missing = [prop for prop in value['required_props'] if prop.casefold() not in approved]

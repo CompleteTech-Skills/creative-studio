@@ -23,6 +23,49 @@ REVIEW_DIMENSIONS = ('identity', 'action', 'direction', 'loop', 'extraction', 'r
 REFERENCE_ROLES = {'identity', 'front', 'side', 'back', 'detail', 'style', 'edit-target'}
 
 
+class InputFileError(ValueError):
+    """A file named on the command line was refused; the message holds no path."""
+
+
+def read_input_bytes(path, label, limit=MAX_SOURCE_BYTES):
+    """Read one user-supplied file through the shared bounded source reader.
+
+    The file itself must be a regular file. Its folder may be reached through a
+    link, as with the temporary folder on macOS, so only the folder is resolved.
+    """
+    # Lazy imports keep these contracts independent of the library modules.
+    from asset_library import read_source_bytes
+    from rig_errors import RigError
+    path = Path(path)
+    try:
+        return read_source_bytes(path.parent.resolve() / path.name, limit, allow_empty=True)
+    except RigError as exc:
+        code = exc.report['code']
+        system = getattr(exc.__cause__, 'strerror', None)
+        reason = {'LIBRARY_SYMLINK': 'must be a regular file, not a symbolic link or reparse point',
+                  'LIBRARY_PAYLOAD': f'must be a regular file of at most {limit} bytes',
+                  }.get(code, 'cannot be read safely' + (': ' + system if system else ''))
+        raise InputFileError(f'{label} {reason} ({code})') from exc
+    except (OSError, RuntimeError) as exc:  # The folder itself cannot be resolved.
+        raise InputFileError(label + ' folder cannot be resolved safely') from exc
+
+
+def parse_input_json(payload, label, limit=MAX_SOURCE_BYTES):
+    """Decode UTF-8 JSON; refuse nonfinite numbers, duplicate keys and deep nesting."""
+    from rig_errors import RigError, decode_json
+    try:
+        return decode_json(payload.decode('utf-8'), max_bytes=limit)
+    except (RigError, UnicodeError) as exc:
+        detail = str(exc)
+        if isinstance(exc, RigError) and exc.report['code'] == 'RIG_JSON_DUPLICATE':
+            detail = 'duplicate JSON object key: ' + detail.partition(': ')[2]  # The state catalog's wording.
+        raise InputFileError(f'{label} is not acceptable JSON: {detail}') from exc
+
+
+def read_input_json(path, label, limit=MAX_SOURCE_BYTES):
+    return parse_input_json(read_input_bytes(path, label, limit), label, limit)
+
+
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
