@@ -134,6 +134,104 @@ class TextureTests(unittest.TestCase):
         data=b'#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 100000 +X 100000\n'
         with self.assertRaises(RigError):t.decode_texture(data,role='environment',encoding='linear-srgb')
 
+    def test_public_scalar_admission_reports_structured_numeric_errors(self):
+        calls={**{name:lambda value,name=name:t.procedural_maps('clay',width=1,height=1,**{name:value})
+                  for name in ('scale','frequency','variation','turbulence')},
+               'normal strength':lambda value:t.normal_from_height(np.zeros((2,2),np.float32),strength=value),
+               'UV rotation':lambda value:t.transform_uv([[0,0]],rotation=value)}
+        # The last whole number has more digits than Python agrees to print.
+        for value in (10**400,-10**400,10**5000,True,float('inf'),float('-inf'),float('nan'),'1',None):
+            for name,call in calls.items():
+                with self.subTest(argument=name,value_type=type(value).__name__),self.assertRaises(RigError) as caught:call(value)
+                self.assertEqual((caught.exception.report['code'],str(caught.exception)),
+                                 ('TEXTURE_NUMBER',name+' must be a finite number that fits a float.'))
+        for name,call in calls.items():
+            with self.subTest(argument=name),self.assertRaises(RigError) as caught:call(10**12)
+            self.assertEqual(str(caught.exception),name+' is outside its supported range.')
+
+    def test_scalar_valid_endpoints_preserve_behavior(self):
+        for argument,endpoints in {'scale':(.001,1000),'frequency':(.01,1024),'variation':(0,1),'turbulence':(0,1)}.items():
+            for value in endpoints:
+                result=t.procedural_maps('clay',width=1,height=1,**{argument:value})
+                self.assertEqual(result['recipe'][argument],value);self.assertIs(type(result['recipe'][argument]),float)
+        for value in (0,1000):
+            np.testing.assert_array_equal(t.normal_from_height(np.zeros((2,2),np.float32),strength=value),np.tile([.5,.5,1,1],(2,2,1)))
+        for value in (-10**9,1e9):np.testing.assert_array_equal(t.transform_uv([[0,0]],rotation=value),[[0,0]])
+
+    def test_procedural_colors_reject_untyped_vectors_before_conversion(self):
+        import warnings
+        from decimal import Decimal
+        from fractions import Fraction
+        numbers='Color components must be real numbers in equal-length rows, each fitting a float.'
+        values='Colors must be ordered linear RGB values in [0,1].'
+        cases=[(value,numbers) for value in (None,'000',b'000',{0,.5,1},[[0],0,0],[10**400,0,0],[-10**400,0,0],[Fraction(10**400),0,0],
+                    [Decimal('sNaN'),0,0],[np.zeros(2),np.zeros((2,2))],
+                    ['0','0','0'],[False]*3,[0,0,True],[0.,0.,np.True_],[1j,0,0],np.array([False]*3),np.array(['0']*3),
+                    np.array([0,0,0],'datetime64[s]'),[np.timedelta64(0,'s')]*3,np.array([0,0,10**400],object),np.array([0,0,'0'],object))]
+        cases+=[(value,values) for value in ([],[0,0],0,np.zeros((1,3)),[float('nan'),0,0],[float('inf'),0,0],[1e39,0,0],[10**39,0,0],[-1,0,0])]
+        for argument in ('color_low','color_high'):
+            for value,message in cases:
+                with self.subTest(argument=argument,value_type=type(value).__name__),warnings.catch_warnings(),self.assertRaises(RigError) as caught:
+                    warnings.simplefilter('error')
+                    t.procedural_maps('clay',width=1,height=1,**{'color_low':(0,0,0),'color_high':(1,1,1),argument:value})
+                self.assertEqual((caught.exception.report['code'],str(caught.exception)),('TEXTURE_COLOR',message))
+
+    def test_procedural_color_numeric_arraylike_endpoints_and_alpha(self):
+        from array import array
+        from decimal import Decimal
+        from fractions import Fraction
+        expected=t.procedural_maps('clay',width=2,height=2,color_low=(0.,0.,0.),color_high=(1.,1.,1.))
+        for low,high in (([0,0,0],[1,1,1]),(np.zeros(3,np.float32),np.ones(3,np.float64)),(np.zeros(3,np.int64),np.ones(3,np.uint8)),
+                         (array('f',[0,0,0]),array('d',[1,1,1])),([Fraction(0)]*3,[Decimal(1)]*3),
+                         ([np.float32(0),0,0.],np.array([1,1.,Fraction(1)],object))):
+            with self.subTest(low=type(low).__name__):
+                result=t.procedural_maps('clay',width=2,height=2,color_low=low,color_high=high)
+                self.assertEqual(result,expected);self.assertEqual(result['recipe']['color_high'],[1,1,1])
+        recipe=t.procedural_maps('clay',width=1,height=1,color_low=(.1,0,0))['recipe']
+        self.assertEqual(recipe['color_low'],[float(np.float32(.1)),0,0])
+        for role,payload in expected['maps'].items():
+            pixels=t.decode_texture(payload,role=role,encoding='srgb' if role=='base-color' else 'data').pixels
+            np.testing.assert_array_equal(pixels[:,:,3],np.ones((2,2)))
+
+    def test_array_inputs_reject_huge_numbers_text_and_booleans(self):
+        uv=[[0,0],[1,0],[0,1]]
+        calls=[('TEXTURE_UV','UVs',lambda v:t.transform_uv([[0,0],[v,0]])),
+               ('TEXTURE_UV','UV scale',lambda v:t.transform_uv(uv,scale=(1,v))),
+               ('TEXTURE_UV','UV offset',lambda v:t.transform_uv(uv,offset=(v,0))),
+               ('TEXTURE_UV','UVs',lambda v:t.validate_uvs([uv,[[0,0],[1,0],[0,v]]],[[0,1,2]])),
+               ('TEXTURE_TANGENT','Tangents',lambda v:t.validate_uvs([uv],[[0,1,2]],tangents=[[v,0,0,1]]*3)),
+               ('TEXTURE_UV','Positions',lambda v:t.project_uvs([[v,0,1]]))]
+        indices=('TEXTURE_UV','Triangle indices',lambda v:t.validate_uvs([uv],[[0,v,2]]))
+        for value in (10**400,-10**400,'1',True,np.True_,None,1j,[1,0]):
+            # A huge index stays a whole number, so the index range check refuses it.
+            for code,name,call in calls+([] if type(value) is int else [indices]):
+                with self.subTest(name=name,value_type=type(value).__name__),self.assertRaises(RigError) as caught:call(value)
+                self.assertEqual((caught.exception.report['code'],str(caught.exception)),
+                                 (code,name+' must be real numbers in equal-length rows, each fitting a float.'))
+        for value in (10**400,'1',None):
+            pixels=np.full((2,2,3),value,object)
+            for dtype in (object,'U1' if value=='1' else object):
+                with self.assertRaises(RigError) as caught:t.encode_png(pixels.astype(dtype))
+                self.assertEqual(caught.exception.report['code'],'TEXTURE_PIXELS')
+                with self.assertRaises(RigError) as caught:t.normal_from_height(pixels[:,:,0].astype(dtype))
+                self.assertEqual(caught.exception.report['code'],'TEXTURE_HEIGHT')
+        with self.assertRaises(RigError) as caught:t.validate_uvs([uv],[[0,1,10**400]])
+        self.assertEqual(caught.exception.report['code'],'TEXTURE_UV')
+
+    def test_array_inputs_keep_every_kind_of_real_number(self):
+        from decimal import Decimal
+        from fractions import Fraction
+        mixed=[[Fraction(1,2),np.float32(.25)],[Decimal('0.5'),1],[np.uint8(0),10**20]]
+        np.testing.assert_array_equal(t.transform_uv(mixed,wrap='none'),[[.5,.25],[.5,1],[0,1e20]])
+        np.testing.assert_array_equal(t.transform_uv(np.array(mixed,object),wrap='none'),[[.5,.25],[.5,1],[0,1e20]])
+        for dtype in (np.uint8,np.int64,np.float16,'>f8'):
+            np.testing.assert_array_equal(t.project_uvs(np.array([[1,2,3]],dtype)),[[1,2]])
+        # Masks are valid pixels: false is 0 and true is 1.
+        mask=np.array([[True,False],[False,True]])
+        np.testing.assert_array_equal(t.normal_from_height(mask),t.normal_from_height(mask.astype(float)))
+        colored=np.repeat(mask[:,:,None],3,axis=2)
+        self.assertEqual(t.encode_png(colored),t.encode_png(colored.astype(float)))
+
     def test_all_procedural_materials_reproducible_actual_maps(self):
         signatures=[]
         for kind in t.KINDS:
