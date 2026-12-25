@@ -1,0 +1,224 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch botany-vine-spec v1",
+  "description": "Structural validation only; runtime also checks values against each other, budgets and paths.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "botany-vine-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "The only source of randomness."
+    },
+    "target": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "mesh",
+            "collider"
+          ],
+          "description": "A mesh is a GLB or OBJ file. A collider is part of a physics world document."
+        },
+        "file": {
+          "$ref": "#/$defs/file"
+        },
+        "collider_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])",
+          "description": "ID of the collider in the document. Null for a mesh, which is used whole."
+        }
+      },
+      "required": [
+        "type",
+        "file",
+        "collider_id"
+      ],
+      "description": "The surface to climb. The vine grows in the coordinates of this file. Null when the caller supplies the surface."
+    },
+    "roots_m": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "description": "Where stems start. Each point moves to the nearest place on the surface.",
+      "items": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "items": {
+          "type": "number",
+          "minimum": -1000,
+          "maximum": 1000
+        }
+      }
+    },
+    "max_nodes": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 25000,
+      "description": "Points of all stems together. Growth ends here."
+    },
+    "node_step_m": {
+      "type": "number",
+      "minimum": 1e-05,
+      "maximum": 10,
+      "description": "Distance between two points of a stem."
+    },
+    "stem_radius_m": {
+      "type": "number",
+      "minimum": 1e-05,
+      "maximum": 1,
+      "description": "Radius of a stem at its root, its greatest."
+    },
+    "standoff_m": {
+      "type": "number",
+      "minimum": 1e-05,
+      "maximum": 10,
+      "description": "Distance from the surface to the middle of a stem."
+    },
+    "stem_spacing_m": {
+      "type": "number",
+      "minimum": 1e-05,
+      "maximum": 100,
+      "description": "Least distance between the middles of two stems, away from forks."
+    },
+    "branch_probability": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Chance that a stem forks at a point."
+    },
+    "phototropism": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Pull toward the light. 0 ignores it."
+    },
+    "light_direction": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "Unit vector toward the light; [0, 1, 0] is straight above.",
+      "items": {
+        "type": "number",
+        "minimum": -1,
+        "maximum": 1
+      }
+    },
+    "leaf_probability": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Chance that a leaf grows at a point. 0 for a bare vine."
+    },
+    "tendril_curl_ratio": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Share of the length of a tendril that is coiled, from its tip. Null for a vine without tendrils."
+    },
+    "stem_sides": {
+      "type": "integer",
+      "minimum": 3,
+      "maximum": 64,
+      "description": "Corners of a ring of a stem."
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "seed",
+    "target",
+    "roots_m",
+    "max_nodes",
+    "node_step_m",
+    "stem_radius_m",
+    "standoff_m",
+    "stem_spacing_m",
+    "branch_probability",
+    "phototropism",
+    "light_direction",
+    "leaf_probability",
+    "tendril_curl_ratio",
+    "stem_sides"
+  ]
+}

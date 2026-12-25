@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch botany-leaf-spec v1",
+  "description": "Structural validation only; runtime also checks values against each other, budgets and paths.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "botany-leaf-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "The only source of randomness."
+    },
+    "silhouette": {
+      "enum": [
+        "ovate",
+        "lanceolate",
+        "palmate",
+        "needle_cluster",
+        "fern_frond",
+        "petal"
+      ],
+      "description": "Outline of one blade, or of one cluster of needles."
+    },
+    "length_m": {
+      "type": "number",
+      "minimum": 1e-05,
+      "maximum": 25,
+      "description": "From the base to the tip, measured along the midrib."
+    },
+    "width_m": {
+      "type": "number",
+      "minimum": 1e-05,
+      "maximum": 25,
+      "description": "Greatest width, measured along the surface."
+    },
+    "midrib_droop_deg": {
+      "type": "number",
+      "minimum": -180,
+      "maximum": 180,
+      "description": "Turn of the midrib from the base to the tip, along a circular arc. Positive bends the tip toward the lower side."
+    },
+    "lateral_camber_deg": {
+      "type": "number",
+      "minimum": -90,
+      "maximum": 90,
+      "description": "Turn of the blade from the midrib to each edge, along a circular arc. Positive lifts the edges toward the upper side."
+    },
+    "primary_veins": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 64,
+      "description": "Main veins that start at the base: 1 for a midrib, one in each lobe of a palmate blade, one in each needle of a cluster."
+    },
+    "secondary_vein_pairs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 128,
+      "description": "Side veins on each side of a main vein. In a fern frond, each is the midrib of a leaflet."
+    },
+    "margin_teeth": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 256,
+      "description": "Teeth along each side of the edge. 0 for a smooth edge."
+    },
+    "blade_color": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}(?![\\s\\S])",
+      "description": "sRGB color between the veins."
+    },
+    "vein_color": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}(?![\\s\\S])",
+      "description": "sRGB color of the veins."
+    },
+    "texture_size_px": {
+      "type": "integer",
+      "enum": [
+        64,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096
+      ],
+      "description": "Side of the square textures."
+    },
+    "twig_angle_deg": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 180,
+      "description": "Angle between the direction in which the twig grows and the midrib at the base."
+    },
+    "leaves_per_twig": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 256,
+      "description": "Leaves or needle clusters on the last piece of each branch."
+    },
+    "triangles_per_leaf": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 512,
+      "description": "Most triangles of one leaf at full detail."
+    },
+    "max_leaves": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 125000,
+      "description": "Most leaves in one crown at full detail."
+    },
+    "lod1_max_cards": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 125000,
+      "description": "Most flat cards, of two triangles each, in the first simplified crown."
+    },
+    "lod2_max_cards": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 125000,
+      "description": "The same for the second, simpler crown."
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "seed",
+    "silhouette",
+    "length_m",
+    "width_m",
+    "midrib_droop_deg",
+    "lateral_camber_deg",
+    "primary_veins",
+    "secondary_vein_pairs",
+    "margin_teeth",
+    "blade_color",
+    "vein_color",
+    "texture_size_px",
+    "twig_angle_deg",
+    "leaves_per_twig",
+    "triangles_per_leaf",
+    "max_leaves",
+    "lod1_max_cards",
+    "lod2_max_cards"
+  ]
+}

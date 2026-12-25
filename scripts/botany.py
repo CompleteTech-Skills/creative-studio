@@ -1,0 +1,123 @@
+"""List the plant contracts and validate tree, leaf, vine and wind records (read-only)."""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+from botany_contracts import (AXES, KEYS_PER_CYCLE, KINDS, LIMITS, PHYLLOTAXIS, PRESETS, SILHOUETTES, STAGE,
+                              TEXTURE_SIZES, THINNEST_PER_HEIGHT, UNIT_TOLERANCE, VERSION, file_references,
+                              validate_contract)
+from rig_errors import RigError, decode_json, open_payload, require
+
+MAX_RECORD_BYTES = 1024**2
+
+
+def capabilities():
+    """Report the contracts and what is not built yet; the answer is the same on every computer."""
+    return dict(schema_version=1, implementation_version=VERSION, contracts=list(KINDS), axes=AXES,
+                presets=list(PRESETS), silhouettes=list(SILHOUETTES), phyllotaxis=PHYLLOTAXIS,
+                texture_sizes_px=list(TEXTURE_SIZES), limits=dict(LIMITS, record_bytes=MAX_RECORD_BYTES),
+                tolerances=dict(unit=UNIT_TOLERANCE, thinnest_twig_per_height=THINNEST_PER_HEIGHT,
+                                keys_per_cycle=KEYS_PER_CYCLE),
+                implemented=['strict-contract-validation', 'hash-bound-payload-verification'],
+                not_implemented=['tree-growth', 'bark-meshes', 'leaf-textures', 'crowns', 'vine-growth',
+                                 'wind-animation', 'blender-scatter'],
+                network_calls=False)
+
+
+@contextmanager
+def _open(root, name, where):
+    """Open one file under root; errors name its place in the record or its option, never a file or folder."""
+    try:
+        with open_payload(root, name) as opened:
+            yield opened
+    except (OSError, RuntimeError, ValueError) as exc:  # Before Python 3.13 a link loop is a RuntimeError.
+        code = exc.report['code'] if isinstance(exc, RigError) else 'BOTANY_IO'
+        if isinstance(exc, RigError) and code.startswith('BOTANY_'):
+            raise
+        # Other messages can hold the name or an operating-system message with the full path.
+        message = {'RIG_MISSING_ASSET': 'There is no regular file at this path.',
+                   'RIG_SYMLINK': 'Symbolic links are not opened.',
+                   'RIG_PAYLOAD_CHANGED': 'This file changed while it was read.'}.get(
+                       code, 'Cannot safely open this file.')
+        raise RigError(code, message, stage=STAGE, asset=where) from None
+
+
+def _folder(path, option):
+    """Resolve an existing folder; the error names the option, never the path."""
+    try:
+        # On Windows, even resolving an over-long name can raise. No system takes a null byte.
+        folder = Path(os.path.realpath(path))
+        found = os.path.isdir(folder)
+    except (OSError, RuntimeError, ValueError):
+        found = False
+    if not found:
+        raise RigError('BOTANY_IO', 'Cannot find this folder.', stage=STAGE, asset=option)
+    return folder
+
+
+def _read_record(path):
+    with _open(_folder(path.parent, '--file'), path.name, '--file') as (stream, _):
+        payload = stream.read(MAX_RECORD_BYTES + 1)
+        require(len(payload) <= MAX_RECORD_BYTES, 'BOTANY_LIMIT', 'The JSON record is too large.', stage=STAGE,
+                asset='--file', expected=MAX_RECORD_BYTES)
+    try:
+        return decode_json(payload)
+    except RigError as exc:
+        # The shared message for a repeated key contains that key.
+        code, message = exc.report['code'], exc.report['message']
+        raise RigError(code, 'An object repeats a field name.' if code == 'RIG_JSON_DUPLICATE' else message,
+                       stage=STAGE, asset='--file') from None
+
+
+def _verify(root, where, record):
+    """Compare the size and the SHA-256 of one declared file."""
+    digest, remaining = hashlib.sha256(), record['bytes']
+    with _open(root, record['path'], where) as (stream, info):
+        require(info.st_size == remaining, 'BOTANY_SIZE', 'File size does not match its declaration.', stage=STAGE,
+                asset=where, expected=remaining, observed=info.st_size)
+        # Stop at the declared size; open_payload then rejects a file that grew meanwhile.
+        while remaining and (chunk := stream.read(min(1024**2, remaining))):
+            remaining -= len(chunk)
+            digest.update(chunk)
+    require(digest.hexdigest() == record['sha256'], 'BOTANY_HASH',
+            'File content does not match its declared SHA-256.', stage=STAGE, asset=where)
+
+
+def validate_file(path, root=None):
+    """Validate one JSON record and the exact bytes of every file it declares under root."""
+    path = Path(path)
+    value = validate_contract(_read_record(path))
+    files = {record['path']: (where, record) for where, record in reversed(file_references(value))}
+    if files:
+        folder = _folder(path.parent, '--file') if root is None else _folder(root, '--root')
+        for where, record in files.values():
+            _verify(folder, where, record)
+    return dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],
+                contract_valid=True, files_verified=len(files), plant_built=False, network_calls=False)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('capabilities', help='List the contracts, presets, axes and limits.')
+    validate = commands.add_parser('validate', help='Validate one plant record and the files it declares.')
+    validate.add_argument('--file', required=True, help='Tree, leaf, vine or wind JSON document.')
+    validate.add_argument('--root', help='Folder that every declared path starts from (default: folder of --file).')
+    args = parser.parse_args(argv)
+    try:
+        result = capabilities() if args.command == 'capabilities' else validate_file(args.file, args.root)
+    except RigError as exc:
+        print(json.dumps(dict(ok=False, error=exc.report), indent=2), file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -352,6 +352,10 @@ This creates an authored nonhuman character, extracted layers, a portable export
 
 <br>
 
+## Plants, leaves and wind
+
+The additive [plant contracts](references/botany-contracts.md) define records for branching trees, leaves, climbing vines and looping wind. `python scripts/botany.py validate --file FILE` checks one. No plant is grown yet.
+
 ## ⚙️ Under the shell
 
 ```mermaid

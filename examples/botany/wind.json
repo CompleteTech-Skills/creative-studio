@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "kind": "botany-wind-spec",
+  "id": "light-breeze",
+  "version": "1.0.0",
+  "seed": 1095,
+  "loop_period_s": 4,
+  "keys_per_loop": 120,
+  "direction_xz": [0.8, 0.6],
+  "steady_share": 0.4,
+  "gusts": [
+    {
+      "harmonic": 1,
+      "share": 0.6,
+      "phase_deg": 0
+    },
+    {
+      "harmonic": 3,
+      "share": 0.3,
+      "phase_deg": 70
+    },
+    {
+      "harmonic": 7,
+      "share": 0.1,
+      "phase_deg": 200
+    }
+  ],
+  "trunk": {
+    "sway_deg": 3,
+    "phase_weight": 1
+  },
+  "branch": {
+    "sway_deg": 6,
+    "phase_weight": 0.3
+  },
+  "leaf": {
+    "sway_deg": 20,
+    "phase_weight": 1
+  }
+}
