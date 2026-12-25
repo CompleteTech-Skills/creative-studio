@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "kind": "optical-prescription-spec",
+  "id": "dispersing-prism",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "angles": "degree",
+    "wavelength": "nanometers-in-standard-air",
+    "axes": "right-handed-y-up-z-forward",
+    "origin": "vertex-of-the-first-surface",
+    "light": "travels-toward-plus-z-from-infinity-through-air-unless-a-field-says-otherwise",
+    "field_angle": "light-travels-along-(0,sin,cos)",
+    "surfaces": "in-the-order-the-light-meets-them",
+    "radius": "positive-when-the-center-of-curvature-is-toward-plus-z",
+    "stop": "flat_stop-or-else-the-first-surface",
+    "clear_radius": "light-farther-from-the-axis-of-the-surface-is-blocked",
+    "sag": "z=r^2/R/(1+sqrt(1-(1+k)*r^2/R^2))+a4*r^4+a6*r^6+...",
+    "normal": "(-dz/dx,-dz/dy,1)-scaled-to-length-1",
+    "shape": "the-formula-itself-never-flat-facets",
+    "tilt": "right-handed-about-plus-x-through-the-vertex"
+  },
+  "glass_catalog": null,
+  "spectral_lines": [
+    {
+      "id": "C",
+      "wavelength_nm": 656.2725
+    },
+    {
+      "id": "d",
+      "wavelength_nm": 587.5618
+    },
+    {
+      "id": "F",
+      "wavelength_nm": 486.1327
+    }
+  ],
+  "primary_line": "d",
+  "field_angles_deg": [20, 28],
+  "surfaces": [
+    {
+      "type": "sphere",
+      "radius_m": "inf",
+      "asphere": null,
+      "tilt_x_deg": 30,
+      "clear_radius_m": 0.015,
+      "thickness_m": 0.02,
+      "medium_after": "N-SF11"
+    },
+    {
+      "type": "sphere",
+      "radius_m": "inf",
+      "asphere": null,
+      "tilt_x_deg": -30,
+      "clear_radius_m": 0.015,
+      "thickness_m": 0.1,
+      "medium_after": "air"
+    }
+  ]
+}
