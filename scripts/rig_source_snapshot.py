@@ -76,6 +76,10 @@ def import_snapshot(path, *, scale=1., limits=None, blender=None):
     total = 0
     read_bytes = 0
 
+    def check_size(name, size, maximum, code, message):
+        require(size <= maximum, code, f'{message} It is {size} bytes; the limit is {maximum}.',
+                asset=name, expected=maximum, observed=size)
+
     def capture(source, maximum, *, code='RIG_LIMIT_SOURCE',
                 message='Source exceeds its encoded-byte budget.', allow_empty=False):
         nonlocal total, read_bytes
@@ -93,7 +97,7 @@ def import_snapshot(path, *, scale=1., limits=None, blender=None):
             with open_payload(source_root, name, root_identity=root_identity) as (stream, info):
                 require(allow_empty or info.st_size > 0,
                         'RIG_LIMIT_SOURCE', 'Source must contain bytes.', asset=name)
-                require(info.st_size <= min(maximum, limits['source_bytes']), code, message, asset=name)
+                check_size(name, info.st_size, min(maximum, limits['source_bytes']), code, message)
                 require(info.st_size <= limits['dependency_bytes'] - total,
                         'RIG_LIMIT_DEPENDENCIES', 'Source closure exceeds its encoded-byte budget.', asset=name)
                 require(info.st_size <= limits['memory_bytes']//3,
@@ -111,7 +115,7 @@ def import_snapshot(path, *, scale=1., limits=None, blender=None):
             records[name] = dict(path=name, bytes=count, sha256=digest.hexdigest())
         size = records[name]['bytes']
         require(allow_empty or size > 0, 'RIG_LIMIT_SOURCE', 'Source must contain bytes.', asset=name)
-        require(size <= maximum, code, message, asset=name)
+        check_size(name, size, maximum, code, message)
         read_bytes += size
         require(read_bytes * 3 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY', 'Aggregate parser source reads exceed their encoded memory budget.')
         return target.read_bytes()
