@@ -21,6 +21,7 @@ from rig_contracts import DEFAULT_LIMITS
 from rig_skinning import generate_skin_weights, evaluate_deformation
 from rig_skeleton import neutral_pose
 from test_rig_skinning import pruning_fixture
+from symlink_fixtures import symlink_or_skip
 
 
 class RigInterchangeTests(unittest.TestCase):
@@ -68,7 +69,7 @@ class RigInterchangeTests(unittest.TestCase):
     def test_self_intersecting_obj_and_symlink_inputs_fail(self):
         path=Path(self.temp.name)/'cross.obj';path.write_text('v 0 0 0\nv 2 2 0\nv 0 2 0\nv 2 0 0\nf 1 2 3 4\n')
         with self.assertRaises(RigError):load_character_model(path)
-        link=Path(self.temp.name)/'alias.glb';link.symlink_to(self.rig.root/self.rig.manifest['source']['path'])
+        link=Path(self.temp.name)/'alias.glb';symlink_or_skip(self,link,self.rig.root/self.rig.manifest['source']['path'])
         with self.assertRaises(RigError):read_gltf(link)
     @unittest.skipUnless(os.environ.get('HATCH_RIG_INTEROP_TEST')=='1','Enable HATCH_RIG_INTEROP_TEST=1 for independent optional validators.')
     def test_khronos_and_independent_pygltflib_read_actual_skin(self):

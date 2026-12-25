@@ -12,6 +12,7 @@ import zipfile
 
 from fixture_workflow import hatch, build_run, ingest_fixture, record_fixture_review, small_profile
 from profile_spec import load_profile
+from symlink_fixtures import symlink_or_skip
 from PIL import Image
 
 
@@ -198,7 +199,7 @@ class WorkflowTests(unittest.TestCase):
         hatch.validate(self.root, self.data)
         record_fixture_review(self.root, self.data)
         alias = self.base / 'run-alias'
-        alias.symlink_to(self.root.resolve(), target_is_directory=True)
+        symlink_or_skip(self, alias, self.root.resolve(), target_is_directory=True)
         preview = hatch.cleanup(alias, self.data, 'repair', False)
         self.assertTrue((self.root / 'frames/rest/00.png').exists())
         self.assertNotIn(str(unrelated.resolve()), preview['remove'])
@@ -231,7 +232,7 @@ class WorkflowTests(unittest.TestCase):
     def test_prepare_recovers_before_and_after_old_directory_rename(self):
         self.build()
         alias = self.base / 'parent-alias'
-        alias.symlink_to(self.base.resolve(), target_is_directory=True)
+        symlink_or_skip(self, alias, self.base.resolve(), target_is_directory=True)
         original_id = self.data['run_id']
         stage = self.base / '.run-prepare-fixture'
         new_data = build_run(stage, validate=False)
@@ -337,10 +338,12 @@ class WorkflowTests(unittest.TestCase):
         before = decoded.read_bytes()
         # macOS /var aliases and Windows short names must not bypass containment.
         alias = self.base / 'run-alias'
-        alias.symlink_to(self.root.resolve(), target_is_directory=True)
         for run in (self.root, alias):
-            with self.subTest(root=run), self.assertRaisesRegex(ValueError, 'outside managed outputs'):
-                hatch.ingest(run, data, 'rest', decoded, handoff['token'], 'Fixture', receipt, True)
+            with self.subTest(root=run.name):
+                if run == alias:
+                    symlink_or_skip(self, alias, self.root.resolve(), target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, 'outside managed outputs'):
+                    hatch.ingest(run, data, 'rest', decoded, handoff['token'], 'Fixture', receipt, True)
         self.assertEqual(decoded.read_bytes(), before)
         source = self.base / 'fixture-sources/rest.png'
         original_hash = hatch.digest(source)

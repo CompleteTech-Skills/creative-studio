@@ -13,6 +13,7 @@ from production_contracts import (asset_key, file_sha, load_project, read_json, 
                                  validate_cast, validate_clip, validate_scene, validate_shot, validate_structure)
 from production_fixture import (build_fixture_project, fixture_provenance, refresh_project_hashes,
                                 track, write_json)
+from symlink_fixtures import symlink_or_skip
 
 
 class ProductionContractTests(unittest.TestCase):
@@ -134,10 +135,10 @@ class ProductionContractTests(unittest.TestCase):
         for bad in ('../cast.json', '/tmp/cast.json', 'C:/cast.json', 'art\\x.png', './cast.json', 'art//x.png', ''):
             with self.subTest(path=bad), self.assertRaisesRegex(ValueError, 'portable relative path'):
                 safe_path(self.root, bad, must_exist=False)
-        (self.root / 'linked.png').symlink_to(self.root / 'art/a-body.png')
+        symlink_or_skip(self, self.root / 'linked.png', self.root / 'art/a-body.png')
         with self.assertRaisesRegex(ValueError, 'symlink'):
             safe_path(self.root, 'linked.png')
-        (self.root / 'linked-dir').symlink_to(self.root / 'art', target_is_directory=True)
+        symlink_or_skip(self, self.root / 'linked-dir', self.root / 'art', target_is_directory=True)
         with self.assertRaisesRegex(ValueError, 'symlink'):
             safe_path(self.root, 'linked-dir/a-body.png', must_exist=False)
 

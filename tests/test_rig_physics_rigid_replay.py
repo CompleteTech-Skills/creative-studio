@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as p
 from physics_rigid_render import render_direct_cache, _check_report, _unchanged, _renderer_identity, _png
 from physics_backend_example import build_inputs
+from symlink_fixtures import symlink_or_skip
 
 
 class ReplayAdmissionTests(unittest.TestCase):
@@ -35,7 +36,7 @@ class ReplayAdmissionTests(unittest.TestCase):
 
     def test_symlink_source_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp); (root/'real').mkdir(); (root/'link').symlink_to(root/'real', target_is_directory=True)
+            root = Path(tmp); (root/'real').mkdir(); symlink_or_skip(self, root/'link', root/'real', target_is_directory=True)
             with self.assertRaises(p.BackendError): render_direct_cache(root/'link', root/'out')
 
 
@@ -113,7 +114,7 @@ class ReplayAdmissionTests(unittest.TestCase):
             _unchanged(root, bindings)
             (root/'worker.py').write_bytes(b'replaced')
             with self.assertRaises(p.BackendError): _unchanged(root, bindings)
-            (root/'worker.py').unlink(); (root/'worker.py').symlink_to('/etc/hosts')
+            (root/'worker.py').unlink(); symlink_or_skip(self, root/'worker.py', '/etc/hosts')
             with self.assertRaises(p.BackendError): _unchanged(root, bindings)
 
 

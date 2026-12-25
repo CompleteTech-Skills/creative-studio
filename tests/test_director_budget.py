@@ -8,6 +8,7 @@ import unittest
 
 from director_budget import BudgetLedger, METRICS
 from rig_errors import RigError, job_lock
+from symlink_fixtures import symlink_or_skip
 
 
 def quantities(value=0, **kwargs):
@@ -261,7 +262,7 @@ class BudgetTests(unittest.TestCase):
         from director_budget import execute
         target=self.directory/'private-temp';target.mkdir()
         alias=self.directory/'system-temp'
-        alias.symlink_to(target,target_is_directory=True)
+        symlink_or_skip(self,alias,target,target_is_directory=True)
         proof=self.proof[0]
         original=(self.root/proof['path']).read_bytes()
         reference=dict(artifact_id='rate-proof',kind='accounting-proof',schema_version=1,semantic_version='1.0.0',
