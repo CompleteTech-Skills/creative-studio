@@ -1,0 +1,326 @@
+"""The test fixture mark follows a mesh through every step, and never reaches real work."""
+from contextlib import redirect_stdout
+from copy import deepcopy
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import model3d_mesh
+from model3d_coordinates import conversion_matrix, transform_geometry
+from model3d_interchange import export_mesh
+from model3d_mesh_asset import build_asset
+from model3d_mesh_import import import_canonical, import_mesh
+from model3d_primitives import primitive
+from model3d_topology import clean_mesh, shade_mesh, subdivide_mesh
+from rig_errors import RigError
+from rig_gltf import export_geometry, export_gltf
+from rig_import import load_character_model
+from rig_jobs import create_run, save_rig
+from rig_models import Geometry, load_rig
+from rig_obj import FIXTURE_COMMENT
+from rig_retarget import retarget_animation
+from test_model3d_mesh_asset import provenance, record, source
+
+FORMATS = ('glb', 'gltf', 'obj')
+TRIANGLE = 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n'
+
+
+def marked(path):
+    model = load_character_model(path)
+    # The report and the meshes must agree, because exports read the meshes.
+    assert model.report['fixture'] is model.geometry.fixture
+    return model.report['fixture']
+
+
+def combine(*geometries):
+    """Join geometries that use only material slots, as a caller would."""
+    meshes, materials = [], []
+    for geometry in geometries:
+        for mesh in deepcopy(geometry.meshes):
+            mesh.material += len(materials)
+            meshes.append(mesh)
+        materials += [{**material, 'name': f'{material["name"]}-{len(materials) + i}'}
+                      for i, material in enumerate(geometry.materials)]
+    return Geometry(meshes, materials)
+
+
+class FixtureProvenanceRegression(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def source(self, name, *, fixture, kind='box'):
+        path = self.root / name
+        geometry = primitive(kind, name=kind).geometry()
+        export_geometry(geometry, path, provenance={'fixture': True, 'origin': 'kept'} if fixture else None)
+        return path
+
+    def library(self):
+        from asset_library import AssetLibrary
+        folder = Path(__file__).resolve().parents[1] / 'examples/asset-library-foundation'
+        manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+        library = AssetLibrary(self.root / 'library', create=True)
+        return library, manifest, library.register(manifest, {f['path']: folder / f['path'] for f in manifest['files']})
+
+    def test_import_export_and_rig_keep_the_mark_in_every_format(self):
+        original = self.source('original.glb', fixture=True)
+        before = original.read_bytes()
+        for first in FORMATS:
+            with import_mesh(original) as captured:
+                manifest = export_mesh(captured.model.geometry, self.root / first, format=first, source_snapshot=captured)
+            self.assertTrue(any('fixture' in text for text in manifest['limitations']))
+            path = self.root / first / f'model.{first}'
+            self.assertTrue(marked(path))
+            if first == 'obj':
+                # Saved files hold these bytes, so the line can never change.
+                self.assertIn(b'\n# hatchSource {"fixture":true}\n', path.read_bytes())
+            self.assertEqual((self.root / first / 'source/original.glb').read_bytes(), before)
+            rig = create_run(path, self.root / f'rig-{first}')
+            self.assertIs(rig.manifest['source']['fixture'], True)
+            self.assertEqual(rig.manifest['source']['origin'], 'procedural-fixture')
+            for second in FORMATS:
+                with self.subTest(first=first, second=second), import_mesh(path) as captured:
+                    target = self.root / f'{first}-{second}'
+                    export_mesh(captured.model.geometry, target, format=second, source_snapshot=captured)
+                    self.assertTrue(marked(target / f'model.{second}'))
+
+    def test_real_work_stays_unmarked_in_every_format(self):
+        original = self.source('original.glb', fixture=False)
+        for name in FORMATS:
+            with self.subTest(format=name):
+                with import_mesh(original) as captured:
+                    manifest = export_mesh(captured.model.geometry, self.root / name, format=name, source_snapshot=captured)
+                path = self.root / name / f'model.{name}'
+                self.assertFalse(marked(path))
+                self.assertNotIn(b'hatchSource', path.read_bytes())
+                self.assertFalse(any('fixture' in text for text in manifest['limitations']))
+                self.assertIs(create_run(path, self.root / f'rig-{name}').manifest['source']['fixture'], False)
+
+    def test_editing_the_import_record_neither_removes_nor_adds_the_mark(self):
+        plain, fixture = self.source('plain.glb', fixture=False), self.source('fixture.glb', fixture=True)
+        for path, expected in ((plain, False), (fixture, True)):
+            with import_mesh(path) as captured:
+                captured.model.report['fixture'] = not expected
+                captured.provenance['fixture'] = not expected
+                export_mesh(captured.model.geometry, self.root / path.stem, source_snapshot=captured)
+            self.assertIs(marked(self.root / path.stem / 'model.glb'), expected)
+
+    def test_a_fixture_record_does_not_mark_an_unrelated_import(self):
+        _, manifest, ref = self.library()
+        self.assertTrue(manifest['provenance']['fixture'])
+        with import_mesh(self.source('plain.glb', fixture=False)) as captured:
+            captured.provenance.update(manifest=manifest, canonical_ref=ref)
+            export_mesh(captured.model.geometry, self.root / 'out', source_snapshot=captured)
+        self.assertFalse(marked(self.root / 'out/model.glb'))
+
+    def test_registered_fixture_without_a_mark_in_its_file(self):
+        library, manifest, ref = self.library()
+        with import_canonical(library, ref) as captured:
+            self.assertNotIn(FIXTURE_COMMENT, (captured.root / captured.provenance['source_entry']).read_text(encoding='utf-8'))
+            self.assertIs(captured.model.report['fixture'], True)
+            for name in ('glb', 'gltf'):
+                export_mesh(captured.model.geometry, self.root / name, format=name, source_snapshot=captured)
+                self.assertTrue(marked(self.root / name / f'model.{name}'))
+                for item in manifest['files']:
+                    self.assertEqual((self.root / name / 'source' / item['path']).read_bytes(),
+                                     library.read_file(ref, item['path']))
+        from asset_library_contracts import seal
+        manifest['version'] = '2.0.0'
+        manifest['provenance'].update(fixture=False, method='import')
+        folder = Path(__file__).resolve().parents[1] / 'examples/asset-library-foundation'
+        real = library.register(seal(manifest), {f['path']: folder / f['path'] for f in manifest['files']})
+        with import_canonical(library, real) as captured:
+            self.assertFalse(captured.model.report['fixture'] or captured.model.geometry.fixture)
+
+    def test_asset_document_refuses_to_call_a_marked_file_real(self):
+        for name, media in (('model.glb', 'model/gltf-binary'), ('model.obj', 'model/obj')):
+            with self.subTest(name=name):
+                root = self.root / name.replace('.', '-')
+                geometry = primitive('box').geometry()
+                geometry.mark_fixture()
+                export_mesh(geometry, root, format=name.split('.')[1])
+                files = [record(root, name, media)]
+                if name.endswith('.obj'):
+                    files.append(record(root, 'materials.mtl', 'text/plain'))
+                claim = {**provenance(), 'fixture': False, 'origin': 'imported'}
+                item = {**source(files[0]), 'provenance': claim, 'evidence_class': 'observed'}
+                with patch.object(Path, 'home', return_value=self.root), self.assertRaisesRegex(RigError, 'fixture'):
+                    build_asset(root, files[0], asset_id='probe', version='1.0.0', category='prop',
+                                sources=[item], provenance=claim, files=files)
+
+    def test_demonstration_files_are_marked_like_its_report(self):
+        from demonstrate_model3d_mesh import demonstrate
+        report = demonstrate(self.root / 'demo')
+        self.assertTrue(report['fixture'])
+        models = sorted((self.root / 'demo').glob('*/model.*'))
+        self.assertEqual(len(models), len(report['records']) + 1)
+        for path in models:
+            with self.subTest(path=path.parent.name):
+                self.assertTrue(marked(path))
+
+    def test_edits_and_copies_keep_the_mark(self):
+        for fixture in (True, False):
+            geometry = load_character_model(self.source(f'{fixture}.glb', fixture=fixture)).geometry
+            mesh = geometry.meshes[0]
+            matrix = conversion_matrix(source_basis='right-handed-z-up', unit_scale=.01)
+            edited = [transform_geometry(geometry, matrix), deepcopy(geometry), *(
+                Geometry([value], geometry.materials) for value in (
+                    shade_mesh(mesh, mode='flat'), subdivide_mesh(mesh), clean_mesh(mesh)))]
+            for i, value in enumerate(edited):
+                with self.subTest(fixture=fixture, edit=i):
+                    export_mesh(value, self.root / f'{fixture}-{i}')
+                    self.assertIs(marked(self.root / f'{fixture}-{i}/model.glb'), fixture)
+
+    def test_one_marked_mesh_marks_the_combined_file_but_not_the_real_mesh(self):
+        real = load_character_model(self.source('real.glb', fixture=False, kind='torus')).geometry
+        test = load_character_model(self.source('test.glb', fixture=True)).geometry
+        for order, parts in (('real-first', (real, test)), ('test-first', (test, real))):
+            both = combine(*parts)
+            for name in FORMATS:
+                with self.subTest(order=order, format=name):
+                    export_mesh(both, self.root / f'{order}-{name}', format=name)
+                    path = self.root / f'{order}-{name}/model.{name}'
+                    self.assertTrue(marked(path))
+                    # Every mesh, or taking the combined file apart would lose the mark.
+                    self.assertEqual([mesh.fixture for mesh in load_character_model(path).geometry.meshes], [True, True])
+            both.meshes = [mesh for mesh in both.meshes if not mesh.fixture]
+            export_mesh(both, self.root / order)
+            self.assertFalse(marked(self.root / order / 'model.glb'))
+        self.assertFalse(real.fixture)
+
+    def test_joined_obj_files_keep_the_mark(self):
+        for name, lines, expected in (
+                ('first', FIXTURE_COMMENT + '\n# another comment\n\n' + TRIANGLE, True),
+                ('second', TRIANGLE + FIXTURE_COMMENT + '\n' + TRIANGLE, True),
+                ('windows', (FIXTURE_COMMENT + '\n' + TRIANGLE).replace('\n', '\r\n'), True),
+                ('after-byte-order-mark', '\ufeff# exported\n' + FIXTURE_COMMENT + '\n' + TRIANGLE, True),
+                ('plain', '# hatchSource\n# a fixture\n' + TRIANGLE, False),
+                ('quoted', '# not a fixture: ' + FIXTURE_COMMENT + '\n' + TRIANGLE, False),
+                ('false', '# hatchSource {"fixture":false}\n' + TRIANGLE, False),
+                ('name', TRIANGLE.replace('f ', 'o "' + FIXTURE_COMMENT + '"\nf '), False),
+                ('behind-data', TRIANGLE.replace('v 0 0 0', 'v 0 0 0 ' + FIXTURE_COMMENT), False)):
+            with self.subTest(name=name):
+                path = self.root / f'{name}.obj'
+                path.write_bytes(lines.encode())
+                self.assertIs(marked(path), expected)
+
+    def test_a_mesh_name_cannot_mark_real_work(self):
+        for i, separator in enumerate(('\u2028', '\u2029', '\x85')):
+            geometry = primitive('box').geometry()
+            geometry.meshes[0].name = 'a' + separator + FIXTURE_COMMENT + separator + 'b'
+            try:
+                export_mesh(geometry, self.root / str(i), format='obj')
+            except (RigError, ValueError):
+                self.assertFalse((self.root / str(i)).exists())
+            else:
+                self.assertFalse(marked(self.root / str(i) / 'model.obj'))
+
+    def test_the_mark_must_be_a_boolean(self):
+        for value in (1, 'false', None, np.True_):
+            geometry = primitive('box').geometry()
+            geometry.meshes[0].fixture = value
+            with self.subTest(value=value), self.assertRaises(RigError) as caught:
+                export_mesh(geometry, self.root / 'out')
+            self.assertEqual(caught.exception.report['code'], 'RIG_FIXTURE')
+            self.assertFalse((self.root / 'out').exists())
+
+    def test_explicit_provenance_cannot_contradict_a_marked_mesh(self):
+        geometry = primitive('box').geometry()
+        geometry.mark_fixture()
+        given = {'fixture': False, 'operation': 'edit'}
+        export_geometry(geometry, self.root / 'out.gltf', provenance=given)
+        extras = json.loads((self.root / 'out.gltf').read_text(encoding='utf-8'))['asset']['extras']
+        self.assertEqual(extras, {'hatchSource': {'fixture': True, 'operation': 'edit'}})
+        self.assertEqual(given['fixture'], False)
+
+    def test_rig_export_and_retarget_keep_the_mark_with_its_own_model(self):
+        from rig_test_helpers import fixture
+        test = fixture(self.root, name='test')
+        # The same skeleton and motion on a model that nobody marked.
+        geometry = deepcopy(test.geometry)
+        for mesh in geometry.meshes:
+            mesh.fixture = False
+        export_geometry(geometry, self.root / 'plain.glb')
+        real = create_run(self.root / 'plain.glb', self.root / 'real', identifier='real')
+        real.manifest.update(skeleton=deepcopy(test.skeleton), controllers=deepcopy(test.manifest['controllers']))
+        real.weights = deepcopy(test.weights)
+        save_rig(real)
+        for origin, target, clip in ((test, real, 'bend'), (real, test, 'bend-retargeted')):
+            name, expected = f'to-{target.manifest["id"]}', target is test
+            result = retarget_animation(origin, target, clip)
+            # The motion can cross over, so the report says where it came from.
+            self.assertIs(result['report']['source_fixture'], not expected)
+            target.clips[result['clip']['id']] = result['clip']
+            save_rig(target)
+            reopened = load_rig(target.root)
+            self.assertIs(reopened.manifest['source']['fixture'], expected)
+            export_gltf(reopened, self.root / f'{name}.glb')
+            export_geometry(reopened.geometry, self.root / f'{name}-static.glb')
+            for path in (f'{name}.glb', f'{name}-static.glb'):
+                with self.subTest(path=path):
+                    self.assertIs(marked(self.root / path), expected)
+                    again = create_run(self.root / path, self.root / Path(path).stem)
+                    self.assertIs(again.manifest['source']['fixture'], expected)
+
+    def test_rig_export_reads_the_mark_from_the_run_and_from_its_meshes(self):
+        from rig_test_helpers import fixture
+        rig = fixture(self.root)
+        for in_run, in_mesh in ((True, False), (False, True), (False, False)):
+            rig.manifest['source']['fixture'] = in_run
+            for mesh in rig.geometry.meshes:
+                mesh.fixture = in_mesh
+            path = self.root / f'{in_run}-{in_mesh}.glb'
+            export_gltf(rig, path)
+            self.assertIs(marked(path), in_run or in_mesh)
+
+    def test_export_fails_when_the_file_does_not_hold_the_mark(self):
+        import rig_gltf
+        real_export = rig_gltf.export_geometry
+        for fixture in (True, False):
+            geometry = primitive('box').geometry()
+            geometry.meshes[0].fixture = fixture
+
+            def wrong(value, destination, **options):
+                changed = deepcopy(value)
+                changed.meshes[0].fixture = not fixture
+                return real_export(changed, destination, **options)
+
+            with self.subTest(fixture=fixture), patch.object(rig_gltf, 'export_geometry', wrong):
+                with self.assertRaisesRegex(RigError, 'test fixture mark'):
+                    export_mesh(geometry, self.root / 'out')
+                self.assertFalse((self.root / 'out').exists())
+
+    def test_a_real_rig_refuses_a_marked_mesh_and_a_declared_fixture_marks_its_meshes(self):
+        path = self.source('plain.glb', fixture=False)
+        rig = create_run(path, self.root / 'real')
+        before = (rig.root / 'rig.json').read_bytes()
+        rig.geometry.mark_fixture()
+        with self.assertRaises(RigError) as caught:
+            save_rig(rig)
+        self.assertEqual(caught.exception.report['code'], 'RIG_FIXTURE')
+        self.assertEqual((rig.root / 'rig.json').read_bytes(), before)
+        self.assertFalse(load_rig(rig.root).geometry.fixture)
+        self.assertTrue(create_run(path, self.root / 'declared', fixture=True).geometry.fixture)
+
+    def test_command_line_import_keeps_the_mark(self):
+        path = self.source('original.glb', fixture=True)
+        for name in FORMATS:
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(model3d_mesh.main(['import', '--file', str(path), '--format', name,
+                                                    '--destination', str(self.root / name)]), 0)
+            self.assertTrue(any('fixture' in text for text in json.loads(output.getvalue())['export']['limitations']))
+            path = self.root / name / f'model.{name}'
+            self.assertTrue(marked(path))
+
+
+if __name__ == '__main__':
+    unittest.main()

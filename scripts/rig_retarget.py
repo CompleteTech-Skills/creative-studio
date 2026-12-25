@@ -131,4 +131,4 @@ def retarget_animation(source, target, clip: dict | str, *, profile=None, partia
         target_error = max(target_error, max((r['residual_m'] for r in evaluated['contacts']), default=0.))
     return dict(clip=result, profile=profile, report=dict(source_contact_max_error_m=source_error,
                 target_contact_max_error_m=target_error, root_scale=profile['root_scale'], omissions=omissions,
-                visual_review_required=True))
+                source_fixture=source.manifest['source']['fixture'], visual_review_required=True))
