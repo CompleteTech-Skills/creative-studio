@@ -62,6 +62,8 @@ Use the existing optional rig dependencies below. The [executable example](examp
 reuses unchanged source and animated GLB files; missing or corrupt required content
 fails verification. Structural-only checks explicitly leave payloads unverified.
 
+The [CAD tolerance contracts](references/cad-tolerance-contracts.md) define records for the geometric tolerances and datums of a part and for a tolerance stack-up. `python scripts/cad_tolerance.py validate --file FILE` checks one. No part is measured and no stack-up is calculated yet.
+
 The additive [mesh foundation](references/model3d/mesh-foundation.md) creates real
 editable primitives, captures local model sources before decoding, converts
 explicit units/bases/pivots, measures topology, and verifies GLB/glTF/OBJ exports.

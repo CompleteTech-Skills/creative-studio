@@ -1,0 +1,283 @@
+{
+  "schema_version": 1,
+  "kind": "gdt-feature-spec",
+  "id": "bearing-housing",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-x-right-y-up-z-forward",
+    "plane_normal": "out-of-the-material",
+    "size": "diameter",
+    "diametral_zone": "tolerance_m-is-the-diameter-around-the-axis",
+    "other_zones": "tolerance_m-is-the-full-width",
+    "datums": "primary-secondary-tertiary",
+    "datum_size": "regardless-of-feature-size"
+  },
+  "part_id": "housing",
+  "features": [
+    {
+      "id": "mounting-face",
+      "datum_label": "A",
+      "geometry": {
+        "type": "plane",
+        "origin_m": [
+          0,
+          0,
+          0
+        ],
+        "normal": [
+          0,
+          0,
+          -1
+        ]
+      },
+      "control_frames": [
+        {
+          "characteristic": "flatness",
+          "zone": "bilateral",
+          "tolerance_m": 5e-05,
+          "unilateral_side": null,
+          "material_modifier": "RFS",
+          "datums": []
+        }
+      ]
+    },
+    {
+      "id": "bearing-bore",
+      "datum_label": "B",
+      "geometry": {
+        "type": "cylindrical_face",
+        "surface": "hole",
+        "origin_m": [
+          0,
+          0,
+          0
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "length_m": 0.02,
+        "diameter": {
+          "nominal_m": 0.022,
+          "minimum_m": 0.022,
+          "maximum_m": 0.022021
+        }
+      },
+      "control_frames": [
+        {
+          "characteristic": "perpendicularity",
+          "zone": "diametral",
+          "tolerance_m": 2e-05,
+          "unilateral_side": null,
+          "material_modifier": "MMC",
+          "datums": [
+            "A"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "side-edge",
+      "datum_label": "C",
+      "geometry": {
+        "type": "plane",
+        "origin_m": [
+          0.03,
+          0,
+          0.01
+        ],
+        "normal": [
+          1,
+          0,
+          0
+        ]
+      },
+      "control_frames": [
+        {
+          "characteristic": "perpendicularity",
+          "zone": "bilateral",
+          "tolerance_m": 0.0001,
+          "unilateral_side": null,
+          "material_modifier": "RFS",
+          "datums": [
+            "A"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "front-face",
+      "datum_label": null,
+      "geometry": {
+        "type": "plane",
+        "origin_m": [
+          0,
+          0,
+          0.02
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ]
+      },
+      "control_frames": [
+        {
+          "characteristic": "parallelism",
+          "zone": "bilateral",
+          "tolerance_m": 5e-05,
+          "unilateral_side": null,
+          "material_modifier": "RFS",
+          "datums": [
+            "A"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "screw-hole-1",
+      "datum_label": null,
+      "geometry": {
+        "type": "cylindrical_face",
+        "surface": "hole",
+        "origin_m": [
+          0.022,
+          0.022,
+          0
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "length_m": 0.02,
+        "diameter": {
+          "nominal_m": 0.0045,
+          "minimum_m": 0.0045,
+          "maximum_m": 0.0047
+        }
+      },
+      "control_frames": [
+        {
+          "characteristic": "true_position",
+          "zone": "diametral",
+          "tolerance_m": 0.0002,
+          "unilateral_side": null,
+          "material_modifier": "MMC",
+          "datums": [
+            "A",
+            "B",
+            "C"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "screw-hole-2",
+      "datum_label": null,
+      "geometry": {
+        "type": "cylindrical_face",
+        "surface": "hole",
+        "origin_m": [
+          -0.022,
+          0.022,
+          0
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "length_m": 0.02,
+        "diameter": {
+          "nominal_m": 0.0045,
+          "minimum_m": 0.0045,
+          "maximum_m": 0.0047
+        }
+      },
+      "control_frames": [
+        {
+          "characteristic": "true_position",
+          "zone": "diametral",
+          "tolerance_m": 0.0002,
+          "unilateral_side": null,
+          "material_modifier": "MMC",
+          "datums": [
+            "A",
+            "B",
+            "C"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "seal-recess",
+      "datum_label": null,
+      "geometry": {
+        "type": "cylindrical_face",
+        "surface": "hole",
+        "origin_m": [
+          0,
+          0,
+          0.016
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "length_m": 0.004,
+        "diameter": {
+          "nominal_m": 0.026,
+          "minimum_m": 0.026,
+          "maximum_m": 0.0261
+        }
+      },
+      "control_frames": [
+        {
+          "characteristic": "concentricity",
+          "zone": "diametral",
+          "tolerance_m": 5e-05,
+          "unilateral_side": null,
+          "material_modifier": "RFS",
+          "datums": [
+            "B"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bottom-edge",
+      "datum_label": null,
+      "geometry": {
+        "type": "plane",
+        "origin_m": [
+          0,
+          -0.03,
+          0.01
+        ],
+        "normal": [
+          0,
+          -1,
+          0
+        ]
+      },
+      "control_frames": [
+        {
+          "characteristic": "profile_surface",
+          "zone": "unilateral",
+          "tolerance_m": 0.0003,
+          "unilateral_side": "removes_material",
+          "material_modifier": "RFS",
+          "datums": [
+            "A",
+            "B",
+            "C"
+          ]
+        }
+      ]
+    }
+  ]
+}
