@@ -1,0 +1,315 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch cad-signage-spec v1",
+  "description": "Structural validation only; runtime checks characters, curves, bevels, walls, holes and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "cad-signage-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "unit": "meter",
+        "plane": "x-right-y-up-seen-by-the-reader",
+        "origin": "center-of-the-front-face",
+        "thickness": "away-from-the-reader",
+        "collar": "width-measured-around-the-front-face-of-a-cylinder-along-y"
+      }
+    },
+    "plate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "shape": {
+              "const": "rect"
+            },
+            "width_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 1000
+            },
+            "height_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 1000
+            },
+            "thickness_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 10
+            }
+          },
+          "required": [
+            "shape",
+            "width_m",
+            "height_m",
+            "thickness_m"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "shape": {
+              "const": "stadium"
+            },
+            "width_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 1000
+            },
+            "height_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 1000
+            },
+            "thickness_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 10
+            }
+          },
+          "required": [
+            "shape",
+            "width_m",
+            "height_m",
+            "thickness_m"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "shape": {
+              "const": "chamfered"
+            },
+            "width_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 1000
+            },
+            "height_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 1000
+            },
+            "thickness_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 10
+            },
+            "chamfer_m": {
+              "type": "number",
+              "minimum": 1e-05,
+              "maximum": 10
+            }
+          },
+          "required": [
+            "shape",
+            "width_m",
+            "height_m",
+            "thickness_m",
+            "chamfer_m"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "shape": {
+              "const": "curved_collar"
+            },
+            "width_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 1000
+            },
+            "height_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 1000
+            },
+            "thickness_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 10
+            },
+            "back_radius_m": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 1000
+            }
+          },
+          "required": [
+            "shape",
+            "width_m",
+            "height_m",
+            "thickness_m",
+            "back_radius_m"
+          ]
+        }
+      ]
+    },
+    "emblem_mode": {
+      "enum": [
+        "embossed_boss",
+        "recessed_engrave",
+        "through_stencil"
+      ]
+    },
+    "relief_depth_m": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 1e-05,
+          "maximum": 10
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "min_residual_wall_thickness_m": {
+      "type": "number",
+      "minimum": 0.001,
+      "maximum": 10
+    },
+    "min_stroke_width_m": {
+      "type": "number",
+      "minimum": 0.0008,
+      "maximum": 10
+    },
+    "text_anchor": {
+      "enum": [
+        "outline_center",
+        "layout_origin"
+      ]
+    },
+    "text_offset_m": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": -1000,
+        "maximum": 1000
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "mounting_holes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "screw": {
+            "enum": [
+              "M3",
+              "M4"
+            ]
+          },
+          "position_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1000,
+              "maximum": 1000
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "required": [
+          "screw",
+          "position_m"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "plate_material_slot": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "lettering_material_slot": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435456
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "plate",
+    "emblem_mode",
+    "relief_depth_m",
+    "min_residual_wall_thickness_m",
+    "min_stroke_width_m",
+    "text_anchor",
+    "text_offset_m",
+    "mounting_holes",
+    "plate_material_slot",
+    "lettering_material_slot"
+  ]
+}

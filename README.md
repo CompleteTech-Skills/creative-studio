@@ -72,6 +72,8 @@ source inventories; fixture checks do not grant production-art approval.
 
 The additive [cinematic authoring contracts](references/cinematics3d-contracts.md) define versioned effect stacks, immutable references and explicit capability admission. These are authoring contracts; effect execution and final silent cinematic delivery remain separate acceptance work.
 
+The [typography and signage contracts](references/typography-contracts.md) define records for lettering on a line or curve, beveled 3D letters and engraved, raised or cut-out signs. `python scripts/typography.py validate --file FILE` checks one. No letter, mesh or plate is made yet.
+
 ## Explicit silent video exports
 
 The [silent-video API](references/silent-video.md) encodes exact opaque PNG inventories to independently verified video-only H.264 MP4 or VP9 WebM. It rejects every audio stream, checks actual decoded frames and timestamps, and publishes exclusively after verification. Existing H.264/AAC production review movies retain their audio behavior. This media layer does not claim completed 3D rendering or HDR/EXR delivery.
