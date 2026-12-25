@@ -74,7 +74,7 @@
     "/tmp/hatch-fleet/review-scene60-823-templates.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "/tmp/hatch-fleet/review-scene60-823-tests.log": "4161aa62622797ba51a4ee2f282810d50233fbdbf56b17f4aebf60d3c42a028b",
     "/tmp/hatch-fleet/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_scene_clip_aliases_drive_reduced_motion/browser-mapped.json": "6c81ebac255062768e6ab1a103400121d32fe944528ab839d31e34c4f13cdae8",
-    "/tmp/hatch-fleet/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_blender_reopens_and_deforms/blender.json": "284a22b0b99a318c44a1a1f31c61945fd163e3e75b87a50a6814f506fab451fd",
+    "/tmp/hatch-fleet/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_blender_reopens_and_deforms/blender.json": "3eb095ba10374df454ce13ae4baf400f7ebbe7aff5d8007805b29e7d97f27d32",
     "/tmp/hatch-fleet/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_threejs_vertex_comparison/browser-rest.json": "6d4e82c89549250140bed61149a1fae7b07d0124e829a0a555b87aba3f306304",
     "/tmp/hatch-fleet/review-scene60-nested-prefab-probes.py": "b2ba2f6d82afd45c7674b0189afafb3070daa06a2dafb53f5fb457dab667325f",
     "/tmp/hatch-fleet/review-scene60-composed-depth-probe.py": "a6de51644ad7f857fd70d1fe927a9ed4fec6c9bf17afb3f523a7048a576f64d1",

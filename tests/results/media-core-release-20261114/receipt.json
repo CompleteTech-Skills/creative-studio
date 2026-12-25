@@ -80,8 +80,8 @@
     }
   },
   "environment": {
-    "core_python": "/home/complete/.cache/hatch-coordination-20261112/rig-test-py312/bin/python",
-    "analysis_python": "/home/complete/.cache/hatch-coordination-20261112/analysis-venv/bin/python",
+    "core_python": "<cache-dir>/hatch-coordination-20261112/rig-test-py312/bin/python",
+    "analysis_python": "<cache-dir>/hatch-coordination-20261112/analysis-venv/bin/python",
     "media_binaries": {
       "ffmpeg": "ffmpeg version n9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
       "ffprobe": "ffprobe version n9.0.2 Copyright (c) 2007-2026 the FFmpeg developers"

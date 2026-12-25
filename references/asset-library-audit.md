@@ -16,7 +16,7 @@ Read instructions: `README.md`, `SKILL.md`, `DELIVERY_STATUS.md`, the production
 
 ## Executed baseline and exact historical delivery
 
-The immutable [evidence index](../tests/results/asset-library-baseline-20261022/evidence-index.json) records retained file sizes and SHA-256 digests, original output locations, source revision, exact command arrays and limitations. The raw logs/reports are in the same directory. No pre-existing tracked source, test, schema, media or review file was changed to obtain these results.
+The immutable [evidence index](../tests/results/asset-library-baseline-20261022/evidence-index.json) records retained file sizes and SHA-256 digests, original output locations, source revision, exact command arrays and limitations. The raw logs/reports are in the same directory. No pre-existing tracked source, test, schema, media or review file was changed to obtain these results. On 2026-12-25 the local cache path in three of these files was replaced with `<cache-dir>/`; the [replacement receipt](../tests/results/local-path-scrub-20261225/receipt.json) gives both checksums.
 
 ### Regression and integration results
 
@@ -35,7 +35,7 @@ The supported `HATCH_BROWSER_EXECUTABLE` setting then enabled the three affected
 
 The full run enabled `HATCH_DECOMPOSITION_BROWSER_TEST=1`, `HATCH_RIG_INTEROP_TEST=1`, `HATCH_RIG_BROWSER_TEST=1` and `HATCH_RIG_BLENDER_TEST=1`, with the exact provisioned `HATCH_BLENDER` path. It passed both actual Blender save/reopen and Cycles CPU pose-render cases, Khronos/pygltflib checks, real Three.js skinned-vertex/UI tests, decomposition browser editing and existing FFmpeg tests. The recovery runs exercised exported playback, reduced motion and production-preview pixel controls. Native `rig_interop.compare_imported` alone reports `independent=False`; the separate external-validator/reader tests provide the executed independent interchange checks.
 
-All exact paths and overrides are retained in the receipts. The interpreter was `/workspace/scratch/2a0543d2545a/hatch-venv/bin/python`; browser recovery used `/root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell`. Browser execution required the environment's permitted unsandboxed process context. An initial full-Chromium CDN download returned a non-ZIP error page; the existing working headless shell was used instead. Blender's 377,397,328-byte CI-pinned archive was SHA-256 verified as `975c58fcb244273838534bba771e64ad87739216b0f9b39a888531a49a72d845` before extraction.
+All exact paths and overrides are retained in the receipts. The interpreter was `/workspace/scratch/2a0543d2545a/hatch-venv/bin/python`; browser recovery used `<cache-dir>/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell`. Browser execution required the environment's permitted unsandboxed process context. An initial full-Chromium CDN download returned a non-ZIP error page; the existing working headless shell was used instead. Blender's 377,397,328-byte CI-pinned archive was SHA-256 verified as `975c58fcb244273838534bba771e64ad87739216b0f9b39a888531a49a72d845` before extraction.
 
 | Runtime | Executed version |
 |---|---|

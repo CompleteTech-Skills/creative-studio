@@ -42,7 +42,7 @@
   ],
   "retained_actual_media": [
     {
-      "path": "/home/complete/.cache/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/h264-24-1.mp4",
+      "path": "<cache-dir>/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/h264-24-1.mp4",
       "sha256": "2a21b3eeb32c68e163973f7df677f39657c03f4c36351cb425d0a4e8b7696daa",
       "bytes": 2993,
       "frames": 12,
@@ -51,7 +51,7 @@
       "receipt": "h264-24-1-receipt.json"
     },
     {
-      "path": "/home/complete/.cache/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/h264-25-1.mp4",
+      "path": "<cache-dir>/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/h264-25-1.mp4",
       "sha256": "e4934049fd3f3569a620b3891c48168179a4c87f4321c19eed1d7c32a4bfae03",
       "bytes": 2983,
       "frames": 12,
@@ -60,7 +60,7 @@
       "receipt": "h264-25-1-receipt.json"
     },
     {
-      "path": "/home/complete/.cache/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/h264-30-1.mp4",
+      "path": "<cache-dir>/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/h264-30-1.mp4",
       "sha256": "bd343aaf58c37469e8a12c3870839d9f7e425fd86a43288ddac457a60c56c2fc",
       "bytes": 2790,
       "frames": 12,
@@ -69,7 +69,7 @@
       "receipt": "h264-30-1-receipt.json"
     },
     {
-      "path": "/home/complete/.cache/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/h264-60-1.mp4",
+      "path": "<cache-dir>/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/h264-60-1.mp4",
       "sha256": "bebd9367d327a5222c85422057fe9717e7017700d1a42cc8fc8ad820fdb82d2f",
       "bytes": 2732,
       "frames": 12,
@@ -78,7 +78,7 @@
       "receipt": "h264-60-1-receipt.json"
     },
     {
-      "path": "/home/complete/.cache/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/h264-30000-1001.mp4",
+      "path": "<cache-dir>/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/h264-30000-1001.mp4",
       "sha256": "d79b38f1675256c1ac21aabd4050761c54895896e208f580c7f8b1796e0562f9",
       "bytes": 2789,
       "frames": 12,
@@ -87,7 +87,7 @@
       "receipt": "h264-30000-1001-receipt.json"
     },
     {
-      "path": "/home/complete/.cache/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/vp9.webm",
+      "path": "<cache-dir>/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/vp9.webm",
       "sha256": "54db345747b3629e19b3ee5b1af6cb1aadb50a7fd9768f34ffa22aace193834a",
       "bytes": 1592,
       "frames": 12,
@@ -96,7 +96,7 @@
       "receipt": "vp9-receipt.json"
     }
   ],
-  "actual_media_evidence": "/home/complete/.cache/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/acceptance.json",
+  "actual_media_evidence": "<cache-dir>/hatch-coordination-20261112/media-foundations-evidence/canonical-cap-retained-demo/acceptance.json",
   "actual_media_evidence_sha256": "e454a90db2ee741a4d46c67428d211fe204f1965a5448ec42f40fb790d077cef",
   "source_hashes": {
     ".github/workflows/atomic-private-stage.yml": "90dc632f941125df7a111144172d0cc54c58bfa3c9e4e1c8b54b1477fb24cf81",

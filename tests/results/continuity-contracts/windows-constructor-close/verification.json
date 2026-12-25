@@ -165,12 +165,12 @@
   },
   "evidence": {
     "native-windows-tests.log": {
-      "sha256": "96d3b64a256fddde3588bdef1ecabd813bd21501581463a4ed8f521e953b7854",
-      "byte_size": 145901
+      "sha256": "df2bb5dbe32b0987ebb2149a7beffb191dd9b425ec1950b54f0bde35dc1945dd",
+      "byte_size": 145851
     },
     "native-windows-report.json": {
-      "sha256": "8ef6f22f1ce770775ecacfb55956c56d324244032956a62c3536bc2986b9468a",
-      "byte_size": 262863
+      "sha256": "cd8d83299bbf65808b95fe8bfeea632f45580b2a0ee3d8f8a4cf1efd8af86408",
+      "byte_size": 262793
     },
     "baseline-control.log": {
       "sha256": "542c3cf601a68e41c4b6aa1cb1d9a98840c046faf3dc6e5d602efdaccc325f24",

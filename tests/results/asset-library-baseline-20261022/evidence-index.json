@@ -42,7 +42,7 @@
       "cwd": "/workspace/scratch/2a0543d2545a/hatch-pet",
       "duration_seconds": 2.559,
       "environment_overrides": {
-        "HATCH_BROWSER_EXECUTABLE": "/root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
+        "HATCH_BROWSER_EXECUTABLE": "<cache-dir>/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
       },
       "exit_code": 0,
       "purpose": "browser_recovery",
@@ -66,7 +66,7 @@
       "cwd": "/workspace/scratch/2a0543d2545a/hatch-pet",
       "duration_seconds": 23.342,
       "environment_overrides": {
-        "HATCH_BROWSER_EXECUTABLE": "/root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
+        "HATCH_BROWSER_EXECUTABLE": "<cache-dir>/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
       },
       "exit_code": 0,
       "purpose": "browser_recovery",
@@ -90,7 +90,7 @@
       "cwd": "/workspace/scratch/2a0543d2545a/hatch-pet",
       "duration_seconds": 4.256,
       "environment_overrides": {
-        "HATCH_BROWSER_EXECUTABLE": "/root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
+        "HATCH_BROWSER_EXECUTABLE": "<cache-dir>/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
       },
       "exit_code": 0,
       "purpose": "browser_recovery",
@@ -302,11 +302,11 @@
         "sha256": "428d5709db7040c843aa75a2187af32b222b5019ac6b780185d666ecfa2dd638"
       },
       {
-        "bytes": 3625,
+        "bytes": 3622,
         "original_absolute_path": "/workspace/scratch/2a0543d2545a/baseline-evidence/browser-recovery-report.json",
-        "preserved_byte_for_byte": true,
+        "preserved_byte_for_byte": false,
         "retained_relative_path": "browser-recovery-report.json",
-        "sha256": "84a6ce0b82763d6998b2932a5dbe34e244518f03e003df1c2f28515d2b616628"
+        "sha256": "8b8f93bc90dd12b96e387403cd02b2e0f895e4d69389eef779595b188a982b64"
       },
       {
         "bytes": 165547,
@@ -435,11 +435,11 @@
         "sha256": "7b085542d18796a571b2a2f6069f5953ee035b6cf6fbbce7eac8d6a86a107f86"
       },
       {
-        "bytes": 6477,
+        "bytes": 6476,
         "original_absolute_path": "/workspace/scratch/2a0543d2545a/baseline-evidence/test-runtime-versions.json",
-        "preserved_byte_for_byte": true,
+        "preserved_byte_for_byte": false,
         "retained_relative_path": "test-runtime-versions.json",
-        "sha256": "425678fc1345e9d418eeb7591114fce43a1e7a2b476515625a26a66ff4686ad8"
+        "sha256": "9d48aa028a6af7dcf21a08c39de3765db9b09111fdb0e1e2b875111e28ee1295"
       },
       {
         "bytes": 266,

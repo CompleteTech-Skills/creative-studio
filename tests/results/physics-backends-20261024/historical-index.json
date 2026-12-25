@@ -4,7 +4,7 @@
   "original_prefix": "tests/results/physics-backends-20261024/",
   "archive_prefix": "tests/results/physics-backends-20261024/historical-acf0531/",
   "scope": "Original successful pre-review execution evidence. Superseded by stricter evidence validation and descendant cleanup fixes; no current-head PASS claim.",
-  "original_bytes_unchanged": true,
+  "original_bytes_unchanged": false,
   "files": {
     "authored-whitespace.log": {
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -159,8 +159,8 @@
       "bytes": 693
     },
     "blender-probe.log": {
-      "sha256": "81a92af8d397a98972651e8adc5bb79cba4972a6dce551f29092a6e0d4177aac",
-      "bytes": 9005
+      "sha256": "ce6ce221fb0289d45b475c0869f0b9743dd5fd12a63a9ba4c789008f4b18cf25",
+      "bytes": 8995
     },
     "existing-isolation.log": {
       "sha256": "14e03e681cf3c13a84c88f063d8e480eb652161e8712bf978ac61db2a62753d5",
@@ -195,7 +195,7 @@
       "bytes": 924
     },
     "pybullet-demo/acceptance.json": {
-      "sha256": "9bdc15fcb18abb660f9be9d32746efa019e38cd1104bb66a0e84225c4071d42e",
+      "sha256": "f1527654d4efffeeb786e1be0df61c5085c9f5391c4f195c6ace92ec88a1c9a6",
       "bytes": 2219
     },
     "pybullet-demo/animation/export.json": {
@@ -207,7 +207,7 @@
       "bytes": 9551
     },
     "pybullet-demo/cache/cache.json": {
-      "sha256": "4b0e89e34f8e5cbd4f718c06a17f71f4d49fd399b8423da89aa82683d7dd82e7",
+      "sha256": "e4162132d1bc54088055317e61bb45c5b85a8c809fd7dc89fa7010e5889257ec",
       "bytes": 3332
     },
     "pybullet-demo/cache/contacts.json": {
@@ -239,7 +239,7 @@
       "bytes": 1962
     },
     "pybullet-demo/cache/simulation-report.json": {
-      "sha256": "79b86a561b4d32823c5daae2cae4b269fe332e5cff82fcd711513b45dcb68715",
+      "sha256": "08f05a946a159f2121530924f573ac9a90f64a148b87c126281f77d8763a9fe7",
       "bytes": 966
     },
     "pybullet-demo/cache/simulation-stderr.log": {
@@ -255,7 +255,7 @@
       "bytes": 9149
     },
     "pybullet-demo/cache/verification.json": {
-      "sha256": "e8b1518241bf1e8706febfde023d5b81ec665775a0f85be3e0e561a63bc43561",
+      "sha256": "8109d6a19a7d70e3ca825c9bd9dd7c6e17990aa6c046579a09a9529db641d671",
       "bytes": 1871
     },
     "pybullet-demo/cache/worker-job.json": {
@@ -263,7 +263,7 @@
       "bytes": 3841
     },
     "pybullet-demo/cache/worker-report.json": {
-      "sha256": "79b86a561b4d32823c5daae2cae4b269fe332e5cff82fcd711513b45dcb68715",
+      "sha256": "08f05a946a159f2121530924f573ac9a90f64a148b87c126281f77d8763a9fe7",
       "bytes": 966
     },
     "pybullet-demo/cache/worker.py": {
@@ -307,8 +307,8 @@
       "bytes": 296
     },
     "pybullet-probe.log": {
-      "sha256": "845798b83d7985008f73c39db78b0eb42a6977e9f63c166e388523afd06dbb36",
-      "bytes": 5853
+      "sha256": "b4b9dd41f359f3a0a467779f0bb14a63dfd3c1c27064078096a7570df3ce8f58",
+      "bytes": 5833
     },
     "scene-contracts.log": {
       "sha256": "38f5dd567f7baf6e997f1e5bbce6e838608d9ddbfc5bd82b2e8b6e826a9ba12c",
@@ -335,8 +335,8 @@
       "bytes": 0
     },
     "validation.json": {
-      "sha256": "ef45158aaa5f0cf153f4499d45cd0e0582f01bc0309182ae82f9aa2eb4536195",
-      "bytes": 10507
+      "sha256": "336020762df3a3f08725612724db2f12630683113e5ea14299f568d16c9245ef",
+      "bytes": 10307
     }
   }
 }

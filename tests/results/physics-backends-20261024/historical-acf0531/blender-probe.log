@@ -2,7 +2,7 @@
   "backend": "blender",
   "adapter_version": "1.0.0",
   "state": "available",
-  "executable": "/home/complete/.cache/hatch-fleet/blender-4.5.3-linux-x64/blender",
+  "executable": "<cache-dir>/hatch-fleet/blender-4.5.3-linux-x64/blender",
   "application_version": "Blender 4.5.3 LTS",
   "executable_sha256": "5e15447670804c855fef6033ac9b8fd82696b762095becf0df79b1c2f8034397",
   "discovery_verified": true,
