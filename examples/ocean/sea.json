@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "kind": "ocean-wave-spec",
+  "id": "coastal-wind-sea",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-y-up-z-forward",
+    "gravity": "acceleration-along-plus-y-so-down-is-negative",
+    "azimuth": "about-plus-y-from-plus-z-toward-plus-x-where-wind-and-waves-go",
+    "height": "amplitude*cos(k.x-omega*t+phase)",
+    "dispersion": "deep-water-omega^2=g*k-in-whole-cycles-per-loop",
+    "wind": "10-meters-above-the-water",
+    "level": "y=0-is-calm-water",
+    "time_zero": "start-of-the-loop"
+  },
+  "solver": "jonswap_fft",
+  "grid_resolution": 128,
+  "domain_extent_m": 48,
+  "loop_period_s": 4,
+  "gravity_m_s2": -9.80665,
+  "wind_speed_m_s": 8,
+  "wind_azimuth_rad": 0.6,
+  "directional_spread_rad": 0.5,
+  "min_wavelength_m": 1,
+  "fetch_m": 20000,
+  "peak_enhancement": 3.3,
+  "choppiness": 1,
+  "wave_count": null,
+  "steepness": null,
+  "seed": 20261225
+}

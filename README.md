@@ -431,6 +431,10 @@ The [Director baseline audit](references/director-baseline.md) records the exact
 <sub>Imported from <a href="https://github.com/openai/skills">openai/skills</a> · see <a href="LICENSE.txt">LICENSE.txt</a> · art painted by Codex <code>$imagegen</code> · Pip hatched by <code>hatch-pet</code> itself</sub>
 </div>
 
+## Ocean waves and floating bodies
+
+The [ocean contracts](references/ocean-contracts.md) define records for a repeating sea of Gerstner, Phillips or JONSWAP waves and for a rigid body that floats on it. `python scripts/ocean.py validate --file FILE` checks one. No water is meshed and nothing floats yet.
+
 ## Render3D contracts and source snapshots
 
 The additive [Render3D foundation](references/render3d-contracts.md) validates typed

@@ -64,6 +64,7 @@ def build():
     from cinematics3d_contracts import schemas as cinematics3d_schemas
     from editor3d_contracts import schemas as editor3d_schemas
     from render3d_contracts import schemas as render3d_schemas
+    from ocean_contracts import schemas as ocean_schemas
     from animation3d_contracts import schemas as animation3d_schemas
     from continuity_capabilities import schemas as continuity_capability_schemas
     return {ROOT/'profiles/profile.schema.json':profile,ROOT/'profiles/asset-inputs.schema.json':inputs,
@@ -80,6 +81,7 @@ def build():
             **{ROOT / 'profiles' / name: value for name, value in cinematics3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in editor3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in render3d_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in ocean_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in animation3d_schemas().items()},
             **{ROOT / 'profiles' / f'continuity-capability-{name}.schema.json': value
                for name, value in continuity_capability_schemas().items()}}
