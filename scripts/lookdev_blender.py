@@ -89,7 +89,9 @@ def _schema_check(value, schema, defs, where='surface'):
         for index, child in enumerate(value):
             _schema_check(child, schema['items'], defs, where + '[%d]' % index)
     elif kind in ('number', 'integer'):
-        if type(value) not in ((int,) if kind == 'integer' else (int, float)) or not math.isfinite(value):
+        # isfinite converts to float, which raises OverflowError for a huge whole number.
+        if (type(value) not in ((int,) if kind == 'integer' else (int, float))
+                or type(value) is float and not math.isfinite(value)):
             fail()
         if ('minimum' in schema and value < schema['minimum'] or 'maximum' in schema and value > schema['maximum']
                 or 'exclusiveMinimum' in schema and value <= schema['exclusiveMinimum']):
@@ -325,7 +327,7 @@ def apply_displacement(obj, image, setting, *, max_vertices=1_000_000, max_exten
             {'enabled', 'texture', 'scale_meters', 'midlevel', 'max_subdivision'},
             'LOOKDEV_DISPLACEMENT', 'Unexpected displacement fields.')
     scale, midlevel, levels = (setting.get('scale_meters'), setting.get('midlevel'), setting.get('max_subdivision'))
-    require(setting.get('enabled') is True and type(scale) in (float, int) and math.isfinite(scale)
+    require(setting.get('enabled') is True and type(scale) in (float, int)
             and abs(scale) <= 100 and type(midlevel) in (float, int) and 0 <= midlevel <= 1
             and type(levels) is int and 0 <= levels <= 8,
             'LOOKDEV_DISPLACEMENT', 'Invalid displacement scale, midlevel or subdivision.')
