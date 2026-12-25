@@ -1,0 +1,768 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch wire-harness-spec v1",
+  "description": "Structural validation only; runtime checks directions, outlines, references, pins, bend radii, openings and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "wire-harness-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "unit": "meter",
+        "axes": "right-handed-x-right-y-up-z-forward",
+        "bend_radius": "on-the-inner-side-of-the-bend-not-at-the-center-line",
+        "clearance": "between-outer-surfaces",
+        "slack": "least-center-line-length-over-the-straight-lines-from-start-through-the-guides-to-end",
+        "ribbon": "wires-in-order-across-it-and-it-bends-only-about-its-width-unless-a-field-says-otherwise",
+        "connectors": {
+          "exit": "the-way-the-wires-leave",
+          "pins": "seen-with-the-exit-toward-the-viewer-and-pin_direction-to-the-right"
+        }
+      }
+    },
+    "assemblies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "assembly": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4194304
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          },
+          "origin_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -10,
+              "maximum": 10
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Where the origin of the assembly is."
+          },
+          "up": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1.00001,
+              "maximum": 1.00001
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Where the +Y of the assembly points. Length 1."
+          },
+          "forward": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1.00001,
+              "maximum": 1.00001
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Where the +Z of the assembly points. Length 1."
+          }
+        },
+        "required": [
+          "id",
+          "assembly",
+          "origin_m",
+          "up",
+          "forward"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 16
+    },
+    "connectors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "origin_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -10,
+              "maximum": 10
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Middle of the field of wires in the plane where they leave the plug."
+          },
+          "exit": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1.00001,
+              "maximum": 1.00001
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "The way the wires leave the plug. Length 1."
+          },
+          "pin_direction": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1.00001,
+              "maximum": 1.00001
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "From pin 1 along its row. Length 1."
+          },
+          "pins": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "columns": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 128,
+                "description": "Pins in a row."
+              },
+              "rows": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16
+              },
+              "pitch_m": {
+                "type": "number",
+                "minimum": 0.0001,
+                "maximum": 0.05,
+                "description": "Between two pins of a row."
+              },
+              "row_pitch_m": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0.0001,
+                    "maximum": 0.05
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Between two rows. Null for one row."
+              },
+              "second_row": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "above",
+                      "below",
+                      "farther_from_exit",
+                      "nearer_to_exit"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Where row 2 lies from row 1. Null for one row."
+              },
+              "numbering": {
+                "enum": [
+                  "along_rows",
+                  "across_rows"
+                ],
+                "description": "along_rows counts a row to its end first. across_rows counts a column first, as on ribbon cable headers."
+              }
+            },
+            "required": [
+              "columns",
+              "rows",
+              "pitch_m",
+              "row_pitch_m",
+              "second_row",
+              "numbering"
+            ]
+          },
+          "key_side": {
+            "enum": [
+              "above",
+              "below",
+              "none"
+            ],
+            "description": "Side of the slot or rib that keeps the plug from turning over."
+          },
+          "housing_size_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": 5e-05,
+              "maximum": 0.5
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Outer size of header and plug together: along pin_direction, across it, and back from the exit plane."
+          },
+          "housing_offset_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -0.5,
+              "maximum": 0.5
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "From origin_m to the middle of the housing: along pin_direction, then above it."
+          },
+          "straight_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.1,
+            "description": "Least straight length of the wires in front of the exit plane."
+          }
+        },
+        "required": [
+          "id",
+          "origin_m",
+          "exit",
+          "pin_direction",
+          "pins",
+          "key_side",
+          "housing_size_m",
+          "housing_offset_m",
+          "straight_m"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 256
+    },
+    "keepouts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "minimum_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -10,
+              "maximum": 10
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Lowest corner."
+          },
+          "maximum_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -10,
+              "maximum": 10
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Highest corner."
+          }
+        },
+        "required": [
+          "id",
+          "minimum_m",
+          "maximum_m"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 1024
+    },
+    "guides": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "type": {
+            "enum": [
+              "clip",
+              "grommet"
+            ]
+          },
+          "origin_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -10,
+              "maximum": 10
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Middle of the opening."
+          },
+          "axis": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1.00001,
+              "maximum": 1.00001
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Straight through the opening, either way. Length 1."
+          },
+          "across": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": -1.00001,
+                  "maximum": 1.00001
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "Square to axis. Length 1."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Direction that the wires of a ribbon are lined up in. Null when no ribbon passes."
+          },
+          "opening": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "shape": {
+                "enum": [
+                  "round",
+                  "slot"
+                ]
+              },
+              "size_m": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0.0001,
+                  "maximum": 0.3
+                },
+                "minItems": 2,
+                "maxItems": 2,
+                "description": "Inner size along across, then square to it. Two equal diameters when round."
+              }
+            },
+            "required": [
+              "shape",
+              "size_m"
+            ]
+          },
+          "length_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.1,
+            "description": "A run is straight for this length, half on each side."
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "origin_m",
+          "axis",
+          "across",
+          "opening",
+          "length_m"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 256
+    },
+    "wire_types": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "awg": {
+            "type": "integer",
+            "minimum": 14,
+            "maximum": 30
+          },
+          "outer_diameter_m": {
+            "type": "number",
+            "minimum": 5e-05,
+            "maximum": 0.02,
+            "description": "With insulation."
+          },
+          "min_bend_radius_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.5,
+            "description": "On the inner side of the bend."
+          }
+        },
+        "required": [
+          "id",
+          "awg",
+          "outer_diameter_m",
+          "min_bend_radius_m"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 64
+    },
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "start": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "assembly": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "One of assemblies, or null for a connector of this record."
+              },
+              "connector": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+              }
+            },
+            "required": [
+              "assembly",
+              "connector"
+            ]
+          },
+          "end": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "assembly": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "One of assemblies, or null for a connector of this record."
+              },
+              "connector": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+              }
+            },
+            "required": [
+              "assembly",
+              "connector"
+            ]
+          },
+          "section": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "shape": {
+                "enum": [
+                  "bundle",
+                  "ribbon"
+                ]
+              },
+              "width_m": {
+                "type": "number",
+                "minimum": 5e-05,
+                "maximum": 0.2,
+                "description": "Outer size, sleeve included."
+              },
+              "thickness_m": {
+                "type": "number",
+                "minimum": 5e-05,
+                "maximum": 0.2,
+                "description": "The same as width_m for a bundle."
+              }
+            },
+            "required": [
+              "shape",
+              "width_m",
+              "thickness_m"
+            ]
+          },
+          "min_bend_radius_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.5,
+            "description": "On the inner side of the bend."
+          },
+          "clearance_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.05,
+            "description": "Least distance from everything the run may not touch."
+          },
+          "slack_factor": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 4,
+            "description": "Least length over the straight lines from start through the guides to end. 1.05 adds 5 %."
+          },
+          "passes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "guide": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+                },
+                "direction": {
+                  "enum": [
+                    "with_axis",
+                    "against_axis"
+                  ]
+                },
+                "first_wire_side": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "plus_across",
+                        "minus_across"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Edge of the ribbon with its first wire. Null for a bundle."
+                }
+              },
+              "required": [
+                "guide",
+                "direction",
+                "first_wire_side"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 32
+          },
+          "wires": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+                },
+                "wire_type": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+                },
+                "color": {
+                  "enum": [
+                    "BK",
+                    "BN",
+                    "RD",
+                    "OG",
+                    "YE",
+                    "GN",
+                    "BU",
+                    "VT",
+                    "GY",
+                    "WH",
+                    "PK",
+                    "GD",
+                    "TQ",
+                    "SR"
+                  ]
+                },
+                "stripe": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "BK",
+                        "BN",
+                        "RD",
+                        "OG",
+                        "YE",
+                        "GN",
+                        "BU",
+                        "VT",
+                        "GY",
+                        "WH",
+                        "PK",
+                        "GD",
+                        "TQ",
+                        "SR"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "start_pin": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2048
+                },
+                "end_pin": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2048
+                }
+              },
+              "required": [
+                "id",
+                "wire_type",
+                "color",
+                "stripe",
+                "start_pin",
+                "end_pin"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 256
+          }
+        },
+        "required": [
+          "id",
+          "start",
+          "end",
+          "section",
+          "min_bend_radius_m",
+          "clearance_m",
+          "slack_factor",
+          "passes",
+          "wires"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 256
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435456
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "assemblies",
+    "connectors",
+    "keepouts",
+    "guides",
+    "wire_types",
+    "runs"
+  ]
+}
