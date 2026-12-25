@@ -58,23 +58,33 @@ class Mesh:
         return dict(minimum=v.min(axis=0).tolist(), maximum=v.max(axis=0).tolist())
 
     def obj(self):
-        """Write flat normals and explicit OBJ texture coordinates."""
+        """Write flat normals, plus texture coordinates only when the mesh has them.
+
+        Importers split a vertex wherever its position/UV/normal indices differ. Without
+        authored UVs, coplanar faces therefore share one normal record and no UVs are
+        invented, so only real creases split a corner.
+        """
         self.validate()
         lines = ['# Scene3D procedural geometry v1; right handed Y up meters']
         lines += ['v '+' '.join(format(float(x), '.17g') for x in p) for p in self.vertices]
         v = numeric_array(self.vertices,'vertices')
-        for a,b,c in self.triangles:
+        shared, normal_ids = {}, []
+        for i,(a,b,c) in enumerate(self.triangles):
             normal = np.cross(v[b]-v[a], v[c]-v[a]); length=float(np.linalg.norm(normal))
             require(math.isfinite(length) and length>1e-12,'Cannot emit a nonfinite or degenerate normal.')
             normal /= length
-            lines.append('vn '+' '.join(format(float(x), '.17g') for x in normal))
+            # Rounding absorbs cross-product noise between coplanar faces; + 0.0 folds -0.0 into 0.0.
+            key = i if self.texcoords is not None else tuple((np.round(normal, 9)+0.0).tolist())
+            if key not in shared:
+                shared[key] = len(shared)+1
+                lines.append('vn '+' '.join(format(float(x), '.17g') for x in normal))
+            normal_ids.append(shared[key])
         if self.texcoords is None:
-            lines += ['vt 0 0','vt 1 0','vt 0 1']
-            lines += [f'f {a+1}/1/{i+1} {b+1}/2/{i+1} {c+1}/3/{i+1}' for i,(a,b,c) in enumerate(self.triangles)]
+            lines += [f'f {a+1}//{n} {b+1}//{n} {c+1}//{n}' for n,(a,b,c) in zip(normal_ids,self.triangles)]
         else:
             lines += ['vt '+' '.join(format(float(x), '.17g') for x in uv) for uv in self.texcoords]
-            lines += [f'f {a+1}/{a+1}/{i+1} {b+1}/{b+1}/{i+1} {c+1}/{c+1}/{i+1}'
-                      for i,(a,b,c) in enumerate(self.triangles)]
+            lines += [f'f {a+1}/{a+1}/{n} {b+1}/{b+1}/{n} {c+1}/{c+1}/{n}'
+                      for n,(a,b,c) in zip(normal_ids,self.triangles)]
         return ('\n'.join(lines)+'\n').encode()
 
 
