@@ -446,12 +446,24 @@ def _stop(process):
         process._physics_group_stopped=True
 
 
+def _slot_root(slot_root=None):
+    # Isolation is opt-in: an explicit argument wins over the environment, and
+    # without either every process of this user shares the one global slot.
+    value = slot_root if slot_root is not None else os.environ.get('HATCH_PHYSICS_SLOT_ROOT')
+    if not value:
+        name = 'hatch-physics-workers-' + str(os.getuid() if hasattr(os, 'getuid') else os.getpid())
+        return Path(tempfile.gettempdir()).resolve() / name
+    path = Path(value)
+    require(path.is_absolute() and path.name and '..' not in path.parts and path.parent.is_dir(),
+            'PHYSICS_LOCK', 'Worker slot root must be an absolute path in an existing directory.')
+    # Keep the leaf unresolved so _slot still rejects a link in its place.
+    return path.parent.resolve() / path.name
+
+
 @contextmanager
-def _slot():
-    # One private global slot across processes. Native OS locks release on crash.
-    parent = Path(tempfile.gettempdir()).resolve()
-    name = 'hatch-physics-workers-' + str(os.getuid() if hasattr(os, 'getuid') else os.getpid())
-    root = parent / name
+def _slot(slot_root=None):
+    # One private slot across processes. Native OS locks release on crash.
+    root = _slot_root(slot_root)
     try:
         root.mkdir(mode=0o700)
     except FileExistsError:
@@ -471,14 +483,14 @@ def _slot():
         manager.__exit__(None,None,None)
 
 
-def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_token=None, progress=None, label='simulation'):
+def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_token=None, progress=None, label='simulation', slot_root=None):
     stdout = root / (label + '-stdout.log')
     stderr = root / (label + '-stderr.log')
     start = time.monotonic()
     peak = 0
     process = None
     try:
-        with _slot(), stdout.open('wb') as out, stderr.open('wb') as err:
+        with _slot(slot_root), stdout.open('wb') as out, stderr.open('wb') as err:
             process = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                        env=_environment(root), shell=False, start_new_session=os.name == 'posix')
             while process.poll() is None:

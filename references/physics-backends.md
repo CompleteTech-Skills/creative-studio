@@ -241,6 +241,13 @@ HATCH_PHYSICS_BACKEND_TEST=1 python -m unittest discover -s tests -p test_rig_ph
 
 Set the actual Blender and optional interpreter paths first. Without the explicit
 gate, real integration cases are reported as skips; they cannot establish readiness.
+
+By default every process of one user shares a single worker slot, and a second
+concurrent worker fails with `PHYSICS_BUSY`. Tests that run in parallel can set
+`HATCH_PHYSICS_SLOT_ROOT` to an absolute, private, user-owned directory of their
+own (created if only the last component is missing); an unsafe path fails with
+`PHYSICS_LOCK`. Leave it unset for production runs: separate slot roots do not
+exclude each other.
 [The dedicated workflow](../.github/workflows/physics-backends.yml) installs both
 real backends, enables those cases, executes fresh probes and both demonstrations,
 and retains the actual native sources/caches/logs rather than successful badges.
