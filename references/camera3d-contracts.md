@@ -5,6 +5,8 @@ interactive authoring, motion, tracking, and production demonstration requiremen
 remain in #76–#82. A structurally admitted path or constraint is authoring intent;
 it is not evidence that a path solver, collision solver, renderer or editor ran.
 No visual or human production approval is created by these contracts.
+[Camera targets, framing and focus](camera3d-constraints.md) evaluates the `target` and
+`constraint` documents.
 
 ## Inspected baseline and owners
 
