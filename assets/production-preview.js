@@ -10,7 +10,7 @@
   const stage = document.createElement("canvas"), pinnedStage = document.createElement("canvas");
   for (const item of [canvas, comparison, stage, pinnedStage]) { item.width = width; item.height = height; }
   const state = {frame: 0, renderedFrame: -1, pinned: null, playing: false, epoch: 0, paintEpoch: 0,
-    startFrame: 0, startTime: 0, animation: null, painting: false};
+    startFrame: 0, startTime: 0, animation: null, painting: false, typing: false};
   const hidden = new Set();
   const images = new Map();
   const imageLimit = Math.max(1, Math.min(64, Math.floor(32 * 1024 * 1024 / (width * height * 4))));
@@ -56,7 +56,7 @@
 
   function inspect(index) {
     const entry = manifest.frames[index];
-    $("frame-number").value = index;
+    if (!state.typing) $("frame-number").value = index;
     $("scrubber").value = index;
     $("frame-label").textContent = `${index} / ${count - 1}`;
     $("caption").textContent = `Frame ${index} · ${(index / fps).toFixed(3)} s`;
@@ -77,8 +77,13 @@
       do {
         const epoch = state.paintEpoch, index = state.frame, pinned = state.pinned;
         const mode = $("comparison-mode").value;
-        await compose(index, stage);
-        if (pinned !== null && mode !== "off") await compose(pinned, pinnedStage);
+        try {
+          await compose(index, stage);
+          if (pinned !== null && mode !== "off") await compose(pinned, pinnedStage);
+        } catch (error) {
+          // A newer request replaced this one, so draw that instead of stopping.
+          if (epoch === state.paintEpoch) throw error;
+        }
         if (epoch !== state.paintEpoch) continue;
         const context = canvas.getContext("2d");
         context.clearRect(0, 0, width, height); context.globalAlpha = 1; context.drawImage(stage, 0, 0);
@@ -206,7 +211,13 @@
   }
   $("previous").addEventListener("click", () => seek(state.frame - 1));
   $("next").addEventListener("click", () => seek(state.frame + 1));
-  $("frame-number").addEventListener("change", event => seek(event.target.value));
+  // While a number is being typed, inspect() leaves the field alone, or a frame that
+  // finishes loading would erase it. The field can then show an older frame than the
+  // current one, and typing that same number is no change for the browser, so leaving
+  // the field applies it too.
+  $("frame-number").addEventListener("input", () => { state.typing = true; });
+  $("frame-number").addEventListener("change", event => { state.typing = false; seek(event.target.value); });
+  $("frame-number").addEventListener("blur", event => { if (state.typing) { state.typing = false; seek(event.target.value); } });
   $("scrubber").addEventListener("input", event => seek(event.target.value));
   $("play").addEventListener("click", () => void play()); $("pin").addEventListener("click", pin);
   $("comparison-mode").addEventListener("change", () => { if (state.pinned === null) state.pinned = state.frame; requestPaint(); });
