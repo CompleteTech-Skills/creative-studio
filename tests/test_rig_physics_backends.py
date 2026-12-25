@@ -538,6 +538,37 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
             prepared.input_inventory.update(self.backend._owned[prepared.token]['inventory'])
         finally:self.backend.cleanup(prepared)
 
+    def test_ended_command_takes_its_real_worker_along(self):
+        selection=['--blender',self.backend.executable] if self.backend.backend_id=='blender' else ['--backend','pybullet','--python',self.backend.executable]
+        for number in (signal.SIGTERM,signal.SIGKILL):
+            with self.subTest(signal=number.name):
+                temporary=self.path/number.name;temporary.mkdir(mode=0o700)
+                environment=dict(os.environ,TMPDIR=str(temporary));environment.pop('HATCH_PHYSICS_SLOT_ROOT',None)
+                command=subprocess.Popen([sys.executable,physics.__file__,'demo',*selection,str(self.path/('demo-'+number.name))],
+                    env=environment,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                try:
+                    deadline=time.monotonic()+60
+                    # The solver has just started: its log exists.
+                    while not list(temporary.glob('hatch-physics-prepared-*/simulation-stdout.log')):
+                        self.assertIsNone(command.poll());self.assertLess(time.monotonic(),deadline)
+                        time.sleep(.002)
+                    command.send_signal(number)
+                    self.assertEqual(command.wait(timeout=20),-number)
+                finally:
+                    command.kill();command.wait()
+                # The worker holds this lock, so taking it proves that none is left.
+                with patch.object(physics.tempfile,'gettempdir',return_value=str(temporary)):
+                    deadline=time.monotonic()+5
+                    while True:
+                        try:
+                            with physics._slot():break
+                        except physics.BackendError:
+                            self.assertLess(time.monotonic(),deadline,'The real worker outlived its command.')
+                            time.sleep(.02)
+                if number==signal.SIGTERM:
+                    self.assertEqual([path.name for path in temporary.iterdir() if not path.name.startswith('hatch-physics-workers-')],[])
+                    self.assertEqual(list(self.path.glob('.demo-*')),[])
+
     def test_missing_outputs_are_failure_even_if_process_reports_success(self):
         prepared=self.backend.prepare(self.world,self.payloads)
         try:

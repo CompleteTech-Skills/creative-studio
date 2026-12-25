@@ -36,6 +36,7 @@ from rig_errors import RigError, atomic_json, decode_json, finite_json, job_lock
 from physics_backend_evidence import (EvidenceError, records as evidence_records,
     native_report as evidence_native_report, direct_report as evidence_direct_report,
     module_identity as evidence_module_identity,blend_container)
+from physics_worker_guard import drop_worker_lock, end_on_signals, guarded_worker, hold_worker_lock
 
 
 ADAPTER_VERSION = '1.0.0'
@@ -466,7 +467,15 @@ def _slot():
     except RigError as exc:
         raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
     try:
-        yield
+        # The slot ends with its command. This lock ends with the last worker process.
+        try:
+            lock=hold_worker_lock(root/'worker.lock')
+        except BlockingIOError as exc:
+            raise BackendError('PHYSICS_BUSY', 'A physics worker of an earlier command is still running.') from exc
+        try:
+            yield lock
+        finally:
+            drop_worker_lock(lock,root/'worker.lock')
     finally:
         manager.__exit__(None,None,None)
 
@@ -478,9 +487,10 @@ def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_t
     peak = 0
     process = None
     try:
-        with _slot(), stdout.open('wb') as out, stderr.open('wb') as err:
-            process = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                       env=_environment(root), shell=False, start_new_session=os.name == 'posix')
+        with _slot() as lock, stdout.open('wb') as out, stderr.open('wb') as err, \
+                guarded_worker(command, lock=lock, stop=_stop, cwd=root, stdin=subprocess.DEVNULL,
+                               stdout=out, stderr=err, env=_environment(root)) as process:
+            start = time.monotonic()  # The worker's own time, without its launch.
             while process.poll() is None:
                 if cancel_token is not None and cancel_token.is_set():
                     raise BackendError('PHYSICS_CANCELLED', 'The user cancelled this owned worker.', category='timeout')
@@ -1832,7 +1842,8 @@ def main():
 
 if __name__ == '__main__':
     try:
-        main()
+        with end_on_signals():
+            main()
     except (BackendError, RigError, OSError, ValueError) as exc:
         print(json.dumps(exc.report if hasattr(exc, 'report') else dict(status='failed', message=str(exc))), file=sys.stderr)
         raise SystemExit(2)
