@@ -286,6 +286,129 @@ class NativeLoadLimitTests(unittest.TestCase):
         self.assertIs(reopened.geometry.images[0].data, reopened.geometry.images[1].data)
         self.assertEqual(reopened.geometry.images[0].data, stream.getvalue())
 
+    def padded_png(self, size):
+        """A 16 x 8 PNG header followed by padding: exactly ``size`` encoded bytes."""
+        head = b'IHDR' + struct.pack('>LL5B', 16, 8, 8, 2, 0, 0, 0)
+        head = b'\x89PNG\r\n\x1a\n' + struct.pack('>L', 13) + head + struct.pack('>L', zlib.crc32(head))
+        return head + bytes(size - len(head))
+
+    def bundle(self, arrays, images=()):
+        path = Path(self.temp.name) / 'edge.npz'
+        path.write_bytes(_binary_bundle({'images': [dict(name=name, mime_type='image/png', data=key)
+                                                    for key, name in images]}, arrays))
+        return path
+
+    def assert_bundle_refused(self, path, code, limits=None):
+        """Refused in the header scan, with no array materialized."""
+        with patch('rig_models._materialize_array', side_effect=AssertionError('array materialized before rejection')):
+            with self.assertRaises(RigError) as caught:
+                _read_bundle(path, dict(DEFAULT_LIMITS, **(limits or {})))
+        self.assertEqual(caught.exception.report['code'], code)
+        return caught.exception.report
+
+    def test_3_mb_texture_imports_saves_reloads_and_exports_unchanged(self):
+        from rig_gltf import export_gltf
+        from rig_import import load_character_model
+        from rig_jobs import create_run
+        stream = io.BytesIO()
+        pixels = np.random.default_rng(7).integers(0, 256, (1000, 1000, 3), dtype=np.uint8)
+        Image.fromarray(pixels).save(stream, format='PNG', compress_level=0)
+        encoded = stream.getvalue()
+        self.assertGreater(len(encoded), 3_000_000)
+        rig = load_rig(self.root)
+        rig.geometry.images = [TextureImage('detailed', 'image/png', encoded)]
+        source, run = Path(self.temp.name) / 'detailed.glb', Path(self.temp.name) / 'run'
+        export_gltf(rig, source)
+        create_run(source, run)
+        reopened = load_rig(run)
+        self.assertEqual([i.data for i in reopened.geometry.images], [encoded])
+        exported = Path(self.temp.name) / 'exported.glb'
+        export_gltf(reopened, exported)
+        self.assertEqual([i.data for i in load_character_model(exported).geometry.images], [encoded])
+
+    def test_image_bytes_cross_the_element_limit_without_an_edge(self):
+        for size in (1_999_999, 2_000_000, 2_000_001, 5_000_000):
+            with self.subTest(size=size):
+                encoded = self.padded_png(size)
+                path = self.bundle({'image0': np.frombuffer(encoded, dtype='u1')}, [('image0', 'wood')])
+                _, arrays = _read_bundle(path, DEFAULT_LIMITS)
+                self.assertEqual(arrays['image0'].tobytes(), encoded)
+
+    def test_element_limit_still_holds_for_every_other_array(self):
+        image = {'image0': np.frombuffer(self.padded_png(3_000_000), dtype='u1')}
+        for size in (1_999_999, 2_000_000):
+            with self.subTest(size=size):
+                _read_bundle(self.bundle({**image, 'other': np.zeros(size, 'u1')}, [('image0', 'wood')]), DEFAULT_LIMITS)
+        # An unreferenced byte vector, a long first axis and a long later axis.
+        for name, shape in (('image1', (2_000_001,)), ('m0.positions', (2_000_001, 3)), ('m0.triangles', (1, 2_000_001))):
+            with self.subTest(name=name, shape=shape):
+                path = self.bundle({**image, name: np.zeros(shape, 'u1')}, [('image0', 'wood')])
+                report = self.assert_bundle_refused(path, 'RIG_BINARY')
+                self.assertEqual((report['asset'], report['expected'], report['observed']),
+                                 (name + '.npy', 2_000_000, 2_000_001))
+
+    def test_only_a_byte_vector_gets_the_image_exemption(self):
+        for array in (np.zeros((2_000_001, 3), 'u1'), np.zeros((1, 2_000_001), 'u1'),
+                      np.zeros(2_000_001, 'i1'), np.zeros(2_000_001, '<f4')):
+            with self.subTest(shape=array.shape, dtype=str(array.dtype)):
+                report = self.assert_bundle_refused(self.bundle({'image0': array}, [('image0', 'wood')]), 'RIG_BINARY')
+                self.assertEqual((report['message'], report['asset']),
+                                 ('Native image must be a byte vector.', 'image0 (wood)'))
+
+    def test_image_over_each_budget_is_named_with_its_limit(self):
+        path = self.bundle({'image0': np.frombuffer(self.padded_png(3_000_000), dtype='u1'),
+                            'other': np.zeros(1000, 'u1')}, [('image0', 'wood')])
+        with zipfile.ZipFile(path) as archive:
+            expanded = sum(info.file_size for info in archive.infolist())
+        budget = LoadBudget(DEFAULT_LIMITS)
+        _read_bundle(path, DEFAULT_LIMITS, budget)
+        rgba = 16 * 8 * 4 * 4
+        for key, exact, code in (('archive_bytes', expanded, 'RIG_LIMIT_BINARY'),
+                                 ('memory_bytes', budget.memory, 'RIG_LIMIT_MEMORY')):
+            with self.subTest(key=key):
+                _read_bundle(path, dict(DEFAULT_LIMITS, **{key: exact}))
+                report = self.assert_bundle_refused(path, code, {key: exact - 1})
+                self.assertEqual((report['expected'], report['observed']), (exact - 1, exact))
+                self.assertIn('image0', report['asset'])
+        # Both the encoded bytes and the decoded pixels are charged.
+        self.assertIn('largest member image0.npy, 3000128 bytes',
+                      self.assert_bundle_refused(path, 'RIG_LIMIT_MEMORY', {'memory_bytes': 13_000_000})['asset'])
+        self.assertEqual(self.assert_bundle_refused(path, 'RIG_LIMIT_MEMORY', {'memory_bytes': budget.memory - rgba})['asset'],
+                         'image0 (wood): decoded texture working set')
+
+    def test_forged_image_length_is_refused_from_its_header(self):
+        path = Path(self.temp.name) / 'forged-image.npz'
+        limit = DEFAULT_LIMITS['memory_bytes'] // 4
+        for claimed, code in ((3_000_000, 'RIG_BINARY'), (limit, 'RIG_BINARY'), (limit + 1, 'RIG_LIMIT_MEMORY')):
+            with self.subTest(claimed=claimed):
+                stream = io.BytesIO()
+                np.lib.format.write_array_header_1_0(stream, dict(descr='|u1', fortran_order=False, shape=(claimed,)))
+                with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr('metadata.json', json.dumps({'images': [{'name': 'wood', 'data': 'image0'}]}))
+                    archive.writestr('image0.npy', stream.getvalue() + self.padded_png(64))
+                with patch('rig_load_limits.image_dimensions', side_effect=AssertionError('payload read')):
+                    report = self.assert_bundle_refused(path, code)
+                if code == 'RIG_LIMIT_MEMORY':
+                    self.assertEqual((report['asset'], report['expected'], report['observed']),
+                                     ('image0 (wood)', limit, claimed))
+
+    def test_repeated_image_records_probe_shared_bytes_once_but_charge_each(self):
+        path = self.bundle({'image0': np.frombuffer(self.padded_png(3_000_000), dtype='u1')},
+                           [('image0', str(i)) for i in range(50)])
+        budget = LoadBudget(DEFAULT_LIMITS)
+        with patch('rig_load_limits.image_dimensions', side_effect=image_dimensions) as probe:
+            _read_bundle(path, DEFAULT_LIMITS, budget)
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(budget.texture_rgba_bytes, 50 * 16 * 8 * 4)
+
+    def test_image_record_without_native_data_is_structured(self):
+        for data in ('missing', None, 5, ['image0'], 'metadata.json'):
+            with self.subTest(data=data):
+                path = Path(self.temp.name) / 'missing.npz'
+                path.write_bytes(_binary_bundle({'images': [{'name': 'x', 'data': data}]}, {}))
+                self.assertEqual(self.assert_bundle_refused(path, 'RIG_BINARY')['message'],
+                                 'Image refers to missing native data.')
+
     def test_mismatched_locked_header_rejects_before_array_and_list_allocation(self):
         rig = load_rig(self.root)
         name = next(iter(rig.weights))
