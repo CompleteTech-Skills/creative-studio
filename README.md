@@ -350,6 +350,8 @@ python examples/decomposition/build_fixture.py --case creature --output-dir outp
 
 This creates an authored nonhuman character, extracted layers, a portable export and reload, and an ordinary forward run with an imported base and pending animation work. It never fabricates human approval or generated frames. [Character decomposition](references/character-decomposition.md) contains annotation examples, review/export/reload commands, forward reuse, documented limits, and the separate real-image semantic acceptance protocol.
 
+A decomposed character can also step into 3D scenes: `python scripts/bridge_2d3d.py cards-from-decomp` builds a [rigged stack of textured cards](references/bridge-2d-to-3d-cards.md) that turn around their 2D pivots.
+
 <br>
 
 ## ⚙️ Under the shell
