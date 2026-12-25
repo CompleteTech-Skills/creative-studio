@@ -42,6 +42,10 @@ Deterministic scripts preserve motion, validate provenance, compose the atlas, a
 </tr>
 </table>
 
+## LookDev photometry contracts
+
+The [LookDev photometry contracts](references/lookdev-photometry-contracts.md) define records for IES luminaires, light spectra and exposure scopes. `python scripts/lookdev_photometry.py validate --file FILE` checks a record. No `.ies` file is parsed and no light or image is measured yet.
+
 ## Animation3D foundation
 
 Validate separately versioned animation documents with `python scripts/animation3d.py validate --file FILE`; inspect supported operations with `python scripts/animation3d.py capabilities`. The [foundation guide](references/3d-animation-contracts.md) covers exact rational time, strict contracts and native rig channel sampling. Full timeline, scene evaluation and cinematic rendering remain downstream work.

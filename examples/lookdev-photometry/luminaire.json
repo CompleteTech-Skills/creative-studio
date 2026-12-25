@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "kind": "ies-luminaire-spec",
+  "id": "museum-accent-spot",
+  "version": "1.0.0",
+  "conventions": {
+    "photometric_type": "C",
+    "angles": "degree",
+    "vertical_angle": "nadir-0-zenith-180",
+    "candela_multiplier": "already-in-the-ies-header",
+    "luminous_flux": "emitted-by-the-luminaire-in-all-directions"
+  },
+  "standard": "LM-63-2002",
+  "source": null,
+  "candela_multiplier": 1.0,
+  "luminous_flux_lm": 1200.0,
+  "tilt_policy": "none",
+  "symmetry": "axial"
+}
