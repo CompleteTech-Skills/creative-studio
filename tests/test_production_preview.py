@@ -224,6 +224,19 @@ class ProductionPreviewTests(unittest.TestCase):
         self.page.evaluate("hatchPreview.seek(21)")
         self.page.wait_for_function("hatchPreview.renderedFrame === 21")
 
+    def test_playback_stops_and_names_a_missing_picture(self):
+        # The picture fails after playback has moved past its frame, or has already ended.
+        for frame, moment in ((5, "hatchPreview.frame >= 7"), (6, "!hatchPreview.playing && hatchPreview.frame === 23")):
+            with self.subTest(moment=moment):
+                request = self.hold_frame(frame)
+                self.page.evaluate("hatchPreview.play()")
+                self.page.wait_for_function(moment)
+                request.abort()
+                self.page.locator("#error", has_text=self.manifest["frames"][frame]["path"]).wait_for()
+                self.assertFalse(self.page.evaluate("hatchPreview.playing"))
+                self.page.evaluate("hatchPreview.seek(1)")
+                self.page.wait_for_function("hatchPreview.renderedFrame === 1")
+
     def test_audio_seek_is_stable_and_reduced_motion_does_not_autoplay(self):
         self.assertIn("Reduced motion", self.page.locator("#status").inner_text())
         self.assertFalse(self.page.evaluate("hatchPreview.playing"))

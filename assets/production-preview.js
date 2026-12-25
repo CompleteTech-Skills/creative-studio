@@ -9,7 +9,7 @@
   const canvas = $("canvas"), comparison = $("comparison"), audio = $("audio");
   const stage = document.createElement("canvas"), pinnedStage = document.createElement("canvas");
   for (const item of [canvas, comparison, stage, pinnedStage]) { item.width = width; item.height = height; }
-  const state = {frame: 0, renderedFrame: -1, pinned: null, playing: false, epoch: 0, paintEpoch: 0,
+  const state = {frame: 0, renderedFrame: -1, pinned: null, playing: false, epoch: 0, paintEpoch: 0, asked: 0,
     startFrame: 0, startTime: 0, animation: null, painting: false, typing: false};
   const hidden = new Set();
   const images = new Map();
@@ -77,14 +77,15 @@
     try {
       let completed;
       do {
-        const epoch = state.paintEpoch, index = state.frame, pinned = state.pinned;
+        const epoch = state.paintEpoch, asked = state.asked, index = state.frame, pinned = state.pinned;
         const mode = $("comparison-mode").value;
         try {
           await compose(index, stage);
           if (pinned !== null && mode !== "off") await compose(pinned, pinnedStage);
         } catch (error) {
-          // A newer request replaced this one, so draw that instead of stopping.
-          if (epoch === state.paintEpoch) throw error;
+          // The reviewer has asked for something newer, so draw that instead. Playback
+          // moving on doesn't count: it stops here and names the missing picture.
+          if (asked === state.asked) throw error;
         }
         if (epoch !== state.paintEpoch) continue;
         const context = canvas.getContext("2d");
@@ -106,13 +107,13 @@
     finally { state.painting = false; }
   }
 
-  function requestPaint() { state.paintEpoch++; void paint(); }
+  function requestPaint(playback = false) { state.paintEpoch++; if (!playback) state.asked++; void paint(); }
   function clamp(value) { return Math.max(0, Math.min(count - 1, Math.trunc(Number(value) || 0))); }
   function pause() {
     state.epoch++; state.playing = false;
     cancelAnimationFrame(state.animation); audio.pause(); $("play").textContent = "Play";
   }
-  function setFrame(value) { state.frame = clamp(value); requestPaint(); }
+  function setFrame(value, playback = false) { state.frame = clamp(value); requestPaint(playback); }
 
   async function seekAudio(seconds, epoch) {
     if (!manifest.audio) return;
@@ -170,8 +171,8 @@
     const next = $("audio-enabled").checked
       ? (audio.seeking ? state.frame : Math.floor(audio.currentTime * fps + 1e-7))
       : state.startFrame + Math.floor((now - state.startTime) * fps / 1000);
-    if (next >= count) { setFrame(count - 1); pause(); return; }
-    if (next !== state.frame) setFrame(next);
+    if (next >= count) { setFrame(count - 1, true); pause(); return; }
+    if (next !== state.frame) setFrame(next, true);
     state.animation = requestAnimationFrame(tick);
   }
   async function play() {
@@ -232,7 +233,7 @@
   $("play").addEventListener("click", () => void play()); $("pin").addEventListener("click", pin);
   $("comparison-mode").addEventListener("change", () => { if (state.pinned === null) state.pinned = state.frame; requestPaint(); });
   $("audio-enabled").addEventListener("change", () => pause());
-  audio.addEventListener("ended", () => { setFrame(count - 1); pause(); });
+  audio.addEventListener("ended", () => { setFrame(count - 1, true); pause(); });
   document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
   document.addEventListener("keydown", event => {
     if (["INPUT", "SELECT", "TEXTAREA"].includes(event.target.tagName)) return;
