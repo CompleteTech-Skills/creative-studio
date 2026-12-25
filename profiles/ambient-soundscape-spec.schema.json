@@ -1,0 +1,263 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch ambient-soundscape-spec v1",
+  "description": "Structural validation only; runtime checks order, tempo, directions, speeds and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "ambient-soundscape-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "sample_rate": {
+      "type": "integer",
+      "enum": [
+        8000,
+        11025,
+        16000,
+        22050,
+        24000,
+        32000,
+        44100,
+        48000,
+        88200,
+        96000,
+        176400,
+        192000
+      ]
+    },
+    "channels": {
+      "type": "integer",
+      "enum": [
+        1,
+        2
+      ]
+    },
+    "sample_format": {
+      "enum": [
+        "int16",
+        "float32"
+      ]
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "duration_s": {
+      "type": "number",
+      "minimum": 0.001,
+      "maximum": 3600
+    },
+    "loop_crossfade_s": {
+      "type": "number",
+      "minimum": 0.001,
+      "maximum": 3600
+    },
+    "layers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "bed": {
+            "enum": [
+              "wind",
+              "rain",
+              "room_tone",
+              "ocean_surf"
+            ]
+          },
+          "level_dbfs": {
+            "type": "number",
+            "minimum": -120,
+            "maximum": 0
+          },
+          "noise_color": {
+            "enum": [
+              "white",
+              "pink",
+              "brown"
+            ]
+          },
+          "low_cut_hz": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.001,
+                "maximum": 96000.0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "high_cut_hz": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.001,
+                "maximum": 96000.0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "swell": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "rate_hz": {
+                    "type": "number",
+                    "minimum": 1e-06,
+                    "maximum": 100
+                  },
+                  "depth": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1
+                  }
+                },
+                "required": [
+                  "rate_hz",
+                  "depth"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "droplets_per_s": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.001,
+                "maximum": 10000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tone": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "frequency_hz": {
+                    "type": "number",
+                    "minimum": 0.001,
+                    "maximum": 96000.0
+                  },
+                  "level_dbfs": {
+                    "type": "number",
+                    "minimum": -120,
+                    "maximum": 0
+                  }
+                },
+                "required": [
+                  "frequency_hz",
+                  "level_dbfs"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "bed",
+          "level_dbfs",
+          "noise_color",
+          "low_cut_hz",
+          "high_cut_hz",
+          "swell",
+          "droplets_per_s",
+          "tone"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 16
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 536870912
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "sample_rate",
+    "channels",
+    "sample_format",
+    "seed",
+    "duration_s",
+    "loop_crossfade_s",
+    "layers"
+  ]
+}

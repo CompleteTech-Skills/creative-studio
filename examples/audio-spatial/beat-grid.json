@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "kind": "audio-beat-grid",
+  "id": "two-bars",
+  "version": "1.0.0",
+  "sample_rate": 48000,
+  "wav_ref": null,
+  "tempo_source": "authored",
+  "bpm": 120,
+  "time_signature": {
+    "numerator": 4,
+    "denominator": 4
+  },
+  "beat_times_s": [
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    2.5,
+    3.0,
+    3.5
+  ],
+  "downbeats": [
+    0,
+    4
+  ],
+  "snap_policy": "nearest"
+}
