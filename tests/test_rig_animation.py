@@ -66,6 +66,35 @@ class RigAnimationTests(unittest.TestCase):
         self.assertEqual(removed['tracks'][0]['times'], [0., 1.])
         self.assertEqual(clip, saved)
 
+    def test_morph_held_at_zero_overrides_its_default(self):
+        rig=self.rig;mesh=rig.geometry.meshes[0]
+        mesh.morphs['smile']=deepcopy(mesh.morphs['blink'])
+        off=neutral_pose(rig.skeleton);off['morphs']={'strip':{'blink':0.,'smile':0.}}
+        for default in (.5,-.5):
+            with self.subTest(default=default):
+                mesh.morph_defaults={'blink':default}
+                clip=clip_from_poses(rig,'held',[0.,1.],[off,off])
+                self.assertEqual(evaluate_animation(rig,clip,.5)['pose']['morphs'],off['morphs'])
+        for defaults in ({},{'blink':0.,'smile':0.}):
+            with self.subTest(defaults=defaults):
+                mesh.morph_defaults=defaults
+                clip=clip_from_poses(rig,'held',[0.,1.],[off,off])
+                self.assertNotIn('weights',[track['path'] for track in clip['tracks']])
+                on=deepcopy(off);on['morphs']['strip']['smile']=1.
+                clip=clip_from_poses(rig,'moving',[0.,1.],[off,on])
+                self.assertEqual(evaluate_animation(rig,clip,1.)['pose']['morphs'],on['morphs'])
+
+    def test_bake_and_retarget_keep_a_morph_held_at_zero(self):
+        rig=self.rig;rig.geometry.meshes[0].morph_defaults={'blink':.5}
+        clip=deepcopy(rig.clips['neutral'])
+        clip['tracks'].append(dict(schema_version=1,target='strip',path='weights',interpolation='LINEAR',
+                                   times=[0.,1.],values=[[0.],[0.]]))
+        # Without a live contact, baking returns a copy instead of new tracks.
+        clip['contacts']=[dict(schema_version=1,id='hold',chain='arm',start=0.,end=1.,target=[0.,2.,0.],kind='hand')]
+        held=evaluate_animation(rig,clip,.5)['pose']['morphs'];self.assertEqual(held,{'strip':{'blink':0.}})
+        for name,result in (('bake',bake_clip(rig,clip)),('retarget',retarget_animation(rig,rig,clip)['clip'])):
+            with self.subTest(name):self.assertEqual(evaluate_animation(rig,result,.5)['pose']['morphs'],held)
+
     def test_retarget_requires_matching_identity_and_archetype(self):
         target=fixture(self.temp.name,name='target');profile=build_retarget_profile(self.rig,target)
         result=retarget_animation(self.rig,target,'bend',profile=profile);self.assertGreater(len(result['clip']['tracks']),0)
