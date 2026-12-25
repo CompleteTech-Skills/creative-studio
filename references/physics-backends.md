@@ -148,6 +148,15 @@ The actual typed records are `CapabilityReport`, `ResourceEstimate`,
 runtime contracts. There is no competing scene, asset or durable job scheduler.
 The existing native OS job lock supplies bounded cross-process ownership.
 
+A worker does not outlive its command. `SIGTERM` and `SIGHUP` on the command line
+stop the worker and remove its workspace, like Ctrl+C, and the exit code keeps the
+signal. When the command gets no chance to act, as after `SIGKILL`, a watcher in the
+worker's process group ends that group; the workspace then stays on disk. The worker
+also holds a lock of its own, so until it is gone a new command fails with
+`PHYSICS_BUSY`. The system frees both locks, and no lock file ever needs deleting.
+Importing the adapters changes no signal handling: a program that uses them decides
+itself what a signal does. See `scripts/physics_worker_guard.py`.
+
 ```python
 from physics_backends import BlenderBackend
 from physics_backend_example import build_inputs
