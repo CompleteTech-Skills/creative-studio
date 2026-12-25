@@ -1,0 +1,14 @@
+#views{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px}
+#views label{margin:0}
+#views label:first-of-type{margin-left:auto}
+#views select{width:auto;padding:7px}
+#views button[aria-pressed=true]{background:#7cddd1;border-color:#7cddd1;color:#0b2426}
+#views kbd{font:inherit;opacity:.65}
+.view{position:absolute;overflow:hidden}
+.view[hidden]{display:none}
+.view.active{box-shadow:inset 0 0 0 2px #7cddd1}
+.view-label{position:absolute;top:8px;left:50%;transform:translateX(-50%);max-width:94%;padding:4px 8px;border-radius:5px;background:#0b1724b8;color:#c5dde2;font-size:10px;pointer-events:none}
+.view-ticks{color:#a9c7cf;font:9px ui-monospace,monospace;pointer-events:none}
+.view-ticks span{position:absolute;white-space:nowrap}
+.tick-left{bottom:4px;transform:translateX(-50%)}
+.tick-bottom{right:5px;transform:translateY(50%)}
