@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "kind": "acoustic-room-spec",
+  "id": "voice-booth",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-y-up-z-forward",
+    "surfaces": "named-by-coordinate-y_min-is-the-floor",
+    "source": "radiates-equally-in-all-directions",
+    "listener_right": "forward-cross-up",
+    "speed_of_sound_m_s": 343.0
+  },
+  "geometry": {
+    "type": "shoebox",
+    "min_corner_m": [0, 0, 0],
+    "size_m": [3, 2.5, 4],
+    "scene": null
+  },
+  "material_table": {
+    "path": "standard-materials.json",
+    "sha256": "05c965cc9794c6e66bef99ece6c2a2c5e5c81fb8f880f3fc6f432c4d14bf929b",
+    "bytes": 2213
+  },
+  "surfaces": {
+    "x_min": "acoustic_foam",
+    "x_max": "acoustic_foam",
+    "y_min": "carpet",
+    "y_max": "plaster",
+    "z_min": "heavy_drapery",
+    "z_max": "glass"
+  },
+  "air": {
+    "temperature_c": 20,
+    "relative_humidity_percent": 50,
+    "pressure_kpa": 101.325
+  },
+  "source": {
+    "position_m": [1.2, 1.5, 2.9]
+  },
+  "listener": {
+    "position_m": [1.6, 1.5, 1.1],
+    "forward": [0, 0, 1],
+    "up": [0, 1, 0]
+  },
+  "reflection_order": 3,
+  "ray_count": 20000,
+  "seed": 1130
+}

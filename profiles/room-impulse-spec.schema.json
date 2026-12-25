@@ -1,0 +1,274 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch room-impulse-spec v1",
+  "description": "Structural validation only; runtime checks positions, directions, names, times and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "room-impulse-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "bands_hz": [
+          125,
+          250,
+          500,
+          1000,
+          2000,
+          4000
+        ],
+        "time_zero": "sample-0-is-the-moment-of-emission",
+        "pressure": "1-is-the-pressure-1-meter-from-the-source-in-the-open",
+        "ambisonics": "first-order-ACN-SN3D",
+        "ambisonic_axes": "X-forward-Y-left-Z-up-of-the-listener",
+        "direction": "toward-the-place-the-sound-comes-from"
+      }
+    },
+    "room": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "description": "The acoustic-room-spec that this response belongs to."
+    },
+    "sample_rate": {
+      "type": "integer",
+      "enum": [
+        16000,
+        22050,
+        24000,
+        32000,
+        44100,
+        48000,
+        88200,
+        96000,
+        176400,
+        192000
+      ]
+    },
+    "duration_s": {
+      "type": "number",
+      "minimum": 0.001,
+      "maximum": 60,
+      "description": "Length of the response, from the moment of emission."
+    },
+    "output_mode": {
+      "enum": [
+        "pressure_mono",
+        "stereo_vbap",
+        "binaural_hrtf",
+        "ambisonics_foa"
+      ]
+    },
+    "channels": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "pressure",
+          "left",
+          "right",
+          "W",
+          "Y",
+          "Z",
+          "X"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 4,
+      "description": "The channels of output_mode, in file order."
+    },
+    "sample_format": {
+      "enum": [
+        "int16",
+        "float32"
+      ]
+    },
+    "peak_dbfs": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": -60,
+          "maximum": 0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Level of the largest sample of all channels. Null keeps the true pressure."
+    },
+    "predicted_rt60": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sabine_s": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "minItems": 6,
+          "maxItems": 6,
+          "description": "Reverberation time after Sabine, in seconds. One number for each of bands_hz."
+        },
+        "eyring_s": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "minItems": 6,
+          "maxItems": 6,
+          "description": "Reverberation time after Eyring, in seconds. One number for each of bands_hz."
+        }
+      },
+      "required": [
+        "sabine_s",
+        "eyring_s"
+      ]
+    },
+    "wav_ref": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 536870912
+            }
+          },
+          "required": [
+            "path",
+            "sha256",
+            "bytes"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The finished response. Null before it is made."
+    },
+    "applied_gain_db": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": -200,
+          "maximum": 200
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What was added to the true pressure for wav_ref. Null without one."
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 536870912
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "room",
+    "sample_rate",
+    "duration_s",
+    "output_mode",
+    "channels",
+    "sample_format",
+    "peak_dbfs",
+    "predicted_rt60",
+    "wav_ref",
+    "applied_gain_db"
+  ]
+}
