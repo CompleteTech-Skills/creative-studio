@@ -32,6 +32,12 @@ class Coordinates(unittest.TestCase):
         expected=(np.array([1,1,0])+.4*np.array([0,1,1]))@np.linalg.inv(m[:3,:3]);expected/=np.linalg.norm(expected)
         actual=out.attributes['NORMAL'][0]+.4*out.morphs['move']['NORMAL'][0];actual/=np.linalg.norm(actual)
         np.testing.assert_allclose(actual,expected)
+    def test_whole_numbers_beyond_64_bits_are_numbers(self):
+        self.assertEqual(conversion_matrix(translation=[10**30, 0, 0])[0, 3], 1e30)
+        for value in (10**101, np.float32('inf'), float('nan')):
+            with self.subTest(value), self.assertRaises(RigError), np.errstate(over='ignore'):
+                conversion_matrix(translation=[value, 0, 0])
+
     def test_all_basis_pairs_and_scales(self):
         from model3d_coordinates import BASES
         g=self.geometry()
