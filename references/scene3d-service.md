@@ -178,12 +178,58 @@ active native bindings. The evaluator checks exact native manifest and clip
 digests and captures each selected source once after project verification.
 The result reports the sampling status and which nodes have evaluated geometry.
 Camera matrices and exact material pins are available separately through
-`camera_matrices()` and `resolve_materials()`. Pose bindings, path bindings,
-physical-light extensions and automatic camera framing return a typed refusal.
+`camera_matrices()` and `resolve_materials()`. Path bindings, physical-light
+extensions and automatic camera framing return a typed refusal.
 
-The interoperability gate includes the [shot evaluator tests](../tests/test_rig_scene3d_evaluate.py).
+The interoperability gate includes the [shot evaluator tests](../tests/test_rig_scene3d_evaluate.py)
+and the [pose link tests](../tests/test_rig_scene3d_pose.py).
 They cover a hash-locked project reopen, fractional native clip replay, imported
 component projection, binding collisions, limits and source preservation.
+
+## Pose links
+
+A node can hold a rig in one saved pose. Its optional `pose_binding` names the
+exact rig and a pose file of the project:
+
+```json
+{"rig": {"kind": "hatch-3d-rig", "id": "hero", "version": "1.0.0", "path": "hero/rig.json", "sha256": "..."},
+ "pose": {"id": "bow", "rig_version": "1.0.0", "file": {"path": "poses/bow.json", "sha256": "..."}}}
+```
+
+The file is the rig's own `hatch-3d-pose` document (`profiles/rig-pose.schema.json`).
+`rig_version` is the version of the skeleton, as in the pose, not that of the rig.
+
+- **Reach:** the link applies to every asset at or below its node whose
+  `skeleton` is the same rig reference. This covers one character, the group of
+  an imported model and a prefab instance. Other instances keep their own pose.
+- **Editing:** `configure-node` sets `pose_binding`, and `null` removes it. To
+  save a new pose file with the scene, pass its bytes to `snapshot_project` in
+  `extra_payloads`. The command line has no option for that.
+- **Joint constraints** of the rig are applied as in clip playback, so a joint
+  beyond its limit is moved to the limit.
+- **Time:** the pose holds for the whole shot. Moving, turning and scaling the
+  node still works. A frame where a native clip plays on the same asset is
+  refused, because nothing says how to blend the two.
+
+`evaluate_scene` needs the project files for such a scene, also without
+`sample_geometry`. It copies only the rig folders, pose files and import records
+that the links need. Each posed asset node then has:
+
+- `native_pose`, the link, and `native_pose_evaluated`. The latter is false on a
+  group that only passes its link on.
+- `native_state` with the solved `pose`, `bone_matrices`, `socket_matrices` and
+  `morph_weights` (all weights, defaults included). The matrices are in the space
+  of the rig. Multiply `world_from_rig` by one of them to get its place in the scene.
+
+`sample_geometry=True` adds the posed vertices and bounds, as for a clip. Without
+it, `native_bounds_evaluated` is false on the posed nodes and their parents.
+
+`SCENE3D_POSE` reports a link that reaches no asset of its rig, two links that
+reach the same asset, and a file with another pose than the link names. The rig
+modules report a missing bone or morph and a pose of another skeleton version.
+`load_project` checks the files and hashes only, as for native clips.
+`evaluate_base` and `scene3d_edit.py --evaluate` show the base pose without links,
+and the static `evaluate_transforms` refuses a scene with one.
 
 ## Acceptance map
 

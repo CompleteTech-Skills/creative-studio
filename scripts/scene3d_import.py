@@ -615,28 +615,36 @@ def evaluate_imported_vertices(graph, imported, native_root, *, clip=None, time=
     return dict(**projected, native_clip=clip, time=time, actual_deformation=True, production_approved=False)
 
 
+def _source_world(imported):
+    return {h['source_node']: np.asarray(h['world_matrix']) for h in imported.hierarchy}
+
+
+def component_placement(node, imported, world, source_world=None):
+    """Return the matrix from the native rig's space to the scene for one component."""
+    source_world = _source_world(imported) if source_world is None else source_world
+    require(node['metadata'].get('source_asset_sha256') == imported.asset_reference['sha256'],
+            'Imported component identity is absent or stale.')
+    index = node['metadata'].get('source_node')
+    require(type(index) is int and index in source_world, 'Missing original semantic node binding.')
+    require(node['metadata'].get('source_component') in imported.asset['components'], 'Missing mesh component binding.')
+    return np.asarray(world)@_inverse(source_world[index])
+
+
 def project_imported_vertices(graph, imported, rig, evaluated):
     """Project admitted deformation through the canonical imported component mapping."""
     from rig_math import transform_points
     require(rig.manifest['source']['sha256'] == imported.report['source_sha256'],
             'Native run does not match the imported source.', 'SCENE3D_SOURCE_CHANGED')
     require(set(evaluated) == set(rig.geometry.by_id()), 'Native deformation mesh set differs from admitted rig.')
-    source_world = {h['source_node']: np.asarray(h['world_matrix']) for h in imported.hierarchy}
+    source_world = _source_world(imported)
     by_id = rig.geometry.by_id()
     result = {}
     for node in graph.document()['nodes']:
         if node.get('asset') != imported.asset_reference:
             continue
-        require(node['metadata'].get('source_asset_sha256') == imported.asset_reference['sha256'],
-                'Imported component identity is absent or stale.')
-        index = node['metadata'].get('source_node')
-        require(type(index) is int and index in source_world, 'Missing original semantic node binding.')
-        component = node['metadata'].get('source_component')
-        require(component in imported.asset['components'], 'Missing mesh component binding.')
-        current = np.asarray(graph.evaluate_base(node['id'])['world_matrix'])
-        delta = current@_inverse(source_world[index])
+        delta = component_placement(node, imported, graph.evaluate_base(node['id'])['world_matrix'], source_world)
         result[node['id']] = {}
-        for mesh in imported.asset['components'][component]:
-            require(mesh in by_id and by_id[mesh].source_node == index, 'Mesh component/source node mismatch.')
+        for mesh in imported.asset['components'][node['metadata']['source_component']]:
+            require(mesh in by_id and by_id[mesh].source_node == node['metadata']['source_node'], 'Mesh component/source node mismatch.')
             result[node['id']][mesh] = transform_points(delta, evaluated[mesh]['positions']).tolist()
     return dict(nodes=result)

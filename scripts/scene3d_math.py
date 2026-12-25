@@ -64,13 +64,13 @@ def from_gltf(values):
 def evaluate_transforms(scene):
     """Evaluate the validated static TRS hierarchy, without renderer state.
 
-    Constraint, attachment, animation and prefab expansion require their owning
+    Constraint, attachment, animation, pose and prefab expansion require their owning
     evaluators; unsupported dynamic declarations fail rather than being ignored.
     World orientation/scale are None for shear, while the matrix stays exact.
     """
     scene = validate_document(scene, 'scene')
     require(all(not n['constraints'] and not n['animation_bindings'] and
-                'attachment' not in n and 'prefab' not in n for n in scene['nodes']),
+                'attachment' not in n and 'prefab' not in n and 'pose_binding' not in n for n in scene['nodes']),
             'Static transform evaluation requires expanded nodes without dynamic constraints/bindings.')
     nodes = {n['id']: n for n in scene['nodes']}
     result = {}

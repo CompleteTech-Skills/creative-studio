@@ -296,7 +296,6 @@ class SceneEvaluationTests(unittest.TestCase):
         for document, field, value in (
             (self.shot, 'path_bindings', []),
             (self.shot, 'light_overrides', []),
-            (self.scene['nodes'][0], 'pose_binding', {}),
             (self.scene['world'], 'light_binding', {}),
         ):
             with self.subTest(field=field):

@@ -14,10 +14,12 @@ from pathlib import Path, PurePosixPath
 from rig_errors import RigError
 from scene3d_contracts import COORDINATES, load_project, validate_document, require
 from scene3d_graph import SceneGraph
+from scene3d_pose import pose_links, pose_state
 from scene3d_prefabs import PrefabLibrary
 
 MAX_NATIVE_CACHE_VERTICES = 2000000
 MAX_NATIVE_MATCH_VISITS = 250000
+MAX_NATIVE_STATE_ENTRIES = 250000
 
 
 def _rational(value):
@@ -71,11 +73,14 @@ def evaluate_scene(project, scene, shot, frame, *, source_root=None,
     """Evaluate a verified project at an exact frame without authoring mutations.
 
     ``project`` is a project directory or a bundle from ``load_project``. When
-    supplying a bundle, ``source_root`` is required for prefabs/native geometry.
+    supplying a bundle, ``source_root`` is required for prefabs, pose links and
+    native geometry.
     Native geometry sampling is opt-in and returns actual deformed vertices
     from an exact privately captured closure. ``native_geometry_status`` reports
     whether geometry was sampled, omitted by request, or had no active binding.
     A node's ``native_animation_evaluated`` is true only for sampled geometry.
+    An asset with a pose link always gets ``native_state``: its solved pose with
+    the bones, sockets and morph weights.
     This API supplies scene state and pins. Camera projection and material
     resolution have separate entry points, and no render is performed.
     """
@@ -239,15 +244,23 @@ def evaluate_scene(project, scene, shot, frame, *, source_root=None,
             native[identifier] = binding
             evaluated[identifier]['native_clip'] = deepcopy(binding)
             evaluated[identifier]['native_animation_evaluated'] = False
-    geometry = _sample_native_geometry(nodes, evaluated, documents, native, source_root,
-                                       max_geometry_vertices,bundle['inventory']) if sample_geometry else None
+    posed = pose_links(nodes, documents)
+    for identifier, node in nodes.items():
+        link = posed.get(identifier, node.get('pose_binding'))
+        if link is not None:
+            evaluated[identifier].update(native_pose=deepcopy(link), native_pose_evaluated=identifier in posed)
+    require(not set(posed) & set(native), 'A pose link and an active native clip overlap without a declared blend policy.')
+    sampled = _sample_native(nodes, evaluated, documents, native if sample_geometry else {}, posed, source_root,
+                             max_geometry_vertices, bundle['inventory'], sample_geometry)
+    geometry = sampled if sample_geometry else None
     for identifier in geometry or {}:
-        evaluated[identifier]['native_animation_evaluated'] = True
+        if identifier in native:
+            evaluated[identifier]['native_animation_evaluated'] = True
     for state in evaluated.values():
         state['native_bounds_evaluated'] = True
     if not sample_geometry:
         for identifier,state in evaluated.items():
-            if 'native_clip' in state:
+            if 'native_clip' in state or 'native_pose' in state:
                 cursor = identifier
                 while cursor is not None and evaluated[cursor]['native_bounds_evaluated']:
                     evaluated[cursor]['native_bounds_evaluated'] = False
@@ -281,17 +294,18 @@ def evaluate_scene(project, scene, shot, frame, *, source_root=None,
               'world': deepcopy(working['world']), 'nodes': evaluated, 'authored_mutated': False,
               'track_samples': samples, 'native_geometry_sampled': bool(geometry),
               'native_geometry_status': ('sampled' if geometry else
-                                         'not_requested' if native else 'no_active_bindings'),
+                                         'not_requested' if native or posed else 'no_active_bindings'),
               'render_evaluated': False}
     if geometry is not None:
         result['native_geometry'] = geometry
     return result
 
 
-def _sample_native_geometry(nodes, evaluated, documents, native, root, max_vertices, inventory):
-    if not native:
+def _sample_native(nodes, evaluated, documents, native, posed, root, max_vertices, inventory, sample_geometry):
+    """Add the state of each posed asset. Return the deformed vertices, if they were asked for."""
+    if not native and not posed:
         return {}
-    require(root is not None, 'Native geometry requires the exact source root.')
+    require(root is not None, 'Pose links and native geometry require the exact source root.')
     from scene3d_capture import capture_verified_files
     from scene3d_contracts import portable_path
 
@@ -304,8 +318,8 @@ def _sample_native_geometry(nodes, evaluated, documents, native, root, max_verti
                 'Native referenced JSON exceeds its bounded source size.', 'SCENE3D_EVALUATION_LIMIT')
         return PurePosixPath(path)
 
-    jobs, assets, rig_roots, metadata = [], {}, set(), {}
-    for identifier, binding in native.items():
+    jobs, assets, rig_roots, pose_paths, metadata = [], {}, set(), set(), {}
+    for identifier, binding in [*native.items(), *posed.items()]:
         node = nodes[identifier]
         if 'asset' not in node:
             continue
@@ -314,12 +328,18 @@ def _sample_native_geometry(nodes, evaluated, documents, native, root, max_verti
             require(asset_path in documents, 'Native clip requires a registered asset.')
             assets[asset_path] = validate_document(documents[asset_path], 'asset')
         asset = assets[asset_path]
-        rig_ref, clip_ref = asset['skeleton'], binding['reference']
-        require(rig_ref is not None and clip_ref in asset['animations'],
-                'Native clip requires a registered clip on the actual native rig.')
-        rig_path, clip_path = pin(rig_ref), pin(clip_ref)
-        require(rig_path.name == 'rig.json' and rig_path.parent in clip_path.parents,
-                'Native clip must belong to its registered rig directory.')
+        rig_ref = asset['skeleton']
+        if identifier in posed:
+            rig_path = pin(rig_ref)
+            require(rig_path.name == 'rig.json', 'A native rig is named by its rig.json.')
+            pose_paths.add(pin(binding['pose']['file']).as_posix())
+        else:
+            clip_ref = binding['reference']
+            require(rig_ref is not None and clip_ref in asset['animations'],
+                    'Native clip requires a registered clip on the actual native rig.')
+            rig_path, clip_path = pin(rig_ref), pin(clip_ref)
+            require(rig_path.name == 'rig.json' and rig_path.parent in clip_path.parents,
+                    'Native clip must belong to its registered rig directory.')
         rig_roots.add(rig_path.parent)
         if 'source_component' in node['metadata'] and asset_path not in metadata:
             paths = []
@@ -328,18 +348,18 @@ def _sample_native_geometry(nodes, evaluated, documents, native, root, max_verti
                 require(len(entries) == 1, 'Imported asset is missing its exact '+suffix+' record.')
                 paths.append(pin(entries[0]).as_posix())
             metadata[asset_path] = paths
-        jobs.append((node, asset, rig_ref, clip_ref, binding))
+        jobs.append((node, asset, rig_ref, binding))
 
     # Admit a union of registered files. Overlapping rig trees and component
     # fanout never multiply the shared capture byte or file accounting.
-    metadata_paths = {path for paths in metadata.values() for path in paths}
+    single_paths = pose_paths.union(*metadata.values())
     selected = {path: record for path, record in inventory.items()
-                if path in metadata_paths or any(parent in rig_roots for parent in PurePosixPath(path).parents)}
+                if path in single_paths or any(parent in rig_roots for parent in PurePosixPath(path).parents)}
     with capture_verified_files(root, selected) as admitted:
-        return _sample_admitted_native(evaluated, jobs, metadata, admitted, max_vertices)
+        return _sample_admitted_native(evaluated, jobs, posed, metadata, admitted, max_vertices, sample_geometry)
 
 
-def _sample_admitted_native(evaluated, jobs, metadata, admitted, max_vertices):
+def _sample_admitted_native(evaluated, jobs, posed, metadata, admitted, max_vertices, sample_geometry):
     from rig_models import load_rig
     from rig_contracts import DEFAULT_LIMITS
     from rig_animation import evaluate_animation
@@ -347,7 +367,7 @@ def _sample_admitted_native(evaluated, jobs, metadata, admitted, max_vertices):
     from rig_math import transform_points
     from rig_errors import decode_json
     from asset_library import read_source_bytes
-    from scene3d_import import ImportedScene, project_imported_vertices
+    from scene3d_import import ImportedScene, component_placement, project_imported_vertices
     import numpy as np
 
     class ComponentView:
@@ -361,19 +381,16 @@ def _sample_admitted_native(evaluated, jobs, metadata, admitted, max_vertices):
             # The importer reads only the world matrix from this canonical state.
             return evaluated[selected]
 
-    result, cache, rigs, imported_metadata, clip_pins = {}, {}, {}, {}, set()
-    rig_vertices = sampled_vertices = output_vertices = 0
+    result, cache, rigs, states, imported_metadata, clip_pins = {}, {}, {}, {}, {}, set()
+    rig_vertices = sampled_vertices = output_vertices = state_entries = 0
     identity = ('kind', 'id', 'version', 'path', 'sha256')
-    for node, asset, rig_ref, reference, binding in jobs:
+    for node, asset, rig_ref, binding in jobs:
         identifier = node['id']
         rig_path = PurePosixPath(rig_ref['path'])
-        time = Fraction(**binding['time'])
         # Cache only complete immutable references: another instance may carry
         # the same clip ID/path but an invalid version or hash that still needs
         # its own admission check before native geometry can be reused.
         rig_key = tuple(rig_ref[field] for field in identity)
-        clip_key = (rig_key, tuple(reference[field] for field in identity))
-        key = (clip_key, time, binding['loop'])
         if rig_key not in rigs:
             remaining = MAX_NATIVE_CACHE_VERTICES - rig_vertices
             require(remaining > 0, 'Native rig input vertex budget exceeded.', 'SCENE3D_EVALUATION_LIMIT')
@@ -387,27 +404,9 @@ def _sample_admitted_native(evaluated, jobs, metadata, admitted, max_vertices):
             rigs[rig_key] = (rig, size, rig.geometry.by_id())
             rig_vertices += size
         rig, size, by_mesh = rigs[rig_key]
-        if clip_key not in clip_pins:
-            descriptor = next((item for item in rig.manifest['animations'] if item['id'] == reference['id']), None)
-            require(descriptor is not None and reference['id'] in rig.clips and
-                    reference['version'] == descriptor['version'] and reference['sha256'] == descriptor['sha256'] and
-                    PurePosixPath(reference['path']) == rig_path.parent/descriptor['path'],
-                    'Native clip pin differs from the actual rig animation.')
-            clip_pins.add(clip_key)
         component = node['metadata'].get('source_component')
-        mesh_ids = asset['components'].get(component, ()) if component is not None else by_mesh
-        output_vertices += sum(len(by_mesh[mesh].positions) for mesh in mesh_ids if mesh in by_mesh)
-        require(output_vertices <= max_vertices, 'Native output vertex budget exceeded.', 'SCENE3D_EVALUATION_LIMIT')
-        if key not in cache:
-            require(sampled_vertices + size <= MAX_NATIVE_CACHE_VERTICES,
-                    'Native deformation cache vertex budget exceeded.', 'SCENE3D_EVALUATION_LIMIT')
-            clip = rig.clips[reference['id']]
-            pose = evaluate_animation(rig, clip, float(time), loop=binding['loop'])['pose']
-            deformed = evaluate_deformation(rig, pose)
-            cache[key] = deformed
-            sampled_vertices += size
-        deformed = cache[key]
-        if 'source_component' in node.get('metadata', {}):
+        imported = None
+        if 'source_component' in node['metadata']:
             # Retain the importer ownership of source transforms, component maps
             # and canonical bind-space geometry. Its evaluator avoids applying
             # the imported source hierarchy twice.
@@ -418,10 +417,49 @@ def _sample_admitted_native(evaluated, jobs, metadata, admitted, max_vertices):
                 imported_metadata[asset_path] = (report, hierarchy['nodes'])
             report, hierarchy = imported_metadata[asset_path]
             imported = ImportedScene({}, node['asset'], asset, [], hierarchy, report)
+        world = np.asarray(evaluated[identifier]['world_matrix'])
+        if identifier in posed:
+            link = binding['pose']
+            key = (rig_key, link['id'], link['rig_version'], link['file']['path'], link['file']['sha256'])
+            if key not in states:
+                states[key] = pose_state(rig, link, read_source_bytes(admitted/link['file']['path'], 16*1024*1024))
+            state, entries = states[key]
+            state_entries += entries
+            require(state_entries <= MAX_NATIVE_STATE_ENTRIES, 'Native pose state budget exceeded.', 'SCENE3D_EVALUATION_LIMIT')
+            placement = world if imported is None else component_placement(node, imported, world)
+            evaluated[identifier]['native_state'] = dict(deepcopy(state), world_from_rig=placement.tolist())
+            if not sample_geometry:
+                continue
+        else:
+            reference, time = binding['reference'], Fraction(**binding['time'])
+            clip_key = (rig_key, tuple(reference[field] for field in identity))
+            key = (clip_key, time, binding['loop'])
+            if clip_key not in clip_pins:
+                descriptor = next((item for item in rig.manifest['animations'] if item['id'] == reference['id']), None)
+                require(descriptor is not None and reference['id'] in rig.clips and
+                        reference['version'] == descriptor['version'] and reference['sha256'] == descriptor['sha256'] and
+                        PurePosixPath(reference['path']) == rig_path.parent/descriptor['path'],
+                        'Native clip pin differs from the actual rig animation.')
+                clip_pins.add(clip_key)
+        mesh_ids = asset['components'].get(component, ()) if component is not None else by_mesh
+        output_vertices += sum(len(by_mesh[mesh].positions) for mesh in mesh_ids if mesh in by_mesh)
+        require(output_vertices <= max_vertices, 'Native output vertex budget exceeded.', 'SCENE3D_EVALUATION_LIMIT')
+        if key not in cache:
+            require(sampled_vertices + size <= MAX_NATIVE_CACHE_VERTICES,
+                    'Native deformation cache vertex budget exceeded.', 'SCENE3D_EVALUATION_LIMIT')
+            if identifier in posed:
+                pose = state['pose']
+            else:
+                clip = rig.clips[reference['id']]
+                pose = evaluate_animation(rig, clip, float(time), loop=binding['loop'])['pose']
+            deformed = evaluate_deformation(rig, pose)
+            cache[key] = deformed
+            sampled_vertices += size
+        deformed = cache[key]
+        if imported is not None:
             sampled = project_imported_vertices(ComponentView(node),imported,rig,deformed)
             positions = sampled['nodes'][identifier]
         else:
-            world = np.asarray(evaluated[identifier]['world_matrix'])
             positions = {mesh:transform_points(world,value['positions']).tolist() for mesh,value in deformed.items()}
         result[identifier] = positions
     return result
