@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch botany-wind-spec v1",
+  "description": "Structural validation only; runtime also checks values against each other, budgets and paths.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "botany-wind-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "The only source of randomness."
+    },
+    "loop_period_s": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 120,
+      "description": "After this time the motion repeats exactly."
+    },
+    "keys_per_loop": {
+      "type": "integer",
+      "minimum": 8,
+      "maximum": 7200,
+      "description": "Equal time steps in one loop. The key at the end repeats the first."
+    },
+    "direction_xz": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "Horizontal unit vector, X then Z, toward which the wind blows.",
+      "items": {
+        "type": "number",
+        "minimum": -1,
+        "maximum": 1
+      }
+    },
+    "steady_share": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Share of the sway that is constant. The gusts have the rest."
+    },
+    "gusts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "description": "Sine waves that add up to the gusts.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "harmonic": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64,
+            "description": "Whole cycles in one loop."
+          },
+          "share": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1,
+            "description": "All shares add up to 1."
+          },
+          "phase_deg": {
+            "type": "number",
+            "minimum": 0,
+            "exclusiveMaximum": 360
+          }
+        },
+        "required": [
+          "harmonic",
+          "share",
+          "phase_deg"
+        ]
+      }
+    },
+    "trunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sway_deg": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 90,
+          "description": "Greatest angle by which the wind bends it."
+        },
+        "phase_weight": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Share of a loop by which plants of one scene differ at most."
+        }
+      },
+      "required": [
+        "sway_deg",
+        "phase_weight"
+      ],
+      "description": "Whole plant."
+    },
+    "branch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sway_deg": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 90,
+          "description": "Greatest angle by which the wind bends it."
+        },
+        "phase_weight": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Share of a loop by which branches of one plant differ at most."
+        }
+      },
+      "required": [
+        "sway_deg",
+        "phase_weight"
+      ],
+      "description": "Branches, added to the trunk."
+    },
+    "leaf": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sway_deg": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 90,
+          "description": "Greatest angle by which the wind bends it."
+        },
+        "phase_weight": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Share of a loop by which leaves of one branch differ at most."
+        }
+      },
+      "required": [
+        "sway_deg",
+        "phase_weight"
+      ],
+      "description": "Leaves, added to their branch."
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "seed",
+    "loop_period_s",
+    "keys_per_loop",
+    "direction_xz",
+    "steady_share",
+    "gusts",
+    "trunk",
+    "branch",
+    "leaf"
+  ]
+}

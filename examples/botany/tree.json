@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "kind": "botany-tree-spec",
+  "id": "courtyard-oak",
+  "version": "1.0.0",
+  "seed": 1091,
+  "preset": "broadleaf_oak",
+  "recursion_depth": 6,
+  "max_segments": 6000,
+  "height_m": 9,
+  "trunk_radius_m": 0.28,
+  "root_flare_ratio": 1.6,
+  "min_twig_radius_m": 0.004,
+  "radius_exponent": 2.2,
+  "apical_dominance": 0.35,
+  "branch_angle_deg": 48,
+  "variation": 0.25,
+  "gravitropism": -0.1,
+  "phototropism": 0.3,
+  "light_direction": [0, 1, 0],
+  "phyllotaxis": {
+    "mode": "fibonacci",
+    "whorl_size": null
+  },
+  "trunk_sides": 16,
+  "bark_tile_m": 0.5
+}

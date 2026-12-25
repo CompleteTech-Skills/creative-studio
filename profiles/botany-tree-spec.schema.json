@@ -1,0 +1,238 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch botany-tree-spec v1",
+  "description": "Structural validation only; runtime also checks values against each other, budgets and paths.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "botany-tree-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "The only source of randomness."
+    },
+    "preset": {
+      "enum": [
+        "pine_conifer",
+        "broadleaf_oak",
+        "bonsai",
+        "palm",
+        "desert_shrub"
+      ],
+      "description": "The growth rules. The numbers below apply to every preset."
+    },
+    "recursion_depth": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 12,
+      "description": "Rounds in which the growth rules are applied."
+    },
+    "max_segments": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 25000,
+      "description": "Straight pieces of the trunk and all branches together. Side buds are pruned to stay within it."
+    },
+    "height_m": {
+      "type": "number",
+      "minimum": 0.01,
+      "maximum": 150,
+      "description": "From the ground to the highest point of the finished skeleton."
+    },
+    "trunk_radius_m": {
+      "type": "number",
+      "minimum": 1e-05,
+      "maximum": 20,
+      "description": "Radius of the trunk above its root flare."
+    },
+    "root_flare_ratio": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 5,
+      "description": "Radius of the trunk at the ground, divided by trunk_radius_m. 1 has no flare."
+    },
+    "min_twig_radius_m": {
+      "type": "number",
+      "minimum": 1e-05,
+      "maximum": 20,
+      "description": "No branch is thinner than this at any point."
+    },
+    "radius_exponent": {
+      "type": "number",
+      "minimum": 1.5,
+      "maximum": 3,
+      "description": "The exponent n of radius_parent^n = sum of radius_child^n. 2 preserves the cross-section, as Leonardo da Vinci described."
+    },
+    "apical_dominance": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Share of r^n that the leading shoot takes at a fork before all shoots divide the rest equally. 0 gives equal shoots, 1 leaves nothing for side shoots."
+    },
+    "branch_angle_deg": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 180,
+      "description": "Angle between a side shoot and the branch it grows from."
+    },
+    "variation": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "How far random numbers may change angles and lengths, as a share of their value."
+    },
+    "gravitropism": {
+      "type": "number",
+      "minimum": -1,
+      "maximum": 1,
+      "description": "Pull along gravity. Positive bends branches down, negative makes them rise."
+    },
+    "phototropism": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Pull toward the light. 0 ignores it."
+    },
+    "light_direction": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "Unit vector toward the light; [0, 1, 0] is straight above.",
+      "items": {
+        "type": "number",
+        "minimum": -1,
+        "maximum": 1
+      }
+    },
+    "phyllotaxis": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "alternate",
+            "opposite",
+            "whorled",
+            "fibonacci"
+          ],
+          "description": "How side buds, and the leaves of the crown, are arranged around a stem."
+        },
+        "whorl_size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 3,
+          "maximum": 12,
+          "description": "Buds at each node of a whorled plant. Null for the other modes."
+        }
+      },
+      "required": [
+        "mode",
+        "whorl_size"
+      ]
+    },
+    "trunk_sides": {
+      "type": "integer",
+      "minimum": 3,
+      "maximum": 64,
+      "description": "Corners of a ring of the trunk. Thinner branches may have fewer."
+    },
+    "bark_tile_m": {
+      "type": "number",
+      "minimum": 1e-05,
+      "maximum": 100,
+      "description": "Length of branch that one repeat of the bark texture covers."
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "seed",
+    "preset",
+    "recursion_depth",
+    "max_segments",
+    "height_m",
+    "trunk_radius_m",
+    "root_flare_ratio",
+    "min_twig_radius_m",
+    "radius_exponent",
+    "apical_dominance",
+    "branch_angle_deg",
+    "variation",
+    "gravitropism",
+    "phototropism",
+    "light_direction",
+    "phyllotaxis",
+    "trunk_sides",
+    "bark_tile_m"
+  ]
+}
