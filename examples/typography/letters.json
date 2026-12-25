@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "kind": "typography-extrude-preset",
+  "id": "soft-title",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "back": "z-0",
+    "front": "z-plus-extrude_depth_m-toward-the-reader",
+    "side_wall": "on-the-glyph-outline",
+    "bevel": "front-and-back-each-as-far-inward-as-deep"
+  },
+  "extrude_depth_m": 0.004,
+  "bevel_depth_m": 0.0005,
+  "bevel_segments": 4,
+  "bevel_profile": "fillet",
+  "miter_limit": 2,
+  "curve_segments": 8,
+  "max_points_per_glyph": 1024
+}

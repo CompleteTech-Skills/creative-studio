@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "kind": "cad-signage-spec",
+  "id": "engraved-nameplate",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "plane": "x-right-y-up-seen-by-the-reader",
+    "origin": "center-of-the-front-face",
+    "thickness": "away-from-the-reader",
+    "collar": "width-measured-around-the-front-face-of-a-cylinder-along-y"
+  },
+  "plate": {
+    "shape": "chamfered",
+    "width_m": 0.12,
+    "height_m": 0.06,
+    "thickness_m": 0.004,
+    "chamfer_m": 0.001
+  },
+  "emblem_mode": "recessed_engrave",
+  "relief_depth_m": 0.0015,
+  "min_residual_wall_thickness_m": 0.002,
+  "min_stroke_width_m": 0.001,
+  "text_anchor": "outline_center",
+  "text_offset_m": [
+    0,
+    0
+  ],
+  "mounting_holes": [
+    {
+      "screw": "M3",
+      "position_m": [
+        -0.053,
+        0
+      ]
+    },
+    {
+      "screw": "M3",
+      "position_m": [
+        0.053,
+        0
+      ]
+    }
+  ],
+  "plate_material_slot": "plate",
+  "lettering_material_slot": "letters"
+}
