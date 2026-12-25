@@ -8,7 +8,9 @@ from pathlib import Path
 import tempfile
 import unittest
 import numpy as np
+from model3d_topology import orient_mesh
 from rig_errors import RigError
+from rig_models import Mesh as TopologyMesh
 from scene3d_geometry import Mesh, primitive, wall, extrude, curve, polygon
 from scene3d_terrain import Heightfield, scatter
 from scene3d_environment import plan, create_environment, create_environments, apply_recipe, apply_recipes, load_meshes, fingerprint
@@ -92,6 +94,24 @@ class GeometryTests(unittest.TestCase):
             mesh=primitive(kind);v=np.array(mesh.vertices);f=np.array(mesh.triangles)
             volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
             self.assertGreater(volume,0,kind)
+
+    def test_ramp_faces_point_outward_with_exact_volume(self):
+        for dimensions,signed_volume6 in ((dict(),3.),(dict(width=6.5,height=1.6,depth=6.5),3*6.5*1.6*6.5)):
+            mesh=primitive('ramp',**dimensions);v=np.array(mesh.vertices);f=np.array(mesh.triangles)
+            corners=v[f];normals=np.cross(corners[:,1]-corners[:,0],corners[:,2]-corners[:,0])
+            self.assertAlmostEqual(np.einsum('ij,ij->',corners[:,0],np.cross(corners[:,1],corners[:,2])),signed_volume6)
+            self.assertTrue((np.einsum('ij,ij->i',normals,corners.mean(axis=1)-v.mean(axis=0))>0).all())
+
+    def test_closed_shapes_need_no_outward_reorientation(self):
+        # The plane and polygon are open surfaces; the pipe keeps an unwelded profile seam.
+        square=[[0,0],[1,0],[1,1],[0,1]]
+        shapes={kind:primitive(kind) for kind in ('box','cylinder','cone','sphere','capsule','torus','ramp','stairs','beam','platform','door','window')}
+        shapes.update(extrude=extrude(square),reversed_extrude=extrude(square[::-1]),curve=curve([[0,0,0],[1,1,0],[2,1,1]]),
+                      wall=wall(2,2,.2,[dict(x=.5,y=.5,width=.5,height=.5)]))
+        for kind,shape in shapes.items():
+            with self.subTest(kind=kind):
+                mesh=TopologyMesh(kind,np.array(shape.vertices,float),np.array(shape.triangles,np.int64))
+                np.testing.assert_array_equal(orient_mesh(mesh,outward=True).triangles,mesh.triangles)
 
     def test_opening_has_no_crossing_triangles(self):
         mesh=wall(5,3,.2,[dict(x=2,y=0,width=1,height=2)])
