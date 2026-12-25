@@ -102,6 +102,17 @@ class GltfExtrasTests(unittest.TestCase):
                     self.assertIn(f'node-{joint}-{bone}', names)
                     self.assertIs(model.report['fixture'], True)
 
+    def test_records_that_are_objects_are_still_read_in_full(self):
+        joint = self.document['skins'][0]['joints'][1]
+
+        def change(document):
+            document['nodes'][joint]['extras']['hatchBone'].update(role='upper-arm', tail=[0, 5, 0], roll=.5)
+            document['meshes'][0]['extras'].update(hatchRegion='body')
+        model = self.load(change)
+        bone = next(item for item in model.skeleton['bones'] if item['role'] == 'upper-arm')
+        self.assertEqual((bone['tail'], bone['roll']), ([0., 5., 0.], .5))
+        self.assertEqual(model.geometry.meshes[0].region, 'body')
+
     def test_mesh_extras_without_records_use_generic_mesh_and_morph_names(self):
         for value in NOT_OBJECTS:
             with self.subTest(extras=value):

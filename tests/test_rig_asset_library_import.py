@@ -171,6 +171,8 @@ class NativeImportTests(unittest.TestCase):
         cases = [(extras, {}) for extras in ('made by hand', ['notes'], None, 7)]
         cases += [({'author': 'A', 'hatchSource': record}, {'author': 'A'}) for record in ('text', ['notes'], None)]
         cases.append(({'hatchSource': {'tool': 'T'}, 'hatchRig': None}, {'hatchRig': None}))
+        # A record that says it is no fixture must not win over the caller's word.
+        cases.append(({'hatchSource': {'tool': 'T', 'fixture': False}}, {}))
         for index, (extras, kept) in enumerate(cases):
             value['asset']['extras'] = extras
             path.write_text(json.dumps(value), encoding='utf-8')
@@ -204,7 +206,8 @@ class NativeImportTests(unittest.TestCase):
     def test_unit_conversion_accepts_any_json_in_node_extras(self):
         path = self.external_source()
         value = json.loads(path.read_bytes())
-        for index, extras in enumerate(('made by hand', ['notes'], None, {'hatchBone': None})):
+        for index, extras in enumerate(('made by hand', ['notes'], None, {'hatchBone': None},
+                                        {'hatchBone': {'tail': [0, 1, 0]}})):
             with self.subTest(extras=extras):
                 value['nodes'][0]['extras'] = extras
                 path.write_text(json.dumps(value), encoding='utf-8')
@@ -212,7 +215,8 @@ class NativeImportTests(unittest.TestCase):
                                                        metadata=METADATA, license_file=self.license, unit_scale=2.0)
                 normalized = self.root / 'normalized.glb'
                 normalized.write_bytes(self.library.read_file(reference, 'normalized.glb'))
-                self.assertEqual(read_gltf(normalized).json['nodes'][0]['extras'], extras)
+                scaled = {'hatchBone': {'tail': [0, 2, 0]}} if index == 4 else extras
+                self.assertEqual(read_gltf(normalized).json['nodes'][0]['extras'], scaled)
 
     def test_projected_output_and_combined_memory_fail_before_writing_or_validation(self):
         source = self.external_source()
