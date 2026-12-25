@@ -139,6 +139,23 @@ When publishing a graph edit through the API, pass the exact source
 `project.json` digest from the bundle used to prepare the graph as
 `expected_project_sha256`. An unedited snapshot can omit this argument.
 
+Keeping every version suits one portable copy, but a caller that saves edit after
+edit would add a scene, its shots and a project manifest each time until the
+project's own `budgets` refuse the save. Such a caller passes
+`keep_replaced=False` and keeps its earlier snapshots itself:
+
+- The scene version that this edit replaces and the shots bound to it are left
+  out, together with the `history/project-<sha256>.json` files that earlier
+  snapshots recorded. The source directory is never changed.
+- If anything else in the project refers to one of the replaced versions, such as
+  a render manifest that pins a shot, that scene and its shots all stay.
+- Every other scene, shot, prefab, asset, linked 2D file and supplied payload is
+  copied byte for byte. Older versions of the same scene that are registered in
+  the project also stay, because they can't be told from versions kept on purpose.
+- `provenance.tool` of the new scene and project ends in `from sha256:<digest>`,
+  the exact scene and project manifest they came from. Those bytes are only in
+  the earlier snapshot, so don't delete it if you need that version.
+
 Publication uses the shared exclusive native rename. A racing file, symlink or
 empty directory remains intact. Unsupported exclusive filesystems fail closed.
 Staging is inside an attempt-owned private directory; destination parents are an
