@@ -8,8 +8,10 @@ from pathlib import Path
 import tempfile
 import unittest
 import numpy as np
+from model3d_topology import orient_mesh, topology_report
 from rig_errors import RigError
-from scene3d_geometry import Mesh, primitive, wall, extrude, curve, polygon
+from rig_models import Mesh as TopologyMesh
+from scene3d_geometry import Mesh, primitive, revolve, wall, extrude, curve, polygon
 from scene3d_terrain import Heightfield, scatter
 from scene3d_environment import plan, create_environment, create_environments, apply_recipe, apply_recipes, load_meshes, fingerprint
 from scene3d_contracts import load_project, canonical_bytes
@@ -98,6 +100,48 @@ class GeometryTests(unittest.TestCase):
         for tri in np.array(mesh.vertices)[mesh.triangles]:
             center=tri.mean(axis=0)
             self.assertFalse(-.5<center[0]<.5 and 0<center[1]<2)
+
+    def assert_watertight(self,mesh,volume):
+        native=TopologyMesh('mesh',np.array(mesh.vertices,float),np.array(mesh.triangles))
+        report=topology_report(native)
+        self.assertEqual(report['duplicate_positions'],0)
+        for defect in ('boundary_edges','nonmanifold_edges','inconsistent_edges','degenerate_faces','isolated_vertices'):
+            self.assertEqual(report[defect],[],defect)
+        self.assertEqual(len(report['face_components']),1)
+        oriented=orient_mesh(native,outward=True)
+        a,b,c=(oriented.positions[oriented.triangles[:,i]] for i in range(3))
+        self.assertAlmostEqual(np.einsum('ij,ij->i',a,np.cross(b,c)).sum()/6,volume)
+        return native,oriented
+
+    def test_pipe_is_watertight_and_already_outward(self):
+        for options in ({},dict(segments=3),dict(radius=.15,inner_radius=.1,height=4.5,segments=17)):
+            with self.subTest(options=options):
+                segments=options.get('segments',24);outer=options.get('radius',1)
+                inner=options.get('inner_radius',outer*.75);height=options.get('height',2)
+                area=segments/2*math.sin(2*math.pi/segments)*(outer**2-inner**2)
+                mesh=primitive('pipe',**options)
+                self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(4*segments,8*segments))
+                native,oriented=self.assert_watertight(mesh,area*height)
+                np.testing.assert_array_equal(oriented.triangles,native.triangles)
+
+    def test_closed_custom_profiles_weld_the_seam(self):
+        # Pappus: a regular n-gon sweep has area*centroid_radius*n*sin(2*pi/n) volume.
+        sweep=24*math.sin(2*math.pi/24)
+        triangle=[(1,0),(2,0),(1,1),(1,0)]
+        circle=[(2+.5*math.cos(2*math.pi*i/8),.5*math.sin(2*math.pi*i/8)) for i in range(9)]
+        self.assertNotEqual(circle[0],circle[-1])  # Only rounding separates the seam.
+        cases=dict(triangle=(triangle,.5*4/3*sweep),reversed=(triangle[::-1],.5*4/3*sweep),
+                   rounded=(circle,.5*8*.25*math.sin(math.pi/4)*2*sweep),
+                   axis=([(0,0),(1,-1),(1,1),(0,0)],2/3*sweep))
+        for name,(profile,volume) in cases.items():
+            with self.subTest(name=name):
+                self.assert_watertight(revolve(profile),volume)
+
+    def test_open_profiles_keep_every_ring(self):
+        for profile in ([(1,0),(1,1)],[(1,0),(2,1),(1,2)],[(1,0),(2,0),(2,1),(1,1e-6)],[(1,0),(1,1),(1,0)]):
+            with self.subTest(profile=profile):
+                mesh=revolve(profile,8)
+                self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(8*len(profile),16*(len(profile)-1)))
 
     def test_invalid_dimensions_and_profiles_rejected(self):
         for kwargs in (dict(width=0),dict(width=float('nan')),dict(no_such_parameter=1)):
