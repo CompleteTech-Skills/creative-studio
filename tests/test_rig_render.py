@@ -6,6 +6,8 @@ from rig_test_helpers import fixture
 from rig_render import render_rig_preview,render_frame_sequence
 from rig_errors import RigError,sha256
 
+RIG_GATE = 'operations-archive'
+
 
 class RigRenderTests(unittest.TestCase):
     def setUp(self):self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.rig=fixture(self.temp.name)

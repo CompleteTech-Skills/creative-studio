@@ -9,6 +9,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import physics_backends as physics
 
+RIG_GATE = 'schema-math'
+
 
 class NativeTimingCacheTests(unittest.TestCase):
     def test_retained_predecessor_caches_remain_hash_verified(self):

@@ -18,6 +18,8 @@ from continuity_capability_owners import RigOwner, ImageMastersOwner, pointer
 from continuity_contracts import VERSION, canonical_bytes, digest
 from rig_errors import RigError
 
+RIG_GATE = 'schema-math'
+
 REPO = Path(__file__).resolve().parents[1]
 
 

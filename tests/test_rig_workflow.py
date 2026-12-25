@@ -21,6 +21,8 @@ from rig_review import apply_review
 from rig_validation import REVIEW_DIMENSIONS,validate_rig
 from rig_states import map_states
 
+RIG_GATE = 'operations-archive'
+
 
 class RigWorkflowTests(unittest.TestCase):
     def setUp(self):self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.rig=fixture(self.temp.name)

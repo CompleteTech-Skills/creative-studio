@@ -13,6 +13,8 @@ from rig_skinning import evaluate_deformation
 from test_rig_fold_matching_boundaries import chain, explicit_lbs, quaternion, skinned_rig
 from test_rig_math import chain_skeleton
 
+RIG_GATE = 'animation-ik'
+
 
 class FoldParentFrameTests(unittest.TestCase):
     def assert_rigid_skin(self, rig, pose, original, origin):

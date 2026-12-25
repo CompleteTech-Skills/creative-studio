@@ -9,6 +9,8 @@ import hatch
 import production_workflow as workflow
 import test_production_workflow as fixture
 
+RIG_GATE = 'operations-archive'
+
 
 class ProductionReceiptPathTests(unittest.TestCase):
     setUp = fixture.ProductionWorkflowTests.setUp

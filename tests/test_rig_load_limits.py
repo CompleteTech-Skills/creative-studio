@@ -24,6 +24,8 @@ from rig_models import (TextureImage, load_rig, rig_signature, save_geometry,
 from rig_contracts import DEFAULT_LIMITS
 from rig_load_limits import LoadBudget, effective_limits, image_dimensions
 
+RIG_GATE = 'skinning'
+
 ROOT = Path(__file__).resolve().parents[1]
 
 

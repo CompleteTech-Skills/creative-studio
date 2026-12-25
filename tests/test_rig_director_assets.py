@@ -19,6 +19,8 @@ from rig_skinning import evaluate_deformation
 from rig_skeleton import neutral_pose, rotate_bone
 from rig_math import axis_angle
 
+RIG_GATE = 'operations-archive'
+
 
 class DirectorAssetTests(unittest.TestCase):
     @classmethod

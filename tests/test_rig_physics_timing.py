@@ -13,6 +13,8 @@ from physics_timing import clock
 from physics_backend_example import build_inputs
 import physics_backends as physics
 
+RIG_GATE = 'workflow:physics-backends.yml'
+
 @unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Explicit real solver gate')
 class NativeTimingTests(unittest.TestCase):
     def test_real_blender_integer_and_ntsc_effective_steps(self):

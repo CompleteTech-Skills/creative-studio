@@ -17,6 +17,8 @@ from rig_gltf import GltfBuilder, export_geometry
 from rig_import import load_character_model
 from rig_models import save_geometry, load_geometry, validate_geometry
 
+RIG_GATE = 'interoperability'
+
 
 class RigMaterialValidationTests(unittest.TestCase):
     def setUp(self):

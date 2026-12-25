@@ -26,6 +26,8 @@ from render3d_snapshot import (
 )
 from rig_test_helpers import fixture
 
+RIG_GATE = 'schema-math'
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()

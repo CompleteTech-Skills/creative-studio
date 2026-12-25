@@ -30,6 +30,8 @@ from scene3d_prefabs import PrefabLibrary
 import scene3d_snapshot
 from scene3d_snapshot import snapshot_project
 
+RIG_GATE = 'interoperability'
+
 
 class SceneServiceTests(unittest.TestCase):
     def setUp(self):

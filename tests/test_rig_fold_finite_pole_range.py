@@ -5,6 +5,8 @@ from rig_ik import solve_ik
 from rig_skeleton import evaluate_fk
 from test_rig_fold_review_boundaries import closed
 
+RIG_GATE = 'animation-ik'
+
 
 class FinitePoleRange(unittest.TestCase):
     def test_quarter_turn_to_y_is_independent_of_pole_distance(self):

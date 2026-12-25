@@ -16,6 +16,8 @@ from scene3d_contracts import load_project, canonical_bytes
 from scene3d_graph import SceneGraph
 from scene3d_snapshot import snapshot_project
 
+RIG_GATE = 'interoperability'
+
 
 def recipe(generator='rooms',**parameters):
     return dict(id='test',version=1,seed=7,generator=generator,parameters=parameters,budget=100)

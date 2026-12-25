@@ -8,6 +8,8 @@ from rig_ik import match_fk_to_ik, solve_ik
 from rig_math import axis_angle, decompose, qangle
 from rig_skeleton import evaluate_fk, neutral_pose, rotate_bone, skeleton_from_heads
 
+RIG_GATE = 'animation-ik'
+
 
 def ik_chain(count=3, solver='two-bone'):
     return dict(schema_version=1, id='limb', bones=[f'b{i}' for i in range(count)], solver=solver,

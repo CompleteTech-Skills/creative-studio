@@ -25,6 +25,8 @@ from rig_jobs import create_run
 from rig_models import TextureImage
 from test_rig_skinning import test_geometry
 
+RIG_GATE = 'interoperability'
+
 
 ROOT = Path(__file__).resolve().parents[1]
 

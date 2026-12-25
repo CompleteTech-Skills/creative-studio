@@ -10,6 +10,8 @@ from rig_models import load_rig, rig_signature
 from rig_operations import mutate
 from rig_ik import validate_controllers
 
+RIG_GATE = 'operations-archive'
+
 
 class RigCorrectionValidationTests(unittest.TestCase):
     def setUp(self):

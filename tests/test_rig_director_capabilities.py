@@ -9,6 +9,8 @@ import director_capabilities as cap
 from rig_errors import RigError,object_hash
 from test_director_capabilities import request
 
+RIG_GATE = 'schema-math'
+
 
 class NativeCapabilityTests(unittest.TestCase):
     def test_three_real_native_importers_and_exact_evidence(self):

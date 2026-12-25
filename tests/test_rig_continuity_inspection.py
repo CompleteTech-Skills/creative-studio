@@ -18,6 +18,8 @@ from continuity_inspection import inspect_asset, compare_assets
 from continuity_contracts import canonical_bytes,digest
 from rig_gltf import GltfBuilder, read_gltf
 
+RIG_GATE = 'interoperability'
+
 
 def pointer(root,path,*,kind='mesh',identity='fixture',version='1.0.0'):
     path=Path(path)
