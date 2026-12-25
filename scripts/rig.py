@@ -11,7 +11,7 @@ from rig_errors import RigError, atomic_json, read_json, require, timestamp
 def parser():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='command',required=True)
     sub.add_parser('doctor');t=sub.add_parser('templates');t.add_argument('action',choices=['list'],default='list',nargs='?')
-    commands=['import','analyze','auto','weights','validate','test-motion','status','resume','configure','inspect','bone-edit','weights-inspect',
+    commands=['import','analyze','auto','weights','validate','test-motion','status','resume','configure','inspect','bone-edit','split-morph','mirror-morph','weights-inspect',
               'correct','review-ui','review-apply','pose','solve-ik','animate','animation-import','animation-bake','retarget','state-map',
               'render','export','export-validate','archive','restore','compare','facial-controls','demo','serve']
     for name in commands:
@@ -25,6 +25,11 @@ def parser():
         if name=='validate':q.add_argument('--require-animation',action='store_true')
         if name in ('correct','review-apply'):q.add_argument('--receipt',required=True)
         if name=='bone-edit':q.add_argument('--bone',required=True);q.add_argument('--author',required=True);q.add_argument('--reason',required=True)
+        if name in ('split-morph','mirror-morph'):
+            q.add_argument('--mesh',required=True);q.add_argument('--morph',required=True);q.add_argument('--tolerance-m',type=float);q.add_argument('--replace',action='store_true')
+            q.add_argument('--author',default='rig.py '+name);q.add_argument('--reason',default='Derive a morph target across the X=0 plane.')
+        if name=='split-morph':q.add_argument('--falloff-m',type=float);q.add_argument('--left');q.add_argument('--right');q.add_argument('--left-side',choices=['negative-x','positive-x'])
+        if name=='mirror-morph':q.add_argument('--to')
         if name=='weights-inspect':q.add_argument('--mesh',required=True);q.add_argument('--vertex',type=int,default=0)
         if name in ('pose','render','solve-ik'):
             q.add_argument('--pose');q.add_argument('--clip');q.add_argument('--time',type=float,default=0.)
@@ -99,12 +104,22 @@ def dispatch(args):
         require(0<=args.vertex<len(skin.weights),'RIG_VERTEX_INDEX','Vertex index is out of range.')
         return dict(mesh=args.mesh,vertex=args.vertex,locked=args.vertex in skin.locked,
                     influences={skin.joints[int(j)]:float(w) for j,w in zip(skin.indices[args.vertex],skin.weights[args.vertex]) if w>0})
+    def correct(edit):
+        correction=dict(schema_version=1,kind='hatch-3d-rig-correction',rig_id=rig.manifest['id'],rig_version=rig.manifest['version'],
+            expected_sha256=rig_signature(rig.manifest),author=args.author,reason=args.reason,created_at=timestamp(),edits=[edit])
+        return mutate(args.run_dir,'correct',dict(correction=correction))
     if name=='bone-edit':
         require(args.file,'RIG_ARGUMENT','--file must contain corrected bone fields.')
-        correction=dict(schema_version=1,kind='hatch-3d-rig-correction',rig_id=rig.manifest['id'],rig_version=rig.manifest['version'],
-            expected_sha256=rig_signature(rig.manifest),author=args.author,reason=args.reason,created_at=timestamp(),
-            edits=[dict(operation='bone-update',target=args.bone,value=read_json(args.file))])
-        return mutate(args.run_dir,'correct',dict(correction=correction))
+        return correct(dict(operation='bone-update',target=args.bone,value=read_json(args.file)))
+    if name in ('split-morph','mirror-morph'):
+        from rig_morph_mirror import correct_morph
+        fields=('falloff_m','left','right','left_side') if name=='split-morph' else ('to',)
+        value=dict(action=name.split('-')[0],name=args.morph,replace=args.replace)
+        value.update({key:getattr(args,key) for key in (*fields,'tolerance_m') if getattr(args,key) is not None})
+        mesh=rig.geometry.by_id().get(args.mesh);require(mesh is not None,'RIG_MESH','The rig has no mesh with this ID.',expected=list(rig.geometry.by_id())[:100])
+        # Refuse a bad request here, before it is recorded as a failed job.
+        correct_morph(mesh,value,rig.skeleton)
+        return correct(dict(operation='morph',target=args.mesh,value=value))
     if name in ('correct','review-apply'):
         receipt=read_json(args.receipt);operation='correct' if receipt.get('kind')=='hatch-3d-rig-correction' else 'review'
         return mutate(args.run_dir,operation,{('correction' if operation=='correct' else 'receipt'):receipt})
