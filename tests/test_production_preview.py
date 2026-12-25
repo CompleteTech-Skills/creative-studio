@@ -150,9 +150,9 @@ class ProductionPreviewTests(unittest.TestCase):
 
     def test_typed_frame_number_survives_a_frame_that_finishes_loading(self):
         field = self.page.locator("#frame-number")
-        # The second number equals the one shown before typing, so the browser sees no change.
-        for loading, typed in ((5, 22), (6, 0)):
-            with self.subTest(typed=typed):
+        # Typing 0 changes nothing in the field, so the browser sends no change event for it.
+        for loading, typed, key in ((5, 22, "Tab"), (6, 0, "Tab"), (7, 0, "Enter")):
+            with self.subTest(typed=typed, key=key):
                 self.page.reload()
                 self.page.wait_for_function("window.hatchPreview && hatchPreview.renderedFrame === 0")
                 request = self.hold_frame(loading)
@@ -160,9 +160,47 @@ class ProductionPreviewTests(unittest.TestCase):
                 request.continue_()
                 self.page.wait_for_function("value => hatchPreview.renderedFrame === value", arg=loading)
                 self.assertEqual(field.input_value(), str(typed))
-                field.press("Tab")
+                field.press(key)
                 self.page.wait_for_function("value => hatchPreview.renderedFrame === value", arg=typed)
                 self.assertEqual(field.input_value(), str(typed))
+
+    def test_frame_painted_between_focus_and_typing_keeps_the_selection(self):
+        field = self.page.locator("#frame-number")
+        request = self.hold_frame(1)
+        field.focus()
+        field.select_text()
+        request.continue_()
+        self.page.wait_for_function("hatchPreview.renderedFrame === 1")
+        self.assertIn("1 / 23", self.page.locator("#frame-label").inner_text())
+        self.page.keyboard.type("10")
+        self.assertEqual(field.input_value(), "10")
+        field.press("Tab")
+        self.page.wait_for_function("hatchPreview.renderedFrame === 10")
+
+    def test_enter_escape_and_leaving_the_field_show_the_current_frame(self):
+        field = self.page.locator("#frame-number")
+        field.fill("999")
+        field.press("Enter")
+        self.page.wait_for_function("hatchPreview.renderedFrame === 23")
+        self.assertEqual(field.input_value(), "23")
+        self.assertTrue(field.evaluate("node => node === document.activeElement"))
+        field.fill("4")
+        field.press("Escape")
+        self.assertEqual(field.input_value(), "23")
+        self.assertEqual(self.page.evaluate("hatchPreview.frame"), 23)
+        # Focus alone holds the number still during playback. Escape and leaving let it follow again.
+        for leave in (lambda: field.press("Escape"), lambda: field.press("Tab")):
+            self.page.evaluate("hatchPreview.seek(20)")
+            self.page.wait_for_function("hatchPreview.renderedFrame === 20")
+            field.focus()
+            self.page.evaluate("hatchPreview.play()")
+            self.page.wait_for_function("!hatchPreview.playing && hatchPreview.renderedFrame === 23")
+            self.assertEqual(field.input_value(), "20")
+            leave()
+            self.assertEqual(field.input_value(), "23")
+            self.page.evaluate("hatchPreview.seek(2)")
+            self.page.wait_for_function("hatchPreview.renderedFrame === 2")
+            self.assertEqual(field.input_value(), "2")
 
     def test_typed_frame_number_survives_playback(self):
         field = self.page.locator("#frame-number")

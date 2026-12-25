@@ -56,7 +56,9 @@
 
   function inspect(index) {
     const entry = manifest.frames[index];
-    if (!state.typing) $("frame-number").value = index;
+    // Writing to the focused field would clear its selection, so the next digit would
+    // join the old number. The label beside it always shows the current frame.
+    if (!state.typing && document.activeElement !== $("frame-number")) $("frame-number").value = index;
     $("scrubber").value = index;
     $("frame-label").textContent = `${index} / ${count - 1}`;
     $("caption").textContent = `Frame ${index} · ${(index / fps).toFixed(3)} s`;
@@ -211,13 +213,21 @@
   }
   $("previous").addEventListener("click", () => seek(state.frame - 1));
   $("next").addEventListener("click", () => seek(state.frame + 1));
-  // While a number is being typed, inspect() leaves the field alone, or a frame that
-  // finishes loading would erase it. The field can then show an older frame than the
-  // current one, and typing that same number is no change for the browser, so leaving
-  // the field applies it too.
-  $("frame-number").addEventListener("input", () => { state.typing = true; });
-  $("frame-number").addEventListener("change", event => { state.typing = false; seek(event.target.value); });
-  $("frame-number").addEventListener("blur", event => { if (state.typing) { state.typing = false; seek(event.target.value); } });
+  // Enter or leaving the field goes to the typed number. Blur and Enter handle it
+  // themselves, because the browser sends no change event when the typed number equals
+  // the one shown before, even if another frame is current by then.
+  const frameNumber = $("frame-number");
+  function applyTyped() {
+    if (!state.typing) return;
+    state.typing = false; seek(frameNumber.value); frameNumber.value = state.frame;
+  }
+  frameNumber.addEventListener("input", () => { state.typing = true; });
+  frameNumber.addEventListener("change", applyTyped);
+  frameNumber.addEventListener("blur", () => { applyTyped(); frameNumber.value = state.frame; });
+  frameNumber.addEventListener("keydown", event => {
+    if (event.key === "Enter") applyTyped();
+    if (event.key === "Escape") { state.typing = false; frameNumber.blur(); }
+  });
   $("scrubber").addEventListener("input", event => seek(event.target.value));
   $("play").addEventListener("click", () => void play()); $("pin").addEventListener("click", pin);
   $("comparison-mode").addEventListener("change", () => { if (state.pinned === null) state.pinned = state.frame; requestPaint(); });
