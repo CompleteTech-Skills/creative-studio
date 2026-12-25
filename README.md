@@ -163,6 +163,10 @@ python scripts/validate_atlas.py assets/pet/spritesheet.webp
 
 That check does not recreate generation provenance or prove current app integration. New runs use the review and packaging gates described in [the workflow](references/workflow.md).
 
+## Cloth patterns
+
+The additive [cloth pattern contracts](references/cloth-pattern-contracts.md) define records for flat sewing patterns, their seams and tacks, and cloth materials. `python scripts/cloth_pattern.py validate --file PATTERN.json` checks one. No panel is meshed, sewn or draped yet.
+
 ## Optional image analysis
 
 [Resumable decomposition analysis](references/decomposition-analysis.md) can run a local OpenCV human face/eye detector or validate externally supplied proposals. It preserves original pixels and pending review. The local detector produces coarse photographic regions, not complete semantic character segmentation; the existing offline manual route remains available.

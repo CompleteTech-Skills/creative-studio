@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "kind": "cloth-material-preset",
+  "id": "light-cotton",
+  "version": "1.0.0",
+  "conventions": {
+    "stretch": "strain-per-tension-per-width",
+    "shear": "shear-force-per-width-per-radian",
+    "bend": "moment-per-width-per-curvature",
+    "air_drag": "half-times-1.225-kg-per-m3-times-area-times-normal-speed-squared",
+    "collision": "from-the-middle-of-the-cloth-to-a-body-or-to-the-middle-of-another-layer"
+  },
+  "areal_density_g_per_m2": 120,
+  "warp_stretch_compliance_m_per_n": 0.0002,
+  "weft_stretch_compliance_m_per_n": 0.0005,
+  "shear_stiffness_n_per_m": 40,
+  "bend_stiffness_n_m": 1e-05,
+  "air_drag_coefficient": 1.2,
+  "collision_thickness_m": 0.001
+}
