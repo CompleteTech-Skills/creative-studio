@@ -30,7 +30,8 @@ size and hashes are retained. A probed embedded buffer is hashed at its
 declared byte length. Exact original file bytes are available under
 `source/`, including any original buffer padding. License evidence is available
 as `license.txt`. Preserve the exact version reference returned by the import
-to retrieve those bytes after reopening.
+to retrieve those bytes after reopening. To write an asset out again, see
+[export](exports.md).
 
 Khronos validates the captured original and the resulting self-contained GLB.
 The importer combines buffers and embeds URI-backed PNG or JPEG images, then

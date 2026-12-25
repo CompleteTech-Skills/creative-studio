@@ -254,7 +254,7 @@ class ImportPipeline:
         with _private_diagnostics('staged import'):
             temporary = tempfile.TemporaryDirectory(prefix='asset-gltf-import-')
             try:
-                manifest, paths = self._stage(source, Path(temporary.name), identity, version,
+                manifest, paths = self._stage(source, Path(temporary.name).resolve(), identity, version,
                                               metadata, license_bytes, float(unit_scale), fixture,
                                               blender_fixture=blender_fixture)
                 return self.library.register(manifest, paths)
