@@ -6,6 +6,7 @@ for discovery or serialization. Camera-local -Z views forward, +Y points up.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from copy import deepcopy
 from fractions import Fraction
 from functools import lru_cache
@@ -22,8 +23,10 @@ from rig_errors import decode_json, finite_json
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_BYTES = 8 * 1024 * 1024
+MAX_FILES = 4096
+MAX_TOTAL_BYTES = 256 * 1024 * 1024
 KINDS = ('camera', 'optics', 'transform', 'animation', 'constraint', 'target', 'path',
-         'rig', 'preset', 'binding', 'shot', 'transition', 'storyboard', 'evaluated', 'render', 'registry')
+         'rig', 'preset', 'binding', 'shot', 'transition', 'storyboard', 'evaluated', 'render', 'registry', 'catalog')
 ID = {'type': 'string', 'pattern': r'^[a-z][a-z0-9_-]{0,63}(?![\s\S])'}
 VERSION = {'type': 'string', 'pattern': r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?![\s\S])'}
 TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 4096}
@@ -152,6 +155,10 @@ def definitions():
         projection_matrix=ref('matrix'), projection=ref('projection'), depth_of_field=ref('dof'),
         render=render_ref, dependencies=arr(ref('reference'), maximum=1024)))
     d['registry'] = base('registry', dict(resources=arr(ref('reference'), 1, 4096), metadata=ref('metadata')))
+    # A reference ID may hold more characters than the ID of a camera document.
+    catalog_camera = {'allOf': [ref('reference'), {'properties': {'kind': {'const': 'camera3d-camera'}, 'id': ID}}]}
+    d['catalog'] = base('catalog', dict(cameras=arr(catalog_camera), enabled=arr(catalog_camera),
+        active=nullable(catalog_camera), metadata=ref('metadata')))
     return d
 
 
@@ -196,6 +203,22 @@ def portable_path(value):
                 or stem in {'CON','PRN','AUX','NUL','CONIN$','CONOUT$',*(f'COM{i}' for i in '123456789¹²³'),*(f'LPT{i}' for i in '123456789¹²³')}):
             raise ValueError('camera3d reference path has a nonportable component')
     return path
+
+
+def resource_key(value):
+    """The identity that a reference and its document share."""
+    return value['kind'], value['id'], value['version']
+
+
+def references(document):
+    """Every reference to a file, at any depth of a valid document."""
+    return [item for item in _walk(document)
+            if isinstance(item, dict) and set(item) == {'id','version','path','sha256','kind'}]
+
+
+def _alias(path):
+    """Equal for paths that name one file on some system."""
+    return unicodedata.normalize('NFC', path).casefold()
 
 
 def _walk(value):
@@ -291,6 +314,21 @@ def validate(value, kind=None):
             raise ValueError('camera3d cut has zero duration and no overlap')
         if value['type'] != 'cut' and (value['duration_frames'] == 0 or value['overlap'] != 'tail-head'):
             raise ValueError('camera3d transition requires positive overlap')
+    if kind == 'catalog':
+        for field, identity, problem in (
+                ('cameras', resource_key, 'the ID and version'), ('cameras', lambda r: _alias(r['path']), 'the path'),
+                ('enabled', resource_key, 'the ID and version')):
+            seen = {}
+            for index, reference in enumerate(value[field]):
+                first = seen.setdefault(identity(reference), index)
+                if first != index:
+                    raise ValueError(f'camera3d catalog {field}[{index}] repeats {problem} of {field}[{first}]')
+        cameras = {resource_key(reference): reference for reference in value['cameras']}
+        for index, reference in enumerate(value['enabled']):
+            if cameras.get(resource_key(reference)) != reference:
+                raise ValueError(f'camera3d catalog enabled[{index}] is not an exact copy of an entry in cameras')
+        if value['active'] is not None and value['active'] not in value['enabled']:
+            raise ValueError('camera3d catalog active camera is not an exact copy of an entry in enabled')
     if kind == 'evaluated':
         frame = Fraction(int(value['time']['frame'])) + Fraction(int(value['time']['subframe_ticks']), 1_000_000)
         if frame > value['duration_frames'] or (frame == value['duration_frames']) != value['terminal']:
@@ -329,30 +367,37 @@ def load_registry(root, registry):
     This is a read-only admission snapshot. Concurrent writers must publish their
     own immutable resources; it is not a filesystem locking or asset-store API.
     """
-    root = Path(root).resolve(strict=True)
     validate(registry, 'registry')
+    return load_files(root, registry['resources'])[0]
+
+
+def load_files(root, pointers, *, follow=False):
+    """Return the native documents and all references of a complete set of files.
+
+    Both are dictionaries by (kind, id, version). follow adds the files that native
+    documents name; without it, a file missing from pointers is an error.
+    """
+    root = Path(root).resolve(strict=True)
     resources, documents, external_shots, total = {}, {}, {}, 0
     aliases = set()
-    for pointer in registry['resources']:
-        key = (pointer['kind'],pointer['id'],pointer['version'])
-        alias = unicodedata.normalize('NFC',pointer['path']).casefold()
+    pending = deque(pointers)
+    while pending:
+        pointer = pending.popleft()
+        key = resource_key(pointer)
+        if follow and key in resources:
+            if resources[key] != pointer:
+                raise ValueError('camera3d references give two paths or hashes for one version of ' + pointer['id'])
+            continue
+        alias = _alias(pointer['path'])
         if key in resources or alias in aliases:
-            raise ValueError('camera3d registry duplicates resource or portable path')
+            raise ValueError('camera3d duplicates resource or portable path: ' + pointer['path'])
+        if len(resources) == MAX_FILES:
+            raise ValueError(f'camera3d references name more than {MAX_FILES} files')
         aliases.add(alias)
-        parts = portable_path(pointer['path']).parts
-        path = root
-        for part in parts:
-            path = path / part
-            if path.is_symlink():
-                raise ValueError('camera3d registry rejects symlink resources')
-        if not path.is_file() or not path.resolve().is_relative_to(root):
-            raise ValueError('camera3d registry resource missing or outside root')
-        payload = _read_payload(path)
+        payload = _read_resource(root, pointer)
         total += len(payload)
-        if total > 256*1024*1024:
-            raise ValueError('camera3d registry byte budget exceeded')
-        if hashlib.sha256(payload).hexdigest() != pointer['sha256']:
-            raise ValueError('camera3d registry resource hash mismatch')
+        if total > MAX_TOTAL_BYTES:
+            raise ValueError('camera3d resource byte budget exceeded')
         resources[key] = pointer
         if pointer['kind'] == 'hatch-production-shot':
             from production_contracts import validate_structure
@@ -362,18 +407,43 @@ def load_registry(root, registry):
                 raise ValueError('camera3d legacy reference ID differs from v1 shot')
             external_shots[key] = legacy
         if pointer['kind'].startswith('camera3d-'):
-            document = validate(decode_json(payload))
-            if (document['kind'],document['id'],document['version']) != key:
-                raise ValueError('camera3d resource identity differs from reference')
+            try:
+                document = validate(decode_json(payload))
+            except ValueError as exc:
+                raise ValueError(f"{exc} (in {pointer['path']})") from exc
+            if resource_key(document) != key:
+                raise ValueError('camera3d resource identity differs from reference: ' + pointer['path'])
             documents[key] = document
+            if follow:
+                pending.extend(references(document))
     for doc in documents.values():
-        for pointer in _walk(doc):
-            if isinstance(pointer,dict) and set(pointer) == {'id','version','path','sha256','kind'}:
-                key = (pointer['kind'],pointer['id'],pointer['version'])
-                if resources.get(key) != pointer:
-                    raise ValueError('camera3d registry has unresolved exact reference')
+        for pointer in references(doc):
+            if resources.get(resource_key(pointer)) != pointer:
+                raise ValueError('camera3d has unresolved exact reference: ' + pointer['path'])
     _validate_bindings(documents,external_shots)
-    return documents
+    return documents, resources
+
+
+def _read_resource(root, pointer):
+    """Read one referenced file inside root and check its hash."""
+    name = pointer['path']
+    try:
+        path = root
+        for part in portable_path(name).parts:
+            path = path / part
+            if path.is_symlink():
+                raise ValueError('camera3d rejects symlink resources: ' + name)
+        if not path.is_file() or not path.resolve().is_relative_to(root):
+            raise ValueError('camera3d resource missing or outside root: ' + name)
+        try:
+            payload = _read_payload(path)
+        except ValueError as exc:
+            raise ValueError(f'{exc}: {name}') from exc
+    except OSError as exc:
+        raise ValueError(f'camera3d cannot read resource {name}: {exc.strerror or type(exc).__name__}') from exc
+    if hashlib.sha256(payload).hexdigest() != pointer['sha256']:
+        raise ValueError('camera3d resource hash mismatch: ' + name)
+    return payload
 
 
 def _validate_bindings(documents,external_shots=None):
@@ -486,6 +556,12 @@ def main():
             documents = load_registry(args.validate.parent,value)
             report.update(validation='registry-byte-closure',references_verified=True,
                           native_camera_documents=len(documents),external_semantics='owner-required')
+        if value['kind'] == 'camera3d-catalog':
+            from camera3d_catalog import load_catalog
+            loaded = load_catalog(args.validate.parent, value)
+            report.update(validation='catalog-file-closure',references_verified=True,
+                          files_checked=loaded['files_checked'],files_hashed_only=loaded['files_hashed_only'],
+                          native_camera_documents=len(loaded['documents']),external_semantics='owner-required')
         print(json.dumps(report))
     for name, schema in schemas().items():
         path = ROOT/'profiles'/name
