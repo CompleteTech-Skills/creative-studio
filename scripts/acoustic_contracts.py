@@ -1,0 +1,370 @@
+"""Acoustic material, room and room impulse response v1 contracts; importing them loads only the standard library.
+
+Validation checks shape, bounds and internal consistency. It traces no ray and makes no sound.
+Silent video has no part in these records and stays without audio.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from functools import lru_cache
+import math
+
+from camera3d_contracts import ID, PATH, SHA, VERSION as SEMVER, arr, enum, integer, nullable, obj, portable_path
+from rig_errors import RigError, finite_json, portable_name, require
+
+VERSION = '1.0.0'
+STAGE = 'acoustic'
+TABLE, ROOM, IMPULSE = KINDS = ('acoustic-material-table', 'acoustic-room-spec', 'room-impulse-spec')
+# The record that a record of each kind refers to, by field name.
+LINKS = {ROOM: ('material_table', TABLE), IMPULSE: ('room', ROOM)}
+BANDS_HZ = (125, 250, 500, 1000, 2000, 4000)
+# Named by coordinate, because left and right depend on who looks. y_min is the floor.
+SURFACES = ('x_min', 'x_max', 'y_min', 'y_max', 'z_min', 'z_max')
+GEOMETRIES = SHOEBOX, ENCLOSURE = ('shoebox', 'scene3d_enclosure')
+SPEED_OF_SOUND_M_S = 343.0
+HEAD_RADIUS_M = .0875
+# The usual rates that hold the whole 4000 Hz band, which ends at 5657 Hz.
+SAMPLE_RATES = (16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000)
+SAMPLE_FORMATS = ('int16', 'float32')
+# The channels of each output, in file order.
+OUTPUT_MODES = {'pressure_mono': ('pressure',), 'stereo_vbap': ('left', 'right'), 'binaural_hrtf': ('left', 'right'),
+                'ambisonics_foa': ('W', 'Y', 'Z', 'X')}
+LIMITS = dict(materials=256, side_m=200, reflection_order=5, ray_count=50_000, duration_s=60, rt60_s=1000,
+              enclosure_nodes=256, extensions=32, record_bytes=1024 ** 2, file_bytes=512 * 1024 ** 2,
+              total_bytes=1024 ** 3)
+SMALLEST_SIDE_M = .1
+# A source on a wall is its own mirror image, and at the listener its pressure would be infinite.
+CLEARANCE_M = .01
+UNIT_TOLERANCE = 1e-6
+# A stated reverberation time may be rounded to a millisecond or to three digits.
+RT60_TOLERANCE = .01
+RT60_TOLERANCE_S = .001
+# Every record repeats its block, so a reader never has to guess a unit, an axis or a reference.
+CONVENTIONS = {
+    TABLE: dict(bands_hz=list(BANDS_HZ), absorption='share-of-arriving-energy-that-does-not-return',
+                scattering='share-of-returning-energy-that-leaves-the-mirror-direction',
+                incidence='average-over-all-directions'),
+    ROOM: dict(unit='meter', axes='right-handed-y-up-z-forward', surfaces='named-by-coordinate-y_min-is-the-floor',
+               source='radiates-equally-in-all-directions', listener_right='forward-cross-up',
+               speed_of_sound_m_s=SPEED_OF_SOUND_M_S),
+    IMPULSE: dict(bands_hz=list(BANDS_HZ), time_zero='sample-0-is-the-moment-of-emission',
+                  pressure='1-is-the-pressure-1-meter-from-the-source-in-the-open',
+                  ambisonics='first-order-ACN-SN3D', ambisonic_axes='X-forward-Y-left-Z-up-of-the-listener',
+                  direction='toward-the-place-the-sound-comes-from')}
+_SMOOTH = (.02, .02, .03, .03, .04, .05)
+# Absorption and scattering in the order of BANDS_HZ, then where the absorption comes from.
+_STANDARD = dict(
+    concrete=((.01, .01, .015, .02, .02, .02), _SMOOTH, 'Concrete or tile floor, common handbook values.'),
+    hardwood=((.04, .04, .07, .06, .06, .07), _SMOOTH, 'Parquet glued to concrete, common handbook values.'),
+    glass=((.18, .06, .04, .03, .02, .02), _SMOOTH, 'Large pane of 6 mm plate glass, common handbook values.'),
+    carpet=((.02, .06, .14, .37, .60, .65), (.02, .05, .10, .10, .15, .20),
+            'Heavy carpet on concrete, common handbook values.'),
+    acoustic_foam=((.11, .30, .91, 1, .99, 1), (.05, .05, .10, .20, .40, .60),
+                   'Wedge foam of 51 mm, published ASTM C423 test. The test gave 1.05 at 1000 Hz, stored as 1.'),
+    heavy_drapery=((.14, .35, .55, .72, .70, .65), (.05, .10, .20, .30, .40, .50),
+                   'Velour of 610 g per square meter, draped to half its area, common handbook values.'),
+    plaster=((.013, .015, .02, .03, .04, .05), _SMOOTH, 'Smooth plaster on tile or brick, common handbook values.'))
+
+
+@lru_cache(maxsize=1)
+def _definitions():
+    file = obj(dict(path=PATH, sha256=SHA, bytes=integer(1, LIMITS['file_bytes'])))
+
+    def described(schema, meaning):
+        return dict(schema, description=meaning)
+
+    def number(low, high, meaning):
+        return dict(type='number', minimum=low, maximum=high, description=meaning)
+
+    def vector(low, high, meaning):
+        return described(arr(dict(type='number', minimum=low, maximum=high), 3, 3), meaning)
+
+    def bands(high, meaning):
+        size = len(BANDS_HZ)
+        return described(arr(dict(type='number', minimum=0, maximum=high), size, size),
+                         meaning + ' One number for each of bands_hz.')
+
+    def link(meaning):
+        return described(obj(dict(path=PATH, sha256=SHA, bytes=integer(1, LIMITS['record_bytes']))), meaning)
+
+    def document(kind, fields):
+        fields = dict(schema_version={'type': 'integer', 'const': 1}, kind={'const': kind}, id=ID, version=SEMVER,
+                      conventions={'const': CONVENTIONS[kind]}, **fields)
+        # The Model3D extension list: later work can attach payloads without a new version.
+        extensions = arr(obj(dict(namespace=ID, payload=file)), 0, LIMITS['extensions'])
+        return obj(dict(fields, extensions=extensions), fields)
+
+    position = vector(-1e6, 1e6, 'x, y and z in the coordinates of the room.')
+    material = obj(dict(
+        id=ID, absorption=bands(1, 'Share of the arriving energy that does not come back into the room.'),
+        scattering=bands(1, 'Share of the energy that does come back that leaves the mirror direction.'),
+        source=dict(type='string', minLength=1, maxLength=512,
+                    description='Where the numbers come from, for a person to read.')))
+    geometry = obj(dict(
+        type=described(enum(*GEOMETRIES), 'shoebox is entered by hand. scene3d_enclosure is the bounding box of '
+                       'parts of a Scene3D scene.'),
+        min_corner_m=vector(-1e6, 1e6, 'Corner with the smallest x, y and z.'),
+        size_m=vector(SMALLEST_SIDE_M, LIMITS['side_m'], 'Inner width along x, height along y and depth along z.'),
+        scene=described(nullable(obj(dict(file=file, node_ids=arr(ID, 1, LIMITS['enclosure_nodes'])))),
+                        'The scene and the nodes that enclose the room. Null for a shoebox.')))
+    air = obj(dict(
+        temperature_c=number(-20, 50, 'Degrees Celsius. The speed of sound does not follow it.'),
+        relative_humidity_percent=number(10, 100, 'Relative humidity.'),
+        pressure_kpa=number(50, 120, 'Air pressure. 101.325 at sea level.')))
+    return {
+        TABLE: document(TABLE, dict(materials=arr(material, 1, LIMITS['materials']))),
+        ROOM: document(ROOM, dict(
+            geometry=geometry, material_table=link('The acoustic-material-table that has the materials.'),
+            surfaces=described(obj({name: ID for name in SURFACES}), 'The material of each side of the box.'),
+            air=described(nullable(air), 'Loss in the air by ISO 9613-1. Null for no loss.'),
+            source=obj(dict(position_m=position)),
+            listener=obj(dict(
+                position_m=position, forward=vector(-1, 1, 'Where the listener faces. A vector of length 1.'),
+                up=vector(-1, 1, 'Top of the head, at a right angle to forward. A vector of length 1.'))),
+            reflection_order=described(integer(1, LIMITS['reflection_order']),
+                                       'Most mirror reflections of one path from the image sources.'),
+            ray_count=described(integer(0, LIMITS['ray_count']), 'Random rays for the late tail. 0 for no tail.'),
+            seed=described(integer(0, 2 ** 32 - 1), 'The only source of randomness.'))),
+        IMPULSE: document(IMPULSE, dict(
+            room=link('The acoustic-room-spec that this response belongs to.'),
+            sample_rate=dict(type='integer', enum=list(SAMPLE_RATES)),
+            duration_s=number(.001, LIMITS['duration_s'], 'Length of the response, from the moment of emission.'),
+            output_mode=enum(*OUTPUT_MODES),
+            channels=described(arr(enum(*dict.fromkeys(sum(OUTPUT_MODES.values(), ()))), 1, 4),
+                               'The channels of output_mode, in file order.'),
+            sample_format=enum(*SAMPLE_FORMATS),
+            peak_dbfs=described(nullable(dict(type='number', minimum=-60, maximum=0)),
+                                'Level of the largest sample of all channels. Null keeps the true pressure.'),
+            predicted_rt60=obj(dict(
+                sabine_s=bands(LIMITS['rt60_s'], 'Reverberation time after Sabine, in seconds.'),
+                eyring_s=bands(LIMITS['rt60_s'], 'Reverberation time after Eyring, in seconds.'))),
+            wav_ref=described(nullable(file), 'The finished response. Null before it is made.'),
+            applied_gain_db=described(nullable(dict(type='number', minimum=-200, maximum=200)),
+                                      'What was added to the true pressure for wav_ref. Null without one.')))}
+
+
+def schemas():
+    """Fresh Draft 2020-12 schemas; callers cannot mutate the canonical definitions."""
+    return {kind + '.schema.json': {
+        '$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': f'Hatch {kind} v1',
+        'description': 'Structural validation only; runtime checks positions, directions, names, times and files.',
+        **deepcopy(document)} for kind, document in _definitions().items()}
+
+
+def standard_materials():
+    """Return a fresh acoustic-material-table with the seven standard surfaces."""
+    return dict(schema_version=1, kind=TABLE, id='standard-materials', version='1.0.0',
+                conventions=deepcopy(CONVENTIONS[TABLE]),
+                materials=[dict(id=name, absorption=list(absorption), scattering=list(scattering),
+                                source=source + ' Scattering is an estimate.')
+                           for name, (absorption, scattering, source) in _STANDARD.items()])
+
+
+def file_references(value):
+    """Return (location, record) for each file a structurally valid document declares."""
+    files = [('/' + name, value.get(name)) for name in ('material_table', 'room', 'wav_ref')]
+    if value['kind'] == ROOM and value['geometry']['scene'] is not None:
+        files.append(('/geometry/scene/file', value['geometry']['scene']['file']))
+    files += [(f'/extensions/{index}/payload', item['payload'])
+              for index, item in enumerate(value.get('extensions', []))]
+    return [(where, item) for where, item in files if item is not None]
+
+
+def sample_count(duration_s, sample_rate):
+    """Return the whole number of samples nearest to a length; a half rounds up."""
+    return math.floor(duration_s * sample_rate + .5)
+
+
+def air_attenuation_db_per_m(air):
+    """Return the loss in air for each band after ISO 9613-1, at the nominal center frequency."""
+    if air is None:
+        return [0.] * len(BANDS_HZ)
+    kelvin = air['temperature_c'] + 273.15
+    warmth, pressure = kelvin / 293.15, air['pressure_kpa'] / 101.325
+    # Molar concentration of water vapor in percent; 273.16 K is the triple point.
+    water = air['relative_humidity_percent'] * 10 ** (4.6151 - 6.8346 * (273.16 / kelvin) ** 1.261) / pressure
+    oxygen_hz = pressure * (24 + 4.04e4 * water * (.02 + water) / (.391 + water))
+    nitrogen_hz = pressure * warmth ** -.5 * (9 + 280 * water * math.exp(-4.170 * (warmth ** (-1 / 3) - 1)))
+    return [8.686 * hz ** 2 * (1.84e-11 / pressure * warmth ** .5 + warmth ** -2.5 * (
+        .01275 * math.exp(-2239.1 / kelvin) / (oxygen_hz + hz ** 2 / oxygen_hz)
+        + .1068 * math.exp(-3352 / kelvin) / (nitrogen_hz + hz ** 2 / nitrogen_hz))) for hz in BANDS_HZ]
+
+
+def predicted_rt60(room, table):
+    """Return sabine_s and eyring_s for a valid room and its table: the time to fall by 60 dB in each band.
+
+    Both assume that sound fills the room evenly. A band without any loss gives infinity.
+    """
+    materials = {item['id']: item['absorption'] for item in table['materials']}
+    width, height, depth = room['geometry']['size_m']
+    areas = dict(x=height * depth, y=width * depth, z=width * height)
+    total = 2 * math.fsum(areas.values())
+    # Sound meets a wall c * total / (4 * volume) times a second, and 60 dB are 6 * ln(10) in energy.
+    scale = 24 * math.log(10) / SPEED_OF_SOUND_M_S * width * height * depth
+
+    def seconds(area):
+        return scale / area if area > 0 else math.inf
+
+    result = dict(sabine_s=[], eyring_s=[])
+    for band, loss_db in enumerate(air_attenuation_db_per_m(room['air'])):
+        absorbed = math.fsum(areas[name[0]] * materials[room['surfaces'][name]][band] for name in SURFACES)
+        mean = absorbed / total
+        air_area = 4 * width * height * depth * loss_db * math.log(10) / 10
+        result['sabine_s'].append(seconds(absorbed + air_area))
+        result['eyring_s'].append(seconds(-total * math.log1p(-mean) + air_area) if mean < 1 else 0.)
+    return result
+
+
+def _check(condition, code, message, where, **details):
+    require(condition, 'ACOUSTIC_' + code, message, asset=where, stage=STAGE, **details)
+
+
+def _unique(items, message, where):
+    seen = set()
+    for index, item in enumerate(items):
+        _check(item not in seen, 'DUPLICATE', message, where.format(index))
+        seen.add(item)
+
+
+def _dot(left, right):
+    return math.fsum(a * b for a, b in zip(left, right))
+
+
+def _table(value):
+    _unique([item['id'] for item in value['materials']], 'Two materials have the same id.', '/materials/{}/id')
+
+
+def _room(value):
+    geometry = value['geometry']
+    _check((geometry['type'] == ENCLOSURE) == (geometry['scene'] is not None), 'GEOMETRY',
+           'A scene3d_enclosure needs its scene; a shoebox has none, so it must be null.', '/geometry/scene')
+    if geometry['scene'] is not None:
+        _unique(geometry['scene']['node_ids'], 'A node encloses the room only once.', '/geometry/scene/node_ids/{}')
+    for name in ('source', 'listener'):
+        place = f'/{name}/position_m'
+        for axis, (start, size, here) in enumerate(zip(geometry['min_corner_m'], geometry['size_m'],
+                                                      value[name]['position_m'])):
+            # The tiny slack forgives the rounding of start + size.
+            _check(CLEARANCE_M - 1e-9 <= here - start <= size - CLEARANCE_M + 1e-9, 'OUTSIDE',
+                   'This position is outside the room or too close to a wall.', f'{place}/{axis}',
+                   expected=dict(minimum=start + CLEARANCE_M, maximum=start + size - CLEARANCE_M), observed=here)
+    distance = math.dist(value['source']['position_m'], value['listener']['position_m'])
+    _check(distance >= CLEARANCE_M - 1e-9, 'POSITION', 'The source is too close to the listener.',
+           '/source/position_m', expected=dict(minimum_distance_m=CLEARANCE_M), observed=distance)
+    forward, up = value['listener']['forward'], value['listener']['up']
+    for name, vector in (('forward', forward), ('up', up)):
+        _check(abs(_dot(vector, vector) - 1) <= UNIT_TOLERANCE, 'DIRECTION', 'A direction must have length 1.',
+               '/listener/' + name, expected=1, observed=math.sqrt(_dot(vector, vector)))
+    _check(abs(_dot(forward, up)) <= UNIT_TOLERANCE, 'DIRECTION', 'up must be at a right angle to forward.',
+           '/listener/up')
+
+
+def _impulse(value):
+    _check(value['channels'] == list(OUTPUT_MODES[value['output_mode']]), 'CHANNELS',
+           'These are not the channels of output_mode, or not in file order.', '/channels',
+           expected=list(OUTPUT_MODES[value['output_mode']]))
+    times = value['predicted_rt60']
+    for band, (sabine, eyring) in enumerate(zip(times['sabine_s'], times['eyring_s'])):
+        _check(eyring <= sabine, 'RT60', 'The time after Eyring never exceeds the one after Sabine.',
+               f'/predicted_rt60/eyring_s/{band}', expected=dict(maximum=sabine), observed=eyring)
+    _check(value['sample_format'] != 'int16' or value['peak_dbfs'] is not None, 'LEVEL',
+           'int16 cannot hold a pressure above 1, so it needs peak_dbfs.', '/peak_dbfs')
+    gain = value['applied_gain_db']
+    _check((gain is None) == (value['wav_ref'] is None), 'LEVEL',
+           'applied_gain_db belongs to a finished file: both are null or none is.', '/applied_gain_db')
+    _check(gain is None or value['peak_dbfs'] is not None or gain == 0, 'LEVEL',
+           'Without peak_dbfs the file keeps the true pressure, so the gain is 0.', '/applied_gain_db', expected=0,
+           observed=gain)
+
+
+_SEMANTICS = {TABLE: _table, ROOM: _room, IMPULSE: _impulse}
+
+
+def check_room(room, table):
+    """Check a valid room against the valid table it names; return predicted_rt60."""
+    known = {item['id'] for item in table['materials']}
+    for name in SURFACES:
+        _check(room['surfaces'][name] in known, 'MATERIAL', 'The material table has no material with this id.',
+               '/surfaces/' + name)
+    result = predicted_rt60(room, table)
+    for band, seconds in enumerate(result['sabine_s']):
+        _check(seconds <= LIMITS['rt60_s'], 'RT60', 'Almost nothing in this room absorbs sound in one of the bands, '
+               'so it would never fall silent.', '/surfaces', expected=dict(maximum_rt60_s=LIMITS['rt60_s']),
+               observed=dict(band_hz=BANDS_HZ[band]))
+    return result
+
+
+def check_impulse(impulse, room, table):
+    """Check a valid room impulse response record against its valid room and table."""
+    for name, times in check_room(room, table).items():
+        for band, (stated, found) in enumerate(zip(impulse['predicted_rt60'][name], times)):
+            _check(abs(stated - found) <= max(RT60_TOLERANCE * found, RT60_TOLERANCE_S), 'RT60',
+                   'This is not the time that follows from the room.', f'/predicted_rt60/{name}/{band}',
+                   expected=found, observed=stated)
+    delay = math.dist(room['source']['position_m'], room['listener']['position_m']) / SPEED_OF_SOUND_M_S
+    rate = impulse['sample_rate']
+    _check(sample_count(delay, rate) < sample_count(impulse['duration_s'], rate), 'DURATION',
+           'The response ends before the first sound reaches the listener.', '/duration_s',
+           expected=dict(above=delay), observed=impulse['duration_s'])
+
+
+def _schema_check(value, kind):
+    try:
+        from jsonschema import Draft202012Validator, validators
+    except ImportError as exc:
+        raise RigError('ACOUSTIC_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
+                       stage=STAGE) from exc
+    # JSON Schema calls 48000.0 an integer, but a consumer cannot count with it. Decimals do not mix with floats.
+    strict = Draft202012Validator.TYPE_CHECKER.redefine_many(dict(
+        integer=lambda checker, item: type(item) is int,
+        number=lambda checker, item: isinstance(item, (int, float)) and not isinstance(item, bool)))
+    validator = validators.extend(Draft202012Validator, type_checker=strict)(schemas()[kind + '.schema.json'])
+    try:
+        error = next(validator.iter_errors(value), None)
+    except ValueError as exc:
+        # Python refuses to print an integer of more than 4300 digits in the library's message.
+        raise RigError('ACOUSTIC_SCHEMA', 'A number is far outside its allowed range.', stage=STAGE) from exc
+    if error is None:
+        return
+    while error.validator == 'anyOf':  # Only nullable fields use it, and the value is not null.
+        error = next(item for item in error.context if item.schema_path[0] == 0)
+    # Library messages repeat the rejected value or field name, which may be a local path.
+    # Every name used here comes from the schema.
+    message, expected = 'This value is not valid here.', {error.validator: error.validator_value}
+    if error.validator == 'required':
+        message = 'This object lacks a required field.'
+        expected = dict(required=[name for name in error.validator_value if name not in error.instance])
+    elif error.validator == 'additionalProperties':
+        message, expected = 'This object has an unknown field.', dict(properties=list(error.schema['properties']))
+    elif error.validator == 'pattern':
+        expected = None  # A long expression would not help.
+    raise RigError('ACOUSTIC_SCHEMA', message, stage=STAGE,
+                   asset='/' + '/'.join(map(str, error.absolute_path)), expected=expected)
+
+
+def _files(value):
+    files = {}
+    for where, item in file_references(value):
+        try:
+            portable_path(item['path'])
+            portable_name(item['path'])  # Also refuses names that are not valid UTF-8.
+        except ValueError:
+            raise RigError('ACOUSTIC_PATH', 'Use a relative path that is portable to every system.', stage=STAGE,
+                           asset=where) from None
+        first = files.setdefault(item['path'].casefold(), item)
+        _check(first == item, 'PATH', 'Two records disagree about one file, or their paths differ only in case.', where)
+    total = sum(item['bytes'] for item in files.values())
+    _check(total <= LIMITS['total_bytes'], 'LIMIT', 'The declared files are too large together.', '/',
+           expected=LIMITS['total_bytes'], observed=total)
+
+
+def validate_contract(value):
+    """Validate strict shape and internal consistency; never read a file, trace a ray or make sound."""
+    finite_json(value)
+    kind = value.get('kind') if isinstance(value, dict) else None
+    require(kind in KINDS, 'ACOUSTIC_KIND', 'Expected one of the three acoustic record kinds.', stage=STAGE,
+            expected=list(KINDS))
+    _schema_check(value, kind)
+    _SEMANTICS[kind](value)
+    _files(value)
+    return value

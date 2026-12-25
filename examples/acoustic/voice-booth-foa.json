@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "kind": "room-impulse-spec",
+  "id": "voice-booth-foa",
+  "version": "1.0.0",
+  "conventions": {
+    "bands_hz": [125, 250, 500, 1000, 2000, 4000],
+    "time_zero": "sample-0-is-the-moment-of-emission",
+    "pressure": "1-is-the-pressure-1-meter-from-the-source-in-the-open",
+    "ambisonics": "first-order-ACN-SN3D",
+    "ambisonic_axes": "X-forward-Y-left-Z-up-of-the-listener",
+    "direction": "toward-the-place-the-sound-comes-from"
+  },
+  "room": {
+    "path": "voice-booth.json",
+    "sha256": "b7d075567061a4a38c46c6b32f3dbc604cddac5afc76e1bcd3644cc92cd84024",
+    "bytes": 1164
+  },
+  "sample_rate": 48000,
+  "duration_s": 1,
+  "output_mode": "ambisonics_foa",
+  "channels": ["W", "Y", "Z", "X"],
+  "sample_format": "float32",
+  "peak_dbfs": -1,
+  "predicted_rt60": {
+    "sabine_s": [0.9651, 0.4828, 0.1963, 0.1582, 0.1458, 0.1411],
+    "eyring_s": [0.9237, 0.4409, 0.1519, 0.1127, 0.1, 0.0964]
+  },
+  "wav_ref": null,
+  "applied_gain_db": null
+}
