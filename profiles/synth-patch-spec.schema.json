@@ -1,0 +1,423 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch synth-patch-spec v1",
+  "description": "Structural validation only; runtime checks order, overlaps, bars, keys, engines and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "synth-patch-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "pitch": "equal-temperament-with-a4-at-pitch-69",
+        "velocity": "amplitude-is-(velocity/127)^(2*sensitivity)",
+        "envelope": "straight-attack-then-60-dB-falls-that-end-on-time",
+        "voice_level": "at-most-1-before-the-filter"
+      }
+    },
+    "engine": {
+      "enum": [
+        "additive",
+        "two_op_fm",
+        "subtractive_svf",
+        "karplus_strong",
+        "drum_kit"
+      ],
+      "description": "The field of the same name holds its settings; the other four are null."
+    },
+    "max_voices": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32,
+      "description": "Notes that one part can sound at once, releases included."
+    },
+    "velocity_sensitivity": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "0 plays every note at full level, 1 as sound banks for MIDI do."
+    },
+    "a4_hz": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 380,
+          "maximum": 480
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Frequency of pitch 69, usually 440. Null for a drum kit."
+    },
+    "envelope": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "attack_s": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 4,
+              "description": "From silence to full level. In seconds."
+            },
+            "decay_s": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 20,
+              "description": "From full level to the sustain level. In seconds."
+            },
+            "sustain_level": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Share of full level, as amplitude, that is held until the note ends."
+            },
+            "release_s": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 10,
+              "description": "From the end of the note to silence. In seconds."
+            }
+          },
+          "required": [
+            "attack_s",
+            "decay_s",
+            "sustain_level",
+            "release_s"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Level of a note over time. Null for a drum kit."
+    },
+    "filter": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "cutoff_hz": {
+              "type": "number",
+              "minimum": 20,
+              "maximum": 20000,
+              "description": "In hertz, the same for every note."
+            },
+            "resonance_q": {
+              "type": "number",
+              "minimum": 0.5,
+              "maximum": 20,
+              "description": "Gain at the cutoff. 0.7071 gives no peak."
+            }
+          },
+          "required": [
+            "cutoff_hz",
+            "resonance_q"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Low-pass filter of subtractive_svf. Null for every other engine."
+    },
+    "additive": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "partials": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "ratio": {
+                    "type": "number",
+                    "minimum": 0.125,
+                    "maximum": 64,
+                    "description": "Times the frequency of the note."
+                  },
+                  "level": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1,
+                    "description": "Amplitude next to the other partials."
+                  }
+                },
+                "required": [
+                  "ratio",
+                  "level"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 64
+            }
+          },
+          "required": [
+            "partials"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "two_op_fm": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "modulator_ratio": {
+              "type": "number",
+              "minimum": 0.125,
+              "maximum": 32,
+              "description": "Times the frequency of the note."
+            },
+            "modulation_index": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 20,
+              "description": "Largest shift of the phase, in radians."
+            }
+          },
+          "required": [
+            "modulator_ratio",
+            "modulation_index"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "subtractive_svf": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "waveform": {
+              "enum": [
+                "saw",
+                "square"
+              ]
+            }
+          },
+          "required": [
+            "waveform"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "karplus_strong": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ring_s": {
+              "type": "number",
+              "minimum": 0.05,
+              "maximum": 60,
+              "description": "Longest time in which the fundamental of a held string falls by 60 dB. In seconds."
+            },
+            "brightness": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "1 keeps overtones as long as the fundamental, 0 is the classic string."
+            }
+          },
+          "required": [
+            "ring_s",
+            "brightness"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "drum_kit": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "drums": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "pitch": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 127,
+                    "description": "Middle C is 60, and each step is a semitone."
+                  },
+                  "sound": {
+                    "enum": [
+                      "kick",
+                      "snare",
+                      "hihat"
+                    ]
+                  },
+                  "tone": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "start_hz": {
+                            "type": "number",
+                            "minimum": 20,
+                            "maximum": 20000,
+                            "description": "In hertz."
+                          },
+                          "end_hz": {
+                            "type": "number",
+                            "minimum": 20,
+                            "maximum": 20000,
+                            "description": "In hertz."
+                          },
+                          "sweep_s": {
+                            "type": "number",
+                            "minimum": 0.001,
+                            "maximum": 10,
+                            "description": "From start_hz to end_hz. In seconds."
+                          }
+                        },
+                        "required": [
+                          "start_hz",
+                          "end_hz",
+                          "sweep_s"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The falling tone of a kick or a snare. Null for a hihat, which is noise."
+                  },
+                  "decay_s": {
+                    "type": "number",
+                    "minimum": 0.01,
+                    "maximum": 10,
+                    "description": "From the hit to silence, however long the note is. In seconds."
+                  },
+                  "gain_db": {
+                    "type": "number",
+                    "minimum": -60,
+                    "maximum": 0,
+                    "description": "Level of this sound within the kit."
+                  }
+                },
+                "required": [
+                  "pitch",
+                  "sound",
+                  "tone",
+                  "decay_s",
+                  "gain_db"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 128
+            }
+          },
+          "required": [
+            "drums"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 536870912
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "engine",
+    "max_voices",
+    "velocity_sensitivity",
+    "a4_hz",
+    "envelope",
+    "filter",
+    "additive",
+    "two_op_fm",
+    "subtractive_svf",
+    "karplus_strong",
+    "drum_kit"
+  ]
+}

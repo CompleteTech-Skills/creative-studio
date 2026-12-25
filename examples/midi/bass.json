@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "kind": "synth-patch-spec",
+  "id": "bass",
+  "version": "1.0.0",
+  "conventions": {
+    "pitch": "equal-temperament-with-a4-at-pitch-69",
+    "velocity": "amplitude-is-(velocity/127)^(2*sensitivity)",
+    "envelope": "straight-attack-then-60-dB-falls-that-end-on-time",
+    "voice_level": "at-most-1-before-the-filter"
+  },
+  "engine": "subtractive_svf",
+  "max_voices": 1,
+  "velocity_sensitivity": 1,
+  "a4_hz": 440,
+  "envelope": {"attack_s": 0.004, "decay_s": 0.25, "sustain_level": 0.6, "release_s": 0.08},
+  "filter": {"cutoff_hz": 700, "resonance_q": 1.5},
+  "additive": null,
+  "two_op_fm": null,
+  "subtractive_svf": {"waveform": "saw"},
+  "karplus_strong": null,
+  "drum_kit": null
+}
