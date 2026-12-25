@@ -79,6 +79,26 @@ class RigInterchangeTests(unittest.TestCase):
         self.assertEqual(report['asset_sha256'], sha256(path))
         gltf=GLTF2().load(str(path));self.assertGreater(len(gltf.skins[0].joints),0);self.assertGreater(len(gltf.animations[0].channels),0)
 
+    def test_rig_viewer_frees_every_comparison_model(self):
+        """Needs Node.js, which this gate installs. A missing one is a failure, not a skip."""
+        from rig_viewer import create_review_ui
+        image = io.BytesIO();Image.new('RGB', (2, 2), (200, 90, 40)).save(image, format='PNG')
+        geometry = self.rig.geometry
+        geometry.images = [TextureImage('fixture.png', 'image/png', image.getvalue())];geometry.textures = [dict(source=0)]
+        geometry.meshes[0].attributes['TEXCOORD_0'] = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], float)
+        geometry.materials[0].update(pbrMetallicRoughness={'baseColorTexture': {'index': 0}}, normalTexture={'index': 0})
+        model, bundle = Path(self.temp.name)/'comparison.glb', Path(self.temp.name)/'viewer'
+        export_gltf(self.rig, model);create_review_ui(self.rig, bundle)
+        # The page finds three.js through its import map. Node.js looks for a package.
+        package = bundle/'node_modules/three';package.mkdir(parents=True)
+        (package/'package.json').write_text('{"name": "three", "type": "module", "main": "index.js"}')
+        (package/'index.js').write_text("export * from '../../vendor/build/three.module.min.js';\n")
+        (bundle/'package.json').write_text('{"type": "module"}')
+        script = Path(__file__).with_name('rig_viewer_comparison.mjs')
+        run = subprocess.run(['node', str(script), str(bundle), str(model)], capture_output=True, text=True, encoding='utf-8', timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr[-4000:])
+        self.assertEqual(json.loads(run.stdout)['tests'], 7)
+
 
     def eight_influence_rig(self):
         geometry, skeleton = pruning_fixture()
