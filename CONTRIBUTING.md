@@ -100,6 +100,22 @@ and authoritative issue link in history. Native relationships remain the source
 of truth; do not build a disconnected second roadmap or assign every large
 feature the highest priority.
 
+## Scanner exceptions
+
+Fix a scanner finding in the source first. If the flagged text must stay, record
+an exception, one value at a time:
+
+- `.gitleaksignore` holds Gitleaks false positives in files that do not change.
+  Never list a real credential; remove and revoke it instead.
+- `pii-waivers.yaml` holds personal-data exceptions for SkillEvaluator, such as
+  the addresses in the Flite copyright notice. Each entry names the person who
+  reviewed it, or `pending-review`, and expires within a year. The scanner reads
+  the file only when it is passed:
+
+```bash
+skillevaluator validate . --profile default --tiers 1 -c --pii-waivers pii-waivers.yaml
+```
+
 ## Security and release governance
 
 Do not post secrets or sensitive exploit details in public issues. Use the
