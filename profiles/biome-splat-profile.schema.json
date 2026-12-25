@@ -1,0 +1,332 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch biome-splat-profile v1",
+  "description": "Structural validation only; runtime also checks values against each other.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "biome-splat-profile"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "moisture_source": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "water_reach_m": {
+          "type": "number",
+          "minimum": 1e-06,
+          "maximum": 1000000.0,
+          "description": "Distance from the nearest stream or lake at which its moisture has fallen to 0."
+        },
+        "wetness_index": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "dry": {
+              "type": "number",
+              "minimum": -100,
+              "maximum": 100,
+              "description": "Topographic wetness index that counts as moisture 0."
+            },
+            "wet": {
+              "type": "number",
+              "minimum": -100,
+              "maximum": 100,
+              "description": "Topographic wetness index that counts as moisture 1."
+            }
+          },
+          "required": [
+            "dry",
+            "wet"
+          ],
+          "description": "Null when only the distance to water counts."
+        }
+      },
+      "required": [
+        "water_reach_m",
+        "wetness_index"
+      ],
+      "description": "How moisture follows from the streams and lakes. Null when no rule uses moisture."
+    },
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "elevation_m": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "minimum": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": -10000,
+                "maximum": 10000,
+                "description": "Start of the full effect. Null when there is no lower end."
+              },
+              "maximum": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": -10000,
+                "maximum": 10000,
+                "description": "End of the full effect. Null when there is no upper end."
+              },
+              "falloff": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 20000,
+                "description": "Distance outside each end over which the effect fades to nothing."
+              }
+            },
+            "required": [
+              "minimum",
+              "maximum",
+              "falloff"
+            ],
+            "description": "Height of the ground. Null when it does not matter."
+          },
+          "slope_deg": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "minimum": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 90,
+                "description": "Start of the full effect. Null when there is no lower end."
+              },
+              "maximum": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 90,
+                "description": "End of the full effect. Null when there is no upper end."
+              },
+              "falloff": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 90,
+                "description": "Distance outside each end over which the effect fades to nothing."
+              }
+            },
+            "required": [
+              "minimum",
+              "maximum",
+              "falloff"
+            ],
+            "description": "Slope of the ground, from 0 for level to 90 for vertical. Null when it does not matter."
+          },
+          "aspect": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "center_deg": {
+                "type": "number",
+                "minimum": 0,
+                "exclusiveMaximum": 360,
+                "description": "Compass direction: 0 north (-Z), 90 east (+X), 180 south, 270 west."
+              },
+              "half_width_deg": {
+                "type": "number",
+                "minimum": 0,
+                "exclusiveMaximum": 180,
+                "description": "The effect is full up to this far to either side of the center."
+              },
+              "falloff_deg": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 180,
+                "description": "Angle beyond that over which the effect fades to nothing."
+              }
+            },
+            "required": [
+              "center_deg",
+              "half_width_deg",
+              "falloff_deg"
+            ],
+            "description": "Direction that the slope faces, which is downhill. Null when it does not matter."
+          },
+          "moisture": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "minimum": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Start of the full effect. Null when there is no lower end."
+              },
+              "maximum": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 1,
+                "description": "End of the full effect. Null when there is no upper end."
+              },
+              "falloff": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Distance outside each end over which the effect fades to nothing."
+              }
+            },
+            "required": [
+              "minimum",
+              "maximum",
+              "falloff"
+            ],
+            "description": "Moisture from 0 for dry to 1 for the edge of water. Null when it does not matter."
+          },
+          "weights": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "rock": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "alpine_snow": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "forest": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "meadow": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "riparian_sand": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "required": [
+              "rock",
+              "alpine_snow",
+              "forest",
+              "meadow",
+              "riparian_sand"
+            ],
+            "description": "Channels of ground that meets every condition. They add up to 1."
+          }
+        },
+        "required": [
+          "id",
+          "elevation_m",
+          "slope_deg",
+          "aspect",
+          "moisture",
+          "weights"
+        ]
+      },
+      "description": "Their order has no effect."
+    },
+    "default_weights": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rock": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "alpine_snow": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "forest": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "meadow": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "riparian_sand": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "required": [
+        "rock",
+        "alpine_snow",
+        "forest",
+        "meadow",
+        "riparian_sand"
+      ],
+      "description": "Channels of ground that no rule covers. They add up to 1."
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "moisture_source",
+    "rules",
+    "default_weights"
+  ]
+}

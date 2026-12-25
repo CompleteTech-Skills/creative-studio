@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "kind": "hydrology-watershed-spec",
+  "id": "ridge-streams",
+  "version": "1.0.0",
+  "grid": {
+    "columns": 256,
+    "rows": 256,
+    "width_m": 510,
+    "depth_m": 510
+  },
+  "pit_fill_tolerance_m": 1e-06,
+  "min_accumulation_cells": 400,
+  "export_strahler_order": true
+}
