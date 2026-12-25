@@ -11,6 +11,9 @@ from rig_errors import require, safe_path, slug, normalize_root
 from rig_geometry import analyze_geometry
 from rig_models import Geometry, Mesh, TextureImage, validate_geometry
 
+# OBJ has no metadata, only comments. This exact line carries the test fixture mark.
+FIXTURE_COMMENT = '# hatchSource {"fixture":true}'
+
 
 def import_obj(path: Path, *, scale=1., limits=None, source_reader=None):
     from rig_import import ImportedModel, _decode_texture
@@ -43,6 +46,7 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None):
     require(math.isfinite(scale) and 0 < scale <= 10000, 'RIG_SCALE', 'OBJ scale must be positive.')
     vertices, uv, normals, groups, dependencies = [], [], [], {}, [path]
     materials = [dict(name='Default material')];material_ids = {'default': 0};images = [];textures = []
+    fixture = False
     total_texture_pixels = 0
     current_group, current_material = 'mesh', 0
 
@@ -85,7 +89,9 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None):
 
     for line in entry_bytes.decode('utf-8').splitlines():
         fields = shlex.split(line, comments=True)
-        if not fields:continue
+        if not fields:
+            fixture = fixture or line.strip() == FIXTURE_COMMENT
+            continue
         key, values = fields[0], fields[1:]
         if key == 'v':
             vertices.append(numbers(values, 3));require(len(vertices) <= limits['vertices'], 'RIG_LIMIT_VERTICES', 'OBJ vertex budget exceeded.')
@@ -139,7 +145,7 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None):
     geometry = Geometry(meshes, materials, images, textures)
     validate_geometry(geometry, limits)
     report = analyze_geometry(geometry, limits)
-    report.update(import_format='.obj', scale_conversion=scale, preserved_existing_rig=False, preserved_animation_clips=0,
+    report.update(import_format='.obj', fixture=fixture, scale_conversion=scale, preserved_existing_rig=False, preserved_animation_clips=0,
                   source_sha256=hashlib.sha256(entry_bytes).hexdigest(), warnings=['OBJ imports geometry/materials only; skeletons and animations are not present in this format.',
                     'Planar simple polygons are ear-clipped; OBJ bottom-left UVs are converted to glTF top-left UVs.'])
     return ImportedModel(geometry, list(dict.fromkeys(dependencies)), report=report)

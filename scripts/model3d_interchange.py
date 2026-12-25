@@ -74,7 +74,11 @@ def _obj_payloads(geometry, limits):
             payloads[filename] = image.data
             lines.append('map_Kd '+filename)
         materials.extend(lines+[''])
-    obj = ['# Hatch Model3D diffuse OBJ; coordinates remain canonical meters.', 'mtllib materials.mtl']
+    obj = ['# Hatch Model3D diffuse OBJ; coordinates remain canonical meters.']
+    if geometry.fixture:
+        from rig_obj import FIXTURE_COMMENT
+        obj.append(FIXTURE_COMMENT)
+    obj.append('mtllib materials.mtl')
     offset = uv_offset = normal_offset = 1
     for mesh, name in zip(geometry.meshes, names):
         require(not mesh.morphs and not mesh.morph_defaults
@@ -159,6 +163,8 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
         require(encoded.triangle_count == geometry.triangle_count,
                 'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed triangle topology.')
         require(len(encoded.meshes) == len(geometry.meshes), 'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed mesh partitioning.')
+        require(encoded.fixture == geometry.fixture,
+                'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed the test fixture mark.')
         from model3d_topology import _degenerate, _face_vectors
         from model3d_coordinates import _positions
         for before, after in zip(geometry.meshes, encoded.meshes):
@@ -238,6 +244,8 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
                       +(['OBJ retains diffuse color/opacity/UV0 only; native IDs remain in this manifest.',
                          'Unreferenced material slots and images are not emitted to OBJ/MTL; source slot names remain in this manifest.'] if format=='obj' else []))
         from model3d_mesh_contracts import validate_export
+        if geometry.fixture:
+            manifest['limitations'].append('Contains test fixture geometry; the model file is marked as a test fixture.')
         manifest = validate_export(manifest)
         (stage/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False,allow_nan=False)+'\n', encoding='utf-8')
         _rename_no_replace(stage, destination)

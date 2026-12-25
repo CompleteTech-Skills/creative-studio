@@ -12,6 +12,16 @@ This foundation uses `rig_models.Mesh` / `Geometry` and the existing native impo
 
 The coordinate regression suite covers independent expected pivot coordinates, basis/unit inverse roundtrips, reflection winding, morph direction evaluation and invalid boundaries. Automated geometry checks do not establish visual or human production approval.
 
+## Test fixture mark
+
+A model can be marked as a test fixture, so that test material is never taken for real work. Import sets `Mesh.fixture` on every mesh when the file, the registered version or the rig run is marked. Copies and edits of a mesh keep it. `Geometry.fixture` is true when at least one mesh is marked, so geometry that combines test and real meshes exports as a fixture. Take the marked meshes out to export the rest unmarked. A file has one mark, so after a combined file is imported all its meshes are marked.
+
+- **GLB and glTF** carry it in `asset.extras.hatchSource.fixture`, and exported rigs in `hatchRig.fixture`.
+- **OBJ** has no metadata. The exporter writes the comment line `# hatchSource {"fixture":true}` and the importer reads that exact line, anywhere in the file. It is in the model file and not only in `manifest.json`, because the two get separated. Other programs ignore comments and usually drop them when they save, so a file that went through one can lose its mark.
+- **`manifest.json`** names it under `limitations` in every format.
+
+Export reads its own file back and fails if the mark changed. The mark comes from the meshes, not from the editable import report or provenance. Code that builds a new `Mesh` from marked data has to set `fixture=True` itself, or call `geometry.mark_fixture()`. A rig run of real work refuses to save a marked mesh; import the combined model as a new run instead. Motion retargeted from a fixture does not mark the character that receives it, and the retarget report says so in `source_fixture`. A `.blend` file does not carry the mark yet.
+
 ## Delivery scope
 
 This change implements the #44 mesh, import and coordinate foundation. Independent review, hosted checks and merged-main verification are separate gates. General reconstruction, provider generation, topology optimization, robust self-intersection solving, and full Blender authoring belong to the remaining #45–#50 work; this foundation does not claim parent #10 completion.
@@ -41,6 +51,7 @@ OBJ preserves semantic object/material names, UV0, normals, explicit diffuse col
 | Basis/unit/pivot roundtrips, reflection, normal/tangent morph math and converted real three-format outputs | test_model3d_coordinates.py |
 | Genuine OBJ/MTL/GLB/glTF output, material/UV/normal/source-byte preservation, unsupported loss rejection and destination races | test_model3d_interchange.py |
 | Native immutable snapshots, invalid inputs/resources and retained real rig/skin/morph/clip identity | test_model3d_mesh_import.py |
+| Test fixture mark through import, edits, combining, rigging, retargeting and all three formats, and its absence on real work | test_model3d_fixture_provenance_regression.py |
 | Operational commands, editable-source hash manifest, actual import/export and structured negative cases | test_model3d_mesh_cli.py |
 | Independent in-process pygltflib accessor decoding of six transformed primitives in both GLB/glTF, counts/positions/indices/normals/materials | test_model3d_independent.py |
 

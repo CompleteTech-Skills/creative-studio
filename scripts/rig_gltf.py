@@ -459,6 +459,7 @@ def export_geometry(geometry, destination: str | Path, *, provenance=None) -> di
     builder = GltfBuilder()
     nodes = _export_geometry(builder, geometry)
     builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
+    if geometry.fixture:provenance = {**(provenance or {}), 'fixture': True}
     if provenance:builder.json['asset']['extras'] = dict(hatchSource=provenance)
     builder.write(destination)
     return dict(path=str(destination), sha256=sha256(destination), vertices=geometry.vertex_count, skinned=False)
@@ -508,7 +509,7 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
             extras=dict(hatch=dict(loop=clip['loop'], root_motion=clip['root_motion'], events=clip['events'], contacts=clip['contacts']))))
     require(key_count <= rig.manifest.get('limits', DEFAULT_LIMITS)['keyframes'], 'RIG_LIMIT_KEYFRAMES', 'Baked export exceeds the keyframe budget.')
     builder.json['asset']['extras'] = dict(hatchRig=dict(id=rig.manifest['id'], version=rig.manifest['version'],
-        sha256=rig_signature(rig.manifest), fixture=rig.manifest['source']['fixture'],
+        sha256=rig_signature(rig.manifest), fixture=rig.manifest['source']['fixture'] or rig.geometry.fixture,
         source_sha256=rig.manifest['source']['sha256'], review_status=rig.manifest['review']['status'],
         authoring_controls='Native/Blender only; exported joint and morph channels are evaluated motion.'))
     builder.write(destination)
