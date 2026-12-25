@@ -8,6 +8,7 @@ from rig_contracts import validate_contract
 from rig_errors import read_json, require
 from rig_geometry import analyze_geometry
 from rig_models import Geometry
+from rig_sides import check_fitted_sides, first_version, role_side, side_convention, swap_role
 from rig_skeleton import skeleton_from_heads, validate_skeleton
 
 ROOT = Path(__file__).resolve().parents[1]/'rig-templates'
@@ -24,6 +25,18 @@ def _validate_template_semantics(template):
     require(len({bone['role'] for bone in template['bones']}) == len(template['bones']),
             'RIG_TEMPLATE_SEMANTICS', 'Template semantic roles must be unambiguous.')
     return template
+
+
+def _compose_sides(value, parents):
+    """One meaning of left per composed template; a mixture would cross its limbs."""
+    documents = (*parents, value)
+    stated = [v for v in documents if 'side_convention' in v]
+    meanings = {side_convention(v) for v in documents if v in stated or any(role_side(b['role']) for b in v['bones'])}
+    require(len(meanings) <= 1, 'RIG_TEMPLATE_SIDES',
+            'This template and one that it extends mean different sides by left.',
+            correction='Move .left joints to the character\'s own left (+X) and add "side_convention": "character", '
+                       'or extend a copy of rig-templates/v1.')
+    return dict(side_convention=stated[0]['side_convention']) if stated else {}
 
 
 def _validate_landmarks(landmarks, bone_ids):
@@ -69,16 +82,18 @@ def load_rig_template(name: str | Path, *, directory: Path | None = None, _activ
     require(path.is_file() and not path.is_symlink(), 'RIG_TEMPLATE', 'Template does not exist: '+str(path))
     value = validate_contract(read_json(path), 'RigTemplate')
     require(value['id'] not in _active, 'RIG_TEMPLATE_CYCLE', 'Template inheritance contains a cycle.')
-    combined = deepcopy(value)
+    combined = deepcopy(value);parents = []
     for key in ('bones', 'constraints', 'ik', 'sockets', 'capabilities'):combined[key] = []
     for parent in value['extends']:
         inherited = load_rig_template(parent, directory=path.parent, _active=(*_active, value['id']), _budget=budget)
+        parents.append(inherited)
         for key in ('bones', 'constraints', 'ik', 'sockets', 'capabilities'):combined[key].extend(deepcopy(inherited[key]))
     for key in ('bones', 'constraints', 'ik', 'sockets', 'capabilities'):
         combined[key].extend(value[key])
         if key == 'capabilities':combined[key] = sorted(set(combined[key]));continue
         ids = [v['id'] for v in combined[key]]
         require(len(set(ids)) == len(ids), 'RIG_TEMPLATE_CONFLICT', 'Template composition repeats '+key+' IDs.')
+    combined.update(_compose_sides(value, parents))
     # Individual parents being valid does not make their composition bounded.
     return _validate_template_semantics(combined)
 
@@ -107,16 +122,19 @@ def list_templates(directory=None) -> list[dict]:
         template = load_rig_template(path)
         result.append(dict(id=template['id'], version=template['version'], bones=len(template['bones']),
                            ik_chains=len(template['ik']), capabilities=template['capabilities'],
+                           side_convention=template.get('side_convention'),
                            description=template['description']))
     return result
 
 
 def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=None,
-                       existing=None, character_id='character') -> dict:
+                       existing=None, character_id='character', landmark_sides=None) -> dict:
     """Fit approved landmarks first, then semantic parts, then measured bounds.
 
     Bounding-box fitting is intentionally never presented as anatomical proof.
     All unauthenticated geometric suggestions remain pending visual correction.
+    ``landmark_sides`` says whose left the landmark names mean, for landmarks
+    that were made for another template version.
     """
     if existing is not None:
         validate_skeleton(existing)
@@ -136,10 +154,17 @@ def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=Non
     specs, uncertainties, evidence = [], [], {}
     landmarks = {} if landmarks is None else landmarks
     _validate_landmarks(landmarks, {b['id'] for b in template['bones']})
+    require(landmark_sides in (None, 'character', 'viewer'), 'RIG_LANDMARK', 'Landmark sides are "character" or "viewer".')
+    if landmark_sides is not None and landmark_sides != side_convention(template):
+        ids = {b['role']: b['id'] for b in template['bones']}
+        partner = {b['id']: ids.get(swap_role(b['role']), b['id']) for b in template['bones']}
+        landmarks = {partner[name]: value for name, value in landmarks.items()}
+    fitted_x, placed = {}, set(landmarks)
     for bone in template['bones']:
         spec = deepcopy(bone)
         head = np.asarray(bone['head'])*factor+offset
         tail = np.asarray(bone['tail'])*factor+offset
+        fitted_x[bone['id']] = float(head[0]+tail[0])/2
         origin = dict(source='geometry-fit', reference='Measured mesh bounds; anatomical placement is uncertain', confidence=.4)
         if bone['id'] in landmarks:
             landmark = landmarks[bone['id']]
@@ -149,6 +174,7 @@ def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=Non
         else:
             parts = [m for m in geometry.meshes if m.region == bone['id']]
             if parts:
+                placed.add(bone['id'])
                 points = np.concatenate([m.positions for m in parts])
                 mean = points.mean(axis=0)
                 _, _, axes = np.linalg.svd(points-mean, full_matrices=False)
@@ -161,7 +187,11 @@ def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=Non
                 origin = dict(source='semantic-part', reference='Centerline of imported semantic region '+bone['id'], confidence=.7)
         spec.update(head=head.tolist(), tail=tail.tolist())
         evidence[bone['id']] = origin;specs.append(spec)
-    skeleton = skeleton_from_heads(specs, identifier=character_id+'-skeleton')
+    stated = set(landmarks) if landmark_sides is not None else set()
+    check_fitted_sides(template, specs, placed, fitted_x, stated)
+    skeleton = skeleton_from_heads(specs, identifier=character_id+'-skeleton',
+                                   version=first_version(side_convention(template)),
+                                   side_convention=template.get('side_convention'))
     for bone in skeleton['bones']:bone['evidence'] = evidence[bone['id']]
     # skeleton_from_heads validates default evidence. Validate again with the
     # actual annotations before computing status or returning the fitted rig.

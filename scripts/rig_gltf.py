@@ -18,6 +18,7 @@ import numpy as np
 from rig_contracts import DEFAULT_LIMITS, validate_contract
 from rig_errors import RigError, atomic_bytes, decode_json, require, safe_path, normalize_root
 from rig_math import compose, qmatrix, quaternion, vector
+from rig_sides import role_side
 
 DTYPES = {5120: np.dtype('i1'), 5121: np.dtype('u1'), 5122: np.dtype('<i2'),
           5123: np.dtype('<u2'), 5125: np.dtype('<u4'), 5126: np.dtype('<f4')}
@@ -481,6 +482,9 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
     for bone in bones:
         node = dict(name=bone['id'], **deepcopy(bone['rest']), extras=dict(hatchBone={
             k: deepcopy(bone[k]) for k in ('id', 'role', 'tail', 'roll', 'mirror', 'deform')}))
+        # The record sits beside each name it explains, so tools that keep joint extras keep it.
+        if 'side_convention' in rig.skeleton and role_side(bone['role']):
+            node['extras']['hatchBone']['side_convention'] = rig.skeleton['side_convention']
         children = [bone_nodes[b['id']] for b in bones if b['parent'] == bone['id']]
         if children:node['children'] = children
         builder.json['nodes'].append(node)

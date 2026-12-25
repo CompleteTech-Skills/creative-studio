@@ -8,6 +8,7 @@ from rig_jobs import next_version, save_rig
 from rig_models import rig_signature
 from rig_skeleton import skeleton_from_heads, validate_skeleton
 from rig_ik import validate_controllers
+from rig_sides import carry_sides, swap_facial_sides
 from rig_skinning import edit_weights, copy_weights, smooth_weights, validate_skin
 
 
@@ -145,15 +146,18 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
                     if not any(name in m.morphs for m in result.geometry.meshes):expression['morphs'].pop(name,None)
         elif operation=='template':
             from rig_templates import generate_skeleton
-            require(isinstance(value,dict) and set(value) <= {'template','landmarks'} and 'template' in value,'RIG_TEMPLATE_EDIT','Specify a template and optional landmarks.')
+            require(isinstance(value,dict) and set(value) <= {'template','landmarks','side_convention'} and 'template' in value,'RIG_TEMPLATE_EDIT','Specify a template and optional landmarks.')
             template=value['template'] if resolve_template is None else resolve_template(value['template'])
-            fitted=generate_skeleton(result.geometry,template,landmarks=value.get('landmarks'),character_id=result.manifest['character']['id'])
+            fitted=generate_skeleton(result.geometry,template,landmarks=value.get('landmarks'),character_id=result.manifest['character']['id'],
+                                     landmark_sides=value.get('side_convention'))
+            swap_facial_sides(result.manifest['facial'],result.manifest['skeleton'],fitted['skeleton'])
             for key in ('skeleton','controllers','attachments','uncertainties'):result.manifest[key]=fitted[key]
             specs=[{k:b[k] for k in ('id','role','parent','head','tail','deform','mirror','roll')} for b in fitted['skeleton']['bones']]
             evidence={b['id']:b['evidence'] for b in fitted['skeleton']['bones']};skeleton_changed=True
     if skeleton_changed:
         skeleton=skeleton_from_heads(specs,identifier=result.skeleton['id'],version=next_version(result.skeleton['version']))
         for b in skeleton['bones']:b['evidence']=evidence[b['id']]
+        carry_sides(skeleton,result.skeleton,rig.manifest['skeleton'])
         result.manifest['skeleton']=skeleton
         invalidated=['skins','animations','state_mapping','review','validation'];result.weights={};result.clips={};result.manifest['state_mapping']={}
         for u in result.manifest['uncertainties']:

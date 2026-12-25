@@ -98,7 +98,7 @@ def make_geometry(archetype,*,proportions=(1.,1.,1.)):
         add(ellipsoid('jaw-mesh',[0,1.66,.18],[.15,.07,.08],1,'jaw'))
         add(ellipsoid('nose',[0,1.77,.25],[.045,.035,.035],2,'head'))
         add(ellipsoid('chest-badge',[0,1.32,.157],[.07,.075,.02],1,'chest'))
-        for side,sign in [('left',-1),('right',1)]:
+        for side,sign in [('left',1),('right',-1)]:
             limb('arm-'+side,['upper-arm.'+side,'forearm.'+side],[.09,.068,.052],0)
             limb('leg-'+side,['thigh.'+side,'shin.'+side],[.11,.085,.065],0)
             add(ellipsoid('boot-'+side,[sign*.15,.085,.10],[.105,.08,.19],2,'foot.'+side))
@@ -209,14 +209,14 @@ def author_motions(rig,archetype,*,fps=12):
     if archetype=='humanoid':
         def wave(t):
             envelope=math.sin(math.pi*t/duration)**2;p=neutral_pose(skeleton)
-            target=np.array([.45,1.7,.12])+[.09*math.sin(3*math.pi*t)*envelope,.04*math.cos(3*math.pi*t)*envelope,0]
+            target=np.array([-.45,1.7,.12])+[-.09*math.sin(3*math.pi*t)*envelope,.04*math.cos(3*math.pi*t)*envelope,0]
             rest=world['hand.right'][:3,3];target=rest*(1-envelope)+target*envelope
             p=solve_ik(skeleton,p,chains['arm.right'],target,constraints=constraints).pose
             return finger_controls(rig,p,side='right',curl=.18,spread=.5)
         authored('wave',wave)
         def reach(t):
             u=math.sin(math.pi*t/duration)**2;p=neutral_pose(skeleton)
-            target=world['hand.right'][:3,3]*(1-u)+np.array([.30,1.32,.50])*u
+            target=world['hand.right'][:3,3]*(1-u)+np.array([-.30,1.32,.50])*u
             p=solve_ik(skeleton,p,chains['arm.right'],target,constraints=constraints).pose
             return finger_controls(rig,p,side='right',curl=.4*u)
         authored('reach',reach)
@@ -253,7 +253,7 @@ def author_motions(rig,archetype,*,fps=12):
         def combined(t):
             p=appendage_controls(rig,neutral_pose(skeleton),time=t,wing_flap=.65,wing_fold=.15,tail_wag=.7,tail_curl=.4)
             p=gaze_at(rig,p,[.8,1.25,2.],head_follow=.3)
-            c=chains['leg.middle.right'];target=world[c['bones'][-1]][:3,3]+[.08,.15*math.sin(math.pi*t/duration)**2,.08]
+            c=chains['leg.middle.right'];target=world[c['bones'][-1]][:3,3]+[-.08,.15*math.sin(math.pi*t/duration)**2,.08]
             return foot_target(p,c,target)
         authored('combined',combined,loop=True)
     return clips

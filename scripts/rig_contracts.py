@@ -5,6 +5,7 @@ from functools import lru_cache
 from typing import Any
 from rig_errors import RigError, finite_json, require
 
+# 'right' is the viewer's, facing the character. Joint names use the character's own sides (rig_sides.py).
 COORDINATES = dict(handedness='right', right='+X', up='+Y', forward='+Z', unit='meter',
                    angles='radian', quaternion='XYZW', matrices='column-vectors', time='second')
 DEFAULT_LIMITS = dict(source_bytes=256*1024**2, dependency_bytes=1024**3, vertices=1_000_000,
@@ -47,6 +48,8 @@ def definitions() -> dict:
     vec = arr(num, 3, 3)
     quat = arr(num, 4, 4)
     boolean = {'type': 'boolean'}
+    # Whose left .left names. No record means the viewer's, as in the first templates.
+    side_convention = {'enum': ['character', 'viewer']}
     nullable_id = {'anyOf': [identifier, {'type': 'null'}]}
     transform = obj(dict(translation=vec, rotation=quat, scale=arr(positive, 3, 3)))
     file_ref = obj(dict(path=text, sha256=digest))
@@ -129,7 +132,8 @@ def definitions() -> dict:
     geometry = obj(dict(schema_version={'const': 1}, version=version, data=file_ref,
                         meshes=arr(identifier, 1, 4096), vertices=integer, triangles=integer))
     skeleton = obj(dict(schema_version={'const': 1}, id=identifier, version=version,
-                        root=identifier, bones=arr(bone, 1, 256)))
+                        root=identifier, bones=arr(bone, 1, 256), side_convention=side_convention),
+                   ['schema_version', 'id', 'version', 'root', 'bones'])
     controller = obj(dict(ik=arr(ik, 0, 256), constraints=arr(constraint, 0, 1024)))
     clip_ref = obj(dict(id=identifier, version=version, path=text, sha256=digest))
     state_map = obj(dict(status={'enum': ['supported', 'supported-with-adaptation', 'requires-rig-capability',
@@ -155,7 +159,11 @@ def definitions() -> dict:
                         bones=arr(template_bone, 0, 256), constraints=arr(constraint, 0, 1024),
                         ik=arr(ik, 0, 256), capabilities=arr(identifier, 0, 128),
                         sockets=arr(socket, 0, 1024), retarget_group=identifier,
-                        symmetry={'enum': ['explicit', 'none']}, fitting_notes=text, rest_bounds=arr(vec, 2, 2)))
+                        symmetry={'enum': ['explicit', 'none']}, fitting_notes=text, rest_bounds=arr(vec, 2, 2),
+                        side_convention=side_convention),
+                   ['schema_version', 'kind', 'id', 'version', 'extends', 'description', 'rest_pose', 'bones',
+                    'constraints', 'ik', 'capabilities', 'sockets', 'retarget_group', 'symmetry', 'fitting_notes',
+                    'rest_bounds'])
     correction = obj(dict(schema_version={'const': 1}, kind={'const': 'hatch-3d-rig-correction'},
                           rig_id=identifier, rig_version=version, expected_sha256=digest,
                           author=text, reason=text, created_at=text,

@@ -67,11 +67,15 @@ def validate_skeleton(skeleton: dict, limits=None) -> dict:
         mirror = bone['mirror']
         require(mirror is None or (mirror in bones and mirror != name and bones[mirror]['mirror'] == name),
                 'RIG_MIRROR', 'Mirror partners must exist and be reciprocal.', asset=name)
+    # Poses and clips bind this version, so names that changed sides need a new one.
+    require(skeleton.get('side_convention') != 'character' or int(skeleton['version'].split('.')[0]) >= 2, 'RIG_SIDES',
+            'A skeleton that records the character\'s own sides starts at version 2.0.0.', observed=skeleton['version'])
     return dict(bones=len(bones), roots=1, cycles=0, finite_transforms=True)
 
 
 def skeleton_from_heads(specs: list[dict], *, identifier='skeleton', version='1.0.0',
-                        source='geometry-fit', reference='Template fitted to geometry bounds', confidence=.45) -> dict:
+                        source='geometry-fit', reference='Template fitted to geometry bounds', confidence=.45,
+                        side_convention=None) -> dict:
     require(bool(specs), 'RIG_NO_BONES', 'A template must supply bones.')
     worlds = {b['id']: bone_matrix(b['head'], b['tail'], b.get('roll', 0)) for b in specs}
     bones = []
@@ -87,6 +91,7 @@ def skeleton_from_heads(specs: list[dict], *, identifier='skeleton', version='1.
     roots = [b['id'] for b in bones if b['parent'] is None]
     require(len(roots) == 1, 'RIG_ROOT', 'Template must have exactly one root.')
     result = dict(schema_version=1, id=identifier, version=version, root=roots[0], bones=bones)
+    if side_convention is not None:result['side_convention'] = side_convention
     validate_skeleton(result)
     return result
 

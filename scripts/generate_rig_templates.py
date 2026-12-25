@@ -9,7 +9,14 @@ from rig_contracts import validate_contract
 ROOT = Path(__file__).resolve().parents[1]/'rig-templates'
 
 
-def build_templates():
+def build_templates(*, own_left=True):
+    """Current templates, or with ``own_left=False`` the exact first versions.
+
+    Left is the character's own left: +X, since every template faces +Z. The
+    first versions put it on -X, the viewer's left, and carry no record.
+    """
+    left = 1 if own_left else -1
+    sides = [('left', left, 'right'), ('right', -left, 'left')]
     def base(name, description, bounds, extends=(), pose='stance'):
         return dict(schema_version=1, kind='hatch-3d-rig-template', id=name, version='1.0.0', extends=list(extends),
                     description=description, rest_pose=pose, bones=[], constraints=[], ik=[], capabilities=[], sockets=[],
@@ -33,7 +40,7 @@ def build_templates():
     bone(humanoid, 'neck', 'chest', [0, 1.49, 0], [0, 1.63, 0])
     bone(humanoid, 'head', 'neck', [0, 1.63, 0], [0, 1.94, 0])
     bone(humanoid, 'jaw', 'head', [0, 1.66, .18], [0, 1.6, .25])
-    for side, sign, other in [('left', -1, 'right'), ('right', 1, 'left')]:
+    for side, sign, other in sides:
         def b(name, parent, head, tail):
             bone(humanoid, name+'.'+side, parent+'.'+side if parent in ('clavicle', 'upper-arm', 'forearm', 'hand', 'thigh', 'shin', 'foot') else parent,
                  [sign*head[0], head[1], head[2]], [sign*tail[0], tail[1], tail[2]], mirror=name+'.'+other)
@@ -72,7 +79,7 @@ def build_templates():
     bone(quadruped, 'head', 'neck', [0, .96, .52], [0, 1.02, .79])
     bone(quadruped, 'jaw', 'head', [0, .87, .63], [0, .86, .85])
     for position, z in [('front', .32), ('rear', -.34)]:
-        for side, sign, other in [('left', -1, 'right'), ('right', 1, 'left')]:
+        for side, sign, other in sides:
             suffix=position+'.'+side;mirror=position+'.'+other
             parent='chest' if position == 'front' else 'pelvis'
             bone(quadruped, 'upper-leg.'+suffix, parent, [sign*.22, .73, z], [sign*.24, .41, z+.045], mirror='upper-leg.'+mirror)
@@ -85,14 +92,14 @@ def build_templates():
         bone(quadruped, f'tail.{i+1}', 'pelvis' if i == 0 else f'tail.{i}', [0, .73+i*.04, -.43-i*.13], [0, .77+i*.04, -.56-i*.13])
         ball(quadruped, f'tail.{i+1}', 1.)
     chain(quadruped, 'tail-target', ['tail.1', 'tail.2', 'tail.3', 'tail.4'], [0, 1.5, -1], 'fabrik')
-    for side, sign, other in [('left', -1, 'right'), ('right', 1, 'left')]:
+    for side, sign, other in sides:
         bone(quadruped, 'eye.'+side, 'head', [sign*.10, 1.015, .845], [sign*.10, 1.015, .92], mirror='eye.'+other)
         bone(quadruped, 'ear.'+side, 'head', [sign*.19, 1.055, .52], [sign*.27, .89, .48], mirror='ear.'+other)
         ball(quadruped, 'eye.'+side, .65)
     quadruped['capabilities']=['legs', 'paws', 'tail', 'ears', 'eyes', 'face', 'head', 'mouth', 'quadruped']
     socket(quadruped, 'head-top', 'head', [0, .22, -.03], 'head-accessory')
     winged = base('winged-creature', 'A six-legged winged creature; inherits animal spine/tail and adds middle legs and branching articulated wings.', [[-1.2, 0, -1.1], [1.2, 1.3, .95]], ['quadruped'])
-    for side, sign, other in [('left', -1, 'right'), ('right', 1, 'left')]:
+    for side, sign, other in sides:
         for name, parent, head, tail in [
             ('upper-leg.middle', 'spine', [.23, .73, 0], [.43, .40, .02]),
             ('lower-leg.middle', 'upper-leg.middle.'+side, [.43, .40, .02], [.49, .10, 0]),
@@ -115,13 +122,17 @@ def build_templates():
     chain(robot,'robot-arm',['shoulder','elbow','gripper'],[0,0,1])
     socket(robot,'grip','gripper',[0,.15,0],'mechanical-grip')
     robot['capabilities']=['arms','gripper','rigid','prismatic'];robot['symmetry']='none'
-    return {t['id']:t for t in [custom,humanoid,quadruped,winged,robot]}
+    if own_left:
+        # The jaws of the robotic arm already name its own left along its reach (+X).
+        for t in (humanoid,quadruped,winged):t.update(version='2.0.0',side_convention='character')
+        return {t['id']:t for t in [custom,humanoid,quadruped,winged,robot]}
+    return {'v1/'+t['id']:t for t in [custom,humanoid,quadruped,winged]}
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--check',action='store_true');args=parser.parse_args()
-    ROOT.mkdir(exist_ok=True)
-    for name,template in build_templates().items():
+    (ROOT/'v1').mkdir(parents=True,exist_ok=True)
+    for name,template in {**build_templates(),**build_templates(own_left=False)}.items():
         validate_contract(template,'RigTemplate');content=json.dumps(template,indent=2)+'\n';path=ROOT/(name+'.json')
         if args.check:
             if not path.is_file() or path.read_text('utf-8') != content:raise SystemExit('rig template drift: '+str(path))
