@@ -54,8 +54,9 @@ EXCLUSIVE_MODULES = frozenset({'test_decomposition_analysis.py', 'test_silent_vi
 # Rough costs that balance the workers. They never decide what runs: a file that
 # is not listed counts by its number of tests, and an outdated number only costs
 # time. report.json has the measured value for every file under module_seconds.
+# Windows has its own table, because other files are the slow ones there.
 DEFAULT_TEST_SECONDS = 0.1
-MODULE_SECONDS = {
+POSIX_MODULE_SECONDS = {
     'test_workflow.py': 44, 'test_schemas_and_compatibility.py': 41,
     'test_style_catalog.py': 39, 'test_director_contracts.py': 28,
     'test_state_integration.py': 24, 'test_capabilities.py': 24,
@@ -64,6 +65,21 @@ MODULE_SECONDS = {
     'test_decomposition_integrity.py': 7, 'test_decomposition_cli.py': 6,
     'test_director_budget_recovery.py': 6, 'test_silent_video_diagnostic_boundaries.py': 6,
 }
+WINDOWS_MODULE_SECONDS = {  # Files of at least 10 seconds.
+    'test_state_integration.py': 182, 'test_capabilities.py': 176,
+    'test_demonstrations.py': 158, 'test_workflow.py': 158,
+    'test_schemas_and_compatibility.py': 140, 'test_playback_extended.py': 82,
+    'test_style_catalog.py': 74, 'test_director_budget_native.py': 65,
+    'test_production_workflow.py': 32, 'test_decomposition_reuse.py': 29,
+    'test_director_budget_recovery.py': 25, 'test_decomposition_review.py': 24,
+    'test_in_process_tools.py': 22, 'test_decomposition_assisted.py': 21,
+    'test_decomposition_integrity.py': 20, 'test_production_preview.py': 20,
+    'test_director_contracts.py': 15, 'test_production_render.py': 14,
+    'test_decomposition.py': 14, 'test_production_sources.py': 13,
+    'test_decomposition_cli.py': 12, 'test_decomposition_layers.py': 11,
+    'test_asset_library.py': 11, 'test_asset_library_versions.py': 11,
+}
+MODULE_SECONDS = WINDOWS_MODULE_SECONDS if os.name == 'nt' else POSIX_MODULE_SECONDS
 OPTIONAL_NATIVE_KRITA = (
     'test_production_adapter.ProductionAdapterTests.'
     'test_actual_local_krita_import_export_and_layer_roundtrip')
@@ -146,7 +162,8 @@ def plan_shards(modules, workers):
     """Longest processing time first: heaviest module to the least loaded worker.
 
     modules maps a file name to its number of tests. The plan depends only on
-    the arguments, so the same checkout always groups modules the same way.
+    the arguments and the operating system's cost table, so the same checkout
+    always groups modules the same way on the same system.
     """
     def cost(name):
         return MODULE_SECONDS.get(name, modules[name] * DEFAULT_TEST_SECONDS)
