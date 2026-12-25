@@ -1,0 +1,419 @@
+"""Pose operations have to move real skinned geometry and leave their sources alone."""
+from copy import deepcopy
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]/'scripts'), str(Path(__file__).resolve().parent)]
+from rig_test_helpers import fixture
+from animation3d_poses import (PoseLibrary, blend_pose, compare_poses, duplicate_pose, edit_pose,
+                               load_pose, mirror_pose, pose_transition, reset_pose, save_pose, transition_samples,
+                               validate_pose)
+from rig_animation import evaluate_animation
+from rig_errors import RigError, object_hash
+from rig_facial import apply_expressions
+from rig_math import axis_angle, qangle
+from rig_models import load_rig
+from rig_skeleton import neutral_pose, skeleton_from_heads
+from rig_skinning import evaluate_deformation, generate_skin_weights
+
+RIG_GATE = 'schema-math'
+EXAMPLES = Path(__file__).resolve().parents[1]/'examples'/'rig-3d'
+
+
+class PoseCase(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.rig = fixture(self.root, animated=False)
+        self.pose = neutral_pose(self.rig.skeleton)
+
+    def refuses(self, code, function, *arguments, **options):
+        with self.assertRaises(RigError) as refused:
+            function(*arguments, **options)
+        self.assertEqual(refused.exception.report['code'], code)
+        self.assertNotIn(str(self.root), json.dumps(refused.exception.report))
+        return refused.exception.report
+
+    def positions(self, pose):
+        return evaluate_deformation(self.rig, pose)['strip']['positions']
+
+    def assert_moved(self, pose, offset):
+        np.testing.assert_allclose(self.positions(pose), self.positions(self.pose)+offset, atol=1e-12)
+
+    def limit(self, **limit):
+        self.rig.manifest['controllers']['constraints'] = [dict(schema_version=1, id='limit', **limit)]
+
+    def pair(self):
+        """Replace the chain by a root with a left and a right joint."""
+        specs = [dict(id='root', role='root', parent=None, head=[0, 0, 0], tail=[0, 1, 0]),
+                 dict(id='left', role='appendage.left', parent='root', head=[-1, 1, 0], tail=[-1, 2, 0], mirror='right'),
+                 dict(id='right', role='appendage.right', parent='root', head=[1, 1, 0], tail=[1, 2, 0], mirror='left')]
+        self.rig.manifest['skeleton'] = skeleton_from_heads(specs)
+        self.rig.manifest['controllers'] = dict(ik=[], constraints=[])
+        self.rig.weights = generate_skin_weights(self.rig.geometry, self.rig.skeleton)
+        self.pose = neutral_pose(self.rig.skeleton)
+
+
+class EditingTests(PoseCase):
+    def test_an_edit_replaces_the_given_channels_and_keeps_the_rest(self):
+        first = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}}, morphs={'strip': {'blink': 1}})
+        self.assert_moved(first, [2, 0, .2])
+        second = edit_pose(self.rig, first, bones={'b0': {'scale': [2, 2, 2]}, 'b1': {'translation': [0, 1.3, 0]}})
+        self.assertEqual(second['bones']['b0'], {'translation': [2, 0, 0], 'scale': [2, 2, 2]})
+        self.assertEqual(second['morphs'], first['morphs'])
+        self.assertEqual((self.pose['bones'], self.pose['morphs']), ({}, {}))
+        self.assertEqual(first['bones'], {'b0': {'translation': [2, 0, 0]}})
+
+    def test_the_result_shares_nothing_with_its_input(self):
+        values = {'translation': [2, 0, 0]}
+        first = edit_pose(self.rig, self.pose, bones={'b0': values})
+        values['translation'][0] = 9
+        copy = duplicate_pose(self.rig, first, 'copy')
+        copy['bones']['b0']['translation'][0] = 7
+        self.assertEqual(first['bones']['b0']['translation'], [2, 0, 0])
+        self.assertEqual((first['id'], copy['id']), (self.pose['id'], 'copy'))
+
+    def test_blending_toward_a_channel_that_the_target_leaves_out_goes_to_rest(self):
+        moved = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}}, morphs={'strip': {'blink': 1}})
+        self.assert_moved(blend_pose(self.rig, moved, self.pose, 0), [2, 0, .2])
+        self.assert_moved(blend_pose(self.rig, moved, self.pose, .5), [1, 0, .1])
+        self.assert_moved(blend_pose(self.rig, moved, self.pose, 1), [0, 0, 0])
+        self.assert_moved(blend_pose(self.rig, moved, self.pose, np.float64(.25)), [1.5, 0, .15])
+
+    def test_a_left_out_morph_blends_to_its_authored_default(self):
+        self.rig.geometry.meshes[0].morph_defaults['blink'] = .5
+        moved = edit_pose(self.rig, self.pose, morphs={'strip': {'blink': 1}})
+        self.assertEqual(blend_pose(self.rig, moved, self.pose, 1)['morphs']['strip']['blink'], .5)
+        self.assertEqual(blend_pose(self.rig, self.pose, moved, .5)['morphs']['strip']['blink'], .75)
+
+    def test_locked_bones_keep_their_local_channels(self):
+        moved = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}, 'b1': {'translation': [0, 1.3, 0]}})
+        for result in (blend_pose(self.rig, moved, self.pose, 1, locked_bones=['b0']),
+                       reset_pose(self.rig, moved, locked_bones=['b0']),
+                       mirror_pose(self.rig, moved, approved=True, locked_bones=['b0'])):
+            self.assertEqual(result['bones']['b0'], moved['bones']['b0'])
+        self.assertNotIn('b1', reset_pose(self.rig, moved, locked_bones=['b0'])['bones'])
+        # A lock on a joint at rest keeps it at rest.
+        self.assertNotIn('b1', blend_pose(self.rig, self.pose, moved, 1, locked_bones=('b1',))['bones'])
+        self.refuses('ANIMATION_POSE_LOCK', edit_pose, self.rig, moved, bones={'b0': {}}, locked_bones={'b0'})
+        for wrong in ('b0', ['absent'], [1], [['b0']], None, 3):
+            with self.subTest(locked=wrong):
+                self.refuses('ANIMATION_POSE_LOCK', reset_pose, self.rig, moved, locked_bones=wrong)
+
+    def test_a_facial_expression_and_a_body_edit_do_not_touch_each_other(self):
+        body = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}})
+        face = validate_pose(self.rig, apply_expressions(self.rig, body, {'blink': .5}))
+        self.assert_moved(face, [2, 0, .1])
+        self.assertEqual(edit_pose(self.rig, face, bones={'b0': {'translation': [1, 0, 0]}})['morphs'], face['morphs'])
+
+    def test_comparison_measures_joints_and_vertices(self):
+        moved = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [0, 3, 4]}})
+        report = compare_poses(self.rig, self.pose, moved)
+        self.assertAlmostEqual(report['vertex_max_displacement_m']['strip'], 5)
+        self.assertEqual(set(report['world_matrix_max_difference']), {'b0', 'b1', 'b2'})
+        self.assertAlmostEqual(report['world_matrix_max_difference']['b2'], 4)
+        self.assertEqual(compare_poses(self.rig, moved, moved)['vertex_max_displacement_m']['strip'], 0)
+
+
+class CheckTests(PoseCase):
+    def test_a_pose_that_does_not_fit_the_rig_is_refused(self):
+        for code, change in (('RIG_POSE_VERSION', dict(rig_version='2.0.0')),
+                             ('RIG_POSE_REFERENCE', dict(bones={'absent': {}})),
+                             ('RIG_QUATERNION', dict(bones={'b0': {'rotation': [0, 0, 0, 0]}})),
+                             ('RIG_SINGULAR_TRANSFORM', dict(bones={'b0': {'scale': [1e-12, 1, 1]}})),
+                             ('RIG_MORPH_REFERENCE', dict(morphs={'absent': {}})),
+                             ('RIG_MORPH_REFERENCE', dict(morphs={'strip': {'absent': 1}})),
+                             ('RIG_MORPH_RANGE', dict(morphs={'strip': {'blink': 3}})),
+                             ('RIG_SCHEMA', dict(bones={'b0': {'translation': [10**400, 0, 0]}})),
+                             ('RIG_SCHEMA', dict(id='not an ID')),
+                             ('RIG_NONFINITE', dict(bones={'b0': {'translation': [float('nan'), 0, 0]}}))):
+            with self.subTest(change=change):
+                self.refuses(code, validate_pose, self.rig, {**self.pose, **change})
+        for wrong in (None, [], 'pose', {}):
+            self.refuses('RIG_SCHEMA', validate_pose, self.rig, wrong)
+
+    def test_wrong_arguments_have_typed_failures(self):
+        rig, pose = self.rig, self.pose
+        for code, function, arguments, options in (
+                ('RIG_SCHEMA', edit_pose, (rig, pose), dict(bones=[])),
+                ('RIG_SCHEMA', edit_pose, (rig, pose), dict(bones={'b0': [1]})),
+                ('RIG_SCHEMA', edit_pose, (rig, pose), dict(morphs={'strip': 1})),
+                ('RIG_POSE_REFERENCE', edit_pose, (rig, pose), dict(bones={'absent': {}})),
+                ('RIG_POSE_REFERENCE', edit_pose, (rig, pose), dict(bones={'absent': {}}, symmetric=True, approved=True)),
+                ('ANIMATION_POSE_EDIT', edit_pose, (rig, pose), dict(symmetric=1)),
+                ('RIG_SCHEMA', duplicate_pose, (rig, pose, None), {}),
+                *(('RIG_BLEND_WEIGHT', blend_pose, (rig, pose, pose, weight), {})
+                  for weight in (10**400, float('nan'), -.1, 1.1, True, '1', None)),
+                *(('ANIMATION_POSE_TIME', pose_transition, (rig, pose, pose), {name: value}) for name, value in (
+                    ('duration_seconds', 0), ('duration_seconds', 10**400), ('duration_seconds', float('nan')),
+                    ('duration_seconds', 121), ('samples', 1), ('samples', 257), ('samples', True), ('samples', 2.),
+                    ('fps', 0), ('fps', 120), ('fps', 24.)))):
+            with self.subTest(function=function.__name__, arguments=arguments[2:], options=options):
+                self.refuses(code, function, *arguments, **options)
+
+    def test_every_kind_of_joint_limit_is_kept(self):
+        turn = lambda axis, angle: {'rotation': axis_angle(axis, angle).tolist()}
+        for limit, inside, outside in (
+                (dict(type='translation', minimum=-.2, maximum=.2, axes=[0]), {'translation': [.2, 5, 0]}, {'translation': [.3, 0, 0]}),
+                (dict(type='hinge', axis=[0, 0, 1], minimum=0, maximum=1), turn([0, 0, 1], 1), turn([0, 0, 1], -.1)),
+                (dict(type='hinge', axis=[0, 0, 1], minimum=0, maximum=1), turn([0, 0, 1], .5), turn([1, 0, 0], .1)),
+                (dict(type='ball', swing=.5), turn([1, 0, 0], .5), turn([1, 0, 0], .6)),
+                (dict(type='swing-twist', axis=[0, 1, 0], swing=.5, minimum=-.1, maximum=.1), turn([0, 1, 0], .1), turn([0, 1, 0], .2)),
+                (dict(type='locked', axes=[0]), turn([0, 1, 0], .5), turn([1, 0, 0], .5))):
+            with self.subTest(limit=limit):
+                self.limit(bone='b0', **limit)
+                kept = edit_pose(self.rig, self.pose, bones={'b0': inside})
+                # The other sign of a quaternion is the same rotation.
+                if 'rotation' in inside:
+                    edit_pose(self.rig, self.pose, bones={'b0': {'rotation': [-value for value in inside['rotation']]}})
+                report = self.refuses('ANIMATION_POSE_LIMIT', edit_pose, self.rig, kept, bones={'b0': outside})
+                self.assertEqual((report['asset'], report['observed']), ('b0', ['limit']))
+
+    def test_rounded_values_at_a_limit_pass_and_real_ones_do_not(self):
+        self.limit(bone='b0', type='ball', swing=.5)
+        for excess, allowed in ((5e-7, True), (3e-6, False)):
+            pose = {**self.pose, 'bones': {'b0': {'rotation': axis_angle([1, 0, 0], .5+excess).tolist()}}}
+            if allowed:
+                validate_pose(self.rig, pose)
+            else:
+                self.refuses('ANIMATION_POSE_LIMIT', validate_pose, self.rig, pose)
+
+    def test_the_rest_pose_is_allowed_where_a_limit_leaves_it_out(self):
+        self.limit(bone='b0', type='translation', minimum=1, maximum=2, axes=[0])
+        moved = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [1.5, 0, 0]}})
+        reset_pose(self.rig, moved)
+        self.assert_moved(blend_pose(self.rig, moved, self.pose, 1), [0, 0, 0])
+        self.refuses('ANIMATION_POSE_LIMIT', blend_pose, self.rig, moved, self.pose, .5)
+
+    def test_a_constraint_that_drives_a_bone_is_left_to_playback(self):
+        self.limit(bone='b2', type='aim', point=[5, 0, 0], influence=.5)
+        edit_pose(self.rig, self.pose, bones={'b2': {'translation': [0, 1.2, 0]}})
+
+    def test_the_poses_of_the_example_clips_are_accepted_and_mirror_back(self):
+        for name in ('humanoid', 'quadruped', 'robotic', 'winged-creature'):
+            rig = load_rig(EXAMPLES/name)
+            for clip in rig.clips.values():
+                with self.subTest(rig=name, clip=clip['id']):
+                    for share in (0, .8, .37):
+                        pose = validate_pose(rig, evaluate_animation(rig, clip, clip['duration']*share)['pose'])
+                    if name == 'robotic':  # one arm, with hinges that bend only one way
+                        continue
+                    back = mirror_pose(rig, mirror_pose(rig, pose, approved=True), approved=True)
+                    self.assertLess(max(compare_poses(rig, pose, back)['world_matrix_max_difference'].values()), 1e-9)
+
+
+class SymmetryTests(PoseCase):
+    def setUp(self):
+        super().setUp()
+        self.pair()
+
+    def test_mirroring_uses_the_declared_pairs_and_needs_approval(self):
+        left = edit_pose(self.rig, self.pose, bones={'left': {'translation': [-.6, 1, .2], 'rotation': axis_angle([0, 0, 1], .3).tolist()}})
+        for approved in (False, 1):
+            self.refuses('RIG_MIRROR_APPROVAL', mirror_pose, self.rig, left, approved=approved)
+        mirrored = mirror_pose(self.rig, left, approved=True)
+        np.testing.assert_allclose(mirrored['bones']['right']['translation'], [.6, 1, .2], atol=1e-12)
+        self.assertLess(qangle(mirrored['bones']['right']['rotation'], axis_angle([0, 0, 1], -.3)), 1e-9)
+        np.testing.assert_allclose(mirrored['bones']['left']['translation'], [-1, 1, 0], atol=1e-12)
+        self.assertEqual(mirrored['id'], 'neutral-mirrored')
+
+    def test_a_mapping_replaces_the_pairs_for_one_call(self):
+        left = edit_pose(self.rig, self.pose, bones={'left': {'translation': [-.6, 1, 0]}})
+        before = deepcopy(self.rig.skeleton)
+        for mapping in ({'left': None}, {'left': None, 'right': None}):
+            alone = mirror_pose(self.rig, left, approved=True, mapping=mapping)
+            np.testing.assert_allclose(alone['bones']['left']['translation'], [-1.4, 1, 0], atol=1e-12)
+            np.testing.assert_allclose(alone['bones']['right']['translation'], [1, 1, 0], atol=1e-12)
+        self.assertEqual(self.rig.skeleton, before)
+        for wrong in ({'left': 'right'}, {'left': 'absent'}, {'absent': None}, {'left': ['right']}, ['left']):
+            with self.subTest(mapping=wrong):
+                self.refuses('ANIMATION_POSE_MAPPING', mirror_pose, self.rig, left, approved=True, mapping=wrong)
+
+    def test_a_symmetric_edit_sets_only_the_same_channels_of_the_partner(self):
+        own = edit_pose(self.rig, self.pose, bones={'right': {'scale': [2, 2, 2], 'translation': [3, 3, 3]}})
+        both = edit_pose(self.rig, own, bones={'left': {'translation': [-.6, 1, 0]}}, symmetric=True, approved=True)
+        np.testing.assert_allclose(both['bones']['right']['translation'], [.6, 1, 0], atol=1e-12)
+        self.assertEqual(both['bones']['right']['scale'], [2, 2, 2])
+        self.assertEqual(both['bones']['left'], {'translation': [-.6, 1, 0]})
+        edit = {'left': {'translation': [-.6, 1, 0]}}
+        self.refuses('RIG_MIRROR_APPROVAL', edit_pose, self.rig, own, bones=edit, symmetric=True)
+        self.refuses('ANIMATION_POSE_LOCK', edit_pose, self.rig, own, bones=edit, symmetric=True, approved=True, locked_bones=['right'])
+        self.refuses('ANIMATION_POSE_MAPPING', edit_pose, self.rig, own, bones={'left': {}, 'right': {}}, symmetric=True, approved=True)
+        self.refuses('ANIMATION_POSE_MAPPING', edit_pose, self.rig, own, bones={'root': {}}, symmetric=True, approved=True)
+
+    def test_morphs_swap_only_with_a_mapping(self):
+        mesh = self.rig.geometry.meshes[0]
+        for name, x in (('left', .2), ('right', -.2)):
+            mesh.morphs[name] = {'POSITION': np.tile([x, 0, 0], (len(mesh.positions), 1))}
+        source = edit_pose(self.rig, self.pose, morphs={'strip': {'left': .75, 'blink': .3}})
+        self.assertEqual(mirror_pose(self.rig, source, approved=True)['morphs'], source['morphs'])
+        pairs = {'left': 'right', 'right': 'left'}
+        mirrored = mirror_pose(self.rig, source, approved=True, morph_mapping={'strip': pairs})
+        self.assertEqual(mirrored['morphs']['strip'], {'left': 0., 'right': .75, 'blink': .3})
+        for wrong in ({'strip': {'left': 'right'}}, {'strip': {'left': None}}, {'strip': {'absent': 'absent'}}, {'absent': pairs}, {'strip': 1}, 1):
+            with self.subTest(mapping=wrong):
+                self.refuses('ANIMATION_POSE_MAPPING', mirror_pose, self.rig, source, approved=True, morph_mapping=wrong)
+
+
+class TransitionTests(PoseCase):
+    def test_a_transition_clip_moves_real_geometry(self):
+        target = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}}, morphs={'strip': {'blink': 1}})
+        clip = pose_transition(self.rig, self.pose, target, identifier='reach', duration_seconds=2, samples=3, fps=30)
+        self.assertEqual((clip['id'], clip['duration'], clip['fps']), ('reach', 2, 30))
+        self.assertEqual(clip['tracks'][0]['times'], [0, 1, 2])
+        for time in (0, .5, 1, 2):
+            self.assert_moved(evaluate_animation(self.rig, clip, time)['pose'], [time, 0, time/10])
+        locked = pose_transition(self.rig, self.pose, target, locked_bones=['b0'])
+        self.assert_moved(evaluate_animation(self.rig, locked, 1)['pose'], [0, 0, .2])
+
+    def test_a_clip_holds_a_morph_at_zero_against_its_authored_default(self):
+        self.rig.geometry.meshes[0].morph_defaults['blink'] = .5
+        open_eyes = edit_pose(self.rig, self.pose, morphs={'strip': {'blink': 0}})
+        clip = pose_transition(self.rig, open_eyes, open_eyes)
+        np.testing.assert_allclose(self.positions(evaluate_animation(self.rig, clip, .5)['pose']), self.positions(open_eyes), atol=1e-12)
+
+    def test_samples_are_even_independent_and_within_the_key_budget(self):
+        target = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}})
+        poses = transition_samples(self.rig, self.pose, target, samples=5)
+        self.assertEqual([pose['bones']['b0']['translation'][0] for pose in poses], [0, .5, 1, 1.5, 2])
+        back = transition_samples(self.rig, target, self.pose, samples=3)
+        self.assertEqual([pose['bones']['b0']['translation'][0] for pose in back], [2, 1, 0])
+        poses[4]['bones']['b0']['translation'][0] = 99
+        self.assertEqual(target['bones']['b0']['translation'], [2, 0, 0])
+        self.rig.manifest['limits']['keyframes'] = 5*(3*3+1)
+        transition_samples(self.rig, self.pose, target, samples=5)
+        self.refuses('ANIMATION_LIMIT', transition_samples, self.rig, self.pose, target, samples=6)
+
+
+class FileTests(PoseCase):
+    def test_a_pose_file_survives_the_round_trip_and_is_replaced_only_on_request(self):
+        path = self.root/'poses'/'reach.json'
+        moved = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [1, 0, 0]}})
+        save_pose(self.rig, path, moved)
+        self.assertEqual(load_pose(self.rig, str(path)), moved)
+        before = path.read_bytes()
+        self.refuses('ANIMATION_POSE_EXISTS', save_pose, self.rig, path, self.pose)
+        self.refuses('RIG_POSE_VERSION', save_pose, self.rig, path, {**moved, 'rig_version': '9.0.0'}, replace=True)
+        self.assertEqual(path.read_bytes(), before)
+        save_pose(self.rig, path, self.pose, replace=True)
+        self.assertEqual(load_pose(self.rig, path), self.pose)
+
+    def test_no_other_file_is_ever_replaced(self):
+        rig = fixture(self.root/'animated', animated=True)
+        damaged = self.root/'damaged.json'
+        damaged.write_text('{"kind": "hatch-3d-pose"')
+        before = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in self.root.rglob('*') if path.is_file()}
+        self.assertGreater(len(before), 8)
+        for path in [*before, rig.root]:
+            with self.subTest(path=path.name):
+                self.refuses('ANIMATION_POSE_EXISTS', save_pose, rig, path, neutral_pose(rig.skeleton), replace=True)
+        for path, digest in before.items():
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+
+    def test_links_are_not_followed(self):
+        path, link = self.root/'pose.json', self.root/'link.json'
+        save_pose(self.rig, path, self.pose)
+        broken = self.root/'broken.json'
+        try:
+            link.symlink_to(path)
+            broken.symlink_to(self.root/'absent.json')
+            (self.root/'folder').symlink_to(self.root/'real', target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest('This computer cannot make symbolic links.')
+        for target in (link, broken):
+            self.refuses('RIG_SYMLINK', load_pose, self.rig, target)
+            self.refuses('RIG_SYMLINK', save_pose, self.rig, target, self.pose, replace=True)
+        self.assertFalse((self.root/'absent.json').exists())
+        # A linked folder is an ordinary place to write.
+        (self.root/'real').mkdir()
+        save_pose(self.rig, self.root/'folder'/'pose.json', self.pose)
+        for folder in ('folder', 'real'):
+            self.assertEqual(load_pose(self.rig, self.root/folder/'pose.json'), self.pose)
+
+    def test_unusable_paths_and_contents_have_typed_failures(self):
+        blocked = self.root/'file'
+        blocked.write_text('x')
+        for code, path in (('ANIMATION_POSE_PATH', None), ('RIG_PATH', 'a\0b'), ('RIG_PATH', self.root/'a:b.json'),
+                           ('ANIMATION_POSE_PATH', blocked/'pose.json')):
+            with self.subTest(path=path):
+                self.refuses(code, save_pose, self.rig, path, self.pose)
+        for absent in (self.root/'absent.json', self.root/'absent'/'pose.json'):
+            self.refuses('RIG_MISSING_ASSET', load_pose, self.rig, absent)
+        with patch('animation3d_poses.open_payload', side_effect=RigError('RIG_PAYLOAD_IO', str(self.root))):
+            self.refuses('RIG_PAYLOAD_IO', load_pose, self.rig, blocked)
+        for code, text in (('RIG_JSON', '{'), ('RIG_JSON_DUPLICATE', '{"id": 1, "id": 2}'), ('RIG_SCHEMA', '[]')):
+            blocked.write_text(text)
+            self.refuses(code, load_pose, self.rig, blocked)
+        with blocked.open('wb') as stream:
+            stream.truncate(32*1024*1024+1)
+        self.refuses('RIG_LIMIT_JSON', load_pose, self.rig, blocked)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'Needs named pipes.')
+    def test_a_pipe_does_not_block(self):
+        os.mkfifo(self.root/'pipe')
+        self.refuses('RIG_MISSING_ASSET', load_pose, self.rig, self.root/'pipe')
+        self.refuses('ANIMATION_POSE_EXISTS', save_pose, self.rig, self.root/'pipe', self.pose, replace=True)
+
+
+class LibraryTests(PoseCase):
+    def test_a_name_never_changes_its_content(self):
+        library = PoseLibrary(self.rig)
+        moved = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [1, 0, 0]}})
+        digest = library.add(moved)
+        self.assertEqual(digest, object_hash(moved))
+        self.assertEqual(library.add(moved), digest)
+        self.refuses('ANIMATION_IDENTITY', library.add, self.pose)
+        library.get(moved['id'], digest)['bones']['b0']['translation'][0] = 9
+        self.assertEqual(library.get(moved['id'], digest), moved)
+        for wrong in (object_hash(self.pose), None, np.zeros(2)):
+            self.refuses('ANIMATION_HASH', library.get, moved['id'], wrong)
+        for name in ('absent', None, ['neutral']):
+            self.refuses('ANIMATION_REFERENCE', library.get, name, digest)
+        copy = library.duplicate(moved['id'], digest, 'copy')
+        self.assertEqual(library.entries(), {moved['id']: digest, 'copy': copy})
+        self.refuses('RIG_POSE_REFERENCE', library.add, {**self.pose, 'id': 'bad', 'bones': {'absent': {}}})
+        self.assertEqual(len(library.entries()), 2)
+
+    def test_poses_travel_through_files_and_can_be_compared(self):
+        library = PoseLibrary(self.rig)
+        rest = library.add(self.pose)
+        reach = library.add(edit_pose(self.rig, {**self.pose, 'id': 'reach'}, bones={'b0': {'translation': [1, 0, 0]}}))
+        self.assertAlmostEqual(library.compare('neutral', rest, 'reach', reach)['vertex_max_displacement_m']['strip'], 1)
+        path = self.root/'reach.json'
+        library.save('reach', reach, path)
+        self.refuses('ANIMATION_POSE_EXISTS', library.save, 'reach', reach, path)
+        library.save('reach', reach, path, replace=True)
+        self.assertEqual(PoseLibrary(self.rig).load(path), reach)
+
+    def test_later_changes_to_the_rig_do_not_reach_the_library(self):
+        library = PoseLibrary(self.rig)
+        before = deepcopy(self.pose)
+        self.rig.skeleton['version'] = '2.0.0'
+        library.add(before)
+        self.refuses('RIG_POSE_VERSION', library.add, {**before, 'id': 'later', 'rig_version': '2.0.0'})
+
+    def test_a_full_library_refuses_and_keeps_what_it_has(self):
+        size = len(json.dumps(self.pose, sort_keys=True, separators=(',', ':')))
+        for options in (dict(max_poses=1), dict(max_bytes=size)):
+            with self.subTest(options=options):
+                library = PoseLibrary(self.rig, **options)
+                digest = library.add(self.pose)
+                self.refuses('ANIMATION_LIMIT', library.add, {**self.pose, 'id': 'x'})
+                self.assertEqual(library.add(self.pose), digest)
+                self.assertEqual(library.entries(), {'neutral': digest})
+        self.refuses('ANIMATION_LIMIT', PoseLibrary(self.rig, max_bytes=size-1).add, self.pose)
+        for options in (dict(max_poses=0), dict(max_poses=4097), dict(max_poses=True), dict(max_bytes=64*1024*1024+1), dict(max_bytes=1.)):
+            self.refuses('ANIMATION_LIMIT', PoseLibrary, self.rig, **options)
+
+
+if __name__ == '__main__':
+    unittest.main()

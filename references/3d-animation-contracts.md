@@ -2,6 +2,8 @@
 
 Issue [#67](https://github.com/CompleteTech-Skills/creative-studio/issues/67) adds a separately versioned document family. It does not complete the timeline, cinematic renderer or parent [#13](https://github.com/CompleteTech-Skills/creative-studio/issues/13).
 
+Poses of a rig are edited, blended, mirrored and stored with [`animation3d_poses`](3d-animation-poses.md).
+
 ## Run and inspect
 
 Install the optional `requirements-rig.txt` environment, then:
