@@ -167,8 +167,14 @@ class TextureTests(unittest.TestCase):
         cases=[(value,numbers) for value in (None,'000',b'000',{0,.5,1},[[0],0,0],[10**400,0,0],[-10**400,0,0],[Fraction(10**400),0,0],
                     [Decimal('sNaN'),0,0],[np.zeros(2),np.zeros((2,2))],
                     ['0','0','0'],[False]*3,[0,0,True],[0.,0.,np.True_],[1j,0,0],np.array([False]*3),np.array(['0']*3),
-                    np.array([0,0,0],'datetime64[s]'),[np.timedelta64(0,'s')]*3,np.array([0,0,10**400],object),np.array([0,0,'0'],object))]
+                    np.array([0,0,0],'datetime64[s]'),np.zeros(3,'timedelta64[s]'),np.zeros(3,complex),[np.timedelta64(0,'s')]*3,np.array([0,0,10**400],object),np.array([0,0,'0'],object))]
         cases+=[(value,values) for value in ([],[0,0],0,np.zeros((1,3)),[float('nan'),0,0],[float('inf'),0,0],[1e39,0,0],[10**39,0,0],[-1,0,0])]
+        # NumPy stops at 64 dimensions, and its flat iterator already at 32.
+        def nested(depth,value=0):
+            for _ in range(depth):value=[value]
+            return value
+        cyclic=[];cyclic.append(cyclic)
+        cases+=[(nested(33),values),(nested(64),values),(nested(65),numbers),(cyclic,numbers)]
         for argument in ('color_low','color_high'):
             for value,message in cases:
                 with self.subTest(argument=argument,value_type=type(value).__name__),warnings.catch_warnings(),self.assertRaises(RigError) as caught:
@@ -215,6 +221,9 @@ class TextureTests(unittest.TestCase):
                 self.assertEqual(caught.exception.report['code'],'TEXTURE_PIXELS')
                 with self.assertRaises(RigError) as caught:t.normal_from_height(pixels[:,:,0].astype(dtype))
                 self.assertEqual(caught.exception.report['code'],'TEXTURE_HEIGHT')
+        for call,values,code in ((t.encode_png,np.zeros((2,2,3),complex),'TEXTURE_PIXELS'),(t.normal_from_height,np.zeros((2,2),complex),'TEXTURE_HEIGHT')):
+            with self.assertRaises(RigError) as caught:call(values)
+            self.assertEqual(caught.exception.report['code'],code)
         with self.assertRaises(RigError) as caught:t.validate_uvs([uv],[[0,1,10**400]])
         self.assertEqual(caught.exception.report['code'],'TEXTURE_UV')
 

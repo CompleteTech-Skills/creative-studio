@@ -92,7 +92,7 @@ def _numbers(value, code, name, dtype=None):
             real = value.dtype.kind in "iuf"
         else:
             real = all(issubclass(kind, (Real, Decimal)) and kind not in (bool, np.timedelta64)
-                       for kind in set(map(type, np.asarray(value, object).flat)))
+                       for kind in set(map(type, np.asarray(value, object).ravel())))
         if real:
             with np.errstate(over="ignore"): return np.asarray(value, dtype)
     except (OverflowError, ValueError): pass
