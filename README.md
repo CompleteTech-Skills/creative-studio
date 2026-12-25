@@ -259,10 +259,13 @@ For other applications, see [profiles and exports](references/profiles-and-expor
 The revised pipeline adds [explicit imports and structured identity](references/sources-and-identity.md), [source-bound extraction annotations and a local review desk](references/extraction-and-review.md), [portable archives and operational budgets](references/portability-and-operations.md), and [bounded state-machine playback](references/playback-and-extensions.md). Exported files, local adapter tests and external integrations are reported separately; these examples do not establish live integrations.
 
 ```powershell
+python -m pip install -r requirements-delivery.txt
 python scripts/doctor.py
 python scripts/demonstrate.py --all --output-dir output/capability-demos
-python -m unittest discover -s tests -v
+python scripts/test_rig_gate.py compatibility
 ```
+
+These are the 2D commands. [Environments and optional tools](#environments-and-optional-tools) lists what 3D work and each external tool add.
 
 Each demonstration produces real inspectable files, a review desk and `acceptance.json`. All demonstrations are explicitly synthetic fixtures, with no model calls or live installation. [Traceability and validation](references/traceability.md) maps every requirement to evidence.
 
@@ -410,9 +413,34 @@ flowchart LR
 
 More detail lives in [`SKILL.md`](SKILL.md), [`references/animation-rows.md`](references/animation-rows.md), [`references/codex-pet-contract.md`](references/codex-pet-contract.md) and [`references/qa-rubric.md`](references/qa-rubric.md).
 
-Run `python -m unittest discover -s tests -v` for the complete local regression suite, including model-free reconstruction checks against retained non-fixture pilot sources. These tests do not call imagegen or confer artwork approval. `python tests/fixture_workflow.py --output-dir C:/work/hatch-fixture-demo --profile examples/web-status.json` creates a clearly labeled legacy demonstration without calling imagegen or installing a pet.
+### Environments and optional tools
 
-For the existing 2D suite, use a separate environment with `requirements-delivery.txt` and a local Playwright Chromium binary, then run `HATCH_DECOMPOSITION_BROWSER_TEST=1 python scripts/test_rig_gate.py compatibility`. For complete discovery including the optional 3D tests, install `requirements-test.txt` and `requirements-rig-test.txt` in another environment and run `python -m unittest discover -s tests -v`. These environments have different pinned dependency versions; do not combine the delivery and rig requirement files. Install Chromium separately inside **each** environment with its own `python -m playwright install chromium`; the pinned Playwright versions require different browser builds. Set `HATCH_DECOMPOSITION_BROWSER_TEST=1` when running either suite to opt into the decomposition browser regression. Blender, the Khronos validator and opt-in browser checks have separate setup and release gates in [the 3D guide](references/3d-rigging.md); an optional-tool skip is not an interoperability pass. The standalone `scripts/doctor.py` reports local capabilities without requiring browser tools.
+Install only the row you need. Ordinary 2D use needs no 3D package, Blender, Node or browser. The tested Python is 3.12, except where a row says otherwise.
+
+| Use | Install with `python -m pip install` | What it adds |
+| --- | --- | --- |
+| **Minimal 2D**: hatch, export and test the 2D pipeline | `-r requirements-delivery.txt` | Pillow, jsonschema and the Playwright package |
+| **3D commands**: `rig.py`, `model3d.py` and other 3D scripts | `"Pillow>=10.1" -r requirements-rig.txt` | NumPy, jsonschema and strict JPEG checks |
+| **Full 3D rigging and contract suite** | `-r requirements-rig-test.txt` | The 3D packages, Pillow, Playwright and pygltflib |
+| Optional [image analysis](references/decomposition-analysis.md) | `-r requirements-analysis.txt` | OpenCV |
+| Optional [PyBullet physics worker](references/physics-backends.md) | `-r requirements-physics-pybullet.txt`, on Python 3.11 | PyBullet and its own NumPy |
+
+Give each row its own virtual environment. `requirements-delivery.txt` and `requirements-rig-test.txt` pin different versions, so pip cannot install them together. `requirements-test.txt` only lists the oldest 2D versions; no gate uses it, and it has no 3D packages.
+
+These external tools are optional, and pip does not install them:
+
+| Tool | Tested version | Needed for | Setup |
+| --- | --- | --- | --- |
+| Blender | 4.5.3 LTS | `.blend` import and export, Blender renders, physics | [Checksum and install guide](tools/rig/README.md), then set `HATCH_BLENDER` |
+| Node.js with the Khronos glTF Validator | Node 22, validator 2.0.0-dev.3.10 | Independent glTF checks; Node alone also runs some 2D tests | `npm ci --ignore-scripts --prefix tools/rig` |
+| Playwright Chromium | The build each Playwright version selects | Browser previews and browser tests | `python -m playwright install chromium`, in **each** environment |
+| FFmpeg and ffprobe | No fixed version | Movies and silent video | On `PATH` |
+| Krita | No fixed version | One native editor test | On `PATH`, or set `HATCH_KRITA_EXECUTABLE` |
+| OpenSCAD, FreeCAD, CadQuery/OCP, OpenUSD (`usd-core`) | None yet | Planned CAD and USD work; no command or gate here runs them | Nothing to install |
+
+`python scripts/doctor.py` and `python scripts/rig.py doctor` report what is installed. [Test environments and gates](CONTRIBUTING.md#test-environments-and-gates) gives the exact command for each check. The tests do not call imagegen or confer artwork approval, and a skipped optional tool is not an interoperability pass.
+
+`python tests/fixture_workflow.py --output-dir C:/work/hatch-fixture-demo --profile examples/web-status.json` creates a clearly labeled legacy demonstration without calling imagegen or installing a pet.
 
 See [contributor and triage guidance](CONTRIBUTING.md) for evidence terminology,
 label governance and the separation between local tests, CI and production review.

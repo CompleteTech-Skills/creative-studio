@@ -33,6 +33,50 @@ interfaces must explicitly convert coordinate and time domains rather than
 reinterpret the fixed 2D contracts. General 3D programs remain separate from
 the implemented rigging and 2D production capabilities.
 
+## Test environments and gates
+
+The [README matrix](README.md#environments-and-optional-tools) lists every
+environment and optional tool. Run each gate in its own environment, on Python
+3.12. A gate passes when its command exits with 0.
+
+| Check | Environment | Command | Optional tools |
+| --- | --- | --- | --- |
+| 2D compatibility | `requirements-delivery.txt` | `python scripts/test_rig_gate.py compatibility` | Node, FFmpeg and Chromium tests are skipped when the tool is missing |
+| 2D delivery | `requirements-delivery.txt` | `python scripts/verify_public_delivery.py --destination output/delivery-2d --tests --test-scope 2d` | Needs Git, Node, FFmpeg, ffprobe and Chromium; an unexpected skip fails |
+| 3D contracts and math | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py schema-math` | None needed |
+| Skinning | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py skinning` | None needed |
+| Animation and IK | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py animation-ik` | None needed |
+| Import and export | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py interoperability` | Needs Node and the Khronos validator, with `HATCH_RIG_INTEROP_TEST=1` |
+| Operations and archives | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py operations-archive` | None needed |
+| Model3D | `requirements-rig-test.txt` | `python -m unittest discover -s tests -p "test_model3d_*.py" -v` | Khronos validator tests are skipped when it is missing |
+| Everything, with strict skips | `requirements-rig-test.txt` | `python scripts/verify_public_delivery.py --destination output/delivery-all --tests --test-scope all` | Needs Linux, an account other than root, and every tool and switch below; an unexpected skip fails |
+
+`--destination` must name a new directory. Add `--render --video` to the 2D
+delivery command for the complete gate that CI runs. CI runs the 3D checks as
+separate jobs, never as `--test-scope all`.
+
+To run every test file, use the last command. Without every tool it ends with an
+error, but it still runs all files, and `tests.log` in the destination lists each
+failure and skip. Avoid `python -m unittest discover -s tests` for this: it puts
+all tests in one process, and the continuity tests that limit the memory of their
+own process can then fail.
+
+Some tests stay off until a switch is set to `1`:
+
+| Switch | What it runs | Also set |
+| --- | --- | --- |
+| `HATCH_DECOMPOSITION_BROWSER_TEST` | Component editor in Chromium; the delivery command sets it itself | |
+| `HATCH_RIG_INTEROP_TEST` | Khronos glTF Validator | |
+| `HATCH_RIG_BROWSER_TEST` | Three.js playback in Chromium | |
+| `HATCH_RIG_BLENDER_TEST` | Rig and scene round trips in Blender | `HATCH_BLENDER` |
+| `HATCH_CAMERA3D_BLENDER_TEST` | [Camera optics](references/camera3d-optics.md) in Blender | `HATCH_BLENDER`, `HATCH_CAMERA_TEST_SITE` |
+| `HATCH_LOOKDEV_BLENDER_TEST`, `HATCH_LOOKDEV_TEXTURE_TEST` | Material renders in Blender | `HATCH_BLENDER` |
+| `HATCH_PHYSICS_BACKEND_TEST` | [Physics solvers](references/physics-backends.md) | `HATCH_BLENDER`, `HATCH_PYBULLET_PYTHON` |
+
+In a POSIX shell, put a switch before the command, as in
+`HATCH_RIG_INTEROP_TEST=1 python scripts/test_rig_gate.py interoperability`. In
+PowerShell, run `$env:HATCH_RIG_INTEROP_TEST = '1'` first.
+
 ## Evidence and review
 
 Describe the exact source revision, commands, environment, results and skips.
