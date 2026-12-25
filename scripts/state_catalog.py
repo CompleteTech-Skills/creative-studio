@@ -14,12 +14,13 @@ import sys
 import re
 from pathlib import Path
 
-from asset_contracts import MAX_SOURCE_PIXELS, check_resources, hash_object, sha, strict_keys
+from asset_contracts import MAX_SOURCE_PIXELS, check_resources, hash_object, read_input_json, sha, strict_keys
 from profile_spec import RESERVED_STATES, indexed_frames, load_profile, profile_hash
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LIBRARY = ROOT / 'state-library'
 DEFAULT_STATE_LIMIT = 32
+MAX_CATALOG_BYTES = 16 * 1024 * 1024
 LIBRARY_FILES = ('catalog.json', 'packs.json', 'archetypes.json', 'recipes.json', 'animation-recipes.json')
 SLUG = re.compile(r'[a-z0-9][a-z0-9-]*\Z')
 HASH = re.compile(r'[0-9a-f]{64}\Z')
@@ -93,7 +94,7 @@ def _keys(value, allowed, context, required=()):
 def _read_json(path):
     path = Path(path)
     # Catalog extensions are local data files, never executable plugin modules.
-    _require(path.is_file() and path.stat().st_size <= 16 * 1024 * 1024,
+    _require(path.is_file() and path.stat().st_size <= MAX_CATALOG_BYTES,
              str(path) + ' must be a JSON file no larger than 16 MiB')
     def unique_pairs(pairs):
         result = {}
@@ -509,12 +510,12 @@ def load_library(path=None, *, pack_files=(), catalog_files=()):
             else:
                 document[key].append(copy.deepcopy(record)); current[record['id']] = record
     for path in pack_files:
-        extension = _read_json(path); _root(extension, 'packs')
+        extension = read_input_json(path, 'custom pack file', MAX_CATALOG_BYTES); _root(extension, 'packs')
         merge(documents['packs.json'], extension, 'packs', 'custom pack')
         sources.append({'name': Path(path).name, 'sha256': sha(path)})
     processed_extensions = set()
     for path in catalog_files:
-        extension = _read_json(path); _root(extension, 'states', {'catalog_version', 'categories', 'entry_transitions'})
+        extension = read_input_json(path, 'catalog extension file', MAX_CATALOG_BYTES); _root(extension, 'states', {'catalog_version', 'categories', 'entry_transitions'})
         extension_hash = hash_object(extension)
         if extension_hash in processed_extensions:
             sources.append({'name': Path(path).name, 'sha256': sha(path)})
@@ -1123,7 +1124,7 @@ def main(argv=None):
             result = {'kind': 'animation' if args.animation else 'transition',
                       'recipes': [recipes[args.recipe]] if args.recipe else list(recipes.values())}
         elif command == 'compile':
-            selection = validate_selection(_read_json(args.selection)) if args.selection else {'schema_version': 1}
+            selection = validate_selection(read_input_json(args.selection, 'state selection', MAX_CATALOG_BYTES)) if args.selection else {'schema_version': 1}
             mapping = {'state': 'states', 'pack': 'packs', 'capability': 'capabilities', 'approve_prop': 'approved_props'}
             for source, target in mapping.items():
                 value = getattr(args, source)

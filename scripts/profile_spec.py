@@ -7,7 +7,7 @@ import json
 import math
 import re
 from pathlib import Path
-from asset_contracts import RESAMPLING, check_resources, strict_keys
+from asset_contracts import RESAMPLING, check_resources, read_input_json, strict_keys
 
 DEFAULT_PROFILE = Path(__file__).resolve().parents[1] / 'profiles' / 'codex-v1.json'
 FORMATS = {'frames', 'atlas', 'gif', 'webp', 'browser', 'cards', 'flipbook', 'board', 'stimuli', 'cursor', 'craft'}
@@ -268,7 +268,9 @@ def validate_export_options(p):
 def load_profile(path=None) -> dict:
     if isinstance(path, dict):
         return validate_profile(path)
-    return validate_profile(json.loads(Path(path or DEFAULT_PROFILE).read_text(encoding='utf-8')))
+    if path:
+        return validate_profile(read_input_json(path, 'profile'))
+    return validate_profile(json.loads(DEFAULT_PROFILE.read_text(encoding='utf-8')))
 
 
 def profile_hash(profile) -> str:

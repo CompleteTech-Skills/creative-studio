@@ -18,7 +18,7 @@ import zipfile
 
 from PIL import Image
 from profile_spec import load_profile
-from asset_contracts import versions, resolve_ref, check_image, hash_object, REVIEW_DIMENSIONS, generation_projection, extraction_projection, MAX_SOURCE_BYTES
+from asset_contracts import versions, resolve_ref, check_image, hash_object, REVIEW_DIMENSIONS, generation_projection, extraction_projection, read_input_json, MAX_SOURCE_BYTES
 
 SCRIPTS = Path(__file__).resolve().parent
 SCHEMA = 3
@@ -26,6 +26,7 @@ RETRIES = 3
 
 
 def read(path):
+    """Read a file this controller wrote; user-supplied files use read_input_json."""
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
@@ -709,7 +710,7 @@ def ingest(root, data, name, source, token, note, used_inputs, fixture=False):
         raise ValueError('generation token is not active')
     if fixture != bool(data.get('fixture_mode')):
         raise ValueError('fixture artifacts require an explicitly fixture-only run; production must use imagegen')
-    receipt = input_json(used_inputs)
+    receipt = read_input_json(used_inputs, 'generation receipt')
     receipt = receipt.get('receipt_template', receipt)
     if receipt.get('generation_skill') != ('$fixture' if fixture else '$imagegen'):
         raise ValueError('generation receipt must identify installed imagegen (or fixture-only source)')
@@ -1037,7 +1038,7 @@ def review_template(root, data):
 
 def review(root, data, receipt):
     require_valid(root, data)
-    value = read(receipt)
+    value = read_input_json(receipt, 'review receipt')
     states = {s['id'] for s in load_profile(root / 'profile.json')['states']}
     if not isinstance(value.get('reviewer'), str) or not value['reviewer'].strip() or value.get('artifact_hashes') != artifact_hashes(root):
         raise ValueError('review must name reviewer and bind exact current artifact_hashes from review-template')
@@ -1166,7 +1167,7 @@ def package(root, data, destination):
 
 def verify_package(package):
     package = Path(package).resolve()
-    receipt = read(package / 'receipt.json')
+    receipt = read_input_json(package / 'receipt.json', 'package receipt')
     if receipt.get('schema_version') != 2 or not isinstance(receipt.get('files'), dict) or not receipt['files']:
         raise ValueError('missing or unsupported package receipt')
     if tree_hashes(package, ('receipt.json',)) != receipt['files']:
@@ -1220,7 +1221,7 @@ def _existing_install(destination):
         verify_package(destination)
         return
     # Legacy Codex package: only the exact manifest and its sprite are replaceable.
-    value = read(destination / 'pet.json') if (destination / 'pet.json').is_file() else {}
+    value = read_input_json(destination / 'pet.json', 'installed pet.json') if (destination / 'pet.json').is_file() else {}
     sprite = value.get('spritesheetPath')
     if sprite not in ('spritesheet.webp', 'spritesheet.png') or set(p.name for p in destination.iterdir()) != {'pet.json', sprite}:
         raise ValueError('destination contains unrecognized/unrelated files; choose an isolated package directory')
@@ -1488,7 +1489,7 @@ def annotate(root, data, name, path):
         raise ValueError('annotations require a current state source')
     from extraction_annotations import annotated_source
     from extract_strip_frames import mask_background, load_extraction_config
-    value = read(path)
+    value = read_input_json(path, 'extraction annotation')
     config = load_extraction_config(root)
     with Image.open(root / job['output_path']) as image:
         masked, _ = mask_background(image, tuple(config['chroma_key']), config['key_threshold'], config['background'], config['holes'], config['edge_cleanup'])
@@ -1510,7 +1511,7 @@ def calibrate(root, data, path, apply=False):
     from statistics import median
     from types import SimpleNamespace
     from extraction_annotations import rectangle
-    value = read(path)
+    value = read_input_json(path, 'calibration file')
     if not isinstance(value, list) or not value:
         raise ValueError('calibration needs a list of measured source body rectangles')
     ratios = []

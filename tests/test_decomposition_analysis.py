@@ -51,6 +51,15 @@ class AnalysisTests(unittest.TestCase):
         p=self.home/'response.json';atomic_json(p,response or self.response(job))
         return analysis.ingest(self.root,job['job'],p)
 
+    def test_response_number_that_overflows_to_infinity_is_refused(self):
+        job = self.prepare()
+        response = self.response(job)
+        response['annotation']['extensions'] = {'measured': 0.25}
+        path = self.home / 'overflow.json'
+        path.write_text(json.dumps(response).replace('0.25', '1e999'), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'finite'):
+            analysis.ingest(self.root, job['job'], path)
+
     def test_source_reader_rejects_replaced_nonregular_leaf_without_waiting(self):
         import rig_errors
         if os.name == 'nt' or not hasattr(os, 'O_NOFOLLOW'):

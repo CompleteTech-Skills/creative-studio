@@ -16,7 +16,8 @@ from types import SimpleNamespace
 from PIL import Image
 from PIL import ImageDraw
 from profile_spec import load_profile
-from asset_contracts import validate_identity, reference_roles, check_image
+from asset_contracts import (InputFileError, check_image, parse_input_json, read_input_bytes, read_input_json,
+                             reference_roles, validate_identity)
 from style_registry import resolve_style, validate_snapshot, compatibility_warnings, preset_mapping
 
 # Module defaults come from the same profile as every deterministic consumer.
@@ -371,9 +372,13 @@ def discovery_guidance(path: Path | None) -> dict:
     """Read the established JSON or brief markdown handoff without losing avoidances."""
     if path is None:
         return {"avoid": [], "sources": [], "text": "", "uncertainty": "No researched brand guidance supplied."}
-    text = path.read_text(encoding="utf-8")
+    payload = read_input_bytes(path, "brand discovery")
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeError as exc:
+        raise InputFileError("brand discovery is not UTF-8 text") from exc
     if path.suffix.lower() == ".json" or text.lstrip().startswith("{"):
-        value = json.loads(text)
+        value = parse_input_json(payload, "brand discovery")
         if not isinstance(value, dict):
             raise ValueError("brand discovery must be an object")
         avoid = value.get("avoid", value.get("brand_avoid", []))
@@ -654,9 +659,9 @@ def main() -> None:
     args.profile_data = profile
     ATLAS = dict(profile["layout"])
     ROWS = [(s["id"], i, s["frames"], s["purpose"]) for i, s in enumerate(profile["states"])]
-    raw_constraints = json.loads(Path(args.constraints).read_text(encoding="utf-8")) if args.constraints else {}
-    args.identity = validate_identity(json.loads(Path(args.identity).read_text(encoding='utf-8')) if args.identity else None, profile)
-    selection_path = Path(args.state_selection).expanduser().resolve() if args.state_selection else None
+    raw_constraints = read_input_json(args.constraints, 'constraints') if args.constraints else {}
+    args.identity = validate_identity(read_input_json(args.identity, 'identity') if args.identity else None, profile)
+    selection_path = Path(args.state_selection).expanduser() if args.state_selection else None
     if selection_path is None and args.profile:
         companion = Path(args.profile).expanduser().resolve().with_suffix('.selection.json')
         if companion.is_file():
@@ -665,13 +670,13 @@ def main() -> None:
     if selection_path is not None:
         from state_selection import read_selection
         selection = read_selection(selection_path, profile, args.identity)
-    roles = reference_roles(json.loads(Path(args.reference_roles).read_text(encoding='utf-8')) if args.reference_roles else None, len(args.reference))
+    roles = reference_roles(read_input_json(args.reference_roles, 'reference roles') if args.reference_roles else None, len(args.reference))
 
     raw_reference_paths = [
         Path(raw_path).expanduser().resolve() for raw_path in args.reference
     ]
     raw_brand_discovery_path = (
-        Path(args.brand_discovery_file).expanduser().resolve()
+        Path(args.brand_discovery_file).expanduser()
         if args.brand_discovery_file.strip()
         else None
     )
@@ -842,4 +847,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except InputFileError as exc:
+        raise SystemExit(str(exc))  # A refused file needs no traceback of local paths.

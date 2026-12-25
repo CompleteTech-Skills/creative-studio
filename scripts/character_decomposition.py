@@ -18,7 +18,7 @@ import uuid
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat, UnidentifiedImageError
 
-from asset_contracts import check_image, hash_object, sha, validate_identity, MAX_SOURCE_BYTES
+from asset_contracts import check_image, hash_object, read_input_json, sha, validate_identity, MAX_SOURCE_BYTES
 from decomposition_masks import (MAX_COMPONENTS, MAX_MASK_PIXELS, MAX_TOTAL_RUNS, apply_mask, binary, count,
     decode_mask, identify_foreground, intersect, mask_to_runs, palette, quality, subtract,
     union, character_candidates)
@@ -88,7 +88,7 @@ def _annotation(value, source_hash, image, base):
             'note': 'No semantic analyzer was called. Identify and review components using source-bound annotations.',
             'orientation': 'unknown', 'components': [], 'extensions': {}}
     else:
-        result = read_json(value) if isinstance(value, (str, Path)) else copy.deepcopy(value)
+        result = read_input_json(value, 'decomposition annotation', MAX_JSON_BYTES) if isinstance(value, (str, Path)) else copy.deepcopy(value)
     validate_structure(result, ANNOTATION_SCHEMA, 'decomposition annotation')
     if result['source_sha256'] != source_hash:
         raise ValueError('annotation must bind the exact original source sha256')
