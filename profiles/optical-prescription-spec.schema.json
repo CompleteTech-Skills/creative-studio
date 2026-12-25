@@ -1,0 +1,289 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch optical-prescription-spec v1",
+  "description": "Structural validation only; runtime checks indices, names, apertures, gaps and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "optical-prescription-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "unit": "meter",
+        "angles": "degree",
+        "wavelength": "nanometers-in-standard-air",
+        "axes": "right-handed-y-up-z-forward",
+        "origin": "vertex-of-the-first-surface",
+        "light": "travels-toward-plus-z-from-infinity-through-air-unless-a-field-says-otherwise",
+        "field_angle": "light-travels-along-(0,sin,cos)",
+        "surfaces": "in-the-order-the-light-meets-them",
+        "radius": "positive-when-the-center-of-curvature-is-toward-plus-z",
+        "stop": "flat_stop-or-else-the-first-surface",
+        "clear_radius": "light-farther-from-the-axis-of-the-surface-is-blocked",
+        "sag": "z=r^2/R/(1+sqrt(1-(1+k)*r^2/R^2))+a4*r^4+a6*r^6+...",
+        "normal": "(-dz/dx,-dz/dy,1)-scaled-to-length-1",
+        "shape": "the-formula-itself-never-flat-facets",
+        "tilt": "right-handed-about-plus-x-through-the-vertex"
+      }
+    },
+    "glass_catalog": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1048576
+            }
+          },
+          "required": [
+            "path",
+            "sha256",
+            "bytes"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The optical-glass-catalog that has the media. Null for the standard catalog."
+    },
+    "spectral_lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}(?![\\s\\S])",
+            "description": "C, d, F, e and g stand for the usual lines. Other names are free."
+          },
+          "wavelength_nm": {
+            "type": "number",
+            "minimum": 150,
+            "maximum": 20000,
+            "description": "Wavelength in air."
+          }
+        },
+        "required": [
+          "id",
+          "wavelength_nm"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "primary_line": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}(?![\\s\\S])",
+      "description": "The id of the line that defines the focus."
+    },
+    "field_angles_deg": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": -89,
+        "maximum": 89,
+        "description": "Angle between the arriving light and +Z. Positive light travels upward."
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "surfaces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "enum": [
+              "sphere",
+              "conic_asphere",
+              "flat_stop"
+            ],
+            "description": "flat_stop is the aperture stop, which bends no light."
+          },
+          "radius_m": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 1e-05,
+                "maximum": 1000000.0,
+                "description": "The center of curvature is toward +Z."
+              },
+              {
+                "type": "number",
+                "minimum": -1000000.0,
+                "maximum": -1e-05,
+                "description": "The center of curvature is toward -Z."
+              },
+              {
+                "const": "inf"
+              }
+            ],
+            "description": "Radius of curvature at the vertex, or the text inf for a flat surface."
+          },
+          "asphere": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "conic_constant": {
+                    "type": "number",
+                    "minimum": -1000000.0,
+                    "maximum": 1000000.0,
+                    "description": "k: 0 for a sphere, -1 for a parabola, below -1 for a hyperbola."
+                  },
+                  "aspheric_coefficients": {
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "minimum": -1e+60,
+                      "maximum": 1e+60
+                    },
+                    "minItems": 0,
+                    "maxItems": 8,
+                    "description": "a4, a6, a8 and so on, for r in meters: a4 is in m^-3, a6 in m^-5."
+                  }
+                },
+                "required": [
+                  "conic_constant",
+                  "aspheric_coefficients"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only for conic_asphere, otherwise null."
+          },
+          "tilt_x_deg": {
+            "type": "number",
+            "minimum": -80,
+            "maximum": 80,
+            "description": "Turn of a flat sphere surface about +X. A positive angle leans its upper side toward +Z."
+          },
+          "clear_radius_m": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1,
+            "description": "Half the diameter that lets light through, across the axis of the surface."
+          },
+          "thickness_m": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Distance along +Z to the next vertex, or to the image plane after the last surface. There, null puts the image plane at the paraxial focus of primary_line."
+          },
+          "medium_after": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}(?![\\s\\S])",
+            "description": "What fills the space behind this surface: air or a glass of the catalog."
+          }
+        },
+        "required": [
+          "type",
+          "radius_m",
+          "asphere",
+          "tilt_x_deg",
+          "clear_radius_m",
+          "thickness_m",
+          "medium_after"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 128
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435456
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "glass_catalog",
+    "spectral_lines",
+    "primary_line",
+    "field_angles_deg",
+    "surfaces"
+  ]
+}

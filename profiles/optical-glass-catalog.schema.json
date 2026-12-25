@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch optical-glass-catalog v1",
+  "description": "Structural validation only; runtime checks indices, names, apertures, gaps and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "optical-glass-catalog"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "wavelength": "nanometers-in-standard-air",
+        "refractive_index": "relative-to-air-at-temperature_c-and-101.325-kPa",
+        "sellmeier_3": "n^2-1=sum(b*L^2/(L^2-c_um2))-with-L-in-micrometers",
+        "v_d": "(n_d-1)/(n_F-n_C)",
+        "materials": "same-index-in-every-direction-unless-a-field-says-otherwise"
+      }
+    },
+    "glasses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}(?![\\s\\S])",
+            "description": "Name that a prescription uses. air and vacuum are reserved."
+          },
+          "dispersion": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "formula": {
+                "enum": [
+                  "sellmeier_3"
+                ]
+              },
+              "b": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "B1, B2 and B3, without a unit. 0 for a term that is not used."
+              },
+              "c_um2": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": -1,
+                  "maximum": 1000000.0
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "C1, C2 and C3 in square micrometers. 0 for a term that is not used."
+              }
+            },
+            "required": [
+              "formula",
+              "b",
+              "c_um2"
+            ]
+          },
+          "wavelength_min_nm": {
+            "type": "number",
+            "minimum": 150,
+            "maximum": 20000,
+            "description": "Shortest wavelength at which the formula holds."
+          },
+          "wavelength_max_nm": {
+            "type": "number",
+            "minimum": 150,
+            "maximum": 20000,
+            "description": "Longest wavelength at which the formula holds."
+          },
+          "temperature_c": {
+            "type": "number",
+            "minimum": -100,
+            "maximum": 200,
+            "description": "Temperature of the glass and of the air, in degrees Celsius."
+          },
+          "n_d": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 5,
+            "description": "Index at the d line. It must agree with the formula."
+          },
+          "v_d": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "Abbe number. It must agree with the formula."
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Where the numbers come from, for a person to read."
+          }
+        },
+        "required": [
+          "id",
+          "dispersion",
+          "wavelength_min_nm",
+          "wavelength_max_nm",
+          "temperature_c",
+          "n_d",
+          "v_d",
+          "source"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 1024
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435456
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "glasses"
+  ]
+}
