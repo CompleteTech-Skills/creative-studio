@@ -66,6 +66,38 @@ fields for the existing native geometry exporter; it explicitly rejects native
 subsurface scattering because this subset has no corresponding glTF extension.
 Returning glTF fields alone does not establish a rendered export roundtrip.
 
+### Several looks in one glTF
+
+`lookdev_gltf_variants` stores several looks of the same meshes in one GLB or glTF
+through `KHR_materials_variants`. Geometry and textures are written once.
+
+```python
+from lookdev_gltf_variants import MaterialVariants, import_variants
+from rig_gltf import export_geometry
+
+# Per native mesh ID: variant index -> index into geometry.materials.
+looks = MaterialVariants(['painted_red', 'brushed_steel'], {'body': {0: 0, 1: 1}})
+export_geometry(geometry, 'product.glb', variants=looks)
+model, looks = import_variants('product.glb')
+```
+
+`export_gltf` takes the same argument for a rigged character, and
+`model3d_interchange.export_mesh` for a published mesh. `export_mesh` reads the looks back
+before publishing and lists their names as `material_variants` in its manifest. OBJ
+cannot hold them and is refused.
+
+A mesh without a mapping for the active variant keeps its default material. The index
+identifies a variant, because the extension allows repeated names. Material extensions
+that any look uses are declared in `extensionsUsed`. Export and import reject invalid
+indices, a variant mapped twice on one primitive, and a look whose textures need a
+coordinate set the mesh lacks.
+
+Use `import_variants` for these files. The other importers still refuse them, because
+their geometry records hold one material per mesh and would lose the other looks.
+Names and extras on individual mappings are not kept; `report['material_variants']`
+lists any that were left behind. A file that lists the extension in
+`extensionsRequired` is refused.
+
 ## Verification and limitations
 
 Run ordinary admission tests without Blender:
