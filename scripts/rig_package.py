@@ -154,11 +154,15 @@ def restore_rig(archive_path,destination,*,limits=None):
             infos=archive.infolist();names={};total=0
             require(len(infos)<=limits['archive_files'],'RIG_ARCHIVE_LIMIT','Archive contains too many entries.')
             for info in infos:
+                if not 0 <= info.header_offset < archive.start_dir:
+                    raise RigError('RIG_ARCHIVE_FORMAT', 'ZIP member offset is outside the archive.',
+                                   stage='restore', asset=info.filename, preserved=str(archive_path),
+                                   correction='Use a complete ZIP archive.')
                 require(info.orig_filename==info.filename and not info.is_dir(),'RIG_ARCHIVE_PATH','Only regular file entries are accepted.')
                 name=portable_name(info.filename);key=name.casefold()
                 require(key not in names,'RIG_ARCHIVE_COLLISION','Duplicate or case-aliased archive member.')
                 mode=stat.S_IFMT(info.external_attr>>16)
-                require(mode in (0,stat.S_IFREG) and not info.flag_bits&1,'RIG_ARCHIVE_TYPE','Links, special files and encrypted entries are unsupported.')
+                require(mode in (0,stat.S_IFREG) and not info.flag_bits & (1 | 0x20 | 0x40),'RIG_ARCHIVE_TYPE','Links, special files and unsupported ZIP features are refused.')
                 names[key]=name;total+=info.file_size
                 require(total<=limits['archive_bytes'],'RIG_ARCHIVE_LIMIT','Expanded archive exceeds its byte budget.')
             require('inventory.json' in names.values(),'RIG_ARCHIVE_INVENTORY','Archive inventory is missing or uses an aliased name.')
@@ -200,13 +204,7 @@ def restore_rig(archive_path,destination,*,limits=None):
                         written+=len(chunk);require(written<=entry['bytes'],'RIG_ARCHIVE_SIZE','Expanded file exceeds inventory.')
                         output.write(chunk);digest.update(chunk)
                 require(digest.hexdigest()==entry['sha256'],'RIG_ARCHIVE_HASH','Restored bytes failed their hash.',asset=name)
-        try:
-            rig=load_rig(temporary)
-        except RigError as exc:
-            if exc.report['code'] not in ('RIG_BINARY_FORMAT', 'RIG_BINARY_CODEC'):raise
-            raise RigError('RIG_ARCHIVE_CODEC' if exc.report['code']=='RIG_BINARY_CODEC' else 'RIG_ARCHIVE_FORMAT',
-                'Restored native ZIP input could not be decoded.', stage='restore', asset=exc.report['asset'],
-                observed=exc.report['observed'], correction=exc.report['correction'], preserved=str(archive_path)) from exc
+        rig=load_rig(temporary)
         require(rig_signature(rig.manifest)==inventory['rig_sha256'],'RIG_ARCHIVE_HASH','Restored rig signature differs.')
         _rename_no_replace(temporary,destination)
         return dict(path=str(destination),rig_sha256=inventory['rig_sha256'],files=len(entries),verified=True)

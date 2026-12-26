@@ -130,24 +130,49 @@ class RestoreErrorTests(unittest.TestCase):
         stream=io.BytesIO()
         with zipfile.ZipFile(stream,'w',compression=zipfile.ZIP_DEFLATED) as archive:
             for name,data in payloads.items():archive.writestr(name,data)
-        self.reject(stream.getvalue(),'invalid-native')
-    def test_valid_existing_bzip2_and_lzma_outer_and_native_codecs_still_work(self):
+        self.reject_native(stream.getvalue(),'invalid-native')
+    def reject_native(self, payload, name):
+        archive=self.root/(name+'.zip');archive.write_bytes(payload)
+        destination=self.root/(name+'-out')
+        with self.assertRaises(RigError) as caught:restore_rig(archive,destination)
+        self.assertEqual(caught.exception.report['code'],'RIG_BINARY')
+        self.assertEqual(archive.read_bytes(),payload)
+        self.assertFalse(destination.exists())
+        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_outer_codecs_and_native_policy(self):
         for label,method in CODECS:
-            for scope,payload in [('outer',rewrite_zip(self.original,method)),('native',native_package(self.original,method))]:
-                with self.subTest(codec=label,scope=scope):
-                    archive=self.root/(scope+'-'+label+'-valid.zip');archive.write_bytes(payload)
-                    destination=self.root/(scope+'-'+label+'-valid-restored')
-                    self.assertTrue(restore_rig(archive,destination)['verified'])
-                    restored=load_rig(destination)
-                    a,b=evaluate_deformation(self.rig),evaluate_deformation(restored)
-                    for name in a:np.testing.assert_allclose(a[name]['positions'],b[name]['positions'],atol=1e-12)
-    def test_corrupt_accepted_bzip2_and_lzma_outer_and_native_streams_are_structured(self):
-        for label,method in CODECS:
-            self.reject(corrupt_member(inventory_archive(method),first_byte=255 if label=='lzma' else 7,
-                        data_offset=4 if label=='lzma' else 0),'outer-corrupt-'+label)
-            for member in ('metadata','array'):
-                with self.subTest(codec=label,member=member):
-                    self.reject(native_package(self.original,method,corrupt=member),'native-corrupt-'+label+'-'+member)
+            with self.subTest(codec=label):
+                archive=self.root/('outer-'+label+'.zip');archive.write_bytes(rewrite_zip(self.original,method))
+                self.assertTrue(restore_rig(archive,self.root/('outer-'+label+'-out'))['verified'])
+                self.reject_native(native_package(self.original,method),'native-'+label)
+                self.reject(corrupt_member(inventory_archive(method),first_byte=255 if label=='lzma' else 7,
+                            data_offset=4 if label=='lzma' else 0),'outer-corrupt-'+label)
+
+    def test_corrupt_native_deflate_is_binary(self):
+        for member in ('metadata','array'):
+            with self.subTest(member=member):
+                self.reject_native(native_package(self.original,zipfile.ZIP_DEFLATED,corrupt=member),
+                                   'native-deflate-'+member)
+
+    def test_head_truncation_is_structured(self):
+        self.reject(self.original[100:],'head-truncated')
+
+    def test_unsupported_flags_are_refused(self):
+        for flag in (0x20,0x40):
+            data=bytearray(inventory_archive())
+            struct.pack_into('<H',data,data.index(b'PK\x01\x02')+8,flag)
+            source=self.root/('flag-%d.zip'%flag);source.write_bytes(data)
+            with self.assertRaises(RigError) as caught:restore_rig(source,self.root/('flag-%d-out'%flag))
+            self.assertEqual(caught.exception.report['code'],'RIG_ARCHIVE_TYPE')
+
+    def test_invalid_utf8_name_is_structured(self):
+        data=bytearray(inventory_archive())
+        central=data.index(b'PK\x01\x02')
+        struct.pack_into('<H',data,central+8,0x800)
+        data[central+46]=0xff
+        self.reject(bytes(data),'invalid-utf8')
+
     def test_encrypted_entry_admission_keeps_its_existing_error_code(self):
         data=bytearray(inventory_archive())
         struct.pack_into('<H',data,6,1)

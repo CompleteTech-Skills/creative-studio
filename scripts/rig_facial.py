@@ -6,7 +6,7 @@ import math
 import numpy as np
 from rig_constraints import apply_constraints
 from rig_errors import require
-from rig_math import axis_angle, qmul, unit
+from rig_math import axis_angle, qmatrix, qmul, quaternion, unit
 from rig_skeleton import evaluate_fk, hierarchy_order, rotate_bone
 
 
@@ -42,21 +42,66 @@ def validate_eyelid_bindings(rig):
     return bindings
 
 
+def _local_eye_pitch(bone, override, parent_rest):
+    """Measure the final rotation of the rest gaze direction in parent space."""
+    rest = bone['rest']['rotation']
+    posed = override.get('rotation', rest)
+    canonical_rest = quaternion(rest)
+    # A constraint can normalize a rest quaternion without changing the FK
+    # rotation. Exact matrix equality keeps even the smallest distinct motion.
+    if (np.array_equal(posed, canonical_rest) or np.array_equal(posed, -canonical_rest)
+            or np.array_equal(qmatrix(posed), qmatrix(rest))):
+        return 0.
+
+    # Work with directions, whose arbitrary lengths must not trigger the
+    # geometry helper's absolute zero-length threshold. Column balancing and
+    # exponent-relative reconstruction avoid overflow in inverse scales.
+    columns = np.max(np.abs(parent_rest), axis=0)
+    require(np.all(columns > 0), 'RIG_SINGULAR_TRANSFORM', 'Eye parent frame must be invertible.')
+    balanced = parent_rest / columns
+    inverse_forward = np.linalg.solve(balanced, [0., 0., 1.])
+    mantissa, exponent = np.frexp(inverse_forward)
+    column_mantissa, column_exponent = np.frexp(columns)
+    exponent = exponent - column_exponent
+    scale = np.max(exponent[inverse_forward != 0])
+    forward = unit(np.ldexp(mantissa / column_mantissa, exponent - scale))
+    # The inverse Y/Z plane has normal proportional to the first row of the
+    # forward matrix. This avoids subtracting nearly parallel inverse rays.
+    right = unit(parent_rest[0] / np.max(np.abs(parent_rest[0])))
+    sign = np.linalg.slogdet(balanced)[0]
+    require(sign != 0, 'RIG_SINGULAR_TRANSFORM', 'Eye parent frame must be invertible.')
+    up = unit(np.cross(forward, right)) * sign
+
+    rest, posed = canonical_rest, quaternion(posed)
+    scalar = np.dot(posed, rest)
+    if scalar < 0:
+        posed, scalar = -posed, -scalar
+    # The vector part of rest * conjugate(rest) is zero. Subtract rest
+    # before multiplying so cancellation cannot erase a small eye rotation.
+    relative = qmul(posed - rest, rest * [-1., -1., -1., 1.])
+    relative[3] = scalar
+    relative = quaternion(relative)
+    vector = relative[:3]
+    cross = np.cross(vector, forward)
+    change = 2 * (relative[3] * cross + np.cross(vector, cross))
+    # Project the change: the rest direction has exactly zero elevation.
+    vertical = np.dot(change, up)
+    horizontal = math.hypot(1 + np.dot(change, forward), np.dot(change, np.cross(up, forward)))
+    return math.atan2(vertical, horizontal)
+
+
 def _gaze_eyelids(rig, pose, bindings, rest):
     """Set owned channels from final constrained eye pitch relative to its parent."""
-    world = evaluate_fk(rig.skeleton, pose)
+    # Retain FK validation of all authored pose overrides. Only the local
+    # quaternion below contributes to the eye rotation measurement.
+    evaluate_fk(rig.skeleton, pose)
     bones = {bone['id']:bone for bone in rig.skeleton['bones']}
     meshes = rig.geometry.by_id()
     for binding in bindings:
-        eye = binding['eye'];parent = bones[eye]['parent']
-        parent_rest = rest[parent][:3,:3] if parent else np.eye(3)
-        parent_world = world[parent][:3,:3] if parent else np.eye(3)
-        forward = unit(np.linalg.solve(parent_rest, [0.,0.,1.]))
-        up = np.linalg.solve(parent_rest, [0.,1.,0.])
-        up = unit(up-forward*np.dot(up,forward))
-        eye_forward = np.linalg.solve(rest[eye][:3,:3], [0.,0.,1.])
-        direction = unit(np.linalg.solve(parent_world, world[eye][:3,:3] @ eye_forward))
-        pitch = math.asin(float(np.clip(np.dot(direction, up), -1., 1.)))
+        eye = bones[binding['eye']]
+        parent = eye['parent']
+        parent_rest = rest[parent][:3, :3] if parent else np.eye(3)
+        pitch = _local_eye_pitch(eye, pose['bones'].get(eye['id'], {}), parent_rest)
         mesh = meshes[binding['mesh']]
         default = mesh.morph_defaults.get(binding['morph'], 0.)
         end = binding['up_weight'] if pitch >= 0 else binding['down_weight']
@@ -64,6 +109,19 @@ def _gaze_eyelids(rig, pose, bindings, rest):
         amount = min(abs(pitch)/limit, 1.)
         pose['morphs'].setdefault(mesh.id, {})[binding['morph']] = default+(end-default)*amount
     return pose
+
+
+def refresh_gaze_eyelids(rig, pose: dict) -> dict:
+    """Resample gaze-owned morphs after the caller finishes all bone solving.
+
+    Call only while gaze is active: a pose alone carries no gaze ownership or
+    release state. No constraints or expression mixing run here, so unrelated
+    morphs and the final solved bones keep their existing values.
+    """
+    bindings = validate_eyelid_bindings(rig)
+    if not bindings:
+        return pose
+    return _gaze_eyelids(rig, deepcopy(pose), bindings, evaluate_fk(rig.skeleton))
 
 
 def apply_expressions(rig, pose: dict, expressions: dict[str, float], *, reset=True) -> dict:
@@ -224,9 +282,11 @@ def appendage_controls(rig, pose: dict, *, time=0., tail_curl=0., tail_wag=0.,
     for bone in wings:
         sign = -1 if bone['role'].endswith('.left') else 1
         angle = sign*(wing_flap*.7*math.sin(2*math.pi*time)+wing_fold*.7)
-        # Imported joint frames need not point local +Y along the authored
-        # bone. Derive the length axis from rest geometry in that joint frame.
-        length_axis = (unit(np.linalg.solve(rest_world[bone['id']][:3,:3],
+        # rotate_bone composes Rrest * Rdelta * S, so the twist acts after
+        # local rest scale. Undo the full rest world (including the parent),
+        # then restore local scale to express the authored axis in that space.
+        length_axis = (unit(np.asarray(bone['rest']['scale']) *
+                           np.linalg.solve(rest_world[bone['id']][:3,:3],
                             np.asarray(bone['tail'])-np.asarray(bone['head'])))
                        if wing_twist else [0,1,0])
         rotation = qmul(axis_angle([0, 0, 1], angle), axis_angle(length_axis, sign*wing_twist*.7))

@@ -4,6 +4,21 @@ Creative Studio is the repository name. `hatch-pet` remains the compatible skill
 name and installation directory. Preserve existing atlas, profile, source,
 review, archive and CLI contracts when adding functionality.
 
+The skill name is a documented exception to the rule that a skill's folder and
+`name` field match: a checkout named `creative-studio` reports a
+`name_consistency` finding because the retained name is `hatch-pet`. Do not
+rename the skill to clear it. Check a clone in a folder named `hatch-pet`, as in
+a real installation, where the two match:
+
+```bash
+git clone https://github.com/CompleteTech-Skills/creative-studio hatch-pet
+skillevaluator validate hatch-pet --profile default --tiers 1 -c -r json,markdown -o reports
+skillevaluator harness-check hatch-pet -v
+```
+
+Keep `SKILL.md` under 15,000 characters, because some harnesses refuse a larger
+entry point. Put detail in `references/` and link it directly from `SKILL.md`.
+
 ## Before implementation
 
 Find the existing issue and inspect its native parent, sub-issues and blocking
@@ -28,6 +43,10 @@ solver behavior, external interoperability or artistic acceptance.
 
 Keep historical logs and receipts bound to their original revisions. New
 evidence supplements them; it does not rewrite an earlier failure or approval.
+Use repository-relative paths in new evidence. For paths outside the repository,
+use a placeholder such as `<local-work-dir>/inputs/example.json`. Pull request
+CI checks added text lines for absolute home-directory paths, including any
+added lines in existing receipts.
 The existing workflow files define independent 2D, rig/native and Model3D gates.
 Preserve optional dependency isolation and all applicable integration gates.
 Use PRs for substantial documentation or implementation changes. Check the
