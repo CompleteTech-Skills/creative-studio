@@ -129,6 +129,13 @@ def _package_validation(manifest, require_approved=False):
     return validation, accepted
 
 
+def _check_receipt_labels(receipt, manifest, accepted):
+    if (manifest['source']['sha256'] != receipt['source_sha256']
+            or manifest['source']['fixture'] != receipt['fixture']
+            or accepted != receipt['accepted']):
+        raise ValueError('decomposition package labels disagree with current source and review evidence')
+
+
 def _receipt(root, files, manifest, validation, accepted):
     return {'schema_version': 1, 'kind': 'character-decomposition-package', 'files': files,
             'inventory_sha256': hash_object(files), 'decomposition_sha256': files['decomposition.json'],
@@ -288,8 +295,7 @@ def import_decomposition(source, destination):
                     if sha(target) != expected:
                         raise ValueError('decomposition archive changed during import: ' + name)
         manifest, validation, accepted = _validated(stage)
-        if manifest['source']['sha256'] != receipt['source_sha256'] or manifest['source']['fixture'] != receipt['fixture'] or accepted != receipt['accepted']:
-            raise ValueError('decomposition package labels disagree with current source and review evidence')
+        _check_receipt_labels(receipt, manifest, accepted)
         # Keep the transport receipt as history, not an active inventory which
         # would necessarily become stale when this editable run is corrected.
         historical = stage / 'review' / 'imports' / ('package-' + hash_object(receipt) + '.json')

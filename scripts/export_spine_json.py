@@ -73,25 +73,36 @@ class Losses:
 @contextmanager
 def _decomposition(source, require_approved):
     """Yield the root, verified manifest and digest for a run or package."""
-    with tempfile.TemporaryDirectory(prefix='spine-import-') as temporary:
+    temporary = None
+    try:
         with _reading('DECOMPOSITION', 'The source is not a valid, current character decomposition.',
                       'Run hatch.py decompose-validate on it for the exact reason.'):
             from character_decomposition import load_decomposition
-            from decomposition_package import RECEIPT, _package_validation, import_decomposition, verify_package
+            from decomposition_package import (RECEIPT, _check_receipt_labels, _package_validation,
+                                               import_decomposition, verify_package)
             root = Path(source).resolve()
             receipt = None
             if root.is_file():
-                import_decomposition(root, Path(temporary) / 'run')
-                root = Path(temporary).resolve() / 'run'
+                temporary = tempfile.TemporaryDirectory(prefix='spine-import-')
+                run = Path(temporary.name).resolve() / 'run'
+                import_decomposition(root, run)
+                root = run
             elif os.path.lexists(root / RECEIPT):
                 receipt = verify_package(root)
             manifest, digest = load_decomposition(root, with_digest=True)
             _need(receipt is None or digest == receipt['decomposition_sha256'], 'DECOMPOSITION',
                   'The package manifest changed during verification.', correction='Restore the exact package and retry.')
             _, accepted = _package_validation(manifest)
+            if receipt is not None:
+                _check_receipt_labels(receipt, manifest, accepted)
         _need(accepted or not require_approved, 'APPROVAL', 'The decomposition has no current approval.',
               correction='Approve every component, or leave out --require-approved.')
         yield root, manifest, digest
+    finally:
+        if temporary is not None:
+            with _reading('DECOMPOSITION', 'Could not remove the temporary decomposition.',
+                          'Check temporary directory permissions and retry.'):
+                temporary.cleanup()
 
 
 def _png_headers(payload):

@@ -771,6 +771,48 @@ class RejectionTests(SpineCase):
             with self.subTest(code=code), mock.patch.object(Path, 'open', unreadable):
                 self.rejects(code, *options)
 
+    def test_package_labels_must_match_the_manifest_in_folders_and_archives(self):
+        package = self.home / 'package'
+        archive = self.home / 'package.zip'
+        export_decomposition(self.run_dir, package)
+        path = package / decomposition_package.RECEIPT
+        original = json.loads(path.read_bytes())
+        for field in ('source_sha256', 'fixture', 'accepted'):
+            receipt = original.copy()
+            receipt[field] = '0' * 64 if field == 'source_sha256' else not original[field]
+            write_json(path, receipt)
+            decomposition_package._write_zip(archive, package, receipt['files'], receipt)
+            for source in (package, archive):
+                with self.subTest(field=field, source=source.name):
+                    self.assertEqual(decomposition_package.verify_package(source), receipt)
+                    self.rejects('SPINE_DECOMPOSITION', source=source)
+
+    def test_directory_sources_need_no_import_temporary_directory(self):
+        package = self.home / 'package'
+        export_decomposition(self.run_dir, package)
+        with mock.patch.object(tempfile, 'TemporaryDirectory', side_effect=OSError('secret')) as create:
+            for source in (self.run_dir, package):
+                with self.subTest(source=source.name):
+                    out = self.home / ('out-' + source.name)
+                    self.assertEqual(self.command(source=source, destination=out)[0], 0)
+            create.assert_not_called()
+
+    def test_archive_temporary_directory_failures_are_sanitized(self):
+        archive = self.home / 'package.zip'
+        export_decomposition(self.run_dir, archive)
+        private = str(self.home / 'secret')
+        with self.subTest('creation'), mock.patch.object(tempfile, 'TemporaryDirectory', side_effect=OSError(private)):
+            self.rejects('SPINE_DECOMPOSITION', source=archive)
+
+        cleanup = tempfile.TemporaryDirectory.cleanup
+
+        def fail_cleanup(directory):
+            cleanup(directory)
+            raise OSError(private)
+
+        with self.subTest('cleanup'), mock.patch.object(tempfile.TemporaryDirectory, 'cleanup', fail_cleanup):
+            self.rejects('SPINE_DECOMPOSITION', source=archive)
+
     def test_changed_package_manifest_cannot_pass_as_the_verified_snapshot(self):
         package = self.home / 'package'
         export_decomposition(self.run_dir, package)
