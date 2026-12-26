@@ -285,11 +285,38 @@ class TravellingContactTests(unittest.TestCase):
                             self.assertGreater(leg, .05);self.assertLess(arm, -.05)
                             self.assertTrue(all(row['residual_m'] <= 1e-6 for row in result['contacts']))
 
+    def test_small_scaled_contact_keeps_pole_direction_and_reaches_target(self):
+        heads = [('root', None, [0, 0, 0], [0, .1, 0]),
+                 ('upper', 'root', [0, 0, 0], [0, 1, 0]),
+                 ('mid', 'upper', [0, 1, 0], [0, 2, 0]),
+                 ('end', 'mid', [0, 2, 0], [0, 2.1, 0])]
+        rig = self.rig
+        rig.manifest['skeleton'] = skeleton_from_heads(
+            [dict(id=n, role=n, parent=p, head=h, tail=t) for n, p, h, t in heads])
+        chain = dict(schema_version=1, id='arm', bones=['upper', 'mid', 'end'],
+                     solver='two-bone', pole=[.05, 0, 0], tolerance=1e-12, iterations=128)
+        rig.manifest['controllers']['ik'] = [chain]
+        for scale in (1., 1e-5, 1e-7):
+            with self.subTest(scale=scale):
+                pose = neutral_pose(rig.skeleton)
+                pose['bones']['root'] = self.root_values(np.diag([scale, scale, scale, 1.]))
+                clip = clip_from_poses(rig, 'small', [0., 1.], [pose, pose])
+                target = [0., 1.5*scale, 0.]
+                clip['contacts'] = [dict(schema_version=1, id='hold', chain='arm', start=0.,
+                                         end=1., kind='hand', target=target)]
+                result = evaluate_animation(rig, clip, .5)
+                world = evaluate_fk(rig.skeleton, result['pose'])
+                self.assertGreater(world['mid'][0, 3]/scale, .6)
+                np.testing.assert_allclose(world['end'][:3, 3], target, atol=scale*1e-7)
+                self.assertTrue(result['contacts'][0]['converged'])
+
     def test_limb_that_starts_at_the_root_takes_only_its_travel(self):
         chain = dict(self.rig.manifest['controllers']['ik'][0], bones=['root', 'pelvis', 'thigh'], pole=[1., 2., 3.])
         rest = next(b['rest'] for b in self.rig.skeleton['bones'] if b['id'] == 'root')
         pose = neutral_pose(self.rig.skeleton)
         pose['bones']['root'] = dict(rotation=qmul(rest['rotation'], axis_angle([0, 0, 1], 1.)).tolist())
+        np.testing.assert_array_equal(carried_pole(self.rig.skeleton, pose, chain), [1., 2., 3.])
+        pose['bones']['root']['scale'] = (np.asarray(rest['scale'])*.5).tolist()
         np.testing.assert_array_equal(carried_pole(self.rig.skeleton, pose, chain), [1., 2., 3.])
         pose['bones']['root']['translation'] = (np.asarray(rest['translation'])+[4, 5, 6]).tolist()
         np.testing.assert_allclose(carried_pole(self.rig.skeleton, pose, chain), [5., 7., 9.], atol=1e-12)

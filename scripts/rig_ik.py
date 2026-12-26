@@ -321,12 +321,23 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
 MIN_MATCHING_POLE_DISTANCE = 1e-6
 
 
-def _pole_perpendicular(direction, origin, pole):
+def _pole_perpendicular(direction, origin, pole, cutoff=1e-8):
     delta = pole-origin
     perpendicular = delta-direction*np.dot(delta, direction)
-    if np.linalg.norm(perpendicular) < 1e-8:
+    if np.linalg.norm(perpendicular) < cutoff:
         perpendicular = np.cross(direction, np.eye(3)[np.argmin(np.abs(direction))])
+    if np.linalg.norm(perpendicular) <= 1e-10:
+        perpendicular = perpendicular / np.max(np.abs(perpendicular))
     return unit(perpendicular)
+
+
+def carried_pole_cutoff(skeleton: dict, pose: dict | None, chain: dict) -> float:
+    """Scale the pole cutoff by the smallest root-relative stretch."""
+    root = skeleton['root']
+    if chain['bones'][0] == root:return 1e-8
+    bone = next(b for b in skeleton['bones'] if b['id'] == root)
+    local = {**bone['rest'], **(pose or {}).get('bones', {}).get(root, {})}
+    return 1e-8 * float(np.min(np.asarray(local['scale']) / np.asarray(bone['rest']['scale'])))
 
 
 def carried_pole(skeleton: dict, pose: dict | None, chain: dict) -> np.ndarray:
@@ -334,6 +345,7 @@ def carried_pole(skeleton: dict, pose: dict | None, chain: dict) -> np.ndarray:
 
     A stored pole is authored beside the rest pose. It belongs to the character,
     so it takes the whole root transform (travel, turn and scale) since rest.
+    When the chain starts at the skeleton root, it follows translation only.
     Without that, a limb that walks past the rest-pose point bends backwards.
     """
     pole = vector(chain['pole'])
@@ -378,7 +390,7 @@ def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str)
 
 
 def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
-             constraints=(), orientation=None) -> IKResult:
+             constraints=(), orientation=None, pole_cutoff=1e-8) -> IKResult:
     validate_chain(skeleton, chain)
     target = vector(target);pole = vector(pole if pole is not None else chain['pole'])
     result = deepcopy(pose)
@@ -474,7 +486,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
         a, b = lengths
         x = (d*d+a*a-b*b)/(2*d)
         y = math.sqrt(max(0., a*a-x*x))
-        points[1] = origin + direction*x + _pole_perpendicular(direction, origin, pole)*y
+        points[1] = origin + direction*x + _pole_perpendicular(direction, origin, pole, pole_cutoff)*y
         points[2] = origin + direction*d
         result = _orient_chain(skeleton, result, names, points)
         result, changes = apply_pass(result)
@@ -499,7 +511,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
                     axis = unit(axis);delta = points[i]-points[i-1]
                     projection = axis*np.dot(delta, axis)
                     radius = np.linalg.norm(delta-projection)
-                    points[i] = points[i-1]+projection+_pole_perpendicular(axis, points[i-1], pole)*radius
+                    points[i] = points[i-1]+projection+_pole_perpendicular(axis, points[i-1], pole, pole_cutoff)*radius
             result = _orient_chain(skeleton, result, names, points)
             result, current = apply_pass(result)
             changes.extend(current)

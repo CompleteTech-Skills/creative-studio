@@ -8,7 +8,7 @@ import numpy as np
 from rig_contracts import DEFAULT_LIMITS, validate_contract
 from rig_constraints import apply_constraints, constraint_order
 from rig_errors import atomic_json, read_json, require
-from rig_ik import carried_pole, solve_ik, validate_chain
+from rig_ik import carried_pole, carried_pole_cutoff, solve_ik, validate_chain
 from rig_math import IDENTITY_Q, qangle, qinverse, qmul, quaternion, slerp
 from rig_models import RigAsset
 from rig_skeleton import evaluate_fk, neutral_pose
@@ -114,7 +114,8 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
             target = np.array(contact['target'])+cycles*root_cycle
             chain = chains[contact['chain']]
             result = solve_ik(rig.skeleton, pose, chain, target, pole=carried_pole(rig.skeleton, pole_pose, chain),
-                              constraints=ordered, orientation=contact.get('orientation'))
+                              constraints=ordered, orientation=contact.get('orientation'),
+                              pole_cutoff=carried_pole_cutoff(rig.skeleton, pole_pose, chain))
             pose = result.pose
             reports.append(dict(id=contact['id'], chain=contact['chain'], target=target.tolist(),
                                 residual_m=result.residual_m, orientation_residual_rad=result.orientation_residual_rad,

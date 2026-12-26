@@ -46,17 +46,28 @@ def verify_demo_browser(rig):
     from rig_browser import verify_browser
     destination=rig.root/'review-ui'
     if destination.exists():
-        with tempfile.TemporaryDirectory(prefix='hatch-demo-browser-') as temporary:
-            fresh=Path(temporary)/'review-ui'
-            create_review_ui(rig,fresh)
-            report=verify_browser(rig,fresh,screenshot=rig.root/'preview/browser-reverification.png')
-        report_path=rig.root/'validation/threejs-reverification.json'
+        evidence_root=rig.root/'validation'
+        evidence_root.mkdir(parents=True,exist_ok=True)
+        evidence=Path(tempfile.mkdtemp(prefix='threejs-reverification-',dir=evidence_root))
+        try:
+            with tempfile.TemporaryDirectory(prefix='hatch-demo-browser-') as temporary:
+                fresh=Path(temporary)/'review-ui'
+                create_review_ui(rig,fresh)
+                report=verify_browser(rig,fresh,screenshot=evidence/'browser.png')
+            require(report['ok'],'RIG_DEMO_BROWSER','Independent Three.js comparison failed.',observed=report.get('max_vertex_error_m'))
+            report_path=evidence/'threejs.json'
+            atomic_json(report_path,report)
+        except BaseException:
+            shutil.rmtree(evidence,ignore_errors=True)
+            raise
     else:
         create_review_ui(rig,destination)
         report=verify_browser(rig,destination,screenshot=rig.root/'preview/browser.png')
+        require(report['ok'],'RIG_DEMO_BROWSER','Independent Three.js comparison failed.',observed=report.get('max_vertex_error_m'))
         report_path=rig.root/'validation/threejs.json'
-    atomic_json(report_path,report)
-    return report
+        atomic_json(report_path,report)
+    return report,report_path
+
 
 
 def verify(root,*,blender=False,browser=False,validator=False,render=False,archives=False):
@@ -111,12 +122,15 @@ def verify(root,*,blender=False,browser=False,validator=False,render=False,archi
             entry['artifacts']['pose_sheet']=f'{name}/preview/pose-sheet.png';entry['artifacts']['animation']=f'{name}/preview/frames/animation.webp'
         if browser and name in ARCHETYPES:
             retained_viewer=(rig.root/'review-ui').exists()
-            report=verify_demo_browser(rig)
+            report,report_path=verify_demo_browser(rig)
             require(report['ok'],'RIG_DEMO_BROWSER','Independent Three.js comparison failed.',asset=name,observed=report.get('max_vertex_error_m'))
             entry['threejs']=dict(version=report['version'],browser=report['browser'],max_vertex_error_m=report['max_vertex_error_m'])
             entry['threejs']['comparison_viewer']='fresh temporary viewer' if retained_viewer else 'review-ui'
-            entry['threejs']['report']=f"{name}/validation/threejs{'-reverification' if retained_viewer else ''}.json"
-            entry['artifacts']['viewer']=f'{name}/review-ui/index.html'
+            entry['threejs']['report']=(Path(name)/report_path.relative_to(rig.root)).as_posix()
+            screenshot_path = report_path.parent/'browser.png' if retained_viewer else rig.root/'preview/browser.png'
+            entry['threejs']['screenshot']=(Path(name)/screenshot_path.relative_to(rig.root)).as_posix()
+            if (rig.root/'review-ui/index.html').is_file():
+                entry['artifacts']['viewer']=f'{name}/review-ui/index.html'
         job=read_json(rig.root/'job.json');job['rig_sha256']=rig_signature(rig.manifest)
         if blender and browser and validator and name in ARCHETYPES:job['status']='roundtrip-verified'
         elif job['status']!='roundtrip-verified':job['status']='animation-ready'

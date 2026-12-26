@@ -344,14 +344,53 @@ class RigWorkflowTests(unittest.TestCase):
         def compare(asset, destination, *, screenshot):
             self.assertNotEqual(destination, retained)
             self.assertEqual((destination/'character.glb').read_bytes(), b'fresh baked motion')
-            self.assertEqual(screenshot.name, 'browser-reverification.png')
-            return {'ok': True, 'max_vertex_error_m': 0.}
+            screenshot.write_bytes(b'first screenshot')
+            return {'ok': True, 'max_vertex_error_m': 0., 'screenshot_sha256': sha256(screenshot)}
         with patch('rig_viewer.create_review_ui', side_effect=build), patch('rig_browser.verify_browser', side_effect=compare):
-            report = verify_rig_demos.verify_demo_browser(rig)
+            report, report_path = verify_rig_demos.verify_demo_browser(rig)
         self.assertTrue(report['ok'])
         self.assertEqual((retained/'character.glb').read_bytes(), b'old baked motion')
         self.assertEqual(evidence.read_text(), 'old evidence')
-        self.assertEqual(read_json(rig.root/'validation/threejs-reverification.json'), report)
+        self.assertEqual(read_json(report_path), report)
+        screenshot = report_path.parent/'browser.png'
+        self.assertEqual(sha256(screenshot), report['screenshot_sha256'])
+        def fail_after_screenshot(asset, destination, *, screenshot):
+            screenshot.write_bytes(b'different screenshot')
+            raise RuntimeError('page error')
+        with patch('rig_viewer.create_review_ui', side_effect=build), patch('rig_browser.verify_browser', side_effect=fail_after_screenshot):
+            with self.assertRaises(RuntimeError):
+                verify_rig_demos.verify_demo_browser(rig)
+        self.assertEqual(read_json(report_path), report)
+        self.assertEqual(sha256(screenshot), report['screenshot_sha256'])
+
+    def test_demo_verification_omits_missing_retained_viewer(self):
+        import verify_rig_demos
+        rig = self.rig
+        (rig.root/'review-ui').mkdir()
+        rig.clips.update({str(i): rig.clips['bend'] for i in range(6)})
+        def build(asset, destination):
+            destination.mkdir()
+        def compare(asset, destination, *, screenshot):
+            screenshot.write_bytes(b'fresh')
+            return dict(ok=True, version='test', browser='test', max_vertex_error_m=0.,
+                        screenshot_sha256=sha256(screenshot))
+        with patch.object(verify_rig_demos, 'ARCHETYPES', ('robotic',)), \
+             patch.object(verify_rig_demos, 'load_rig', return_value=rig), \
+             patch('rig_validation.validate_rig', return_value={'ok': True, 'metrics': {}}), \
+             patch('rig_validation.test_motion_ranges', return_value={'report': {'ok': True}}), \
+             patch('rig_gltf.export_gltf', return_value={}), \
+             patch('rig_import.load_character_model'), \
+             patch('rig_interop.compare_imported', return_value={'ok': True}), \
+             patch('rig_viewer.create_review_ui', side_effect=build), \
+             patch('rig_browser.verify_browser', side_effect=compare):
+            result = verify_rig_demos.verify(Path(self.temp.name), browser=True)
+        entry = result['fixtures'][0]
+        self.assertNotIn('viewer', entry['artifacts'])
+        # The fixture stands in for the named demo, so resolve the path under its root.
+        report_path = rig.root/Path(*Path(entry['threejs']['report']).parts[1:])
+        self.assertTrue(report_path.is_file())
+        screenshot_path = rig.root/Path(*Path(entry['threejs']['screenshot']).parts[1:])
+        self.assertEqual(read_json(report_path)['screenshot_sha256'], sha256(screenshot_path))
 
     def test_repeated_demo_verification_preserves_retained_archives(self):
         import verify_rig_demos
