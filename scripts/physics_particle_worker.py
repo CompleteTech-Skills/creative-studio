@@ -19,6 +19,7 @@ from pathlib import Path
 import random
 import sys
 import time
+import tempfile
 
 
 VERSION = '1.0.0'
@@ -28,6 +29,14 @@ MAX_INTERVALS = 100000
 MAX_PARTICLE_UPDATES = 2000000
 MAX_CONTACT_QUERIES = 2000000
 MAX_OUTPUT_BYTES = 256 * 1024 * 1024
+
+
+REPORT_IDENTITY = {'ok':True,'solver':'hatch-particles-cpu','version':VERSION,'device':'cpu','precision':'float64',
+        'method':'analytic constant force and linear drag between exact events',
+        'force_units':'force/wind/turbulence newtons; drag kg/s; world gravity m/s^2',
+        'reproduction':'same Python implementation and inputs; no cross-platform bitwise guarantee',
+        'subdivision_policy':'fixed grid split at births, deaths, force boundaries and exact output times',
+        'rate_policy':'burst at start; regular births one period after start; end excluded; count caps lifetime births'}
 
 
 class ParticleError(ValueError):
@@ -240,27 +249,8 @@ class _Contacts:
             require(type(body_records) is list and 1 <= len(body_records) <= 32,
                     'PARTICLE_COLLISION_BODIES', 'Collision jobs require 1..32 admitted static bodies.')
             root = Path(__file__).resolve().parent
-            for body in body_records:
-                identifier = body['id']
-                require(type(identifier) is str and identifier not in self.bodies and
-                        body['mode'] == 'static' and body['authority'] == 'static' and
-                        body['parent'] is None and body['animation'] is None and len(body['colliders']) == 1,
-                        'PARTICLE_COLLISION_BODIES', 'Only uniquely identified static single-collider bodies are supported.')
-                collider = body['colliders'][0]
-                require(collider['group'] == 1 and collider['mask'] == 0xffffffff and not collider['sensor'],
-                        'PARTICLE_COLLISION_FILTER', 'Particle contacts currently require default nonsensor filters.')
-                shape = helper.collision_build_shape(p, self.client, collider, root)
-                translation = vector(body['transform']['translation'])
-                rotation = body['transform']['rotation']
-                require(type(rotation) is list and len(rotation) == 4 and all(
-                    type(x) in (int,float) and math.isfinite(x) for x in rotation) and
-                    abs(sum(x*x for x in rotation)-1) < 1e-6,
-                    'PARTICLE_COLLISION_BODIES', 'Collider rotation must be a unit XYZW quaternion.')
-                native = p.createMultiBody(baseMass=0,baseCollisionShapeIndex=shape,
-                    basePosition=translation,baseOrientation=rotation,physicsClientId=self.client)
-                require(type(native) is int and native >= 0, 'PARTICLE_COLLISION_BACKEND',
-                        'Bullet rejected a static collision body.')
-                self.bodies[identifier] = native
+            with tempfile.TemporaryDirectory(dir=root) as scratch:
+                self._build_bodies(body_records, helper, Path(scratch))
             requested = {body for key,setting in settings.items() if setting['collision'] != 'none'
                          for body in components[key]['colliders']}
             require(requested == set(self.bodies), 'PARTICLE_COLLISION_BODIES',
@@ -276,6 +266,30 @@ class _Contacts:
         except BaseException:
             self.close()
             raise
+
+    def _build_bodies(self, body_records, helper, root):
+        p = self.p
+        for body in body_records:
+            identifier = body['id']
+            require(type(identifier) is str and identifier not in self.bodies and
+                    body['mode'] == 'static' and body['authority'] == 'static' and
+                    body['parent'] is None and body['animation'] is None and len(body['colliders']) == 1,
+                    'PARTICLE_COLLISION_BODIES', 'Only uniquely identified static single-collider bodies are supported.')
+            collider = body['colliders'][0]
+            require(collider['group'] == 1 and collider['mask'] == 0xffffffff and not collider['sensor'],
+                    'PARTICLE_COLLISION_FILTER', 'Particle contacts currently require default nonsensor filters.')
+            shape = helper.collision_build_shape(p, self.client, collider, root)
+            translation = vector(body['transform']['translation'])
+            rotation = body['transform']['rotation']
+            require(type(rotation) is list and len(rotation) == 4 and all(
+                type(x) in (int,float) and math.isfinite(x) for x in rotation) and
+                abs(sum(x*x for x in rotation)-1) < 1e-6,
+                'PARTICLE_COLLISION_BODIES', 'Collider rotation must be a unit XYZW quaternion.')
+            native = p.createMultiBody(baseMass=0,baseCollisionShapeIndex=shape,
+                basePosition=translation,baseOrientation=rotation,physicsClientId=self.client)
+            require(type(native) is int and native >= 0, 'PARTICLE_COLLISION_BACKEND',
+                    'Bullet rejected a static collision body.')
+            self.bodies[identifier] = native
 
     def close(self):
         if self.p is not None and self.client is not None:
@@ -345,20 +359,9 @@ class _Contacts:
         return events, False
 
 
-def run(job, *, cancel=None):
-    """Compute real particle evolution with optional isolated native contact queries.
-
-    Time intervals are subdivisions of the requested fixed grid at exact birth,
-    death, force and output events. ``fixed_max_step`` is a maximum, not a claim
-    that every numerical interval has that length. Drag is kg/s; force/wind and
-    seeded turbulence are Newtons. World gravity is acceleration in m/s².
-    """
-    require(type(job) is dict, 'PARTICLE_JOB', 'Expected a worker job object.')
-    world, settings = job['world'], job['settings']
-    components = {c['id']: dict(c, count=_integer(c['count'], 'component count', MAX_PARTICLES),
-        seed=_integer(c['seed'], 'emitter seed', 2**31-1, zero=True)) for c in world['components']}
-    require(1 <= len(components) <= 64 and len(components) == len(world['components']),
-            'PARTICLE_RESOURCE_LIMIT', 'Invalid component inventory.')
+def timeline(world, settings):
+    """Reconstruct the bounded exact clock without integrating or loading Bullet."""
+    components = {c['id']: c for c in world['components']}
     fps = ratio(world['fps'])
     step = ratio(world['solver']['fixed_step'])/_integer(world['solver']['substeps'], 'substeps', 1024)
     require(fps > 0 and step > 0, 'PARTICLE_TIME', 'Rates must be positive.')
@@ -372,49 +375,17 @@ def run(job, *, cancel=None):
     max_births = sum(c['count'] for c in components.values())
     require(max_births <= min(MAX_PARTICLES, world['budgets']['particles']),
             'PARTICLE_RESOURCE_LIMIT', 'Total possible births exceed the particle budget.')
-    require(not world.get('joints') and not world.get('events'), 'PARTICLE_CAPABILITY',
-            'Particle joints and scene interaction events are unsupported.')
-    require(cancel is None or callable(cancel), 'PARTICLE_JOB', 'Invalid cancellation callback.')
-    deadline = time.monotonic() + _positive(world['budgets']['timeout_seconds'], 'timeout')
-    byte_cap = min(MAX_OUTPUT_BYTES, world['budgets']['cache_bytes'], world['budgets']['temporary_bytes'])
-    require(byte_cap > 0, 'PARTICLE_RESOURCE_LIMIT', 'Output budget must be positive.')
-    setting_by_id = {}
-    meshes = {}
-    generators = {}
     schedule = {}
     death_schedule = {}
     capped = []
     for setting in settings['emitters']:
         identifier = setting['component']
-        require(identifier in components and identifier not in setting_by_id,
-                'PARTICLE_SETTING', 'Emitter settings must uniquely reference particle components.')
         component = components[identifier]
-        require(component['category'] == 'particles', 'PARTICLE_CAPABILITY', 'Only particle components are supported.')
-        require(setting['collision'] in ('none', 'bounce', 'remove') and
-                ((setting['collision'] == 'none') == (not component['colliders'])),
-                'PARTICLE_COLLISION_UNSUPPORTED', 'Collision mode and explicit body references must agree.')
-        component['mass'] = _positive(component['mass'], 'particle mass')
-        component['radius'] = _positive(component['radius'], 'particle radius')
-        component['initial_velocity'] = vector(component['initial_velocity'])
         lifetime = Fraction(str(_positive(component['lifetime_seconds'], 'particle lifetime')))
-        _integer(component['seed'], 'emitter seed', 2**31-1, zero=True)
-        spread = _positive(setting['spread'], 'spread', zero=True)
-        require(spread <= math.pi, 'PARTICLE_SETTING', 'Spread must not exceed pi radians.')
-        setting = dict(setting, spread=spread, drag=_positive(setting['drag'], 'drag', zero=True))
-        _positive(setting['restitution'], 'restitution', zero=True)
-        require(setting['restitution'] <= 1, 'PARTICLE_SETTING', 'Restitution exceeds one.')
         rate, start, end = ratio(setting['rate']), ratio(setting['start']), ratio(setting['end'])
         require(rate >= 0 and 0 <= start < end, 'PARTICLE_TIME', 'Invalid emission interval or rate.')
         burst = _integer(setting['burst'], 'burst', MAX_PARTICLES, zero=True)
-        mesh = _mesh(job['emitters'][identifier])
-        require(setting['shape'] in ('point', 'box', 'sphere', 'mesh-surface'), 'PARTICLE_SHAPE',
-                'Unknown emitter shape.')
-        require(setting['shape'] != 'mesh-surface' or mesh['_areas'], 'PARTICLE_GEOMETRY',
-                'Mesh-surface emission requires nonzero triangle area.')
-        meshes[identifier] = mesh
-        setting_by_id[identifier] = setting
-        generators[identifier] = random.Random(component['seed'])
-        limit = component['count']
+        limit = _integer(component['count'], 'component count', MAX_PARTICLES)
         birth_times = [start]*min(burst, limit) if start <= terminal else []
         remaining = limit-len(birth_times)
         if rate and remaining and start < terminal:
@@ -433,8 +404,6 @@ def run(job, *, cancel=None):
             schedule.setdefault(born, []).append((particle_id, identifier))
             if born+lifetime <= terminal:
                 death_schedule.setdefault(born+lifetime, []).append(particle_id)
-        component['_lifetime'] = lifetime
-    require(set(setting_by_id) == set(components), 'PARTICLE_SETTING', 'Every component requires emitter settings.')
     boundaries = {Fraction(i,1)*step for i in range(ticks+1) if i*step <= terminal}
     frame_times = {Fraction(i,1)/fps: i for i in range(stop)}
     boundaries.update(frame_times)
@@ -456,6 +425,60 @@ def run(job, *, cancel=None):
             'PARTICLE_RESOURCE_LIMIT', 'Event subdivisions exceed configured step or worker bound.')
     require(len(ordered)*max_births <= MAX_PARTICLE_UPDATES, 'PARTICLE_RESOURCE_LIMIT',
             'Worst-case particle updates exceed the worker operation budget.')
+    return step, ordered, frame_times, schedule, death_schedule, sorted(set(capped))
+
+
+def run(job, *, cancel=None):
+    """Compute real particle evolution with optional isolated native contact queries.
+
+    Time intervals are subdivisions of the requested fixed grid at exact birth,
+    death, force and output events. ``fixed_max_step`` is a maximum, not a claim
+    that every numerical interval has that length. Drag is kg/s; force/wind and
+    seeded turbulence are Newtons. World gravity is acceleration in m/s².
+    """
+    require(type(job) is dict, 'PARTICLE_JOB', 'Expected a worker job object.')
+    world, settings = job['world'], job['settings']
+    components = {c['id']: dict(c, count=_integer(c['count'], 'component count', MAX_PARTICLES),
+        seed=_integer(c['seed'], 'emitter seed', 2**31-1, zero=True)) for c in world['components']}
+    require(1 <= len(components) <= 64 and len(components) == len(world['components']),
+            'PARTICLE_RESOURCE_LIMIT', 'Invalid component inventory.')
+    require(not world.get('joints') and not world.get('events'), 'PARTICLE_CAPABILITY',
+            'Particle joints and scene interaction events are unsupported.')
+    require(cancel is None or callable(cancel), 'PARTICLE_JOB', 'Invalid cancellation callback.')
+    deadline = time.monotonic() + _positive(world['budgets']['timeout_seconds'], 'timeout')
+    byte_cap = min(MAX_OUTPUT_BYTES, world['budgets']['cache_bytes'], world['budgets']['temporary_bytes'])
+    require(byte_cap > 0, 'PARTICLE_RESOURCE_LIMIT', 'Output budget must be positive.')
+    setting_by_id = {}
+    meshes = {}
+    generators = {}
+    for setting in settings['emitters']:
+        identifier = setting['component']
+        require(identifier in components and identifier not in setting_by_id,
+                'PARTICLE_SETTING', 'Emitter settings must uniquely reference particle components.')
+        component = components[identifier]
+        require(component['category'] == 'particles', 'PARTICLE_CAPABILITY', 'Only particle components are supported.')
+        require(setting['collision'] in ('none', 'bounce', 'remove') and
+                ((setting['collision'] == 'none') == (not component['colliders'])),
+                'PARTICLE_COLLISION_UNSUPPORTED', 'Collision mode and explicit body references must agree.')
+        component['mass'] = _positive(component['mass'], 'particle mass')
+        component['radius'] = _positive(component['radius'], 'particle radius')
+        component['initial_velocity'] = vector(component['initial_velocity'])
+        _integer(component['seed'], 'emitter seed', 2**31-1, zero=True)
+        spread = _positive(setting['spread'], 'spread', zero=True)
+        require(spread <= math.pi, 'PARTICLE_SETTING', 'Spread must not exceed pi radians.')
+        setting = dict(setting, spread=spread, drag=_positive(setting['drag'], 'drag', zero=True))
+        _positive(setting['restitution'], 'restitution', zero=True)
+        require(setting['restitution'] <= 1, 'PARTICLE_SETTING', 'Restitution exceeds one.')
+        mesh = _mesh(job['emitters'][identifier])
+        require(setting['shape'] in ('point', 'box', 'sphere', 'mesh-surface'), 'PARTICLE_SHAPE',
+                'Unknown emitter shape.')
+        require(setting['shape'] != 'mesh-surface' or mesh['_areas'], 'PARTICLE_GEOMETRY',
+                'Mesh-surface emission requires nonzero triangle area.')
+        meshes[identifier] = mesh
+        setting_by_id[identifier] = setting
+        generators[identifier] = random.Random(component['seed'])
+    require(set(setting_by_id) == set(components), 'PARTICLE_SETTING', 'Every component requires emitter settings.')
+    step, ordered, frame_times, schedule, death_schedule, capped = timeline(world, settings)
     active = {}
     samples = []
     events = []
@@ -517,21 +540,16 @@ def run(job, *, cancel=None):
     particles = {'schema_version':1,'kind':'hatch-particle-states','fps':world['fps'],
                  'frame_range':world['frame_range'],'samples':samples}
     event_result = {'schema_version':1,'kind':'hatch-particle-events','events':events}
-    report = {'ok':True,'solver':'hatch-particles-cpu','version':VERSION,'python':sys.version.split()[0],'device':'cpu','precision':'float64',
-        'method':'analytic constant force and linear drag between exact events',
-        'force_units':'force/wind/turbulence newtons; drag kg/s; world gravity m/s^2',
+    report = {**REPORT_IDENTITY,'python':sys.version.split()[0],
         'fixed_max_step':rational(step),'actual_substep_count':max(0,len(ordered)-1),
         'max_observed_step':rational(max_interval),'particle_updates':updates,
         'births':sum(event['type']=='birth' for event in events),
         'deaths':sum(event['type']=='death' for event in events),'peak_particles':peak,
-        'emission_capped':sorted(set(capped)),
+        'emission_capped':capped,
         'collision':{'method':'discrete sphere/static overlap projection; no CCD',
                      'backend':contacts.identity,'queries':contacts.queries,'contacts':contacts.count,
                      'pairs':[list(pair) for pair in sorted(contacts.pairs)]},
-        'elapsed_seconds':time.monotonic()-started,
-        'reproduction':'same Python implementation and inputs; no cross-platform bitwise guarantee',
-        'subdivision_policy':'fixed grid split at births, deaths, force boundaries and exact output times',
-        'rate_policy':'burst at start; regular births one period after start; end excluded; count caps lifetime births'}
+        'elapsed_seconds':time.monotonic()-started}
     total = sum(len(json.dumps(value,separators=(',', ':'),allow_nan=False).encode())
                 for value in (particles,event_result,report))
     require(total <= byte_cap, 'PARTICLE_RESOURCE_LIMIT', 'Combined worker output exceeds byte budget.')

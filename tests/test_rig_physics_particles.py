@@ -285,6 +285,220 @@ class ParticleTests(unittest.TestCase):
         (source/'link.obj').unlink();(source/'linked').symlink_to(self.root,target_is_directory=True)
         with self.assertRaises(core.BackendError):read_source_directory(source)
 
+    def _cache(self):
+        backend=ParticleBackend()
+        prepared=backend.prepare(*fixture())
+        self.addCleanup(backend.cleanup,prepared)
+        cache=self.root/'cache'
+        backend.bake(backend.simulate(prepared),cache)
+        return cache
+
+    def _rewrite(self,cache,**files):
+        """Refresh all affected digests so verification must check the content."""
+        path=cache/'particle-cache.json'
+        manifest=core.parse(path.read_bytes())
+        records={r['path']:r for r in manifest['files']}
+        for name,value in files.items():
+            if name=='report.json':manifest['execution']=value
+            data=value if type(value) is bytes else core.canonical(value)
+            (cache/name).write_bytes(data)
+            records[name]=dict(path=name,bytes=len(data),sha256=core.digest(data))
+            if name in ('world.json','settings.json'):
+                manifest[name[:-5]+'_sha256']=core.digest(data)
+        manifest['files']=list(records.values())
+        path.write_bytes(core.canonical(manifest))
+
+    def _change_job(self,cache,job):
+        job['settings']['world_sha256']=core.digest(core.canonical(job['world']))
+        self._rewrite(cache,**{'world.json':job['world'],'settings.json':job['settings'],'worker-job.json':job})
+
+    def test_inputs_bound_through_execution_and_staging(self):
+        from unittest.mock import patch
+        for when in ('before','during','staging'):
+            with self.subTest(when=when):
+                backend=ParticleBackend()
+                prepared=backend.prepare(*fixture())
+                self.addCleanup(backend.cleanup,prepared)
+                def mutate(root):
+                    path=root/'inputs/project.json'
+                    path.write_bytes(path.read_bytes()+b'\n')
+                if when=='before':
+                    (prepared.root/'inputs/extra.obj').write_bytes(b'extra')
+                    with self.assertRaises(core.BackendError):backend.simulate(prepared)
+                elif when=='during':
+                    with self.assertRaises(core.BackendError):
+                        backend.simulate(prepared,progress=lambda _:mutate(prepared.root))
+                else:
+                    backend.simulate(prepared)
+                    def change_after_verify(root):
+                        result=verify(root)
+                        mutate(root)
+                        return result
+                    with patch('physics_particles.verify',change_after_verify):
+                        with self.assertRaises(core.BackendError):backend.bake(prepared,self.root/when)
+                    self.assertFalse((self.root/when).exists())
+                    continue
+                with self.assertRaises(core.BackendError):backend.bake(prepared,self.root/when)
+
+    def test_cancellation_in_last_progress_callback_and_during_validation(self):
+        import threading
+        from unittest.mock import patch
+        import physics_particles as particles
+        for phase in ('progress','validation'):
+            with self.subTest(phase=phase):
+                backend=ParticleBackend()
+                prepared=backend.prepare(*fixture())
+                self.addCleanup(backend.cleanup,prepared)
+                token=threading.Event()
+                process=core._run_process
+                read=particles._read_results
+                def finish(*args,**kwargs):
+                    callback=kwargs.pop('progress')
+                    usage=process(*args,**kwargs)
+                    if phase=='progress':callback({})
+                    return usage
+                def validate(*args):
+                    result=read(*args)
+                    token.set()
+                    return result
+                with patch.object(core,'_run_process',finish),patch.object(particles,'_read_results',validate):
+                    with self.assertRaises(core.BackendError) as caught:
+                        backend.simulate(prepared,cancel_token=token,progress=lambda _:token.set())
+                    self.assertEqual(caught.exception.report['code'],'PHYSICS_CANCELLED')
+                with self.assertRaises(core.BackendError):backend.bake(prepared,self.root/phase)
+
+    def test_detached_source_admission_matches_preparation(self):
+        from unittest.mock import patch
+        cache=self._cache()
+        original=core.parse((cache/'worker-job.json').read_bytes())
+        for field,limit in [('vertices',8),('triangles',12)]:
+            with self.subTest(field=field):
+                job=deepcopy(original)
+                job['world']['budgets'][field]=limit
+                self._change_job(cache,job)
+                with self.assertRaisesRegex(core.BackendError,'Combined source'):verify(cache)
+        job=deepcopy(original)
+        job['world']['assets'].append(dict(job['world']['assets'][0],id='unused',path='unused.obj'))
+        self._change_job(cache,job)
+        with self.assertRaisesRegex(core.BackendError,'Every declared source'):verify(cache)
+        self._change_job(cache,original)
+        with patch.object(core,'MAX_INPUT_BYTES',1):
+            with self.assertRaisesRegex(core.BackendError,'Source byte budget'):verify(cache)
+        self._rewrite(cache,**{'inputs/extra.obj':b'extra'})
+        with self.assertRaisesRegex(core.BackendError,'complete native closure'):verify(cache)
+        self._rewrite(cache,**{'inputs/extra%d.obj'%i:b'' for i in range(64)})
+        with self.assertRaisesRegex(core.BackendError,'1..64'):verify(cache)
+
+    def test_job_requires_canonical_bytes(self):
+        cache=self._cache()
+        job=core.parse((cache/'worker-job.json').read_bytes())
+        for burst in (True,1.0):
+            with self.subTest(burst=burst):
+                job['settings']['emitters'][0]['burst']=burst
+                self._rewrite(cache,**{'worker-job.json':job})
+                with self.assertRaisesRegex(core.BackendError,'Worker job'):verify(cache)
+
+        settings=core.parse((cache/'settings.json').read_bytes())
+        job['settings']=deepcopy(settings)
+        settings['emitters'][0]['burst']=1.0
+        self._rewrite(cache,**{'settings.json':settings,'worker-job.json':job})
+        with self.assertRaisesRegex(core.BackendError,'canonical prepared'):verify(cache)
+
+    def test_rehashed_event_state_and_report_disagreements(self):
+        cache=self._cache()
+        for name,changes in [
+            ('events.json',[lambda d:d.pop('events'),lambda d:d['events'].pop(),
+                lambda d:d['events'][1]['time'].update(numerator=2),
+                lambda d:d['events'][0].update(id='ball:9'),
+                lambda d:d['events'][-1].update(reason='collision')]),
+            ('particles.json',[lambda d:d['samples'][0]['particles'][0].update(birth_time=None),
+                lambda d:d['samples'][1]['particles'][0].update(age=.25),
+                lambda d:d['samples'][1]['particles'][0].update(id='ball:7')]),
+            ('report.json',[lambda d:d.update(ok=False),lambda d:d.update(births=11),
+                lambda d:d.update(deaths=5),lambda d:d.update(peak_particles=1),lambda d:d.update(method='other'),
+                lambda d:d['collision'].update(contacts=1)])]:
+            original=core.parse((cache/name).read_bytes())
+            for index,change in enumerate(changes):
+                with self.subTest(name=name,index=index):
+                    value=deepcopy(original)
+                    change(value)
+                    self._rewrite(cache,**{name:value})
+                    with self.assertRaises(core.BackendError) as caught:verify(cache)
+                    self.assertEqual(caught.exception.report['code'],'PARTICLE_OUTPUT')
+            self._rewrite(cache,**{name:original})
+
+    def test_detached_contact_evidence_without_native_dependency(self):
+        # Add one synthetic shallow contact on the final tick to a CPU cache.
+        cache=self._cache()
+        job=core.parse((cache/'worker-job.json').read_bytes())
+        job['world']['components'][0]['colliders']=['floor']
+        job['settings']['emitters'][0]['collision']='bounce'
+        job['colliders']=job['world']['bodies']
+        self._change_job(cache,job)
+        helper=(Path(__file__).resolve().parents[1]/'scripts/physics_collision_native.py').read_bytes()
+        report=core.parse((cache/'report.json').read_bytes())
+        identity=dict(distribution='pybullet',version='3.2.7',mode='DIRECT',device='cpu',api_version=202010061,
+            binary_sha256='a'*64,helper_sha256=core.digest(helper))
+        report['collision'].update(backend=identity,queries=report['particle_updates']+report['births'],
+            contacts=1,pairs=[['ball:9','floor']])
+        events=core.parse((cache/'events.json').read_bytes())
+        contact=dict(type='collision',component='ball',particle='ball:9',body='floor',
+            normal=[0.,1.,0.],penetration=0.,time=dict(numerator=2,denominator=1))
+        events['events'].insert(-1,contact)
+        self._rewrite(cache,**{'physics_collision_native.py':helper,'report.json':report,'events.json':events})
+        self.assertEqual(verify(cache)['status'],'hash-and-state-verified')
+        for change in [dict(backend={'helper_sha256':identity['helper_sha256']}),dict(pairs=[]),
+                dict(contacts=2),dict(queries=0),dict(backend=dict(identity,api_version=1)),
+                dict(backend=dict(identity,binary_sha256='bad')),dict(backend=dict(identity,mode='GUI')),
+                dict(backend=dict(identity,version='3.2.6'))]:
+            with self.subTest(change=change):
+                value=deepcopy(report)
+                value['collision'].update(change)
+                self._rewrite(cache,**{'report.json':value})
+                with self.assertRaises(core.BackendError):verify(cache)
+        self._rewrite(cache,**{'report.json':report})
+        contact['body']='other'
+        self._rewrite(cache,**{'events.json':events})
+        with self.assertRaisesRegex(core.BackendError,'contact'):verify(cache)
+        contact['body']='floor'
+        self._rewrite(cache,**{'events.json':events})
+        job['settings']['emitters'][0]['collision']='remove'
+        self._change_job(cache,job)
+        with self.assertRaisesRegex(core.BackendError,'particle event'):verify(cache)
+
+        from physics_particle_worker import export_obj
+        events['events'].insert(-1,dict(type='death',id='ball:9',component='ball',
+            time=contact['time'],reason='collision'))
+        report['deaths']+=1
+        self._rewrite(cache,**{'events.json':events,'report.json':report})
+        with self.assertRaisesRegex(core.BackendError,'live particle count'):verify(cache)
+        states=core.parse((cache/'particles.json').read_bytes())
+        final=states['samples'][-1]
+        self.assertEqual(final['particles'].pop()['id'],'ball:9')
+        self._rewrite(cache,**{'particles.json':states,'geometry/frame-0048.obj':export_obj(final)})
+        self.assertEqual(verify(cache)['status'],'hash-and-state-verified')
+
+    def test_cli_bounds_before_reading_payloads(self):
+        from unittest.mock import patch
+        from physics_particles import read_source_directory,main
+        source=self.root/'source'
+        source.mkdir()
+        (source/'a').write_bytes(b'123')
+        (source/'b').write_bytes(b'45')
+        with patch.object(core,'MAX_INPUT_BYTES',4):
+            with self.assertRaises(core.BackendError):read_source_directory(source)
+        for index in range(63):(source/str(index)).touch()
+        with patch.object(core._Reader,'read',side_effect=AssertionError('read before count check')):
+            with self.assertRaises(core.BackendError):read_source_directory(source)
+        (source/'a').unlink()
+        small=self.root/'small.json'
+        small.write_bytes(b'{}')
+        large=self.root/'large.json'
+        large.write_bytes(b'{}'+b' '*(1024*1024))
+        for paths in [(small,large),(large,small)]:
+            with patch.object(sys,'argv',['particles','run',*map(str,paths),str(source),str(self.root/'out')]):
+                with self.assertRaisesRegex(core.BackendError,'bounded regular file'):main()
+
     @unittest.skipUnless(__import__('os').environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1', 'real optional native tests opt in')
     def test_native_bounce_and_removal_use_real_bullet_contacts(self):
         import os
