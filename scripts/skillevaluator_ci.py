@@ -203,20 +203,16 @@ def render_formats(report, target):
     return markdown, json.loads(sarif.render_all(results))
 
 
-def markdown_evidence(markdown, validators):
+def markdown_evidence(markdown):
     lines = markdown.splitlines()
     if not lines or lines[0] != '# SkillEvaluator Validation Report':
         raise ValueError('missing Markdown header')
     statuses = [line for line in lines if line.startswith('**Status:**')]
     if markdown.count('\n## Summary\n') != 1:
         raise ValueError('missing or duplicate Markdown summary')
-    _, _, summary_text = markdown.partition('\n## Summary\n')
-    summary, _, _ = summary_text.lstrip('\n').partition('\n\n')
-    headings = [
-        line for line in lines
-        if line.startswith('### ') and any(line.endswith(' ' + name) for name in validators)
-    ]
-    return statuses, summary, headings
+    # The header can include a generation timestamp. Compare everything
+    # from the summary onward, including reconciliation and validator details.
+    return statuses, markdown.partition('\n## Summary\n')[2].rstrip('\n')
 
 
 def sarif_evidence(sarif):
@@ -245,9 +241,8 @@ def read_reports(directory, basename, code, scan, target=None):
         sarif = json.loads(read('.sarif.json'))
         validate_report(report, code, scan)
         expected_md, expected_sarif = render_formats(report, target or Path(report['target_path']))
-        validators = [result['validator'] for result in report['results']]
-        if markdown_evidence(markdown, validators) != markdown_evidence(expected_md, validators):
-            raise ValueError('Markdown verdict, counts or validators disagree')
+        if markdown_evidence(markdown) != markdown_evidence(expected_md):
+            raise ValueError('Markdown verdict, summary or results disagree')
         if sarif_evidence(sarif) != sarif_evidence(expected_sarif):
             raise ValueError('SARIF verdict or findings disagree')
         return report

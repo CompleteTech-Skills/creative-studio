@@ -61,8 +61,7 @@ def add_finding(data, validator, finding, *, count=True):
 
 
 def formats(data, target=None):
-    # Pinned Tier 1 format fixture, with two occurrences of the same issue
-    # rendered as one Markdown finding and two SARIF results.
+    # Simplified Tier 1 fixture with a unique finding count and per-occurrence locations.
     statuses = {'passed': '✅ PASSED', 'incomplete': '⚠️ INCOMPLETE', 'failed': '❌ FAILED'}
     markers = {'passed': '✅', 'incomplete': '⚠️ INCOMPLETE', 'failed': '❌', 'skipped': '⏭️ SKIPPED'}
     md = f"# SkillEvaluator Validation Report\n\n**Status:** {statuses[data['overall_status']]}\n\n"
@@ -84,7 +83,7 @@ def formats(data, target=None):
         path = finding['file_path']
         line = finding['line_number']
         message = finding['message']
-        md += f'- {message}\n'
+        md += f'- {message} at `{path}:{line}`\n'
         sarif['runs'][0]['results'].append({
             'properties': {'validator': name, 'checkName': finding['check_name'],
                            'severity': severity, 'category': finding['category']},
@@ -196,7 +195,8 @@ class SkillEvaluatorCI(unittest.TestCase):
         md, sarif = formats(data)
         with tempfile.TemporaryDirectory() as tmp, patch.object(ci, 'render_formats', side_effect=formats):
             directory = Path(tmp)
-            write_reports(directory, data, md, sarif)
+            timestamped = md.replace('\n\n## Summary', '\n**Generated:** January 01, 2026 at 01:00 PM UTC\n\n## Summary')
+            write_reports(directory, data, timestamped, sarif)
             ci.read_reports(directory, BASENAME, 0, 'security')
             wrong_line = copy.deepcopy(sarif)
             wrong_line['runs'][0]['results'][1]['locations'][0]['physicalLocation']['region']['startLine'] = 7
@@ -208,6 +208,10 @@ class SkillEvaluatorCI(unittest.TestCase):
                 (md.replace(ci.SECURITY, 'other'), sarif),
                 (md.replace('1 high', '0 high'), sarif),
                 (md.replace('1 unique finding', '2 unique findings'), sarif),
+                (md.replace('- example at `tools/tool with spaces.py:12`\n', ''), sarif),
+                (md.replace('- example', '- changed', 1), sarif),
+                (md.replace('spaces.py:12', 'spaces.py:7'), sarif),
+                (md.replace('tools/tool', 'other/tool', 1), sarif),
                 (md, wrong_line),
                 (md, wrong_path),
                 (md, formats(report())[1]),
@@ -242,7 +246,7 @@ class SkillEvaluatorCI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             temp = Path(tmp)
             with self.assertRaises(ValueError):
-                ci.markdown_evidence(truncated, ci.FULL)
+                ci.markdown_evidence(truncated)
             status, calls, summary, _ = self.run_workflow(temp, report('full'), full_md=truncated)
             self.assertEqual(status, 1)
             self.assertEqual(len(calls), 2)
