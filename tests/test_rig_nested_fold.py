@@ -80,6 +80,26 @@ class NestedFoldTests(unittest.TestCase):
         result = solve_ik(skeleton, pose, declaration, **match_fk_to_ik(skeleton, pose, declaration))
         self.assertGreater(result.iterations, 0)
 
+    def test_small_first_bend_does_not_hide_later_pole_mismatch(self):
+        skeleton = chain_skeleton(5)
+        declaration = chain(5)
+        h = 2**-10
+        for shift, sign in product(range(3), (-1, 1)):
+            with self.subTest(shift=shift, sign=sign):
+                points = np.array([[0, 0, 0], [1, 2**-26, 0], [h, -h, 0],
+                                   [0, 1 + h, sign * 2**-20], [1, 0, 0]])
+                points = np.roll(points, shift, axis=1)
+                pose = neutral_pose(skeleton)
+                for i, offset in enumerate(np.diff(points, axis=0), 1):
+                    pose['bones'][f'b{i}'] = dict(translation=offset.tolist())
+                controls = match_fk_to_ik(skeleton, pose, declaration)
+                np.testing.assert_array_equal(controls['pole'], np.roll([0., 1., 0.], shift))
+                before = evaluate_fk(skeleton, pose)['b2'][:3, 3]
+                result = solve_ik(skeleton, pose, declaration, **controls)
+                after = evaluate_fk(skeleton, result.pose)['b2'][:3, 3]
+                self.assertGreater(np.linalg.norm(after - before), .0009)
+                self.assertGreater(result.iterations, 0)
+
     def test_translated_resolved_pole_mismatch_uses_solver(self):
         skeleton = chain_skeleton(4)
         declaration = chain(4)

@@ -322,12 +322,79 @@ MIN_MATCHING_POLE_DISTANCE = 1e-6
 POLE_PROJECTION_CUTOFF = 1e-8
 
 
+def _pole_projection(direction, delta):
+    along = np.dot(delta, direction)
+    return delta - direction * along, along
+
+
 def _pole_perpendicular(direction, origin, pole):
-    delta = pole-origin
-    perpendicular = delta-direction*np.dot(delta, direction)
+    perpendicular, _ = _pole_projection(direction, pole - origin)
     if np.linalg.norm(perpendicular) < POLE_PROJECTION_CUTOFF:
         perpendicular = np.cross(direction, np.eye(3)[np.argmin(np.abs(direction))])
     return unit(perpendicular)
+
+
+def _matching_pole(points, reach, reach_axis):
+    bend = _pole_perpendicular(reach_axis, points[0], points[1])
+    # Keep near-closed matching poles above the solver's projection cutoff.
+    return points[0] + bend * max(reach, MIN_MATCHING_POLE_DISTANCE)
+
+
+def _coordinate_resolution(value):
+    return np.array([math.ulp(float(coordinate)) for coordinate in value])
+
+
+def _normalized_error(value, direction, error):
+    """Bound each normalized component over a coordinate box excluding zero."""
+    lower, upper = value - error, value + error
+    min_abs = np.maximum(np.abs(value) - error, 0.)
+    max_abs = np.abs(value) + error
+    bounds = np.empty(3)
+    for i in range(3):
+        j, k = (i + 1) % 3, (i + 2) % 3
+        near = math.hypot(min_abs[j], min_abs[k])
+        far = math.hypot(max_abs[j], max_abs[k])
+        # Each component increases with its numerator. Increasing either
+        # other magnitude moves it toward zero.
+        lo = lower[i] / math.hypot(lower[i], near if lower[i] < 0 else far)
+        hi = upper[i] / math.hypot(upper[i], near if upper[i] > 0 else far)
+        bounds[i] = max(direction[i] - lo, hi - direction[i])
+    return bounds + 4 * _coordinate_resolution(direction)
+
+
+def _matching_pole_error(points, reach, reach_axis):
+    """Propagate coordinate resolution through the matching pole's construction."""
+    origin = points[0]
+    origin_error = _coordinate_resolution(origin)
+    offset = points[-1] - origin
+    offset_error = _coordinate_resolution(points[-1]) + origin_error + _coordinate_resolution(offset)
+    reach_error = math.hypot(*offset_error) + 3 * math.ulp(reach)
+    if reach_error >= reach:
+        return None
+    axis_error = _normalized_error(offset, reach_axis, offset_error)
+    first = points[1] - origin
+    first_error = _coordinate_resolution(points[1]) + origin_error + _coordinate_resolution(first)
+    bend, along = _pole_projection(reach_axis, first)
+    bend_length = np.linalg.norm(bend)
+    if bend_length < POLE_PROJECTION_CUTOFF:
+        return None
+    # Bound the dot product, then carry that scalar only along the reach axis.
+    along_error = (np.dot(np.abs(first), axis_error)
+                   + np.dot(np.abs(reach_axis) + axis_error, first_error)
+                   + 3 * np.finfo(float).eps * np.dot(np.abs(first), np.abs(reach_axis)))
+    projected_error = (np.abs(reach_axis) * along_error
+                       + (abs(along) + along_error) * axis_error
+                       + _coordinate_resolution(reach_axis * along))
+    bend_error = first_error + projected_error + _coordinate_resolution(bend)
+    if math.hypot(*bend_error) >= bend_length:
+        return None
+    bend_direction = bend / bend_length
+    direction_error = _normalized_error(bend, bend_direction, bend_error)
+    distance = max(reach, MIN_MATCHING_POLE_DISTANCE)
+    distance_error = min(reach_error, max(0., reach - MIN_MATCHING_POLE_DISTANCE + reach_error))
+    return (origin_error + (distance + distance_error) * direction_error
+            + np.abs(bend_direction) * distance_error
+            + _coordinate_resolution(bend_direction * distance))
 
 
 def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str) -> int:
@@ -362,37 +429,32 @@ def _matched_nested_fold(points, target, pole):
         return False
     # Only admit the actual matching pole, not an independently edited pole.
     reach = np.linalg.norm(target-points[0])
-    if reach <= 1e-9:
+    if not 1e-9 < reach < math.inf:
         return False
-    expected = points[0] + _pole_perpendicular(unit(target-points[0]), points[0], points[1]) * max(reach, MIN_MATCHING_POLE_DISTANCE)
+    reach_axis = unit(target - points[0])
+    expected = _matching_pole(points, reach, reach_axis)
     if not np.array_equal(pole, expected):
         return False
-    # Constructing the matching pole normalizes the first bend, which can be
-    # much shorter than either input. Include that conditioning in its error.
-    reach_axis = unit(target-points[0])
-    first = points[1]-points[0]
-    bend_length = np.linalg.norm(first-reach_axis*np.dot(first, reach_axis))
-    if bend_length < 1e-8:
+    match_error = _matching_pole_error(points, reach, reach_axis)
+    if match_error is None:
         return False
-    match_error = (64 * np.finfo(float).eps * (reach + np.linalg.norm(first))
-                   * max(reach, MIN_MATCHING_POLE_DISTANCE) / bend_length)
     # Bound the scalar triple product that measures projected misalignment.
     # Each coordinate has its own resolution; only its contribution to the
     # triple product can affect the pole test.
     eps = np.finfo(float).eps
-    resolution = lambda value: np.array([math.ulp(float(x)) for x in value])
     for i, (axis, length) in enumerate(zip(axes, lengths), 1):
         if length < 1e-8:
             continue
-        axis_error = resolution(points[i+1]) + resolution(points[i-1])
+        previous_error = _coordinate_resolution(points[i-1])
+        axis_error = _coordinate_resolution(points[i+1]) + previous_error
         axis = axis / length
         if np.linalg.norm(axis_error) >= length * .01:
             return False
         axis_error = 2 * (axis_error + np.abs(axis) * np.dot(np.abs(axis), axis_error)) / length
         joint = points[i] - points[i-1]
         toward = pole - points[i-1]
-        joint_error = resolution(points[i]) + resolution(points[i-1])
-        pole_error = resolution(pole) + resolution(points[i-1]) + match_error
+        joint_error = _coordinate_resolution(points[i]) + previous_error
+        pole_error = _coordinate_resolution(pole) + previous_error + match_error
         triple_error = (np.dot(np.abs(np.cross(joint, toward)), axis_error)
                         + np.dot(np.abs(np.cross(toward, axis)), joint_error)
                         + np.dot(np.abs(np.cross(axis, joint)), pole_error)
@@ -404,7 +466,7 @@ def _matched_nested_fold(points, target, pole):
             return False
         sine = np.linalg.norm(np.cross(joint, toward)) / (jlen * plen)
         uncertainty = triple_error / (jlen * plen)
-        if uncertainty > .01 or sine > uncertainty:
+        if not sine <= uncertainty <= .01:
             return False
     return True
 
@@ -571,10 +633,6 @@ def match_fk_to_ik(skeleton: dict, pose: dict, chain: dict) -> dict:
         # though its endpoint coincides with its root.
         pole = points[1]
     else:
-        bend = _pole_perpendicular(unit(points[-1]-points[0]), points[0], points[1])
-        # Below the 1e-8 m pole-degeneracy cutoff a reach-distance pole would
-        # be replaced by an arbitrary axis, moving the elbow of a valid
-        # near-closed seed. Keep the same bend direction at a safe distance.
-        pole = points[0]+bend*max(reach, MIN_MATCHING_POLE_DISTANCE)
+        pole = _matching_pole(points, reach, unit(points[-1] - points[0]))
     return dict(target=points[-1].tolist(), pole=pole.tolist(),
                 orientation=decompose(world[chain['bones'][-1]])['rotation'])
