@@ -488,6 +488,11 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertIn('gained at least',failure)
         self.assertEqual(frame,24)
 
+    def test_later_fall_cannot_increase_rounding_allowance_for_a_bounce(self):
+        heights=self.elastic(4.9543,.25,24,60,1.04)
+        tail=[heights[-1]-9.81*(k/24)**2/2 for k in range(1,960)]
+        self.assertEqual(self.drop(heights+tail,step=24000)[1],24)
+
     def test_first_interval_can_hide_a_bounce_without_authored_overlap(self):
         heights=self.elastic(2,.25,1,6,1.2)
         self.assertGreater(heights[1],heights[0])
@@ -556,18 +561,32 @@ class TrajectoryCheckTests(unittest.TestCase):
         heavy=[max(5-9.81*(k/24)**2/2,.5) for k in range(count)]
         ball=[(0,y,0) for y in self.BOUNCE_1]
         bodies=[self.body('ball','dynamic',.25,ball[0]),self.body('crate','dynamic',(1,1,1),(9,5,0),mass=100),floor]
-        # A heavy crate landing far away must not pay for the ball's gain.
-        failure=self.trajectory_failure(bodies,dict(ball=ball,crate=[(9,y,0) for y in heavy]))
-        self.assertIsNotNone(failure)
-        self.assertEqual(failure.body_ids,['ball'])
-        # A crate landing on the ball's side can hand it that energy.
+        # A long tail eventually makes even this distant crate reachable.
+        # Neither its mass nor an initial overlap can excuse an earlier gain.
+        wall=self.body('wall','static',(1,1,1),(9,5,0))
+        tail=[(0,max(.25,self.BOUNCE_1[-1]-9.81*(k/24)**2/2),0) for k in range(1,301-count)]
+        for frames in (count,300):
+            paths=dict(ball=ball+tail[:frames-count],
+                       crate=[(9,y,0) for y in heavy]+[(9,.5,0)]*(frames-count))
+            for scene in (bodies,bodies+[wall]):
+                with self.subTest(frames=frames,overlap=wall in scene):
+                    failure=self.trajectory_failure(scene,paths)
+                    self.assertIsNotNone(failure)
+                    self.assertEqual(failure.body_ids,['ball'])
+                    self.assertEqual(self.worker['LAST_VALID_FRAME'],15)
+
+        # The high crate comes within reach only after the faulty bounce.
         bodies[1]=self.body('crate','dynamic',(1,1,1),(1,5,0),mass=100)
-        self.assertIsNone(self.check(bodies,dict(ball=ball,crate=[(1,y,0) for y in heavy])))
+        self.assertEqual(self.check(bodies,dict(ball=ball,crate=[(1,y,0) for y in heavy]))[1],15)
+        # A lower crate can already transfer energy by the bounce.
+        near=[(1,max(2.5-9.81*(k/24)**2/2,.5),0) for k in range(count)]
+        bodies[1]=self.body('crate','dynamic',(1,1,1),near[0],mass=100)
+        self.assertIsNone(self.check(bodies,dict(ball=ball,crate=near)))
 
     def test_energy_groups_merge_transitively(self):
         ball=[(0,y,0) for y in self.BOUNCE_1]
-        crate=[(2,max(5-9.81*(k/24)**2/2,.5),0) for k in range(len(ball))]
-        bridge=[(1,max(3-9.81*(k/24)**2/2,.5),0) for k in range(len(ball))]
+        crate=[(2,max(2.5-9.81*(k/24)**2/2,.5),0) for k in range(len(ball))]
+        bridge=[(1,max(2.5-9.81*(k/24)**2/2,.5),0) for k in range(len(ball))]
         bodies=[self.body('ball','dynamic',.25,ball[0]),self.body('crate','dynamic',(1,1,1),crate[0],mass=100),
                 self.body('bridge','dynamic',(1,1,1),bridge[0]),self.body('floor','static',(10,.2,10),(0,-.1,0))]
         # Each neighbor can contact the bridge. The ball and crate stay apart.

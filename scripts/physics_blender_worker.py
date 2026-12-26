@@ -237,6 +237,15 @@ def trajectory_motion(world, tracks, colliders, overlapping):
     # mass-weighted norm of the accelerations. Passive contacts can redirect
     # all that energy (including spin) into any single member of the group.
     group = {name: name for name in mass}
+    started = {name: 0 for name in mass}
+    periods = []
+
+    def close_group(root, stop):
+        # A merger can transfer energy in its own interval, never earlier.
+        start = started.pop(root)
+        if start < stop:
+            periods.append((start, stop, [name for name in mass if group[name] == root]))
+
     rate = {name: math.sqrt(kg)*acceleration[name] for name, kg in mass.items()}
     names = list(mass)
     pairs = [(a, b) for i, a in enumerate(names) for b in names[i+1:]]
@@ -256,9 +265,15 @@ def trajectory_motion(world, tracks, colliders, overlapping):
                     continue
                 gap = math.dist(tracks[a][k], tracks[b][k])-radius[a]-radius[b]
                 if gap <= travel[a][k]+travel[b][k]:
+                    close_group(left, k)
+                    close_group(right, k)
+                    started[left] = k
                     rate[left] = math.hypot(rate[left], rate[right])
                     group = {name: left if value == right else value for name, value in group.items()}
                     changed = True
+
+    for root in sorted(set(group.values())):
+        close_group(root, intervals)
 
     # With a single Bullet step the center travels along the observed
     # segment. Otherwise an impulse can hide a detour and be relayed to
@@ -271,7 +286,7 @@ def trajectory_motion(world, tracks, colliders, overlapping):
         if uncertain is not None:
             for name in mass:
                 travel[name][uncertain:] = [math.inf]*(intervals-uncertain)
-    return dt, travel, group
+    return dt, travel, periods
 
 
 def first_possible_push(world, tracks, radius, travel):
@@ -446,7 +461,7 @@ def initial_overlaps(bodies, colliders):
     return overlapping
 
 
-def energy_gain(world, tracks, dt, group, overlapping):
+def energy_gain(world, tracks, dt, periods, overlapping):
     """First unexplained energy gain in a world that only gravity drives.
 
     Every body starts at rest, so bodies that never come near another group
@@ -458,29 +473,32 @@ def energy_gain(world, tracks, dt, group, overlapping):
     pull = math.hypot(*gravity)
     if not pull or world['forces'] or world['joints'] or any(body['mode'] == 'kinematic' for body in world['bodies']):
         return None
-    bodies = [body for body in world['bodies'] if body['mode'] == 'dynamic']
-    count = len(tracks[bodies[0]['id']])
+    mass = {body['id']: body['mass']['kilograms'] for body in world['bodies'] if body['mode'] == 'dynamic'}
     solver = world['solver']
     step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
     half_gravity_interval = pull*dt/2
     speed_scale = math.sqrt(1+ENERGY_GAIN_LIMIT)
     speed_offset = half_gravity_interval*speed_scale
     found = None
-    for name in sorted(set(group.values())):
-        members = [body for body in bodies if group[body['id']] == name]
-        if any(body['id'] in overlapping for body in members):
+    for start, stop, members in periods:
+        if overlapping.intersection(members) or (found and start >= found[0]):
             continue
-        mass = sum(body['mass']['kilograms'] for body in members)
-        weights = [(tracks[body['id']], body['mass']['kilograms']/mass) for body in members]
-        # Native poses are single precision; a chord carries two such errors.
-        rounding = 2.**-22*max(1., max(abs(v) for track, _ in weights for point in track for v in point))
+        total = sum(mass[name] for name in members)
+        weights = [(tracks[name], mass[name]/total) for name in members]
+        # The merged group inherits its members' drop history from rest.
+        # Only judge intervals during which this group could share energy.
         potential = [-sum(share*sum(g*(a-b) for g, a, b in zip(gravity, track[k], track[0]))
-                          for track, share in weights) for k in range(count)]
-        step_allowance = pull*step+rounding/dt
-        potential_rounding = pull*rounding
-        speed_padding = step_allowance/speed_scale+math.sqrt(2*potential_rounding)
-        sampled_release = 0.
-        for k in range(count-1):
+                          for track, share in weights) for k in range(stop+1)]
+        sampled_release = -min(potential[:start+1])
+        magnitude = max(1., max(abs(v) for track, _ in weights for point in track[:start+1] for v in point))
+        for k in range(start, stop):
+            # Native poses are single precision. Bound chord errors using
+            # only coordinates seen through the interval being checked.
+            magnitude = max(magnitude, max(abs(v) for track, _ in weights for v in track[k+1]))
+            rounding = 2.**-22*magnitude
+            step_allowance = pull*step+rounding/dt
+            potential_rounding = pull*rounding
+            speed_padding = step_allowance/speed_scale+math.sqrt(2*potential_rounding)
             kinetic = sum(share*math.dist(track[k], track[k+1])**2 for track, share in weights)/(2*dt*dt)
             energy = max(potential[k+1], kinetic+(potential[k]+potential[k+1])/2-(pull*dt)**2/24)
             sampled_release = max(sampled_release, -potential[k+1])
@@ -496,7 +514,7 @@ def energy_gain(world, tracks, dt, group, overlapping):
             if energy > tolerance:
                 if found is None or k < found[0]:
                     found = (k, f'Bodies gained at least {energy:.3g} J/kg in a world with gravity only',
-                             'lower the restitution', [body['id'] for body in members])
+                             'lower the restitution', members)
                 break
     return found
 
@@ -510,9 +528,9 @@ def check_trajectories(world, states, half_extents):
         for pose in sample['bodies']:
             tracks[pose['id']].append(pose['translation'])
     overlapping = initial_overlaps(world['bodies'], colliders)
-    dt, travel, group = trajectory_motion(world, tracks, colliders, overlapping)
+    dt, travel, periods = trajectory_motion(world, tracks, colliders, overlapping)
     faults = [fault for fault in (static_box_crossing(world, colliders, tracks, travel),
-                                  energy_gain(world, tracks, dt, group, overlapping)) if fault is not None]
+                                  energy_gain(world, tracks, dt, periods, overlapping)) if fault is not None]
     if faults:
         frame, message, advice, body_ids = min(faults, key=lambda fault: fault[0])
         LAST_VALID_FRAME = frame

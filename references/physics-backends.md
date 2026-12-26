@@ -241,7 +241,10 @@ derives from the mesh bounds.
 - **Energy gain:** in a world with gravity and no force, joint or kinematic body, a group
   of bodies that can touch each other gained more than 3% of the energy gravity
   could have released, with an allowance for one solver step of travel. The
-  budget includes drops that can occur between samples. If any member starts
+  budget includes drops that can occur between samples. Groups merge from the
+  first interval when contact is possible. A later merger cannot change an
+  earlier result. The travel bound grows with elapsed time, so long runs can
+  eventually group distant bodies even at rest. If any member starts
   with its native collider overlapping another collider, the group is exempt
   because the solver can add energy when it pushes the bodies apart.
 
