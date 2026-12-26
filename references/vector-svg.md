@@ -52,7 +52,8 @@ lengths, `auto` or `100%`. With `auto` or `100%`, the size follows the viewBox.
 - Files over 16 MiB, 100,000 elements, 64 levels or 200,000 path segments, and drawings that exceed
   a fixed work budget. Stylesheets have a budget of 50,000 selectors and 200,000 declaration entries.
 - CSS beyond `*`, element, `.class` and `#id` selectors. Geometry uses SVG attributes, with inline
-  root dimensions also supported.
+  root dimensions also supported. Use a single supported keyword such as `inline`, `block` or
+  `none` for `display`. Expressions such as `var(--state)` are refused.
 - Media queries on CSS stylesheets. Plain `all`, `screen` and `print` media types can be listed together.
   A sheet applies if the list includes `all` or `screen`, or if no media type is specified.
 

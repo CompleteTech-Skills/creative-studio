@@ -109,6 +109,16 @@ class VectorSvgTests(unittest.TestCase):
         self.assertIsNone(rasterize(hidden).getbbox())
         self.same(rasterize(hidden, 'b'), rasterize(document, 'b'))
 
+    def test_unresolved_display_is_refused_at_every_level(self):
+        rect = '<rect width="10" height="10"/>'
+        style = 'style="--state:none;display:var(--state)"'
+        for data in (svg(rect, 'width="20" height="20" ' + style),
+                     svg(f'<g {style}>{rect}</g>'),
+                     svg(f'<g><g {style}>{rect}</g></g>'),
+                     svg('<style>rect{display:var(--state, none)}</style>' + rect)):
+            with self.subTest(data=data):
+                self.refuses('SVG_STYLE', parse_svg, data)
+
     def test_root_opacity_is_reported_and_applied_after_compositing(self):
         body = '<rect id="a" width="9" height="9"/><rect id="b" width="9" height="9"/>'
         document = parse_svg(svg(body, 'width="20" height="20" style="opacity:50%"'))
@@ -175,6 +185,15 @@ class VectorSvgTests(unittest.TestCase):
                 self.refuses('SVG_STYLE', parse_svg, svg(body))
         self.assertEqual(len(parse_svg(svg('<a href="#b"><rect/></a><rect fill="url(#g)"/>')).layers), 2)
 
+    def test_comment_delimiters_in_urls_are_path_characters(self):
+        for target in ('"/*art*/#paint"', "'/*art*/#paint'", '/*art*/#paint'):
+            rule = f'fill:url({target})'
+            inline = rule.replace('"', '&quot;')
+            for body in (f'<rect style="{inline}"/>', f'<style>rect{{{rule}}}</style>'):
+                with self.subTest(body=body):
+                    self.refuses('SVG_EXTERNAL_REFERENCE', parse_svg, svg(body))
+        draw('<style>rect{/* " url(other) */fill:red}</style><rect style="/* x */fill:blue"/>')
+
     def test_errors_give_the_line_and_never_the_value(self):
         error = self.refuses('SVG_EXTERNAL_REFERENCE', parse_svg, svg('\n<image href="file:///private/secret.png"/>'))
         self.assertIn('(line 2)', str(error))
@@ -233,6 +252,37 @@ class VectorSvgTests(unittest.TestCase):
         # Only nested groups add up. The next group reuses the space of the last one.
         with patch.dict(vector_svg.LIMITS, buffer_pixels=800):
             draw('<g opacity=".5"><path/><path/></g>' * 5)
+
+    def test_round_strokes_check_remaining_edges_before_sampling(self):
+        body = '<line fill="none" x2="1" stroke="red" stroke-linecap="round"/>'
+        document = parse_svg(svg(body))
+        with patch.dict(vector_svg.LIMITS, edges=8), patch.object(math, 'cos', wraps=math.cos) as cosine:
+            self.refuses('SVG_LIMIT', rasterize, document)
+            cosine.assert_not_called()
+
+    def test_excessive_round_cap_returns_json_limit(self):
+        with tempfile.TemporaryDirectory(prefix='vector-svg-private-') as folder:
+            source, target = Path(folder) / 'art.svg', Path(folder) / 'art.png'
+            source.write_bytes(svg('<line x2="1" stroke="red" stroke-linecap="round" '
+                                   'stroke-width="1000000" transform="scale(1000000) scale(1000000)"/>'))
+            status, output, errors = self.run_main('render', '--file', source, '--output', target)
+            self.assertEqual((status, output, json.loads(errors)['error']['code']), (2, '', 'SVG_LIMIT'))
+            self.assertNotIn('vector-svg-private-', errors)
+            self.assertFalse(target.exists())
+
+    def test_pixel_budget_counts_rounded_dimensions(self):
+        document = parse_svg(svg('', 'width="4095.5" height="4096.5"'))
+        self.refuses('SVG_LIMIT', vector_svg._viewport, document, None, None, None)
+
+    def test_inherited_dashes_are_classified_once_per_document(self):
+        zeros = '0% ' * 50
+        lines = '<line x2="2"/>' * 20
+        data = svg(f'<g stroke="red" stroke-dasharray="{zeros}">{lines}'
+                   f'<g stroke-dasharray="{zeros}1">{lines}</g></g>')
+        with patch.object(vector_svg, '_to_pixels', wraps=vector_svg._to_pixels) as convert:
+            document = parse_svg(data)
+            self.assertEqual(sum(call.args[0] == '0%' for call in convert.call_args_list), 100)
+        self.assertEqual([item.feature for item in document.unsupported], ['dash-pattern'] * 20)
 
     def test_long_values_are_refused_in_linear_time(self):
         # Each of these took minutes with a pattern that can match the same text in two ways.
@@ -722,6 +772,15 @@ class VectorSvgTests(unittest.TestCase):
                 error = self.refuses('SVG_OUTPUT', vector_svg.render_file, root / 'good.svg', root / 'full.png', 'layer-1')
             self.assertNotIn('vector-svg-private-', json.dumps(error.report))
             self.assertEqual(sorted(path.name for path in root.iterdir()), ['bad.svg', 'good.svg'])
+
+            with patch.object(vector_svg.Path, 'open', lambda path, mode: FullDisk(path, mode[0])), \
+                    patch.object(Path, 'unlink', side_effect=PermissionError(13, 'Denied', str(root / 'full.png'))):
+                status, output, errors = self.run_main('render', '--file', root / 'good.svg', '--layer', 'layer-1',
+                                                       '--output', root / 'full.png')
+            self.assertEqual((status, output, json.loads(errors)['error']['code']), (2, '', 'SVG_OUTPUT'))
+            self.assertIn('partial PNG', errors)
+            self.assertNotIn('vector-svg-private-', errors)
+            self.assertTrue((root / 'full.png').exists())
 
 
 if __name__ == '__main__':

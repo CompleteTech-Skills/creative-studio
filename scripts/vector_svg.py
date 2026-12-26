@@ -181,15 +181,33 @@ def _check_css(text, line):
             _external(line)
 
 
+_css_token = re.compile(r"""["']|/\*|url\([^)"']*""", re.I)
+
+
 def _without_comments(text, line):
-    parts, position = [], 0
-    while (start := text.find('/*', position)) >= 0:
-        end = text.find('*/', start + 2)
-        if end < 0:
-            _fail('SVG_STYLE', 'A CSS comment is not closed.', line)
-        parts.append(text[position:start])
-        position = end + 2
-    return ' '.join((*parts, text[position:]))
+    if '/*' not in text:
+        return text
+    # A slash inside a string or URL belongs to the value, even before a star.
+    parts, position, keep = [], 0, 0
+    while match := _css_token.search(text, position):
+        token = match[0]
+        if token == '/*':
+            end = text.find('*/', match.end())
+            if end < 0:
+                _fail('SVG_STYLE', 'A CSS comment is not closed.', line)
+            parts.append(text[keep:match.start()])
+            position = keep = end + 2
+        elif len(token) == 1:
+            end = text.find(token, match.end())
+            if end < 0:
+                _fail('SVG_STYLE', 'A CSS string is not closed.', line)
+            position = end + 1
+        else:
+            # Skip the unquoted part of url(...). A quote starts a string
+            # on the next iteration. _check_css checks the preserved URL.
+            position = match.end()
+    parts.append(text[keep:])
+    return ' '.join(parts)
 
 
 def _check_attributes(attributes, line):
@@ -523,7 +541,8 @@ def _style(element, parent, rules, root=False):
     if root:
         own.update(ROOT_SIZE)
     for name, value in found.items():
-        keyword = value.lower()
+        # Avoid copying long shared stylesheet values to check short keywords.
+        keyword = value.lower() if len(value) <= len('currentcolor') else None
         if name in INHERITED:
             if keyword == 'initial':
                 inherited[name] = INHERITED[name]
@@ -534,6 +553,11 @@ def _style(element, parent, rules, root=False):
         elif keyword not in ('initial', 'unset'):
             own[name] = value
     own['display'] = own['display'].lower()
+    if own['display'] not in ('none', 'inline', 'block', 'inline-block', 'contents', 'list-item',
+                              'flow-root', 'flex', 'inline-flex', 'grid', 'inline-grid', 'table', 'inline-table',
+                              'table-row-group', 'table-header-group', 'table-footer-group', 'table-row',
+                              'table-column-group', 'table-column', 'table-cell', 'table-caption', 'run-in'):
+        _fail('SVG_STYLE', 'Expected a supported display keyword.', element.line)
     return inherited, own
 
 
@@ -763,6 +787,7 @@ class _Builder:
         self.root, self.rules = root, _rules(root)
         self.unsupported, self.segments, self.layer = [], 0, None
         self.servers = {}
+        self.dash_patterns = {}
         pending = [root]
         while pending:
             element = pending.pop()
@@ -919,8 +944,11 @@ class _Builder:
         paint = self.paint('stroke', element, style) if width else None
         if not paint:
             return None
-        dashes = style['stroke-dasharray'].lower()
-        if dashes != 'none' and any(_to_pixels(match[0], line, 1) for match in re.finditer(r'[^\s,]+', dashes)):
+        dashes = style['stroke-dasharray']
+        if dashes not in self.dash_patterns:
+            self.dash_patterns[dashes] = dashes.lower() != 'none' and any(
+                _to_pixels(match[0], line, 1) for match in re.finditer(r'[^\s,]+', dashes))
+        if self.dash_patterns[dashes]:
             self.omit('dash-pattern', element)
         if own['vector-effect'].lower() != 'none':
             self.omit('vector-effect', element)
@@ -1016,10 +1044,15 @@ def flatten(subpath, matrix, half_width=0.0):
     return points, corners
 
 
-def _fan(center, start, angle, half_width, limit):
+def _fan(canvas, center, start, angle, half_width, limit, *, circle=False):
     """A pie slice from `center`, turning the vector `start` through `angle`."""
     count = max(1, math.ceil(abs(angle) / limit))
-    result = [center]
+    # edges() charges the vertices after each piece is yielded.
+    vertices = count + (1 if circle else 2)
+    if vertices > min(LIMITS['shape_edges'], LIMITS['edges'] - canvas.spent['edges']):
+        _fail('SVG_LIMIT', 'A round stroke needs too many edges at this size.',
+              correction='Simplify the artwork or render it at a smaller size.')
+    result = [] if circle else [center]
     for index in range(count + 1):
         cosine, sine = math.cos(angle * index / count), math.sin(angle * index / count)
         result.append((center[0] + half_width * (cosine * start[0] - sine * start[1]),
@@ -1027,7 +1060,7 @@ def _fan(center, start, angle, half_width, limit):
     return result
 
 
-def _stroke_pieces(subpath, stroke, matrix):
+def _stroke_pieces(canvas, subpath, stroke, matrix):
     """Yield convex local polygons whose union is the stroke."""
     half = stroke.width / 2
     points, corners = flatten(subpath, matrix, half)
@@ -1043,11 +1076,14 @@ def _stroke_pieces(subpath, stroke, matrix):
     if closed and len(path) > 1 and math.dist(path[0], path[-1]) <= nearby:
         path.pop()
         kinds.pop()
-    step = min(math.pi / 4, 2 * math.acos(max(0.0, 1 - TOLERANCE / max(half * _reach(matrix), TOLERANCE))))
+    # 1 - cos(step / 2) = 2 sin²(step / 4). Avoid subtracting a tiny
+    # tolerance from one when the transformed stroke is very wide.
+    radius = max(half * _reach(matrix), TOLERANCE)
+    step = min(math.pi / 4, 4 * math.asin(math.sqrt(TOLERANCE / (2 * radius))))
     if len(path) == 1:
         (x, y), = path
         if stroke.cap == 'round':
-            yield _fan(path[0], (1.0, 0.0), 2 * math.pi, half, step)[1:]
+            yield _fan(canvas, path[0], (1.0, 0.0), 2 * math.pi, half, step, circle=True)
         elif stroke.cap == 'square':
             yield [(x - half, y - half), (x + half, y - half), (x + half, y + half), (x - half, y + half)]
         return
@@ -1066,8 +1102,8 @@ def _stroke_pieces(subpath, stroke, matrix):
         yield [(a[0] + x, a[1] + y), (a[0] - x, a[1] - y), (b[0] - x, b[1] - y), (b[0] + x, b[1] + y)]
     if stroke.cap == 'round' and not closed:
         (dx, dy), (ex, ey) = directions[0], directions[-1]
-        yield _fan(path[0], (-dy, dx), math.pi, half, step)
-        yield _fan(path[-1], (ey, -ex), math.pi, half, step)
+        yield _fan(canvas, path[0], (-dy, dx), math.pi, half, step)
+        yield _fan(canvas, path[-1], (ey, -ex), math.pi, half, step)
     for index in range(0 if closed else 1, len(directions)):
         (ax, ay), (bx, by), point = directions[index - 1], directions[index], path[index]
         cross, dot = ax * by - ay * bx, ax * bx + ay * by
@@ -1077,7 +1113,7 @@ def _stroke_pieces(subpath, stroke, matrix):
         first, last = (-ay * side, ax * side), (-by * side, bx * side)
         join = stroke.join if kinds[index] else 'round'
         if join == 'round':
-            yield _fan(point, first, math.atan2(abs(cross), dot) * -side, half, step)
+            yield _fan(canvas, point, first, math.atan2(abs(cross), dot) * -side, half, step)
             continue
         piece = [point, (point[0] + half * first[0], point[1] + half * first[1])]
         # The miter length is 1 / cos(turn / 2) stroke widths.
@@ -1240,7 +1276,7 @@ class _Canvas:
             contours = (flatten(subpath, matrix)[0] for subpath in node.subpaths)
             self.paint(image, self.edges(contours, matrix), node.fill_rule, node.fill.color, node.fill.opacity * opacity)
         if node.stroke:
-            pieces = (piece for subpath in node.subpaths for piece in _stroke_pieces(subpath, node.stroke, matrix))
+            pieces = (piece for subpath in node.subpaths for piece in _stroke_pieces(self, subpath, node.stroke, matrix))
             self.paint(image, self.edges(pieces, matrix, True), 'nonzero', node.stroke.color,
                        node.stroke.opacity * opacity)
 
@@ -1269,11 +1305,14 @@ def _viewport(document, width, height, dpi):
         size = document.width * height / document.height, height
     else:
         size = width, height
-    if max(size) > LIMITS['pixels_per_side'] or size[0] * size[1] > LIMITS['pixels']:
+    # Check the actual allocation, including partial pixels. Reject overflow
+    # before passing an infinite scaled dimension to ceil.
+    pixels = None
+    if max(size) <= LIMITS['pixels_per_side']:
+        pixels = tuple(max(1, math.ceil(value - 1e-6)) for value in size)
+    if pixels is None or math.prod(pixels) > LIMITS['pixels']:
         _fail('SVG_LIMIT', f"The output exceeds {LIMITS['pixels_per_side']} pixels per side or {LIMITS['pixels']} in all.",
               correction='Request a smaller size.')
-    # A canvas that ends inside a pixel keeps that pixel.
-    pixels = tuple(max(1, math.ceil(value - 1e-6)) for value in size)
     x, y, box_width, box_height = document.view_box
     sx, sy = size[0] / box_width, size[1] / box_height
     if document.aspect is None:
@@ -1364,7 +1403,11 @@ def _write_new(path, payload):
             stream.write(payload)
     except (OSError, ValueError) as exc:
         if created:
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                raise RigError('SVG_OUTPUT', 'Writing and cleanup failed. A partial PNG may remain.',
+                               stage='vector-svg', correction='Check the destination before retrying.') from None
         raise RigError('SVG_OUTPUT', 'Cannot create the PNG: ' + (getattr(exc, 'strerror', None) or 'invalid path'),
                        stage='vector-svg', correction='Choose a new file in an existing folder.') from None
 
