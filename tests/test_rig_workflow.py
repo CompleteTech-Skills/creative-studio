@@ -363,6 +363,50 @@ class RigWorkflowTests(unittest.TestCase):
         self.assertEqual(read_json(report_path), report)
         self.assertEqual(sha256(screenshot), report['screenshot_sha256'])
 
+    def test_demo_browser_saves_failed_comparisons(self):
+        from verify_rig_demos import verify_demo_browser
+        rig = self.rig
+        shots = []
+        def compare(asset, destination, *, screenshot):
+            screenshot.parent.mkdir(parents=True, exist_ok=True)
+            screenshot.write_bytes(bytes([len(shots)]))
+            shots.append(screenshot)
+            return dict(ok=False, max_vertex_error_m=.02, clips=[dict(id='walk', time=.5)],
+                        screenshot_sha256=sha256(screenshot))
+        with patch('rig_viewer.create_review_ui', side_effect=lambda asset, path: path.mkdir()), \
+             patch('rig_browser.verify_browser', side_effect=compare):
+            for _ in range(3):
+                with self.assertRaises(RigError) as caught:
+                    verify_demo_browser(rig)
+                self.assertEqual(caught.exception.report['code'], 'RIG_DEMO_BROWSER')
+        self.assertEqual(shots[0], rig.root/'preview/browser.png')
+        self.assertEqual(len(set(shots)), 3)
+        for index, shot in enumerate(shots):
+            folder = shot.parent if index else rig.root/'validation'
+            report = read_json(folder/'threejs.json')
+            self.assertFalse(report['ok'])
+            self.assertEqual(report['clips'], [dict(id='walk', time=.5)])
+            self.assertEqual(report['screenshot_sha256'], sha256(shot))
+
+    def test_demo_browser_rebuild_preserves_previous_evidence(self):
+        from verify_rig_demos import verify_demo_browser
+        rig = self.rig
+        original = rig.root/'preview/browser.png'
+        evidence = rig.root/'validation/threejs.json'
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_bytes(b'passing')
+        report = dict(ok=True, screenshot_sha256=sha256(original))
+        atomic_json(evidence, report)
+        def fail(asset, destination, *, screenshot):
+            screenshot.write_bytes(b'failed')
+            raise RuntimeError('page error')
+        with patch('rig_viewer.create_review_ui', side_effect=lambda asset, path: path.mkdir()), \
+             patch('rig_browser.verify_browser', side_effect=fail):
+            with self.assertRaises(RuntimeError):
+                verify_demo_browser(rig)
+        self.assertEqual(read_json(evidence), report)
+        self.assertEqual(sha256(original), report['screenshot_sha256'])
+
     def test_demo_verification_links_only_complete_retained_viewers(self):
         import verify_rig_demos
         from rig_viewer import create_review_ui

@@ -268,9 +268,22 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     raise RigError('RIG_SHEAR', 'Closed-chain pole turn is not representable as local TRS.')
 
 
-def _chain_points_and_lengths(skeleton: dict, names: list[str], pose=None):
+def _solve_fk(skeleton, pose, frame):
+    """Subtract travel before FK so small joint offsets survive at distant roots."""
+    if frame is None:
+        return evaluate_fk(skeleton, pose)
+    root = skeleton['root']
+    bones = pose['bones']
+    local = bones.get(root, {})
+    rest = next(b['rest'] for b in skeleton['bones'] if b['id'] == root)
+    translation = vector(local.get('translation', rest['translation'])) - frame
+    relative = {**local, 'translation': translation.tolist()}
+    return evaluate_fk(skeleton, {**pose, 'bones': {**bones, root: relative}})
+
+
+def _chain_points_and_lengths(skeleton: dict, names: list[str], pose=None, frame=None):
     """Use the same evaluated segment boundary for rest and runtime poses."""
-    world = evaluate_fk(skeleton, pose)
+    world = _solve_fk(skeleton, pose, frame)
     points = np.array([world[name][:3, 3] for name in names])
     lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
     require(np.all(lengths > 1e-8), 'RIG_IK_LENGTH', 'IK segments must have measurable length.')
@@ -301,11 +314,11 @@ def validate_controllers(skeleton: dict, controllers: dict) -> None:
     constraint_order(skeleton, controllers['constraints'])
 
 
-def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndarray) -> dict:
+def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndarray, frame=None) -> dict:
     result = deepcopy(pose)
     bones = {b['id']: b for b in skeleton['bones']}
     for i, name in enumerate(names[:-1]):
-        world = evaluate_fk(skeleton, result)
+        world = _solve_fk(skeleton, result, frame)
         current = world[names[i+1]][:3, 3]-world[name][:3, 3]
         desired = targets[i+1]-targets[i]
         if np.linalg.norm(current) < 1e-9 or np.linalg.norm(desired) < 1e-9:continue
@@ -349,6 +362,16 @@ def carried_pole(skeleton: dict, pose: dict | None, chain: dict) -> np.ndarray:
     When the chain starts at the skeleton root, it follows translation only.
     Without that, a limb that walks past the rest-pose point bends backwards.
     """
+    frame, offset = _carried_pole_frame(skeleton, pose, chain)
+    if frame is None:
+        return offset
+    with np.errstate(over='ignore', invalid='ignore'):
+        pole = frame + offset
+    require(np.isfinite(pole).all(), 'RIG_NONFINITE', 'Carried IK pole exceeds finite representation.')
+    return pole
+
+
+def _carried_pole_frame(skeleton, pose, chain):
     pole = vector(chain['pole'])
     root = skeleton['root']
     bone = next(b for b in skeleton['bones'] if b['id'] == root)
@@ -359,14 +382,13 @@ def carried_pole(skeleton: dict, pose: dict | None, chain: dict) -> np.ndarray:
         # is travel; following its rotation would steer the limb by itself.
         moved[:3, :3] = rest[:3, :3]
     if np.array_equal(rest, moved):
-        return pole
+        return None, pole
     with np.errstate(over='ignore', invalid='ignore'):
         offset = pole-rest[:3, 3]
         if not np.array_equal(rest[:3, :3], moved[:3, :3]):
             offset = moved[:3, :3] @ np.linalg.solve(rest[:3, :3], offset)
-        pole = moved[:3, 3]+offset
-    require(np.isfinite(pole).all(), 'RIG_NONFINITE', 'Carried IK pole exceeds finite representation.')
-    return pole
+    require(np.isfinite(offset).all(), 'RIG_NONFINITE', 'Carried IK pole exceeds finite representation.')
+    return moved[:3, 3], offset
 
 
 def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str) -> int:
@@ -391,12 +413,20 @@ def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str)
 
 
 def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
-             constraints=(), orientation=None, pole_cutoff=_POLE_CUTOFF) -> IKResult:
+             constraints=(), orientation=None, pole_cutoff=_POLE_CUTOFF, contact_pose=None) -> IKResult:
     validate_chain(skeleton, chain)
-    target = vector(target);pole = vector(pole if pole is not None else chain['pole'])
+    world_target = target = vector(target)
+    frame = None
+    if contact_pose is not None and pole is None:
+        frame, pole = _carried_pole_frame(skeleton, contact_pose, chain)
+        pole_cutoff = carried_pole_cutoff(skeleton, contact_pose, chain)
+        if frame is not None:
+            target = world_target - frame
+    else:
+        pole = vector(pole if pole is not None else chain['pole'])
     result = deepcopy(pose)
     names = chain['bones']
-    points, lengths = _chain_points_and_lengths(skeleton, names, result)
+    points, lengths = _chain_points_and_lengths(skeleton, names, result, frame)
     origin = points[0].copy()
     distance = float(np.linalg.norm(target-origin))
     lower = max(0., float(2*lengths.max()-lengths.sum()))
@@ -450,7 +480,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
         # Rotate the closed seed coherently at its root. Reconstructing every
         # joint from translated world points loses small segments at large
         # origins and changes the seed's internal frames and blended geometry.
-        world = evaluate_fk(skeleton, result)
+        world = _solve_fk(skeleton, result, frame)
         root = names[0]
         bone = next(bone for bone in skeleton['bones'] if bone['id'] == root)
         parent = bone['parent']
@@ -487,7 +517,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
             bend = pole_delta / norm if EPS < norm < math.inf else pole_direction
         points[1] = origin + bend*lengths[0]
         points[2] = target
-        result = _orient_chain(skeleton, result, names, points)
+        result = _orient_chain(skeleton, result, names, points, frame)
         result, changes = apply_pass(result)
         iterations = 1
     elif chain['solver'] == 'two-bone':
@@ -497,7 +527,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
         y = math.sqrt(max(0., a*a-x*x))
         points[1] = origin + direction*x + _pole_perpendicular(direction, origin, pole, pole_cutoff)*y
         points[2] = origin + direction*d
-        result = _orient_chain(skeleton, result, names, points)
+        result = _orient_chain(skeleton, result, names, points, frame)
         result, changes = apply_pass(result)
         iterations = 1
     else:
@@ -521,14 +551,14 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
                     projection = axis*np.dot(delta, axis)
                     radius = np.linalg.norm(delta-projection)
                     points[i] = points[i-1]+projection+_pole_perpendicular(axis, points[i-1], pole, pole_cutoff)*radius
-            result = _orient_chain(skeleton, result, names, points)
+            result = _orient_chain(skeleton, result, names, points, frame)
             result, current = apply_pass(result)
             changes.extend(current)
-            world = evaluate_fk(skeleton, result)
+            world = _solve_fk(skeleton, result, frame)
             points = np.array([world[name][:3, 3] for name in names])
             if np.linalg.norm(points[-1]-target) <= tolerance or not reachable:break
     final = evaluate_fk(skeleton, result)[names[-1]]
-    error = float(np.linalg.norm(final[:3, 3]-target))
+    error = float(np.linalg.norm(final[:3, 3]-world_target))
     orientation_error = (qangle(decompose(final)['rotation'], orientation)
                          if orientation is not None else None)
     converged = reachable and error <= tolerance and (orientation_error is None or orientation_error <= 1e-5)

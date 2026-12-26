@@ -315,6 +315,29 @@ class TravellingContactTests(unittest.TestCase):
                 np.testing.assert_allclose(world['end'][:3, 3], target, atol=scale*1e-7)
                 self.assertTrue(result['contacts'][0]['converged'])
 
+    def test_travel_preserves_sub_ulp_contact_pole(self):
+        rig = self.rig
+        chain = self.straight_contact_arm()
+        chain['pole'] = [5e-7, 0., 0.]
+        scale = 1e-7
+        placement = np.diag([scale, scale, scale, 1.])
+        placement[0, 3] = 1000.
+        pose = neutral_pose(rig.skeleton)
+        pose['bones']['root'] = self.root_values(placement)
+        for solver, reach in (('two-bone', 1.5), ('two-bone', 0.), ('fabrik', 0.)):
+            with self.subTest(solver=solver, reach=reach):
+                chain['solver'] = solver
+                target = [1000., reach*scale, 0.]
+                contact = dict(schema_version=1, id='hold', chain='arm', start=0., end=1.,
+                               kind='hand', target=target)
+                clip = clip_from_poses(rig, 'tiny', [0., 1.], [pose, pose], contacts=[contact])
+                result = evaluate_animation(rig, clip, .5)
+                self.assertTrue(result['contacts'][0]['converged'])
+                world = evaluate_fk(rig.skeleton, result['pose'])
+                self.assertGreater((world['mid'][0, 3]-1000.)/scale, .6)
+                direct = solve_ik(rig.skeleton, pose, chain, target)
+                self.assertLess(evaluate_fk(rig.skeleton, direct.pose)['mid'][0, 3], 1000.)
+
     def test_small_scaled_folded_contacts_keep_the_pole_direction(self):
         rig = self.rig
         chain = self.straight_contact_arm()
