@@ -132,7 +132,10 @@ def consumer_compatibility(manifest, consumers):
 
 
 def _event_stream(store, stream):
-    events = store.events(stream)
+    return _checked_events(store.events(stream), stream)
+
+
+def _checked_events(events, stream):
     if not isinstance(events, list) or len(events) > MAX_EVENTS:
         fail('HISTORY', 'Metadata history exceeds its bound.')
     for index, item in enumerate(events, 1):
@@ -286,16 +289,16 @@ class AssetVersions:
         reference = exact(reference)
         self.library.resolve(reference)
         stream = 'asset-collections.' + reference['sha256']
-        current = dict(revision=0, collections=[])
-        for item in _event_stream(self.library, stream):
-            document = item['document']
-            if (not isinstance(document, dict)
-                    or set(document) != {'schema_version', 'reference', 'collections'}
-                    or type(document['schema_version']) is not int or document['schema_version'] != 1
-                    or document['reference'] != reference):
-                fail('HISTORY', 'Invalid collection history.')
-            current = dict(revision=item['revision'], collections=_collections(document['collections']))
-        return current
+        return _collection_state(reference, _event_stream(self.library, stream))
+
+    def collections_for(self, references):
+        """Replay collections in request order using one native history read."""
+        references = [exact(reference) for reference in references]
+        for reference in references:
+            self.library.resolve(reference)
+        streams = ['asset-collections.' + reference['sha256'] for reference in references]
+        return [_collection_state(reference, _checked_events(events, stream))
+                for reference, stream, events in zip(references, streams, self.library.events_for(streams))]
 
     def set_collections(self, reference, *, expected_revision, collections):
         reference = exact(reference)
@@ -308,6 +311,19 @@ class AssetVersions:
             'asset-collections.' + reference['sha256'], expected_revision=expected_revision,
             document=dict(schema_version=1, reference=reference, collections=_collections(collections)),
         )
+
+
+def _collection_state(reference, events):
+    current = dict(revision=0, collections=[])
+    for item in events:
+        document = item['document']
+        if (not isinstance(document, dict)
+                or set(document) != {'schema_version', 'reference', 'collections'}
+                or type(document['schema_version']) is not int or document['schema_version'] != 1
+                or document['reference'] != reference):
+            fail('HISTORY', 'Invalid collection history.')
+        current = dict(revision=item['revision'], collections=_collections(document['collections']))
+    return current
 
 
 def _collections(value):
