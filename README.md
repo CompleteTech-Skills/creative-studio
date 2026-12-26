@@ -396,6 +396,7 @@ flowchart LR
 | `scripts/production_render.py` / `production_adapter.py` | Deterministic PNG/PCM masters, resumable rendering, local preview and tested PNG/WAV/OpenRaster handoff |
 | `scripts/production_demo.py` / `production_regression_demo.py` | Retained production-art pilot and separate model-free regression scenes |
 | `scripts/production_sources.py` / `production_bundle.py` | Exact source transport and verified complete-project bundle transport |
+| `scripts/vector_clip2d.py` / `vector_clip2d_contracts.py` | [Vector puppet clip](references/vector-clip2d-contracts.md) validation: keyframes for the bones and shape keys of a 2D vector rig |
 | `scripts/character_decomposition.py` | Source-preserving character import, semantic component extraction, deterministic reconstruction and validation |
 | `scripts/decomposition_masks.py` / `scripts/decomposition_spec.py` | Bounded source-space masks and strict extensible character contracts |
 | `scripts/decomposition_review.py` | Source-bound component corrections, review evidence and revision restoration |

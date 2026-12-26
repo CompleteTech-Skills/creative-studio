@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "kind": "vector-puppet-clip",
+  "id": "mascot-wave",
+  "version": "1.0.0",
+  "rig": "mascot",
+  "fps": {"numerator": 30, "denominator": 1},
+  "duration_frames": 60,
+  "tracks": [
+    {
+      "target": "body",
+      "property": "translation",
+      "keyframes": [
+        {"frame": 0, "value": [0, 0], "easing": "cubic-bezier",
+         "handle_out": {"time": 0.33, "value": 0}, "handle_in": {"time": 0.67, "value": 1}},
+        {"frame": 30, "value": [0, -6], "easing": "cubic-bezier",
+         "handle_out": {"time": 0.33, "value": 0}, "handle_in": {"time": 0.67, "value": 1}},
+        {"frame": 60, "value": [0, 0], "easing": null, "handle_out": null, "handle_in": null}
+      ]
+    },
+    {
+      "target": "arm",
+      "property": "rotation",
+      "keyframes": [
+        {"frame": 0, "value": 0, "easing": "cubic-bezier",
+         "handle_out": {"time": 0.33, "value": 0}, "handle_in": {"time": 0.4, "value": 1.3}},
+        {"frame": 15, "value": -70, "easing": "linear", "handle_out": null, "handle_in": null},
+        {"frame": 30, "value": -40, "easing": "linear", "handle_out": null, "handle_in": null},
+        {"frame": 45, "value": -70, "easing": "cubic-bezier",
+         "handle_out": {"time": 0.33, "value": 0}, "handle_in": {"time": 0.67, "value": 1}},
+        {"frame": 60, "value": 0, "easing": null, "handle_out": null, "handle_in": null}
+      ]
+    },
+    {
+      "target": "head",
+      "property": "scale",
+      "keyframes": [
+        {"frame": 0, "value": [1, 1], "easing": "linear", "handle_out": null, "handle_in": null},
+        {"frame": 12.5, "value": [1.04, 0.96], "easing": "linear", "handle_out": null, "handle_in": null},
+        {"frame": 25, "value": [1, 1], "easing": null, "handle_out": null, "handle_in": null}
+      ]
+    },
+    {
+      "target": "arm",
+      "property": "opacity",
+      "keyframes": [
+        {"frame": 0, "value": 1, "easing": null, "handle_out": null, "handle_in": null}
+      ]
+    },
+    {
+      "target": "smile",
+      "property": "weight",
+      "keyframes": [
+        {"frame": 0, "value": 0, "easing": "hold", "handle_out": null, "handle_in": null},
+        {"frame": 10, "value": 0.25, "easing": "cubic-bezier",
+         "handle_out": {"time": 0.33, "value": 0}, "handle_in": {"time": 0.67, "value": 1}},
+        {"frame": 20, "value": 1, "easing": "hold", "handle_out": null, "handle_in": null},
+        {"frame": 50, "value": 0, "easing": null, "handle_out": null, "handle_in": null}
+      ]
+    }
+  ]
+}
