@@ -2,6 +2,7 @@
 
 The stand-ins add to a file while they live, so tests can observe their activity.
 """
+import io
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -254,6 +256,60 @@ class PosixWorkerTests(WorkerGuardCase):
                 self.assertEqual(self.workspaces(), [])
                 self.assertFalse(self.lives('worker') or self.lives('child'))
                 self.assertEqual(self.run_worker()['exit_code'], 0)
+
+    def test_demo_cleans_up_when_terminated_during_workspace_setup(self):
+        code = '''
+import os, signal, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import physics_backends as physics
+import physics_worker_guard as guard
+
+destination, phase, signame = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+mkdtemp, resolve = tempfile.mkdtemp, Path.resolve
+def terminate():
+    (destination.parent / 'signal-sent').touch()
+    os.kill(os.getpid(), getattr(signal, signame))
+
+def make_directory(*args, **kwargs):
+    path = mkdtemp(*args, **kwargs)
+    prefix = Path(path).name
+    if (phase == 'stage created' and prefix.startswith('.demo.physics-')
+            or phase == 'workspace created' and prefix.startswith('hatch-physics-prepared-')):
+        terminate()
+    return path
+
+def resolve_directory(path, *args, **kwargs):
+    if phase == 'workspace resolved' and path.name.startswith('hatch-physics-prepared-'):
+        terminate()
+    return resolve(path, *args, **kwargs)
+
+def on_return(frame, event, value):
+    if (event == 'return' and frame.f_code.co_name in ('prepare', '_prepare')
+            and isinstance(value, physics.PreparedSimulation)):
+        sys.setprofile(None)
+        terminate()
+
+tempfile.mkdtemp = make_directory
+Path.resolve = resolve_directory
+physics.BlenderBackend._discover = lambda self: {}
+sys.argv = [physics.__file__, 'demo', str(destination)]
+with guard.end_on_signals():
+    if phase == 'workspace handed off':
+        sys.setprofile(on_return)
+    physics.main()
+'''
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            for phase in ('stage created', 'workspace created', 'workspace resolved', 'workspace handed off'):
+                with self.subTest(signal=number.name, phase=phase):
+                    (self.work / 'signal-sent').unlink(missing_ok=True)
+                    command = self.start(['-c', code, SCRIPTS, self.work / 'demo', phase, number.name],
+                                         preexec_fn=reset_termination_signals)
+                    self.assertEqual(command.wait(timeout=20), -number)
+                    self.assertTrue((self.work / 'signal-sent').exists())
+                    self.assertEqual(self.workspaces(), [])
+                    self.assertEqual(list(self.work.glob('.demo.physics-*')), [])
+                    self.assertFalse((self.work / 'demo').exists())
 
     def test_command_killed_while_it_stops_its_worker_still_takes_it_along(self):
         command = self.probe()
@@ -604,9 +660,32 @@ print('finished')
         self.assertFalse(marker.exists())
 
 
+class LinuxWorkerTests(unittest.TestCase):
+    def test_zombie_group_ignores_unreadable_stat_outside_its_group(self):
+        group, unrelated, member = 100, 1, 101
+        processes = [SimpleNamespace(name=str(pid), path=f'/proc/{pid}') for pid in (unrelated, member)]
+
+        for state, threads, live in ((b'Z', 1, False), (b'Z', 2, True), (b'S', 1, True)):
+            with self.subTest(state=state, threads=threads):
+                def read_stat(path, _mode):
+                    if path != f'/proc/{member}/stat':
+                        raise PermissionError(path)
+                    fields = [state, b'1', str(group).encode(), *([b'0'] * 14), str(threads).encode()]
+                    return io.BytesIO(b'101 (worker ) name) ' + b' '.join(fields))
+
+                with patch.object(guard.os, 'killpg'), patch.object(guard.os, 'scandir') as scan, \
+                        patch.object(guard.os, 'getpgid', side_effect={unrelated: unrelated, member: group}.__getitem__), \
+                        patch('builtins.open', side_effect=read_stat) as read:
+                    scan.return_value.__enter__.return_value = iter(processes)
+                    self.assertEqual(guard._group_has_live_members(group), live)
+                    read.assert_called_once_with(f'/proc/{member}/stat', 'rb')
+
+
 # Delivery treats an unexpected skip as a failure. Discover only applicable tests.
 if not POSIX:
     del PosixWorkerTests
+if not sys.platform.startswith('linux'):
+    del LinuxWorkerTests
 
 
 if __name__ == '__main__':

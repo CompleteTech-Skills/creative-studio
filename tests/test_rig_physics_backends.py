@@ -5,10 +5,12 @@ It never supplies positive readiness, cache, or numerical solver evidence.
 """
 from copy import deepcopy
 from dataclasses import replace
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
@@ -538,6 +540,47 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
             prepared.input_inventory.update(self.backend._owned[prepared.token]['inventory'])
         finally:self.backend.cleanup(prepared)
 
+    def _stop_started_solver(self, command, temporary):
+        children = Path(f'/proc/{command.pid}/task/{command.pid}/children')
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            self.assertIsNone(command.poll(), 'The demo exited before its solver was observed.')
+            expected = {
+                b'\0'.join(map(os.fsencode, self.backend._command(root))) + b'\0'
+                for root in temporary.glob('hatch-physics-prepared-*')
+            }
+            for pid in children.read_text().split():
+                proc = Path('/proc', pid)
+                try:
+                    if (proc/'cmdline').read_bytes() not in expected:
+                        continue
+                    worker = os.pidfd_open(int(pid))
+                except OSError as exc:
+                    # A child can disappear, or be a thread without its own pidfd.
+                    if exc.errno in (errno.ENOENT, errno.ESRCH, errno.EINVAL):
+                        continue
+                    raise
+                try:
+                    if (proc/'cmdline').read_bytes() not in expected:
+                        continue
+                    # Hold the exec'd solver so ordinary completion cannot satisfy the test.
+                    signal.pidfd_send_signal(worker, signal.SIGSTOP)
+                    exited = select.poll()
+                    exited.register(worker, select.POLLIN)
+                    while time.monotonic() < deadline and not exited.poll(0):
+                        state = (proc/'stat').read_bytes().rpartition(b')')[2].split()[0]
+                        if state == b'T':
+                            return os.dup(worker)
+                        time.sleep(.002)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                finally:
+                    os.close(worker)
+            time.sleep(.002)
+        self.fail('The demo did not start the expected solver process.')
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and hasattr(os, 'pidfd_open'),
+                         'This native lifecycle check uses Linux procfs and pidfds.')
     def test_ended_command_takes_its_real_worker_along(self):
         def reset_termination_signals():
             for number in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):
@@ -551,24 +594,34 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
                 command=subprocess.Popen([sys.executable,physics.__file__,'demo',*selection,str(self.path/('demo-'+number.name))],
                     env=environment,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                     preexec_fn=reset_termination_signals)
+                worker = None
                 try:
-                    deadline=time.monotonic()+60
-                    # The solver has just started: its log exists.
-                    while not list(temporary.glob('hatch-physics-prepared-*/simulation-stdout.log')):
-                        self.assertIsNone(command.poll());self.assertLess(time.monotonic(),deadline)
-                        time.sleep(.002)
+                    worker = self._stop_started_solver(command, temporary)
+                    exited = select.poll()
+                    exited.register(worker, select.POLLIN)
+                    self.assertFalse(exited.poll(0), 'The solver exited before the command was signalled.')
                     command.send_signal(number)
                     self.assertEqual(command.wait(timeout=20),-number)
+                    self.assertTrue(exited.poll(5000), 'The real solver outlived its command.')
                 finally:
-                    command.kill();command.wait()
-                # The worker holds this lock, so taking it proves that none is left.
+                    command.kill()
+                    command.wait()
+                    if worker is not None:
+                        try:
+                            signal.pidfd_send_signal(worker, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        finally:
+                            os.close(worker)
+                # The slot has its own lifetime and may take a moment to release.
                 with patch.object(physics.tempfile,'gettempdir',return_value=str(temporary)):
                     deadline=time.monotonic()+5
                     while True:
                         try:
                             with physics._slot():break
-                        except physics.BackendError:
-                            self.assertLess(time.monotonic(),deadline,'The real worker outlived its command.')
+                        except physics.BackendError as exc:
+                            self.assertEqual(exc.report['code'], 'PHYSICS_BUSY')
+                            self.assertLess(time.monotonic(),deadline,'The physics slot stayed busy after the solver exited.')
                             time.sleep(.02)
                 if number==signal.SIGTERM:
                     self.assertEqual([path.name for path in temporary.iterdir() if not path.name.startswith('hatch-physics-workers-')],[])

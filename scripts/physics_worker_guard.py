@@ -52,32 +52,65 @@ class _Ended(BaseException):
     """A termination signal, raised where the command was so its cleanup runs."""
 
 
+_termination = threading.local()
+
+
+class _Termination:
+    def __init__(self):
+        self.received = None
+        self.deferred = 0
+
+    def handle(self, number, _frame):
+        # A second signal must not interrupt the cleanup that the first one started.
+        if self.received is None:
+            self.received = number
+            if not self.deferred:
+                raise _Ended
+
+
+@contextmanager
+def defer_termination():
+    """Delay CLI termination while a resource is being assigned a cleanup owner."""
+    state = getattr(_termination, 'state', None)
+    if state is None:
+        yield
+        return
+    pending = state.received
+    state.deferred += 1
+    try:
+        yield
+    finally:
+        state.deferred -= 1
+        if not state.deferred and pending is None and state.received is not None:
+            raise _Ended
+
+
 @contextmanager
 def end_on_signals():
-    """Let SIGTERM and SIGHUP clean up like Ctrl+C, then end by that signal.
+    """Clean up on SIGTERM, SIGHUP or Ctrl+C, then end by that signal.
 
     For command entry points only: importing this module, or using the adapters as
     a library, changes no signal handling. An ignored signal, as under nohup, stays
     ignored. Windows has no such signals; its job object ends the worker.
     """
-    received = []
-
-    def handle(number, _frame):
-        # A second signal must not interrupt the cleanup that the first one started.
-        if not received:
-            received.append(number)
-            raise _Ended
-
-    watched = [getattr(signal, name) for name in ('SIGTERM', 'SIGHUP') if os.name == 'posix']
-    watched = [number for number in watched if signal.getsignal(number) is signal.SIG_DFL]
-    for number in watched:
-        signal.signal(number, handle)
+    watched = {}
+    if os.name == 'posix':
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            previous = signal.getsignal(number)
+            if previous is signal.SIG_DFL or (number == signal.SIGINT and previous is signal.default_int_handler):
+                watched[number] = previous
+    state = _Termination()
+    previous_state = getattr(_termination, 'state', None)
+    _termination.state = state
     try:
+        for number in watched:
+            signal.signal(number, state.handle)
         yield
     finally:
-        for number in watched:
-            signal.signal(number, signal.SIG_DFL)
-        if received:
+        _termination.state = previous_state
+        for number, previous in watched.items():
+            signal.signal(number, previous)
+        if state.received is not None:
             for stream in (sys.stdout, sys.stderr):
                 if stream is None:
                     continue
@@ -85,9 +118,10 @@ def end_on_signals():
                     stream.flush()
                 except (OSError, ValueError):
                     pass
-            os.kill(os.getpid(), received[0])
+            signal.signal(state.received, signal.SIG_DFL)
+            os.kill(os.getpid(), state.received)
             # PID 1 on Linux can ignore a self-signal with the default action.
-            os._exit(128 + received[0])
+            os._exit(128 + state.received)
 
 
 def _above_stdio(fd):
@@ -246,6 +280,9 @@ def _group_has_live_members(group):
                     if not process.name.isdecimal():
                         continue
                     try:
+                        # hidepid can deny stat access for unrelated processes.
+                        if os.getpgid(int(process.name)) != group:
+                            continue
                         with open(os.path.join(process.path, 'stat'), 'rb') as status:
                             fields = status.read().rpartition(b')')[2].split()
                     except (FileNotFoundError, ProcessLookupError):
