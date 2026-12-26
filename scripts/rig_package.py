@@ -9,7 +9,7 @@ import shutil
 import stat
 import tempfile
 import zipfile
-from atomic_publish import _rename_no_replace
+from atomic_publish import _rename_no_replace, _validate_publication_path
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import MAX_JSON_BYTES, atomic_bytes, decode_json, job_lock, open_payload, portable_name, require, safe_path, sha256
 from rig_models import load_rig, rig_signature
@@ -127,6 +127,7 @@ def package_rig(root, destination):
 
 def restore_rig(archive_path,destination,*,limits=None):
     limits=limits or DEFAULT_LIMITS;archive_path=Path(archive_path);destination=Path(destination).absolute()
+    _validate_publication_path(destination)
     require(archive_path.is_file() and not archive_path.is_symlink(),'RIG_ARCHIVE','Archive must be a regular file.')
     require(archive_path.stat().st_size <= limits['archive_bytes'],'RIG_ARCHIVE_LIMIT','Compressed archive exceeds its byte budget.')
     require(not destination.exists() and not destination.is_symlink(),'RIG_RESTORE_EXISTS','Restore into a new directory.')
