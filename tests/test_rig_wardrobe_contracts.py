@@ -188,6 +188,15 @@ class WardrobeContractTests(unittest.TestCase):
                            LIMITS['total_bytes'])
         self.rejects(dict(ITEM, extensions=payloads), 'WARDROBE_LIMIT')
 
+    def test_casefolded_paths_are_normalized_before_comparison(self):
+        # Both spellings are NFC, but folding leaves the diaeresis decomposed in only one.
+        item = edit(ITEM, 'mesh/path', 'items/\u0390.glb')
+        for suffix in ('', '/notes.json'):
+            with self.subTest(suffix=suffix):
+                payload = record('items/\u03aa\u0301.glb' + suffix)
+                extension = dict(namespace='studio.notes', payload=payload)
+                self.rejects(dict(item, extensions=[extension]), 'WARDROBE_PATH')
+
     def test_windows_devices_are_rejected_in_every_reference(self):
         validate_contract(edit(ITEM, 'mesh/path', 'items/NULL .glb'))
         extension = dict(namespace='studio.notes', payload=record('notes.json'))

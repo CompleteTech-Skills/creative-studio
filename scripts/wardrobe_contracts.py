@@ -142,7 +142,7 @@ def validate_contract(value):
         path = item['path']
         _need(path == unicodedata.normalize('NFC', path), 'PATH', 'Paths must use Unicode NFC.', asset=path)
         portable_name(path, profile='scene3d')
-        alias = PurePosixPath(path.casefold())
+        alias = PurePosixPath(unicodedata.normalize('NFC', path.casefold()))
         _need(alias not in paths, 'PATH', 'File paths must be distinct ignoring case.', asset=path)
         paths[alias] = path
     for alias, path in paths.items():
