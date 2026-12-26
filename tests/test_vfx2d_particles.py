@@ -156,6 +156,12 @@ class StripTests(unittest.TestCase):
 
 
 class RepeatTests(unittest.TestCase):
+    def test_skill_reference_map_links_to_the_particle_guide(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        reference_map = skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('](references/vfx2d-particles.md)', reference_map)
+        self.assertTrue((ROOT / 'references/vfx2d-particles.md').is_file())
+
     def test_same_seed_same_file_in_another_process(self):
         with tempfile.TemporaryDirectory() as folder:
             for effect in NAMES:
@@ -269,6 +275,22 @@ class HostileInputTests(unittest.TestCase):
             self.assertEqual((sorted(os.listdir(folder)), os.listdir(taken), blocker.read_bytes()),
                              (['file', 'taken'], [], b'keep'))
 
+    def test_nul_in_output_path_is_refused_before_rendering(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for target in (root / 'landing\0extra', root / 'new' / 'landing\0extra',
+                           root / 'parent\0extra' / 'landing'):
+                with self.subTest(target=target.name), mock.patch.object(vfx2d_particles, 'render_strip') as draw:
+                    with self.assertRaisesRegex(ValueError, 'NUL'):
+                        write_strip(target, 'dust_puff')
+                    draw.assert_not_called()
+            self.assertEqual(list(root.iterdir()), [])
+
+    def assert_empty_wrapper(self, parent):
+        wrappers = list(parent.glob('.vfx2d-*'))
+        self.assertEqual(len(wrappers), 1)
+        self.assertEqual(list(wrappers[0].iterdir()), [])
+
     def test_a_folder_that_appears_meanwhile_is_kept(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / 'late'
@@ -279,13 +301,104 @@ class HostileInputTests(unittest.TestCase):
                 return draw(*args, **options)
             with mock.patch.object(vfx2d_particles, 'render_strip', slow), self.assertRaises(OSError):
                 write_strip(target, 'dust_puff', cell=(64, 64))
-            self.assertEqual((os.listdir(folder), os.listdir(target)), (['late'], []))
+            self.assertEqual(os.listdir(target), [])
+            self.assert_empty_wrapper(target.parent)
+
+    def test_an_existing_parent_replaced_during_rendering_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            parent = root / 'parent'
+            parent.mkdir()
+            moved = root / 'original-parent'
+
+            def draw(*args, **options):
+                parent.rename(moved)
+                parent.mkdir()
+                return render_strip(*args, **options)
+
+            with mock.patch.object(vfx2d_particles, 'render_strip', draw), self.assertRaises(OSError):
+                write_strip(parent / 'landing', 'dust_puff', cell=(64, 64))
+            self.assertEqual(list(parent.iterdir()), [])
+            self.assertEqual(list(moved.iterdir()), [])
+
+    def test_publication_stays_with_the_pinned_parent_and_stage(self):
+        for move_parent in (True, False):
+            with self.subTest(move_parent=move_parent), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                parent = root / 'parent'
+                parent.mkdir()
+                target = parent / 'landing'
+                moved = root / 'moved'
+                real_open = io.open
+                marker = None
+                swapped = False
+
+                def replace_before_second_write(file, mode, *args, **kwargs):
+                    nonlocal marker, swapped
+                    if Path(file).name == 'strip.json' and mode in ('wb', 'xb'):
+                        wrapper = next(parent.glob('.vfx2d-*'))
+                        original = parent if move_parent else wrapper
+                        swapped = True
+                        if os.name == 'nt':
+                            with self.assertRaises(OSError):
+                                original.rename(moved)
+                        else:
+                            original.rename(moved)
+                            original.mkdir()
+                            replacement = original / wrapper.name if move_parent else original
+                            replacement.mkdir(exist_ok=True)
+                            marker = replacement / 'user-data'
+                            marker.write_text('keep', encoding='utf-8')
+                    return real_open(file, mode, *args, **kwargs)
+
+                with mock.patch.object(io, 'open', side_effect=replace_before_second_write):
+                    record = write_strip(target, 'dust_puff', cell=(64, 64))
+                self.assertTrue(swapped)
+                if os.name == 'nt':
+                    self.assertFalse(moved.exists())
+                    self.assert_empty_wrapper(parent)
+                else:
+                    self.assertEqual(marker.read_text(encoding='utf-8'), 'keep')
+                    if move_parent:
+                        self.assertFalse(target.exists())
+                        target = moved / target.name
+                        self.assert_empty_wrapper(moved)
+                    else:
+                        self.assertEqual(list(moved.iterdir()), [])
+                self.assertEqual(sorted(path.name for path in target.iterdir()), ['strip.json', 'strip.png'])
+                self.assertEqual(json.loads((target / 'strip.json').read_bytes()), record)
+                self.assertEqual(hashlib.sha256((target / 'strip.png').read_bytes()).hexdigest(),
+                                 record['image']['sha256'])
 
     def test_a_failed_write_leaves_no_partial_output(self):
         with tempfile.TemporaryDirectory() as folder:
-            with mock.patch.object(Path, 'write_bytes', side_effect=OSError('disk full')), self.assertRaises(OSError):
-                write_strip(Path(folder) / 'new', 'dust_puff', cell=(64, 64))
-            self.assertEqual(os.listdir(folder), [])
+            target = Path(folder) / 'new'
+            real_open = io.open
+
+            def fail_second_write(file, mode, *args, **kwargs):
+                if Path(file).name == 'strip.json' and mode in ('wb', 'xb'):
+                    raise OSError('disk full')
+                return real_open(file, mode, *args, **kwargs)
+
+            with mock.patch.object(io, 'open', side_effect=fail_second_write), self.assertRaisesRegex(OSError, 'disk full'):
+                write_strip(target, 'dust_puff', cell=(64, 64))
+            self.assertFalse(target.exists())
+            self.assert_empty_wrapper(target.parent)
+
+    def test_a_staged_file_with_wrong_bytes_is_not_published(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'new' / 'strip'
+            real_open = io.open
+
+            def change_readback(file, mode, *args, **kwargs):
+                if Path(file).name == 'strip.png' and mode == 'rb':
+                    return io.BytesIO(b'wrong bytes')
+                return real_open(file, mode, *args, **kwargs)
+
+            with mock.patch.object(io, 'open', side_effect=change_readback), self.assertRaisesRegex(OSError, 'differs'):
+                write_strip(target, 'dust_puff', cell=(64, 64))
+            self.assertFalse(target.exists())
+            self.assert_empty_wrapper(target.parent)
 
 
 if __name__ == '__main__':
