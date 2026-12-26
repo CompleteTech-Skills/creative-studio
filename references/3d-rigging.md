@@ -504,6 +504,19 @@ accepted only when they select one target; ambiguous matches and multiple source
 controls writing the same target fail with `RIG_RETARGET_MORPH`. Missing optional
 unmapped target morphs remain omitted rather than broadcasting to unrelated faces.
 
+Pose authoring retains a mesh weight track when any sample names one of its
+shapes, including an explicit zero. A mesh with no named shapes gets no track;
+retargeting then leaves its target shapes at their target defaults. Weight tracks
+cover every shape on their mesh, so a track also carries source defaults for
+shapes not individually named in the poses. Retargeting maps those values too.
+Saved clips without a weight track contain no record of whether a zero shape was
+named: they continue to use target defaults. Reauthor the clip with the shape
+named to preserve a zero through retargeting. Baking that samples a weight track
+also retains its zero values; newly authored or sampled clips can therefore have
+zero weight tracks that older versions omitted. Newly authored meshes with no
+named shapes no longer get tracks solely because a source default is nonzero.
+Existing saved clips are not rewritten.
+
 Appendage control parameters include `wing_twist` in `[-1, 1]` (up to 0.7 radians
 around each wing bone's local length axis) and `wing_side` (`both`, `left` or
 `right`). Existing joint constraints still apply. They are available through

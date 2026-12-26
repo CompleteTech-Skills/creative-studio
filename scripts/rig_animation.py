@@ -182,7 +182,10 @@ def clip_from_poses(rig: RigAsset, identifier: str, times: list[float], poses: l
     for mesh in rig.geometry.meshes:
         if not mesh.morphs:continue
         values = [[pose.get('morphs', {}).get(mesh.id, {}).get(name, mesh.morph_defaults.get(name, 0.)) for name in mesh.morphs] for pose in poses]
-        if not np.any(values):continue
+        # Weight tracks address a whole mesh. Retain explicitly named zero
+        # values so retargeting can distinguish them from an absent channel.
+        named = any(any(name in pose.get('morphs', {}).get(mesh.id, {}) for name in mesh.morphs) for pose in poses)
+        if not named:continue
         tracks.append(dict(schema_version=1, target=mesh.id, path='weights', interpolation='LINEAR', times=list(times), values=values))
     if not tracks:
         bone = rig.skeleton['bones'][0]
