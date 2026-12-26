@@ -237,52 +237,98 @@ def _production():
                    correction='Install the packages in requirements-test.txt and retry.')
 
 
+def _previous_actors(bundle, shot_id):
+    """Match position links across the actual cut, as in validate_continuity."""
+    order = [shot['id'] for scene in bundle['scenes'] for shot in scene['shots']]
+    index = order.index(shot_id)
+    if not index:
+        return {}
+    before = bundle['shots'][order[index - 1]]
+    matches = {}
+    for scene in bundle['scenes']:
+        for link in scene['continuity']:
+            if (link['from_shot'] != before['id'] or link['to_shot'] != shot_id
+                    or 'position' not in link['requirements']):
+                continue
+            for character in link['characters']:
+                actors = {i['id']: i for i in before['instances'] if i['character'] == character}
+                for actor in bundle['shots'][shot_id]['instances']:
+                    if actor['character'] == character:
+                        prior = next(iter(actors.values())) if len(actors) == 1 else actors[actor['id']]
+                        matches[actor['id']] = (before, prior, before['duration_frames'] - 1)
+    return matches
+
+
+def _feet(contacts):
+    return {(item['component'], item['anchor']) for item in contacts if item['kind'] == 'foot'}
+
+
+def _playback_end(clip, placement):
+    end = placement['end_frame']
+    if clip['mode'] == 'once':
+        return min(end, placement['start_frame'] + clip['duration_frames'])
+    return end
+
+
+def _played_feet(clip, placement):
+    # Playback always starts at local zero. Holds never advance beyond it.
+    length = placement['end_frame'] - placement['start_frame']
+    played = 1 if clip['mode'] == 'hold' else min(length, clip['duration_frames'])
+    return _feet(item for item in clip['contacts'] if item['start_frame'] < played)
+
+
 def shot_events(bundle, shot_id):
     """List the visible footfalls and prop handoffs of one shot, in frame order.
 
     A footfall starts with a visible contact during clip playback. At a clip
     entry without an outgoing marker for that foot, its anchor must also
-    descend from its previous world position. Only a looping clip can show
-    a landing on the first frame of a shot.
+    descend from its previous world position. Position continuity extends
+    the same check across adjacent shots.
     """
     _, performance, render = _production()
     shot, result = bundle['shots'][shot_id], []
 
-    def feet(contacts):
-        return {(item['component'], item['anchor']) for item in contacts if item['kind'] == 'foot'}
+    predecessors = _previous_actors(bundle, shot_id)
 
     for instance in shot['instances']:
         placements = instance['clips']
         clips = [bundle['clips'][placement['clip']] for placement in placements]
-        markers = [feet(clip['contacts']) for clip in clips]
+        markers = [_played_feet(clip, placement) for clip, placement in zip(clips, placements)]
         if not any(markers):
             continue
         previous_end = 0
         outgoing, down = set(), set()
         for placement, clip, marked in zip(placements, clips, markers):
-            start, end = placement['start_frame'], placement['end_frame']
-            if clip['mode'] == 'once':
-                end = min(end, start + clip['duration_frames'])
-            if start > previous_end:
+            start, end = placement['start_frame'], _playback_end(clip, placement)
+            prior = (shot, instance, start - 1) if start else predecessors.get(instance['id'])
+            if not start and prior:
+                down = _feet(performance.evaluate_instance_performance(bundle, *prior)['contacts'])
+                _, actor_before, last_frame = prior
+                if actor_before['clips']:
+                    tail = actor_before['clips'][-1]
+                    source = bundle['clips'][tail['clip']]
+                    if last_frame < _playback_end(source, tail):
+                        outgoing = _played_feet(source, tail)
+            elif start > previous_end:
                 # A retained pose can keep a foot planted until the next clip.
                 retained = performance.evaluate_instance_performance(bundle, shot, instance, start - 1)
-                down = feet(retained['contacts'])
+                down = _feet(retained['contacts'])
                 outgoing = set()
             for frame in range(start, end):
                 state = performance.evaluate_instance_performance(bundle, shot, instance, frame)
-                now = feet(state['contacts'])
-                if frame == 0:
+                now = _feet(state['contacts'])
+                if frame == 0 and not prior:
                     last = clip['duration_frames'] - 1
                     loops = now and clip['mode'] == 'loop'
-                    down = feet(performance.evaluate_clip(clip, last)['contacts']) if loops else now
+                    down = _feet(performance.evaluate_clip(clip, last)['contacts']) if loops else now
                 new_contacts = now - down
                 down = now
                 if not new_contacts or not state['visible']:
                     continue
                 _, actor = render._character_layers(bundle, shot, instance, frame, render.IDENTITY)
-                needs_drop = new_contacts - outgoing if frame and frame == start else set()
+                needs_drop = new_contacts - outgoing if prior and frame == start else set()
                 if needs_drop:
-                    _, previous = render._character_layers(bundle, shot, instance, frame - 1, render.IDENTITY)
+                    _, previous = render._character_layers(bundle, *prior, render.IDENTITY)
                 for component, anchor in sorted(new_contacts):
                     part = actor['components'][component]
                     if not part['visible']:

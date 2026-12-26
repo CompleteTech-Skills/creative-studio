@@ -221,6 +221,31 @@ class CueTests(unittest.TestCase):
                 self.feet(*spans, mode=mode)
                 self.assertEqual([9] if (9, 12) in spans else [], self.steps())
 
+    def test_position_continuity_uses_the_last_displayed_frame_in_both_exports(self):
+        # Frame 11 is planted (local 1), but frame 12 and the loop end are clear.
+        for actor in ('a', 'b'):
+            self.feet((0, 2), mode='loop', duration=10, actor=actor)
+        self.second_shot()
+        with self.edit('first-scene.json') as scene:
+            scene['continuity'].append({'from_shot': 'exchange', 'to_shot': 'answer',
+                'characters': ['a@1.0.0'], 'requirements': ['position'], 'note': 'A stays planted.'})
+        for target in ({'scene_id': 'first-scene'}, {'shot_id': 'answer'}):
+            with self.subTest(target=target):
+                _, sheet, _ = self.export(**target)
+                cues = sheet['shots']['answer']['cues']
+                self.assertEqual([(0, 'b'), (10, 'a'), (10, 'b')],
+                                 [(cue['frame'], cue['instance']) for cue in cues if cue['event'] == 'foot_contact'])
+
+    def test_position_continuity_follows_a_unique_actor_across_scenes(self):
+        self.feet((0, 2), mode='loop', duration=10)
+        with self.edit('second-scene.json') as scene:
+            scene['shots'][0]['instances'][0]['id'] = 'returning'
+            scene['shots'][0]['instances'][1]['bindings']['partner'] = 'returning'
+        self.assertEqual([10], self.steps('reuse', 'returning'))
+        # The same cut after release really does start a contact, even in a one-shot clip.
+        self.feet((0, 2))
+        self.assertEqual([0], self.steps('reuse', 'returning'))
+
     def test_a_cut_between_clips_is_not_a_step(self):
         self.feet((2, 12))
         with self.edit('first-scene.json') as scene:
@@ -245,14 +270,16 @@ class CueTests(unittest.TestCase):
         with self.edit('project.json') as project:
             project['clips'].append({'path': 'prelude.json', 'sha256': '0' * 64})
         with self.edit('second-scene.json') as scene:
+            scene['continuity'] = []  # Isolate the clip cut from the previous scene.
             clips = scene['shots'][0]['instances'][0]['clips']
             clips[0]['start_frame'] = 4
             clips.insert(0, {**clips[0], 'clip': 'prelude@1.0.0', 'start_frame': 0, 'end_frame': 4})
 
-        for component, anchor, expected in (('body', 'hand', []), ('hand', 'foot', []), ('body', 'foot', [4])):
-            with self.subTest(component=component, anchor=anchor):
+        for component, anchor, start, expected in (('body', 'hand', 0, []), ('hand', 'foot', 0, []),
+                                                   ('body', 'foot', 0, [4]), ('body', 'foot', 8, [])):
+            with self.subTest(component=component, anchor=anchor, start=start):
                 with self.edit('prelude.json') as clip:
-                    clip['contacts'][0].update(component=component, anchor=anchor)
+                    clip['contacts'][0].update(component=component, anchor=anchor, start_frame=start, end_frame=start + 2)
                 self.assertEqual(expected, self.steps(shot='reuse'))
 
     def test_a_retained_pose_does_not_start_a_footstep(self):
@@ -319,7 +346,9 @@ class CueTests(unittest.TestCase):
                             {'frame': 2, 'value': False}, {'frame': 5, 'value': True}]}}}}
                 self.assertEqual([8], self.steps())
 
-    def test_a_handoff_is_heard_when_the_prop_changes_owner(self):
+    # Only flag this test module as big-endian. wave and array share native order.
+    @mock.patch(__name__ + '.sys', byteorder='big')
+    def test_a_handoff_is_heard_when_the_prop_changes_owner(self, _host):
         result, sheet, folder = self.export()
         self.assertEqual({'exchange': 1}, result['cues'])
         cue = sheet['shots']['exchange']['cues'][0]
@@ -328,8 +357,6 @@ class CueTests(unittest.TestCase):
         # The listed seed and length recreate the sound on their own.
         with wave.open(str(folder / sheet['shots']['exchange']['audio'][0]['file']['path'])) as source:
             mixed = array('h', source.readframes(source.getnframes()))
-        if sys.byteorder != 'little':
-            mixed.byteswap()
         alone = foley.synthesize('prop_handoff_tap', seed=cue['seed'], duration_s=cue['sample_count'] / 48000)
         self.assertEqual(alone, mixed[:len(alone)])
         self.assertFalse(any(mixed[len(alone):]))
@@ -344,7 +371,9 @@ class CueTests(unittest.TestCase):
                 events = foley.shot_events(load_project(self.root), 'exchange')
                 self.assertEqual([6] if visible else [], [event['frame'] for event in events])
 
-    def test_records_fit_the_contract_and_render_at_the_exact_samples(self):
+    # Only flag this test module as big-endian. wave and array share native order.
+    @mock.patch(__name__ + '.sys', byteorder='big')
+    def test_records_fit_the_contract_and_render_at_the_exact_samples(self, _host):
         self.feet((3, 6), (8, 12))
         self.feet((3, 9), actor='b')
         self.speak()
@@ -381,8 +410,6 @@ class CueTests(unittest.TestCase):
         self.assertEqual(0, manifest['audio']['clipped_samples'])
         with wave.open(str(self.home / 'render' / 'audio.wav')) as source:
             stereo = array('h', source.readframes(source.getnframes()))
-        if sys.byteorder != 'little':
-            stereo.byteswap()
         left = stereo[::2]
         rate, fps = sheet['sample_rate'], sheet['fps']
         expected = array('h', [0]) * sample_at_frame(24, rate, fps)
