@@ -11,7 +11,7 @@
     "bevel": "front-and-back-each-as-far-inward-as-deep"
   },
   "extrude_depth_m": 0.004,
-  "bevel_depth_m": 0.0005,
+  "bevel_depth_m": 0.0002,
   "bevel_segments": 4,
   "bevel_profile": "fillet",
   "miter_limit": 2,

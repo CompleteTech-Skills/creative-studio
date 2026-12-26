@@ -1,7 +1,7 @@
 # Typography and signage contracts
 
 Three strict, versioned records describe lettering: how a text is set, how its letters become
-solid, and the plate of a sign. This foundation only validates them. It reads no font, places
+solid, and the plate of a sign. This foundation only validates them. It parses no font tables, places
 no letter, builds no mesh and cuts no plate.
 
 ```sh
@@ -56,33 +56,53 @@ because `conventions` stays fixed. Anything else needs a new `schema_version`.
 | `line_width_m` | Width at which lines wrap. Null when only `\n` breaks lines |
 | `curve` | What the baseline follows, see below |
 
-**Text.** One character is one glyph, and glyphs run from left to right with the pair kerning
-of the font. There is no text shaping. Right-to-left letters, combining marks, joiners and
-control characters are therefore refused; write accents as composed characters. Some other
-scripts, such as conjoining Hangul letters, also need shaping, and this check does not know
-them all. The built-in font has only printable ASCII. A reader must refuse a character that
-the font lacks instead of drawing an empty box.
+**Text.** One character is one glyph. Glyphs run from left to right without shaping.
+Use the `GPOS` `kern` feature for the default language of `latn`. If the font lacks `latn`,
+use the default language of `DFLT`. Use the legacy `kern` table only if the selected
+language has no `kern` feature, including when the script or `GPOS` table is absent.
+A missing pair contributes zero. A reader that cannot apply the selected kerning must
+report the limitation and refuse the font.
+
+Use composed accents and precomposed Hangul syllables. Validation refuses combining
+marks, conjoining Hangul letters, emoji skin tones, regional indicators (flag letters),
+right-to-left letters, joiners, controls other than `\n` and unassigned code points.
+Python's `unicodedata.unidata_version` determines which characters are assigned, so an
+older Python may refuse newer characters. The built-in font has only printable ASCII.
+A reader must refuse missing glyphs and any other text that needs shaping.
 
 **Font file.** `path`, `sha256` and `bytes`, at most 32 MiB, ending in `.ttf` or `.otf`. The
 hash allows exactly one file. `validate` also checks that it starts like a single TrueType or
 OpenType font, so collections and web fonts are refused. A variable font is used in its default
 style. The repository ships no font file, and a record says nothing about the license of one.
 
-**Lines.** The first baseline is at y 0, and the next ones lie below it. A line wraps at the last
-space that fits, and that space is dropped. All other spaces count. A word that is wider than
-`line_width_m` is an error.
+**Lines.** The first baseline is at y 0, and the next ones lie below it.
+Only U+0020 can break or stretch a line as a space. U+00A0 is an ordinary glyph.
+If a line exceeds `line_width_m`, wrap at the last U+0020 whose preceding text fits.
+Exclude the break space and its adjacent pair spacing from the fit test and drop it.
+All other spaces count. If only spaces remain, omit the new line. Explicit `\n` breaks
+still apply. A word wider than `line_width_m` is an error.
+
+With a width of three equal advances and no kerning or tracking, let · mark U+0020.
+
+| Input | Lines |
+| --- | --- |
+| `A·B·C` | `A·B`, `C` |
+| `AB··C` | `AB·`, `C` |
+| `ABC··` | `ABC` |
+| `AB` + U+00A0 + `C` | error |
 
 | `alignment` | Without a curve, x 0 is | On a curve, the line |
 | --- | --- | --- |
 | `left` | the start of every line | starts at the start of the curve |
 | `center` | the middle of every line | has its middle halfway along the curve |
 | `right` | the end of every line | ends at the end of the curve |
-| `justify` | the start of every line | starts at the start and ends at the end |
+| `justify` | the start of every line | fills the curve if it has at least two glyphs |
 
 `justify` needs `line_width_m` or a curve. Without a curve it widens the spaces of a line
 equally until the line is `line_width_m` wide. The last line before `\n` or the end of the text,
 and a line without a space, stay aligned to the left. On a curve it widens every gap between two
-glyphs equally. On a full circle the first and the last glyph would then touch, so use a smaller
+glyphs equally. A single justified glyph starts at the start of the curve.
+On a full circle the first and the last glyph would then touch, so use a smaller
 sweep.
 
 ### Curves
@@ -97,12 +117,13 @@ sweep.
 - Angles count counterclockwise from +X. A positive `sweep_deg` runs counterclockwise.
 - The tops of the letters lie to the left of the curve's direction. For text over the top of a
   badge, start at 180 and sweep by -180. For text under it, start at 180 and sweep by 180.
-- Positions are measured along the curve. With `glyph_fit` `rigid`, a glyph keeps its shape: the
-  middle of its advance lies on the curve, and the glyph takes the direction of the curve there.
-  At a corner of a polyline, the edge that starts there gives the direction.
-- With `bent`, every outline point moves on its own: `x` is the distance along the curve, and
-  `y` is the distance to the left of it. This needs a smooth curve. A polyline is refused, and
-  Bezier pieces must meet within 1 degree.
+- Measure positions along the curve. With `glyph_fit` `rigid`, place the midpoint of the
+  glyph's own advance before kerning and tracking on the curve. Rotate the whole glyph
+  to the tangent there. At a polyline corner or Bézier join use the outgoing tangent.
+- With `bent`, bend the whole outline. First split each straight edge into `curve_segments`
+  equal pieces. The added points count toward `max_points_per_glyph`. Map each sampled
+  point using `x` as distance along the curve and `y` as distance to its left. A polyline
+  is refused, and Bézier pieces must meet within 1 degree.
 - Text on a curve has one line and no `line_width_m`. Text that is longer than its curve is an
   error, because the record cannot know the width of the glyphs.
 - On a counterclockwise arc the letters point to the center, so the radius must exceed `size_m`.
@@ -110,8 +131,13 @@ sweep.
   than the one before, by at least 0.1 % of its length. The piece then never stops or turns
   back. Split a piece that does.
 
-Letters can still overlap or fold on the inner side of a tight Bezier curve. Whoever places
-them has to refuse that.
+For example, take a clockwise arc of radius 40 mm starting at 180 degrees. A rigid
+glyph starting at distance zero with a 10 mm advance has its midpoint at 172.838 degrees
+on the arc. The tangent turns the glyph by 82.838 degrees from +X. For a bent bar from
+x 0 to 16 mm at y 8 mm, eight pieces put the middle sample 48 mm from the center.
+Joining just the ends puts the chord midpoint at 48 cos(8 / 40) = 47.043 mm.
+
+Whoever places the letters must refuse overlaps or folds on tight arcs or Bézier curves.
 
 ## `typography-extrude-preset`
 
@@ -122,7 +148,7 @@ them has to refuse that.
 | `bevel_segments` | Pieces of each bevel, 1 to 32 |
 | `bevel_profile` | `chamfer`, `fillet` or `step` |
 | `miter_limit` | Longest move of a corner in a bevel, 1 to 2.5 times the move of its edges |
-| `curve_segments` | Straight pieces for each curve of a glyph outline, 1 to 64 |
+| `curve_segments` | Straight pieces for each outline curve and, for `bent`, each straight edge, 1 to 64 |
 | `max_points_per_glyph` | A glyph with more points is an error, 3 to 4096 |
 
 - The back of the letters is at z 0 and the front at z `extrude_depth_m`.
@@ -166,13 +192,14 @@ them has to refuse that.
 - The holes are the medium clearance holes of ISO 273: 3.4 mm for M3 and 4.5 mm for M4.
 - The least wall applies behind a pocket, to the whole plate, between two holes, and between a
   hole and the edge of the front face. On a collar the distances at the back count, where they
-  are smallest.
+  are smallest. At a chamfered rim, `thickness_m - chamfer_m` must also meet the least wall.
 
 The record does not name its layout. Whoever builds the sign gets both records and has to check
 what depends on the glyphs:
 
 - The lettering stays on the front face and off the holes, with the least wall in between.
-- Every stroke is at least `min_stroke_width_m` wide.
+- Every stroke is at least `min_stroke_width_m` wide. The sign builder must state how it measures
+  width where strokes join.
 - In a stencil, the inside of letters such as `O` and `A` falls out. The record has no field for
   bridges.
 

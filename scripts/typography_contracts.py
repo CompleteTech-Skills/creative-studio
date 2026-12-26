@@ -157,7 +157,12 @@ def _characters(text, builtin):
         if character == '\n':
             continue
         # Controls, surrogates, separators, joiners and combining marks have no glyph of their own.
-        _check(unicodedata.category(character) not in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp', 'Mn', 'Mc', 'Me')
+        code = ord(character)
+        # Conjoining Hangul jamo (including both extensions), flag letters and skin tones.
+        component = (0x1100 <= code <= 0x11FF or 0xA960 <= code <= 0xA97F or 0xD7B0 <= code <= 0xD7FF
+                     or 0x1F1E6 <= code <= 0x1F1FF or 0x1F3FB <= code <= 0x1F3FF)
+        _check(not component
+               and unicodedata.category(character) not in ('Cc', 'Cf', 'Cs', 'Cn', 'Zl', 'Zp', 'Mn', 'Mc', 'Me')
                and unicodedata.bidirectional(character) not in ('R', 'AL'), 'TEXT',
                'This character needs text shaping or cannot be drawn. Use left-to-right characters that stand '
                'alone, composed accents and \\n for a new line.', '/text', observed=dict(position=index))
@@ -231,7 +236,7 @@ def _extrude(value):
     half = value['extrude_depth_m'] * .5
     _check(value['bevel_depth_m'] < half, 'BEVEL',
            'The front and back bevels must leave a side wall, so each is less than half of extrude_depth_m.',
-           '/bevel_depth_m', expected=dict(below=half), observed=value['bevel_depth_m'])
+           '/bevel_depth_m', expected=dict(below=half))
 
 
 def _edge_distance(plate, point):
@@ -270,6 +275,9 @@ def _signage(value):
         _check(plate['chamfer_m'] < limit, 'PLATE',
                'The chamfer must be smaller than the thickness and than half the width and height.',
                '/plate/chamfer_m', expected=dict(below=limit))
+        _check(thickness - plate['chamfer_m'] >= wall - TOLERANCE_M, 'PLATE',
+               'The chamfer must leave at least min_residual_wall_thickness_m at the rim.',
+               '/plate/chamfer_m', expected=dict(maximum=thickness - wall))
     if plate['shape'] == 'curved_collar':
         limit = math.radians(LIMITS['collar_deg']) * (plate['back_radius_m'] + thickness)
         _check(plate['width_m'] <= limit + TOLERANCE_M, 'PLATE', 'The collar reaches too far around its cylinder.',
@@ -279,7 +287,7 @@ def _signage(value):
            '/relief_depth_m')
     left = thickness - (depth if value['emblem_mode'] == 'recessed_engrave' else 0)
     _check(left >= wall - TOLERANCE_M, 'WALL', 'The plate keeps less material than min_residual_wall_thickness_m.',
-           '/relief_depth_m' if left < thickness else '/plate/thickness_m', expected=wall, observed=left)
+           '/relief_depth_m' if left < thickness else '/plate/thickness_m', expected=wall)
     _check(value['text_anchor'] == 'layout_origin' or _edge_distance(plate, value['text_offset_m']) > 0, 'PLATE',
            'The center of the lettering lies outside the front face.', '/text_offset_m')
     _check(value['plate_material_slot'] != value['lettering_material_slot'], 'DUPLICATE',

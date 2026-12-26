@@ -20,7 +20,7 @@
   "emblem_mode": "recessed_engrave",
   "relief_depth_m": 0.0015,
   "min_residual_wall_thickness_m": 0.002,
-  "min_stroke_width_m": 0.001,
+  "min_stroke_width_m": 0.0008,
   "text_anchor": "outline_center",
   "text_offset_m": [
     0,

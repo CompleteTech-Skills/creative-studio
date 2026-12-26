@@ -301,6 +301,11 @@ class ContractTests(unittest.TestCase):
         self.check_each((
             ('Caf\u00e9 \u00d8', True), ('\u0416\u03a9\u8a9e\u20ac', True), ('A\nB', True), ('A\n\n B ', True),
             ('A\u00a0B', True), ('\U0001f600', True),
+            ('\uac00\ud7a3', True), ('\u1100\u1161', False), ('\u11a8', False),
+            ('\ua960', False), ('\ud7b0', False), ('\ud7fb', False),
+            ('\u0378', False), ('\uffff', False),
+            ('\U0001f44d\U0001f3fb', False), ('\U0001f3ff', False),
+            ('\U0001f1fa\U0001f1f8', False), ('\U0001f1e6', False), ('\U0001f1ff', False),
             ('A\tB', False), ('A\rB', False), ('A\0', False), ('A\x7f', False), ('A\x85B', False),
             ('A\u2028B', False), ('A\u2029B', False), ('A\u00adB', False), ('A\u200dB', False), ('\ufeffA', False),
             ('\u202eA', False), ('Cafe\u0301', False), ('\u2764\ufe0f', False), ('\u0915\u093e', False),
@@ -407,6 +412,11 @@ class ContractTests(unittest.TestCase):
                 self.rejects(preset(extrude_depth_m=depth, bevel_depth_m=depth / 2), 'TYPOGRAPHY_BEVEL')
                 validate_contract(preset(extrude_depth_m=depth, bevel_depth_m=depth * .499))
 
+        report = self.rejects(preset(bevel_depth_m=.006), 'TYPOGRAPHY_BEVEL', '/bevel_depth_m')
+        self.assertEqual(report['expected'], dict(below=.005))
+        self.assertIsNone(report['observed'])
+        self.assertNotIn('0.006', json.dumps(report))
+
     def test_bevel_steps(self):
         def near(found, expected):
             self.assertEqual(len(found), len(expected), found)
@@ -448,7 +458,12 @@ class ContractTests(unittest.TestCase):
                         build, 'TYPOGRAPHY_WALL', '/plate/thickness_m')
         report = self.rejects(build((engrave, .005, .004, .002)), 'TYPOGRAPHY_WALL')
         self.assertEqual(report['expected'], .002)
-        self.assertAlmostEqual(report['observed'], .001)
+        self.assertIsNone(report['observed'])
+        for mode, depth in ((boss, .005), (stencil, None)):
+            report = self.rejects(build((mode, .0015, depth, .002)), 'TYPOGRAPHY_WALL', '/plate/thickness_m')
+            self.assertEqual(report['expected'], .002)
+            self.assertIsNone(report['observed'])
+            self.assertNotIn('0.0015', json.dumps(report))
         for case in ((engrave, .005, None, .001), (boss, .005, None, .001), (stencil, .005, .002, .001)):
             with self.subTest(case=case):
                 self.rejects(build(case), 'TYPOGRAPHY_RELIEF', '/relief_depth_m')
@@ -458,7 +473,10 @@ class ContractTests(unittest.TestCase):
             chamfer, sizes = case
             return sign(plate=plate('chamfered', chamfer_m=chamfer, **sizes), mounting_holes=[])
         thick = dict(thickness_m=.04)
-        self.check_each((((.0049, {}), True), ((.005, {}), False), ((.0249, thick), True), ((.025, thick), False),
+        self.check_each((((.003, {}), True), ((.00301, {}), False), ((.0049, {}), False),
+                         ((.0030000005, {}), True), ((.003000002, {}), False),
+                         ((.004, dict(thickness_m=.006)), True), ((.00401, dict(thickness_m=.006)), False),
+                         ((.005, {}), False), ((.0249, thick), True), ((.025, thick), False),
                          ((.0249, dict(thick, width_m=.05, height_m=.1)), True),
                          ((.025, dict(thick, width_m=.05, height_m=.1)), False)),
                         chamfered, 'TYPOGRAPHY_PLATE', '/plate/chamfer_m')
@@ -629,6 +647,20 @@ class CommandTests(unittest.TestCase):
         self.assertEqual((report['error']['code'], report['error']['asset']), (code, asset), report)
         return report['error']
 
+    def test_layout_rules_in_guide(self):
+        # These placement decisions belong to the guide until a layout reader exists.
+        guide = (ROOT / 'references/typography-contracts.md').read_text(encoding='utf-8')
+        prose = ' '.join(guide.replace('`', '').split())
+        for rule in ('split each straight edge into curve_segments equal pieces',
+                     'added points count toward max_points_per_glyph',
+                     'Only U+0020 can break or stretch', 'Exclude the break space',
+                     'only spaces remain, omit the new line',
+                     'GPOS kern feature', 'default language of latn', 'DFLT', 'legacy kern table',
+                     'own advance before kerning and tracking', 'outgoing tangent',
+                     'Bézier join', 'single justified glyph starts at the start'):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, prose)
+
     def test_examples(self):
         found = {}
         for path in sorted(EXAMPLES.glob('*.json')):
@@ -640,6 +672,8 @@ class CommandTests(unittest.TestCase):
                     contract_valid=True, files_verified=True, files=0, glyphs_checked=False, network_calls=False))
                 found[record['kind']] = record
         self.assertEqual(set(found), set(KINDS))
+        self.assertEqual(found['typography-extrude-preset']['bevel_depth_m'], .0002)
+        self.assertEqual(found['cad-signage-spec']['min_stroke_width_m'], .0008)
         self.assertEqual({path.suffix for path in EXAMPLES.iterdir()}, {'.json'})
 
     def test_declared_files(self):
