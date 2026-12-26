@@ -241,6 +241,44 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                     error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
                     self.assertIn('against ' + ('ball' if reverse else 'other'), str(error))
 
+    def test_separated_bodies_at_rest_on_level_support(self):
+        for backend in (self.backend, physics.PyBulletBackend('/missing')):
+            for shape in (dict(type='sphere', radius=.001), dict(type='box', size=[.002]*3)):
+                with self.subTest(backend=backend.backend_id, shape=shape):
+                    world = self.drop(.001, 1, .001)
+                    world['solver']['backend'] = backend.backend_id
+                    world['frame_range']['end'] = 241
+                    ball, floor = world['bodies']
+                    ball['transform']['translation'][0] = -2.5
+                    other = self.body('other', ball, shape, [2.5, .001, 0], 1)
+                    world['bodies'] = [ball, floor, other]
+                    backend.validate_scene(world)
+
+                    # A tilted surface or an incoming third body can set them moving.
+                    floor['transform']['rotation'] = [0, 0, .01, math.sqrt(.9999)]
+                    error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                    floor['transform']['rotation'] = [0, 0, 0, 1]
+                    incoming = self.body('incoming', ball, dict(type='sphere', radius=.5), [-2.5, 2, 0], 1)
+                    world['bodies'].append(incoming)
+                    error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                    self.assertIn('against other', str(error))
+
+    def test_resting_pair_keeps_driven_motion(self):
+        world = self.drop(.001, 1, .001)
+        world['solver']['backend'] = 'pybullet'
+        ball = world['bodies'][0]
+        world['bodies'].append(self.body('other', ball, dict(type='sphere', radius=.001), [3, .001, 0], 1))
+        backend = physics.PyBulletBackend('/missing')
+        backend.validate_scene(world)
+        for field in ('linear_velocity', 'angular_velocity'):
+            moving = deepcopy(world)
+            moving['bodies'][0][field] = [0, 0, 1]
+            error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(moving))
+        world['forces'] = [dict(id='push', type='force', bodies=['ball'], vector=[1, 0, 0], point=[0, 0, 0],
+                                application='center', frame_range=dict(start=0, end=24), strength=5,
+                                seed=0, categories=['rigid-body'])]
+        error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+
     def test_force_travel_matches_native_intervals(self):
         bullet = physics.PyBulletBackend('/missing')
         for backend, rate, frames, start, end, height, allowed, rejected in (

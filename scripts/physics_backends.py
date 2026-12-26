@@ -579,15 +579,19 @@ def _thickness(body):
     return 2*shape['radius'] if shape['type'] == 'sphere' else min(shape['size'])
 
 
+def _box_axes(body):
+    x, y, z, w = body['transform']['rotation']
+    return ((1-2*(y*y+z*z), 2*(x*y+z*w), 2*(x*z-y*w)),
+            (2*(x*y-z*w), 1-2*(x*x+z*z), 2*(y*z+x*w)),
+            (2*(x*z+y*w), 2*(y*z-x*w), 1-2*(x*x+y*y)))
+
+
 def _half_extent(body, direction):
     """Collider half extent along a world vector, scaled by that vector's length."""
     shape = body['colliders'][0]['shape']
     if shape['type'] == 'sphere':
         return shape['radius'] * math.hypot(*direction)
-    x, y, z, w = body['transform']['rotation']
-    axes = ((1-2*(y*y+z*z), 2*(x*y+z*w), 2*(x*z-y*w)),
-            (2*(x*y-z*w), 1-2*(x*x+z*z), 2*(y*z+x*w)),
-            (2*(x*z+y*w), 2*(y*z-x*w), 1-2*(x*x+y*y)))
+    axes = _box_axes(body)
     return sum(abs(sum(a*d for a, d in zip(axis, direction)))*size/2 for axis, size in zip(axes, shape['size']))
 
 
@@ -597,6 +601,33 @@ def _bounds_overlap(left, right):
     # Keep near-touching bounds paired to allow for native coordinate rounding.
     return all(abs(a-b) <= r+s+1e-6*max(1., abs(a), abs(b), r+s)
                for a, b, r, s in zip(left_center, right_center, left_extent, right_extent))
+
+
+def _level_support(body, floor, up):
+    """A centered sphere or flat box resting entirely on a static box face."""
+    shape = floor['colliders'][0]['shape']
+    if shape['type'] != 'box':
+        return False
+    box = body['colliders'][0]['shape']['type'] == 'box'
+    down = [-x for x in up]
+
+    def parallel(axis):
+        return min(math.dist(axis, up), math.dist(axis, down)) <= 1e-12
+
+    if box and not any(parallel(axis) for axis in _box_axes(body)):
+        return False
+    offset = [a-b for a, b in zip(body['transform']['translation'], floor['transform']['translation'])]
+    supported = False
+    for axis, size in zip(_box_axes(floor), shape['size']):
+        if parallel(axis):
+            height = sum(x*y for x, y in zip(offset, up))
+            supported = abs(height - size/2 - _half_extent(body, up)) <= 1e-12
+        else:
+            # A sphere's contact point is directly below its center.
+            width = _half_extent(body, axis) if box else 0.
+            if abs(sum(x*y for x, y in zip(offset, axis))) + width > size/2:
+                return False
+    return supported
 
 
 def _step_travel_pairs(world):
@@ -651,6 +682,23 @@ def _step_travel_pairs(world):
     possible_contacts = {identifier: {key for key, other in contact_bounds.items()
                                       if key != identifier and _bounds_overlap(bounds, other)}
                          for identifier, bounds in swept.items()}
+    # A level support alone cannot redirect a stationary body. Check its
+    # actual resting bounds against every other sweep before ignoring the
+    # floor contact. Retain the full bound for stacks and incoming impacts.
+    resting = set()
+    if gravity_size and not has_kinematic and fixed and len(dynamic) > 1:
+        up = [-x/gravity_size for x in gravity]
+        forced = {key for force in world['forces'] for key in force['bodies']}
+        static = {body['id']: body for body in fixed}
+        for body in dynamic:
+            key = body['id']
+            if (key in forced or any(body['linear_velocity']) or any(body['angular_velocity'])
+                    or any(body['mass']['center_of_mass'])):
+                continue
+            bounds = (body['transform']['translation'], [_half_extent(body, axis) for axis in axes])
+            contacts = [other for other in possible_contacts[key] if _bounds_overlap(bounds, contact_bounds[other])]
+            if len(contacts) == 1 and contacts[0] in static and _level_support(body, static[contacts[0]], up):
+                resting.add(key)
     pairs = []
     for body in dynamic:
         identifier = body['id']
@@ -669,6 +717,8 @@ def _step_travel_pairs(world):
     for index, body in enumerate(dynamic):
         for other in dynamic[index+1:]:
             a, b = body['id'], other['id']
+            if a in resting and b in resting:
+                continue
             if not has_kinematic and not (possible_contacts[a] or possible_contacts[b]):
                 continue
             # A fixed collider's distance cannot bound a collision elsewhere
