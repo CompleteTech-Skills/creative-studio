@@ -8,6 +8,8 @@ Use the separate `python scripts/hatch.py rig ...` workflow. Import GLB/glTF, OB
 
 ## Command order and review
 
+Caller-supplied JSON files for rig commands must be regular files at most 32 MiB; symlinks, reparse points and special files are rejected. Input read errors do not disclose the local path. `--pose` still accepts a clip name when no filesystem entry exists for it.
+
 Use `rig doctor`, `templates list`, `import`, `analyze`, `auto`, `weights`, `validate` and `test-motion` in that order for a new unrigged mesh. Preserve an imported compatible skeleton unless replacement is explicit. Use four influences for the local Three.js viewer. Keep native controls, contacts, sockets and correction history in the run; GLB carries evaluated skin/morph channels and cannot preserve every authoring constraint.
 
 Build `review-ui`, serve it on loopback and inspect skeleton placement, real weight heatmaps, FK/IK motion, morphs, contacts, clip timing and comparison assets. Export a bound JSON correction or pose. Apply corrections with `review-apply` or `correct`; skeletal changes invalidate dependent weights, clips and review. A receipt must reference the current rig hash and exact evidence files. Never fabricate visual approval from successful numerical tests.
