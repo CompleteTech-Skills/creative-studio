@@ -106,6 +106,67 @@ class RigAnimationTests(unittest.TestCase):
         self.assertAlmostEqual(report['orientation_residual_rad'],1.)
         self.assertFalse(report['converged'])
 
+    def test_retarget_preserves_named_zero_and_target_default_when_unnamed(self):
+        source=fixture(self.temp.name,name='zero-source',animated=False)
+        target=fixture(self.temp.name,name='zero-target',animated=False)
+        target.geometry.meshes[0].morph_defaults['blink']=.5
+        neutral=neutral_pose(source.skeleton)
+        off=deepcopy(neutral);off['morphs']={'strip':{'blink':0.}}
+        for pose, expected in ((off,0.),(neutral,.5)):
+            with self.subTest(expected=expected):
+                clip=clip_from_poses(source,'hold',[0.,1.],[pose,pose])
+                original=deepcopy(clip)
+                moved=retarget_animation(source,target,clip)['clip']
+                result=evaluate_animation(target,moved,.5)['pose']
+                actual=result['morphs'].get('strip',{}).get('blink',target.geometry.meshes[0].morph_defaults['blink'])
+                self.assertEqual(actual,expected)
+                self.assertEqual(clip,original)
+                if expected == 0.:
+                    np.testing.assert_allclose(evaluate_deformation(target,result)['strip']['positions'],
+                        evaluate_deformation(source,off)['strip']['positions'])
+
+    def test_unnamed_source_nonzero_default_stays_target_default(self):
+        source=fixture(self.temp.name,name='default-source',animated=False)
+        target=fixture(self.temp.name,name='default-target',animated=False)
+        source.geometry.meshes[0].morph_defaults['blink']=.2
+        target.geometry.meshes[0].morph_defaults['blink']=.5
+        pose=neutral_pose(source.skeleton)
+        clip=clip_from_poses(source,'body',[0.,1.],[pose,pose])
+        self.assertFalse(any(t['path']=='weights' for t in clip['tracks']))
+        moved=retarget_animation(source,target,clip)['clip']
+        result=evaluate_animation(target,moved,.5)['pose']
+        self.assertEqual(result['morphs'].get('strip',{}).get('blink',.5),.5)
+
+    def test_bake_preserves_named_zero_weight_track(self):
+        rig=fixture(self.temp.name,name='bake-zero',animated=False)
+        off=neutral_pose(rig.skeleton);off['morphs']={'strip':{'blink':0.}}
+        clip=clip_from_poses(rig,'hold',[0.,1.],[off,off],fps=2)
+        rig.manifest['controllers']['constraints']=[dict(schema_version=1,id='hand-limit',
+            bone='b2',type='hinge',axis=[1,0,0],minimum=0.,maximum=.2)]
+        baked=bake_clip(rig,clip)
+        tracks=[t for t in baked['tracks'] if t['path']=='weights']
+        self.assertEqual(len(tracks),1)
+        self.assertTrue(all(value==[0.] for value in tracks[0]['values']))
+
+    def test_retarget_named_zero_on_separate_and_explicitly_mapped_meshes(self):
+        source=fixture(self.temp.name,name='mapped-source',animated=False)
+        target=fixture(self.temp.name,name='mapped-target',animated=False)
+        for rig in (source,target):
+            other=deepcopy(rig.geometry.meshes[0]);other.id='strip-right'
+            rig.geometry.meshes.append(other)
+        for mesh in target.geometry.meshes:mesh.morph_defaults['blink']=.5
+        pose=neutral_pose(source.skeleton);pose['morphs']={'strip':{'blink':0.}}
+        clip=clip_from_poses(source,'hold',[0.,1.],[pose,pose])
+        profile=build_retarget_profile(source,target)
+        for mapping, controlled, untouched in (({},'strip','strip-right'),
+                ({'strip::blink':'strip-right::blink'},'strip-right','strip')):
+            with self.subTest(mapping=mapping):
+                profile['morph_mapping']=mapping
+                moved=retarget_animation(source,target,clip,profile=profile)['clip']
+                morphs=evaluate_animation(target,moved,.5)['pose']['morphs']
+                self.assertEqual(morphs.get(controlled,{}).get('blink',.5),0.)
+                self.assertEqual(morphs.get(untouched,{}).get('blink',.5),.5)
+
     def test_retarget_keeps_independent_same_named_morphs_on_their_meshes(self):
         source=self.rig;target=fixture(self.temp.name,name='morph-target')
         for rig in (source,target):
