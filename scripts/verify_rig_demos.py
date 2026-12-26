@@ -69,7 +69,6 @@ def verify_demo_browser(rig):
     return report,report_path
 
 
-
 def verify(root,*,blender=False,browser=False,validator=False,render=False,archives=False):
     from rig_validation import validate_rig,test_motion_ranges
     from rig_gltf import export_gltf
