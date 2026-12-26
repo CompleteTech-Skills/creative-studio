@@ -41,23 +41,31 @@ environment and optional tool. Run each gate in its own environment, on Python
 
 | Check | Environment | Command | Optional tools |
 | --- | --- | --- | --- |
-| 2D compatibility | `requirements-delivery.txt` | `python scripts/test_rig_gate.py compatibility` | Node, FFmpeg and Chromium tests are skipped when the tool is missing |
+| 2D compatibility | `requirements-delivery.txt` | `python scripts/test_rig_gate.py compatibility` | Node and FFmpeg tests skip when missing. The component editor skips with its switch off, even if Chromium is installed. |
 | 2D delivery | `requirements-delivery.txt` | `python scripts/verify_public_delivery.py --destination output/delivery-2d --tests --test-scope 2d` | Needs Git, Node, FFmpeg, ffprobe and Chromium; an unexpected skip fails |
-| 3D contracts and math | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py schema-math` | None needed |
+| 3D contracts and math | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py schema-math` | Also run `python scripts/generate_schemas.py --check` and `python scripts/generate_rig_templates.py --check` |
 | Skinning | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py skinning` | None needed |
 | Animation and IK | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py animation-ik` | None needed |
 | Import and export | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py interoperability` | Needs Node and the Khronos validator, with `HATCH_RIG_INTEROP_TEST=1` |
 | Operations and archives | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py operations-archive` | None needed |
 | Model3D | `requirements-rig-test.txt` | `python -m unittest discover -s tests -p "test_model3d_*.py" -v` | Khronos validator tests are skipped when it is missing |
-| Everything, with strict skips | `requirements-rig-test.txt` | `python scripts/verify_public_delivery.py --destination output/delivery-all --tests --test-scope all` | Needs Linux, an account other than root, and every tool and switch below; an unexpected skip fails |
+| Everything, with strict skips | `requirements-rig-test.txt` | `python scripts/verify_public_delivery.py --destination output/delivery-all --tests --test-scope all` | Needs Linux, an account other than root, executable `/usr/bin/prlimit`, and the tools and switches for top-level tests below; an unexpected skip fails |
+
+For the CI-equivalent 2D compatibility check, install Chromium in the 2D environment with `python -m playwright install --with-deps chromium` (on Linux), then run `HATCH_DECOMPOSITION_BROWSER_TEST=1 python scripts/test_rig_gate.py compatibility`. With the switch on, missing Chromium is an error. On PowerShell, set `$env:HATCH_DECOMPOSITION_BROWSER_TEST = '1'` before running the gate.
+
+The Blender AssetLibrary check in the [rig workflow](.github/workflows/rig-3d.yml) also requires executable `/usr/bin/prlimit` on Linux; without it three tests skip and strict verification fails.
+
+Other CI checks and their setup are in the [rig workflow](.github/workflows/rig-3d.yml) (including Three.js browser playback), [LookDev](.github/workflows/lookdev-pbr.yml), [physics](.github/workflows/physics-backends.yml), [Scene3D service](.github/workflows/scene3d-service.yml), [silent video](.github/workflows/silent-video.yml), [image analysis](.github/workflows/decomposition-analysis.yml), and the remaining [workflows](.github/workflows/).
 
 `--destination` must name a new directory. Add `--render --video` to the 2D
 delivery command for the complete gate that CI runs. CI runs the 3D checks as
 separate jobs, never as `--test-scope all`.
 
-To run every test file, use the last command. Without every tool it ends with an
-error, but it still runs all files, and `tests.log` in the destination lists each
-failure and skip. Avoid `python -m unittest discover -s tests` for this: it puts
+To run every `tests/test_*.py` file directly in `tests/`, use the last command.
+The separate `tests/optional/` suites run in their own workflows, linked above
+and in the switch table below. Without every required tool the command ends with
+an error, but it still runs the top-level files, and `tests.log` in the destination
+lists each failure and skip. Avoid `python -m unittest discover -s tests` for this: it puts
 all tests in one process, and the continuity tests that limit the memory of their
 own process can then fail.
 
@@ -72,6 +80,10 @@ Some tests stay off until a switch is set to `1`:
 | `HATCH_CAMERA3D_BLENDER_TEST` | [Camera optics](references/camera3d-optics.md) in Blender | `HATCH_BLENDER`, `HATCH_CAMERA_TEST_SITE` |
 | `HATCH_LOOKDEV_BLENDER_TEST`, `HATCH_LOOKDEV_TEXTURE_TEST` | Material renders in Blender | `HATCH_BLENDER` |
 | `HATCH_PHYSICS_BACKEND_TEST` | [Physics solvers](references/physics-backends.md) | `HATCH_BLENDER`, `HATCH_PYBULLET_PYTHON` |
+| `HATCH_ANALYSIS_BACKEND_TEST` | OpenCV backend in `tests/optional/test_decomposition_analysis_backend.py`; [image analysis job](.github/workflows/decomposition-analysis.yml) | Install `requirements-analysis.txt` |
+| `HATCH_SILENT_MEDIA_TEST` | `tests/test_silent_video.py` and native `tests/optional/test_silent_video*native.py`; [silent video job](.github/workflows/silent-video.yml) | FFmpeg and ffprobe |
+| `HATCH_SILENT_BLENDER_TEST` | `tests/optional/test_silent_video_blender_adapter.py`; [rig Blender job](.github/workflows/rig-3d.yml) | `HATCH_BLENDER` |
+| `HATCH_SCENE3D_WINDOWS_SNAPSHOT` | `tests/optional/test_scene3d_snapshot_publication_windows.py`; [Windows snapshot job](.github/workflows/atomic-windows.yml) | Windows |
 
 In a POSIX shell, put a switch before the command, as in
 `HATCH_RIG_INTEROP_TEST=1 python scripts/test_rig_gate.py interoperability`. In

@@ -72,7 +72,7 @@ class DependencyDocumentTests(unittest.TestCase):
 
     def test_every_gate_and_scope_is_documented_as_it_runs(self):
         gates = set(re.search(r'\{([^}]+)\}', usage('test_rig_gate.py')).group(1).split(','))
-        self.assertEqual(set(re.findall(r'`python scripts/test_rig_gate\.py ([\w-]+)`', self.gates)), gates)
+        self.assertEqual(set(re.findall(r'python scripts/test_rig_gate\.py ([\w-]+)', self.gates)), gates)
         help_text = usage('verify_public_delivery.py')
         scopes = set(re.search(r'--test-scope \{([^}]+)\}', help_text).group(1).split(','))
         commands = re.findall(r'`python scripts/verify_public_delivery\.py ([^`]+)`', self.gates)
@@ -82,28 +82,76 @@ class DependencyDocumentTests(unittest.TestCase):
                 self.assertIn(option, help_text)
 
     def test_documented_switches_are_read_by_the_tests(self):
-        sources = '\n'.join(path.read_text(encoding='utf-8') for path in (ROOT / 'tests').glob('test_*.py')
+        sources = '\n'.join(path.read_text(encoding='utf-8') for path in (ROOT / 'tests').rglob('test_*.py')
                             if path != Path(__file__).resolve())
-        switches = set(re.findall(r'HATCH_\w+_TEST\b', self.gates))
+        switches = set(re.findall(r"(?:environ\.get|os\.getenv)\(\s*['\"](HATCH_\w+)['\"]\s*\)\s*==\s*['\"]1['\"]", sources))
+        documented = set(re.findall(r'`(HATCH_\w+)`', self.gates))
         self.assertTrue(switches)
-        for switch in sorted(switches):
-            with self.subTest(switch=switch):
-                self.assertRegex(sources, re.escape(switch) + r"'\)\s*==\s*'1'")
+        self.assertLessEqual(switches, documented)
+        # Only the first two cells of switch rows name switches, not their auxiliary variables.
+        rows = [line.split('|') for line in self.gates.splitlines() if line.startswith('| `HATCH_')]
+        listed = set(re.findall(r'HATCH_\w+', ' '.join(row[1] for row in rows)))
+        self.assertEqual(listed, switches)
+
+    def test_gate_environments_and_required_options(self):
+        rows = [line.split('|') for line in self.gates.splitlines() if line.startswith('|')]
+        for gate in ('compatibility', 'schema-math', 'skinning', 'animation-ik',
+                     'interoperability', 'operations-archive'):
+            row = next(row for row in rows if len(row) > 3 and
+                       'python scripts/test_rig_gate.py ' + gate in row[3])
+            expected = 'requirements-delivery.txt' if gate == 'compatibility' else 'requirements-rig-test.txt'
+            self.assertIn(expected, row[2])
+        for scope, requirement in [('2d', 'requirements-delivery.txt'), ('all', 'requirements-rig-test.txt')]:
+            row = next(row for row in rows if '--test-scope ' + scope in '|'.join(row))
+            self.assertIn(requirement, row[2])
+            self.assertIn('--tests', row[3])
+            self.assertIn('--destination', row[3])
+        model = next(row for row in rows if 'test_model3d_' in '|'.join(row))
+        self.assertIn('requirements-rig-test.txt', model[2])
+        self.assertIn('test_model3d_*.py', model[3])
+        self.assertIn('test_model3d_*.py', read('.github/workflows/model3d-contracts.yml'))
+        self.assertRegex(self.matrix, r'Python (?:is )?3\.12')
+        self.assertIn('Python\n3.12', self.gates)
+        self.assertIn("python-version: '3.12'", read('.github/workflows/rig-3d.yml'))
+
+    def test_compatibility_browser_instructions(self):
+        self.assertIn('python -m playwright install --with-deps chromium', self.gates)
+        self.assertIn('HATCH_DECOMPOSITION_BROWSER_TEST=1 python scripts/test_rig_gate.py compatibility', self.gates)
+        self.assertRegex(self.gates, r'(?i)component editor skips with its switch off')
+        self.assertRegex(self.gates, r'(?i)missing Chromium is an error')
+        self.assertNotRegex(read('README.md'), r'python -m unittest discover -s tests(?: -v)?\s*\n```')
+
+    def test_all_scope_and_optional_workflows(self):
+        self.assertIn('`tests/test_*.py` file directly in `tests/`', self.gates)
+        self.assertIn('`tests/optional/`', self.gates)
+        for workflow in ('rig-3d.yml', 'lookdev-pbr.yml', 'physics-backends.yml',
+                         'scene3d-service.yml', 'silent-video.yml', 'decomposition-analysis.yml',
+                         'atomic-windows.yml'):
+            self.assertIn('.github/workflows/' + workflow, self.gates)
+        for command in ('generate_schemas.py', 'generate_rig_templates.py'):
+            self.assertIn('python scripts/' + command + ' --check', self.gates)
+        all_row = next(line for line in self.gates.splitlines() if '--test-scope all' in line)
+        self.assertIn('/usr/bin/prlimit', all_row)
+        self.assertRegex(self.gates, r'AssetLibrary check[\s\S]*?/usr/bin/prlimit')
 
     def test_external_tool_versions_match_the_pinned_setup(self):
         workflow = read('.github/workflows/rig-3d.yml')
         blender = re.search(r'blender-(\d+\.\d+\.\d+)-linux', workflow).group(1)
         node = re.search(r"node-version: '(\d+)", workflow).group(1)
         validator = json.loads(read('tools/rig/package.json'))['dependencies']['gltf-validator']
-        self.assertIn(f'| Blender | {blender} LTS |', self.matrix)
-        self.assertIn(f'| Node {node}, validator {validator} |', self.matrix)
+        blender_row = next(line.split('|') for line in self.matrix.splitlines() if line.startswith('| Blender |'))
+        node_row = next(line.split('|') for line in self.matrix.splitlines() if line.startswith('| Node.js '))
+        self.assertIn(blender, blender_row[2])
+        self.assertIn('Node ' + node, node_row[2])
+        self.assertIn('validator ' + validator, node_row[2])
 
     def test_planned_tools_are_not_presented_as_usable(self):
-        rows = [line for line in self.matrix.splitlines() if any(name in line for name in PLANNED)]
-        self.assertEqual(len(rows), 1)
         for name in PLANNED:
-            self.assertIn(name, rows[0])
-        self.assertIn('no command or gate here runs them', rows[0])
+            rows = [line.split('|') for line in self.matrix.splitlines() if line.startswith('|') and name in line]
+            self.assertTrue(rows, name)
+            for row in rows:
+                self.assertRegex(' '.join(row[3:]), r'(?i)planned|not (?:yet )?(?:used|available|supported)')
+
 
 
 if __name__ == '__main__':

@@ -315,7 +315,7 @@ For a complete model-free regression demonstration:
 ```bash
 python scripts/production_regression_demo.py --output-dir output/production-fixture --movie
 python scripts/production.py --help
-python -m unittest discover -s tests -v
+python scripts/test_rig_gate.py compatibility
 ```
 
 The synthetic demonstration covers three scenes and individually drawn full-frame overrides as well as layered acting. Its generated acceptance records are explicitly synthetic. The local preview supports scrubbing, stepping, audio seeking, track visibility and pinned comparisons; exact final timing comes from offline frames and PCM. The supported editor handoff exports PNG/WAV and layered OpenRaster snapshots for Krita. An adapter roundtrip is reported separately from actually running an available Krita installation.
@@ -438,7 +438,7 @@ These external tools are optional, and pip does not install them:
 | Krita | No fixed version | One native editor test | On `PATH`, or set `HATCH_KRITA_EXECUTABLE` |
 | OpenSCAD, FreeCAD, CadQuery/OCP, OpenUSD (`usd-core`) | None yet | Planned CAD and USD work; no command or gate here runs them | Nothing to install |
 
-`python scripts/doctor.py` and `python scripts/rig.py doctor` report what is installed. [Test environments and gates](CONTRIBUTING.md#test-environments-and-gates) gives the exact command for each check. The tests do not call imagegen or confer artwork approval, and a skipped optional tool is not an interoperability pass.
+`python scripts/doctor.py` and `python scripts/rig.py doctor` report what is installed. [Test environments and gates](CONTRIBUTING.md#test-environments-and-gates) gives gate commands and links to the remaining CI checks and their setup. The tests do not call imagegen or confer artwork approval, and a skipped optional tool is not an interoperability pass.
 
 `python tests/fixture_workflow.py --output-dir C:/work/hatch-fixture-demo --profile examples/web-status.json` creates a clearly labeled legacy demonstration without calling imagegen or installing a pet.
 
