@@ -80,6 +80,23 @@ class GeometryTests(unittest.TestCase):
                 crosses = side[:,:,0]*delta[:,:,1] - side[:,:,1]*delta[:,:,0]
                 self.assertEqual(bool((crosses <= 0).all(axis=1).any()), covered)
 
+    def test_obj_import_shares_cap_corners_around_holes(self):
+        from rig_import import load_character_model
+
+        outer = [[0,0],[4,0],[4,4],[0,4]]
+        hole = [[1,1],[3,1],[3,3],[1,3]]
+        # Each cap shares eight corners. Each of eight walls adds four at creases.
+        for kind, count in (('polygon', 8), ('extrude', 48)):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                source = primitive(kind, points=outer, holes=[hole])
+                path = Path(temp) / 'profile.obj'
+                path.write_bytes(source.obj())
+                mesh = load_character_model(path).geometry.meshes[0]
+                self.assertNotIn('TEXCOORD_0', mesh.attributes)
+                self.assertEqual(len(mesh.positions), count)
+                np.testing.assert_array_equal(mesh.positions[mesh.triangles],
+                                              np.asarray(source.vertices)[source.triangles])
+
     def test_micrometer_through_hole_preserves_cap_area_and_closed_volume(self):
         outer = [[0,0], [40e-6,0], [40e-6,40e-6], [0,40e-6]]
         hole = [[2e-6,2e-6], [38e-6,2e-6], [38e-6,38e-6], [2e-6,38e-6]]
@@ -352,16 +369,17 @@ class GeometryTests(unittest.TestCase):
 
     def test_empty_polygon_holes_preserve_legacy_obj_bytes(self):
         outline = [[0,0],[3,0],[3,1],[1,1],[1,3],[0,3]]
-        cases = ((outline, '4bfc6eb6b7df86a2360f9117fdab5188c6b47630ab9e049be9d86cb901806b94'),
-                 (outline[::-1], 'e284f395e25c9b1cb4eb0b6ba7f1557feb357b0ea2b6f72a92c8cd37db1dc048'))
+        cases = ((outline, '512efe795232479b93956f88f71d0ad729b57c99d3b6f8d580c62daf2c4b3f66'),
+                 (outline[::-1], 'ba068cb40a9ecff6b833b207a4783c8ff3cddf46c4f06a6e3732164d9f492556'))
         for points, expected in cases:
             self.assertEqual(hashlib.sha256(extrude(points,2,holes=[]).obj()).hexdigest(), expected)
+            self.assertEqual(extrude(points,2,holes=[]).obj(), extrude(points,2).obj())
             self.assertEqual(polygon(points,holes=[]).obj(), polygon(points).obj())
 
     def test_integer_json_vertices_emit_finite_unit_normals(self):
         mesh=Mesh([[0,0,0],[1,0,0],[0,1,0]],[[0,1,2]])
         mesh.validate();payload=mesh.obj()
-        self.assertIn(b'f 1/1/1 2/2/1 3/3/1',payload)
+        self.assertIn(b'f 1//1 2//1 3//1',payload)
         normals=[line for line in payload.decode().splitlines() if line.startswith('vn ')]
         self.assertEqual(len(normals),1)
         self.assertAlmostEqual(np.linalg.norm([float(v) for v in normals[0].split()[1:]]),1)
@@ -369,6 +387,68 @@ class GeometryTests(unittest.TestCase):
         numeric_strings=Mesh([['0','0','0'],['1','0','0'],['0','1','0']],[[0,1,2]])
         self.assertEqual(numeric_strings.bounds,dict(minimum=[0.,0.,0.],maximum=[1.,1.,0.]))
         self.assertEqual(numeric_strings.obj(),payload)
+
+    def test_default_obj_import_shares_box_corners_by_normal(self):
+        from rig_import import load_character_model
+
+        def imported(mesh):
+            with tempfile.TemporaryDirectory() as temporary:
+                path=Path(temporary)/'mesh.obj';path.write_bytes(mesh.obj())
+                return load_character_model(path).geometry.meshes[0]
+
+        def edge_uses(triangles):
+            return Counter(tuple(sorted(edge)) for a,b,c in np.asarray(triangles).tolist()
+                           for edge in ((a,b),(b,c),(c,a)))
+
+        source=primitive('box');mesh=imported(source)
+        # Three creased sides meet at each of the eight corners; each quad keeps its diagonal.
+        self.assertEqual(len(mesh.positions),24)
+        self.assertEqual(Counter(edge_uses(mesh.triangles).values()),{1:24,2:6})
+        self.assertNotIn('TEXCOORD_0',mesh.attributes)
+        corners=np.asarray(source.vertices)
+        np.testing.assert_array_equal(mesh.positions[mesh.triangles],corners[source.triangles])
+        welded={tuple(p):i for i,p in enumerate(corners.tolist())}
+        shared=[[welded[tuple(mesh.positions[i].tolist())] for i in face] for face in mesh.triangles]
+        self.assertEqual(set(edge_uses(shared).values()),{2})
+
+        # A flat surface stays one connected piece.
+        flat=imported(Heightfield(width=2,depth=2,resolution=5,elevation=1,heights=np.zeros((5,5))).mesh())
+        self.assertEqual(len(flat.positions),25)
+        # Rotated coplanar quads share normals despite cross-product rounding.
+        for kind in ('sphere','torus'):
+            with self.subTest(kind=kind):
+                source=primitive(kind);mesh=imported(source)
+                face_normals=np.asarray(mesh.attributes['NORMAL'])[mesh.triangles]
+                np.testing.assert_array_equal(face_normals,face_normals[:,:1].repeat(3,axis=1))
+                v=np.asarray(source.vertices);f=np.asarray(source.triangles)
+                expected=np.cross(v[f[:,1]]-v[f[:,0]],v[f[:,2]]-v[f[:,0]])
+                expected/=np.linalg.norm(expected,axis=1)[:,None]
+                np.testing.assert_allclose(face_normals[:,0],expected,rtol=0,atol=2e-9)
+                quads=sum(1 for uses in edge_uses(mesh.triangles).values() if uses==2)
+                caps=48 if kind=='sphere' else 0
+                self.assertEqual(quads,(len(source.triangles)-caps)//2)
+
+    def test_coplanar_faces_can_split_after_normal_rounding(self):
+        from rig_import import load_character_model
+
+        source=Mesh([[0,0,0],[1,0.3,1],[2,0.6,2.00000001],[0,0,-3]],
+                    [[0,2,1],[0,1,3]])
+        payload=source.obj()
+        self.assertEqual(sum(line.startswith('vn ') for line in payload.decode().splitlines()),2)
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'mesh.obj';path.write_bytes(payload)
+            mesh=load_character_model(path).geometry.meshes[0]
+        self.assertEqual(len(mesh.positions),6)
+        reference=(Path(__file__).resolve().parents[1]/'references'/'scene3d-environment.md').read_text()
+        for description in (Mesh.obj.__doc__,reference):
+            self.assertIn('Coplanar faces can still split through rounding',description)
+            self.assertIn('24 vertices',description)
+
+    def test_authored_texture_coordinates_keep_exact_obj_records(self):
+        mesh=Mesh([[0,0,0],[0,0,1],[1,0,1],[1,0,0]],[[0,1,2],[0,2,3]],[[0,0],[0,1],[1,1],[1,0]])
+        self.assertEqual(mesh.obj().decode().splitlines()[1:],[
+            'v 0 0 0','v 0 0 1','v 1 0 1','v 1 0 0','vn 0 1 0','vn 0 1 0',
+            'vt 0 0','vt 0 1','vt 1 1','vt 1 0','f 1/1/1 2/2/1 3/3/1','f 1/1/2 3/3/2 4/4/2'])
 
     def test_custom_coordinate_overflow_is_rejected_before_normals(self):
         for coordinate in (1e100,1e155):
@@ -432,6 +512,57 @@ class GeometryTests(unittest.TestCase):
         for tri in np.array(mesh.vertices)[mesh.triangles]:
             center=tri.mean(axis=0)
             self.assertFalse(-.5<center[0]<.5 and 0<center[1]<2)
+
+    def test_capsule_hemispheres_are_symmetric_for_odd_and_even_rings(self):
+        segments=16
+        for radius,height in ((1,4),(1,2),(.3,1.7)):
+            for rings in (4,5,7,12):
+                with self.subTest(radius=radius,height=height,rings=rings):
+                    mesh=primitive('capsule',radius=radius,height=height,segments=segments,rings=rings)
+                    v=np.array(mesh.vertices);f=np.array(mesh.triangles);half=height/2-radius
+                    # Each pole is one vertex; every latitude between them is one run of segments.
+                    levels=v[1:-1].reshape(-1,segments,3)
+                    radii=np.hypot(levels[:,:,0],levels[:,:,2]);y=levels[:,0,1]
+                    np.testing.assert_allclose(levels[:,:,1],np.repeat(y[:,None],segments,axis=1),atol=0)
+                    np.testing.assert_allclose(radii,np.repeat(radii[:,:1],segments,axis=1),atol=1e-12)
+                    self.assertTrue((np.diff(y)>0).all())
+                    np.testing.assert_allclose(y,-y[::-1],atol=1e-12)
+                    np.testing.assert_allclose(radii[:,0],radii[::-1,0],atol=1e-12)
+                    np.testing.assert_allclose(v[[0,-1]],[[0,-height/2,0],[0,height/2,0]],atol=1e-12)
+                    for equator in (-half,half):
+                        found=radii[np.isclose(y,equator,rtol=0,atol=1e-12)]
+                        self.assertEqual(len(found),1)
+                        np.testing.assert_allclose(found,radius,atol=1e-12)
+                    # Every latitude lies on its own hemisphere, never on a taper between them.
+                    np.testing.assert_allclose(np.hypot(radii[:,0],np.abs(y)-half),radius,atol=1e-12)
+                    edges=[(int(a),int(b)) for face in f for a,b in zip(face,np.roll(face,-1))]
+                    self.assertEqual(len(set(edges)),len(edges))
+                    self.assertEqual({(b,a) for a,b in edges},set(edges))
+                    volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
+                    self.assertGreater(volume,0)
+
+    def test_odd_capsule_uses_center_equator_for_too_thin_band(self):
+        for radius,segments,rings in ((1,16,5),(.15,24,7),(10,128,9)):
+            for gap in (1e-14,1e-12):
+                height=2*radius+gap
+                with self.subTest(radius=radius,segments=segments,rings=rings,gap=gap):
+                    mesh=primitive('capsule',radius=radius,height=height,segments=segments,rings=rings)
+                    v=np.array(mesh.vertices);f=np.array(mesh.triangles)
+                    levels=v[1:-1].reshape(-1,segments,3)
+                    self.assertEqual(np.count_nonzero(levels[:,0,1]==0),1)
+                    np.testing.assert_array_equal(v[[0,-1],1],[-height/2,height/2])
+                    self.assertEqual(len(levels),rings)
+                    edges=[(int(a),int(b)) for face in f for a,b in zip(face,np.roll(face,-1))]
+                    self.assertEqual(len(set(edges)),len(edges))
+                    self.assertEqual({(b,a) for a,b in edges},set(edges))
+                    self.assertGreater(np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum(),0)
+                    mesh.obj()
+
+        # Once the band clears the area cutoff both equators must be retained.
+        mesh=primitive('capsule',radius=1,height=2+1e-10,segments=16,rings=5)
+        y=np.array(mesh.vertices)[1:-1].reshape(-1,16,3)[:,0,1]
+        self.assertEqual(len(y),6)
+        self.assertEqual(sum(abs(y)<1e-9),2)
 
     def test_invalid_dimensions_and_profiles_rejected(self):
         for kwargs in (dict(width=0),dict(width=float('nan')),dict(no_such_parameter=1)):
@@ -578,12 +709,12 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_regenerating_distant_hole_free_profiles_corrects_legacy_winding(self):
         points = [[9900,9900], [9899.999975,9899.999998], [9899.999999,9899.999975]]
-        # Face orders and asset IDs captured from the previous generator.
+        # Legacy face orders from main. Both versions use the shared-normal OBJ writer.
         fixtures = (
-            ('polygon', (0,), [[2,0,1]], 'mesh-714bf9f96bc08c0154b86dea467213e7',
-             'mesh-fa7771a7a714c97ea684f1b40d9d6b66'),
+            ('polygon', (0,), [[2,0,1]], 'mesh-e0106f620f65580b8e497f91a19f17b3',
+             'mesh-fba92b616760e8e562957f81009c2d4c'),
             ('extrude', (0,1), [[2,1,0],[5,3,4],[4,3,0],[1,4,0],[5,4,1],[2,5,1],[3,5,2],[0,3,2]],
-             'mesh-3266db3d2e1cc751ccb234896243f97c', 'mesh-e837876e27b79ffd56504ab7b2e70df6'),
+             'mesh-44f131e8f6924f94131a94a340228dae', 'mesh-245a7ff054b003f50e5171064de308b4'),
         )
         for kind, levels, legacy_faces, legacy_id, corrected_id in fixtures:
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:

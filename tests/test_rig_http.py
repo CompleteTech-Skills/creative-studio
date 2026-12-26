@@ -257,3 +257,22 @@ class RigHttpTests(unittest.TestCase):
             result=mutate(self.rig.root,'correct',{'correction':correction})
             self.assertEqual(result['status'],'succeeded')
             self.assertEqual([bone['role'] for bone in load_rig(self.rig.root).skeleton['bones']],['native-root'])
+
+    def test_http_saved_rename_carries_anatomy_uncertainty(self):
+        from copy import deepcopy
+        from rig_jobs import save_rig
+        from rig_models import load_rig
+        evidence=dict(source='geometry-fit',reference='Synthetic fit',confidence=.5)
+        record=dict(element='b1',code='RIG_ANATOMY_UNCERTAIN',message='Inspect',evidence=evidence,resolution='pending')
+        self.rig.manifest['uncertainties']=[deepcopy(record)]
+        save_rig(self.rig,operation='test-uncertainty')
+        code,value=self.request('PATCH','/v1/rigs/fixture',self.correction(
+            dict(operation='bone-update',target='b1',value={'id':'elbow'}),
+            dict(operation='bone-update',target='b2',value={'head':[0,2,0]})))
+        self.assertEqual(code,200,value)
+        record.update(element='elbow',resolution='corrected')
+        self.assertEqual(load_rig(self.rig.root).manifest['uncertainties'],[record])
+        code,value=self.request('PATCH','/v1/rigs/fixture',self.correction(
+            dict(operation='bone-update',target='elbow',value={'head':[.1,1,0]})))
+        self.assertEqual(code,200,value)
+        self.assertEqual(load_rig(self.rig.root).manifest['uncertainties'],[record])
