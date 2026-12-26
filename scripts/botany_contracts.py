@@ -6,6 +6,7 @@ and internal consistency. It grows no plant, paints no leaf and moves nothing.
 from __future__ import annotations
 
 from copy import deepcopy
+from fractions import Fraction
 from functools import lru_cache
 import math
 import unicodedata
@@ -229,10 +230,16 @@ def _check(condition, code, message, where, **details):
     require(condition, 'BOTANY_' + code, message, asset=where, stage=STAGE, **details)
 
 
+def _within_unit_tolerance(value):
+    # Allow for rounding the inputs and computing the sum or length at either endpoint.
+    margin = 2 * math.ulp(1.0)
+    return 1 - UNIT_TOLERANCE - margin <= value <= 1 + UNIT_TOLERANCE + margin
+
+
 def _unit(vector, where):
     # Unlike math.hypot, these steps round the same way on every platform.
     length = math.sqrt(math.fsum(part * part for part in vector))
-    _check(abs(length - 1) <= UNIT_TOLERANCE, 'DIRECTION', 'A direction must have length 1.', where, expected=1,
+    _check(_within_unit_tolerance(length), 'DIRECTION', 'A direction must have length 1.', where, expected=1,
            observed=length)
 
 
@@ -292,10 +299,12 @@ def _vine(value):
     roots = value['roots_m']
     _check(len(roots) <= value['max_nodes'] // 2, 'BUDGET', 'Every root needs at least two points.', '/max_nodes',
            expected=2 * len(roots), observed=value['max_nodes'])
+    # Compare decimal distances exactly. A small gap can lose significant digits far from the origin.
+    roots = [[Fraction(str(component)) for component in root] for root in roots]
+    minimum_squared = Fraction(str(spacing)) ** 2
     for index, root in enumerate(roots):
         for other in roots[:index]:
-            # Subtracting two coordinates can round a distance that is just wide enough down.
-            _check(math.fsum((a - b)**2 for a, b in zip(root, other)) >= spacing**2 * (1 - 1e-9), 'SPACING',
+            _check(sum((a - b)**2 for a, b in zip(root, other)) >= minimum_squared, 'SPACING',
                    'Two roots are closer together than stem_spacing_m.', f'/roots_m/{index}', expected=spacing)
     _stem_budget(value['max_nodes'], value['stem_sides'], '/stem_sides')
 
@@ -307,7 +316,7 @@ def _wind(value):
         _check(gust['harmonic'] not in seen, 'GUSTS', 'Every harmonic may appear once.', f'/gusts/{index}/harmonic')
         seen.add(gust['harmonic'])
     total = math.fsum(gust['share'] for gust in gusts)
-    _check(abs(total - 1) <= UNIT_TOLERANCE, 'GUSTS', 'The shares of the gusts must add up to 1.', '/gusts',
+    _check(_within_unit_tolerance(total), 'GUSTS', 'The shares of the gusts must add up to 1.', '/gusts',
            expected=1, observed=total)
     keys = KEYS_PER_CYCLE * max(seen)
     _check(value['keys_per_loop'] >= keys, 'KEYS', 'The fastest gust needs at least eight keys in each cycle.',

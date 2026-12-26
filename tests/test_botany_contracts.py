@@ -276,6 +276,17 @@ class ContractTests(unittest.TestCase):
                     self.assertEqual(report['expected'], 1)
                     self.assertAlmostEqual(report['observed'], math.hypot(*bad))
 
+    def test_inclusive_unit_tolerance(self):
+        for x, y, share in ((.599994, .799992, .49999), (.600006, .800008, .50001)):
+            with self.subTest(share=share):
+                validate_contract(wind(direction_xz=[x, y]))
+            with self.subTest(gust_share=share):
+                validate_contract(wind(gusts=[gust(1, .5), gust(2, share)]))
+        for y, share in ((.799991999999, .499989999999), (.800008000001, .500010000001)):
+            x = .599994 if y < .8 else .600006
+            self.rejects(wind(direction_xz=[x, y]), 'BOTANY_DIRECTION', '/direction_xz')
+            self.rejects(wind(gusts=[gust(1, .5), gust(2, share)]), 'BOTANY_GUSTS', '/gusts')
+
     def test_growth_has_a_budget(self):
         report = self.rejects(tree(recursion_depth=12, max_segments=11), 'BOTANY_BUDGET', '/max_segments')
         self.assertEqual((report['expected'], report['observed']), (12, 11))
@@ -357,6 +368,13 @@ class ContractTests(unittest.TestCase):
         validate_contract(vine(roots_m=many, max_nodes=128))
         report = self.rejects(vine(roots_m=many, max_nodes=127), 'BOTANY_BUDGET', '/max_nodes')
         self.assertEqual((report['expected'], report['observed']), (128, 127))
+
+    def test_small_root_spacing_far_from_origin(self):
+        record = vine(stem_radius_m=.00001, stem_spacing_m=.00002,
+                      roots_m=[[1000, 0, 0], [999.99998, 0, 0]])
+        validate_contract(record)
+        record['roots_m'][1][0] = 999.999980000001
+        self.rejects(record, 'BOTANY_SPACING', '/roots_m/1')
 
     def test_the_surface_is_named_completely_or_left_to_the_caller(self):
         validate_contract(vine(target=None))
@@ -450,6 +468,8 @@ class ContractTests(unittest.TestCase):
         check(wind_fields['branch'], 'sway and phase once per branch leaving the trunk', 'descendants inherit')
         check(wind_fields['leaf'], 'Vines use only the leaf layer', 'standoff_m')
         check(wind_fields['gusts']['items']['properties']['share'], 'Divide each share by the actual sum')
+        self.assertIn('u = (i % keys_per_loop) / keys_per_loop', guide)
+        self.assertIn('offset = 0.1', guide)
         self.assertIn('stems, caps and all crown LODs together', guide)
 
     def test_generated_schemas(self):

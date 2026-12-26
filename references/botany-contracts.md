@@ -155,8 +155,11 @@ weight = share / sum(shares)
 g(u) = sum of weight * sin(2 pi * (harmonic * u + phase_deg / 360))
 ```
 
-Every harmonic is a whole number of cycles in the loop and may appear once. Reduce
-`harmonic * u` to its fraction first so the last key equals the first for every phase.
+Every harmonic is a whole number of cycles in the loop and may appear once. For key indices
+`i` from 0 through `keys_per_loop`, wrap the index before subtracting any offset. Use
+`u = (i % keys_per_loop) / keys_per_loop`. For example, with `offset = 0.1` and harmonic 7,
+both endpoints evaluate `7 * (0 - 0.1)`. This makes the last key equal the first even in
+floating-point arithmetic.
 
 For `direction_xz = [dx, dz]`, all layers turn right-handed about the normalized axis
 `[dz, 0, -dx]`. A positive angle turns +Y downwind. Each layer's angle in degrees is
