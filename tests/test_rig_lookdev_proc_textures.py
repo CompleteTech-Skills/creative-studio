@@ -148,8 +148,8 @@ class PixelTests(unittest.TestCase):
     def test_slopes_come_from_real_sizes(self):
         _, first = small('micro_noise', tile_size_meters=.5, parameters=dict(relief_meters=.01))
         _, second = small('micro_noise', tile_size_meters=1, parameters=dict(relief_meters=.02))
-        self.assertEqual(first['normal'], second['normal'])
-        self.assertEqual(first['ao'], second['ao'])
+        self.assertEqual(first['normal'].png, second['normal'].png)
+        self.assertEqual(first['ao'].png, second['ao'].png)
         # The slope of a bevel is known: 1 cm of relief over 10 cm, steepest at 1.5 times the average.
         _, maps = small('grid_tile', width=512, height=512, tile_size_meters=1,
                         parameters=dict(columns=1, rows=1, gap=.2, bevel=.1, relief_meters=.01))
@@ -176,8 +176,8 @@ class PixelTests(unittest.TestCase):
         self.assertLess(decode(shaded['ao']).min(), 255)
         np.testing.assert_array_equal(decode(opened['ao']), np.full((64, 64), 255, dtype=np.uint8))
         self.assertGreater(np.ptp(decode(opened['normal'])[..., 0]), 0)
-        self.assertEqual(opened['normal'], shaded['normal'])
-        self.assertEqual(opened['height'], shaded['height'])
+        self.assertEqual(opened['normal'].png, shaded['normal'].png)
+        self.assertEqual(opened['height'].png, shaded['height'].png)
 
     def test_cavity_shading_matches_a_direct_calculation(self):
         parameters = dict(columns=1, rows=1, gap=.25, bevel=.0625, relief_meters=.0625, ao_radius=.0625)
@@ -342,8 +342,9 @@ class RecordTests(unittest.TestCase):
             self.assertEqual((record['role'], record['encoding'], record['channels']), expected[name])
             self.assertEqual((record['wrap'], record['filter']), ('repeat', 'mipmap'))
             self.assertEqual(json.loads(record['description']), spec)
-            self.assertEqual(record['provenance']['source_hashes'],
-                             [hashlib.sha256(record['description'].encode('utf-8')).hexdigest()])
+            digest = hashlib.sha256(record['description'].encode('utf-8')).hexdigest()
+            self.assertEqual(maps[name].recipe_sha256, digest)
+            self.assertEqual(record['provenance']['source_hashes'], [digest])
             self.assertEqual(record['provenance']['license'], dict(
                 identifier='NOASSERTION', source='No license was stated for this texture set.'))
         self.assertEqual(records['normal']['normal_orientation'], 'opengl-positive-y')
@@ -371,6 +372,19 @@ class RecordTests(unittest.TestCase):
                            payloads={record['file']['path']: maps[name].png for name, record in records.items()})
         effective = library.effective_material(library.reference('steel', '1.0.0'))
         self.assertEqual(set(effective['texture_slots']), set(slots))
+
+    def test_records_require_the_recipe_used_for_each_map(self):
+        spec, maps = small('micro_noise')
+        _, other = small('micro_noise', seed=6)
+        self.assertEqual(maps['metallic'].png, other['metallic'].png)
+        with self.assertRaises(RigError):
+            proc.texture_records(spec, dict(maps, metallic=other['metallic']), 'stone')
+
+    def test_records_reject_a_seed_changed_after_synthesis(self):
+        spec, maps = small('micro_noise')
+        spec['seed'] = 6
+        with self.assertRaises(RigError):
+            proc.texture_records(spec, maps, 'stone')
 
     def test_bad_record_details_are_refused_without_repeating_them(self):
         spec, maps = small('grid_tile')
@@ -483,6 +497,40 @@ class CommandTests(unittest.TestCase):
                     with self.assertRaises(RigError):
                         proc.write_set(self.root / f"{target}-{extra}", images, docs)
                     self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_write_rejects_a_matching_pair_from_another_recipe(self):
+        spec, maps = small('micro_noise')
+        records = proc.texture_records(spec, maps, 'stone')
+        other, images = small('micro_noise', seed=6)
+        docs = proc.texture_records(other, images, 'stone')
+        with self.assertRaises(RigError):
+            proc.write_set(self.output, dict(maps, height=images['height']), dict(records, height=docs['height']))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_write_rejects_an_identical_png_from_another_recipe(self):
+        spec, maps = small('micro_noise')
+        records = proc.texture_records(spec, maps, 'stone')
+        _, other = small('micro_noise', seed=6)
+        self.assertEqual(maps['metallic'].png, other['metallic'].png)
+        with self.assertRaises(RigError):
+            proc.write_set(self.output, dict(maps, metallic=other['metallic']), records)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_write_requires_the_original_description_and_source_hash(self):
+        spec, maps = small('micro_noise')
+        records = proc.texture_records(spec, maps, 'stone')
+        ao = records['ao']
+        description = proc.recipe_text(dict(spec, seed=6))
+        provenance = dict(ao['provenance'], source_hashes=[hashlib.sha256(description.encode()).hexdigest()])
+        for label, changed in (
+                ('missing', {key: value for key, value in ao.items() if key != 'description'}),
+                ('description', dict(ao, description=description)),
+                ('source', dict(ao, provenance=provenance)),
+                ('both', dict(ao, description=description, provenance=provenance))):
+            with self.subTest(label=label):
+                with self.assertRaises(RigError):
+                    proc.write_set(self.root / label, maps, dict(records, ao=changed))
+                self.assertEqual(list(self.root.iterdir()), [])
 
     def test_write_checks_records_against_the_pngs(self):
         spec, maps = small('grid_tile')
