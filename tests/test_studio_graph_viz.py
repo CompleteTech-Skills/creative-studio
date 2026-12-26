@@ -265,7 +265,7 @@ class StudioGraphTests(unittest.TestCase):
                                      {edge for edge in alone_edges if edge[1] == user})
                     self.assertIn(('example-render.json', user), edges)
 
-    def test_model3d_outputs_point_away_from_the_record(self):
+    def model3d_job(self):
         def file(path, payload, media):
             return dict(path=path, sha256=self.write(path, payload), bytes=len(payload), media_type=media)
 
@@ -275,19 +275,40 @@ class StudioGraphTests(unittest.TestCase):
                    attempts=1, maximum_attempts=1, outputs=[file('robot.glb', b'mesh', 'model/gltf-binary')],
                    error=None, dependencies=[], limits=limits)
         self.write('job.json', job)
+        return job
+
+    def test_project_lock_only_follows_confirmed_outputs(self):
+        job = self.model3d_job()
+        project = json.loads((ROOT / 'examples/scene3d-contracts/project.json').read_text(encoding='utf-8'))
+        request = dict(id='request', kind='texture', version='1.0.0', path='request.txt',
+                       sha256=job['request']['sha256'])
+        for payload, check_files, direct in ((b'mesh', True, False), (b'edit', True, True), (b'mesh', False, True)):
+            with self.subTest(payload=payload, check_files=check_files):
+                robot = dict(project['assets'][0], path='robot.glb', sha256=self.write('robot.glb', payload))
+                self.write('project.json', dict(project, assets=[robot], dependency_lock=[robot, request]))
+                _, edges = self.summary(self.graph('project.json', 'job.json', check_files=check_files))
+                self.assertEqual(('request.txt', 'project.json') in edges, direct)
+
+    def test_model3d_outputs_point_away_from_the_record(self):
+        job = self.model3d_job()
         statuses, edges = self.summary(self.graph('job.json'))
         self.assertEqual(set(statuses.values()), {'verified'})
         self.assertEqual(set(edges), {('request.txt', 'job.json'), ('job.json', 'robot.glb')})
         # An edited output is stale itself; the record that made it is not.
-        edited = file('robot.glb', b'edit', 'model/gltf-binary')
-        self.write('next.json', dict(job, id='next', request=edited, outputs=[file('n.glb', b'n', 'model/gltf-binary')]))
+        edited = dict(job['outputs'][0], sha256=self.write('robot.glb', b'edit'))
+        output = dict(edited, path='n.glb', sha256=self.write('n.glb', b'next'))
+        self.write('next.json', dict(job, id='next', request=edited, outputs=[output]))
         statuses, edges = self.summary(self.graph('job.json', 'next.json'))
         self.assertEqual(statuses, {'request.txt': 'verified', 'job.json': 'verified', 'robot.glb': 'stale',
                                     'next.json': 'verified', 'n.glb': 'verified'})
         self.assertTrue(edges['job.json', 'robot.glb'])
-        # A lost input reaches the output through the record.
-        self.write('robot.glb', b'mesh')
+        # A lost input reaches only the revision that the job made.
         (self.root / 'request.txt').unlink()
+        statuses, edges = self.summary(self.graph('job.json', 'next.json'))
+        self.assertEqual(statuses, {'request.txt': 'missing', 'job.json': 'affected', 'robot.glb': 'stale',
+                                    'next.json': 'verified', 'n.glb': 'verified'})
+        self.assertTrue(edges['job.json', 'robot.glb'])
+        self.write('robot.glb', b'mesh')
         statuses, _ = self.summary(self.graph('job.json'))
         self.assertEqual(statuses, {'request.txt': 'missing', 'job.json': 'affected', 'robot.glb': 'affected'})
 
@@ -716,6 +737,7 @@ class StudioGraphTests(unittest.TestCase):
         before = manifest.read_bytes()
         status, output, errors = self.cli('--file', manifest, '--output', manifest)
         self.assertEqual((status, output, json.loads(errors)['error']['code']), (2, '', 'STUDIO_GRAPH_OUTPUT'))
+        self.assertEqual(json.loads(errors)['error']['message'], 'The output file already exists.')
         self.assertEqual(manifest.read_bytes(), before)
         status, output, errors = self.cli('--file', self.root / 'absent.json')
         self.assertEqual((status, output, json.loads(errors)['error']['code']), (2, '', 'RIG_MISSING_ASSET'))

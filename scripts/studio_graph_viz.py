@@ -100,8 +100,8 @@ class _Graph:
 
     An edge runs from a dependency to its user and keeps the hashes the record
     states, as (node, sha256, target_revision). The node is the target
-    for a file the record made. Only nested Director evidence has a target
-    revision, the hash of the artifact that declares the evidence.
+    for a file the record made. Outputs and nested Director evidence apply
+    only to the recorded revision of the target.
     """
 
     def __init__(self, root, check_files):
@@ -142,7 +142,7 @@ class _Graph:
 
     def makes(self, maker, record):
         target = self.file(record)
-        self.edge(maker, target, (target, record['sha256'], None))
+        self.edge(maker, target, (target, record['sha256'], record['sha256']))
 
     def artifact(self, user, record, revision=None):
         source = self.uses(user, record, revision=revision)
@@ -497,7 +497,7 @@ def main(argv=None):
         return 0
     except RigError as exc:
         error = exc.report
-        if isinstance(exc.__cause__, OSError):
+        if error['code'] == 'RIG_PAYLOAD_IO' and isinstance(exc.__cause__, OSError):
             # open_payload may embed the operating system's filename in its message.
             error = dict(error, message='Cannot read the input file.', errno=exc.__cause__.errno)
     except OSError as exc:
