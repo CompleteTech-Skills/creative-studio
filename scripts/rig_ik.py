@@ -546,8 +546,11 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
                 # Pole rotates each intermediate point around its neighbour axis.
                 for i in range(1, len(points)-1):
                     axis = points[i+1]-points[i-1]
-                    if np.linalg.norm(axis) < 1e-8:continue
-                    axis = unit(axis);delta = points[i]-points[i-1]
+                    axis_length = np.linalg.norm(axis)
+                    if axis_length == 0 or axis_length < pole_cutoff:continue
+                    # A scaled contact can have a usable axis shorter than unit() allows.
+                    axis = axis / axis_length
+                    delta = points[i]-points[i-1]
                     projection = axis*np.dot(delta, axis)
                     radius = np.linalg.norm(delta-projection)
                     points[i] = points[i-1]+projection+_pole_perpendicular(axis, points[i-1], pole, pole_cutoff)*radius

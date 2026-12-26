@@ -395,6 +395,39 @@ class TravellingContactTests(unittest.TestCase):
         rig.manifest['controllers']['ik'] = [chain]
         return chain
 
+    def test_scaled_fabrik_steers_partially_folded_arm(self):
+        rig = self.rig
+        # A third segment lets the first neighbour axis fall below unit()'s
+        # minimum length while the hand remains well away from the shoulder.
+        for reach, extra in ((.05, False), (.0005, True)):
+            joints = [('upper', [0., 0., 0.]), ('mid', [-1., reach/2, 0.]), ('wrist', [0., reach, 0.])]
+            if extra:
+                joints.append(('hand', [0., 1.+reach, 0.]))
+            bones = [dict(id='root', role='root', parent=None, head=[0, 0, 0], tail=[0, .1, 0])]
+            for name, head in joints:
+                bones.append(dict(id=name, role=name, parent=bones[-1]['id'], head=head,
+                                  tail=[head[0], head[1]+.1, 0.]))
+            rig.manifest['skeleton'] = skeleton_from_heads(bones)
+            chain = dict(schema_version=1, id='arm', bones=[name for name, _ in joints],
+                         solver='fabrik', pole=[.5, 0., 0.], tolerance=1e-12, iterations=128)
+            rig.manifest['controllers']['ik'] = [chain]
+            for scale in (1., 1e-7):
+                with self.subTest(reach=reach, scale=scale):
+                    pose = neutral_pose(rig.skeleton)
+                    pose['bones']['root'] = self.root_values(np.diag([scale, scale, scale, 1.]))
+                    target = (scale*np.array(joints[-1][1])).tolist()
+                    contact = dict(schema_version=1, id='hold', chain='arm', start=0., end=1.,
+                                   kind='hand', target=target)
+                    clip = clip_from_poses(rig, 'partial', [0., 1.], [pose, pose], contacts=[contact])
+                    result = evaluate_animation(rig, clip, .5)
+                    self.assertTrue(result['contacts'][0]['converged'])
+                    world = evaluate_fk(rig.skeleton, result['pose'])
+                    self.assertAlmostEqual(world['mid'][0, 3]/scale, 1.)
+                    if scale < 1.:
+                        direct = solve_ik(rig.skeleton, pose, chain, target)
+                        self.assertTrue(direct.converged)
+                        self.assertAlmostEqual(evaluate_fk(rig.skeleton, direct.pose)['mid'][0, 3]/scale, -1.)
+
     def test_small_scaled_contact_keeps_pole_direction_and_reaches_target(self):
         rig = self.rig
         self.straight_contact_arm()
