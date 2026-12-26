@@ -67,6 +67,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [Profiles and exports](references/profiles-and-exports.md), [QA rubric](references/qa-rubric.md), [Codex contract](references/codex-pet-contract.md), [default animation table](references/animation-rows.md).
 - [Traceability](references/traceability.md): L01–L10 / I01–I10 / U01–U10 and validation evidence.
 - [3D rigging](references/3d-rigging.md): contracts, commands, API, limits and troubleshooting.
+- [Wardrobe contracts](references/wardrobe-contracts.md) describe wearable items and rig loadouts.
 - [Production contracts](references/production-contracts.md), [operations](references/production-operations.md), [rendering and editor handoff](references/production-rendering.md), [pilot recipe and migration](references/production-pilot.md).
 - [Production traceability](references/production-traceability.md): P01–P15; [current validation](references/production-validation.md) and [demonstration index](examples/production-pilot/README.md).
 

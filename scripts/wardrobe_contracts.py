@@ -137,13 +137,17 @@ def validate_contract(value):
         raise RigError('WARDROBE_SCHEMA', error.message[:2048], stage='wardrobe',
                        asset='/' + '/'.join(map(str, error.absolute_path)))
     (_item if kind == 'wardrobe-item' else _loadout)(value)
-    files, seen = file_references(value), set()
+    files, paths = file_references(value), {}
     for item in files:
         path = portable_name(item['path'])
-        alias = unicodedata.normalize('NFC', path).casefold()
-        _need(path == unicodedata.normalize('NFC', path) and alias not in seen, 'PATH',
+        alias = PurePosixPath(path.casefold())
+        _need(path == unicodedata.normalize('NFC', path) and alias not in paths, 'PATH',
               'Each file needs its own path, in Unicode NFC and distinct without regard to case.', asset=path)
-        seen.add(alias)
+        paths[alias] = path
+    for alias, path in paths.items():
+        for parent in alias.parents:
+            _need(parent not in paths, 'PATH', 'A declared file cannot also be a directory.',
+                  asset=path, observed=paths.get(parent))
     _need(sum(item['bytes'] for item in files) <= LIMITS['total_bytes'], 'LIMIT',
           'Declared files exceed the total size limit.', expected=LIMITS['total_bytes'])
     return value

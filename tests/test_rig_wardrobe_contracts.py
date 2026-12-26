@@ -178,6 +178,17 @@ class WardrobeContractTests(unittest.TestCase):
                            LIMITS['total_bytes'])
         self.rejects(dict(ITEM, extensions=payloads), 'WARDROBE_LIMIT')
 
+    def test_a_declared_file_cannot_also_be_a_directory(self):
+        for path in ('items/helmet.glb/notes.json', 'ITEMS/Helmet.GLB/data/notes.json'):
+            with self.subTest(path=path):
+                payload = dict(namespace='studio.notes', payload=record(path))
+                self.rejects(dict(ITEM, extensions=[payload]), 'WARDROBE_PATH')
+        # The rig manifest comes first, before the file that blocks its directory.
+        nested = edit(LOADOUT, 'rig/manifest/path', 'items/HELMET.json/milo/rig.json')
+        self.rejects(nested, 'WARDROBE_PATH')
+        sibling = dict(namespace='studio.notes', payload=record('items/helmet.glb.notes/notes.json'))
+        validate_contract(dict(ITEM, extensions=[sibling]))
+
     def test_a_slot_or_item_cannot_be_occupied_twice(self):
         value = edit(LOADOUT, 'slots', {slot: entry('pauldron', slot) for slot in ('pauldron_left', 'pauldron_right')})
         self.rejects(value, 'WARDROBE_DUPLICATE')
@@ -219,6 +230,15 @@ class WardrobeContractTests(unittest.TestCase):
         self.rejects(ITEM, 'WARDROBE_KIND', lambda value: check_loadout_items(value, {}))
         self.rejects(dict(LOADOUT, schema_version=2), 'WARDROBE_SCHEMA',
                      lambda value: check_loadout_items(value, items))
+
+    def test_skill_links_directly_to_wardrobe_guide(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertIn('](references/wardrobe-contracts.md)', skill)
+
+    def test_guide_requires_self_contained_meshes(self):
+        mesh_rule = ' '.join(GUIDE.split('- `mesh`', 1)[1].split('- `slot_id`', 1)[0].split())
+        self.assertIn('self-contained GLB', mesh_rule)
+        self.assertIn('reject external resources before loading', mesh_rule)
 
     def test_guide_uses_project_root_and_checks_native_rig(self):
         read_manifests = guide_example('read_loadout_manifests')

@@ -8,7 +8,8 @@ Resizing, skin weights, clearance and equipping are separate work.
 Choose one explicit project root. Every wardrobe path is relative to that root, including
 the loadout's rig and item manifests, each item's mesh, and extension payloads in either
 record. For example, `items/helmet.json` refers to `items/helmet.glb` from the project root.
-Paths are portable, and each file reference in a record has its own path. The caller must
+Use portable NFC paths. Within a record, paths must be unique ignoring case, and no file
+may serve as a directory for another file. The caller must
 verify the byte count and SHA-256 before using a referenced file. When opening `rig.json`,
 also validate it as a native rig and compare its `id`, `version` and `archetype` with the
 loadout's `rig` entry. `check_loadout_items` checks items against the declared archetype.
@@ -83,7 +84,11 @@ scripts/generate_schemas.py` writes the matching `profiles/wardrobe-*.schema.jso
 }
 ```
 
-- `mesh` is one GLB in the canonical coordinates, so its hash covers the geometry.
+- `mesh` must be a self-contained GLB in canonical coordinates. Its hash covers only
+  the GLB bytes. For example, changing an external buffer could change the geometry
+  without changing the hash. The mesh reader must reject external resources before loading
+  them, including buffer and image files referenced by URI. Record validation never opens
+  the mesh.
 - `slot_id` is `helmet`, `chest`, `pauldron_left`, `pauldron_right`, `backpack`, `belt`,
   `cape`, `hand_left` or `hand_right`. Left and right are the character's own.
 - `archetype` is the rig's `archetype`, such as `humanoid`, `quadruped` or `robotic`.
