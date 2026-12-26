@@ -201,6 +201,14 @@ class RigWorkflowTests(unittest.TestCase):
         with zipfile.ZipFile(Path(self.temp.name)/'bad.zip','w') as z:z.writestr('../escape','bad')
         with self.assertRaises(RigError):restore_rig(Path(self.temp.name)/'bad.zip',Path(self.temp.name)/'bad')
         self.assertFalse((Path(self.temp.name)/'escape').exists())
+    def test_restore_null_destination_does_not_create_parents(self):
+        root = Path(self.temp.name)
+        archive = root / 'rig.zip'; package_rig(self.rig.root, archive)
+        for destination in (root / 'missing' / 'out\0tail', root / 'missing\0tail' / 'out'):
+            with self.subTest(destination=destination):
+                with self.assertRaisesRegex(ValueError, 'null byte'):
+                    restore_rig(archive, destination)
+                self.assertFalse((root / 'missing').exists())
     def test_package_preserves_existing_destination(self):
         destination = Path(self.temp.name) / 'existing.zip'
         destination.write_bytes(b'user-owned archive')

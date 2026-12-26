@@ -411,8 +411,19 @@ class Rig2DBridgeTests(unittest.TestCase):
         with self.assertRaises(RigError):
             bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
 
+    def test_render_null_destination_does_not_create_parents(self):
+        for destination in (self.home/'missing'/'out\0tail', self.home/'missing\0tail'/'out'):
+            with self.subTest(destination=destination):
+                with self.assertRaisesRegex(ValueError,'null byte'):
+                    bridge.render_bridge(self.rig.root,destination,profile=self.profile,job='base',clip='bend',
+                                         expected_rig_sha256=rig_signature(self.rig.manifest),width=96,height=96)
+                self.assertFalse((self.home/'missing').exists())
+
     def test_skill_links_bridge_guide(self):
         root=Path(__file__).resolve().parents[1]
-        guide='references/rig-2d-bridge.md'
-        self.assertTrue((root/guide).is_file())
-        self.assertIn(']('+guide+')',(root/'SKILL.md').read_text(encoding='utf-8'))
+        skill=(root/'SKILL.md').read_text(encoding='utf-8')
+        reference_map=skill.split('## Reference map\n',1)[1].split('\n## ',1)[0]
+        for guide in ('references/rig-2d-bridge.md','references/continuity-temporal.md'):
+            with self.subTest(guide=guide):
+                self.assertTrue((root/guide).is_file())
+                self.assertIn(']('+guide+')',reference_map)

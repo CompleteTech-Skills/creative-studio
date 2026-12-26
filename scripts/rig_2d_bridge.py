@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image
 
 from asset_contracts import MAX_SOURCE_PIXELS, MAX_SOURCE_BYTES, hash_object
-from atomic_publish import _rename_no_replace
+from atomic_publish import _rename_no_replace, _validate_publication_path
 from profile_spec import validate_profile
 from rig_errors import MAX_JSON_BYTES, atomic_json, decode_json, job_lock, normalize_root, open_payload, require, sha256
 from rig_models import load_rig, rig_signature
@@ -118,6 +118,7 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
     require(end <= Fraction(str(rig.clips[clip]['duration'])), 'RIG_BRIDGE_DURATION',
             'Selected profile timing exceeds the clip; do not silently retime it.')
     destination=Path(destination).absolute()
+    _validate_publication_path(destination)
     require(not destination.exists() and not destination.is_symlink(), 'RIG_BRIDGE_EXISTS',
             'Use a new bridge destination; existing artifacts are preserved.')
     destination.parent.mkdir(parents=True,exist_ok=True)

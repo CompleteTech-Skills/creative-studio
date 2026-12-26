@@ -45,6 +45,10 @@ class SkillManifestTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
+    def test_reference_map_links_continuity_replay_guide(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('references/continuity-temporal.md', local_links(reference_map))
+
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in SPLIT_GUIDES)):
             links = local_links(read(document))
