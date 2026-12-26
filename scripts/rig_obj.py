@@ -158,7 +158,15 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
                     require(0 <= index < length, 'RIG_OBJ_INDEX', 'OBJ face references an invalid vertex/UV/normal.');indices.append(index)
                 require(indices[0] is not None, 'RIG_OBJ_INDEX', 'OBJ face requires vertex positions.');face.append(tuple(indices))
             bucket = groups.setdefault((current_group, current_material, current_object), [])
-            triangles = triangulate_polygon(np.asarray([vertices[v[0]] for v in face], float))
+            points = np.asarray([vertices[v[0]] for v in face], float)
+            if geometry_only and len(face) > 3:
+                # Apply ear clipping tolerances relative to the face's extent.
+                # Halve each bound before adding to keep the midpoint finite.
+                points -= points.min(axis=0) / 2 + points.max(axis=0) / 2
+                radius = np.abs(points).max()
+                require(radius > 0, 'RIG_OBJ_POLYGON', 'Degenerate polygon cannot be triangulated.')
+                points /= radius
+            triangles = triangulate_polygon(points)
             if geometry_only:
                 check_deadline()
             for triangle in triangles:

@@ -408,11 +408,13 @@ class GltfBuilder:
             atomic_bytes(destination, struct.pack('<4sII', b'glTF', 2, 12+len(chunks))+chunks)
 
 
-def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes=None, root_node=None, generate_normals=True):
+def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes=None, root_node=None,
+                     generate_normals=True, include_materials=True):
     from rig_geometry import vertex_normals
     from rig_models import validate_geometry
     validate_geometry(geometry)
-    builder.json['materials'] = deepcopy(geometry.materials)
+    if include_materials:
+        builder.json['materials'] = deepcopy(geometry.materials)
     if geometry.extensions_used:builder.json['extensionsUsed'] = geometry.extensions_used.copy()
     if geometry.images:
         builder.json['images'] = [dict(name=i.name, mimeType=i.mime_type, bufferView=builder.view(i.data)) for i in geometry.images]
@@ -426,8 +428,11 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
             source_attributes['NORMAL'] = vertex_normals(mesh.positions, mesh.triangles)
         for name, values in source_attributes.items():
             attributes[name] = builder.accessor(values, 'VEC'+str(values.shape[1]), target=34962)
-        primitive = dict(attributes=attributes, indices=builder.accessor(mesh.triangles.ravel(), 'SCALAR', 5125, target=34963),
-                         material=mesh.material, mode=4)
+        primitive = dict(attributes=attributes,
+                         indices=builder.accessor(mesh.triangles.ravel(), 'SCALAR', 5125, target=34963))
+        if include_materials:
+            primitive['material'] = mesh.material
+        primitive['mode'] = 4
         if mesh.morphs:
             primitive['targets'] = [{key: builder.accessor(values, 'VEC3', target=34962,
                                     bounds=key == 'POSITION') for key, values in target.items()} for target in mesh.morphs.values()]
@@ -454,10 +459,11 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
     return mesh_nodes
 
 
-def build_static_gltf(geometry, *, generate_normals=True):
+def build_static_gltf(geometry, *, generate_normals=True, include_materials=True):
     """Build a self-contained glTF document and buffer from unrigged geometry."""
     builder = GltfBuilder()
-    nodes = _export_geometry(builder, geometry, generate_normals=generate_normals)
+    nodes = _export_geometry(builder, geometry, generate_normals=generate_normals,
+                             include_materials=include_materials)
     builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
     builder.json['buffers'] = [dict(byteLength=len(builder.binary))]
     return builder

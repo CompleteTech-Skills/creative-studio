@@ -195,7 +195,7 @@ def _inspect_source(snapshot, limits):
                   + _OBJ_PRECISION_BYTES_PER_TRIANGLE * batch_triangles,
                   limits, 'OBJ coordinate precision')
     _check_obj_float32_triangles(geometry)
-    builder = build_static_gltf(geometry, generate_normals=False)
+    builder = build_static_gltf(geometry, generate_normals=False, include_materials=False)
     for mesh, (_, partition) in zip(builder.json['meshes'], partitions, strict=True):
         if partition:
             mesh['extras']['hatchObj'] = partition

@@ -12,6 +12,7 @@ import traceback
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 from PIL import Image
 
 from asset_library import AssetLibrary
@@ -52,8 +53,8 @@ class NativeImportTests(unittest.TestCase):
         self.license = self.root / 'license.txt'
         self.license.write_bytes(b'Engineering test fixture. CC0-1.0.\n')
 
-    def import_source(self, path, **kwargs):
-        return self.pipeline.import_asset(path, identity=IDENTITY, version='1.0.0',
+    def import_source(self, path, *, version='1.0.0', **kwargs):
+        return self.pipeline.import_asset(path, identity=IDENTITY, version=version,
                                           metadata=METADATA, license_file=self.license, **kwargs)
 
     def external_source(self):
@@ -222,8 +223,34 @@ class NativeImportTests(unittest.TestCase):
         document = read_gltf(normalized)
         primitive = document.json['meshes'][0]['primitives'][0]
         self.assertEqual(set(primitive['attributes']), {'POSITION'})
+        self.assertNotIn('materials', document.json)
+        self.assertNotIn('material', primitive)
         self.assertEqual(document.accessor(primitive['attributes']['POSITION']).shape, (4, 3))
         self.assertEqual(document.accessor(primitive['indices']).size, 6)
+
+    def test_static_obj_small_quad_matches_explicit_triangles(self):
+        vertices = b'v 0 0 0\nv 1e-7 0 0\nv 1e-7 1e-7 0\nv 0 1e-7 0\n'
+        triangles = self.root / 'small-triangles.obj'
+        triangles.write_bytes(vertices + b'f 1 2 3\nf 1 3 4\n')
+        quad = self.root / 'small-quad.obj'
+        quad.write_bytes(vertices + b'f 1 2 3 4\n')
+        for source in (triangles, quad):
+            with self.subTest(probe=source.name):
+                probe = self.pipeline.probe(source)
+                self.assertTrue(probe['geometry_validated'])
+                self.assertEqual(probe['preflight']['triangles'], 2)
+        for version, source in enumerate((triangles, quad), 1):
+            with self.subTest(imported=source.name):
+                reference = self.import_source(source, version=f'{version}.0.0', unit_scale=1000)
+                normalized = source.with_suffix('.glb')
+                normalized.write_bytes(self.library.read_file(reference, 'normalized.glb'))
+                mesh, = load_character_model(normalized).geometry.meshes
+                self.assertEqual(mesh.positions.min(axis=0).tolist(), [0, 0, 0])
+                np.testing.assert_allclose(mesh.positions.max(axis=0), [1e-4, 1e-4, 0])
+                corners = mesh.positions[mesh.triangles]
+                edges = corners[:, 1:] - corners[:, :1]
+                signed_areas = np.cross(edges[:, 0], edges[:, 1])[:, 2] / 2
+                np.testing.assert_allclose(signed_areas, [5e-9, 5e-9], atol=0)
 
     def test_static_obj_rejects_materials_and_over_budget_geometry_before_publication(self):
         source = self.root / 'mesh.obj'

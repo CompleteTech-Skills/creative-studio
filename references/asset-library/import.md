@@ -70,16 +70,19 @@ Pass a local `.obj` source to `import_asset` with the same metadata and license
 inputs. This profile accepts UTF-8 polygonal meshes with XYZ positions, optional
 two-component texture coordinates, and optional explicit normals. It accepts
 object and group names, and smoothing can be disabled with `s off` or `s 0`.
-The existing OBJ reader triangulates planar simple polygons, splits vertices at
-attribute seams, and maps bottom-left OBJ UVs to top-left glTF UVs. Supply
-complete UV and normal corner references within each mesh that uses them.
+The OBJ reader triangulates planar simple polygons with tolerances relative to
+each face's extent, splits vertices at attribute seams, and maps bottom-left
+OBJ UVs to top-left glTF UVs. Supply complete UV and normal corner references
+within each mesh that uses them.
 Supply coordinates in right-handed Y-up and set `unit_scale` for conversion to
 meters.
 
 The profile rejects `mtllib` and `usemtl` declarations with `RIG_OBJ_MATERIAL`
-before reading any material file. Other unsupported directives or coordinate
-widths also fail the import. The OBJ parser checks the caller's time budget
-between source records and after triangulating each face. `probe` checks the
+before reading any material file. The GLB uses glTF's implicit default
+material, so technical validation records zero authored materials. Other
+unsupported directives or coordinate widths also fail the import. The OBJ
+parser checks the caller's time budget between source records and after
+triangulating each face. `probe` checks the
 captured geometry and inventories the single source. The preflight records
 the captured OBJ size alongside the generated glTF JSON and binary sizes.
 The parser reads OBJ position coordinates as binary64. Probe and import check
