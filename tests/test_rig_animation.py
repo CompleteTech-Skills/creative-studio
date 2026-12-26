@@ -88,6 +88,25 @@ class RigAnimationTests(unittest.TestCase):
                                    [0.,.5,.3],rtol=0,atol=1e-5)
         np.testing.assert_allclose(result['bones']['b1']['translation'],[-.3,.5,0.],rtol=0,atol=1e-8)
 
+    def test_retarget_translation_uses_full_parent_rest_transform(self):
+        for target_scale, angle, name in (([2., 1., 1.], math.pi/2, 'scaled-target'),
+                                          ([1., 2., 1.], -math.atan2(3, 4), 'other-target')):
+            with self.subTest(target_scale=target_scale, angle=angle):
+                source=self.rig;target=fixture(self.temp.name,name=name)
+                source.skeleton['bones'][0]['rest']['scale']=[2., 1., 1.]
+                target.skeleton['bones'][0]['rest']['scale']=target_scale
+                target.skeleton['bones'][0]['rest']['rotation']=axis_angle([0,0,1],angle).tolist()
+                pose=neutral_pose(source.skeleton)
+                rest_translation=np.asarray(source.skeleton['bones'][1]['rest']['translation'])
+                pose['bones']['b1']={'translation':(rest_translation+[1.,1.,0.]).tolist()}
+                result=retarget_pose(source,target,pose,build_retarget_profile(source,target))
+                source_delta=(evaluate_fk(source.skeleton,pose)['b1'][:3,3]
+                              -evaluate_fk(source.skeleton)['b1'][:3,3])
+                target_delta=(evaluate_fk(target.skeleton,result)['b1'][:3,3]
+                              -evaluate_fk(target.skeleton)['b1'][:3,3])
+                np.testing.assert_allclose(source_delta,[2.,1.,0.],rtol=0,atol=1e-8)
+                np.testing.assert_allclose(target_delta,source_delta,rtol=0,atol=1e-8)
+
     def test_retarget_matching_parent_frames_keep_proportional_translation(self):
         source,_=create_demo(self.temp.name+'/source-human','humanoid',identifier='source-human',animate=False)
         target,_=create_demo(self.temp.name+'/target-human','humanoid',identifier='target-human',

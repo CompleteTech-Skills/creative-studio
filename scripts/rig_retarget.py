@@ -7,7 +7,7 @@ from rig_animation import clip_from_poses, evaluate_animation, validate_animatio
 from rig_constraints import apply_constraints
 from rig_contracts import validate_contract
 from rig_errors import require
-from rig_math import decompose, qinverse, qmatrix, qmul, quaternion
+from rig_math import decompose, qinverse, qmul, quaternion
 from rig_skeleton import evaluate_fk, hierarchy_order, neutral_pose
 
 
@@ -66,9 +66,9 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
             delta = np.asarray(incoming['translation'])-src_bones[original]['rest']['translation']
             if parent:
                 source_parent = src_bones[original]['parent']
-                source_q = decompose(source_rest[source_parent])['rotation'] if source_parent else [0, 0, 0, 1]
-                target_q = decompose(target_rest[parent])['rotation']
-                delta = qmatrix(qmul(qinverse(target_q), source_q)) @ delta
+                source_linear = source_rest[source_parent][:3, :3] if source_parent else np.eye(3)
+                target_linear = target_rest[parent][:3, :3]
+                delta = np.linalg.solve(target_linear, source_linear @ delta)
             values['translation'] = (np.asarray(bone['rest']['translation'])+delta*scale).tolist()
         if 'scale' in incoming:
             values['scale'] = (np.asarray(bone['rest']['scale'])*np.asarray(incoming['scale'])/src_bones[original]['rest']['scale']).tolist()
