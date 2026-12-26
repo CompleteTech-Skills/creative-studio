@@ -52,11 +52,12 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
     src_bones = {b['id']: b for b in source.skeleton['bones']};dst_bones = {b['id']: b for b in target.skeleton['bones']}
     require(set(mapping) <= set(src_bones) and set(reverse) <= set(dst_bones), 'RIG_RETARGET_MAPPING', 'Retarget mapping references missing joints.')
     source_world = evaluate_fk(source.skeleton, pose);result = neutral_pose(target.skeleton, pose['id']+'-retargeted')
-    # Parents come first and are final once visited, so one pass places every joint.
+    # Parents come first and are final once visited. Leave the suffix after the
+    # final mapped joint for FK consumers of the constrained pose.
     target_world, target_rotation = {}, {}
     order = hierarchy_order(target.skeleton)
-    last_mapped = next((name for name in reversed(order) if name in reverse), None)
-    for name in order:
+    last_mapped = next((i for i in reversed(range(len(order))) if order[i] in reverse), -1)
+    for index, name in enumerate(order[:last_mapped + 1]):
         bone = dst_bones[name]
         if name not in reverse:
             target_world[name] = bone_world(bone, result['bones'].get(name, {}), target_world.get(bone['parent']))
@@ -76,7 +77,7 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
         if 'scale' in incoming:
             values['scale'] = (np.asarray(bone['rest']['scale'])*np.asarray(incoming['scale'])/src_bones[original]['rest']['scale']).tolist()
         placement = values
-        if name == last_mapped and 'scale' in values and np.all(np.isfinite(values['scale'])) and np.any(np.asarray(values['scale']) <= EPS):
+        if index == last_mapped and 'scale' in values and np.all(np.isfinite(values['scale'])) and np.any(np.asarray(values['scale']) <= EPS):
             # No later mapped joint reads this transform. Bake or constraints may
             # still discard or validate the assigned scale, respectively.
             placement = dict(values, scale=bone['rest']['scale'])

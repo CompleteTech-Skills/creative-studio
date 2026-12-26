@@ -113,6 +113,51 @@ class RigAnimationTests(unittest.TestCase):
             retarget_animation(source,target,clip,profile=profile)
         self.assertEqual(caught.exception.report['code'],'RIG_SINGULAR_TRANSFORM')
 
+    def test_partial_retarget_locks_rotation_before_unmapped_suffix_fk(self):
+        source = self.rig
+        target = fixture(self.temp.name, name='partial-target')
+        identity = [0., 0., 0., 1.]
+        scales = [[2.**8, 2.**-22, 2.**-22]]
+        scales += [[2.**exponent, 1., 1.] for exponent in [29]*16 + [15]]
+        scales.append([1., 1., 2.**10])
+        terminal = f'b{len(scales) - 1}'
+        suffix = [29]*17 + [16]
+
+        bones = []
+        for index in range(len(scales) + len(suffix)):
+            bone = deepcopy(source.skeleton['bones'][0])
+            name = f'b{index}'
+            z_scale = 2.**suffix[index - len(scales)] if index >= len(scales) else 1.
+            bone.update(id=name, role=name, parent=f'b{index - 1}' if index else None,
+                        rest=dict(translation=[0., 0., 0.], rotation=identity,
+                                  scale=[1., 1., z_scale]))
+            bones.append(bone)
+        target.skeleton['bones'] = bones
+        source.skeleton['bones'] = deepcopy(bones[:len(scales)])
+        source.skeleton['bones'][0]['rest']['scale'] = [2.**-20, 1., 1.]
+        source.manifest['controllers']['constraints'] = []
+        target.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='terminal-lock', bone=terminal, type='locked'),
+        ]
+
+        pose = neutral_pose(source.skeleton)
+        pose['bones'] = {f'b{index}': dict(scale=scale) for index, scale in enumerate(scales)}
+        # The sampled rotation sends local Z into the enlarged world X axis.
+        # In that pose the unmapped suffix lifts its scale past float64 range.
+        pose['bones'][terminal]['rotation'] = [.5, .5, .5, .5]
+        clip = clip_from_poses(source, 'partial-chain', [0., 1.], [pose, pose], fps=1)
+        with np.errstate(over='ignore'):
+            baked = retarget_animation(source, target, clip, partial=True)['clip']
+
+        self.assertTrue(any(track['target'] == terminal and track['path'] == 'scale'
+                            for track in baked['tracks']))
+        self.assertFalse(any(track['target'] == terminal and track['path'] == 'rotation'
+                             for track in baked['tracks']))
+        baked_pose = evaluate_animation(target, baked, .5, constraints=False)['pose']
+        world = evaluate_fk(target.skeleton, baked_pose)
+        tip = world[bones[-1]['id']]
+        np.testing.assert_array_equal(tip, np.diag([2.**507, 2.**-22, 2.**497, 1.]))
+
     def test_identity_retarget_preserves_authored_contact_orientation(self):
         source=self.rig;target=fixture(self.temp.name,name='contact-target')
         desired=axis_angle([0,1,0],.6).tolist()
