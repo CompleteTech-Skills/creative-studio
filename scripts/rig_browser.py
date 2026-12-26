@@ -18,8 +18,15 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
     from rig_skeleton import neutral_pose
     from rig_models import rig_signature
     from rig_errors import read_json
-    require(read_json(Path(viewer)/'review.json')['rig_sha256']==rig_signature(rig.manifest),
+    viewer_config=read_json(Path(viewer)/'review.json')
+    require(viewer_config['rig_sha256']==rig_signature(rig.manifest),
             'RIG_BROWSER_STALE','Regenerate the viewer for the current rig revision.')
+    aliases=viewer_config.get('clip_aliases',{})
+    require(isinstance(aliases,dict) and all(isinstance(k,str) and isinstance(v,str) and v in rig.clips
+            for k,v in aliases.items()),'RIG_BROWSER_CLIP_ALIAS','Viewer aliases must bind clips in the current rig.')
+    reduced=viewer_config.get('reduced_motion_clip',aliases.get('neutral','neutral' if 'neutral' in rig.clips else None))
+    require(reduced is None or isinstance(reduced,str) and reduced in rig.clips,
+            'RIG_BROWSER_REDUCED','Reduced-motion target is absent from this rig version.')
     server=ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=str(viewer)))
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     try:
@@ -45,7 +52,7 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
                         local=max(local,error);compared+=len(indices[mesh.id])
                     maximum=max(maximum,local);clip_reports.append(dict(clip=name,time=t,max_vertex_error_m=local))
             # Exercise controls through the DOM, not only internal sampling helpers.
-            selected='walk' if 'walk' in rig.clips else next((name for name in rig.clips if name!='neutral'),list(rig.clips)[-1])
+            selected='walk' if 'walk' in rig.clips and 'walk'!=reduced else next((name for name in rig.clips if name!=reduced),list(rig.clips)[-1])
             page.select_option('#clip',selected);page.click('#play');page.wait_for_timeout(200);page.click('#play')
             advanced=page.evaluate('window.hatchReview.time');require(advanced>0,'RIG_BROWSER_PLAYBACK','Play did not advance animation time.')
             page.check('#skeleton');page.check('#wireframe');page.check('#weights');page.select_option('#bone',rig.skeleton['bones'][1]['id'])
@@ -71,27 +78,30 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
                 ik_edit=True;page.select_option('#control-mode','fk');page.click('#reset-pose')
             page.select_option('#clip',selected)
             page.evaluate('value=>window.hatchReview.evaluate(value)',rig.clips[selected]['duration']*.37)
+            page.click('#play')
             page.check('#reduced')
-            reduced_mode='clip' if 'neutral' in rig.clips else 'rest'
-            require(page.input_value('#clip')==('neutral' if reduced_mode=='clip' else ''),
+            reduced_mode='clip' if reduced is not None else 'rest'
+            require(page.input_value('#clip')==(reduced or ''),
                     'RIG_BROWSER_REDUCED','Reduced motion did not select the neutral clip or clear the animated clip for rest.')
             # Read the displayed vertices without selecting a clip or resetting the
             # scene: doing either here would hide a broken reduced-motion control.
-            reduced=page.evaluate("""requests=>{const result={};window.hatchReview.scene.traverse(mesh=>{
+            reduced_vertices=page.evaluate("""requests=>{const result={};window.hatchReview.scene.traverse(mesh=>{
                 const id=mesh.userData.hatchMeshId||mesh.name;
                 if(mesh.isMesh&&requests[id])result[id]=requests[id].map(index=>{
                     const point=mesh.position.clone();mesh.getVertexPosition(index,point);
                     mesh.localToWorld(point);return point.toArray();});});return result;}""",indices)
-            reduced_pose=(evaluate_animation(rig,rig.clips['neutral'],0.)['pose']
+            reduced_pose=(evaluate_animation(rig,rig.clips[reduced],0.)['pose']
                           if reduced_mode=='clip' else neutral_pose(rig.skeleton))
             reduced_native=evaluate_deformation(rig,reduced_pose);reduced_error=0.
             for mesh in rig.geometry.meshes:
-                points=np.asarray(reduced.get(mesh.id,[]),dtype=float)
+                points=np.asarray(reduced_vertices.get(mesh.id,[]),dtype=float)
                 expected=reduced_native[mesh.id]['positions'][indices[mesh.id]]
                 require(points.shape==expected.shape and np.isfinite(points).all(),
                         'RIG_BROWSER_REDUCED','Reduced-motion vertex samples are missing or invalid.',asset=mesh.id)
                 reduced_error=max(reduced_error,float(np.linalg.norm(expected-points,axis=1).max()))
             require(reduced_error<=.01,'RIG_BROWSER_REDUCED','Reduced motion did not display the evaluated neutral/rest pose.',observed=reduced_error)
+            stopped=page.evaluate('window.hatchReview.time');page.wait_for_timeout(120)
+            require(page.evaluate('window.hatchReview.time')==stopped,'RIG_BROWSER_REDUCED','Reduced motion did not stop playback.')
             page.uncheck('#reduced');page.select_option('#clip',selected)
             page.evaluate('window.hatchReview.evaluate(.65)')
             if screenshot:

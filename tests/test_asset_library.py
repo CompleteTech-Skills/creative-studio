@@ -1,5 +1,6 @@
 """Real-byte registration, exact resolution and hostile-input acceptance for #138."""
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import hashlib
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 from types import SimpleNamespace
 import tempfile
 import threading
@@ -15,7 +17,7 @@ from unittest.mock import patch
 
 from jsonschema import Draft202012Validator
 
-from asset_library import AssetLibrary, file_record, legacy_roundtrip, read_source_bytes
+from asset_library import AssetLibrary, MAX_VERSIONS, file_record, legacy_roundtrip, read_source_bytes
 from asset_library_contracts import (canonical_bytes, load_manifest, seal, schemas,
                                      validate, manifest_hash)
 from rig_errors import RigError
@@ -91,6 +93,72 @@ class AssetLibraryTests(unittest.TestCase):
         self.assertEqual(self.library.resolve(newer)['version'], '2.0.0')
         with closing(sqlite3.connect(self.library.database)) as db, db:
             self.assertEqual(db.execute('SELECT count(*) FROM blobs').fetchone()[0], 2)
+
+    def test_empty_identity_snapshot_allows_one_concurrent_first_writer(self):
+        handles = [self.library, AssetLibrary(self.library.root)]
+        barrier = threading.Barrier(2)
+
+        def publish(handle, version):
+            manifest = seal({**self.manifest, 'version': version})
+            barrier.wait(timeout=10)
+            try:
+                return handle.register(manifest, self.sources, expected_identity_refs=[])
+            except RigError as exc:
+                return exc.report['code']
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(publish, handles, ('1.0.0', '2.0.0')))
+        self.assertEqual(outcomes.count('LIBRARY_CONFLICT'), 1)
+        winner, = [result for result in outcomes if isinstance(result, dict)]
+        reopened = AssetLibrary(self.library.root)
+        self.assertEqual(reopened.list_references(), [winner])
+        self.assertEqual(reopened.read_file(winner, self.files[0]['path']), self.mesh.read_bytes())
+
+    def test_direct_writer_invalidates_snapshot_at_registry_writer_lock(self):
+        first = self.register()
+        direct = AssetLibrary(self.library.root)
+        second = seal({**self.manifest, 'version': '2.0.0'})
+        proposed = seal({**self.manifest, 'version': '3.0.0'})
+        begin_writer = self.library._begin_writer
+
+        def publish_before_lock(db):
+            direct.register(second, self.sources)
+            begin_writer(db)
+
+        with patch.object(self.library, '_begin_writer', side_effect=publish_before_lock):
+            with self.assertRaises(RigError) as stale:
+                self.library.register(proposed, self.sources, expected_identity_refs=[first])
+        self.assertEqual(stale.exception.report['code'], 'LIBRARY_CONFLICT')
+        reopened = AssetLibrary(self.library.root)
+        history = reopened.list_references()
+        self.assertEqual([ref['version'] for ref in history], ['1.0.0', '2.0.0'])
+        self.assertEqual(reopened.resolve(first), self.manifest)
+
+        unrelated = deepcopy(self.manifest)
+        unrelated['identity']['id'] = 'other'
+        direct.register(seal(unrelated), self.sources)
+        third = reopened.register(proposed, self.sources, expected_identity_refs=history[::-1])
+        self.assertEqual(reopened.resolve(third), proposed)
+
+    def test_identity_snapshot_rejects_invalid_or_inexact_references(self):
+        first = self.register()
+        proposed = seal({**self.manifest, 'version': '2.0.0'})
+        cases = [
+            ((), 'LIBRARY_REQUEST'),
+            ([first] * (MAX_VERSIONS + 1), 'LIBRARY_REQUEST'),
+            ([first, first], 'LIBRARY_REQUEST'),
+            ([{**first, 'id': 'other'}], 'LIBRARY_REQUEST'),
+            ([{'id': first['id']}], 'LIBRARY_SCHEMA'),
+            ([{**first, 'sha256': '0' * 64}], 'LIBRARY_CONFLICT'),
+            ([], 'LIBRARY_CONFLICT'),
+        ]
+        for index, (snapshot, code) in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaises(RigError) as rejected:
+                    self.library.register(proposed, self.sources, expected_identity_refs=snapshot)
+                self.assertEqual(rejected.exception.report['code'], code)
+        self.assertEqual(self.library.list_references(), [first])
+        self.library.register(proposed, self.sources, expected_identity_refs=None)
 
     def test_wrong_hash_missing_content_and_header_lie_leave_no_version(self):
         cases = []
@@ -221,6 +289,30 @@ class AssetLibraryTests(unittest.TestCase):
         with self.assertRaises(RigError): self.register()
         self.assertEqual(target.read_bytes(), original)
 
+    # Public delivery treats unexpected skips as failures. Discover this control
+    # only on Windows, where junction creation is part of the test.
+    if os.name == 'nt':
+        def test_native_windows_junction_source_component_is_rejected(self):
+            target = self.root / 'source-target'
+            target.mkdir()
+            source = target / self.mesh.name
+            payload = self.mesh.read_bytes()
+            source.write_bytes(payload)
+            self.assertEqual(read_source_bytes(source, len(payload)), payload)
+
+            junction = self.root / 'source-junction'
+            result = subprocess.run(
+                ['cmd.exe', '/d', '/c', 'mklink', '/J', junction.name, target.name],
+                cwd=self.root, capture_output=True, text=True, errors='replace', timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(junction.lstat().st_reparse_tag, stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+            with self.assertRaises(RigError) as rejection:
+                read_source_bytes(junction / source.name, len(payload))
+            self.assertEqual(rejection.exception.report['code'], 'LIBRARY_SYMLINK')
+            self.assertEqual(rejection.exception.report['asset'], str(junction))
+            self.assertEqual(read_source_bytes(source, len(payload)), payload)
+
     def test_public_source_reader_rejects_invalid_bounds_and_nonregular_files(self):
         self.assertEqual(read_source_bytes(self.mesh, len(self.mesh.read_bytes())), self.mesh.read_bytes())
         for limit in (0, -1, True, 64*1024*1024 + 1):
@@ -273,6 +365,64 @@ class AssetLibraryTests(unittest.TestCase):
         self.assertEqual(sum(isinstance(result, dict) for result in results), 1)
         self.assertIn('LIBRARY_IMMUTABLE', results)
 
+    def test_public_static_types_match_schema_fields_and_optional_contract(self):
+        from typing import Literal, get_args, get_origin, get_type_hints
+        import asset_library_types as public_types
+        from asset_library import AssetResolver, detect_format
+        from asset_library_contracts import definitions
+
+        contracts = definitions()
+        provenance_fields = contracts['AssetProvenance']['properties']
+        provenance_hints = get_type_hints(public_types.AssetProvenance)
+        for field, name in {
+            'provider': 'AssetProvider',
+            'tools': 'AssetTool',
+            'source_records': 'AssetSourceRecord',
+            'conversions': 'AssetConversion',
+            'edit_history': 'AssetEdit',
+        }.items():
+            contracts[name] = provenance_fields[field]['items']
+            self.assertEqual(provenance_hints[field], list[getattr(public_types, name)])
+
+        for name, contract in contracts.items():
+            record = getattr(public_types, name)
+            hints = get_type_hints(record)
+            with self.subTest(contract=name):
+                self.assertEqual(set(hints), set(contract['properties']))
+                self.assertEqual(record.__required_keys__, set(contract['required']))
+                self.assertEqual(record.__optional_keys__,
+                                 set(contract['properties']) - set(contract['required']))
+                for field, schema in contract['properties'].items():
+                    if (schema.get('type') in ('integer', 'number')
+                            or type(schema.get('const')) in (int, float)):
+                        self.assertEqual(hints[field], int | float)
+                    elif 'enum' in schema or 'const' in schema:
+                        values = schema['enum'] if 'enum' in schema else [schema['const']]
+                        self.assertIs(get_origin(hints[field]), Literal)
+                        self.assertEqual(set(get_args(hints[field])), set(values))
+
+        for api, result in (
+            (AssetResolver.resolve, public_types.AssetVersion),
+            (AssetResolver.read_file, bytes),
+            (AssetLibrary.register, public_types.AssetRef),
+            (AssetLibrary.resolve, public_types.AssetVersion),
+            (AssetLibrary.read_file, bytes),
+            (AssetLibrary.annotations, public_types.AssetAnnotations),
+            (AssetLibrary.update_annotations, public_types.AssetAnnotations),
+            (AssetLibrary.scene_reference, public_types.SceneAssetReference),
+            (file_record, public_types.AssetFile),
+            (read_source_bytes, bytes),
+            (legacy_roundtrip, bytes),
+        ):
+            with self.subTest(api=api.__qualname__):
+                self.assertIs(get_type_hints(api)['return'], result)
+
+        self.assertEqual(get_type_hints(detect_format)['return'], tuple[public_types.AssetFormat, str])
+        self.assertEqual(get_type_hints(public_types.SceneAssetReference),
+                         dict(id=str, version=str, path=str, sha256=str, kind=str))
+        self.assertEqual(public_types.SceneAssetReference.__required_keys__,
+                         {'id', 'version', 'path', 'sha256', 'kind'})
+
     def test_every_conceptual_contract_roundtrips_and_rejects_unknown_fields(self):
         reference = dict(id='triangle', version='1.0.0', sha256=self.manifest['manifest_sha256'])
         samples = dict(AssetVersion=self.manifest, AssetIdentity=self.manifest['identity'],
@@ -324,6 +474,8 @@ class AssetLibraryTests(unittest.TestCase):
         reference = self.register(manifest)
         reopened = AssetLibrary(self.library.root)
         restored = reopened.resolve(reference)
+        self.assertIs(type(restored['schema_version']), float)
+        self.assertEqual(restored['schema_version'], 1.0)
         self.assertEqual(canonical_bytes(restored), original_manifest)
         self.assertEqual(canonical_bytes(manifest), original_manifest)
         self.assertEqual(reference['sha256'], manifest['manifest_sha256'])
@@ -337,12 +489,23 @@ class AssetLibraryTests(unittest.TestCase):
         self.assertEqual(annotation['revision'], 1)
         self.assertEqual(canonical_bytes(reopened.resolve(reference)), original_manifest)
         self.assertEqual(reopened.annotations(reference), annotation)
+
+        # Simulate an existing annotation document with a valid numeric spelling.
+        float_annotation = {**annotation, 'schema_version': 1.0, 'revision': 1.0}
+        original_annotation = canonical_bytes(float_annotation)
+        with closing(sqlite3.connect(reopened.database)) as db, db:
+            db.execute('UPDATE annotations SET document=? WHERE id=? AND version=?',
+                       (original_annotation, reference['id'], reference['version']))
+        restored_annotation = reopened.annotations(reference)
+        self.assertIs(type(restored_annotation['schema_version']), float)
+        self.assertIs(type(restored_annotation['revision']), float)
+        self.assertEqual(canonical_bytes(restored_annotation), original_annotation)
         preview = dict(type='thumbnail', source_version_sha256=reference['sha256'],
             backend='schema-fixture', backend_version='1.0.0', settings_sha256=self.files[1]['sha256'],
             camera_sha256=self.files[1]['sha256'], lighting_sha256=self.files[1]['sha256'],
             settings_file=self.files[1], camera_file=self.files[1], lighting_file=self.files[1],
             file=self.files[0], width=1.0, height=1.0, status='generated')
-        for kind, value in [('AssetAnnotations', {**annotation, 'revision': 1.0}),
+        for kind, value in [('AssetAnnotations', float_annotation),
                             ('AssetIdentity', restored['identity']), ('AssetPreview', preview)]:
             before = canonical_bytes(value)
             validate(value, kind)
