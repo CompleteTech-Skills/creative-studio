@@ -256,3 +256,4 @@ class RigExternalIntegrationTests(unittest.TestCase):
         from rig_browser import verify_browser
         path=Path(self.temp.name)/'viewer';create_review_ui(self.rig,path);report=verify_browser(self.rig,path)
         self.assertTrue(report['ok']);self.assertTrue(report['ui_playback']);self.assertTrue(report['ui_weights'])
+        self.assertTrue(report['ui_bookmarks']);self.assertLessEqual(report['max_bookmark_view_error'],1e-4)

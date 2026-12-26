@@ -80,6 +80,10 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
             require(page.evaluate('window.hatchReview.time')==stopped,'RIG_BROWSER_REDUCED','Reduced motion did not stop playback.')
             page.uncheck('#reduced');page.select_option('#clip',selected)
             page.evaluate('window.hatchReview.evaluate(.65)')
+            # Bundles made before bookmarks existed keep their own viewer.
+            bookmark_error=None
+            if 'bookmark_schema' in viewer_config:
+                bookmark_error=verify_bookmarks(page,dict(id=rig.manifest['id'],sha256=viewer_config['rig_sha256']))
             if screenshot:
                 Path(screenshot).parent.mkdir(parents=True,exist_ok=True);page.screenshot(path=str(screenshot),full_page=True)
             version=browser.version
@@ -87,7 +91,43 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
             report=dict(reader='Three.js',version='0.180.0',browser=version,independent=True,ok=maximum<=.01,rig_sha256=rig_signature(rig.manifest),
                         max_vertex_error_m=maximum,tolerance_m=.01,compared_vertices=compared,clips=clip_reports,
                         ui_playback=True,ui_frame_step=True,ui_skeleton=True,ui_weights=True,ui_ik=ik_edit,ui_expressions=expression_edit,ui_reduced_motion=True,
+                        ui_bookmarks=bookmark_error is not None,max_bookmark_view_error=bookmark_error,
                         errors=errors,asset_sha256=sha256(Path(viewer)/'character.glb'))
             if screenshot:report['screenshot_sha256']=sha256(screenshot)
             browser.close();return report
     finally:server.shutdown();server.server_close();thread.join(timeout=2)
+
+
+def verify_bookmarks(page,subject):
+    """Save, leave, restore and exchange camera views through the page's own controls."""
+    from review_bookmarks import read_contract
+    def check(condition,message,**details):require(condition,'RIG_BROWSER_BOOKMARK',message,**details)
+    def show(row):
+        page.click(f'#bookmarks li:nth-child({row}) button');page.wait_for_function('window.hatchReview.camera.flight===null')
+        # Wait for a drawn frame. The view and the picture are then the same moment.
+        return page.evaluate("""()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>
+            done([window.hatchReview.camera.view,window.hatchReview.renderer.domElement.toDataURL()]))))""")
+    markup='<img src=x onerror=alert(1)>'
+    page.select_option('#lens','85mm');page.fill('#bookmark-label',markup);page.click('#save-bookmark')
+    page.select_option('#lens','ortho');page.locator('#viewport canvas').scroll_into_view_if_needed()
+    box=page.locator('#viewport canvas').bounding_box();x,y=box['x']+box['width']/2,box['y']+box['height']/2
+    page.mouse.move(x,y);page.mouse.down();page.mouse.move(x+160,y+40,steps=4);page.mouse.up();page.mouse.wheel(0,-200)
+    page.wait_for_timeout(100);page.click('#save-bookmark')
+    check(page.locator('#bookmarks li button:first-child').all_text_contents()==[markup,'View 1']
+          and page.locator('#bookmarks img').count()==0,'Saved views are not listed as plain text.')
+    with page.expect_download() as download:page.click('#export-bookmarks')
+    path=download.value.path();saved=read_contract(path);check(saved['subject']==subject,'Bookmarks name another rig.')
+    first,second=show(1),show(2);maximum=0.
+    for (view,_),bookmark in zip((first,second),saved['bookmarks'],strict=True):
+        check(view['projection']==bookmark['projection'],'A restored view has another projection.')
+        maximum=max(maximum,abs(view['fov_deg']-bookmark['fov_deg']),
+                    *(float(np.abs(np.subtract(view[key],bookmark[key])).max()) for key in ('position','target','up')))
+    check(maximum<=1e-4,'A restored view differs from the saved one.',expected=1e-4,observed=maximum)
+    check(first[1]!=second[1] and show(1)[1]==first[1],'Returning to a view did not reproduce its picture.')
+    page.click('#bookmarks li:nth-child(2) button:nth-child(2)')
+    check(page.evaluate('window.hatchReview.bookmarks.document.bookmarks[0].label')=='View 1','Views were not reordered.')
+    page.set_input_files('#bookmark-file',path)
+    page.wait_for_function("document.getElementById('bookmark-status').textContent.startsWith('Loaded')")
+    check(page.evaluate('window.hatchReview.bookmarks.document')==saved,'A loaded bookmark file did not round-trip.')
+    for _ in saved['bookmarks']:page.click('#bookmarks li button:last-child')
+    check(page.locator('#bookmarks li').count()==0,'Views were not deleted.');page.click('#reset-view');return maximum
