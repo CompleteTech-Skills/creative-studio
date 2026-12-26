@@ -245,6 +245,29 @@ class FixtureProvenanceRegression(unittest.TestCase):
                 path.write_bytes(lines.encode())
                 self.assertIs(marked(path), expected)
 
+    def test_asset_library_obj_conversion_preserves_the_file_mark(self):
+        from asset_library_import import ImportPipeline, _inspect_source
+        pipeline = ImportPipeline(self.library()[0])
+        for label, comment, expected in (
+                ('marked', FIXTURE_COMMENT, True),
+                ('quoted', '# example:\u2028' + FIXTURE_COMMENT, False)):
+            with self.subTest(label=label):
+                path = self.root / f'{label}.obj'
+                text = "o Baker's  Panel\n" + TRIANGLE + comment + "\no Back\nf 3 2 1\n"
+                path.write_bytes(text.replace('\n', '\r\n').encode())
+                model = import_obj(path, geometry_only=True)
+                self.assertIs(model.report['fixture'], expected)
+                self.assertEqual([m.fixture for m in model.geometry.meshes], [expected, expected])
+                snapshot = pipeline._snapshot(path, self.root / label)
+                document, *_ = _inspect_source(snapshot, pipeline.limits)
+                asset = document.json['asset']
+                if expected:
+                    self.assertIs(asset['extras']['hatchSource']['fixture'], True)
+                else:
+                    self.assertNotIn('hatchSource', asset.get('extras', {}))
+                self.assertEqual(document.json['meshes'][0]['extras']['hatchObj']['object'],
+                                 "Baker's  Panel")
+
     def test_direct_obj_import_preserves_every_mesh_on_glb_export(self):
         geometry = combine(primitive('box').geometry(), primitive('torus').geometry())
         geometry.mark_fixture()
