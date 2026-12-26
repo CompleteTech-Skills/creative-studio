@@ -184,6 +184,36 @@ class TravellingContactTests(unittest.TestCase):
         for name in near:
             np.testing.assert_allclose(far[name], placement @ near[name], rtol=0, atol=tolerance, err_msg=name)
 
+    def test_contacts_carry_poles_from_pose_before_any_contact_solve(self):
+        heads = [
+            ('root', None, [0, 0, 0], [0, 1, 0]),
+            ('mid', 'root', [0, 1, 0], [0, 2, 0]),
+            ('end', 'mid', [0, 2, 0], [0, 2.1, 0]),
+            ('upper', 'root', [0, 0, 0], [1, 0, 0]),
+            ('fore', 'upper', [1, 0, 0], [2, 0, 0]),
+            ('hand', 'fore', [2, 0, 0], [2.1, 0, 0]),
+        ]
+        rig = self.rig
+        rig.manifest['skeleton'] = skeleton_from_heads(
+            [dict(id=n, role=n, parent=p, head=h, tail=t) for n, p, h, t in heads])
+        chains = [dict(schema_version=1, id=n, bones=b, solver='two-bone', pole=p,
+                       tolerance=1e-6, iterations=128)
+                  for n, b, p in [('root-chain', ['root', 'mid', 'end'], [1, 0, 0]),
+                                  ('arm', ['upper', 'fore', 'hand'], [0, 0, 1])]]
+        rig.manifest['controllers']['ik'] = chains
+        pose = neutral_pose(rig.skeleton)
+        clip = clip_from_poses(rig, 'two-contacts', [0., 1.], [pose, pose])
+        targets = [[0, 0, 1.5], [1.5, 0, 0]]
+        clip['contacts'] = [dict(schema_version=1, id=c['id'], chain=c['id'], start=0., end=1.,
+                                 kind='hand', target=t) for c, t in zip(chains, targets)]
+        first = solve_ik(rig.skeleton, pose, chains[0], targets[0], pole=chains[0]['pole']).pose
+        expected = solve_ik(rig.skeleton, first, chains[1], targets[1], pole=chains[1]['pole']).pose
+        result = evaluate_animation(rig, clip, .5)
+        self.assertTrue(all(row['converged'] for row in result['contacts']))
+        actual_fk, expected_fk = [evaluate_fk(rig.skeleton, p) for p in (result['pose'], expected)]
+        np.testing.assert_allclose(actual_fk['fore'], expected_fk['fore'], atol=1e-9)
+        self.assertGreater(qangle(first['bones']['root']['rotation'], [0, 0, 0, 1]), .1)
+
     def test_far_limbs_match_the_origin_in_every_direction(self):
         directions = [d for d in np.ndindex(3, 3, 3) if d != (1, 1, 1)]
         for solver, distances in (('two-bone', (1000.,)), ('fabrik', (12.,))):

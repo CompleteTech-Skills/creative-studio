@@ -329,6 +329,30 @@ class RigWorkflowTests(unittest.TestCase):
                 restore_rig(archive, Path(self.temp.name) / 'too-large')
         self.assertEqual(error.exception.report['code'], 'RIG_ARCHIVE_INVENTORY')
 
+    def test_demo_browser_reverification_uses_fresh_viewer_and_keeps_evidence(self):
+        import verify_rig_demos
+        rig = self.rig
+        retained = rig.root/'review-ui'
+        retained.mkdir()
+        (retained/'character.glb').write_bytes(b'old baked motion')
+        evidence = rig.root/'validation/threejs.json'
+        evidence.parent.mkdir(parents=True, exist_ok=True)
+        evidence.write_text('old evidence')
+        def build(asset, destination):
+            destination.mkdir()
+            (destination/'character.glb').write_bytes(b'fresh baked motion')
+        def compare(asset, destination, *, screenshot):
+            self.assertNotEqual(destination, retained)
+            self.assertEqual((destination/'character.glb').read_bytes(), b'fresh baked motion')
+            self.assertEqual(screenshot.name, 'browser-reverification.png')
+            return {'ok': True, 'max_vertex_error_m': 0.}
+        with patch('rig_viewer.create_review_ui', side_effect=build), patch('rig_browser.verify_browser', side_effect=compare):
+            report = verify_rig_demos.verify_demo_browser(rig)
+        self.assertTrue(report['ok'])
+        self.assertEqual((retained/'character.glb').read_bytes(), b'old baked motion')
+        self.assertEqual(evidence.read_text(), 'old evidence')
+        self.assertEqual(read_json(rig.root/'validation/threejs-reverification.json'), report)
+
     def test_repeated_demo_verification_preserves_retained_archives(self):
         import verify_rig_demos
         root = Path(self.temp.name) / 'demo-verification'

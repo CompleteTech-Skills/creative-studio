@@ -8,9 +8,10 @@ from rig_animation import evaluate_animation
 from rig_demo import author_motions,create_demo
 from rig_facial import apply_expressions,gaze_at,finger_controls,appendage_controls,validate_eyelid_bindings
 from rig_attachments import socket_world,attach_prop,detach_prop,transfer_prop,prop_world,solve_grasp
-from rig_skeleton import neutral_pose,evaluate_fk,mirror_pose
+from rig_skeleton import neutral_pose,evaluate_fk,mirror_pose,rotate_bone
 from rig_skinning import evaluate_deformation
 from rig_math import decompose,axis_angle,compose,qmatrix
+from rig_ik import solve_ik
 from rig_errors import RigError
 from rig_states import rig_capabilities,map_states
 from rig_models import Geometry,Mesh,RigAsset,SkinWeights,validate_geometry
@@ -221,6 +222,27 @@ class RigSpecializationTests(unittest.TestCase):
         self.assertFalse(np.allclose(world['eye.right'],evaluate_fk(r.skeleton)['eye.right']))
         blink=apply_expressions(r,neutral,{'blink':1.});delta=evaluate_deformation(r,blink)['eye-white-right']['positions']-before['eye-white-right']['positions']
         self.assertGreater(np.max(np.abs(delta)),.05)
+    def test_quadruped_sit_uses_the_original_fixed_poles(self):
+        rig,_ = create_demo(Path(self.temp.name)/'sit-quadruped', 'quadruped', animate=False)
+        rig.clips = author_motions(rig, 'quadruped')
+        self.assertEqual(rig.clips['sit']['contacts'], [])
+        world = evaluate_fk(rig.skeleton)
+        pose = neutral_pose(rig.skeleton)
+        pose['bones'][rig.skeleton['root']] = dict(translation=[0., -.32, -.10])
+        pose = rotate_bone(rig.skeleton, pose, 'pelvis', axis_angle([1, 0, 0], -.75))
+        pose = rotate_bone(rig.skeleton, pose, 'spine', axis_angle([1, 0, 0], .18))
+        for chain in rig.manifest['controllers']['ik']:
+            if not chain['id'].startswith('leg.'):continue
+            target = world[chain['bones'][-1]][:3, 3].copy()
+            if '.rear.' in chain['id']:target[2] += .10
+            pose = solve_ik(rig.skeleton, pose, chain, target,
+                            orientation=decompose(world[chain['bones'][-1]])['rotation'],
+                            constraints=rig.manifest['controllers']['constraints']).pose
+        actual = evaluate_fk(rig.skeleton, evaluate_animation(rig, 'sit', 1.)['pose'])
+        expected = evaluate_fk(rig.skeleton, pose)
+        for bone in expected:
+            np.testing.assert_allclose(actual[bone], expected[bone], atol=1e-9, err_msg=bone)
+
     def test_authored_gait_and_its_live_contacts_bend_limbs_alike(self):
         # Without this a knee snaps to another bend wherever a foot plants or lifts.
         r=deepcopy(self.creature);r.clips=author_motions(r,'winged-creature')

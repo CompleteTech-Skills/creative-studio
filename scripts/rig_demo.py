@@ -155,9 +155,9 @@ def author_motions(rig,archetype,*,fps=12):
         clip=clip_from_poses(rig,name,times,poses,fps=fps,loop=loop,contacts=contacts,events=events)
         clips[name]=clip;return clip
     def rotate(pose,name,axis,value):return rotate_bone(skeleton,pose,name,axis_angle(axis,value))
-    def foot_target(pose,chain,target):
-        # The same pole as a live contact, so a limb keeps its bend where it plants.
-        return solve_ik(skeleton,pose,chain,target,pole=carried_pole(skeleton,pose,chain),
+    def foot_target(pose,chain,target,*,live_contact=False):
+        # Match the live contact pole when authoring a planted limb.
+        return solve_ik(skeleton,pose,chain,target,pole=carried_pole(skeleton,pose,chain) if live_contact else chain['pole'],
                         orientation=decompose(world[chain['bones'][-1]])['rotation'],constraints=constraints).pose
     authored('neutral',lambda t:neutral_pose(skeleton),loop=True)
     if archetype=='robotic':
@@ -201,7 +201,7 @@ def author_motions(rig,archetype,*,fps=12):
                 else:
                     u=(phase-stance)/(1-stance);smooth=u*u*(3-2*u)
                     target=rest+[0,lift*math.sin(math.pi*u),plant+speed_*cycle*smooth]
-                p=foot_target(p,c,target)
+                p=foot_target(p,c,target,live_contact=True)
             if archetype=='humanoid':
                 for side,sign in [('left',1),('right',-1)]:p=rotate(p,'upper-arm.'+side,[1,0,0],sign*.22*math.sin(2*math.pi*t/cycle))
             else:p=appendage_controls(rig,p,time=t,tail_wag=.25)
@@ -225,7 +225,7 @@ def author_motions(rig,archetype,*,fps=12):
         def crouch(t):
             u=math.sin(math.pi*t/duration)**2;p=neutral_pose(skeleton);p['bones'][root]=dict(translation=[0.,-.30*u,0.])
             p=rotate(p,'spine',[1,0,0],.25*u)
-            for c in leg_chains:p=foot_target(p,c,world[c['bones'][-1]][:3,3])
+            for c in leg_chains:p=foot_target(p,c,world[c['bones'][-1]][:3,3],live_contact=True)
             return p
         contacts=[dict(schema_version=1,id=c['id']+'-plant',chain=c['id'],start=0.,end=duration,
                        target=world[c['bones'][-1]][:3,3].tolist(),orientation=decompose(world[c['bones'][-1]])['rotation'],kind='foot') for c in leg_chains]
