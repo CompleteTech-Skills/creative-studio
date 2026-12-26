@@ -48,21 +48,17 @@ class JpegWorkTests(unittest.TestCase):
         segment = b'\xff\xe1' + (len(xmp) + 2).to_bytes(2, 'big') + xmp
         self.assertEqual(image_dimensions(b'\xff\xd8' + icc * 255 + segment * 10 + b'\xff' * 20_000_000 + FRAME[1:]), (16, 16))
 
-    def test_bundle_aggregate_boundary(self):
-        for total in (5, 6, 7):
-            with self.subTest(total=total), tempfile.TemporaryDirectory() as folder:
-                path = Path(folder) / 'geometry.zip'
-                images = [jpeg(1), jpeg(total - 3)]
-                with zipfile.ZipFile(path, 'w') as archive:
-                    archive.writestr('metadata.json', json.dumps({'images': [{'data': 'img0'}, {'data': 'img1'}]}))
-                    for i, data in enumerate(images):
-                        out = io.BytesIO()
-                        np.save(out, np.frombuffer(data, dtype='u1'))
-                        archive.writestr('img%d.npy' % i, out.getvalue())
-                with patch('rig_load_limits.JPEG_LOAD_SEGMENTS', 6):
-                    if total <= 6:
-                        scan_bundle(path, DEFAULT_LIMITS, LoadBudget(DEFAULT_LIMITS))
-                    else:
-                        with self.assertRaises(RigError) as error:
-                            scan_bundle(path, DEFAULT_LIMITS, LoadBudget(DEFAULT_LIMITS))
-                        self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_JPEG_SEGMENTS')
+    def test_bundle_shared_image_scanned_once_but_charged_per_reference(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'geometry.zip'
+            data = jpeg(100)
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('metadata.json', json.dumps({'images': [{'data': 'img0'}] * 3}))
+                out = io.BytesIO()
+                np.save(out, np.frombuffer(data, dtype='u1'))
+                archive.writestr('img0.npy', out.getvalue())
+            budget = LoadBudget(DEFAULT_LIMITS)
+            with patch('rig_load_limits.image_dimensions', wraps=image_dimensions) as probe:
+                scan_bundle(path, DEFAULT_LIMITS, budget)
+            self.assertEqual(probe.call_count, 1)
+            self.assertEqual(budget.texture_rgba_bytes, 3 * 16 * 16 * 4)

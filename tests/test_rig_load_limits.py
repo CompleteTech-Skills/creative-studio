@@ -286,6 +286,22 @@ class NativeLoadLimitTests(unittest.TestCase):
         self.assertIs(reopened.geometry.images[0].data, reopened.geometry.images[1].data)
         self.assertEqual(reopened.geometry.images[0].data, stream.getvalue())
 
+    def test_saved_marker_heavy_jpegs_reopen(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (32, 32), 'red').save(stream, format='JPEG')
+        original = stream.getvalue()
+        comment = b'\xff\xfe\x00\x02'
+        for counts in ([100] * 200, [4100]):
+            with self.subTest(images=len(counts)):
+                images = [original[:2] + comment * count + original[2:] for count in counts]
+                rig.geometry.images = [TextureImage(str(i), 'image/jpeg', data)
+                                       for i, data in enumerate(images)]
+                rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+                (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+                reopened = load_rig(self.root)
+                self.assertEqual([image.data for image in reopened.geometry.images], images)
+
     def test_mismatched_locked_header_rejects_before_array_and_list_allocation(self):
         rig = load_rig(self.root)
         name = next(iter(rig.weights))

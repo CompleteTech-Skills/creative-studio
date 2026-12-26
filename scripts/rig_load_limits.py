@@ -31,11 +31,14 @@ _JPEG_FILL = re.compile(b'\xff+')
 
 
 class JpegWork:
-    def __init__(self):
+    def __init__(self, *, native_compatibility=False):
         self.segments = 0
+        self.native_compatibility = native_compatibility
 
     def charge(self, image_segments):
         self.segments += 1
+        if self.native_compatibility:
+            return
         require(image_segments <= JPEG_IMAGE_SEGMENTS and self.segments <= JPEG_LOAD_SEGMENTS,
                 'RIG_LIMIT_JPEG_SEGMENTS', 'JPEG header segment limit exceeded.',
                 asset='jpeg_header_segments',
@@ -319,17 +322,23 @@ def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None
                             'NumPy header and ZIP member byte count disagree.', asset=info.filename)
                     headers[info.filename[:-4]] = (shape, dtype, stream.tell(), fortran)
                     budget.array_bytes += array_bytes
+            # Each distinct NPY member is scanned once. Its finite length and the
+            # expanded archive budget bound compatibility scans for older rigs.
+            dimensions = {}
+            native_jpeg_work = JpegWork(native_compatibility=True)
             for image in metadata.get('images', []):
                 require(isinstance(image, dict) and image.get('data') in headers, 'RIG_BINARY',
                         'Image refers to missing native data.')
                 name = image['data']
                 shape, dtype, offset, _ = headers[name]
                 require(len(shape) == 1 and dtype == np.dtype('u1'), 'RIG_BINARY', 'Native image must be a byte vector.')
-                with archive.open(name + '.npy') as stream:
-                    stream.read(offset)
-                    payload = stream.read(shape[0] + 1)
-                require(len(payload) == shape[0], 'RIG_BINARY', 'Native image byte count changed.')
-                width, height = image_dimensions(payload, budget.jpeg_work)
+                if name not in dimensions:
+                    with archive.open(name + '.npy') as stream:
+                        stream.read(offset)
+                        payload = stream.read(shape[0] + 1)
+                    require(len(payload) == shape[0], 'RIG_BINARY', 'Native image byte count changed.')
+                    dimensions[name] = image_dimensions(payload, native_jpeg_work)
+                width, height = dimensions[name]
                 pixels = width * height * 4
                 budget.texture_rgba_bytes += pixels
                 budget.add(pixels * 4, name + ': decoded texture working set')

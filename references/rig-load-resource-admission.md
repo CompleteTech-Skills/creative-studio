@@ -55,13 +55,14 @@ reserve, encoded bundle snapshots, ZIP directory/entry overhead, four times expa
 bundle bytes, 64 times retained JSON bytes, and four times decoded RGBA texture
 bytes. PNG IHDR and JPEG SOF dimension-only probes follow the [PNG specification](https://www.w3.org/TR/png/#11IHDR) and [ITU-T T.81 frame header](https://www.w3.org/Graphics/JPEG/itu-t81.pdf). They do not instantiate image decoders or decompress ancillary text, and do not certify raster integrity. Repeated image records share one immutable encoded byte copy per native data key; locked-index header length must match its descriptor before any array/list allocation.
 
-JPEG dimension probes admit at most 4,096 markers per image and 16,384 per
-aggregate admission pass, including frame markers. The native loader applies the
-aggregate independently to preflight and live loading; asset-library and
-continuity image preflight also share a counter across their images. Excess is
-reported as `RIG_LIMIT_JPEG_SEGMENTS` with the relevant count and limit. These
-fixed limits can reject unusually marker-heavy valid JPEGs; large metadata
-segments are skipped by length rather than counted by byte.
+Asset-library and continuity image preflight admit at most 4,096 JPEG markers
+per image and 16,384 per pass, including frame markers. Excess is reported as
+`RIG_LIMIT_JPEG_SEGMENTS` with the relevant count and limit; these limits can
+reject unusually marker-heavy valid JPEGs. Native bundle preflight and loading
+instead preserve compatibility with saved rigs: each distinct image member is
+scanned once per bundle pass, with work bounded by the existing expanded archive
+and memory limits. Each image reference still incurs its decoded texture charge.
+All probes skip large metadata segments by length and skip fill runs efficiently.
 
 All geometry, attributes, morphs, skins, clips and retained review JSON share
 one budget; per-file admission cannot waive the aggregate. Header-derived RGBA capacity counts even when the encoded PNG is tiny. JSON and NPY input sizes are
