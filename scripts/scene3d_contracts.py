@@ -336,13 +336,16 @@ def _unicode_scalars(value):
             _unicode_scalars(child)
 
 
+def _require_stable_scale(scale):
+    require(min(scale) / max(scale) >= 1e-8, 'Transform scale is numerically unstable.')
+
+
 def _transforms(value, kind):
     for name, transform in _typed_values(value, ref(kind)):
         if name == 'transform':
             q = transform['rotation']
             require(abs(sum(x*x for x in q) - 1) <= 1e-6, 'Quaternion must already be normalized.')
-            require(min(transform['scale']) / max(transform['scale']) >= 1e-8,
-                    'Transform scale is numerically unstable.')
+            _require_stable_scale(transform['scale'])
         elif name == 'bounds':
             require(all(a <= b for a, b in zip(transform['minimum'], transform['maximum'])), 'Inverted bounds.')
 

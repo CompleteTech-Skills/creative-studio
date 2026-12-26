@@ -6,15 +6,15 @@ are in. Use ``evaluate_scene`` to play the result.
 """
 from __future__ import annotations
 
-from functools import lru_cache
 from itertools import pairwise
+import math
 
 import numpy as np
 
 from animation3d_contracts import KINDS, validate_contract
 from rig_errors import RigError
-from rig_math import compose, decompose, qinverse, qmul, quaternion, slerp
-from scene3d_contracts import _timing, validate_document, validator
+from rig_math import compose, matrix_quaternion, qinverse, qmatrix, qmul, quaternion
+from scene3d_contracts import _require_stable_scale, _timing, validate_document, validator
 from scene3d_evaluate import _sample
 from scene3d_graph import SceneGraph, _inverse
 from scene3d_math import local_matrix
@@ -22,6 +22,9 @@ from scene3d_math import local_matrix
 MAX_KEYS = 10000
 MAX_TRACKS = 4096
 TOLERANCE = 1e-6
+SHEAR_TOLERANCE = 1e-6
+SHEAR_SUBDIVISIONS = 12
+AXIS_PAIRS = np.triu_indices(3, k=1)
 PROPERTIES = dict(translation='translation', rotation='rotation', scale='scale', visibility='visible')
 MODES = {'step': 'step', 'linear': 'linear', 'quaternion-slerp': 'slerp'}
 DEFAULT_MODES = dict(translation='linear', rotation='quaternion-slerp', scale='linear', visibility='step')
@@ -30,6 +33,80 @@ DEFAULT_MODES = dict(translation='linear', rotation='quaternion-slerp', scale='l
 def _require(condition, code, message, asset=None):
     if not condition:
         raise RigError(code, message, stage='scene3d-track-conversion', asset=asset)
+
+
+def _require_shear_free(condition):
+    _require(condition, 'SCENE3D_UNREPRESENTABLE',
+             'The parent and node rotation cannot be shown to compose without unsupported shear.')
+
+
+def _axis_lengths(axes):
+    """Return the actual stretch along each rotated axis and check its shear."""
+    lengths = np.hypot.reduce(axes, axis=0)
+    _require(np.isfinite(lengths).all() and np.all(lengths > 0), 'SCENE3D_UNREPRESENTABLE',
+             'The transformed node axes must have finite, nonzero lengths.')
+    unit_axes = axes / lengths
+    _require_shear_free(np.all(np.abs((unit_axes.T @ unit_axes)[AXIS_PAIRS]) <= SHEAR_TOLERANCE))
+    return lengths
+
+
+def _check_rotation_arc(parent, first, last):
+    """Bound normalized column dots along the shot's shortest rotation arc."""
+    first, last = quaternion(first), quaternion(last)
+    if np.dot(first, last) < 0:
+        last = -last
+    relative = qmul(qinverse(first), last)
+    half_angle_sine = math.hypot(*relative[:3])
+    if half_angle_sine == 0:
+        return
+    x, y, z = axis = relative[:3] / half_angle_sine
+    angle = 2 * math.atan2(half_angle_sine, abs(relative[3]))
+    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    axial = np.outer(axis, axis)
+    start = parent @ qmatrix(first)
+    along = start @ axial
+    across = start @ (np.eye(3) - axial)
+    tangent = start @ skew
+
+    # Each Gram entry has harmonics of order 1 and 2. Their amplitudes
+    # bound its second derivative with respect to the turn angle.
+    cosine = along.T @ across
+    sine = along.T @ tangent
+    double_sine = across.T @ tangent
+    curvature = (np.hypot(cosine + cosine.T, sine + sine.T)
+                 + 2 * np.hypot(across.T @ across - tangent.T @ tangent, double_sine + double_sine.T))
+    i, j = AXIS_PAIRS
+    limit = SHEAR_TOLERANCE - 16 * np.finfo(float).eps
+
+    def gram(theta):
+        axes = along + math.cos(theta) * across + math.sin(theta) * tangent
+        matrix = axes.T @ axes
+        _require_shear_free(certified(matrix, 0))
+        return matrix
+
+    def certified(gram_matrix, error):
+        lower = (gram_matrix - error).diagonal()
+        if np.any(lower <= 0):
+            return False
+        lengths = np.sqrt(lower)
+        return np.all((np.abs(gram_matrix) + error)[i, j] <= limit * lengths[i] * lengths[j])
+
+    def check(lo, hi, left, right, remaining):
+        # An entry differs from its endpoint chord by at most M*(hi-lo)^2/8.
+        # The geometric mean of the two lower diagonal bounds is concave,
+        # so proving the inequality at both chord endpoints covers the interval.
+        error = curvature * ((hi - lo)**2 / 8)
+        if certified(left, error) and certified(right, error):
+            return
+        _require_shear_free(remaining > 0)
+        mid = (lo + hi) / 2
+        middle = gram(mid)
+        check(lo, mid, left, middle, remaining-1)
+        check(mid, hi, middle, right, remaining-1)
+
+    # The near-parallel interpolation in rig_math travels the same arc
+    # with a different time parameter, so this bound covers it too.
+    check(0, angle, gram(0), gram(angle), SHEAR_SUBDIVISIONS)
 
 
 def _shot_shape(track):
@@ -92,52 +169,52 @@ class _Channels:
     def __init__(self, node, tracks, spaces, parent):
         self.authored = node['transform']
         self.tracks, self.spaces, self.parent = tracks, spaces, parent
+        self.output = {}
         self.pivot = np.asarray(self.authored.get('pivot', [0, 0, 0]), dtype=float)
         self.exact = {name: {key['frame']: key['value'] for key in track['keys']} for name, track in tracks.items()}
         self.inverse = _inverse(parent) if self._world('translation') else None
         if self._world('rotation') or self._world('scale'):
-            placed = self._representable(parent)
-            self.turn, self.stretch = qinverse(placed['rotation']), np.asarray(placed['scale'])
-            self.even = np.ptp(self.stretch) <= 1e-9*self.stretch.max()
-        self.rotation, self.scale = lru_cache(None)(self._rotation), lru_cache(None)(self._scale)
+            self.linear = parent[:3, :3]
+            peak = np.max(np.abs(self.linear))
+            _require(peak > 0, 'SCENE3D_UNREPRESENTABLE', 'The parent transform is singular.')
+            self.normalized_parent = self.linear / peak
+            try:
+                left, stretch, right = np.linalg.svd(self.normalized_parent)
+            except np.linalg.LinAlgError as exc:
+                raise RigError('SCENE3D_UNREPRESENTABLE', 'The parent transform could not be factored.',
+                               stage='scene3d-track-conversion') from exc
+            # The polar rotation remains usable even when the parent's own
+            # columns are sheared. Representability depends on the node's axes.
+            self.parent_turn = left @ right
+            _require(stretch[-1] > 0 and np.linalg.det(self.parent_turn) > 0,
+                     'SCENE3D_UNREPRESENTABLE', 'The parent transform is singular or reflected.')
+            self.turn = qinverse(matrix_quaternion(self.parent_turn))
+            self.even = np.ptp(stretch) <= 8 * np.finfo(float).eps * stretch[0]
 
     def _world(self, name):
         return self.spaces.get(name) == 'world'
-
-    @staticmethod
-    def _representable(matrix):
-        try:
-            return decompose(matrix)
-        except RigError as exc:
-            raise RigError('SCENE3D_UNREPRESENTABLE',
-                           'The parent is scaled to almost nothing, or unevenly at an angle to this node, which needs shear.',
-                           stage='scene3d-track-conversion',
-                           correction='Scale the parent evenly, or move the node under another parent.') from exc
 
     def _source(self, name, frame):
         value = self.exact[name].get(frame)
         return np.asarray(_sample(self.tracks[name], frame) if value is None else value, dtype=float)
 
-    def _parent_scale(self, rotation):
-        """Scale the parent adds along the node's own axes; refuses shear."""
-        if self.even:
-            return self.stretch
-        return np.asarray(self._representable(compose(scale=self.stretch) @ compose(rotation=rotation))['scale'])
+    def _played(self, name, frame):
+        if name in self.output:
+            return _sample(self.output[name], frame)
+        return self.authored[name]
 
-    def _rotation(self, frame):
-        if 'rotation' not in self.tracks:
-            return quaternion(self.authored['rotation'])
+    def rotation(self, frame):
         value = quaternion(self._source('rotation', frame))
         if self._world('rotation'):
             value = quaternion(qmul(self.turn, value))
-            self._parent_scale(value)
         return value
 
-    def _scale(self, frame):
-        if 'scale' not in self.tracks:
-            return np.asarray(self.authored['scale'], dtype=float)
+    def scale(self, frame):
         value = self._source('scale', frame)
-        return value / self._parent_scale(self.rotation(frame)) if self._world('scale') else value
+        if self._world('scale'):
+            axes = qmatrix(quaternion(self._played('rotation', frame)))
+            value = value / _axis_lengths(self.linear @ axes)
+        return value
 
     def translation(self, frame):
         value = self._source('translation', frame)
@@ -146,7 +223,7 @@ class _Channels:
         wanted = value
         if self.inverse is not None:
             value = (self.inverse @ np.r_[value, 1])[:3]
-        rotation, scale = self.rotation(frame), self.scale(frame)
+        rotation, scale = self._played('rotation', frame), self._played('scale', frame)
         value = value - self.pivot + (compose(rotation=rotation, scale=scale)[:3, :3] @ self.pivot)
         placed = local_matrix(dict(translation=value, rotation=rotation, scale=scale, pivot=self.pivot))
         if self.inverse is not None:
@@ -174,7 +251,7 @@ class _Channels:
         if held and self.tracks[name]['interpolation'] == 'step':
             return
         if name == 'scale' and not held:
-            # A shear-free continuous turn keeps the same parent stretch along each axis.
+            # With exact orthogonality, a continuous turn keeps the same stretch along each axis.
             return
         for a, b in pairwise(source['keys']):
             start, end = a['frame'], b['frame']
@@ -203,8 +280,8 @@ class _Channels:
                     # Source sampling fixes the direction before rounding can flip a half turn.
                     frames.add((start+end)//2)
         for other in self._depends(name):
-            if other in self.tracks:
-                frames.update(self.frames(other))
+            if other in self.output:
+                frames.update(key['frame'] for key in self.output[other]['keys'])
                 self._check_key_limit(name, len(frames))
                 self._add_dependency_frames(name, frames, other)
         self._check_key_limit(name, len(frames))
@@ -216,12 +293,39 @@ class _Channels:
         values = [getattr(self, name)(frame) for frame in frames]
         if (name == 'rotation' and (self._world(name) or self._world('scale'))
                 and source['interpolation'] == 'slerp' and not self.even):
-            # The midpoint can be shear-free in a half turn. For a quarter turn,
-            # it can expose shear beyond the tolerance when the first quarter does not.
             for a, b in pairwise(values):
-                self._parent_scale(slerp(a, b, .25))
-                self._parent_scale(slerp(a, b, .5))
+                _check_rotation_arc(self.normalized_parent, a, b)
         return dict(source, keys=[dict(frame=frame, value=value.tolist()) for frame, value in zip(frames, values)])
+
+    def _check_world_linear(self):
+        if not (self._world('rotation') or self._world('scale')):
+            return
+        frames = {key['frame'] for track in self.output.values() for key in track['keys']}
+        for frame in sorted(frames):
+            turn = self._played('rotation', frame)
+            local_scale = np.asarray(self._played('scale', frame))
+            local_axes = qmatrix(quaternion(turn))
+            axes = self.linear @ local_axes
+            stretch = _axis_lengths(axes)
+            if self._world('rotation'):
+                wanted_axes = qmatrix(self._source('rotation', frame))
+            else:
+                source_turn = self._source('rotation', frame) if 'rotation' in self.tracks else self.authored['rotation']
+                wanted_axes = self.parent_turn @ qmatrix(source_turn)
+            wanted_scale = self._source('scale', frame) if self._world('scale') else stretch * local_scale
+            placed = self.linear @ (local_axes * local_scale)
+            _require(np.isfinite(placed).all()
+                     and np.allclose(placed, wanted_axes * wanted_scale, atol=TOLERANCE, rtol=0),
+                     'SCENE3D_TRACK_PRECISION',
+                     f'World rotation and scale cannot be matched within 1e-6 at frame {frame}.')
+
+    def convert(self):
+        # Each dependent channel uses the converted tracks the shot will sample.
+        for name in ('rotation', 'scale', 'translation'):
+            if name in self.tracks:
+                self.output[name] = self.track(name)
+        self._check_world_linear()
+        return self.output
 
 
 def convert_node_tracks(tracks, scene, *, shot=None):
@@ -260,6 +364,7 @@ def convert_node_tracks(tracks, scene, *, shot=None):
         converted.append(result)
 
     graph = SceneGraph(scene)
+    graph._require_expanded()
     scene = graph.document()
     nodes = {node['id']: node for node in scene['nodes']}
     for identifier in channels:
@@ -270,7 +375,10 @@ def convert_node_tracks(tracks, scene, *, shot=None):
                  'SCENE3D_TRACK_TARGET', 'The shot belongs to another scene.')
 
     movers, animated = _movers(nodes, shot, converted)
+    overridden_camera = shot['camera'] if shot is not None and 'transform' in shot['camera_overrides'] else None
     for identifier, used in spaces.items():
+        _require(identifier != overridden_camera, 'SCENE3D_DRIVEN',
+                 'The shot camera override replaces the transform of node '+identifier+'.')
         if any(space != 'local' for space in used.values()):
             _require(identifier not in movers, 'SCENE3D_DRIVEN',
                      'Node '+identifier+' '+movers.get(identifier, '')+', so these tracks alone cannot set its pose.')
@@ -285,7 +393,7 @@ def convert_node_tracks(tracks, scene, *, shot=None):
             parent = np.asarray(graph.evaluate_base(nodes[identifier]['parent'])['world_matrix'])
         own = {name: track for name, track in channels[identifier].items() if name != 'visible'}
         values = _Channels(nodes[identifier], own, used, parent)
-        channels[identifier].update({name: values.track(name) for name in own})
+        channels[identifier].update(values.convert())
 
     result = [channels[track['target']][track['property']] for track in converted]
     for track in result:
@@ -297,4 +405,10 @@ def convert_node_tracks(tracks, scene, *, shot=None):
         _timing(dict(fps=dict(numerator=24, denominator=1), duration_frames=1_000_000, tracks=result, bindings=[]))
     else:
         validate_document(dict(shot, tracks=shot['tracks']+result), 'shot')
+    for track in result:
+        if track['property'] == 'scale':
+            # Playback applies these to a scene node. Positive linear blends
+            # preserve the same component ratio bound as their endpoints.
+            for key in track['keys']:
+                _require_stable_scale(key['value'])
     return result

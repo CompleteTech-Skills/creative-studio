@@ -654,6 +654,10 @@ class SceneGraph:
         require(candidate['nodes'], 'A scene cannot be empty; create another root before deletion.')
         return self._commit(candidate, expected_revision=expected_revision)
 
+    def _require_expanded(self):
+        require(not any('prefab' in node for node in self._scene['nodes']),
+                'Expand prefab instances through PrefabLibrary before graph evaluation.', 'SCENE3D_PREFAB')
+
     def evaluate_base(self, identifier=None):
         """Evaluate exact authored matrices, supported constraints and visibility.
 
@@ -662,12 +666,11 @@ class SceneGraph:
         """
         nodes = self._nodes()
         require(identifier is None or isinstance(identifier,str) and identifier in nodes, 'Unknown evaluation node.')
+        self._require_expanded()
         children = {i: [] for i in nodes}
         for n in nodes.values():
             if n['parent'] is not None:
                 children[n['parent']].append(n['id'])
-        require(not any('prefab' in n for n in nodes.values()),
-                'Expand prefab instances through PrefabLibrary before graph evaluation.', 'SCENE3D_PREFAB')
         groups = ({c['id']: c for c in self._scene['collections']}, {c['id']: c for c in self._scene['layers']})
         def evaluate(current):
             if current in self._cache:

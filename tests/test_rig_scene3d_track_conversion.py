@@ -185,6 +185,56 @@ class TrackConversionTests(unittest.TestCase):
                     self.refused('SCENE3D_UNREPRESENTABLE', [scale, rotation])
                     convert_node_tracks([dict(scale, coordinate_space='local'), rotation], self.scene)
 
+    def test_world_scale_bounds_shear_across_the_entire_rotation_segment(self):
+        z = [0, 0, 1]
+        self.nodes['root']['transform']['rotation'] = [0, 0, 0, 1]
+        self.nodes['rig']['transform'].update(rotation=[0, 0, 0, 1], scale=[1, 1+1.1e-6, 1])
+        scale = track('scale', {0: [1, 1, 1]})
+        start = axis_angle(z, -math.pi/8)
+        for space in ('local', 'parent', 'world'):
+            with self.subTest(space=space):
+                # The endpoints, first quarter and midpoint all pass. The last quarter exceeds the limit.
+                end = axis_angle(z, 3*math.pi/8)
+                for duration in (1, 4):
+                    rotation = track('rotation', {0: start, duration: end}, space=space)
+                    self.refused('SCENE3D_UNREPRESENTABLE', [scale, rotation])
+                # The same parent admits a shorter arc that stays below the limit.
+                end = axis_angle(z, math.pi/8)
+                self.play([scale, track('rotation', {0: start, 4: end}, space=space)])
+                for frame in range(5):
+                    expected = qmatrix(slerp(start, end, frame/4))
+                    np.testing.assert_allclose(self.world(frame)[:3, :3], expected, atol=1e-6, rtol=0)
+
+    def test_world_linear_precision_uses_the_actual_parent(self):
+        self.nodes['root']['transform']['rotation'] = [0, 0, 0, 1]
+        self.nodes['rig']['transform'].update(rotation=[0, 0, 0, 1], scale=[1, 1+5e-10, 1])
+        turn = axis_angle([0, 0, 1], math.pi/4).tolist()
+        large_scale = [100_000]*3
+        self.mesh['transform']['scale'] = large_scale
+        world_scale = track('scale', {0: large_scale})
+        for tracks in ([track('rotation', {0: turn})],
+                       [world_scale, track('rotation', {0: turn})],
+                       [world_scale, track('rotation', {0: turn}, space='local')]):
+            with self.subTest(tracks=tracks):
+                self.refused('SCENE3D_TRACK_PRECISION', tracks)
+        # The turn's endpoints work. The translation key makes the intermediate pose a source key too.
+        rotation = track('rotation', {0: [0, 0, 0, 1], 4: axis_angle([0, 0, 1], math.pi/2)})
+        self.refused('SCENE3D_TRACK_PRECISION', [world_scale, rotation, track('translation', {2: [0, 0, 0]})])
+        self.play([track('scale', {0: [1, 1, 1]}), track('rotation', {0: turn})])
+        np.testing.assert_allclose(self.world(0)[:3, :3], qmatrix(turn), atol=1e-6, rtol=0)
+
+    def test_pivot_correction_uses_the_scale_the_shot_plays(self):
+        self.nodes['root']['transform']['rotation'] = [0, 0, 0, 1]
+        self.nodes['rig']['transform'].update(rotation=[0, 0, 0, 1], scale=[1, 1+8e-7, 1])
+        self.mesh['transform']['pivot'] = [0, 1000, 0]
+        place = [1, 2, 3]
+        turn = axis_angle([0, 0, 1], math.pi/2)
+        self.play([track('translation', {0: place}), track('scale', {0: [1, 1, 1]}),
+                   track('rotation', {0: [0, 0, 0, 1], 4: turn})])
+        for frame in range(5):
+            expected = slerp([0, 0, 0, 1], turn, frame/4)
+            self.assert_pose(frame, place, expected, [1, 1, 1])
+
     def test_world_scale_holds_its_conversion_until_a_held_turn_jumps(self):
         self.nodes['rig']['transform']['scale'] = [2, 5, 2]
         self.mesh['transform']['pivot'] = [0, 0, 0]
@@ -220,10 +270,23 @@ class TrackConversionTests(unittest.TestCase):
 
     def test_sheared_parent_still_takes_positions(self):
         self.nodes['root']['transform']['scale'] = [1, 4, 1]
-        self.refused('SCENE3D_UNREPRESENTABLE', [track('rotation', {0: [0, 0, 0, 1]})])
+        # A turn away from the stretch axis cannot represent this world orientation.
+        self.refused('SCENE3D_UNREPRESENTABLE', [track('rotation', {0: axis_angle([1, 0, 0], .35)})])
         self.play([track('translation', {0: [1, 2, 3], 23: [-7, 0, 9]})])
         np.testing.assert_allclose(self.world(0)[:3, 3], [1, 2, 3], atol=1e-6)
         np.testing.assert_allclose(self.world(23)[:3, 3], [-7, 0, 9], atol=1e-6)
+
+    def test_world_scale_when_the_node_rotation_cancels_parent_shear(self):
+        z = [0, 0, 1]
+        self.nodes['root']['transform'].update(rotation=[0, 0, 0, 1], scale=[2, 1, 1])
+        self.nodes['rig']['transform'].update(rotation=axis_angle(z, math.pi/4).tolist(), scale=[1, 1, 1])
+        self.mesh['transform']['rotation'] = axis_angle(z, -math.pi/4).tolist()
+        scale = track('scale', {0: [1, 1, 1]})
+        for tracks in ([scale], [scale, track('rotation', {0: [0, 0, 0, 1]})]):
+            with self.subTest(tracks=tracks):
+                result = self.play(tracks)
+                np.testing.assert_allclose(result['mesh', 'scale']['keys'][0]['value'], [.5, 1, 1], atol=1e-12)
+                np.testing.assert_allclose(self.world(0)[:3, :3], np.eye(3), atol=1e-6, rtol=0)
 
     def test_untracked_channels_keep_the_authored_value(self):
         before = self.world(0)
@@ -361,14 +424,33 @@ class TrackConversionTests(unittest.TestCase):
             with self.subTest(name):
                 self.refused('SCENE3D_DRIVEN', tracks, shot=dict(self.shot, **change))
                 convert_node_tracks(tracks, self.scene)
-        camera = [track('translation', {0: [0, 0, 0]}, node_id='camera')]
         placed = dict(self.shot, camera_overrides=dict(transform=self.nodes['camera']['transform']))
-        self.refused('SCENE3D_DRIVEN', camera, shot=placed)
-        convert_node_tracks(camera, self.scene, shot=self.shot)
+        for prop, value in (('translation', [0, 0, 0]), ('rotation', [0, 0, 0, 1]), ('scale', [1, 1, 1])):
+            for space in ('local', 'parent', 'world'):
+                with self.subTest(prop=prop, space=space):
+                    camera = [track(prop, {0: value}, node_id='camera', space=space)]
+                    self.refused('SCENE3D_DRIVEN', camera, shot=placed)
+                    convert_node_tracks(camera, self.scene, shot=self.shot)
+        visible = [track('visibility', {0: False}, node_id='camera', space=None)]
+        self.play(visible, shot=placed)
+        self.shot['camera_overrides'] = placed['camera_overrides']
+        state = evaluate_scene(self.bundle, 'example-scene', 'example-shot', 0)['nodes']['camera']
+        self.assertFalse(state['visible'])
         local = [track('translation', {0: [0, 0, 0]}, space='local')]
         self.refused('SCENE3D_CONTRACT', local, shot=dict(self.shot, tracks=[same]))
         self.refused('SCENE3D_CONTRACT', [track('translation', {25: [0, 0, 0]})], shot=self.shot)
         self.refused('SCENE3D_TRACK_TARGET', tracks, shot=dict(self.shot, scene=dict(self.shot['scene'], id='other')))
+
+    def test_unrelated_unexpanded_prefab_is_refused_for_every_channel(self):
+        instance = node('instance', 'prefab_instance', parent='root')
+        instance['prefab'] = self.bundle['project']['prefabs'][0]
+        self.scene['nodes'].append(instance)
+        self.scene['dependencies'].append(instance['prefab'])
+        validate_document(self.scene, 'scene')
+        for prop, value, space in (('visibility', True, None), ('translation', [0, 0, 0], 'local'),
+                                   ('translation', [0, 0, 0], 'parent'), ('translation', [0, 0, 0], 'world')):
+            with self.subTest(prop=prop, space=space):
+                self.refused('SCENE3D_PREFAB', [track(prop, {0: value}, space=space)])
 
     def test_key_limits(self):
         def many(prop, value, start, step=1, count=10000):
@@ -435,6 +517,23 @@ class TrackConversionTests(unittest.TestCase):
         self.nodes['root']['transform']['scale'] = [1e6]*3
         self.nodes['rig']['transform'].update(scale=[1, 1, 1], translation=[1e6]*3)
         self.refused('SCENE3D_TRACK_PRECISION', [track('translation', {0: [1/3, 1/3, 1/3]})])
+
+    def test_scale_keys_must_be_well_conditioned_for_playback(self):
+        unstable = [1e-5, 1, 1e6]
+        self.shot['tracks'] = [dict(target='mesh', property='scale', interpolation='linear',
+                                    keys=[dict(frame=0, value=unstable)])]
+        validate_document(self.shot, 'shot')
+        with self.assertRaisesRegex(RigError, 'Transform scale is numerically unstable'):
+            self.world(0)
+        self.shot['tracks'] = []
+        for space in ('local', 'parent', 'world'):
+            for kwargs in ({}, {'shot': self.shot}):
+                with self.subTest(space=space, shot=bool(kwargs)):
+                    self.refused('SCENE3D_CONTRACT', [track('scale', {0: unstable}, space=space)], **kwargs)
+        limit = [.01, 1, 1e6]
+        self.play([track('scale', {0: limit}, space='local')])
+        expected = self.world(0, 'rig')[:3, :3] @ np.diag(limit)
+        np.testing.assert_allclose(self.world(0)[:3, :3], expected, atol=1e-6, rtol=0)
 
 
 if __name__ == '__main__':

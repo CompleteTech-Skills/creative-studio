@@ -70,11 +70,13 @@ Every translation, rotation and scale track must set `coordinate_space`:
 
 A channel without a track keeps the node's authored value, so a rotation track alone turns the node about its pivot. `visibility` becomes `visible`. A track without keys becomes one key with its default value.
 
-**Playback matches at whole frames.** When one channel depends on another, the converter combines their key frames and adds keys where the conversion changes:
+The converter adds keys to preserve pivot and scale corrections at whole frames. When one channel depends on another, the converter combines their key frames and adds keys where the conversion changes:
 
 - A parent- or world-space translation gets a key on every whole frame while an interpolated turn or scale change needs a pivot correction. This includes positions specified by one key or a default value.
 - When a held turn or scale jumps, a linear translation that needs a pivot correction also gets a key on the preceding frame. A linear world-scale track under an unevenly scaled parent gets the same treatment for a held turn, even with no pivot.
 - For a SLERP segment at or near a half turn, the converter samples a middle rotation key when the endpoints leave room for one. With adjacent keys, both whole-frame poses match and the direction between frames can vary.
+
+The converter checks world rotation and scale against the requested matrix at source and added transform keys, with an absolute tolerance of 1e-6 per matrix entry. It checks for shear throughout interpolated turns using the actual parent transform composed with the node's rotation. A sheared parent can still work if the node's rotation cancels the shear. Interpolated rotation and scale between keys can lose precision when the parent stretch produces small residual shear within tolerance.
 
 Between whole frames, the shot interpolates the converted channels independently. A pivot offset of 1 m and a 90-degree turn over 24 frames can put a linear position about 0.5 mm off its source arc at a subframe. A step position can differ by up to about 65 mm just before the next frame in the same turn. A held turn can make a dependent linear position or scale start changing during the frame before the jump.
 
@@ -83,13 +85,13 @@ These are refused with a structured `RigError`:
 | Code | Reason |
 | --- | --- |
 | `SCENE3D_TRACK_UNSUPPORTED` | A key between frames, `hermite` interpolation, mixed interpolation in one track, or a disabled track. The last key's interpolation has no segment to act on and is ignored. |
-| `SCENE3D_DRIVEN` | For `world` values: the node or any node above it has a constraint, an attachment, a Scene3D clip or a transform track of its own. For `parent` values: the same, for the node itself. Native rig clips deform a mesh without moving its node, so they are allowed. |
-| `SCENE3D_UNREPRESENTABLE` | The result needs shear, because a parent is scaled unevenly at an angle to the node, or the parent matrix cannot be inverted reliably. |
+| `SCENE3D_DRIVEN` | A shot camera transform override replaces the target camera's transform in any space. A `world` track also conflicts with a constraint, attachment, Scene3D clip, shot transform track or camera transform override on the node or any ancestor. For `parent` tracks, those conflicts apply to the node itself. Native rig clips only deform the mesh and are allowed. |
+| `SCENE3D_UNREPRESENTABLE` | The parent and node axes need shear, the converter cannot certify that a turn stays within the shear tolerance, or the parent matrix cannot be used reliably for the conversion. |
 | `SCENE3D_TRACK_LIMIT` | More than 10,000 keys in a track, counting the added ones, or more than 4,096 tracks. |
 | `SCENE3D_TRACK_SPACE`, `SCENE3D_TRACK_TARGET` | No `coordinate_space`, a target that is not a node of the scene, two tracks for one channel, or a shot of another scene. |
-| `SCENE3D_TRACK_RANGE`, `SCENE3D_TRACK_PRECISION` | A converted value outside the shot contract, or positions so large that 1e-6 cannot be kept. |
+| `SCENE3D_TRACK_RANGE`, `SCENE3D_TRACK_PRECISION` | A converted value outside the shot contract, or a converted pose that exceeds the 1e-6 matrix tolerance. |
 
-Contract errors in the tracks, scene or shot keep the codes of their own validators. Camera, light and material tracks, rig clips and blending are not converted.
+Contract errors in the tracks, scene or shot keep the codes of their own validators. Converted node scale keys must also meet the scene transform's minimum-to-maximum component ratio of 1e-8. Camera, light and material tracks, rig clips and blending are not converted.
 
 ## Remaining scope
 
