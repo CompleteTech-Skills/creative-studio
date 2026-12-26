@@ -79,7 +79,10 @@ before it can blend.
 ### Omitted features
 
 `omitted_features` lists what the SVG had and this record cannot hold, such as a gradient,
-mask or filter, with the SVG element's `id` or null. An empty list claims that nothing was left out.
+mask or filter, with the SVG element's `id` or null. A binder uses `unsupported-feature` for
+visible or styling SVG content outside the named categories, such as `foreignObject`, so the
+record still signals an omission to a profile's `reject` policy. An empty list claims that
+nothing was left out.
 
 ## `lottie-export-profile`
 

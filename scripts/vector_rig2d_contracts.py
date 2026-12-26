@@ -24,7 +24,7 @@ VERTEX_MODES = ('corner', 'smooth')
 STROKE_WIDTH_MODES = ('transform', 'uniform', 'fixed')
 # What an SVG can hold and this rig cannot. A binder lists what it left out.
 OMITTED_FEATURES = ('blend-mode', 'clip-path', 'dash-pattern', 'filter', 'gradient', 'group-opacity', 'image',
-                    'marker', 'mask', 'paint-order', 'pattern', 'text')
+                    'marker', 'mask', 'paint-order', 'pattern', 'text', 'unsupported-feature')
 LAYER_MODES = ('per-bone', 'per-path')
 EASING_MODES = ('hold', 'linear', 'cubic-bezier')
 UNSUPPORTED_FEATURE_POLICIES = ('reject',)
@@ -209,7 +209,10 @@ def _rig(value):
 
 
 def _profile(value):
-    rate(value['fps'])
+    try:
+        rate(value['fps'])
+    except RigError as exc:
+        raise RigError(exc.report['code'], exc.report['message'], stage='vector-rig2d', asset='/fps') from exc
     for name in ('rig_id', 'layer_name'):
         _unique((item[name] for item in value['layer_mapping']['names']), '/layer_mapping/names/{}/' + name,
                 'Name each layer once, and give each layer its own name.')
@@ -227,16 +230,14 @@ def _nine_slice(value):
                               ('padding', 'Opposite paddings must leave at least one pixel for content.')):
             for first, last, size in (('left', 'right', 'width'), ('top', 'bottom', 'height')):
                 used = frame[name][first] + frame[name][last]
-                _check(used < frame[size], 'MARGINS' if name == 'margins' else 'PADDING', message, f'{where}/{name}',
-                       expected=dict(below=frame[size]), observed=used)
+                _check(used < frame[size], 'MARGINS' if name == 'margins' else 'PADDING', message, f'{where}/{name}')
         for scale in value['scales']:
             lengths = [frame['width'], frame['height'], *frame['margins'].values(), *frame['padding'].values()]
             _check(all((length * scale).is_integer() if isinstance(scale, float) else True for length in lengths),
-                   'PIXEL_GRID', 'The size, margins and padding must be whole pixels at every scale.', where,
-                   observed=dict(scale=scale))
+                   'PIXEL_GRID', 'The size, margins and padding must be whole pixels at every scale.', where)
             width, height = frame['width'] * scale, frame['height'] * scale
             _check(max(width, height) <= LIMITS['pixels_per_side'] and width * height <= LIMITS['pixels'], 'LIMIT',
-                   'The frame is too large at this scale.', where, observed=dict(scale=scale),
+                   'The frame is too large at this scale.', where,
                    expected={name: LIMITS[name] for name in ('pixels_per_side', 'pixels')})
 
 
@@ -258,12 +259,16 @@ def _files(value):
     for asset, item in file_references(value):
         path = item['path']
         try:
-            portable = portable_name(path) == unicodedata.normalize('NFC', path)
+            portable = portable_name(path, profile='scene3d') == unicodedata.normalize('NFC', path)
         except RigError:
             portable = False
         _check(portable and aliases.setdefault(path.casefold(), path) == path, 'PATH',
                'Paths must be portable, use Unicode NFC and not differ only by letter case.', asset)
         _check(files.setdefault(path, item) == item, 'HASH_CONFLICT', 'Conflicting records for the same path.', asset)
+
+
+def _pointer(path):
+    return ''.join('/' + str(part).replace('~', '~0').replace('/', '~1') for part in path)
 
 
 def _structure(value, schema):
@@ -289,7 +294,7 @@ def _structure(value, schema):
     elif error.validator == 'additionalProperties':
         message, expected = 'This object has an unknown field.', list(error.schema['properties'])
     raise RigError('VECTOR_RIG2D_SCHEMA', message, stage='vector-rig2d', expected=expected,
-                   asset='/' + '/'.join(map(str, error.absolute_path)))
+                   asset=_pointer(error.absolute_path))
 
 
 def validate_contract(value):

@@ -97,12 +97,14 @@ class ContractTests(ContractCase):
         for value in (rig(), profile(), pack()):
             for path, item in objects(value):
                 prefix = path + '/' if path else ''
-                report = self.rejects(edit(value, prefix + HOME.replace('/', '\\'), 1), 'SCHEMA', '/' + path)
+                pointer = '/' + path if path else ''
+                report = self.rejects(edit(value, prefix + HOME.replace('/', '\\'), 1), 'SCHEMA', pointer)
                 self.assertNotIn('alice', json.dumps(report))
                 for name in item:
                     with self.subTest(kind=value['kind'], missing=prefix + name):
                         self.rejects(edit(value, prefix + name, KeyError),
-                                     'KIND' if prefix + name == 'kind' else 'SCHEMA')
+                                     'KIND' if prefix + name == 'kind' else 'SCHEMA',
+                                     None if prefix + name == 'kind' else pointer)
             for version in (2, True, 1.0, '1', None):
                 self.rejects(edit(value, 'schema_version', version), 'SCHEMA')
         for value in (None, [], {}, dict(kind='nla-timeline'), dict(kind=['nine-slice-ui-pack']), dict(kind={})):
@@ -145,13 +147,27 @@ class ContractTests(ContractCase):
                      'https://host/a.svg', '~/a.svg', 'a\x00.svg', ''):
             with self.subTest(path=path):
                 self.rejects(dict(rig(), source=dict(payload, path=path)), 'SCHEMA')
-        for path in ('con.svg', 'art/NUL', 'cafe\u0301.svg'):
+        for path in ('con.svg', 'art/NUL', 'cafe\u0301.svg', 'art/COM\u00b9.svg', 'art/com\u00b2.svg',
+                     'art/COM\u00b3', 'art/LPT\u00b9.svg', 'art/lpt\u00b2.svg', 'art/LPT\u00b3',
+                     'COM\u00b9.svg', 'LPT\u00b9.svg'):
             with self.subTest(path=path):
                 report = self.rejects(dict(rig(), source=dict(payload, path=path)), 'PATH', '/source')
+                self.assertNotIn(path, json.dumps(report, ensure_ascii=False))
+        for path in ('art/COM\u00b9.svg', 'art/LPT\u00b2.svg', 'art/lpt\u00b3.svg'):
+            with self.subTest(nine_slice_path=path):
+                report = self.rejects(edit(pack(), 'frames/0/source/file/path', path), 'PATH',
+                                      '/frames/0/source/file')
                 self.assertNotIn(path, json.dumps(report, ensure_ascii=False))
         for other, code in ((dict(payload, path='Notes.json'), 'PATH'), (dict(payload, bytes=2), 'HASH_CONFLICT')):
             self.rejects(dict(rig(), source=payload, extensions=[dict(namespace='studio', payload=other)]), code,
                          '/extensions/0/payload')
+
+    def test_skill_entry_point_links_the_vector_contracts_guide(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        reference_map = skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('(references/vector-rig2d-contracts.md)', reference_map)
+        self.assertIn('scripts/vector_rig2d.py validate --file', reference_map)
+        self.assertTrue((ROOT / 'references/vector-rig2d-contracts.md').is_file())
 
 
 class RigTests(ContractCase):
@@ -231,13 +247,27 @@ class RigTests(ContractCase):
         with mock.patch.dict(LIMITS, vertices=17):
             self.assertEqual(self.rejects(rig(), 'LIMIT')['observed'], 18)
 
+    def test_omitted_features_accept_generic_unsupported_feature(self):
+        omissions = [dict(feature='unsupported-feature', svg_id='foreign-badge'),
+                     dict(feature='unsupported-feature', svg_id=None)]
+        value = dict(rig(), omitted_features=omissions)
+        self.assertIs(validate_contract(value), value)
+        self.assertEqual(vector_rig2d._counts(value)['omitted_features'], 2)
+        self.assertIn('unsupported-feature', vector_rig2d.capabilities()['omitted_features'])
+        self.rejects(dict(rig(), omitted_features=[dict(feature='foreignObject', svg_id='foreign-badge')]),
+                     'SCHEMA', '/omitted_features/0/feature')
+
 
 class ProfileTests(ContractCase):
     def test_frame_rate_and_layer_names(self):
         validate_contract(edit(profile(), 'fps', dict(numerator=30000, denominator=1001)))
-        with self.assertRaises(RigError) as caught:
-            validate_contract(edit(profile(), 'fps', dict(numerator=1001, denominator=1)))
-        self.assertEqual(caught.exception.report['code'], 'ANIMATION_RATE')
+        for bad_fps in (dict(numerator=1001, denominator=1), dict(numerator=1, denominator=1001)):
+            with self.subTest(fps=bad_fps):
+                with self.assertRaises(RigError) as caught:
+                    validate_contract(edit(profile(), 'fps', bad_fps))
+                self.assertEqual(caught.exception.report['code'], 'ANIMATION_RATE')
+                self.assertEqual(caught.exception.report['stage'], 'vector-rig2d')
+                self.assertEqual(caught.exception.report['asset'], '/fps')
         names = profile()['layer_mapping']['names']
         for field, other in (('rig_id', dict(rig_id='mouth', layer_name='Lips')),
                              ('layer_name', dict(rig_id='face', layer_name='Mouth'))):
@@ -257,13 +287,17 @@ class NineSliceTests(ContractCase):
                     validate_contract(edit(value, base + side, most - opposite - 1))
                     validate_contract(edit(value, base + side, 0))
                     for used in (most - opposite, most - opposite + 1, most * 2):
-                        self.rejects(edit(value, base + side, used), code, '/frames/0/' + name)
+                        report = self.rejects(edit(value, base + side, used), code, '/frames/0/' + name)
+                        self.assertIsNone(report['observed'])
+                        self.assertIsNone(report['expected'])
 
     def test_borders_are_whole_pixels_at_every_scale(self):
         for path in ('width', 'height', 'margins/left', 'margins/bottom', 'padding/top', 'padding/right'):
             with self.subTest(path=path):
                 value = edit(pack(), 'frames/0/' + path, pack()['frames'][0]['width'] + 1 if '/' not in path else 15)
-                self.assertEqual(self.rejects(value, 'PIXEL_GRID', '/frames/0')['observed'], dict(scale=1.5))
+                report = self.rejects(value, 'PIXEL_GRID', '/frames/0')
+                self.assertIsNone(report['observed'])
+                self.assertNotIn('1.5', json.dumps(report))
                 validate_contract(edit(value, 'scales', [1, 2.0, 4]))
         self.rejects(edit(pack(), 'scales', [2, 2.0]), 'DUPLICATE', '/scales/1')
 
@@ -275,7 +309,9 @@ class NineSliceTests(ContractCase):
         for width, height, scales in ((16384, 64, [2]), (16384, 4097, [1]), (8192, 2050, [2])):
             value = edit(edit(edit(pack(), 'frames/0/width', width), 'frames/0/height', height), 'scales', scales)
             with self.subTest(width=width):
-                self.rejects(value, 'LIMIT', '/frames/0')
+                report = self.rejects(value, 'LIMIT', '/frames/0')
+                self.assertIsNone(report['observed'])
+                self.assertEqual(report['expected'], {name: LIMITS[name] for name in ('pixels_per_side', 'pixels')})
         validate_contract(edit(edit(edit(pack(), 'frames/0/width', 16384), 'frames/0/height', 4096), 'scales', [1]))
 
 
@@ -305,8 +341,11 @@ class CommandTests(unittest.TestCase):
         return value['error']
 
     def test_validate_says_what_was_checked(self):
+        omitted_rig = dict(rig(), omitted_features=[dict(feature='unsupported-feature', svg_id='foreign-badge')])
         for value, expected in ((rig(), dict(bones=3, paths=4, shape_keys=1, omitted_features=0, files=0,
                                              shape_key_vertices_match=True)),
+                                (omitted_rig, dict(bones=3, paths=4, shape_keys=1, omitted_features=1, files=0,
+                                                   shape_key_vertices_match=True)),
                                 (profile(), dict(layer_names=1, rig_checked=False, files=0)),
                                 (pack(), dict(frames=1, scales=4, files=1))):
             with self.subTest(kind=value['kind']):
@@ -315,6 +354,41 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual((status, result), (0, dict(
                     ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],
                     contract_valid=True, **expected, payloads_verified=False, network_calls=False)))
+
+    def test_nine_slice_cli_errors_omit_rejected_input_values(self):
+        margins = edit(edit(edit(pack(), 'scales', [1]), 'frames/0/margins/left', 97), 'frames/0/margins/right', 0)
+        padding = edit(edit(edit(pack(), 'scales', [1]), 'frames/0/padding/top', 65), 'frames/0/padding/bottom', 0)
+        grid = edit(edit(pack(), 'scales', [1.5]), 'frames/0/margins/left', 15)
+        scaled = edit(edit(edit(pack(), 'frames/0/width', 12000), 'frames/0/height', 64), 'scales', [1.5])
+        for document, code, asset, redacted in (
+                (margins, 'VECTOR_RIG2D_MARGINS', '/frames/0/margins', ('97', '96')),
+                (padding, 'VECTOR_RIG2D_PADDING', '/frames/0/padding', ('65', '64')),
+                (grid, 'VECTOR_RIG2D_PIXEL_GRID', '/frames/0', ('1.5', '15')),
+                (scaled, 'VECTOR_RIG2D_LIMIT', '/frames/0', ('1.5', '12000'))):
+            with self.subTest(code=code):
+                self.write(document)
+                report = self.rejects(code)
+                self.assertEqual(report['asset'], asset)
+                self.assertIsNone(report['observed'])
+                serialized = json.dumps(report)
+                for token in redacted:
+                    self.assertNotIn(token, serialized)
+
+    def test_cli_pointers_for_frame_rate_and_root_schema_errors(self):
+        for bad_fps in (dict(numerator=1001, denominator=1), dict(numerator=1, denominator=1001)):
+            with self.subTest(fps=bad_fps):
+                self.write(edit(profile(), 'fps', bad_fps))
+                report = self.rejects('ANIMATION_RATE')
+                self.assertEqual(report['asset'], '/fps')
+                self.assertEqual(report['stage'], 'vector-rig2d')
+                self.assertNotIn('1001', json.dumps(report))
+        for label, document in (('unknown_root', dict(profile(), unexpected_secret=1)),
+                                ('missing_root', edit(rig(), 'id', KeyError))):
+            with self.subTest(case=label):
+                self.write(document)
+                report = self.rejects('VECTOR_RIG2D_SCHEMA')
+                self.assertEqual(report['asset'], '')
+                self.assertNotIn('unexpected_secret', json.dumps(report))
 
     def test_hostile_json(self):
         text = json.dumps(profile())

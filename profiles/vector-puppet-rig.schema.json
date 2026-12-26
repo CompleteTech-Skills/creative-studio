@@ -438,7 +438,8 @@
               "mask",
               "paint-order",
               "pattern",
-              "text"
+              "text",
+              "unsupported-feature"
             ]
           },
           "svg_id": {
