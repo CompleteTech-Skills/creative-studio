@@ -92,6 +92,7 @@ assert.equal(window.hatchReady, true, $('errors').textContent);
 relayout();
 frame();
 const {scene, renderer} = window.hatchReview;
+const {loadModel, freeModel} = await import(pathToFileURL(path.join(directory, 'viewer-comparison.js')));
 
 /* What is held now, on the graphics card and beside it. three.js keeps its own counts, so both are compared. */
 function held() {
@@ -135,6 +136,38 @@ const fails = async (bytes, message) => {
 
 const empty = held();
 const tests = {
+  async 'the loader does not retain the parser or its input bytes'() {
+    const file = late(source); file.deliver();
+    const loaded = await loadModel(file);
+    assert.deepEqual(Object.keys(loaded).sort(), ['animations', 'scene', 'scenes']);
+    freeModel(loaded);
+    assert.deepEqual(held(), empty);
+  },
+  async 'material extras are not textures and clearing permits the same file again'() {
+    const metadata = edited(json => { for (const material of json.materials) material.extras = {isTexture: true}; });
+    for (let i = 0; i < 3; i++) { await load(metadata); held(); }
+    $('compare-file').value = 'comparison.glb';
+    clear();
+    assert.equal($('compare-file').value, '');
+    assert.deepEqual(held(), empty);
+    await load(metadata); clear();
+    assert.deepEqual(held(), empty);
+  },
+  async 'a disposal failure forgets the old model and allows the next load'() {
+    await load(source); held();
+    const old = shown()[0], mesh = old.getObjectByProperty('isMesh', true);
+    const broken = () => { throw new Error('disposal failed'); };
+    mesh.geometry.addEventListener('dispose', broken);
+    await load(source);
+    assert.match($('errors').textContent, /disposal failed/);
+    assert.deepEqual(shown(), []);
+    mesh.geometry.removeEventListener('dispose', broken);
+    freeModel({scenes: [old]});
+    await load(source);
+    assert.equal(shown().length, 1);
+    clear();
+    assert.deepEqual(held(), empty);
+  },
   async 'the card sees everything that a comparison brings, or the other counts mean nothing'() {
     await load(source);
     const full = held();
@@ -194,6 +227,16 @@ const tests = {
     await load(source);
     assert.ok(Math.abs(bend(model)[2]) > .1);
     for (const [n, value] of bend(shown()[0]).entries()) assert.ok(Math.abs(value - bend(model)[n]) < 1e-6);
+    clear();
+    const end = Number($('timeline').max);
+    window.hatchReview.evaluate(end);
+    assert.ok(Math.abs(bend(model)[2]) > .1);
+    await load(source);
+    for (const [n, value] of bend(shown()[0]).entries()) assert.ok(Math.abs(value - bend(model)[n]) < 1e-6, 'load at endpoint');
+    for (const t of [0, end, .25, end]) {
+      window.hatchReview.evaluate(t);
+      for (const [n, value] of bend(shown()[0]).entries()) assert.ok(Math.abs(value - bend(model)[n]) < 1e-6, `seek to ${t}`);
+    }
     clear();
     window.hatchReview.evaluate(0);
   },

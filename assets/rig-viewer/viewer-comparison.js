@@ -16,7 +16,8 @@ export async function loadModel(file) {
   try {
     const gltf = await new GLTFLoader(manager).parseAsync(await file.arrayBuffer(), '');
     if (!gltf.scene) throw new Error('Comparison GLB has no scene.');
-    return gltf;
+    const {scene, scenes, animations} = gltf;
+    return {scene, scenes, animations};
   } finally {
     /* The loader forgets the copy of an image that it could not read, which would stay until the page closes. */
     for (const url of images) URL.revokeObjectURL(url);
@@ -30,7 +31,7 @@ export function freeModel({scenes}) {
     /* Instanced meshes and lights own graphics data themselves. */
     for (const part of [item.dispose && item, item.geometry, item.skeleton, item.material].flat()) if (part) held.add(part);
   });
-  for (const part of [...held]) if (part.isMaterial) for (const value of Object.values(part)) if (value?.isTexture) held.add(value);
+  for (const part of [...held]) if (part.isMaterial) for (const value of Object.values(part)) if (value instanceof THREE.Texture) held.add(value);
   for (const part of held) {
     part.dispose();
     if (part.isTexture) part.source.data?.close?.();

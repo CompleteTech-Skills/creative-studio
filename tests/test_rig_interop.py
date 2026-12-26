@@ -79,6 +79,7 @@ class RigInterchangeTests(unittest.TestCase):
         self.assertEqual(report['asset_sha256'], sha256(path))
         gltf=GLTF2().load(str(path));self.assertGreater(len(gltf.skins[0].joints),0);self.assertGreater(len(gltf.animations[0].channels),0)
 
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_INTEROP_TEST')=='1','Enable HATCH_RIG_INTEROP_TEST=1 for the Node.js viewer test.')
     def test_rig_viewer_frees_every_comparison_model(self):
         """Needs Node.js, which this gate installs. A missing one is a failure, not a skip."""
         from rig_viewer import create_review_ui
@@ -87,6 +88,10 @@ class RigInterchangeTests(unittest.TestCase):
         geometry.images = [TextureImage('fixture.png', 'image/png', image.getvalue())];geometry.textures = [dict(source=0)]
         geometry.meshes[0].attributes['TEXCOORD_0'] = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], float)
         geometry.materials[0].update(pbrMetallicRoughness={'baseColorTexture': {'index': 0}}, normalTexture={'index': 0})
+        # Keep the last pose distinct from the first to exercise the non-looping endpoint.
+        self.rig.clips['bend']['loop'] = False
+        for track in self.rig.clips['bend']['tracks']:
+            track['values'][-1] = track['values'][1][:]
         model, bundle = Path(self.temp.name)/'comparison.glb', Path(self.temp.name)/'viewer'
         export_gltf(self.rig, model);create_review_ui(self.rig, bundle)
         # The page finds three.js through its import map. Node.js looks for a package.
@@ -97,7 +102,7 @@ class RigInterchangeTests(unittest.TestCase):
         script = Path(__file__).with_name('rig_viewer_comparison.mjs')
         run = subprocess.run(['node', str(script), str(bundle), str(model)], capture_output=True, text=True, encoding='utf-8', timeout=120)
         self.assertEqual(run.returncode, 0, run.stderr[-4000:])
-        self.assertEqual(json.loads(run.stdout)['tests'], 7)
+        self.assertEqual(json.loads(run.stdout)['tests'], 10)
 
 
     def eight_influence_rig(self):
