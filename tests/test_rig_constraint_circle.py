@@ -180,22 +180,43 @@ class CircularJointLimitsTests(unittest.TestCase):
                 self.assertFalse(path.exists())
 
     def test_stationary_near_half_turn_bakes_and_exports(self):
+        self.assert_held_swing(axis_angle([0, 1, 0], math.radians(179.99999995)).tolist())
+
+    def test_stationary_singular_swing_bakes_and_exports(self):
+        self.assert_held_swing([0., 1., 0., 0.])
+
+    def test_stationary_tiny_projection_uses_identity_twist(self):
+        self.assert_held_swing([5e-11, 1., 0., 0.])
+
+    def test_stationary_singular_swing_requires_allowed_identity_twist(self):
+        from rig_animation import bake_clip
+
+        self.bone["rest"]["rotation"] = [0, 0, 0, 1]
+        self.rig.manifest["controllers"]["constraints"] = [self.constraint("swing-twist", 10, 30)]
+        pose = neutral_pose(self.rig.skeleton)
+        pose["bones"]["b1"] = {"rotation": [0, 1, 0, 0]}
+        clip = clip_from_poses(self.rig, "held", [0., 1.], [pose, pose], fps=1)
+        with self.assertRaises(RigError) as error:
+            bake_clip(self.rig, clip)
+        self.assertEqual(error.exception.report["code"], "RIG_BAKE_TWIST")
+
+    def assert_held_swing(self, rotation):
         from pathlib import Path
         from rig_animation import bake_clip
         from rig_gltf import export_gltf, read_gltf
-        from rig_math import signed_twist, slerp
+        from rig_math import slerp
 
         self.rest = [0, 0, 0, 1]
         self.bone['rest']['rotation'] = self.rest
         self.rig.manifest['controllers']['constraints'] = [self.constraint('swing-twist', -30, 30)]
         pose = neutral_pose(self.rig.skeleton)
-        pose['bones']['b1'] = {'rotation': axis_angle([0, 1, 0], math.radians(179.99999995)).tolist()}
+        pose['bones']['b1'] = {'rotation': rotation}
         clip = clip_from_poses(self.rig, 'held', [0., 1.], [pose, pose], fps=1)
         self.rig.clips = {'held': clip}
         for fps in (1, 24):
             baked = bake_clip(self.rig, clip, fps=fps)
             middle = evaluate_animation(self.rig, baked, .5, constraints=False)['pose']
-            self.assertAlmostEqual(signed_twist(middle['bones']['b1']['rotation'], self.axis), 0.)
+            self.assertLess(qangle(middle['bones']['b1']['rotation'], rotation), 1e-8)
         for ext in ('glb', 'gltf'):
             path = Path(self.temp.name) / ('held.' + ext)
             export_gltf(self.rig, path)
@@ -204,7 +225,8 @@ class CircularJointLimitsTests(unittest.TestCase):
             channel = next(c for c in anim['channels'] if c['target']['path'] == 'rotation'
                            and doc.json['nodes'][c['target']['node']]['name'] == 'b1')
             keys = doc.accessor(anim['samplers'][channel['sampler']]['output']).astype(float)
-            self.assertAlmostEqual(signed_twist(slerp(keys[0], keys[-1], .5), self.axis), 0.)
+            for key in (keys[0], keys[-1], slerp(keys[0], keys[-1], .5)):
+                self.assertLess(qangle(key, rotation), 1e-8)
 
     def test_circle_suite_is_in_animation_gate(self):
         from test_rig_gate import GROUPS

@@ -9,7 +9,7 @@ from rig_contracts import DEFAULT_LIMITS, validate_contract
 from rig_constraints import apply_constraints, constraint_order
 from rig_errors import atomic_json, read_json, require
 from rig_ik import solve_ik, validate_chain
-from rig_math import IDENTITY_Q, qangle, qinverse, qmul, quaternion, signed_twist, slerp, unit
+from rig_math import IDENTITY_Q, qangle, qinverse, qmul, quaternion, signed_twist, slerp, swing_twist, unit
 from rig_models import RigAsset
 from rig_skeleton import evaluate_fk, neutral_pose
 
@@ -215,17 +215,20 @@ def _check_baked_twist_interpolation(rig: RigAsset, poses: list[dict], *, bone_i
             dot = sum(float(qa[i]) * float(qb[i]) for i in range(4))
             if dot < 0:qb = -qb
             a = quaternion(qmul(qinverse(rest), qa))
-            b = quaternion(qmul(qinverse(rest), qb))
-            av = np.array([a[3], np.dot(a[:3], axis)])
-            bv = np.array([b[3], np.dot(b[:3], axis)])
-            # Identical endpoints stay stationary, even close to the projection
-            # singularity, provided the native decomposition defines the twist.
-            cutoff = 1e-10 if np.array_equal(qa, qb) else 1e-9
-            require(np.linalg.norm(av) > cutoff and np.linalg.norm(bv) > cutoff,
-                    'RIG_BAKE_TWIST', 'Cannot safely bake an ambiguous twist interpolation.')
-            start = signed_twist(a, axis)
-            delta = 2 * math.atan2(av[0]*bv[1]-av[1]*bv[0], float(np.dot(av, bv)))
-            end = start + delta
+            if np.array_equal(qa, qb):
+                # A held pose has no arc. Match native evaluation, including
+                # its identity twist when the projection vanishes.
+                _, twist = swing_twist(a, axis)
+                start = end = signed_twist(twist, axis)
+            else:
+                b = quaternion(qmul(qinverse(rest), qb))
+                av = np.array([a[3], np.dot(a[:3], axis)])
+                bv = np.array([b[3], np.dot(b[:3], axis)])
+                require(np.linalg.norm(av) > 1e-9 and np.linalg.norm(bv) > 1e-9,
+                        'RIG_BAKE_TWIST', 'Cannot safely bake an ambiguous twist interpolation.')
+                start = signed_twist(a, axis)
+                delta = 2 * math.atan2(av[0]*bv[1]-av[1]*bv[0], float(np.dot(av, bv)))
+                end = start + delta
             safe = any(c['minimum'] - tolerance <= min(start, end) + shift and
                        max(start, end) + shift <= c['maximum'] + tolerance
                        for shift in (-math.tau, 0., math.tau))
