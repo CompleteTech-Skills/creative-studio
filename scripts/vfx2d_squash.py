@@ -19,10 +19,12 @@ import math
 from pathlib import Path
 import re
 import shutil
+import struct
 import sys
 import tempfile
+import warnings
 
-from PIL import Image, ImageDraw, __version__ as PILLOW_VERSION
+from PIL import Image, ImageChops, ImageDraw, __version__ as PILLOW_VERSION
 
 from asset_contracts import MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS
 
@@ -35,6 +37,7 @@ MAX_LATTICE_BYTES = 65_536
 ALPHA_THRESHOLD = 16            # fainter rows do not count as the feet
 AREA_TOLERANCE = .02
 _PATCH, _BENT_PATCH = 256, 8    # largest piece drawn with one flat mapping, straight and bent
+_MAX_BENT_CELLS = 32_768
 
 
 def _number(value, low, high, label):
@@ -80,6 +83,23 @@ def _lines(low, high, step):
     return [*range(low, high, step), high]
 
 
+def _mesh_lines(box, offsets):
+    """Choose a step along each axis and bound the mesh before allocating it."""
+    steps = [_PATCH, _PATCH]
+    if offsets is not None:
+        lengths = [box[2] - box[0], box[3] - box[1]]
+        intervals = [len(offsets[0]) - 1, len(offsets) - 1]
+        steps = [max(1, min(_BENT_PATCH, length // (4 * count))) for length, count in zip(lengths, intervals)]
+        cells = [math.ceil(length / step) for length, step in zip(lengths, steps)]
+        while math.prod(cells) > _MAX_BENT_CELLS:
+            # Coarsen the denser axis first. If both are dense, coarsen the other on the next pass.
+            axis = 0 if cells[0] >= cells[1] else 1
+            limit = max(math.isqrt(_MAX_BENT_CELLS), _MAX_BENT_CELLS // cells[1 - axis])
+            steps[axis] = math.ceil(lengths[axis] / limit)
+            cells[axis] = math.ceil(lengths[axis] / steps[axis])
+    return _lines(box[0], box[2], steps[0]), _lines(box[1], box[3], steps[1])
+
+
 def _bend(xs, ys, offsets):
     """Move every crossing of the grid lines xs and ys by the lattice, which spans the whole grid."""
     across = [_spline(len(offsets[0]), (x - xs[0]) / (xs[-1] - xs[0])) for x in xs]
@@ -104,12 +124,22 @@ def _cross(corner, right, below):
     return ((right[0] - corner[0]) * (below[1] - corner[1]) - (right[1] - corner[1]) * (below[0] - corner[0]))
 
 
-def _draw(source, box, xs, ys, grid, inked, extent, detail):
+def _draw(source, box, xs, ys, grid, inked, extent, detail, *, bent):
     """Draw every inked cell at its new place, detail samples per pixel along each axis."""
     left, top, right, bottom = extent
     canvas = Image.new('RGBa', ((right - left) * detail, (bottom - top) * detail))
+    if bent and source.width > source.height:
+        # Finish each cross section before drawing the next one along the long axis.
+        inked.sort(key=lambda cell: (cell[1], cell[0]))
+    keep_if_zero = [255] + [0] * 255
     for row, column in inked:
         width, height = xs[column + 1] - xs[column], ys[row + 1] - ys[row]
+        origin_x, origin_y = xs[column] - box[0], ys[row] - box[1]
+        patch = source
+        if bent:
+            # The outline includes a margin for rounding. Keep it from borrowing ink from neighboring cells.
+            patch = source.crop((origin_x, origin_y, origin_x + width, origin_y + height))
+            origin_x, origin_y = 0, 0
         for corner, along, below, way in _triangles(grid, row, column):
             points = [((x - left) * detail, (y - top) * detail) for x, y in (corner, along, below)]
             start = [math.floor(min(point[i] for point in points)) - 2 for i in (0, 1)]
@@ -118,16 +148,21 @@ def _draw(source, box, xs, ys, grid, inked, extent, detail):
             ax, ay, bx, by, twice = ax - x, ay - y, bx - x, by - y, _cross(*points)
             u = way * by * width / twice, -way * bx * width / twice
             v = -way * ay * height / twice, way * ax * height / twice
-            home = (xs[column + (way < 0)] - box[0], ys[row + (way < 0)] - box[1])
-            piece = source.transform(size, Image.Transform.AFFINE,
-                                     (*u, home[0] - u[0] * x - u[1] * y, *v, home[1] - v[0] * x - v[1] * y),
-                                     Image.Resampling.NEAREST)
+            home = (origin_x, origin_y) if way > 0 else (origin_x + width, origin_y + height)
+            piece = patch.transform(size, Image.Transform.AFFINE,
+                                    (*u, home[0] - u[0] * x - u[1] * y, *v, home[1] - v[0] * x - v[1] * y),
+                                    Image.Resampling.NEAREST)
             # Neighbors agree along their border, and outside the drawing a piece is clear. So each may
             # cover one more sample all round, which leaves no gap where Pillow rounds an outline inward.
             mask, corners = Image.new('1', size), [(x - .5, y - .5), (x + ax - .5, y + ay - .5), (x + bx - .5, y + by - .5)]
             pen = ImageDraw.Draw(mask)
             pen.polygon(corners, fill=1)
             pen.line([*corners, corners[0]], fill=1, width=3)
+            if bent:
+                previous = canvas.crop((start[0], start[1], start[0] + size[0], start[1] + size[1]))
+                # Subtract clips at zero, so the incoming sample wins when it is at least as opaque.
+                alpha_loss = ImageChops.subtract(previous.getchannel('a'), piece.getchannel('a'))
+                mask = ImageChops.logical_and(mask, alpha_loss.point(keep_if_zero, '1'))
             canvas.paste(piece, tuple(start), mask)
     return (canvas.reduce(detail) if detail > 1 else canvas).convert('RGBA')
 
@@ -167,11 +202,7 @@ def squash(image, squash_factor=1., *, shear_x=0., pivot_xy=None, lattice=None, 
     else:
         pivot = tuple(_number(value, 0, side, f'pivot {axis}') for value, side, axis in zip(pivot_xy, image.size, 'XY'))
 
-    step = _PATCH
-    if offsets:
-        spans = (box[2] - box[0]) / (len(offsets[0]) - 1), (box[3] - box[1]) / (len(offsets) - 1)
-        step = max(1, min(_BENT_PATCH, int(min(spans) / 4)))
-    xs, ys = _lines(box[0], box[2], step), _lines(box[1], box[3], step)
+    xs, ys = _mesh_lines(box, offsets)
     grid = _bend(xs, ys, offsets) if offsets else [[(x, y) for x in xs] for y in ys]
     inked, bent_area = [], []
     for row in range(len(ys) - 1):
@@ -199,7 +230,7 @@ def squash(image, squash_factor=1., *, shear_x=0., pivot_xy=None, lattice=None, 
         raise ValueError(f'the result would cover more than {MAX_SOURCE_PIXELS} pixels')
     hard = not any(alpha.histogram()[1:255])
     drawn = _draw(image.crop(box).convert('RGBa'), box, xs, ys, grid, inked, extent,
-                  1 if hard else 8 if pixels <= MAX_SOURCE_PIXELS // 4 else 4)
+                  1 if hard else 8 if pixels <= MAX_SOURCE_PIXELS // 4 else 4, bent=offsets is not None)
     inside = drawn.getbbox()
     if inside is None:
         raise ValueError('nothing is left of the drawing; its lines are too thin for this change')
@@ -238,17 +269,21 @@ def _read(path, limit, label):
 def _load(path):
     data, name = _read(path, MAX_SOURCE_BYTES, 'file'), Path(path).name
     try:
-        with Image.open(io.BytesIO(data), formats=('PNG', 'WEBP')) as opened:
-            if getattr(opened, 'n_frames', 1) != 1:
-                raise ValueError('animated files are not single drawings')
-            if opened.width * opened.height > MAX_SOURCE_PIXELS:
-                raise ValueError(f'drawing exceeds {MAX_SOURCE_PIXELS} pixels')
-            if opened.mode.startswith('I'):
-                raise ValueError('16-bit grayscale is not supported; save the drawing as 8-bit RGBA')
-            image = opened.convert('RGBA')
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data), formats=('PNG', 'WEBP')) as opened:
+                if getattr(opened, 'n_frames', 1) != 1:
+                    raise ValueError('animated files are not single drawings')
+                if opened.width * opened.height > MAX_SOURCE_PIXELS:
+                    raise ValueError(f'drawing exceeds {MAX_SOURCE_PIXELS} pixels')
+                if opened.mode.startswith('I'):
+                    raise ValueError('16-bit grayscale is not supported; save the drawing as 8-bit RGBA')
+                image = opened.convert('RGBA')
     except Image.UnidentifiedImageError:
         raise ValueError(f'{name}: not a readable PNG or WebP drawing') from None
-    except (ValueError, OSError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
+    except (Image.DecompressionBombWarning, Image.DecompressionBombError):
+        raise ValueError(f'{name}: drawing exceeds {MAX_SOURCE_PIXELS} pixels') from None
+    except (ValueError, OSError, SyntaxError, EOFError, IndexError, struct.error) as exc:
         raise ValueError(f'{name}: {exc}') from exc
     return image, hashlib.sha256(data).hexdigest()
 

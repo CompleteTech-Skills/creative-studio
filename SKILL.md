@@ -61,6 +61,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [Character decomposition](references/character-decomposition.md): image-to-layers workflow, masks, correction, reconstruction and reuse.
 - [Portability and operations](references/portability-and-operations.md): limits, stale work, schema migration, archives and restore.
 - [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
+- [2D sprite squash and stretch](references/vfx2d-squash.md) with `scripts/vfx2d_squash.py` for landings, idle poses, and lattice bends.
 - [Character states](references/character-states.md): catalog, packs, anatomy rules, compilation and migration.
 - [Character state validation](references/character-state-validation.md): acceptance mapping, tested workflows and capability boundaries.
 - [Ten uses](references/additional-uses.md): inputs, semantics, constraints, commands and external requirements.

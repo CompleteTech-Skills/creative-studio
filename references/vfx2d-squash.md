@@ -51,9 +51,9 @@ The points form an even grid over the bounds of the drawing, 2 to 16 rows from t
 
 - **Pixel art loses thin lines.** Each new pixel copies one old pixel, so a one-pixel line can vanish or double, and a pointed foot can lose its tip when stretched. Touch up the result by hand, or draw the pose.
 - **Everything bends together.** Eyes and markings are squashed with the body.
-- **A bent drawing can cover itself**, for example when a tail curls past its own start. The area then drops, and the record warns.
+- **A bent drawing can cover itself**, for example when a tail curls past its own start. At each sample the more opaque part wins. Parts with equal opacity are drawn in order along the longer side of the original drawing, from left to right or top to bottom. The overlap can reduce the area and trigger a warning.
 - **It draws one pose.** Timing and easing come from the factors you choose for each frame.
 
-Input is a single-frame PNG or WebP up to 64 MiB; 16-bit grayscale is refused. The input, the canvas and the changed drawing are limited to 2,000,000 pixels each. A 192×208 sprite takes about a tenth of a second, a bent 1400×1400 drawing about 1 second and 110 MB.
+Input is a single-frame PNG or WebP up to 64 MiB. The command rejects 16-bit grayscale input. The input, the canvas and the changed drawing are limited to 2,000,000 pixels each. A lattice uses at most 32,768 mesh cells, with coarser cells where needed to fit that budget.
 
 Review the result in motion; a finished command says nothing about how the movement looks.

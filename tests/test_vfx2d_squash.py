@@ -268,6 +268,65 @@ class LatticeTests(unittest.TestCase):
         difference = ImageChops.difference(coarse.getchannel('A'), fine.getchannel('A'))
         self.assertLess(difference.getextrema()[1], 90)
 
+    def test_lattice_mesh_has_a_cell_budget_for_any_aspect_ratio(self):
+        class MeshChecked(Exception):
+            pass
+
+        lattice = [[(0, 0)] * 16] * 16
+        for width, height in ((100, 19000), (19000, 100), (1, 19000), (19000, 1), (1400, 1400), (100, 180)):
+            def check_mesh(xs, ys, offsets):
+                self.assertEqual((xs[0], xs[-1], ys[0], ys[-1]), (0, width, 0, height))
+                self.assertLessEqual((len(xs) - 1) * (len(ys) - 1), 32_768)
+                for lines, length in ((xs, width), (ys, height)):
+                    if length <= 180:
+                        self.assertEqual(max(b - a for a, b in zip(lines, lines[1:])), max(1, length // 60))
+                raise MeshChecked
+
+            image = Image.new('RGBA', (width, height), (*RED, 255))
+            with self.subTest(size=image.size), mock.patch.object(vfx2d_squash, '_bend', side_effect=check_mesh):
+                with self.assertRaises(MeshChecked):
+                    squash(image, lattice=lattice, pivot_xy=(0, 0))
+
+    def test_a_curled_tip_cannot_erase_or_thin_the_body(self):
+        box = (100, 180, 300, 200)
+        lattice = curl(box, 385)
+        for scale, tip_alpha in ((1, 255), (4, 255), (4, 128)):
+            body = drawing('rectangle', (100, 180, 284, 200), size=(400, 400), scale=scale)
+            edge = .25 if scale > 1 else 0
+            tip = drawing('rectangle', (284, 187 + edge, 300, 193 + edge),
+                          size=body.size, scale=scale, color=BLUE, opacity=tip_alpha)
+            body.alpha_composite(tip)
+            for vertical in (False, True):
+                with self.subTest(scale=scale, tip_alpha=tip_alpha, vertical=vertical):
+                    image = body.transpose(Image.Transpose.TRANSPOSE) if vertical else body
+                    offsets = list(zip(*[[(dy, dx) for dx, dy in row] for row in lattice])) if vertical else lattice
+                    result, summary = squash(image, lattice=offsets)
+                    radius = 200 / math.radians(385)
+                    pivot_x = summary['pivot_xy'][0]
+                    width_factor = summary['width_factor']
+                    for degrees in (7, 12, 17):
+                        for radial_offset in (-5, 0, 5):
+                            angle = math.radians(degrees)
+                            x = 200 + (radius + radial_offset) * math.sin(angle)
+                            y = 200 + (radius + radial_offset) * math.cos(angle)
+                            if vertical:
+                                x, y = y, x
+                            pixel = (math.floor(pivot_x + (x - pivot_x) * width_factor), math.floor(y))
+                            color = BLUE if radial_offset == 0 and tip_alpha == 255 else RED
+                            self.assertEqual(result.getpixel(pixel), (*color, 255), (degrees, radial_offset))
+
+    def test_a_bent_pixel_block_has_no_pinhole_or_area_growth(self):
+        image = drawing('rectangle', (20, 20, 39, 44), size=(100, 100), scale=1)
+        lattice = [
+            [(4, 3), (4, -2), (0, -3), (-1, -3)],
+            [(2, 1), (-1, 2), (2, -2), (4, -3)],
+            [(1, -1), (4, -3), (0, -2), (2, 2)],
+            [(-1, -4), (1, 4), (3, 4), (2, 1)],
+        ]
+        result, _ = squash(image, lattice=lattice)
+        self.assertEqual(result.crop((28, 32, 31, 35)).getchannel('A').getextrema(), (255, 255))
+        self.assertAlmostEqual(area(result) / area(image), 1, delta=.02)
+
     def test_a_bend_keeps_the_area_and_the_ground(self):
         image = pet()
         bulge = [[(0, 0)] * 3, [(-15, 0), (0, 0), (15, 0)], [(0, 0)] * 3]
@@ -432,21 +491,32 @@ class CommandTests(unittest.TestCase):
         cases = {'empty': (b'', ''), 'text': (b'not an image', 'not a readable'), 'truncated': (good[:len(good) // 2], ''),
                  'jpeg': (jpeg.getvalue(), 'not a readable'), 'animated': (animated.getvalue(), 'single drawings'),
                  'gray': (gray.getvalue(), '16-bit'), 'huge': (png((2_000_001, 1)), '2000000 pixels'),
-                 'bomb': (png((60_000, 60_000)), ''), 'second header': (png(None, header=late), '2000000 pixels'),
-                 'missing rows': (png((128, 128), b'\0' * 9), '')}
+                 'bomb warning': (png((10_000, 10_000)), '2000000 pixels'),
+                 'bomb error': (png((60_000, 60_000)), '2000000 pixels'),
+                 'second header': (png(None, header=late), '2000000 pixels'),
+                 'missing rows': (png((128, 128), b'\0' * 9), ''),
+                 'empty late color profile': (good[:-12] + chunk(b'iCCP', b'') + good[-12:], '')}
         path = self.root / 'bad.png'
         for name, (data, message) in cases.items():
             with self.subTest(name):
                 path.write_bytes(data)
                 code, out, err = self.run_command(source=path)
                 self.assertEqual((code, out), (1, ''))
-                self.assertTrue(json.loads(err)['error'].startswith('bad.png: '))
+                error = json.loads(err)
+                self.assertIs(error['ok'], False)
+                self.assertTrue(error['error'].startswith('bad.png: '))
                 self.assertIn(message, err)
                 self.assertNotIn(str(self.root), err)
                 self.assertFalse((self.root / 'out').exists())
         self.assertEqual(self.run_command(source=self.root / 'missing.png')[0], 1)
         with mock.patch.object(vfx2d_squash, 'MAX_SOURCE_BYTES', 10):
             self.assertIn('file exceeds 10 bytes', self.run_command()[2])
+
+    def test_a_decoder_struct_error_is_json(self):
+        with mock.patch.object(Image.Image, 'convert', side_effect=struct.error('invalid chunk')):
+            code, out, err = self.run_command()
+        self.assertEqual((code, out, json.loads(err)), (1, '', {'ok': False, 'error': 'idle.png: invalid chunk'}))
+        self.assertFalse((self.root / 'out').exists())
 
     def test_rejects_hostile_lattice_files(self):
         still = [[[0, 0], [0, 0]]] * 2
