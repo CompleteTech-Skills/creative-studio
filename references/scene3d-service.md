@@ -171,7 +171,8 @@ project directory and selects exact scene and shot paths or unique IDs. Pass an
 integer or `Fraction` frame in the half-open shot interval. Scene3D tracks,
 published native rig clips and imported component transforms are evaluated
 through their existing owners. Graph constraints and visibility apply to the
-evaluated scene. Each evaluation preserves the authored input.
+evaluated scene. Each evaluation preserves the authored input. Animation3D node
+tracks play after [conversion to shot tracks](3d-animation-contracts.md#play-node-tracks-in-a-scene3d-shot).
 
 Pass `sample_geometry=True` to obtain world-space vertices and bounds for
 active native bindings. The evaluator checks exact native manifest and clip
