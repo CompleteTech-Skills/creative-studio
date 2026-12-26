@@ -108,7 +108,8 @@ def _epoch(value):
 
 
 def _new_destination(path):
-    path = Path(os.path.abspath(path))
+    path = Path(path)
+    # On POSIX, a directory link must be followed before a subsequent "..".
     path = path.parent.resolve() / path.name
     require(not os.path.lexists(path), 'ARCHIVE_EXISTS', 'Choose a new destination; existing files are preserved.',
             asset=path.name, stage=STAGE)
@@ -196,7 +197,9 @@ def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, ma
     TAR. Nothing is published unless the finished archive reads back unchanged.
     """
     _limits(max_files, max_bytes)
-    source, destination = Path(source), _new_destination(destination)
+    source, destination = Path(source), Path(destination)
+    portable_name(destination.name)
+    destination = _new_destination(destination)
     kind, epoch = _format(destination), _epoch(source_date_epoch)
     if kind == 'zip':
         epoch = max(epoch, ZIP_EPOCH) // 2 * 2
@@ -398,7 +401,7 @@ def _unpack(members, stream, max_files, max_bytes, target):
 
 
 def _read(path, max_files, max_bytes, *, target=None, expected=None):
-    path = Path(os.path.abspath(path))
+    path = Path(path)
     # One open file is hashed and unpacked, and open_payload rejects changes to it.
     with open_payload(path.parent.resolve(), path.name) as (stream, info):
         require(info.st_size <= _container_limit(max_files, max_bytes), 'ARCHIVE_LIMIT',

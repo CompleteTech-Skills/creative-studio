@@ -286,6 +286,43 @@ class ReproducibleArchiveTests(unittest.TestCase):
         self.refuses('ARCHIVE_SOURCE', archives.pack, self.root / 'missing', self.root / 'o.zip')
         self.refuses('ARCHIVE_SOURCE', archives.pack, existing, self.root / 'o.zip')
 
+    def test_pack_refuses_nonportable_archive_names(self):
+        source = self.tree('source', {'file': b'content'})
+        for name in ('aux.zip', 'CON.tar.gz', 'bad?.tgz'):
+            with self.subTest(name=name):
+                self.refuses('RIG_PATH', archives.pack, source, self.root / name)
+
+    def test_parent_after_directory_link(self):
+        projects = self.root / 'projects'
+        (projects / 'current').mkdir(parents=True)
+        link = self.root / 'link'
+        parent = link / '..'
+        if os.name == 'nt':
+            import _winapi
+            _winapi.CreateJunction(str(projects / 'current'), str(link))
+            self.addCleanup(os.rmdir, link)
+            # Win32 normalizes .. before following junctions.
+            selected, other = self.root, projects
+        else:
+            link.symlink_to(projects / 'current', target_is_directory=True)
+            selected, other = projects, self.root
+        self.assertTrue(parent.samefile(selected))
+        source = self.tree('source', {'file': b'content'})
+        with self.subTest(operation='pack'):
+            archives.pack(source, parent / 'packed.zip')
+            self.assertTrue((selected / 'packed.zip').is_file())
+            self.assertFalse((other / 'packed.zip').exists())
+
+        (other / 'release.zip').write_bytes(zip_bytes([('file', b'wrong')]))
+        (selected / 'release.zip').write_bytes(zip_bytes([('file', b'right')]))
+        with self.subTest(operation='read'):
+            archives.extract(parent / 'release.zip', self.root / 'read')
+            self.assertEqual((self.root / 'read/file').read_bytes(), b'right')
+        with self.subTest(operation='publish'):
+            archives.extract(selected / 'release.zip', parent / 'out')
+            self.assertEqual((selected / 'out/file').read_bytes(), b'right')
+            self.assertFalse((other / 'out').exists())
+
     def test_empty_folders_are_counted_not_stored(self):
         source = self.tree('source', {'a.txt': b'x'})
         (source / 'empty/inner').mkdir(parents=True)
