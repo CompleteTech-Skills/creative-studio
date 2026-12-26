@@ -49,6 +49,10 @@ legacy import descriptor and bridge manifest. The manifest binds all file hashes
 source/rig/clip identities, camera, bounds, timing, fixture label and renderer
 implementation. Import rejects changed source revisions, profiles or frame bytes,
 then uses private verified captures while the legacy importer opens the files.
+After staging the frames, import takes the native rig lock and holds it through
+the 2D job save. If a native writer owns the lock, retry after it finishes.
+Import rechecks the rig and run constraints before saving the generated job.
+The job and receipt must agree on the exact bytes of `pet_request.json`.
 The 2D import receipt retains the complete bridge manifest and original frame
 hashes, so the lineage survives the existing archive/export workflow.
 

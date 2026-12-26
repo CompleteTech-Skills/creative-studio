@@ -133,6 +133,81 @@ class Rig2DBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(RigError,'different exact profile'):
             bridge.import_bridge(self.rig.root,result['path'],other,expected_sha256=result['sha256'],note='test')
 
+    def change_rig(self):
+        path=self.rig.root/'rig.json'
+        manifest=json.loads(path.read_bytes())
+        manifest['version']='1.0.99'
+        hatch.atomic(path,manifest)
+
+    def test_rig_change_during_staging_prevents_import(self):
+        result=self.render('staging',job='base')
+        before=(self.run/'imagegen-jobs.json').read_bytes()
+        authenticate=bridge._authenticated
+        def swap(root,name,*args):
+            payload=authenticate(root,name,*args)
+            if name=='frame-0000.png' and list(self.home.glob('.rig-2d-import-*')):
+                self.change_rig()
+            return payload
+        with patch.object(bridge,'_authenticated',side_effect=swap), self.assertRaises(RigError):
+            bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='test')
+        self.assertEqual((self.run/'imagegen-jobs.json').read_bytes(),before)
+
+    def test_native_lock_covers_generated_save(self):
+        from rig_errors import job_lock
+        result=self.render('locked',job='base')
+        save=hatch.save
+        def check_lock(root,data):
+            if hatch.job_for(data,'base')['status']=='generated':
+                with self.assertRaises(RigError) as busy, job_lock(self.rig.root):
+                    self.fail('native writer acquired lock during import')
+                self.assertEqual(busy.exception.report['code'],'RIG_BUSY')
+            save(root,data)
+        with patch.object(hatch,'save',side_effect=check_lock):
+            bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='test')
+
+    def test_unlocked_rig_edit_before_generated_save_prevents_commit(self):
+        result=self.render('late',job='base')
+        inputs=hatch.inputs
+        def swap(root,job,**kwargs):
+            hashes=inputs(root,job,**kwargs)
+            if job.get('import_receipt'):
+                self.change_rig()
+            return hashes
+        with patch.object(hatch,'inputs',side_effect=swap), self.assertRaises(RigError):
+            bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='test')
+        self.assertNotEqual(hatch.job_for(hatch.manifest(self.run),'base')['status'],'generated')
+
+    def test_request_swap_at_import_handoff_prevents_mutation(self):
+        import source_interface
+        result=self.render('handoff',job='base')
+        before=(self.run/'imagegen-jobs.json').read_bytes()
+        request=self.run/'pet_request.json'
+        importer=source_interface.import_source
+        def swap(*args,**kwargs):
+            hatch.atomic(request,dict(hatch.read(request),pet_notes='Changed notes'))
+            return importer(*args,**kwargs)
+        with patch.object(source_interface,'import_source',side_effect=swap), self.assertRaisesRegex(ValueError,'request'):
+            bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='test')
+        self.assertEqual((self.run/'imagegen-jobs.json').read_bytes(),before)
+        self.assertFalse((self.run/'references/canonical-base.png').exists())
+
+    def test_transient_request_swap_during_hashing_prevents_commit(self):
+        result=self.render('transient',job='base')
+        request=self.run/'pet_request.json'
+        original=request.read_bytes()
+        inputs=hatch.inputs
+        def swap(root,job,**kwargs):
+            if not job.get('import_receipt'):
+                return inputs(root,job,**kwargs)
+            hatch.atomic(request,dict(json.loads(original),pet_notes='Changed notes'))
+            try:
+                return inputs(root,job,**kwargs)
+            finally:
+                request.write_bytes(original)
+        with patch.object(hatch,'inputs',side_effect=swap), self.assertRaisesRegex(ValueError,'request'):
+            bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='test')
+        self.assertNotEqual(hatch.job_for(hatch.manifest(self.run),'base')['status'],'generated')
+
     def test_profile_swap_during_staging_prevents_import(self):
         self.base()
         result=self.render('staging')

@@ -5,18 +5,23 @@ from asset_contracts import check_image, sha, strict_keys, text, MAX_SOURCE_PIXE
 
 
 def import_source(root, data, name, descriptor_path, note, *, origin_paths=None,
-                  rig_2d_bridge=None, verified_profile=None):
+                  rig_2d_bridge=None, verified_profile=None, verified_request=None, check_rig=None):
     import hatch
-    if (rig_2d_bridge is None) != (verified_profile is None):
-        raise ValueError('bridge import requires its verified profile and lineage')
+    if any((rig_2d_bridge is None) != (value is None)
+           for value in (verified_profile, verified_request, check_rig)):
+        raise ValueError('bridge import requires verified inputs, rig check and lineage')
 
-    def check_profile():
+    def check_constraints(hashes=None):
         if rig_2d_bridge is not None:
             from rig_errors import require
+            expected = rig_2d_bridge['target_constraints']['request_sha256']
+            require(hatch.input_digest(root / 'pet_request.json') == expected and
+                    (hashes is None or hashes.get('pet_request.json') == expected),
+                    'RIG_BRIDGE_REQUEST', 'The 2D run request changed during import.')
             require(hatch.input_digest(root / 'profile.json') == rig_2d_bridge['manifest']['profile_sha256'],
                     'RIG_BRIDGE_PROFILE', 'The 2D run profile changed during import.')
 
-    check_profile()
+    check_constraints()
     hatch.reconcile(root, data)
     job = hatch.job_for(data, name)
     if job['status'] == 'running':
@@ -71,7 +76,7 @@ def import_source(root, data, name, descriptor_path, note, *, origin_paths=None,
             record['origin_path'] = str(origin)
     if rig_2d_bridge is not None:
         receipt['rig_2d_bridge'] = rig_2d_bridge
-    check_profile()
+    check_constraints()
     hatch.invalidate(data, 'explicit artwork import ' + name)
     hatch.save(root, data)
     target = root / job['output_path']
@@ -81,15 +86,17 @@ def import_source(root, data, name, descriptor_path, note, *, origin_paths=None,
     hatch.os.replace(temporary, target)
     if name == 'base':
         hatch.shutil.copy2(target, root / 'references/canonical-base.png')
-        hatch.select_base(root, data, source_origin='import', profile=verified_profile)
+        hatch.select_base(root, data, source_origin='import', profile=verified_profile, request=verified_request)
         job['canonical_hash'] = sha(root / 'references/canonical-base.png')
     for key in ('generation_receipt', 'derivation_receipt', 'derived_from', 'source_path', 'source_hash', 'model_call', 'generated_at', 'qa_note'):
         job.pop(key, None)
     job.update(import_receipt=receipt, source_origin='import')
-    job.update(status='generated', input_hashes=hatch.inputs(root, job, profile=verified_profile), output_hash=sha(target))
+    job.update(status='generated', input_hashes=hatch.inputs(root, job, profile=verified_profile, request=verified_request), output_hash=sha(target))
     job['history'].append({'event': 'imported', 'time': hatch.time.time(), 'receipt': receipt,
                            'output_hash': job['output_hash']})
-    check_profile()
+    if check_rig is not None:
+        check_rig()
+    check_constraints(job['input_hashes'])
     hatch.save(root, data)
     return {'imported': name, 'origin': receipt['origin'], 'fixture': data['fixture_mode'],
             'imagegen_output': False, 'visual_review_required': True}

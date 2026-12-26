@@ -19,7 +19,7 @@ from PIL import Image
 from asset_contracts import MAX_SOURCE_PIXELS, MAX_SOURCE_BYTES, hash_object
 from atomic_publish import _rename_no_replace
 from profile_spec import validate_profile
-from rig_errors import MAX_JSON_BYTES, atomic_json, decode_json, open_payload, require, sha256
+from rig_errors import MAX_JSON_BYTES, atomic_json, decode_json, job_lock, normalize_root, open_payload, require, sha256
 from rig_models import load_rig, rig_signature
 
 MAX_TRIANGLE_SAMPLES=1_000_000
@@ -241,17 +241,18 @@ def import_bridge(rig_root, bridge, run_root, *, expected_sha256, note):
     """Import through existing ownership/review rules and retain portable lineage."""
     import hatch
     from source_interface import import_source
+    rig_root=normalize_root(rig_root)
     run=Path(run_root).resolve();bridge=Path(bridge).resolve()
     require(not bridge.is_relative_to(run),'RIG_BRIDGE_PATH','Bridge originals must be outside the 2D run.')
     manifest,definition=_verify_bridge(rig_root,bridge,expected_sha256=expected_sha256)
     with hatch.ownership(run), tempfile.TemporaryDirectory(prefix='.rig-2d-import-',dir=run.parent) as temporary:
         hatch.recover_prepare(run)
+        request_bytes,request_hash=_capture(run,'pet_request.json',MAX_JSON_BYTES)
+        request=decode_json(request_bytes)
         data=hatch.manifest(run)
         profile_bytes,profile_hash=_capture(run,'profile.json',MAX_JSON_BYTES)
         require(profile_hash==manifest['profile_sha256'] and validate_profile(decode_json(profile_bytes))==definition,'RIG_BRIDGE_PROFILE',
                 'The 2D run uses a different exact profile.')
-        require(rig_signature(load_rig(rig_root).manifest)==manifest['rig_sha256'],
-                'RIG_BRIDGE_STALE','Rig changed before import.')
         stage=Path(temporary)
         # The legacy importer reads images more than once. Give it private
         # exact-byte captures, not concurrently editable external paths.
@@ -263,10 +264,18 @@ def import_bridge(rig_root, bridge, run_root, *, expected_sha256, note):
         descriptor=stage/'source.json'
         descriptor.write_bytes(_authenticated(bridge,'source.json',manifest['descriptor_sha256'],MAX_JSON_BYTES))
         lineage=dict(sha256=expected_sha256,manifest=deepcopy(manifest),
-            target_constraints=dict(profile_sha256=profile_hash,request_sha256=sha256(run/'pet_request.json'),
+            target_constraints=dict(profile_sha256=profile_hash,request_sha256=request_hash,
                                     style_sha256=data.get('style_sha256')))
-        result=import_source(run,data,manifest['job'],descriptor,note,
-                             origin_paths=origins,rig_2d_bridge=lineage,verified_profile=definition)
+
+        def check_rig():
+            require(rig_signature(load_rig(rig_root).manifest)==manifest['rig_sha256'],
+                    'RIG_BRIDGE_STALE','Rig changed during import.')
+
+        with job_lock(rig_root):
+            check_rig()
+            result=import_source(run,data,manifest['job'],descriptor,note,
+                                 origin_paths=origins,rig_2d_bridge=lineage,verified_profile=definition,
+                                 verified_request=request,check_rig=check_rig)
     return dict(**result,bridge_sha256=expected_sha256,rig_sha256=manifest['rig_sha256'],review_status='pending')
 
 
