@@ -17,6 +17,17 @@ exceed an intended runtime budget but must fit native admission limits; every
 reduced level must meet its selected runtime budget. No target-device label
 silently replaces a numeric budget.
 
+For each mesh and level, `samples` (`--samples`, 1 to 1,024, default 128)
+caps the vertices sampled in each direction. Each direction must fit
+`pair_budget` (`--pair-budget`, 1 to 20,000,000, default 2,000,000).
+Multiply the smaller of the sample cap and the available vertex count on
+one mesh by the triangle count on the other. Check both directions.
+With 128 reduced vertices or more, the default reverse pass allows 15,625
+source triangles. For 16,128 source triangles, set `--pair-budget 2064384`
+to keep 128 samples. Lowering the sample count can miss more detail.
+Exceeding the budget raises `MODEL3D_LOD_METRIC_BUDGET`. The report records
+both settings in `policy` and actual sample counts in each part comparison.
+
 Supported simplification is smooth untextured position-only geometry. Existing
 normals require the explicit `regenerate_normals=True` policy. UVs, tangents,
 colors, morphs, skins, animation and textured meshes need a richer backend and
@@ -45,8 +56,9 @@ canonical geometry; unsupported numerical ranges fail with a structured code.
 assets through the native verified exporter, retains native source geometry and
 publishes a new directory exclusively. CLI imports capture immutable original
 files and store those originals with LOD0. Existing destinations are preserved.
-`invalidated_derivatives` compares exact mesh dependencies and returns only
-stale derivative IDs; the caller retains ownership of material/source dependency
+`invalidated_derivatives` checks each dependency against the current mesh hash.
+It returns IDs with missing or mismatched meshes and keeps rebuilt previews
+valid. The caller retains ownership of material/source dependency
 invalidation, revisions, registry publication, archives and review decisions.
 
 Run the standalone additive command (central `model3d.py` integration is separate):

@@ -36,7 +36,7 @@ def mesh_hash(mesh):
 
 
 def invalidated_derivatives(before, after, dependencies):
-    """Return names bound to changed/removed mesh fingerprints; never mutate records.
+    """Check recorded fingerprints against after only, including previews rebuilt since before.
 
     Dependencies map derivative IDs to {mesh_id: expected_mesh_hash}. Unknown
     referenced meshes invalidate. Nonmesh material/source dependencies remain
@@ -45,8 +45,8 @@ def invalidated_derivatives(before, after, dependencies):
     require(isinstance(dependencies,dict) and all(isinstance(k,str) and isinstance(v,dict)
         and all(isinstance(m,str) and isinstance(h,str) and len(h)==64 for m,h in v.items())
         for k,v in dependencies.items()),'MODEL3D_LOD_DEPENDENCY','Expected hash-bound mesh dependencies.')
-    old={m.id:mesh_hash(m) for m in before.meshes};new={m.id:mesh_hash(m) for m in after.meshes}
-    return sorted(k for k,refs in dependencies.items() if any(old.get(m)!=h or new.get(m)!=h for m,h in refs.items()))
+    new={m.id:mesh_hash(m) for m in after.meshes}
+    return sorted(k for k,refs in dependencies.items() if any(new.get(m)!=h for m,h in refs.items()))
 
 
 def repair_mesh(mesh, *, policy, limits=None):
@@ -62,10 +62,16 @@ def repair_mesh(mesh, *, policy, limits=None):
                        source_sha256=mesh_hash(mesh),result_sha256=mesh_hash(result))
 
 
+DEFAULT_SAMPLES = 128
+DEFAULT_PAIR_BUDGET = 2_000_000
+
+
 def _sample_distance(source,target,samples,pair_budget):
     # Closest point on triangles, including interiors and clamped edge segments.
     idx=np.unique(np.linspace(0,len(source.positions)-1,min(samples,len(source.positions)),dtype=int))
-    require(len(idx)*len(target.triangles)<=pair_budget,'MODEL3D_LOD_METRIC_BUDGET','Distance pair budget exceeded.')
+    pairs=len(idx)*len(target.triangles)
+    require(pairs<=pair_budget,'MODEL3D_LOD_METRIC_BUDGET','Distance pair budget exceeded.',
+            expected=pair_budget,observed=pairs,correction='Increase pair_budget or reduce samples.')
     tri=target.positions[target.triangles].astype(float);a,b,c=tri[:,0],tri[:,1],tri[:,2]
     ab=b-a;ac=c-a;n=np.cross(ab,ac);den=np.einsum('ij,ij->i',n,n)
     require(np.all(den>0) and np.isfinite(den).all(),'MODEL3D_LOD_NUMERIC','Distance metric requires stable triangles.')
@@ -100,7 +106,7 @@ def _silhouette(mesh,axes,bounds,resolution,pixel_budget):
     return mask
 
 
-def compare_meshes(source,target,*,samples=128,resolution=64,pair_budget=2_000_000,pixel_budget=4_000_000):
+def compare_meshes(source,target,*,samples=DEFAULT_SAMPLES,resolution=64,pair_budget=DEFAULT_PAIR_BUDGET,pixel_budget=4_000_000):
     """Symmetric sampled vertex-to-surface distance; three orthographic pixel IoUs."""
     require(type(samples) is int and 1<=samples<=1024 and type(resolution) is int and 8<=resolution<=256,
             'MODEL3D_LOD_METRIC','Metric samples/resolution exceed bounded ranges.')
@@ -128,9 +134,12 @@ class LODResult:
 
 
 def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,max_distance=.1,min_silhouette_iou=.85,
+                  samples=DEFAULT_SAMPLES,pair_budget=DEFAULT_PAIR_BUDGET,
                   budgets=None,per_part=None,protected_vertices=None,limits=None):
     """Generate LOD0 plus explicit increasing grid sizes. Reject unmet budgets/quality.
 
+    Each distance direction per mesh allows up to samples vertices and pair_budget
+    vertex-triangle comparisons.
     Mesh/material identities, independent parts and all texture payloads remain.
     Simplification supports smooth untextured position-only geometry; NORMAL may
     be replaced only under regenerate_normals=True. UV/hard-edge/morph data reject.
@@ -162,7 +171,7 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
             candidate=copy.deepcopy(m)
             if regenerate_normals and set(candidate.attributes)<={'NORMAL'}:candidate.attributes={}
             reduced=vertex_cluster_remesh(candidate,cell_size=size,source_version=source_version,limits=limits,protected_vertices=protected_vertices.get(m.id,()))
-            comparison=compare_meshes(m,reduced.mesh)
+            comparison=compare_meshes(m,reduced.mesh,samples=samples,pair_budget=pair_budget)
             require(comparison['sampled_surface_distance_max']<=max_distance and all(v['iou']>=min_silhouette_iou for v in comparison['silhouettes'].values()),'MODEL3D_LOD_QUALITY','LOD exceeds explicit measured quality thresholds.',asset=m.id)
             part_budget=per_part.get(m.id,{})
             require(len(reduced.mesh.positions)<=part_budget.get('vertices',limits['vertices']) and len(reduced.mesh.triangles)<=part_budget.get('triangles',limits['triangles']),'MODEL3D_LOD_BUDGET','Part exceeds its budget.',asset=m.id)
@@ -171,7 +180,7 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
         require(result.vertex_count<=budgets.get('vertices',limits['vertices']) and result.triangle_count<=budgets.get('triangles',limits['triangles']),'MODEL3D_LOD_BUDGET','LOD exceeds hard asset budget.')
         require(result.triangle_count<levels[-1].triangle_count,'MODEL3D_LOD_REDUCTION','Each requested LOD must actually reduce triangle count; choose different explicit cells.')
         levels.append(result);reports.append(dict(level=len(levels)-1,cell_size=size,vertices=result.vertex_count,triangles=result.triangle_count,parts=parts))
-    return LODResult(tuple(levels),dict(schema_version=1,kind='hatch-model3d-lods',source_version=source_version,source_meshes={m.id:mesh_hash(m) for m in geometry.meshes},policy=dict(max_distance_m=float(max_distance),min_silhouette_iou=float(min_silhouette_iou),regenerate_normals=regenerate_normals,budgets=dict(budgets),per_part=copy.deepcopy(per_part),protected_vertices={k:list(v) for k,v in protected_vertices.items()},native_limits=dict(limits)),materials_sha256=hashlib.sha256(json.dumps(geometry.materials,sort_keys=True,allow_nan=False).encode()).hexdigest(),levels=reports,source_preserved=True,limitations=['Smooth position-only remeshing; no texture/UV/hard-edge/morph simplification.','Self-intersection measurements unavailable; source orientation/manifold/boundary gates execute.','Registry publication and nonmesh dependency invalidation remain with owning lifecycle service.']))
+    return LODResult(tuple(levels),dict(schema_version=1,kind='hatch-model3d-lods',source_version=source_version,source_meshes={m.id:mesh_hash(m) for m in geometry.meshes},policy=dict(samples=samples,pair_budget=pair_budget,max_distance_m=float(max_distance),min_silhouette_iou=float(min_silhouette_iou),regenerate_normals=regenerate_normals,budgets=dict(budgets),per_part=copy.deepcopy(per_part),protected_vertices={k:list(v) for k,v in protected_vertices.items()},native_limits=dict(limits)),materials_sha256=hashlib.sha256(json.dumps(geometry.materials,sort_keys=True,allow_nan=False).encode()).hexdigest(),levels=reports,source_preserved=True,limitations=['Smooth position-only remeshing; no texture/UV/hard-edge/morph simplification.','Self-intersection measurements unavailable; source orientation/manifold/boundary gates execute.','Registry publication and nonmesh dependency invalidation remain with owning lifecycle service.']))
 
 
 def export_lods(result,destination,*,format='glb',source_snapshot=None):
@@ -211,12 +220,17 @@ def main():
     p.add_argument('--cells',required=True,nargs='+',type=float);p.add_argument('--source-version',required=True)
     p.add_argument('--regenerate-normals',action='store_true');p.add_argument('--max-distance',type=float,default=.1)
     p.add_argument('--min-silhouette-iou',type=float,default=.85);p.add_argument('--format',choices=['glb','gltf','obj'],default='glb')
+    p.add_argument('--samples',type=int,default=DEFAULT_SAMPLES,
+                   help='Distance samples per mesh direction (1–1024, default %(default)s).')
+    p.add_argument('--pair-budget',type=int,default=DEFAULT_PAIR_BUDGET,
+                   help='Vertex-triangle pairs per mesh direction (1–20000000, default %(default)s).')
     a=p.parse_args()
     try:
         with import_snapshot(a.input) as snapshot:
             model=snapshot.model
             require(not model.skeleton and not model.weights and not model.clips,'MODEL3D_LOD_ATTRIBUTE','Rigged/animated input requires a skin-aware simplifier.')
             result=generate_lods(model.geometry,cell_sizes=a.cells,source_version=a.source_version,
+                samples=a.samples,pair_budget=a.pair_budget,
                 regenerate_normals=a.regenerate_normals,max_distance=a.max_distance,min_silhouette_iou=a.min_silhouette_iou)
             export_lods(result,a.destination,format=a.format,source_snapshot=snapshot)
         print(json.dumps(result.report,sort_keys=True));return 0

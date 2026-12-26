@@ -42,6 +42,37 @@ class OptimizationTests(unittest.TestCase):
             self.assertEqual([m.id for m in level.meshes],['face','body'])
             self.assertEqual([m.material for m in level.meshes],[0,1])
             for i in [0,1]:self.assertTrue(np.any(np.all(level.meshes[0].positions==self.mesh.positions[i],axis=1)))
+    def test_dense_mesh_distance_budget(self):
+        self.geometry.meshes[0]=sphere(.5,segments=128,rings=64,name='face')
+        self.assertEqual(self.geometry.triangle_count,16128)
+        result=self.generate(samples=129,pair_budget=129*16128)
+        for level in result.report['levels']:
+            self.assertEqual(level['parts'][0]['comparison']['samples'],[129,129])
+        with self.assertRaises(RigError) as error:
+            self.generate(samples=129,pair_budget=129*16128-1)
+        self.assertEqual(error.exception.report['code'],'MODEL3D_LOD_METRIC_BUDGET')
+
+    def test_cli_distance_policy(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from model3d_interchange import export_mesh
+        from model3d_optimization import main
+        with tempfile.TemporaryDirectory() as temp:
+            source=Path(temp)/'source'
+            destination=Path(temp)/'out'
+            export_mesh(self.geometry,source)
+            args=['lod','--input',str(source/'model.glb'),'--destination',str(destination),
+                  '--cells','.08','.16','--source-version','v','--regenerate-normals',
+                  '--samples','17','--pair-budget','8976']
+            with patch.object(sys,'argv',args),redirect_stdout(StringIO()) as output:
+                status=main()
+            self.assertEqual(status,0,output.getvalue())
+            report=json.loads((destination/'lods.json').read_text())
+            self.assertEqual(report['policy']['samples'],17)
+            self.assertEqual(report['policy']['pair_budget'],8976)
+            self.assertEqual(report['levels'][0]['parts'][0]['comparison']['samples'],[17,17])
+
     def test_metrics_compare_identity_and_known_displacement(self):
         same=compare_meshes(self.mesh,self.mesh)
         self.assertLess(same['sampled_surface_distance_max'],1e-12)
@@ -63,7 +94,9 @@ class OptimizationTests(unittest.TestCase):
         other=box(name='unrelated');g=copy.deepcopy(self.geometry);g.meshes.append(other)
         deps={'face-preview':{'face':mesh_hash(g.meshes[0])},'other-preview':{'unrelated':mesh_hash(other)}}
         changed=copy.deepcopy(g);changed.meshes[0].positions*=1.1
-        self.assertEqual(invalidated_derivatives(g,changed,deps),['face-preview'])
+        deps['rebuilt']={'face':mesh_hash(changed.meshes[0])}
+        deps['missing']={'removed':mesh_hash(other)}
+        self.assertEqual(invalidated_derivatives(g,changed,deps),['face-preview','missing'])
         m=copy.deepcopy(self.mesh);m.triangles=np.concatenate([m.triangles,m.triangles[:1]])
         fixed,report=repair_mesh(m,policy={'remove_duplicate_faces':True})
         self.assertEqual(len(fixed.triangles)+1,len(m.triangles));self.assertEqual(report['after']['duplicate_faces'],0)
