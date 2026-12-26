@@ -44,6 +44,7 @@ LAYOUTS = {
     'stereo_sbs': dict(views=EYES, projections=('perspective', 'equirectangular'), half_packing=True),
     'stereo_tb': dict(views=EYES, projections=('perspective', 'equirectangular'), half_packing=True),
     'anaglyph': dict(views=EYES, projections=('perspective', 'equirectangular'), half_packing=False)}
+EYE_PLACEMENTS = ('fixed', 'turning')
 PACKINGS = ('full', 'half')
 
 
@@ -80,6 +81,7 @@ def _definitions():
             near_clip_m=distance(), far_clip_m=distance()), optional=('ipd_m',)),
         PANO360: document(PANO360, dict(
             camera=link(CAMERA, STEREO_RIG), layout=enum(*LAYOUTS), view_projection=enum(*VIEW_ASPECTS),
+            eye_placement=nullable(enum(*EYE_PLACEMENTS)),
             view_width_px=side, view_height_px=side, packing=nullable(enum(*PACKINGS)),
             horizon=nullable(obj(dict(
                 level={'type': 'boolean'},
@@ -102,10 +104,11 @@ def file_references(value):
     return [(where, item) for where, item in files if item is not None]
 
 
-def eye_offsets_m(rig):
-    """Eye positions in the camera's own axes: the left eye on -X, the right eye on +X."""
+def eye_offsets_m(rig, longitude_rad=0.):
+    """Camera-local offsets before pole merging. Use zero longitude for fixed eyes."""
+    x, z = math.cos(longitude_rad), math.sin(longitude_rad)
     half = rig.get('ipd_m', DEFAULT_IPD_M) / 2
-    return {eye: (sign * half, 0., 0.) for eye, sign in zip(EYES, (-1, 1))}
+    return {eye: (sign * half * x, 0., sign * half * z) for eye, sign in zip(EYES, (-1, 1))}
 
 
 def output_size_px(spec):
@@ -137,6 +140,16 @@ def _pano360(value):
     width, height, packing = value['view_width_px'], value['view_height_px'], value['packing']
     _check(projection in layout['projections'], 'PANO360_PROJECTION', 'This layout does not hold such views.',
            '/view_projection', expected=list(layout['projections']))
+    if layout['views'] != EYES:
+        placements = (None,)
+    elif projection == 'perspective':
+        placements = ('fixed',)
+    elif projection == 'equirectangular':
+        placements = ('turning',)
+    else:  # Both VR180 projections support real lens pairs and spherical stereo.
+        placements = EYE_PLACEMENTS
+    _check(value['eye_placement'] in placements, 'PANO360_EYE_PLACEMENT',
+           'This eye placement does not fit the layout and projection.', '/eye_placement', expected=list(placements))
     cube = value['layout'] == 'cubemap_6'
     aspect = 1 if cube else VIEW_ASPECTS[projection]
     _check(aspect is None or width == aspect * height, 'PANO360_SIZE',
@@ -161,8 +174,8 @@ def _pano360(value):
     horizon, spherical = value['horizon'], cube or projection != 'perspective'
     _check((horizon is not None) == spherical, 'PANO360_HORIZON',
            'Panoramas need a horizon setting; flat views have none, so it must be null.', '/horizon')
-    _check(horizon is None or not horizon['level'] or (camera is None) == (horizon['tilt_rad'] is not None),
-           'PANO360_HORIZON', 'Leveling needs exactly one source of the tilt: the referenced camera or tilt_rad.',
+    _check(horizon is None or not horizon['level'] or camera is None or horizon['tilt_rad'] is None,
+           'PANO360_HORIZON', 'When leveling with a camera or rig reference, tilt_rad must be null.',
            '/horizon/tilt_rad')
 
 

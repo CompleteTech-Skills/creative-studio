@@ -12,6 +12,7 @@
   },
   "layout": "vr180_sbs",
   "view_projection": "half_equirectangular",
+  "eye_placement": "turning",
   "view_width_px": 2880,
   "view_height_px": 2880,
   "packing": null,

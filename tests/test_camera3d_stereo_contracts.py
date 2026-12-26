@@ -45,9 +45,11 @@ def rig(**changes):
 
 def pano(layout='equirectangular_2_1', projection=SPHERE, size=(2048, 1024), **changes):
     flat = projection == FLAT and layout != 'cubemap_6'
+    mono = layout in ('cubemap_6', 'equirectangular_2_1')
+    placement = None if mono else ('fixed' if flat else 'turning')
     packing = 'full' if layout in ('stereo_sbs', 'stereo_tb') else None
     return dict(header(PANO360), **dict(dict(
-        camera=None, layout=layout, view_projection=projection, view_width_px=size[0], view_height_px=size[1],
+        camera=None, eye_placement=placement, layout=layout, view_projection=projection, view_width_px=size[0], view_height_px=size[1],
         packing=packing, horizon=None if flat else dict(level=True, tilt_rad=dict(pitch=.1, roll=-.2))), **changes))
 
 
@@ -168,6 +170,7 @@ class ContractTests(unittest.TestCase):
             (rig(), 'projection_mode', ('off_axis',), ('toe_in', 'Off_Axis', None)),
             (pano(), 'layout', (), ('equirectangular', 'cubemap', 'mono', None)),
             (pano(), 'view_projection', (), ('orthographic', 'mirror_ball', None)),
+            (pano(), 'eye_placement', (None,), ('rotating', 1)),
             (pano(), 'packing', (None,), ('quarter', 2)),
             (pano(), 'view_width_px', (2048,), (0, -2048, 2048.0, 16385, True, None)),
             (pano(), 'view_height_px', (1024,), (0, 1024.0, 16385)),
@@ -209,12 +212,31 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(eye_offsets_m(edit(rig(), 'ipd_m', KeyError)), dict(left=(-.0315, 0, 0), right=(.0315, 0, 0)))
         self.assertEqual(schemas()['stereo-camera-rig.schema.json']['properties']['ipd_m']['default'], .063)
 
+    def test_turning_eyes_follow_longitude(self):
+        for lon, right in ((math.pi / 2, (0, 0, .2)), (-math.pi / 2, (0, 0, -.2)),
+                           (math.pi, (-.2, 0, 0)), (math.pi / 6, (.1 * math.sqrt(3), 0, .1))):
+            with self.subTest(longitude=lon):
+                offsets = eye_offsets_m(rig(ipd_m=.4), lon)
+                for eye, sign in (('left', -1), ('right', 1)):
+                    for actual, expected in zip(offsets[eye], right, strict=True):
+                        self.assertAlmostEqual(actual, sign * expected)
+
     def test_rig_references_a_camera(self):
         self.rejects(rig(camera=reference('rig.json', kind=STEREO_RIG)), 'STEREO_SCHEMA', '/camera/kind')
         self.assertEqual(self.rejects(rig(camera=reference('optics.json', kind='camera3d-optics')), 'STEREO_SCHEMA',
                                       '/camera/kind')['expected'], dict(enum=['camera3d-camera']))
 
     # Panoramas
+
+    def test_eye_placement_for_every_layout_and_projection(self):
+        for (layout, projection), value in PANORAMAS.items():
+            for placement in (None, 'fixed', 'turning'):
+                with self.subTest(layout=layout, projection=projection, placement=placement):
+                    changed = dict(value, eye_placement=placement)
+                    if placement == value['eye_placement'] or (layout == 'vr180_sbs' and placement == 'fixed'):
+                        validate_contract(changed)
+                    else:
+                        self.rejects(changed, 'PANO360_EYE_PLACEMENT', '/eye_placement')
 
     def test_views_fit_their_layout(self):
         for (layout, projection), value in PANORAMAS.items():
@@ -295,7 +317,7 @@ class ContractTests(unittest.TestCase):
                 self.rejects(dict(value, horizon=other), 'PANO360_HORIZON', '/horizon')
         tilt, camera = dict(pitch=0, roll=0), reference('a.json')
         for source, level, tilt_rad, valid in (
-                (None, True, tilt, True), (None, True, None, False), (camera, True, None, True),
+                (None, True, tilt, True), (None, True, None, True), (camera, True, None, True),
                 (camera, True, tilt, False), (None, False, None, True), (None, False, tilt, True),
                 (camera, False, None, True), (camera, False, tilt, True)):
             with self.subTest(camera=source is not None, level=level, tilt=tilt_rad):
@@ -308,6 +330,8 @@ class ContractTests(unittest.TestCase):
     def test_cube_faces_are_unmirrored_views(self):
         self.assertEqual(list(CUBE_FACES), ['+X', '-X', '+Y', '-Y', '+Z', '-Z'])
         self.assertEqual(LAYOUTS['cubemap_6']['views'], tuple(CUBE_FACES))
+        self.assertEqual(CUBE_FACES['+Y']['up'], (0, 0, 1))
+        self.assertEqual(CUBE_FACES['-Y']['up'], (0, 0, -1))
         for name, face in CUBE_FACES.items():
             with self.subTest(face=name):
                 (a, b, c), (d, e, f) = face['forward'], face['up']
@@ -393,8 +417,26 @@ class FileTests(unittest.TestCase):
         report = self.run_cli('validate', '--file', self.root / 'shots/rig.json', '--root', self.root)
         self.assertEqual(report['files'], 2)
         self.fails(None, 'RIG_MISSING_ASSET', '/camera', name='shots/rig.json')
+        self.fails(edit(value, 'extensions/0/payload/bytes', 4), 'STEREO_SIZE', '/extensions/0/payload')
         self.fails(edit(value, 'extensions/0/payload/bytes', 6), 'STEREO_SIZE', '/extensions/0/payload')
         self.fails(edit(value, 'extensions/0/payload/sha256', '0' * 64), 'STEREO_HASH', '/extensions/0/payload')
+
+    def test_leveling_with_caller_camera_directly_or_through_rig(self):
+        inner = self.write('rig.json', rig(camera=None))
+        link = reference('rig.json', inner, STEREO_RIG, 'sample')
+        for source in (None, link):
+            with self.subTest(source=source):
+                value = pano('stereo_tb', camera=source, horizon=dict(level=True, tilt_rad=None))
+                self.write('level.json', value)
+                self.assertTrue(self.run_cli('validate', '--file', self.root / 'level.json')['ok'])
+        self.fails(pano('stereo_tb', camera=link), 'PANO360_HORIZON', '/horizon/tilt_rad')
+
+    def test_reference_kind_and_version_must_match(self):
+        for document in (pano(), rig(camera=None, version='2.0.0')):
+            with self.subTest(kind=document['kind']):
+                inner = self.write('other.json', document)
+                link = reference('other.json', inner, STEREO_RIG, 'sample')
+                self.fails(pano('stereo_tb', FLAT, camera=link), 'STEREO_REFERENCE', '/camera')
 
     def test_referenced_records_are_checked(self):
         self.fails(rig(camera=reference('missing.json')), 'RIG_MISSING_ASSET', '/camera')
@@ -422,9 +464,26 @@ class FileTests(unittest.TestCase):
         with mock.patch.object(camera3d_stereo, 'MAX_RECORD_BYTES', 10):
             self.fails(rig(camera=None), 'STEREO_LIMIT', '--file')
 
+    def test_overlong_folder_is_private(self):
+        folder = self.root / ('x' * 300)
+        self.fails(None, 'STEREO_IO', name=folder / 'rig.json')
+        self.fails(rig(camera=None), 'STEREO_IO', root=folder)
+        with mock.patch.dict(os.environ, HATCH_BLENDER=str(folder / 'blender')):
+            self.assertFalse(self.run_cli('capabilities')['executables']['blender']['available'])
+
+    def test_unsafe_open_messages_are_replaced(self):
+        for error, code in ((RigError('RIG_PATH', HOME), 'RIG_PATH'),
+                            (RigError('RIG_PAYLOAD_IO', HOME), 'RIG_PAYLOAD_IO'),
+                            (RuntimeError(HOME), 'STEREO_IO')):
+            with self.subTest(code=code), mock.patch.object(camera3d_stereo, 'open_payload', side_effect=error):
+                report = self.fails(None, code, '--file')
+                self.assertEqual(report['message'], 'Cannot safely open this file.')
+
     def test_locations_are_not_repeated(self):
         self.fails(None, 'RIG_MISSING_ASSET', '--file', name='missing.json')
         self.fails(None, 'STEREO_IO', name='missing/rig.json')
+        with mock.patch.object(os.path, 'realpath', side_effect=PermissionError(13, 'denied', HOME)):
+            self.fails(None, 'STEREO_IO')
         self.fails(rig(camera=None), 'STEREO_IO', root=self.root / 'missing')
         self.assertFalse(self.run_cli('validate', '--file', self.root)['ok'])
         with mock.patch.object(camera3d_stereo, 'open_payload', side_effect=PermissionError(13, 'denied', HOME)):
@@ -447,6 +506,8 @@ class FileTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stderr)['error']['code'], 'STEREO_DEPENDENCY')
         report = json.loads(result.stdout)
+        self.assertEqual(report['camera_axes'], dict(right='+X', up='+Y', forward='-Z'))
+        self.assertEqual(report['eye_placements'], ['fixed', 'turning'])
         self.assertEqual(report['contracts'], ['stereo-camera-rig', 'pano360-spec'])
         self.assertEqual((report['defaults'], report['eye_order']), (dict(ipd_m=.063), ['left', 'right']))
         self.assertEqual(set(report['layouts']), set(LAYOUTS))

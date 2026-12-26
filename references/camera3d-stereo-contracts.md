@@ -38,13 +38,13 @@ right-handed with +Y up, and the actor faces +Z.
 
 The left eye always comes first:
 
-| Eye | Position in camera axes | Side by side | Top and bottom | Red-cyan anaglyph |
+| Eye | Fixed position in camera axes | Side by side | Top and bottom | Red-cyan anaglyph |
 | --- | --- | --- | --- | --- |
 | left | `(-ipd_m / 2, 0, 0)` | left half | upper half | seen through the red filter |
 | right | `(+ipd_m / 2, 0, 0)` | right half | lower half | seen through the cyan filter |
 
 `camera3d_stereo_contracts.eye_offsets_m(rig)` returns these positions and applies the
-default eye distance.
+default eye distance. For turning eyes, pass the longitude in radians as the second argument.
 
 ## `stereo-camera-rig`
 
@@ -53,11 +53,11 @@ default eye distance.
 | `camera` | Reference to the `camera3d-camera` halfway between the eyes, or null when the caller supplies it |
 | `projection_mode` | `off_axis` or `parallel` |
 | `ipd_m` | Distance between the eyes, 0.000001 to 10. 0.063 when left out |
-| `convergence_distance_m` | Distance of the zero-parallax plane. Null for `parallel` |
+| `convergence_distance_m` | Distance to the zero-parallax plane for flat views or sphere for panoramas. Null for `parallel` |
 | `comfort_max_disparity_deg` | Largest comfortable angular disparity, above 0 and at most 180 |
 | `near_clip_m`, `far_clip_m` | Clip distances of both eyes. They replace those in the camera's optics |
 
-Both modes keep the two viewing directions parallel. Neither turns the eyes inward, because
+For flat views, both modes keep the camera axes parallel. Neither turns the eyes inward, because
 that shifts the image corners vertically.
 
 - `off_axis` shifts each eye's image sideways, on top of the camera's own lens shift, so that
@@ -67,7 +67,7 @@ that shifts the image corners vertically.
   beyond `near_clip_m`, which is at least 0.000001.
 - `parallel` leaves both images unshifted, so only points at infinity coincide.
 
-The disparity of a point at distance `d` straight ahead is the difference between two angles
+For this flat pair, the disparity of a point at distance `d` straight ahead is the difference between two angles
 at which the eyes meet: `2 atan(ipd_m / 2d)` for the point, minus the same angle for the
 convergence distance, or minus zero for `parallel`. The limit applies to its absolute value.
 
@@ -78,6 +78,7 @@ convergence distance, or minus zero for `parallel`. The limit applies to its abs
 | `camera` | Reference to a `camera3d-camera`, or to a `stereo-camera-rig` for a layout with two eyes. Null when the caller supplies it or the images already exist |
 | `layout` | How the views form the output, see below |
 | `view_projection` | What one view covers, see below |
+| `eye_placement` | `fixed` or `turning` for two eyes, otherwise null |
 | `view_width_px`, `view_height_px` | Size of one view as it is rendered: one cube face, one eye or the whole panorama |
 | `packing` | `full` or `half` for `stereo_sbs` and `stereo_tb`, otherwise null |
 | `horizon` | Leveling of a panorama, null for flat views |
@@ -133,15 +134,50 @@ Each cube face is the plain view of a camera at the center of the cube:
 
 OpenGL and WebGL cube textures store mirrored faces, so faces from them need converting.
 
+### Stereo eye placement and rays
+
+For `equirectangular_2_1` and `cubemap_6`, set `eye_placement` to null. For a stereo
+layout, choose by the projection of each eye.
+
+| Projection | Required `eye_placement` |
+| --- | --- |
+| `perspective` | `fixed` |
+| `equirectangular` | `turning` |
+| `half_equirectangular` or `fisheye_equidistant` (VR180) | `fixed` for a physical lens pair or `turning` for spherical stereo |
+
+Fixed eyes use the positions in the eye table at every pixel. Turning eyes follow
+longitude so that the left eye stays on the viewer's left even when looking backward.
+For a pixel at longitude `lon`, use `eye_offsets_m(rig, lon)`. The right eye lies at
+`(ipd_m / 2) * (cos lon, 0, sin lon)` and the left eye at the opposite offset.
+For turning eyes, scale both offsets equally toward zero as the absolute latitude
+approaches 90 degrees. At either pole both eyes coincide at the camera center,
+independent of longitude.
+
+For either placement in a spherical view, let `d` be the unit direction of the pixel
+defined above and `e` the eye offset after any pole adjustment. Start the ray at `e`
+relative to the camera center.
+
+- With `parallel`, use direction `d` for both rays.
+- With `off_axis`, aim each ray at `convergence_distance_m * d` relative to the
+  camera center. Its direction is `normalize(convergence_distance_m * d - e)`.
+  The two rays meet on a sphere whose radius must exceed `near_clip_m`.
+
 ### Horizon
 
 `horizon.level` false keeps the panorama fixed to the camera, tilt included. True removes the
 camera's pitch and roll in every frame, so that the horizon stays straight and level. The
 heading does not change.
 
-Leveling needs exactly one source for the tilt. With a referenced camera, that camera's own
-rotation is the source and `tilt_rad` is null. Without one, `tilt_rad` gives the fixed tilt of
-the existing images. When `level` is false, `tilt_rad` may record a measured tilt or be null.
+When `level` is true, resolve one tilt source per frame.
+
+| `camera` | `tilt_rad` | Source |
+| --- | --- | --- |
+| Camera or rig reference | null | Use the camera rotation. Follow a rig to its camera, using the caller's camera if the rig leaves it null. |
+| null | null | Use the caller's camera rotation, including animation. |
+| null | pitch and roll | Use the fixed measured tilt of existing images. |
+
+A camera or rig reference together with explicit tilt is invalid when leveling.
+When `level` is false, `tilt_rad` may record a measured tilt or be null.
 
 `pitch` turns the camera about its +X axis: positive looked up. `roll` turns it about its +Z
 axis, which points back at the viewer: positive raised the camera's right side. Roll applies
@@ -149,6 +185,16 @@ first, so a level direction `v` lies at `Rz(-roll) Rx(-pitch) v` in the tilted i
 
 Level a stereo panorama by turning the rig before it renders. Turning two finished images
 would tilt the line between the eyes and add vertical disparity.
+
+### Checks for consumers
+
+- Refuse leveling if the required camera or measured tilt is unavailable. Validation
+  cannot check what the caller will supply. This version has no heading adjustment.
+- Resolve the optics before solving a stereo pair and reject orthographic cameras.
+- For turning eyes, the renderer must define the pole merge angles and taper.
+  This version has no fields for those angles.
+- Blender ignores convergence for fixed eyes in a panorama. For fixed `off_axis`
+  VR180, an adapter must implement the ray rule above or refuse the request.
 
 A valid record is a consistent request. It does not prove that anything was rendered, that a
 pair is comfortable to watch or that a headset accepts the result.

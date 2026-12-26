@@ -12,6 +12,7 @@
   },
   "layout": "equirectangular_2_1",
   "view_projection": "equirectangular",
+  "eye_placement": null,
   "view_width_px": 4096,
   "view_height_px": 2048,
   "packing": null,

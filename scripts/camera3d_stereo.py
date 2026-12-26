@@ -11,9 +11,9 @@ import shutil
 import sys
 
 import camera3d_contracts
-from camera3d_stereo_contracts import (CAMERA, CUBE_FACES, DEFAULT_IPD_M, EYES, KINDS, LAYOUTS, MAX_FILE_BYTES,
-                                       MAX_PIXELS, MAX_SIDE, PACKINGS, PROJECTION_MODES, STAGE, VERSION,
-                                       file_references, validate_contract)
+from camera3d_stereo_contracts import (CAMERA, CUBE_FACES, DEFAULT_IPD_M, EYES, EYE_PLACEMENTS, KINDS, LAYOUTS,
+                                       MAX_FILE_BYTES, MAX_PIXELS, MAX_SIDE, PACKINGS, PROJECTION_MODES,
+                                       STAGE, VERSION, file_references, validate_contract)
 from rig_errors import RigError, decode_json, open_payload, require
 
 MAX_RECORD_BYTES = camera3d_contracts.MAX_BYTES
@@ -23,13 +23,14 @@ def capabilities():
     """Report the contracts and conventions without importing or starting a tool."""
     configured = os.environ.get('HATCH_BLENDER')
     # As in rig_blender.find_blender: a file path, never a name to look up.
-    blender = Path(configured).is_file() if configured else shutil.which('blender') is not None
+    blender = os.path.isfile(configured) if configured else shutil.which('blender') is not None
     return dict(schema_version=1, implementation_version=VERSION, contracts=list(KINDS),
                 executables=dict(blender=dict(available=blender)),
                 limits=dict(image_side_px=MAX_SIDE, image_pixels=MAX_PIXELS, record_bytes=MAX_RECORD_BYTES,
                             file_bytes=MAX_FILE_BYTES),
                 defaults=dict(ipd_m=DEFAULT_IPD_M), projection_modes=list(PROJECTION_MODES),
-                eye_order=list(EYES), layouts=LAYOUTS, packings=list(PACKINGS),
+                eye_order=list(EYES), eye_placements=list(EYE_PLACEMENTS),
+                layouts=LAYOUTS, packings=list(PACKINGS),
                 camera_axes=dict(right='+X', up='+Y', forward='-Z'), cube_faces=CUBE_FACES,
                 implemented=['strict-contract-validation', 'hash-bound-file-verification'],
                 not_implemented=['stereo-pair-solving', 'comfort-check', 'cubemap-reprojection',
@@ -107,11 +108,14 @@ def _verify(root, value, prefix=''):
 def validate_file(path, root=None):
     """Validate one record and the exact bytes of every file it declares under root."""
     path = Path(path)
-    # realpath() leaves a link loop unresolved, so is_dir() refuses it; Path.resolve() may raise.
-    folder = Path(os.path.realpath(path.parent))
-    root = folder if root is None else Path(os.path.realpath(root))
+    # realpath() leaves a link loop unresolved, so isdir() refuses it; Path.resolve() may raise.
+    try:
+        folder = Path(os.path.realpath(path.parent))
+        root = folder if root is None else Path(os.path.realpath(root))
+    except OSError:
+        raise RigError('STEREO_IO', 'Cannot resolve the record or reference folder.', stage=STAGE) from None
     for directory, option in ((folder, 'The folder of --file'), (root, '--root')):
-        require(directory.is_dir(), 'STEREO_IO', option + ' is not an existing folder.', stage=STAGE)
+        require(os.path.isdir(directory), 'STEREO_IO', option + ' is not an existing folder.', stage=STAGE)
     value = validate_contract(_read_record(folder, path.name, '--file'))
     files = _verify(root, value)
     return dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],

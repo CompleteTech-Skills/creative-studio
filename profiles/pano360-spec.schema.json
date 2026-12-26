@@ -82,6 +82,19 @@
         "fisheye_equidistant"
       ]
     },
+    "eye_placement": {
+      "anyOf": [
+        {
+          "enum": [
+            "fixed",
+            "turning"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "view_width_px": {
       "type": "integer",
       "minimum": 1,
@@ -206,6 +219,7 @@
     "camera",
     "layout",
     "view_projection",
+    "eye_placement",
     "view_width_px",
     "view_height_px",
     "packing",
