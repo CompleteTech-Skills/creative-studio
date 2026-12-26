@@ -380,6 +380,20 @@ def descendants(data, name):
         found |= more
 
 
+def _native_owner_present(path):
+    """Probe without following links or exposing host paths on lookup failure."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        from rig_errors import RigError
+        reason = os.strerror(exc.errno) if isinstance(exc.errno, int) else 'Unknown host error'
+        raise RigError('DIRECTOR_BUDGET_PATH', f'Native owner lookup failed: {reason}.',
+                       stage='budget') from None
+    return True
+
+
 def _native_budget(root, data, *, recovery=False):
     if type(recovery) is not bool:
         raise ValueError('recovery mode must be explicit')
@@ -391,8 +405,7 @@ def _native_budget(root, data, *, recovery=False):
         # Avoid new imports for ordinary legacy runs, but never forget a policy
         # enrollment retained outside an older restorable run manifest.
         candidates = (Path(root).resolve(), *Path(root).resolve().parents)
-        if any((owner / 'director-budget-owner.json').exists() or
-               (owner / 'director-budget-owner.json').is_symlink() for owner in candidates):
+        if any(_native_owner_present(owner / 'director-budget-owner.json') for owner in candidates):
             from director_budget import reject_legacy_budget_rollback
             reject_legacy_budget_rollback(root, data)
         return None

@@ -16,7 +16,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
-from typing import Iterator, Literal, NoReturn, Protocol, TypeVar, cast
+from typing import BinaryIO, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
 
 from asset_library_types import (AssetAnnotations, AssetFile, AssetFormat, AssetRef, AssetVersion,
                                  SceneAssetReference)
@@ -67,6 +67,19 @@ def _bounded_integer(value: int | float, minimum: int, maximum: int, *,
     return int(value)
 
 
+@contextmanager
+def _owned_stream(fd: int) -> Iterator[BinaryIO]:
+    """Read ``fd`` as a stream and always close it.
+
+    ``os.fdopen`` leaves the descriptor open when it refuses it, as for a folder.
+    """
+    try:
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
+
+
 def _windows_source_path(path: str) -> str:
     path = ntpath.normcase(path)
     if path.startswith('\\\\?\\unc\\'):
@@ -105,6 +118,10 @@ def _read_source_at(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
         info = component.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('SYMLINK', 'Source paths cannot contain symlinks or reparse points.', component)
+        if component == path and stat.S_ISDIR(info.st_mode):
+            # Keep the library's source error for directories without opening them.
+            raise RigError('LIBRARY_SOURCE', 'Expected a regular file.', asset=str(path),
+                           expected='regular file', observed='directory')
         if component == path and not stat.S_ISREG(info.st_mode):
             _fail('PAYLOAD', 'Expected a bounded regular file.', path)
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
@@ -130,7 +147,7 @@ def _read_source_at(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
             os.close(parent_fd)
     else:
         fd = os.open(path, flags)
-    with os.fdopen(fd, 'rb') as stream:
+    with _owned_stream(fd) as stream:
         if windows:
             # Check the kernel handle's normalized final location before any
             # bytes are read. This catches a raced junction/ancestor redirect.

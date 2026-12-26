@@ -47,6 +47,8 @@ def read_input_at(path, label, limit=MAX_SOURCE_BYTES):
     except RigError as exc:
         code = exc.report['code']
         system = exc.report.get('observed') if code == 'LIBRARY_SOURCE' else None
+        if code == 'LIBRARY_SOURCE' and exc.report.get('expected') == 'regular file':
+            code = 'LIBRARY_PAYLOAD'
         reason = {'LIBRARY_SYMLINK': 'must be a regular file, not a symbolic link or reparse point',
                   'LIBRARY_PAYLOAD': f'must be a regular file of at most {limit} bytes',
                   }.get(code, 'cannot be read safely' + (': ' + system if system else ''))

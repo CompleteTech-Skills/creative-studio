@@ -1,5 +1,6 @@
 """Files named on the hatch.py command line are read through one bounded, strict JSON loader."""
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -172,6 +173,15 @@ class HatchInputBoundsTests(unittest.TestCase):
             path.write_text(payload, encoding='utf-8')
             with self.subTest(number=name), self.assertRaisesRegex(InputFileError, 'finite'):
                 read_input_json(path, 'sample')
+
+    def test_failed_input_stream_closes_descriptor_and_hides_path(self):
+        failure = PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(self.regular))
+        with patch('os.fdopen', side_effect=failure) as stream, self.assertRaises(InputFileError) as caught:
+            read_input_json(self.regular, 'sample')
+        stream.assert_called_once()
+        with self.assertRaises(OSError):
+            os.fstat(stream.call_args.args[0])
+        self.assertEqual(str(caught.exception), f'sample cannot be read safely: {failure.strerror} (LIBRARY_SOURCE)')
 
     def test_missing_files_folders_and_broken_json_are_refused_without_local_paths(self):
         broken = {'missing.json': None, 'folder.json': None, 'empty.json': b'', 'latin.json': b'{"a": "\xff"}',
