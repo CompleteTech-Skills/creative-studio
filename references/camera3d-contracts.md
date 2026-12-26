@@ -5,6 +5,8 @@ interactive authoring, motion, tracking, and production demonstration requiremen
 remain in #76–#82. A structurally admitted path or constraint is authoring intent;
 it is not evidence that a path solver, collision solver, renderer or editor ran.
 No visual or human production approval is created by these contracts.
+[Camera support rigs](camera3d-rigs.md) calculate dolly, jib, Steadicam and
+handheld motion as transforms in this coordinate system.
 
 ## Inspected baseline and owners
 
