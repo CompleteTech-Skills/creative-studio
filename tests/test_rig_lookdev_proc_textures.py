@@ -447,7 +447,7 @@ class CommandTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='private-folder-')
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.output = self.root / 'set'
 
     def run_cli(self, *args):
@@ -468,6 +468,12 @@ class CommandTests(unittest.TestCase):
             self.assertNotIn(hidden, json.dumps(result))
         self.assertEqual(sorted(path.name for path in self.root.iterdir()), before)
 
+    def assert_outputs_and_empty_wrappers(self, *outputs):
+        wrappers = set(self.root.glob('.textures-*'))
+        self.assertEqual(set(self.root.iterdir()), wrappers | set(outputs))
+        for wrapper in wrappers:
+            self.assertEqual(list(wrapper.iterdir()), [])
+
     def test_generate_writes_a_complete_set(self):
         status, result = self.generate('--parameter', 'columns=2', '--parameter', 'rows=2', '--seed', '9',
                                        '--tile-size-meters', '0.75',
@@ -476,7 +482,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(status, 0, result)
         self.assertEqual(sorted(path.name for path in self.output.iterdir()),
                          sorted(name + suffix for name in proc.MAPS for suffix in ('.json', '.png')))
-        self.assertEqual([path.name for path in self.root.iterdir()], ['set'])
+        self.assert_outputs_and_empty_wrappers(self.output)
         self.assertEqual(result['recipe'], proc.recipe(
             'grid_tile', width=96, height=64, seed=9, tile_size_meters=.75,
             parameters=dict(columns=2, rows=2), color_low=(0, 0, 0), color_high=(1, 1, 1)))
@@ -516,6 +522,60 @@ class CommandTests(unittest.TestCase):
                     with self.assertRaises(RigError):
                         proc.write_set(self.root / f"{target}-{extra}", images, docs)
                     self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_records_reject_changed_png_with_original_map_identity(self):
+        spec, maps = small('grid_tile')
+        maps['height'] = maps['height']._replace(png=maps['metallic'].png)
+        with self.assertRaises(RigError):
+            proc.texture_records(spec, maps, 'tiles')
+
+    def test_write_rejects_changed_png_even_with_updated_file_hash(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
+        maps['height'] = maps['height']._replace(png=maps['metallic'].png)
+        records['height']['file'] = dict(records['metallic']['file'], path='height.png')
+        with self.assertRaises(RigError):
+            proc.write_set(self.output, maps, records)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'Windows pins ancestors against moves')
+    def test_parent_replacement_before_writes_cannot_redirect_the_set(self):
+        parent, moved = self.root / 'parent', self.root / 'moved'
+        parent.mkdir()
+        stage = proc.private_stage_fd
+
+        @contextlib.contextmanager
+        def move_parent(*args, **kwargs):
+            with stage(*args, **kwargs) as descriptor:
+                parent.rename(moved)
+                parent.mkdir()
+                yield descriptor
+
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
+        with mock.patch.object(proc, 'private_stage_fd', move_parent):
+            proc.write_set(parent / 'set', maps, records)
+        self.assertEqual(list(parent.iterdir()), [])
+        self.assertEqual(len(list((moved / 'set').iterdir())), 12)
+
+    @unittest.skipUnless(os.name == 'posix', 'Windows pins the wrapper against moves')
+    def test_replaced_wrapper_cannot_redirect_publication(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
+        publish = proc.rename_no_replace_at
+
+        def replace_wrapper(*args):
+            wrapper, = self.root.glob('.textures-*')
+            wrapper.rename(self.root / 'moved')
+            (wrapper / 'set').mkdir(parents=True)
+            publish(*args)
+            self.assertTrue((wrapper / 'set').is_dir())
+
+        with mock.patch.object(proc, 'rename_no_replace_at', replace_wrapper):
+            proc.write_set(self.output, maps, records)
+        for key, item in maps.items():
+            self.assertEqual((self.output / (key + '.png')).read_bytes(), item.png)
+            self.assertEqual((self.output / (key + '.json')).read_bytes(), canonical_bytes(records[key]))
 
     def test_write_rejects_a_substituted_map_even_with_matching_file_metadata(self):
         spec, maps = small('grid_tile')
@@ -609,14 +669,20 @@ class CommandTests(unittest.TestCase):
     def test_a_folder_that_appears_meanwhile_is_kept(self):
         spec, maps = small('grid_tile')
         records = proc.texture_records(spec, maps, 'tiles')
-        publish = proc._rename_no_replace
+        if os.name == 'nt':
+            from atomic_windows import PrivateStage
+            owner, method = PrivateStage, 'publish_to'
+        else:
+            owner, method = proc, 'rename_no_replace_at'
+        publish = getattr(owner, method)
 
-        def late(stage, destination):
+        def late(*args):
+            destination = self.root / args[-1]
             destination.mkdir()
             (destination / 'mine').write_bytes(b'mine')
-            publish(stage, destination)
+            publish(*args)
 
-        with mock.patch.object(proc, '_rename_no_replace', late):
+        with mock.patch.object(owner, method, late):
             status, result = self.generate()
             other = self.root / 'other'
             with self.assertRaises(RigError) as caught:
@@ -628,12 +694,13 @@ class CommandTests(unittest.TestCase):
         for destination in (self.output, other):
             self.assertEqual([path.name for path in destination.iterdir()], ['mine'])
             self.assertEqual((destination / 'mine').read_bytes(), b'mine')
-        self.assertEqual({path.name for path in self.root.iterdir()}, {'set', 'other'})
+        self.assert_outputs_and_empty_wrappers(self.output, other)
 
     def test_output_preflight_and_staging_errors_hide_paths(self):
         spec, maps = small('grid_tile')
         records = proc.texture_records(spec, maps, 'tiles')
-        for owner, method in ((Path, 'is_dir'), (os.path, 'lexists'), (tempfile, 'TemporaryDirectory')):
+        staging = 'windows_private_stage' if os.name == 'nt' else 'private_stage_fd'
+        for owner, method in ((Path, 'is_dir'), (os.path, 'lexists'), (proc, staging)):
             with self.subTest(method=method):
                 failure = OSError(errno.EACCES, 'Permission denied', str(self.output))
                 with mock.patch.object(owner, method, side_effect=failure), self.assertRaises(RigError) as caught:

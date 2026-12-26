@@ -17,7 +17,10 @@ all three. Success prints a JSON report, failure prints a JSON error to stderr a
 with status 2.
 
 `--output` is a new folder, which appears only when it is complete. An existing path is
-never replaced. It holds a PNG and a `texture3d` record for each map:
+never replaced. Use an existing parent directory without symlinks or `..` components.
+Publication leaves an empty `.textures-*` staging directory beside the output because
+removing it by name could delete a replacement. The output holds a PNG and a
+`texture3d` record for each map:
 
 | Map | Role | Content |
 | --- | --- | --- |
@@ -93,7 +96,8 @@ write_set('textures/patina', maps, records)
 ```
 
 Each map stores its original name in `key` and its recipe digest in `recipe_sha256`.
-Both `texture_records` and `write_set` reject maps filed under a different name.
+Both `texture_records` and `write_set` check the name and compare the PNG bytes with
+the `png_sha256` digest saved during synthesis.
 Pass the unchanged recipe to `texture_records`. Before publishing, `write_set` checks that all six maps,
 record descriptions and source hashes agree on that recipe.
 

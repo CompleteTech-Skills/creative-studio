@@ -19,9 +19,8 @@ import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 
-from atomic_publish import _rename_no_replace
+from atomic_publish import pinned_directory_fd, private_stage_fd, rename_no_replace_at, windows_private_stage
 from lookdev_contracts import canonical_bytes, portable_path, validate_resource
 from lookdev_textures import Limits, verify_texture_document
 from rig_errors import RigError, require, timestamp
@@ -40,7 +39,7 @@ UNKNOWN = 'NOASSERTION'
 Parameter = namedtuple('Parameter', 'default minimum maximum whole meaning', defaults=(False, ''))
 Pattern = namedtuple('Pattern', 'summary tile_size_meters color_low color_high parameters')
 MapKind = namedtuple('MapKind', 'role encoding channels')
-TextureMap = namedtuple('TextureMap', 'png pixels_sha256 edge_delta recipe_sha256 key')
+TextureMap = namedtuple('TextureMap', 'png pixels_sha256 edge_delta recipe_sha256 key png_sha256')
 
 MAPS = {'base_color': MapKind('base-color', 'srgb', 3), 'normal': MapKind('normal', 'data', 3),
         'roughness': MapKind('roughness', 'data', 1), 'metallic': MapKind('metallic', 'data', 1),
@@ -409,8 +408,9 @@ def synthesize(pattern, **options):
     for name, value in pixels.items():
         stream = io.BytesIO()
         image.fromarray(value).save(stream, format='PNG', compress_level=6)
-        result[name] = TextureMap(stream.getvalue(), hashlib.sha256(value.tobytes()).hexdigest(),
-                                  seams[name], digest, name)
+        png = stream.getvalue()
+        result[name] = TextureMap(png, hashlib.sha256(value.tobytes()).hexdigest(),
+                                  seams[name], digest, name, hashlib.sha256(png).hexdigest())
     return spec, result
 
 
@@ -429,8 +429,10 @@ def _text(value, limit, name):
     return value
 
 
-def _check_map_key(key, item):
+def _check_map(key, item):
     _check(key in MAPS and item.key == key, 'MAP', 'Expected a known map under its original key.')
+    _check(isinstance(item.png, bytes) and hashlib.sha256(item.png).hexdigest() == item.png_sha256,
+           'MAP', 'PNG does not match the synthesized map.', key)
 
 
 def texture_records(spec, maps, name, *, folder='', created_at=None, attribution=None, license_id=UNKNOWN,
@@ -467,7 +469,7 @@ def texture_records(spec, maps, name, *, folder='', created_at=None, attribution
                            asset='folder') from None
     records = {}
     for key, item in maps.items():
-        _check_map_key(key, item)
+        _check_map(key, item)
         _check(item.recipe_sha256 == digest, 'RECIPE', 'Map was made with a different recipe.')
         kind = MAPS[key]
         path = (folder + '/' if folder else '') + key + '.png'
@@ -477,11 +479,36 @@ def texture_records(spec, maps, name, *, folder='', created_at=None, attribution
             schema_version=1, kind='texture3d', id=name + '-' + kind.role, version='1.0.0',
             description=description, dependencies=[], capabilities=[], validation_status='unvalidated',
             provenance=provenance, role=kind.role, encoding=kind.encoding,
-            file=dict(path=path, bytes=len(item.png), sha256=hashlib.sha256(item.png).hexdigest()),
+            file=dict(path=path, bytes=len(item.png), sha256=item.png_sha256),
             width=spec['width'], height=spec['height'], channels=kind.channels, bit_depth=8,
             wrap='repeat', filter='mipmap',
             normal_orientation='opengl-positive-y' if key == 'normal' else 'not-applicable'))
     return records
+
+
+def _publish_files(destination, files):
+    """Keep the parent and private stage pinned from creation through exclusive rename."""
+    if os.name == 'nt':
+        with windows_private_stage(destination.parent, prefix='.textures-') as stage:
+            for name, data in files.items():
+                with (stage.path / name).open('xb') as stream:
+                    stream.write(data)
+            stage.publish_to(destination)
+        return
+
+    with pinned_directory_fd(destination.parent) as parent, private_stage_fd(parent, prefix='.textures-') as stage:
+        os.mkdir('set', dir_fd=stage)
+        payload = os.open('set', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
+        try:
+            def opener(name, flags):
+                return os.open(name, flags | os.O_NOFOLLOW, dir_fd=payload)
+
+            for name, data in files.items():
+                with open(name, 'xb', opener=opener) as stream:
+                    stream.write(data)
+        finally:
+            os.close(payload)
+        rename_no_replace_at(stage, 'set', parent, destination.name)
 
 
 def write_set(destination, maps, records):
@@ -496,36 +523,38 @@ def write_set(destination, maps, records):
         _check(maps.keys() == records.keys() == MAPS.keys(), 'SET',
                'Expected one image and record for each of the six maps.')
         digest = maps['base_color'].recipe_sha256
-        for key, item in maps.items():
-            _check_map_key(key, item)
-            _check(item.recipe_sha256 == digest, 'SET', 'All maps must come from the same recipe.')
         # The shared decoder budgets 96 working bytes per pixel. Admit the full generator range.
         limits = Limits(pixels=MAX_SIZE ** 2, working_bytes=96 * MAX_SIZE ** 2)
-        with tempfile.TemporaryDirectory(prefix='.textures-', dir=destination.parent) as temporary:
-            stage = Path(temporary) / 'set'
-            stage.mkdir()
-            shared_folder = None
-            for name, kind in MAPS.items():
-                png, record = maps[name].png, records[name]
-                try:
-                    image_format = verify_texture_document(record, png, limits=limits).format
-                except RigError:
-                    # Schema errors can quote private paths or other supplied values.
-                    raise RigError('PROC_TEXTURE_RECORD', 'Invalid texture record or image.',
-                                   stage='lookdev', asset=name) from None
-                _check(_recipe_digest(record.get('description', '')) == digest
-                       and record['provenance']['source_hashes'] == [digest], 'RECORD',
-                       'Record does not match the recipe used to make the maps.', name)
-                folder, _, filename = record['file']['path'].rpartition('/')
-                if shared_folder is None:
-                    shared_folder = folder
-                _check(folder == shared_folder, 'RECORD', 'All maps must share one record folder.', name)
-                _check(image_format == 'PNG' and filename == name + '.png'
-                       and (record['role'], record['encoding'], record['channels']) == kind
-                       and record['bit_depth'] == 8, 'RECORD', 'Record does not match the map.', name)
-                (stage / (name + '.png')).write_bytes(png)
-                (stage / (name + '.json')).write_bytes(canonical_bytes(record))
-            _rename_no_replace(stage, destination)
+        files = {}
+        shared_folder = None
+        for name, kind in MAPS.items():
+            item, record = maps[name], records[name]
+            _check_map(name, item)
+            _check(item.recipe_sha256 == digest, 'SET', 'All maps must come from the same recipe.')
+            png = item.png
+            try:
+                image_format = verify_texture_document(record, png, limits=limits).format
+            except RigError:
+                # Schema errors can quote private paths or other supplied values.
+                raise RigError('PROC_TEXTURE_RECORD', 'Invalid texture record or image.',
+                               stage='lookdev', asset=name) from None
+            _check(_recipe_digest(record.get('description', '')) == digest
+                   and record['provenance']['source_hashes'] == [digest], 'RECORD',
+                   'Record does not match the recipe used to make the maps.', name)
+            folder, _, filename = record['file']['path'].rpartition('/')
+            if shared_folder is None:
+                shared_folder = folder
+            _check(folder == shared_folder, 'RECORD', 'All maps must share one record folder.', name)
+            _check(image_format == 'PNG' and filename == name + '.png'
+                   and (record['role'], record['encoding'], record['channels']) == kind
+                   and record['bit_depth'] == 8, 'RECORD', 'Record does not match the map.', name)
+            files[name + '.png'] = png
+            files[name + '.json'] = canonical_bytes(record)
+        try:
+            _publish_files(destination, files)
+        except ValueError:
+            raise RigError('PROC_TEXTURE_OUTPUT', 'Invalid output location.', stage='lookdev',
+                           asset='output') from None
     except OSError as exc:
         raise RigError('PROC_TEXTURE_IO', exc.strerror or 'File access failed.', stage='lookdev',
                        asset='output') from None
