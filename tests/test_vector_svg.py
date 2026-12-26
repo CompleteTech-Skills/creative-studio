@@ -53,6 +53,48 @@ class VectorSvgTests(unittest.TestCase):
 
     # ---- CSS, references and work limits
 
+    def test_fill_box_refused_even_at_default_origin(self):
+        for origin in ('', ';transform-origin:0 0'):
+            with self.subTest(origin=origin):
+                self.refuses('SVG_TRANSFORM', parse_svg, svg(
+                    '<rect x="10" y="10" width="4" height="2" transform="rotate(180)" '
+                    f'style="transform-box:fill-box{origin}"/>'))
+
+    def test_display_contents_refused_on_layers_and_children(self):
+        rect = '<rect width="10" height="10" style="display:CoNtEnTs"/>'
+        for body in (rect, f'<g>{rect}</g>'):
+            with self.subTest(body=body):
+                self.refuses('SVG_STYLE', parse_svg, svg(body))
+
+    def test_nonbreaking_space_is_not_trimmed_from_class_selector(self):
+        body = '<style>.hidden&#160;{display:none}</style><rect class="hidden" width="5" height="5"/>'
+        self.refuses('SVG_STYLE', parse_svg, svg(body))
+
+    def test_class_tokens_use_ascii_whitespace(self):
+        body = ('<style>.hidden{display:none}</style>'
+                '<rect width="5" height="5" class="hidden&#160;part"/>'
+                '<rect x="5" width="5" height="5" class="hidden part"/>'
+                '<rect x="10" width="5" height="5" class="part&#9;hidden"/>')
+        self.assertEqual(draw(body).getbbox(), (0, 0, 5, 5))
+
+    def test_local_link_cannot_ping(self):
+        link = '<a href="#head" ping="{}"><rect id="head" width="5" height="5"/></a>'
+        self.refuses('SVG_EXTERNAL_REFERENCE', parse_svg, svg(link.format('https://example.invalid/audit')))
+        self.assertEqual(draw(link.format(' &#9; ')).getbbox(), (0, 0, 5, 5))
+        self.refuses('SVG_SCRIPT', parse_svg, svg('<a><set attributeName="ping" to="audit"/></a>'))
+
+    def test_zigzag_coverage_is_composited_in_bounded_strips(self):
+        bands = ''.join(f'M{x} 1l8 4 -8 4 8 4 -8 4h3l8 -4 -8 -4 8 -4 -8 -4z' for x in (0, 4, 8))
+        body = f'<path d="{bands}" opacity=".6"/>'
+        expected = draw(body)
+        self.assertEqual(expected.getbbox(), (0, 1, 19, 17))
+        with patch.dict(vector_svg.LIMITS, strip_pixels=60), patch.object(
+                Image, 'frombytes', wraps=Image.frombytes) as masks:
+            self.same(draw(body), expected)
+        sizes = [call.args[1] for call in masks.call_args_list if call.args[0] == 'L']
+        self.assertGreater(len(sizes), 1)
+        self.assertTrue(all(width * height <= 60 for width, height in sizes))
+
     def test_unresolved_visibility_is_refused(self):
         rect = '<rect width="10" height="10"/>'
         for body in ('<rect width="10" height="10" style="visibility:var(--state, visible)"/>',

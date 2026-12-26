@@ -31,7 +31,7 @@ INKSCAPE_NS = 'http://www.inkscape.org/namespaces/inkscape'
 CSS_DPI = 96.0
 LIMITS = dict(file_bytes=16 * 1024**2, report_bytes=64 * 1024**2, elements=100_000, depth=64, segments=200_000,
               name_characters=1024, css_selectors=50_000, css_declarations=200_000, property_characters=2048,
-              coordinate=1e6, pixels=2**24, pixels_per_side=16384, buffer_pixels=2**26,
+              coordinate=1e6, pixels=2**24, pixels_per_side=16384, buffer_pixels=2**26, strip_pixels=65536,
               # Work budgets for one render, so a small hostile file cannot run for hours.
               edges=4_000_000, shape_edges=1_000_000, rows=4_000_000, crossings=60_000_000, painted_pixels=2**31)
 # What a rendered element can use and this module cannot draw.
@@ -215,9 +215,11 @@ def _without_comments(text, line):
     return ' '.join(parts)
 
 
-def _check_attributes(attributes, line):
+def _check_attributes(tag, attributes, line):
     for (namespace, name), value in attributes.items():
         name = name.lower()
+        if name == 'ping' and tag.lower() == 'a' and value.strip(_ASCII_SPACE):
+            _external(line)
         if name in ('href', 'src') and value.strip(_ASCII_SPACE) and not value.lstrip(_ASCII_SPACE).startswith('#'):
             _external(line)
         if namespace == 'http://www.w3.org/XML/1998/namespace' and name == 'base' and value.strip(_ASCII_SPACE):
@@ -226,7 +228,7 @@ def _check_attributes(attributes, line):
             continue
         if re.fullmatch('on[a-z]+', name):
             _fail('SVG_SCRIPT', 'Event handler attributes are not allowed.', line, 'Remove the script and retry.')
-        if name == 'attributename' and re.search(r'(^|:)(href$|on)', value.strip().lower()):
+        if name == 'attributename' and re.search(r'(^|:)(href$|ping$|on)', value.strip().lower()):
             _fail('SVG_SCRIPT', 'Animations may not change a link or an event handler.', line)
         if name == 'style' or '(' in value:
             _check_css(_without_comments(value, line) if name == 'style' else value, line)
@@ -269,7 +271,7 @@ def _parse_xml(data):
             _fail('SVG_SCRIPT', 'script and foreignObject elements are not allowed.', line,
                   'Remove that element and retry.')
         attributes = {split(key): value for key, value in attributes.items()}
-        _check_attributes(attributes, line)
+        _check_attributes(tag, attributes, line)
         element = _Element(uri, tag, {key: value for (space, key), value in attributes.items() if not space},
                            attributes.get((INKSCAPE_NS, 'label')), line)
         (stack[-1].children if stack else root).append(element)
@@ -524,7 +526,7 @@ def _rules(root):
                 screen |= medium in ('all', 'screen')
             if not screen:
                 continue
-        text = _without_comments(''.join(element.text), line).strip()
+        text = _without_comments(''.join(element.text), line).strip(_ASCII_SPACE)
         if '@' in text:
             _fail('SVG_STYLE', 'CSS @ rules are not supported.', line)
         closed, _, rest = text.rpartition('}')
@@ -542,7 +544,7 @@ def _rules(root):
             order += 1
             declarations = {name: (order, value) for name, value in _declarations(body, line).items()}
             for selector in _parts(selectors, ','):
-                selector = selector.strip()
+                selector = selector.strip(_ASCII_SPACE)
                 if not re.fullmatch(r'\*|[.#]?[\w-]+', selector):
                     _fail('SVG_STYLE', 'Only *, element, .class and #id selectors are supported.', line)
                 selector_count += 1
@@ -565,7 +567,8 @@ def _style(element, parent, rules, root=False):
     for selector in ('*', element.tag):
         found.update((name, value) for name, (_, value) in rules.get(selector, {}).items())
     ranked = {}
-    class_selectors = ('.' + match[0] for match in re.finditer(r'\S+', attributes.get('class', ''))) if rules else ()
+    tokens = re.finditer(r'\S+', attributes.get('class', ''), re.ASCII) if rules else ()
+    class_selectors = ('.' + match[0] for match in tokens)
     for selector in {selector for selector in class_selectors if selector in rules}:
         for key, candidate in rules[selector].items():
             ranked[key] = max(ranked.get(key, (0, '')), candidate)
@@ -595,7 +598,7 @@ def _style(element, parent, rules, root=False):
     if inherited['visibility'] not in ('visible', 'hidden', 'collapse'):
         _fail('SVG_STYLE', 'Expected visible, hidden or collapse for visibility.', element.line)
     own['display'] = own['display'].lower()
-    if own['display'] not in ('none', 'inline', 'block', 'inline-block', 'contents', 'list-item',
+    if own['display'] not in ('none', 'inline', 'block', 'inline-block', 'list-item',
                               'flow-root', 'flex', 'inline-flex', 'grid', 'inline-grid', 'table', 'inline-table',
                               'table-row-group', 'table-header-group', 'table-footer-group', 'table-row',
                               'table-column-group', 'table-column', 'table-cell', 'table-caption', 'run-in'):
@@ -947,11 +950,11 @@ class _Builder:
     def matrix(self, element, own):
         """Return the element's transform and its explicit transform-origin in the parent's space."""
         line, matrix = element.line, _transform(element.attributes.get('transform', ''), element.line)
+        if own['transform-box'].lower() != 'view-box':
+            _fail('SVG_TRANSFORM', 'Only transform-box: view-box is supported.', line)
         if own['transform-origin'] == OWN['transform-origin']:
             return matrix, None
         words = own['transform-origin'].lower().replace(',', ' ').split(maxsplit=3)
-        if own['transform-box'].lower() != 'view-box':
-            _fail('SVG_TRANSFORM', 'Only transform-box: view-box is supported.', line)
         if not words:
             _fail('SVG_TRANSFORM', 'transform-origin is not valid.', line)
         if len(words) == 1:
@@ -1258,6 +1261,8 @@ class _Canvas:
         low, high = self.width, 0
         bottom = (max(edge[1] for edge in edges) - 1) // SAMPLES + 1
         self.spend('rows', bottom - top)  # Includes gaps and contours with zero coverage.
+        # Each run covers at least one pixel. Bound retained runs even on dense diagonal edges.
+        strip_height = max(1, LIMITS['strip_pixels'] // self.width)
         for row in range(top, bottom):
             begin, stop = row * SAMPLES, (row + 1) * SAMPLES
             while following < len(edges) and edges[following][0] < stop:
@@ -1307,8 +1312,12 @@ class _Canvas:
             if line:
                 low, high = min(low, line[0][0]), max(high, line[-1][1])
             rows.append(line)
-        if low >= high:
-            return
+            if len(rows) == strip_height or row + 1 == bottom:
+                if low < high:
+                    self._composite_strip(image, rows, top, low, high, color)
+                top, rows, low, high = row + 1, [], self.width, 0
+
+    def _composite_strip(self, image, rows, top, low, high, color):
         self.spend('painted_pixels', (high - low) * len(rows))
         mask = bytearray()
         for line in rows:
