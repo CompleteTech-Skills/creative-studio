@@ -1,4 +1,5 @@
 from copy import deepcopy
+import hashlib
 import io
 import json
 import os
@@ -11,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 from rig_test_helpers import fixture
-from rig_errors import RigError,atomic_json,sha256
+from rig_errors import RigError,atomic_bytes,atomic_json,sha256
 from rig_gltf import export_gltf,export_geometry,read_gltf,GltfBuilder
 from rig_import import load_character_model
 from rig_interop import compare_imported,validate_gltf
@@ -105,6 +106,41 @@ class RigInterchangeTests(unittest.TestCase):
                 self.assertEqual((warning['code'],warning['expected'],warning['observed']),('RIG_LIMIT_JSON',maximum,size))
                 with self.assertRaises(RigError) as caught:load_character_model(path)
                 self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_JSON')
+    def test_native_export_receipt_describes_its_own_publication_after_replacement(self):
+        exporters = {'geometry': lambda path: export_geometry(self.rig.geometry, path),
+                     'rig': lambda path: export_gltf(self.rig, path)}
+        for extension in ('.GLB', '.gltf'):
+            replacement = Path(self.temp.name)/('replacement'+extension)
+            export_geometry(self.rig.geometry, replacement)
+            smaller = replacement.read_bytes()
+            json_limit = struct.unpack_from('<I', smaller, 12)[0] if extension == '.GLB' else len(smaller)
+
+            def publish_then_replace(path, payload):
+                atomic_bytes(path, payload)
+                atomic_bytes(path, smaller)
+
+            for name, export in exporters.items():
+                with self.subTest(exporter=name, extension=extension):
+                    path = Path(self.temp.name)/(name+extension)
+                    with (patch.dict(self.rig.geometry.materials[0], name='x'*8193),
+                          patch.dict(DEFAULT_LIMITS, source_bytes=len(smaller)),
+                          patch('rig_gltf.MAX_JSON_BYTES', json_limit),
+                          patch('rig_gltf.atomic_bytes', side_effect=publish_then_replace) as publish):
+                        receipt = export(path)
+                    published = publish.call_args.args[1]
+                    self.assertEqual(path.read_bytes(), smaller)
+                    self.assertNotEqual(published, smaller)
+                    self.assertEqual(receipt['sha256'], hashlib.sha256(published).hexdigest())
+                    if extension == '.GLB':
+                        json_size = struct.unpack_from('<I', published, 12)[0]
+                        self.assertEqual(
+                            [(warning['code'], warning['expected'], warning['observed'])
+                             for warning in receipt['warnings']],
+                            [('RIG_LIMIT_SOURCE', len(smaller), len(published)),
+                             ('RIG_LIMIT_JSON', json_limit, json_size)],
+                        )
+                    else:
+                        self.assertNotIn('warnings', receipt)
     def test_export_command_prints_the_size_warning(self):
         import rig
         path=Path(self.temp.name)/'command.glb'

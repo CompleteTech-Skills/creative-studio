@@ -38,14 +38,20 @@ def _count(value, label: str, maximum: int) -> int:
     return value
 
 
-def _size_warnings(path: str | Path) -> dict:
+@dataclass(frozen=True)
+class _GltfWriteResult:
+    sha256: str
+    file_bytes: int
+    glb_json_bytes: int | None
+
+
+def _size_warnings(output: _GltfWriteResult) -> dict:
     """Say when import refuses a written .glb for its size. Other programs can still read it."""
-    path = Path(path)
-    if path.suffix.lower() != '.glb':return {}
-    with path.open('rb') as stream:json_bytes = struct.unpack_from('<I', stream.read(16), 12)[0]
-    checks = [('RIG_LIMIT_SOURCE', path.stat().st_size, DEFAULT_LIMITS['source_bytes'],
+    if output.glb_json_bytes is None:
+        return {}
+    checks = [('RIG_LIMIT_SOURCE', output.file_bytes, DEFAULT_LIMITS['source_bytes'],
                'This .glb is {} bytes; import accepts at most {} by default.', 'use smaller images or split the model'),
-              ('RIG_LIMIT_JSON', json_bytes, MAX_JSON_BYTES,
+              ('RIG_LIMIT_JSON', output.glb_json_bytes, MAX_JSON_BYTES,
                'The JSON in this .glb is {} bytes; import accepts at most {}.', 'split the model')]
     found = [dict(code=code, message=text.format(size, maximum)+' Other programs can use the file. '
                   f'To import it here again, {advice}.', expected=maximum, observed=size)
@@ -410,21 +416,27 @@ class GltfBuilder:
         self.json['accessors'].append(value)
         return len(self.json['accessors'])-1
 
-    def write(self, destination: str | Path) -> None:
+    def write(self, destination: str | Path) -> _GltfWriteResult:
+        """Publish the encoded model and return metadata for that payload."""
         destination = Path(destination)
         self.json['buffers'] = [dict(byteLength=len(self.binary))]
-        if destination.suffix.lower() == '.gltf':
+        suffix = destination.suffix.lower()
+        if suffix == '.gltf':
             # One embedded, local buffer keeps the two-file promotion problem out
             # of the atomic core while remaining ordinary standards-compliant glTF.
             self.json['buffers'][0]['uri'] = 'data:application/octet-stream;base64,'+base64.b64encode(self.binary).decode('ascii')
-            atomic_bytes(destination, (json.dumps(self.json, separators=(',', ':'), allow_nan=False)+'\n').encode())
+            payload = (json.dumps(self.json, separators=(',', ':'), allow_nan=False)+'\n').encode()
+            glb_json_bytes = None
         else:
-            require(destination.suffix.lower() == '.glb', 'RIG_EXPORT_FORMAT', 'Expected .glb or .gltf destination.')
-            payload = json.dumps(self.json, separators=(',', ':'), allow_nan=False).encode('utf-8')
-            payload += b' '*(-len(payload) % 4)
+            require(suffix == '.glb', 'RIG_EXPORT_FORMAT', 'Expected .glb or .gltf destination.')
+            json_chunk = json.dumps(self.json, separators=(',', ':'), allow_nan=False).encode('utf-8')
+            json_chunk += b' '*(-len(json_chunk) % 4)
+            glb_json_bytes = len(json_chunk)
             binary = bytes(self.binary)+b'\x00'*(-len(self.binary) % 4)
-            chunks = struct.pack('<II', len(payload), 0x4E4F534A)+payload+struct.pack('<II', len(binary), 0x004E4942)+binary
-            atomic_bytes(destination, struct.pack('<4sII', b'glTF', 2, 12+len(chunks))+chunks)
+            chunks = struct.pack('<II', glb_json_bytes, 0x4E4F534A)+json_chunk+struct.pack('<II', len(binary), 0x004E4942)+binary
+            payload = struct.pack('<4sII', b'glTF', 2, 12+len(chunks))+chunks
+        atomic_bytes(destination, payload)
+        return _GltfWriteResult(hashlib.sha256(payload).hexdigest(), len(payload), glb_json_bytes)
 
 
 def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes=None, root_node=None):
@@ -474,20 +486,18 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
 
 def export_geometry(geometry, destination: str | Path, *, provenance=None) -> dict:
     """Export actual unrigged input geometry for reproducible import demonstrations."""
-    from rig_errors import sha256
     builder = GltfBuilder()
     nodes = _export_geometry(builder, geometry)
     builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
     if provenance:builder.json['asset']['extras'] = dict(hatchSource=provenance)
-    builder.write(destination)
-    return dict(path=str(destination), sha256=sha256(destination), vertices=geometry.vertex_count, skinned=False,
-                **_size_warnings(destination))
+    output = builder.write(destination)
+    return dict(path=str(destination), sha256=output.sha256, vertices=geometry.vertex_count, skinned=False,
+                **_size_warnings(output))
 
 
 def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
     """Export evaluated channels; Blender/IK constraints are not claimed to survive."""
     from rig_animation import bake_clip, validate_animation
-    from rig_errors import sha256
     from rig_models import rig_signature
     from rig_ik import validate_controllers
     from rig_skinning import validate_skin
@@ -531,9 +541,9 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
         sha256=rig_signature(rig.manifest), fixture=rig.manifest['source']['fixture'],
         source_sha256=rig.manifest['source']['sha256'], review_status=rig.manifest['review']['status'],
         authoring_controls='Native/Blender only; exported joint and morph channels are evaluated motion.'))
-    builder.write(destination)
-    receipt = dict(schema_version=1, format=Path(destination).suffix[1:].lower(), path=str(destination), sha256=sha256(destination),
+    output = builder.write(destination)
+    receipt = dict(schema_version=1, format=Path(destination).suffix[1:].lower(), path=str(destination), sha256=output.sha256,
                 rig_sha256=rig_signature(rig.manifest), vertices=rig.geometry.vertex_count,
                 skins=len(rig.weights), joints=len(bones), animations=list(rig.clips), keyframes=key_count,
-                independently_verified=False, **_size_warnings(destination))
+                independently_verified=False, **_size_warnings(output))
     return validate_contract(receipt, 'RigExportReceipt')
