@@ -112,6 +112,7 @@ def revolve(profile, segments=24, *, closed=None):
     tolerance = 1e-12*max(max(r for r,y in profile)-min(r for r,y in profile),
                           max(y for r,y in profile)-min(y for r,y in profile))
     closed = (closed is None and len(profile) >= 4 and len({tuple(p) for p in profile[:-1]}) >= 3
+              and (profile[0][0] == 0) == (profile[-1][0] == 0)
               and all(abs(a-b) <= tolerance for a,b in zip(profile[0],profile[-1])))
     vertices, rings, faces = [], [], []
     for radius,y in profile[:-1] if closed else profile:

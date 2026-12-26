@@ -163,6 +163,14 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(len(revolve(nearly_closed,8).vertices),24)
         self.assertEqual(len(revolve(nearly_closed,8,closed=False).vertices),32)
 
+    def test_near_axis_gap_stays_open_in_both_directions(self):
+        profile=[(0,0),(10000,1),(0,2),(1e-9,0)]
+        for points in (profile,profile[::-1]):
+            with self.subTest(points=points):
+                mesh=revolve(points,24)
+                self.assertEqual(mesh,revolve(points,24,closed=False))
+                self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(50,72))
+
     def test_closed_deque_profile(self):
         profile=[(1,0),(2,0),(1,1),(1,0)]
         self.assertEqual(revolve(deque(profile),8),revolve(profile,8))
