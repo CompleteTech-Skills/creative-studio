@@ -247,6 +247,8 @@ Job status and portable archives record the canonical ID and the operation's `te
 
 Defaults: 256 MiB encoded source, 1 GiB dependencies/archive expansion, one million vertices, two million triangles, 256 bones, four influences, 128 morph targets per mesh, 64 clips, 250,000 total authored keys, 120 seconds per clip, 60 FPS, two GiB estimated processing memory, 128 solver iterations, 300 seconds per external/render operation and three attempts for a failed step.
 
+An embedded-buffer `.gltf` holds its images and geometry as base64 inside the JSON, and JSON import is limited to 32 MiB, which leaves room for about 25 MB of data. A larger `.gltf` export is refused with `RIG_LIMIT_JSON` before anything is written, and an existing file at the destination stays as it is. The error gives the size and the limit. If the `.glb` JSON chunk and total file fit the default import size limits, the error suggests exporting to `.glb`, which stores the data outside the JSON. Otherwise, reduce image sizes or split the model into smaller models.
+
 `configure --file limits.json` uses strict bounded overrides. `status` shows active/pending/failed/stale work. `resume` retries failed/interrupted operations within the attempt budget. An OS file lock gives one writer ownership; claims survive in the journal and lock ownership releases after a process crash. Cache identity covers the core rig, parameters, implementation files and retained artifact hashes. Changing a covered input makes prior results stale. Failed exports never count as independent acceptance.
 
 Archive creation requires a new destination and holds the run writer lock. It streams bounded files, rejects files that change during capture, restores and loads the completed temporary ZIP to verify its actual closure, then publishes exclusively. A pre-existing or racing destination is preserved; only this attempt’s temporary files are removed.
@@ -514,6 +516,23 @@ request. An unsupported requested side fails rather than inventing a wing. A
 one-sided pose does not automatically mirror to the other side. Finger spread and
 tail phase follow parent-to-child hierarchy, so reordering the serialized bone
 array does not change those authored motions.
+
+For the humanoid template, finger controls assume a rest hand in the XY plane,
+with the finger row along Z and palms facing inward toward the body (and down in
+the A-pose). Curl bends toward that palm normal; positive spread separates the
+fingertips and negative spread brings them closer. The existing template places
+the thumb at the rear (-Z) and the pinky at the front (+Z) on both hands; this
+is a stylized ordering, not an anatomical thumb placement for an inward palm.
+The template geometry and stored poses and clips are unchanged. Newly evaluated
+humanoid finger controls use the corrected axes, so procedural callers that
+recreate poses will see different finger motion. The controller recognizes a
+complete five-finger row with a shared parent, increasing Z from thumb to pinky,
+and segments in the XY plane pointing outward on the appropriate side. It also
+recognizes that layout on a rig labeled custom, including older template
+corrections. Other archetypes and hands outside this convention retain the
+previous control axes. Imported or custom humanoid hands with a different
+rest plane or finger ordering need individually authored controls; this
+convention is not a general anatomical inference.
 
 For imported wing joints, the twist axis follows the authored head-to-tail
 direction in the space where rotation acts after local rest scale. The full
