@@ -60,9 +60,10 @@ class Mesh:
     def obj(self):
         """Write flat normals, plus texture coordinates only when the mesh has them.
 
-        Importers split a vertex wherever its position/UV/normal indices differ. Without
-        authored UVs, coplanar faces therefore share one normal record and no UVs are
-        invented, so only real creases split a corner.
+        Without authored UVs, the native importer shares corners when their position
+        indices match and their face normals match after rounding to nine decimals.
+        Coplanar faces can still split through rounding; the default box imports with
+        24 vertices.
         """
         self.validate()
         lines = ['# Scene3D procedural geometry v1; right handed Y up meters']
@@ -73,7 +74,7 @@ class Mesh:
             normal = np.cross(v[b]-v[a], v[c]-v[a]); length=float(np.linalg.norm(normal))
             require(math.isfinite(length) and length>1e-12,'Cannot emit a nonfinite or degenerate normal.')
             normal /= length
-            # Rounding absorbs cross-product noise between coplanar faces; + 0.0 folds -0.0 into 0.0.
+            # Rounding reduces cross-product noise; + 0.0 folds -0.0 into 0.0.
             key = i if self.texcoords is not None else tuple((np.round(normal, 9)+0.0).tolist())
             if key not in shared:
                 shared[key] = len(shared)+1

@@ -55,7 +55,7 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(numeric_strings.bounds,dict(minimum=[0.,0.,0.],maximum=[1.,1.,0.]))
         self.assertEqual(numeric_strings.obj(),payload)
 
-    def test_default_obj_import_splits_corners_only_at_creases(self):
+    def test_default_obj_import_shares_box_corners_by_normal(self):
         from rig_import import load_character_model
 
         def imported(mesh):
@@ -94,6 +94,22 @@ class GeometryTests(unittest.TestCase):
                 quads=sum(1 for uses in edge_uses(mesh.triangles).values() if uses==2)
                 caps=48 if kind=='sphere' else 0
                 self.assertEqual(quads,(len(source.triangles)-caps)//2)
+
+    def test_coplanar_faces_can_split_after_normal_rounding(self):
+        from rig_import import load_character_model
+
+        source=Mesh([[0,0,0],[1,0.3,1],[2,0.6,2.00000001],[0,0,-3]],
+                    [[0,2,1],[0,1,3]])
+        payload=source.obj()
+        self.assertEqual(sum(line.startswith('vn ') for line in payload.decode().splitlines()),2)
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'mesh.obj';path.write_bytes(payload)
+            mesh=load_character_model(path).geometry.meshes[0]
+        self.assertEqual(len(mesh.positions),6)
+        reference=(Path(__file__).resolve().parents[1]/'references'/'scene3d-environment.md').read_text()
+        for description in (Mesh.obj.__doc__,reference):
+            self.assertIn('Coplanar faces can still split through rounding',description)
+            self.assertIn('24 vertices',description)
 
     def test_authored_texture_coordinates_keep_exact_obj_records(self):
         mesh=Mesh([[0,0,0],[0,0,1],[1,0,1],[1,0,0]],[[0,1,2],[0,2,3]],[[0,0],[0,1],[1,1],[1,0]])

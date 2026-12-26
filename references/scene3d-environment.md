@@ -29,8 +29,10 @@ offsets=None, parents=None)` constructs a first project through this batch API.
 Meshes use meters, right-handed Y-up coordinates and counterclockwise exterior
 triangles. OBJ resources contain actual triangles and explicit flat normals.
 Texture coordinates are written only when the mesh has authored UVs, such as
-`planar_uv` terrain; none are invented. Without them, coplanar faces share one
-normal record, so an import splits a vertex only where faces meet at a crease.
+`planar_uv` terrain; none are invented. Without authored UVs, the native importer
+shares corners when their position indices match and their face normals match
+after rounding to nine decimals. Coplanar faces can still split through rounding;
+the default box imports with 24 vertices.
 
 `rooms`, `workshop`, `fantasy`, and `science-fiction` accept room count,
 width/depth/height, wall thickness, door width/height, a windows boolean, and an `external_door` boolean (default
