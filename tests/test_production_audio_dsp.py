@@ -295,6 +295,64 @@ class AudioDspTests(unittest.TestCase):
                 self.assertLessEqual(levels['true_peak_dbtp'], -1)
                 self.assertLess(result['gain_db'], 40)
 
+    def test_normalization_keeps_best_safe_pass_when_refinement_worsens_result(self):
+        clicks = [0] * (10 * RATE)
+        clicks[400::800] = [338] * 100
+        # Pass 1 is safe and within 1 LU; higher gain admits the quiet tail into
+        # the relative gate, pulling loudness down until the 40 dB cap.
+        with self.subTest(case='tail-enters-gate'):
+            source = write_wav(self.home / 'late-tail.wav', clicks + [0] * RATE + [2, -2] * (6 * RATE))
+            output = self.home / 'late-tail-mastered.wav'
+            result = dsp.master_wav(source, output, target_lufs=-27.4, ceiling_dbfs=-1.0)['mastering']
+            levels = dsp.measure_wav(output)['levels']
+            self.assertEqual(result['after'], levels)
+            self.assertAlmostEqual(-27.4, levels['lufs_approx'], delta=1)
+            self.assertLessEqual(levels['true_peak_dbtp'], -1.0)
+            self.assertLess(result['gain_db'], 40)
+            self.assertGreater(result['passes'], 1)
+        # Pass 1 is safe and within 1 LU; pass 2 hits MAX_PASSES above the ceiling.
+        with self.subTest(case='unsafe-final-pass'):
+            source = write_wav(self.home / 'tone.wav', tone(997, 25000, 1))
+            output = self.home / 'tone-mastered.wav'
+            real_envelope, calls = dsp._envelope, 0
+
+            def unsafe_second_pass(peaks, gain, ceiling_db):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    return array('I', [dsp.UNITY]) * (peaks.blocks + 1)
+                return real_envelope(peaks, gain, ceiling_db)
+
+            with (patch.object(dsp, 'MAX_PASSES', 2),
+                  patch.object(dsp, '_envelope', side_effect=unsafe_second_pass)):
+                result = dsp.master_wav(source, output, target_lufs=-9.0, ceiling_dbfs=-6.0)['mastering']
+            levels = dsp.measure_wav(output)['levels']
+            self.assertEqual(result['after'], levels)
+            self.assertAlmostEqual(-9.0, levels['lufs_approx'], delta=1)
+            self.assertLessEqual(levels['true_peak_dbtp'], -6.0)
+            self.assertEqual(3, result['passes'])
+        # Pass 1 is safe and closer than a safe pass 2 that hits MAX_PASSES.
+        with self.subTest(case='worse-safe-final-pass'):
+            source = write_wav(self.home / 'tone-worse.wav', tone(997, 25000, 1))
+            output = self.home / 'tone-worse-mastered.wav'
+            real_envelope, calls = dsp._envelope, 0
+
+            def worse_second_pass(peaks, gain, ceiling_db):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    return real_envelope(peaks, gain, ceiling_db - 0.6)
+                return real_envelope(peaks, gain, ceiling_db)
+
+            with (patch.object(dsp, 'MAX_PASSES', 2),
+                  patch.object(dsp, '_envelope', side_effect=worse_second_pass)):
+                result = dsp.master_wav(source, output, target_lufs=-9.0, ceiling_dbfs=-6.0)['mastering']
+            levels = dsp.measure_wav(output)['levels']
+            self.assertEqual(result['after'], levels)
+            self.assertAlmostEqual(-9.0, levels['lufs_approx'], delta=.5)
+            self.assertLessEqual(levels['true_peak_dbtp'], -6.0)
+            self.assertEqual(3, result['passes'])
+
     def test_normalization_continues_when_limiting_absorbs_part_of_a_gain_step(self):
         period = RATE // 5
         values = [value if index % period < period // 10 else round(value / 15)

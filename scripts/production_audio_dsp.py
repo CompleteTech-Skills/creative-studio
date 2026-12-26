@@ -361,12 +361,7 @@ def master(signal, path, settings):
               'The mix cannot reach the loudness target because its loudness is undefined. '
               'Supply audio with measurable loudness or use a peak ceiling alone.', expected=target)
         target = None
-    gain_db = 0.0 if target is None else target - before['lufs_approx']
-    # Start a little lower: other meters interpolate peaks slightly differently.
-    margin, tried = .1, None
-    lower = upper = None
-    for passes in range(1, MAX_PASSES + 1):
-        gain_db = round(min(gain_db, MAX_GAIN_DB), 2)
+    def attempt(gain_db, margin):
         gain = 10 ** (gain_db / 20)
         edges = _envelope(peaks, gain, ceiling - margin)
         _write(signal, path, gain, edges, peaks.size)
@@ -375,6 +370,17 @@ def master(signal, path, settings):
         level, loudness = after['true_peak_dbtp'], after['lufs_approx']
         safe = level is None or level <= ceiling
         error = 0.0 if target is None else math.inf if loudness is None else target - loudness
+        return edges, after, level, loudness, safe, error
+
+    gain_db = 0.0 if target is None else target - before['lufs_approx']
+    # Start a little lower: other meters interpolate peaks slightly differently.
+    margin, tried = .1, None
+    lower = upper = best = None
+    for passes in range(1, MAX_PASSES + 1):
+        gain_db = round(min(gain_db, MAX_GAIN_DB), 2)
+        edges, after, level, loudness, safe, error = attempt(gain_db, margin)
+        if safe and abs(error) <= TOLERANCE_LU and (best is None or abs(error) < best[0]):
+            best = abs(error), gain_db, margin
         if passes == MAX_PASSES:
             break
         if not safe:
@@ -406,6 +412,10 @@ def master(signal, path, settings):
             gain_db += max(10.0, (MAX_GAIN_DB - gain_db) / 2)
         else:
             gain_db += error / min(1.0, max(.2, slope))
+    if best is not None and (not safe or abs(error) > best[0]):
+        _, gain_db, margin = best
+        edges, after, level, loudness, safe, error = attempt(gain_db, margin)
+        passes += 1
     _need(safe, 'AUDIO_CEILING_UNREACHABLE', 'The limiter could not hold the requested peak ceiling.',
           expected=ceiling, observed=_rounded(level))
     message = ('The mix cannot reach the loudness target below the peak ceiling. '
