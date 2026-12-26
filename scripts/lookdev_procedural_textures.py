@@ -23,6 +23,7 @@ import tempfile
 
 from atomic_publish import _rename_no_replace
 from lookdev_contracts import canonical_bytes, portable_path, validate_resource
+from lookdev_textures import Limits, verify_texture_document
 from rig_errors import RigError, require, timestamp
 
 # Raise this whenever a recipe gives different pixels than before.
@@ -79,7 +80,7 @@ PATTERNS = {
         2e-3, (.85, .25), (0, 0),
         columns=_count(4, 256, 'Tiles along U.'), rows=_count(4, 256, 'Tiles along V.'),
         gap=_share(.012, 'Joint width, as a share of the tile width of the texture.', 0, .5),
-        bevel=_share(.006, 'Width of the sloped tile edge, as a share of the texture width.', 0, .25),
+        bevel=_share(.006, 'Edge slope width as a fraction of texture width, with a minimum of one texel.', 0, .25),
         variation=_share(.12, 'How far single tiles may darken.')),
     'wood_grain': _pattern(
         'Straight grain along U; the tone is 0 in the dark latewood.', .5, (.16, .075, .03), (.5, .29, .14),
@@ -94,9 +95,9 @@ PATTERNS = {
         (.55, .52, .45), (.62, .59, .52), 4e-4, (.85, .85), (0, 0),
         warp_threads=_count(16, 512, 'Threads side by side along U.'),
         weft_threads=_count(16, 512, 'Threads side by side along V.'),
-        over=_count(1, 16, 'Weft threads that a warp thread passes over in one repeat.'),
-        under=_count(1, 16, 'Weft threads that a warp thread passes under in one repeat.'),
-        step=_count(1, 31, 'Shift of the repeat from one weft thread to the next; 1 gives a twill.', 0),
+        over=_count(1, 16, 'Consecutive warps on top per repeat across each weft row.'),
+        under=_count(1, 16, 'Consecutive warps underneath per repeat across each weft row.'),
+        step=_count(1, 31, 'Warp positions to shift the repeat to the right on each new weft row.', 0),
         coverage=_share(.92, 'Thread width as a share of the thread spacing.', .25, 1),
         variation=_share(.15, 'How far single threads may differ in tone.')),
     'micro_noise': _pattern(
@@ -139,6 +140,10 @@ def _color(value, name):
     return [_number(channel, 0, 1, name) for channel in value]
 
 
+def _grid_bevel(values, width):
+    return max(values['bevel'], 1 / width)
+
+
 def recipe(pattern, *, width=512, height=512, seed=0, tile_size_meters=None, parameters=None,
            color_low=None, color_high=None):
     """Check the arguments and return the complete recipe, defaults included. No image library is needed."""
@@ -174,7 +179,8 @@ def recipe(pattern, *, width=512, height=512, seed=0, tile_size_meters=None, par
             fits(name, height)
     if pattern == 'grid_tile':
         smallest = min(1 / values['columns'], height / width / values['rows'])
-        _check(values['gap'] + 2 * values['bevel'] < smallest, 'GAP', 'Joint and bevels leave no flat tile.', 'gap')
+        _check(values['gap'] + 2 * _grid_bevel(values, width) < smallest, 'GAP',
+               'Joint and bevels leave no flat tile.', 'gap')
     if pattern == 'woven_fabric':
         repeat = values['over'] + values['under']
         _check(values['warp_threads'] % repeat == 0 and values['step'] * values['weft_threads'] % repeat == 0,
@@ -272,7 +278,7 @@ class _Field:
         across = np.minimum(along, 1 - along) / value['columns']
         up = np.minimum(down, 1 - down) * (self.height / self.width) / value['rows']
         distance = np.minimum(across[None], up[:, None])
-        bevel = max(value['bevel'], 1 / self.width)
+        bevel = _grid_bevel(value, self.width)
         surface = self._smooth(np.clip((distance - value['gap'] / 2) / bevel, 0, 1))
         shade = self._hash(1, (row % value['rows'])[:, None], (column % value['columns'])[None])
         return surface, surface * (1 - value['variation'] * shade)
@@ -418,7 +424,7 @@ def _text(value, limit, name):
 
 
 def texture_records(spec, maps, name, *, folder='', created_at=None, attribution=None, license_id=UNKNOWN,
-                    license_source='No license was stated for this texture set.'):
+                    license_source=None):
     """Return a validated texture3d record per map. Paths are `folder` plus the file name."""
     _check(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', name), 'NAME',
            'Use 1 to 100 letters, digits, dots, underscores or hyphens, starting with a letter or digit.', 'name')
@@ -430,6 +436,9 @@ def texture_records(spec, maps, name, *, folder='', created_at=None, attribution
     except ValueError:
         raise RigError('PROC_TEXTURE_TIME', 'Expected a valid UTC date and time.', stage='lookdev',
                        asset='created_at') from None
+    if license_source is None:
+        license_source = ('No license was stated for this texture set.' if license_id == UNKNOWN
+                          else 'License supplied by the caller.')
     provenance = dict(
         origin='procedural-fixture', tool=GENERATOR + ' ' + VERSION, created_at=created_at,
         # The recipe is the only source. Its text is the description, so the digest can be checked.
@@ -470,12 +479,26 @@ def write_set(destination, maps, records):
         _check(destination.parent.is_dir(), 'OUTPUT',
                'The folder that will hold the new folder does not exist.', 'output')
         _check(not os.path.lexists(destination), 'EXISTS', 'The output already exists; choose a new folder.', 'output')
+        _check(maps.keys() == records.keys() == MAPS.keys(), 'SET',
+               'Expected one image and record for each of the six maps.')
+        # The shared decoder budgets 96 working bytes per pixel. Admit the full generator range.
+        limits = Limits(pixels=MAX_SIZE ** 2, working_bytes=96 * MAX_SIZE ** 2)
         with tempfile.TemporaryDirectory(prefix='.textures-', dir=destination.parent) as temporary:
             stage = Path(temporary) / 'set'
             stage.mkdir()
-            for name, item in maps.items():
-                (stage / (name + '.png')).write_bytes(item.png)
-                (stage / (name + '.json')).write_bytes(canonical_bytes(records[name]))
+            for name, kind in MAPS.items():
+                png, record = maps[name].png, records[name]
+                try:
+                    image_format = verify_texture_document(record, png, limits=limits).format
+                except RigError:
+                    # Schema errors can quote private paths or other supplied values.
+                    raise RigError('PROC_TEXTURE_RECORD', 'Invalid texture record or image.',
+                                   stage='lookdev', asset=name) from None
+                _check(image_format == 'PNG' and record['file']['path'].split('/')[-1] == name + '.png'
+                       and (record['role'], record['encoding'], record['channels']) == kind
+                       and record['bit_depth'] == 8, 'RECORD', 'Record does not match the map.', name)
+                (stage / (name + '.png')).write_bytes(png)
+                (stage / (name + '.json')).write_bytes(canonical_bytes(record))
             _rename_no_replace(stage, destination)
     except OSError as exc:
         raise RigError('PROC_TEXTURE_IO', exc.strerror or 'File access failed.', stage='lookdev',

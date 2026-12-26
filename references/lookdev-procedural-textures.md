@@ -37,6 +37,13 @@ never replaced. It holds a PNG and a `texture3d` record for each map:
 | `woven_fabric` | Plain weaves and twills, set by `over`, `under` and `step` |
 | `micro_noise` | Concrete, stone, cast surfaces. High `contrast` gives patches, such as a patina. |
 
+For `grid_tile`, each bevel is at least one texel wide, even when `bevel` is zero.
+The joint and both bevels must leave space for a flat top on both axes.
+
+For `woven_fabric`, read across a weft row. In each repeat, `over` consecutive warp
+threads lie above the weft and `under` lie below it. Each new row shifts the repeat
+right by `step` warp positions.
+
 Each pattern gives a height and a tone. The tone, from 0 to 1, moves the color from
 `--color-low` to `--color-high`, and roughness and metallic from their `_low` to their
 `_high` parameter. Colors are linear sRGB.

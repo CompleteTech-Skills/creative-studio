@@ -219,6 +219,17 @@ class PixelTests(unittest.TestCase):
         for row in range(7):
             np.testing.assert_array_equal(twill[row + 1], np.roll(twill[row], 1))
 
+        shifted = tops(over=3, under=1, step=2)
+        for row in range(8):
+            np.testing.assert_array_equal(shifted[row], np.roll(twill[0], 2 * row))
+
+    def test_pattern_help_describes_crossings_and_minimum_bevel(self):
+        patterns = proc.patterns()['patterns']
+        weave = patterns['woven_fabric']['parameters']
+        for name in ('over', 'under', 'step'):
+            self.assertIn('weft row', weave[name]['meaning'])
+        self.assertIn('one texel', patterns['grid_tile']['parameters']['bevel']['meaning'])
+
     def test_layers_too_fine_to_draw_are_left_out(self):
         fine = dict(cells=8, contrast=1)
         _, five = small('micro_noise', width=32, height=32, parameters=dict(fine, octaves=2))
@@ -281,6 +292,16 @@ class RecipeTests(unittest.TestCase):
         for value in ({'secret-name': 1}, {5: 1}, {'rings': 4}, [], 'cells'):
             self.assertNotIn('secret', json.dumps(self.refuses('PARAMETER', parameters=value)))
 
+    def test_grid_reserves_at_least_one_texel_per_bevel(self):
+        for width in (16, 32):
+            for bevel in (0, .001):
+                for gap in (2 / width, 3 / width):
+                    self.refuses('GAP', 'grid_tile', width=width, height=16,
+                                 parameters=dict(gap=gap, bevel=bevel))
+                _, maps = proc.synthesize('grid_tile', width=width, height=16,
+                                          parameters=dict(gap=1 / width, bevel=bevel))
+                self.assertEqual(decode(maps['height']).max(), 255)
+
     def test_impossible_layouts_are_refused(self):
         self.refuses('RESOLUTION', width=64, height=512, parameters=dict(cells=17))
         self.refuses('RESOLUTION', width=512, height=64, parameters=dict(cells=17))
@@ -298,6 +319,10 @@ class RecipeTests(unittest.TestCase):
 
 
 class RecordTests(unittest.TestCase):
+    def test_skill_links_to_the_generator_guide(self):
+        section = (ROOT / 'SKILL.md').read_text(encoding='utf-8').split('## 3D document foundations')[1]
+        self.assertIn('](references/lookdev-procedural-textures.md)', section.split('\n## ')[0])
+
     def test_records_match_the_files_and_name_the_recipe(self):
         spec, maps = small('woven_fabric')
         records = proc.texture_records(spec, maps, 'canvas', folder='textures/canvas', created_at=TIME)
@@ -319,7 +344,8 @@ class RecordTests(unittest.TestCase):
             self.assertEqual(json.loads(record['description']), spec)
             self.assertEqual(record['provenance']['source_hashes'],
                              [hashlib.sha256(record['description'].encode('utf-8')).hexdigest()])
-            self.assertEqual(record['provenance']['license']['identifier'], 'NOASSERTION')
+            self.assertEqual(record['provenance']['license'], dict(
+                identifier='NOASSERTION', source='No license was stated for this texture set.'))
         self.assertEqual(records['normal']['normal_orientation'], 'opengl-positive-y')
         self.assertEqual(records, proc.texture_records(spec, maps, 'canvas', folder='textures/canvas', created_at=TIME))
 
@@ -433,6 +459,50 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn('private-folder', json.dumps(result))
         self.assertEqual(self.generate(output=self.root / 'other')[0], 0)
 
+    def test_license_without_source_credits_the_caller(self):
+        status, result = self.generate('--license', 'CC0-1.0')
+        self.assertEqual(status, 0, result)
+        for name in proc.MAPS:
+            record = json.loads((self.output / (name + '.json')).read_bytes())
+            self.assertEqual(record['provenance']['license'],
+                             dict(identifier='CC0-1.0', source='License supplied by the caller.'))
+
+    def test_write_requires_exactly_six_pairs(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
+        for target in ('maps', 'records', 'both'):
+            for extra in (False, True):
+                with self.subTest(target=target, extra=extra):
+                    images, docs = maps.copy(), records.copy()
+                    for label, items in (('maps', images), ('records', docs)):
+                        if target in (label, 'both'):
+                            if extra:
+                                items['extra'] = items['ao']
+                            else:
+                                del items['ao']
+                    with self.assertRaises(RigError):
+                        proc.write_set(self.root / f"{target}-{extra}", images, docs)
+                    self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_write_checks_records_against_the_pngs(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles', folder='textures/tiles')
+        other = proc.texture_records(*small('grid_tile', seed=6), 'tiles')
+        ao = records['ao']
+        for label, docs in (
+                ('seed', other),
+                ('digest', dict(records, ao=dict(ao, file=dict(ao['file'], sha256='0' * 64)))),
+                ('length', dict(records, ao=dict(ao, file=dict(ao['file'], bytes=1)))),
+                ('path', dict(records, ao=dict(ao, file=dict(ao['file'], path='other.png')))),
+                ('role', dict(records, ao=dict(ao, role='height'))),
+                ('width', dict(records, ao=dict(ao, width=42)))):
+            with self.subTest(label=label):
+                with self.assertRaises(RigError):
+                    proc.write_set(self.root / label, maps, docs)
+                self.assertEqual(list(self.root.iterdir()), [])
+        proc.write_set(self.output, maps, records)
+        self.assertEqual(len(list(self.output.iterdir())), 12)
+
     def test_generate_uses_the_default_recipe(self):
         status, result = self.run_cli('generate', '--pattern', 'grid_tile', '--output', str(self.output),
                                       '--name', 'tiles')
@@ -448,6 +518,8 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b'mine')
 
     def test_a_folder_that_appears_meanwhile_is_kept(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
         publish = proc._rename_no_replace
 
         def late(stage, destination):
@@ -459,7 +531,7 @@ class CommandTests(unittest.TestCase):
             status, result = self.generate()
             other = self.root / 'other'
             with self.assertRaises(RigError) as caught:
-                proc.write_set(other, {}, {})
+                proc.write_set(other, maps, records)
         self.assertEqual((status, result['error']['code']), (2, 'PROC_TEXTURE_IO'), result)
         self.assertNotIn('private-folder', json.dumps(result))
         self.assertEqual(caught.exception.report['code'], 'PROC_TEXTURE_IO')
@@ -470,11 +542,13 @@ class CommandTests(unittest.TestCase):
         self.assertEqual({path.name for path in self.root.iterdir()}, {'set', 'other'})
 
     def test_output_preflight_and_staging_errors_hide_paths(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
         for owner, method in ((Path, 'is_dir'), (os.path, 'lexists'), (tempfile, 'TemporaryDirectory')):
             with self.subTest(method=method):
                 failure = OSError(errno.EACCES, 'Permission denied', str(self.output))
                 with mock.patch.object(owner, method, side_effect=failure), self.assertRaises(RigError) as caught:
-                    proc.write_set(self.output, {}, {})
+                    proc.write_set(self.output, maps, records)
                 error = caught.exception
                 self.assertEqual(error.report['code'], 'PROC_TEXTURE_IO')
                 self.assertEqual(str(error), 'Permission denied')
