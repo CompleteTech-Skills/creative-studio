@@ -1,7 +1,9 @@
 """Actual snapshot source revision binding, and what a snapshot leaves out after an edit."""
 from copy import deepcopy
 import hashlib
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -433,6 +435,25 @@ class ReplacedVersionSnapshots(unittest.TestCase):
             project = load_project(result)['project']
             self.assertIn(('example-shot', '1.0.4'), [(r['id'], r['version']) for r in project['shots']])
 
+    def test_cli_empty_scene_version_selects_automatic_version(self):
+        commands = self.root/'commands.json'
+        commands.write_text(json.dumps(dict(schema_version=1, commands=[dict(
+            operation='transform', parameters=dict(identifier='mesh', transform=dict(
+                translation=[7, 0, 0], rotation=[0, 0, 0, 1], scale=[1, 1, 1])))])), encoding='utf-8')
+        destination = self.root/'cli-edit'
+        script = Path(__file__).resolve().parents[1]/'scripts/scene3d_edit.py'
+        result = subprocess.run([sys.executable, str(script), '--project', str(self.source),
+                                 '--scene', 'example-scene.json', '--commands', str(commands),
+                                 '--destination', str(destination), '--scene-version', ''],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        active = json.loads(result.stdout)['active_scene']
+        self.assertEqual(active['version'], '1.0.1')
+        bundle = load_project(destination)
+        self.assertIn(active, bundle['project']['scenes'])
+        mesh = next(node for node in bundle['documents'][active['path']]['nodes'] if node['id'] == 'mesh')
+        self.assertEqual(mesh['transform']['translation'], [7, 0, 0])
+
     def test_numbering_considers_scenes_only_in_dependency_lock(self):
         bundle = load_project(self.source)
         scene = dict(deepcopy(bundle['documents']['example-scene.json']), version='2.0.0')
@@ -675,6 +696,45 @@ class ReplacedVersionSnapshots(unittest.TestCase):
         self.assertEqual((folder/'render/new.json').read_bytes(), canonical_bytes(render))
         self.assertIn('render/new.json', saved['inventory'])
         self.assertIn('render/new.json', [r['path'] for r in project['dependency_lock']])
+
+    def test_derived_render_can_pin_scene_and_shot_generated_by_the_same_save(self):
+        source = load_project(self.source)
+        render_path = 'render/new.json'
+        for default in (True, False):
+            folder, first = self.edit(self.source, f'first-{default}', default=default)
+            active = first['active_scene']
+            shot = next(r for r in load_project(folder)['project']['shots'] if r['version'] == active['version'])
+            render = dict(deepcopy(source['documents']['example-render.json']), id='new-render',
+                          shot=shot, dependencies=[active])
+            render_bytes = canonical_bytes(render)
+            render_ref = scene3d_snapshot._file_reference(render, render_bytes, render_path)
+            prefab = dict(deepcopy(source['documents']['example-prefab.json']), id='new-prefab',
+                          dependencies=[render_ref])
+            for nested in (False, True):
+                with self.subTest(default=default, nested=nested):
+                    if nested:
+                        options = dict(derived_documents={'prefabs/new.json': prefab},
+                                       extra_payloads={render_path: render_bytes})
+                    else:
+                        options = dict(derived_documents={render_path: render})
+                    result, saved = self.edit(self.source, f'with-render-{default}-{nested}', default=default, **options)
+                    reopened = load_project(result)
+                    self.assertEqual(saved['active_scene'], active)
+                    self.assertIn(shot, reopened['project']['shots'])
+                    self.assertIn(render_ref, reopened['project']['dependency_lock'])
+                    self.assertEqual((result/render_path).read_bytes(), render_bytes)
+
+    def test_derived_render_with_missing_or_wrong_generated_shot_is_rejected(self):
+        source = load_project(self.source)
+        folder, first = self.edit(self.source, 'first')
+        shot = next(r for r in load_project(folder)['project']['shots'] if r['version'] == first['active_scene']['version'])
+        bad_shots = (dict(shot, path='missing.json', version='1.0.2'), dict(shot, sha256='0'*64))
+        for index, bad_shot in enumerate(bad_shots):
+            name = f'invalid-render-{index}'
+            render = dict(deepcopy(source['documents']['example-render.json']), id='bad-render', shot=bad_shot)
+            with self.subTest(shot=bad_shot), self.assertRaises(RigError):
+                self.edit(self.source, name, derived_documents={'render/bad.json': render})
+            self.assertFalse((self.root/name).exists())
 
     def test_choice_must_be_a_boolean(self):
         for invalid in (None, 0, 1, 'no'):
