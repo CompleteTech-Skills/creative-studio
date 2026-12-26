@@ -542,7 +542,9 @@ def _smooth_corners(mesh, cross, logs, error, position, crease_angle_deg):
     # edges, so a seam cannot borrow a face from another touching shell.
     position = position.tolist()
     seams, pairs, fans = {}, [], []
-    for (a, b), uses in edges.items():
+    # Consume edge records as the seam table grows. Both can span every corner.
+    while edges:
+        (a, b), uses = edges.popitem()
         refs = [ref for ref in uses if measurable[ref[0]]]
         seam = None
         if len(uses) == 1 and refs:
@@ -554,9 +556,11 @@ def _smooth_corners(mesh, cross, logs, error, position, crease_angle_deg):
             fans.append((a, b, refs))
         key = (min(position[a], position[b]), max(position[a], position[b]))
         seams.setdefault(key, []).append(seam)
+    del edges
     for refs in seams.values():
         if len(refs) == 2 and all(ref is not None for ref in refs):
             pairs.append((refs[0], refs[1]))
+    del seams
     for a, b, refs in fans:
         # Direction error can change which faces are adjacent before testing
         # their angles. Resolve it before sorting the fan.
@@ -652,7 +656,9 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
     source = mesh.triangles.reshape(-1).tolist()
     measurable_corners = np.repeat(measurable, 3)
     corners = np.flatnonzero(measurable_corners).tolist()
-    normals = {}
+    # Roots are corner indices. Store their directions in one contiguous array
+    # instead of retaining a dictionary of boxed indices and row views.
+    normals = np.empty((len(source), 3))
     if corners:
         roots, group = np.unique([_root(parent, c) for c in corners], return_inverse=True)
         corner_vertices = mesh.triangles.ravel()[measurable_corners]
@@ -663,7 +669,7 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
         contacts = (first_group != last_group)[corner_vertices]
         smoothed = _crease_vertex_normals(mesh, group.reshape(-1, 3), len(roots), cross, logs, error,
                                          measurable, group[contacts])
-        normals = dict(zip(roots.tolist(), smoothed))
+        normals[roots] = smoothed
         # Regions meeting only at this vertex need no split when their normals agree.
         agreeing = {}
         for i in np.flatnonzero(contacts).tolist():
@@ -671,6 +677,9 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
             root = _root(parent, corner)
             key = (source[corner], *normals[root])
             _join(parent, agreeing.setdefault(key, root), root)
+        # Release the agreement table before building representatives.
+        # Both can have one entry per corner, even on a small vertex set.
+        del agreeing, smoothed
 
     arrays = [values for name, values in sorted(mesh.attributes.items()) if name != 'NORMAL']
     arrays += [target['POSITION'] for _, target in sorted(mesh.morphs.items())]

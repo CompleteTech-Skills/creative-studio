@@ -478,6 +478,24 @@ class CreaseNormals(unittest.TestCase):
                 source, 0, limits=dict(memory_bytes=10_000_000)))
             self.assertEqual(select.call_count, 0)
 
+    def test_rejected_disconnected_fans_stay_within_memory_budget(self):
+        # Any two indices determine the third, so no edge repeats. On the
+        # moment curve every fan at a shared vertex has a distinct normal.
+        n = 86
+        t = np.arange(257 + 3*n, dtype=np.float64)
+        i, j = np.indices((n, n), dtype=np.int64).reshape(2, -1)
+        triangles = 257 + np.column_stack((i, n + j, 2*n + (i + j) % n))
+        source = Mesh('fans', np.column_stack((t, t**2, t**3)), triangles)
+        budget = 15_300_000  # Input fits, but a vertex per corner does not.
+        tracemalloc.start()
+        try:
+            self.assertCode('MODEL3D_TOPOLOGY_LIMIT', lambda: split_normals_by_angle(
+                source, limits=dict(memory_bytes=budget)))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLessEqual(peak, budget)
+
     def test_weld_working_set_stays_within_budget_with_float16_morphs(self):
         offsets = np.arange(3333)[:, None, None] * [2, 0, 0]
         positions = (offsets + [[0., 0, 0], [1, 0, 0], [0, 1, 0]]).reshape(-1, 3)
