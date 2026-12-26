@@ -46,7 +46,9 @@ and the strip can leave out `full`. Use the 47-tile set for solid areas. Quarter
 agree where they join: a template whose tiles differ along the center lines is rejected.
 
 `--tiles` takes a directory with one finished `MASK.png` for each mask of the set, using
-the reduced masks for 47 tiles.
+the reduced masks for 47 tiles. In a 16-tile set, a solid tile for mask 15 can have
+different borders from the corridor tiles it connects to. Both seam rules reject such
+a set because mask 15 must be interchangeable with those tiles at the join.
 
 ### Seam rules
 

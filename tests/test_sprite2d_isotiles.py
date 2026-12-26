@@ -118,8 +118,10 @@ class SeamChecks(unittest.TestCase):
                     with self.subTest(rule=rule, count=count, side=side):
                         changed = {**original, last: original[last].copy()}
                         changed[last].putpixel(place, (1, 2, 3, 255))
-                        with self.assertRaisesRegex(ValueError, 'border_mismatch_px=[1-9]'):
+                        with self.assertRaisesRegex(ValueError, 'border_mismatch_px=[1-9]') as failure:
                             tiles2d.verify_seams(changed, count, rule)
+                        if rule == 'interchangeable':
+                            self.assertNotIn('--seam-rule interchangeable', str(failure.exception))
                 # Pixels on an open side never meet another tile of the set.
                 changed = {**original, 0: original[0].copy()}
                 changed[0].putpixel((5, 0), (1, 2, 3, 255))
@@ -127,7 +129,7 @@ class SeamChecks(unittest.TestCase):
 
     def test_wrapping_art_needs_the_named_rule_and_reports_its_difference(self):
         tiles = tiles2d.compose_tiles(template(wrap=False), 47)
-        with self.assertRaisesRegex(ValueError, 'identical rule'):
+        with self.assertRaisesRegex(ValueError, 'identical rule.*--seam-rule interchangeable'):
             tiles2d.verify_seams(tiles, 47)
         report = tiles2d.verify_seams(tiles, 47, 'interchangeable')
         self.assertEqual(report['border_mismatch_px'], 0)
@@ -240,6 +242,15 @@ class PackChecks(unittest.TestCase):
         return self.run_cli('autotile', '--set', count, '--template', self.strip(**options), '--tile-width', 16,
                             '--tile-height', 16, '--output', self.root / output)
 
+    def test_autotile_help_explains_both_seam_rules(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            tiles2d.main(['autotile', '--help'])
+        self.assertEqual(stop.exception.code, 0)
+        help_text = ' '.join(out.getvalue().split())
+        self.assertIn('identical requires equal facing borders', help_text)
+        self.assertIn('interchangeable allows wrapping without a repeated pixel line', help_text)
+
     def test_map_drawn_from_the_published_pack_equals_direct_drawing(self):
         """Use only the files: index by the raw mask, crop, paste, then compare a whole map."""
         chooser = random.Random(765)
@@ -271,6 +282,8 @@ class PackChecks(unittest.TestCase):
             self.assertEqual(self.auto(count, f'pack{count}')[0], 0)
             metadata, tiled = (json.loads((self.root / f'pack{count}' / name).read_text(encoding='utf-8'))
                                for name in ('tilepack.json', 'tiles.tsj'))
+            modes = {16: 'TERRAIN_MODE_MATCH_SIDES', 47: 'TERRAIN_MODE_MATCH_CORNERS_AND_SIDES'}
+            self.assertEqual(metadata['godot'], {'tile_shape': 'TILE_SHAPE_SQUARE', 'terrain_mode': modes[count]})
             self.assertEqual((tiled['type'], tiled['columns'], tiled['tilecount']), ('tileset', columns, cells))
             wang = tiled['wangsets'][0]
             self.assertEqual((wang['type'], len(wang['wangtiles'])), (kind, count - 1))
@@ -322,6 +335,8 @@ class PackChecks(unittest.TestCase):
             for name in report['files']:
                 self.assertEqual((self.root / f'{edge}1' / name).read_bytes(), (self.root / f'{edge}2' / name).read_bytes())
             self.assertEqual(report['pack']['diamond'], {'edge': edge, 'coverage_error_px': 0, 'step': [32, 16]})
+            self.assertEqual(report['pack']['godot'], {'tile_shape': 'TILE_SHAPE_ISOMETRIC',
+                                                       'tile_layout': 'TILE_LAYOUT_DIAMOND_DOWN'})
             self.assertEqual((report['pack']['tile_width'], report['pack']['tile_height']), (64, 32))
             with Image.open(self.root / f'{edge}1/tiles.png') as atlas:
                 self.assertEqual(atlas.size, (192, 32))
@@ -347,6 +362,7 @@ class PackChecks(unittest.TestCase):
 
     def test_hostile_sources_fail_with_a_plain_error(self):
         good = png(Image.new('RGBA', (16, 8), 'green'))
+        sixteen_bit = png(Image.new('I;16', (16, 8), 65535))
         header = struct.pack('>IIBBBBB', 16, 8, 8, 6, 0, 0, 0)
         animated = io.BytesIO()
         Image.new('RGBA', (16, 8), 'red').save(animated, 'PNG', save_all=True, append_images=[Image.new('RGBA', (16, 8), 'blue')])
@@ -360,13 +376,29 @@ class PackChecks(unittest.TestCase):
                  'text-bomb': (good[:33] + text + good[33:], 'not a readable'), 'truncated': (good[:-30], 'not a readable'),
                  'no-pixels': (good[:8] + chunk(b'IHDR', header) + chunk(b'IEND', b''), 'not a readable'),
                  'animated': (animated.getvalue(), 'animated PNG'),
-                 'sixteen-bit': (png(Image.new('I;16', (16, 8), 65535)), '16-bit')}
+                 'sixteen-bit': (sixteen_bit, '16-bit')}
         path = self.root / 'source.png'
         for name, (data, message) in cases.items():
             with self.subTest(name=name):
                 path.write_bytes(data)
                 with self.assertRaisesRegex(ValueError, 'tile A .*' + message):
                     tiles2d.read_png(path, 'tile A')
+        # Keep both fixtures small and lower the pixel limit to match the first header.
+        larger = png(Image.new('RGBA', (16, 16), 'green'))
+        note = chunk(b'tEXt', b'note\0IHDR is only text here')
+        for name, duplicate, intervening in (('larger', larger, b''), ('sixteen-bit', sixteen_bit, note)):
+            with self.subTest(duplicate=name):
+                path.write_bytes(good[:33] + intervening + duplicate[8:])
+                with (
+                    patch.object(tiles2d, 'MAX_SOURCE_PIXELS', 16 * 8),
+                    patch.object(Image, 'open', side_effect=AssertionError('duplicate header reached Pillow')),
+                    self.assertRaisesRegex(ValueError, 'tile A has more than one PNG header'),
+                ):
+                    tiles2d.read_png(path, 'tile A')
+        path.write_bytes(good[:33] + note + good[33:])
+        image, record = tiles2d.read_png(path)
+        self.assertEqual(image.size, (16, 8))
+        self.assertEqual((record['width'], record['height']), image.size)
         for missing in (self.root, self.root / 'absent.png'):
             with self.assertRaisesRegex(ValueError, 'regular PNG file'):
                 tiles2d.read_png(missing)
@@ -381,6 +413,16 @@ class PackChecks(unittest.TestCase):
             except ValueError:
                 continue
             self.assertLessEqual(image.width * image.height, tiles2d.MAX_SOURCE_PIXELS)
+
+    def test_encoded_file_limit_includes_the_exact_bound(self):
+        data = png(Image.new('RGBA', (16, 8), 'green'))
+        path = self.root / 'source.png'
+        path.write_bytes(data)
+        with patch.object(tiles2d, 'MAX_SOURCE_BYTES', len(data)):
+            self.assertEqual(tiles2d.read_png(path)[1]['bytes'], len(data))
+            path.write_bytes(data + b'\0')
+            with self.assertRaisesRegex(ValueError, 'encoded-file bound'):
+                tiles2d.read_png(path)
 
     def test_hidden_color_under_transparent_pixels_never_counts(self):
         path = self.root / 'source.png'

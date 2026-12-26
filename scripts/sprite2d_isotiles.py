@@ -84,6 +84,15 @@ def read_png(source, label='source'):
         raise ValueError(f'{label} must have between 1 and {MAX_SOURCE_PIXELS} pixels')
     if data[24] > 8:
         raise ValueError(label + ' uses 16-bit channels; convert it to 8-bit first, so that no pixel changes silently')
+    # Pillow can replace the checked header with a later IHDR before the first IDAT.
+    offset = 8
+    while offset + 8 <= len(data):
+        kind = data[offset + 4:offset + 8]
+        if kind == b'IDAT':
+            break
+        if kind == b'IHDR' and offset != 8:
+            raise ValueError(label + ' has more than one PNG header')
+        offset += int.from_bytes(data[offset:offset + 4], 'big') + 12  # Length, type, payload and CRC.
     try:
         with Image.open(io.BytesIO(data), formats=['PNG']) as opened:
             if getattr(opened, 'n_frames', 1) != 1:
@@ -159,8 +168,11 @@ def verify_seams(tiles, count, rule='identical'):
             if different and (worst is None or different > worst[0]):
                 worst = different, mask, side
     if mismatched:
-        raise ValueError(f'tile seams do not match: border_mismatch_px={mismatched} under the {rule} rule; '
-                         f'the largest is {worst[0]} px on the {worst[2]} of mask {worst[1]}')
+        message = (f'tile seams do not match: border_mismatch_px={mismatched} under the {rule} rule; '
+                   f'the largest is {worst[0]} px on the {worst[2]} of mask {worst[1]}')
+        if rule == 'identical':
+            message += '. For artwork that wraps without a repeated pixel line, use --seam-rule interchangeable.'
+        raise ValueError(message)
     return {'rule': rule, 'borders_compared': compared, 'border_mismatch_px': 0, 'facing_difference_px': facing}
 
 
@@ -409,7 +421,9 @@ def main(argv=None):
     source.add_argument('--tiles', help='Directory with one MASK.png per tile.')
     auto.add_argument('--tile-width', type=int, help='Required with --template.')
     auto.add_argument('--tile-height', type=int, help='Required with --template.')
-    auto.add_argument('--seam-rule', choices=SEAM_RULES, default='identical')
+    auto.add_argument('--seam-rule', choices=SEAM_RULES, default='identical',
+                      help='By default, identical requires equal facing borders. '
+                           'interchangeable allows wrapping without a repeated pixel line.')
     iso = commands.add_parser('isometric', help='Mask 2:1 artwork to diamond tiles.')
     iso.add_argument('--source', action='append', required=True, help='PNG source; repeat for more tiles.')
     iso.add_argument('--tile-width', type=int, required=True, help='Twice the tile height, and a multiple of 4.')
