@@ -245,6 +245,17 @@ class LookupTests(CubeTests):
                     self.assertEqual(result.dtype, dtype)
                     self.assertLessEqual(np.abs(result - pixels).max(), 1e-6)
 
+    def test_identity_preserves_non_native_byte_order_and_alpha(self):
+        lut = cube.generate_cube('identity', size=17)
+        for scalar in (np.float32, np.float64):
+            dtype = np.dtype(scalar).newbyteorder('S')
+            for channels in (3, 4):
+                with self.subTest(dtype=dtype, channels=channels):
+                    pixels = np.array([[0.25, 0.5, 0.75, 1.25][:channels]], dtype=dtype)
+                    result = cube.apply_cube(lut, pixels)
+                    self.assertEqual(result.dtype, dtype)
+                    np.testing.assert_array_equal(result, pixels)
+
     def test_matches_the_textbook_tetrahedral_formula(self):
         lut = self.random_lut(domain_min=(-1, 0, 0.25), domain_max=(1, 2, 8))
         colors = np.random.default_rng(3).uniform((-1.5, -0.5, 0), (1.5, 2.5, 9), (3000, 3))

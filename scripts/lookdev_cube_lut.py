@@ -259,7 +259,7 @@ def apply_cube(lut, pixels, *, pixel_encoding='linear-srgb', lut_encoding=None):
     require(isinstance(pixel_encoding, str) and isinstance(lut_encoding, str)
             and pixel_encoding in ENCODINGS and lut_encoding in ENCODINGS, 'CUBE_ENCODING',
             'Encodings must be one of ' + ', '.join(ENCODINGS) + '.')
-    require(isinstance(pixels, np.ndarray) and pixels.dtype in (np.float32, np.float64)
+    require(isinstance(pixels, np.ndarray) and pixels.dtype.type in (np.float32, np.float64)
             and pixels.ndim >= 1 and pixels.shape[-1] in (3, 4), 'CUBE_PIXELS',
             'Pixels must be a float32 or float64 array whose last axis is RGB or RGBA.')
     result = np.array(pixels, order='C')  # so the reshape below is a view
