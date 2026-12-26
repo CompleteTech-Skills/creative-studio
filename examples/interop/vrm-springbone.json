@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "kind": "vrm-springbone",
+  "id": "sample-ears",
+  "version": "1.0.0",
+  "specVersion": "1.0",
+  "colliders": [
+    {
+      "id": "head-sphere",
+      "bone": "head",
+      "shape": {
+        "sphere": {
+          "offset": [
+            0,
+            0.1,
+            0
+          ],
+          "radius": 0.09
+        }
+      }
+    },
+    {
+      "id": "neck-capsule",
+      "bone": "neck",
+      "shape": {
+        "capsule": {
+          "offset": [
+            0,
+            0,
+            0
+          ],
+          "radius": 0.05,
+          "tail": [
+            0,
+            0.1,
+            0
+          ]
+        }
+      }
+    }
+  ],
+  "colliderGroups": [
+    {
+      "id": "head-and-neck",
+      "colliders": [
+        "head-sphere",
+        "neck-capsule"
+      ]
+    }
+  ],
+  "springs": [
+    {
+      "id": "ear-left",
+      "joints": [
+        {
+          "bone": "ear.left.1",
+          "hitRadius": 0.02,
+          "stiffness": 1.0,
+          "gravityPower": 0.1,
+          "gravityDir": [
+            0,
+            -1,
+            0
+          ],
+          "dragForce": 0.4
+        },
+        {
+          "bone": "ear.left.2",
+          "hitRadius": 0.02,
+          "stiffness": 1.0,
+          "gravityPower": 0.1,
+          "gravityDir": [
+            0,
+            -1,
+            0
+          ],
+          "dragForce": 0.4
+        },
+        {
+          "bone": "ear.left.3"
+        }
+      ],
+      "colliderGroups": [
+        "head-and-neck"
+      ],
+      "center": "head"
+    }
+  ]
+}

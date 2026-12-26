@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "usd-export-spec v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "usd-export-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "format": {
+      "enum": [
+        "usda",
+        "usdc",
+        "usdz"
+      ]
+    },
+    "upAxis": {
+      "const": "Y"
+    },
+    "metersPerUnit": {
+      "type": "number",
+      "const": 1.0
+    },
+    "materialMode": {
+      "const": "UsdPreviewSurface"
+    },
+    "include": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "UsdSkel": {
+          "type": "boolean"
+        },
+        "UsdGeomCamera": {
+          "type": "boolean"
+        },
+        "UsdLux": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "UsdSkel",
+        "UsdGeomCamera",
+        "UsdLux"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "format",
+    "upAxis",
+    "metersPerUnit",
+    "materialMode",
+    "include"
+  ]
+}
