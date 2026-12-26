@@ -8,9 +8,11 @@ together, identify open directories, and use basenames without traversal.
 
 Publication requires a drive and operating system that support an atomic
 exclusive rename, so a destination is never replaced. If the operation is not
-supported, publication fails with a drive diagnostic; choose a folder on another
-drive. Some network or WSL-mounted drives may lack this support. No fallback
-rename is used, and support is not checked before staging work begins.
+unsupported by the drive, publication fails with a drive diagnostic; choose a
+folder on another drive. Some network or WSL-mounted drives may lack this
+support. If the operating system or C library lacks the operation, publication
+reports that it is unavailable on the system. No fallback rename is used, and
+support is not checked before staging work begins.
 
 New publishers use this additive API:
 

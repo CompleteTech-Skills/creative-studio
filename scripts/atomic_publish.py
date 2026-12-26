@@ -6,6 +6,7 @@ import sys
 import stat
 
 
+_UNAVAILABLE_MESSAGE = 'atomic exclusive directory publication is unavailable on this system'
 _UNSUPPORTED_MESSAGE = ("This drive can't publish without the risk of replacing something; "
                         "choose a folder on another drive.")
 
@@ -87,10 +88,12 @@ def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_di
         operation.restype = ctypes.c_int
         result = operation(old, new, 4)  # RENAME_EXCL
     else:
-        raise OSError(errno.ENOTSUP, _UNSUPPORTED_MESSAGE, str(destination))
+        raise OSError(errno.ENOTSUP, _UNAVAILABLE_MESSAGE, str(destination))
     if result != 0:
         error = ctypes.get_errno()
-        if error in (errno.ENOSYS, errno.EOPNOTSUPP) or (
+        if error == errno.ENOSYS:
+            raise OSError(errno.ENOTSUP, _UNAVAILABLE_MESSAGE, str(destination))
+        if error in (errno.ENOTSUP, errno.EOPNOTSUPP) or (
                 error == errno.EINVAL and not _destination_inside_source(
                     stage, destination, source_dir_fd, destination_dir_fd)):
             raise OSError(errno.ENOTSUP, _UNSUPPORTED_MESSAGE, str(destination))
