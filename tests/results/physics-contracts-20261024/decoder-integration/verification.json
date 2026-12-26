@@ -148,7 +148,7 @@
     {
       "command": [
         "/tmp/hatch-physics167-py312/bin/python",
-        "/tmp/hatch-fleet/physics167/decoder-integration/api-probes.py"
+        "/tmp/xxxxxxxxxxx/physics167/decoder-integration/api-probes.py"
       ],
       "started_at": "2026-10-24T03:41:18.391468+00:00",
       "elapsed_seconds": 0.357488,

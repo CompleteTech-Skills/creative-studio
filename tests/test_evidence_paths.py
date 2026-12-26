@@ -1,6 +1,7 @@
 """Exercise the CLI against synthetic commits in an isolated Git repository."""
 
 from pathlib import Path
+import zipfile
 import subprocess
 import sys
 import tempfile
@@ -86,6 +87,36 @@ class EvidencePathGuard(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("changed file:1:", result.stderr)
         self.assertNotIn(ACCOUNT, result.stderr)
+
+    def test_tracked_scan_rejects_names_without_disclosing_them(self):
+        names = [bytes.fromhex(value) for value in (
+            "68617463682d666c656574", "68617463682d636f6f7264696e6174696f6e2d3230323631313132")]
+        for name in names:
+            with self.subTest(length=len(name)):
+                path = self.repo / "blob.bin"
+                path.write_bytes(b"prefix" + name + b"suffix")
+                self.git("add", "blob.bin")
+                result = subprocess.run([sys.executable, str(CHECK), "--tracked"], cwd=self.repo,
+                                        capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn(name, result.stdout + result.stderr)
+                path.write_bytes(b"clean")
+                self.git("add", "blob.bin")
+
+    def test_tracked_scan_checks_compressed_members(self):
+        name = bytes.fromhex("68617463682d666c656574")
+        with zipfile.ZipFile(self.repo / "evidence.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("receipt.txt", b"path/" + name)
+        self.git("add", "evidence.zip")
+        result = subprocess.run([sys.executable, str(CHECK), "--tracked"], cwd=self.repo,
+                                capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(name, result.stdout + result.stderr)
+
+    def test_tracked_scan_accepts_clean_repository(self):
+        result = subprocess.run([sys.executable, str(CHECK), "--tracked"], cwd=self.repo,
+                                capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_commit_returns_error_without_echoing_input(self):
         result = self.scan("synthetic-missing-ref")

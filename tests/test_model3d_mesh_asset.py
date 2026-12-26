@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from model3d_mesh_asset import build_asset
 from model3d_contracts import LIMITS
@@ -31,7 +32,7 @@ def source(file):
 
 class MeshAsset(unittest.TestCase):
     def setUp(self):
-        cache=Path.home()/'.cache/hatch-fleet/tmp';cache.mkdir(parents=True,exist_ok=True)
+        cache=Path.home()/'.cache/creative-studio/tmp';cache.mkdir(parents=True,exist_ok=True)
         self.tmp=tempfile.TemporaryDirectory(dir=cache);self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
     def build(self,geometry,**kw):
         return build_asset(self.root,geometry,asset_id='fixture-asset',version='1.0.0',category='prop',
@@ -41,7 +42,11 @@ class MeshAsset(unittest.TestCase):
         export_geometry(mesh.geometry(),self.root/'box.glb',provenance={'fixture':True})
         geometry=record(self.root,'box.glb','model/gltf-binary');before=(self.root/'box.glb').read_bytes()
         limits=deepcopy(LIMITS);limits['vertices']=float(limits['vertices'])
-        document=self.build(geometry,limits=limits)
+        with patch('model3d_mesh_asset.tempfile.TemporaryDirectory', wraps=tempfile.TemporaryDirectory) as temporary:
+            document=self.build(geometry,limits=limits)
+        builder_calls=[call for call in temporary.call_args_list if call.kwargs.get('prefix') == 'model3d-builder-']
+        self.assertEqual(len(builder_calls), 1)
+        self.assertEqual(builder_calls[0].kwargs['dir'], Path.home()/'.cache'/'creative-studio'/'tmp')
         self.assertEqual(document['review'],{'status':'pending','evidence':[]})
         self.assertTrue(all(p['confidence'] is None and p['anatomical_side']=='unknown' for p in document['parts']))
         self.assertEqual(document['measurements']['bounds'],{'minimum':[-.5,-1.,-1.5],'maximum':[.5,1.,1.5]})

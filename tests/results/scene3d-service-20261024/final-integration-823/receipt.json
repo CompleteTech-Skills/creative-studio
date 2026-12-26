@@ -86,137 +86,137 @@
   "stored_evidence": {
     "astra-review.md": {
       "bytes": 7919,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823.md",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823.md",
       "sha256": "e8e97688c0fb1c712a2efa6ac4d0bc1f88e5493328774481627f7c7617a57ab1"
     },
     "astra-verification.json": {
       "bytes": 7278,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-verification.json",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-verification.json",
       "sha256": "b7e06639aaa103fe27161def541ab94ba968165894920a7e5e91462eab68f4b3"
     },
     "independent/review-scene60-823-depth.json": {
       "bytes": 284,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-depth.json",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-depth.json",
       "sha256": "fef6b4c0abb3cdc86b65ad79368f559255be4318de8d88f71807f0da44a27df0"
     },
     "independent/review-scene60-823-depth.stderr": {
       "bytes": 0,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-depth.stderr",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-depth.stderr",
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "independent/review-scene60-823-integration.json": {
       "bytes": 6549,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-integration.json",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-integration.json",
       "sha256": "3e1468c54b58c72f2ac4434798340f5ed128dd77fc7c377736ab777635b966ec"
     },
     "independent/review-scene60-823-integration.stderr": {
       "bytes": 0,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-integration.stderr",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-integration.stderr",
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "independent/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_scene_clip_aliases_drive_reduced_motion/browser-mapped.json": {
       "bytes": 1419,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_scene_clip_aliases_drive_reduced_motion/browser-mapped.json",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_scene_clip_aliases_drive_reduced_motion/browser-mapped.json",
       "sha256": "6c81ebac255062768e6ab1a103400121d32fe944528ab839d31e34c4f13cdae8"
     },
     "independent/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_blender_reopens_and_deforms/blender.json": {
       "bytes": 7575,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_blender_reopens_and_deforms/blender.json",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_blender_reopens_and_deforms/blender.json",
       "sha256": "284a22b0b99a318c44a1a1f31c61945fd163e3e75b87a50a6814f506fab451fd"
     },
     "independent/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_threejs_vertex_comparison/browser-rest.json": {
       "bytes": 1419,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_threejs_vertex_comparison/browser-rest.json",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_threejs_vertex_comparison/browser-rest.json",
       "sha256": "6d4e82c89549250140bed61149a1fae7b07d0124e829a0a555b87aba3f306304"
     },
     "independent/review-scene60-823-nested.json": {
       "bytes": 682,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-nested.json",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-nested.json",
       "sha256": "2101cdd7d08185b75f5078b597106df3617b13cc2e3305c0f9dfdb2984e292a3"
     },
     "independent/review-scene60-823-nested.stderr": {
       "bytes": 0,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-nested.stderr",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-nested.stderr",
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "independent/review-scene60-823-reference.json": {
       "bytes": 116,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-reference.json",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-reference.json",
       "sha256": "91ae2d7fb18bac760d1dfc4f2d8ca9d16fb4e0af135693c4e3fdf46d22c08b88"
     },
     "independent/review-scene60-823-reference.stderr": {
       "bytes": 0,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-reference.stderr",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-reference.stderr",
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "independent/review-scene60-823-resource.json": {
       "bytes": 326,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-resource.json",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-resource.json",
       "sha256": "3079603279d60402bc8ed61ed438781a41ac6c29aea261f78fde7cde58c62033"
     },
     "independent/review-scene60-823-resource.stderr": {
       "bytes": 0,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-resource.stderr",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-resource.stderr",
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "independent/review-scene60-823-round3.json": {
       "bytes": 788,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-round3.json",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-round3.json",
       "sha256": "947e32c98c33738ee0c96c86202b44f1127a5159b25d8d64c35af3b648d4eebd"
     },
     "independent/review-scene60-823-round3.stderr": {
       "bytes": 225,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-round3.stderr",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-round3.stderr",
       "sha256": "4807974aa73df6836704748e9a119992e29df917dda862661310e5badb6bf9d7"
     },
     "independent/review-scene60-823-schemas.log": {
       "bytes": 0,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-schemas.log",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-schemas.log",
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "independent/review-scene60-823-templates.log": {
       "bytes": 0,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-templates.log",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-templates.log",
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "independent/review-scene60-823-tests.log": {
       "bytes": 44189,
-      "original_path": "/tmp/hatch-fleet/review-scene60-823-tests.log",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-tests.log",
       "sha256": "4161aa62622797ba51a4ee2f282810d50233fbdbf56b17f4aebf60d3c42a028b"
     },
     "independent/review-scene60-composed-depth-probe.py": {
       "bytes": 2146,
-      "original_path": "/tmp/hatch-fleet/review-scene60-composed-depth-probe.py",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-composed-depth-probe.py",
       "sha256": "a6de51644ad7f857fd70d1fe927a9ed4fec6c9bf17afb3f523a7048a576f64d1"
     },
     "independent/review-scene60-final-resource.py": {
       "bytes": 1350,
-      "original_path": "/tmp/hatch-fleet/review-scene60-final-resource.py",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-final-resource.py",
       "sha256": "43c235b31046485e44c1675e0cee4137321b57f448387037644cf460504d7a30"
     },
     "independent/review-scene60-final-stack-probes.py": {
       "bytes": 4981,
-      "original_path": "/tmp/hatch-fleet/review-scene60-final-stack-probes.py",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-final-stack-probes.py",
       "sha256": "a7561d6e178aacf6dc7e0fad6efa3902cb94beea3c182349ad8b3cb716fd25b9"
     },
     "independent/review-scene60-nested-prefab-probes.py": {
       "bytes": 3678,
-      "original_path": "/tmp/hatch-fleet/review-scene60-nested-prefab-probes.py",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-nested-prefab-probes.py",
       "sha256": "b2ba2f6d82afd45c7674b0189afafb3070daa06a2dafb53f5fb457dab667325f"
     },
     "independent/review-scene60-reference-r3-probe.py": {
       "bytes": 1584,
-      "original_path": "/tmp/hatch-fleet/review-scene60-reference-r3-probe.py",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-reference-r3-probe.py",
       "sha256": "f8aaa63aa599446bdcb77e707b0423f8a8203694bf8435ba0cb4dbeb2451028a"
     },
     "independent/review-scene60-round3-probes.py": {
       "bytes": 3333,
-      "original_path": "/tmp/hatch-fleet/review-scene60-round3-probes.py",
+      "original_path": "/tmp/xxxxxxxxxxx/review-scene60-round3-probes.py",
       "sha256": "b782bcf65dd2c31ddf27e66bb4f16c0b94a882ce7c28426a8df49a27c00235ef"
     },
     "owner-tests.log": {
       "bytes": 44190,
-      "original_path": "/tmp/hatch-fleet/scene60-823-final-validation.log",
+      "original_path": "/tmp/xxxxxxxxxxx/scene60-823-final-validation.log",
       "sha256": "80179fec6cd603b5a7a5e8360ed30294c91a0e48662b4a8967d9b9014de8d237"
     }
   },

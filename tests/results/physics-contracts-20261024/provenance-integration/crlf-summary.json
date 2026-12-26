@@ -112,7 +112,7 @@
   "solver_execution": null,
   "protected_inventory_sha256": "c2d46c12f8ad29937cf4adbf6ce397711c06bedc7ff2e34130e04f5d902c99a1",
   "full_inventory_artifact_sha256": "d2c0fafa506720a8ce3fcac4346a530fd12ccb2461115a7ba5dae350d11b3647",
-  "full_inventory_retained_at": "/tmp/hatch-fleet/physics167/provenance-integration/crlf-verification.json",
+  "full_inventory_retained_at": "/tmp/xxxxxxxxxxx/physics167/provenance-integration/crlf-verification.json",
   "reproduction_script": "crlf-probe.py",
   "reproduction_script_sha256": "9426a6697e31879440016f26116c021c086c9890f073ccb2870f60ee6691600f",
   "unprotected_text_files_intentionally_converted": 99
