@@ -91,11 +91,21 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements-rig-test.txt
       - run: python scripts/test_rig_gate.py animation-ik 2>&1 | tee rig-animation-ik.log
+      - run: python -m unittest discover -s tests -p test_rig_ci_coverage.py -v
+      - name: Run independent eyelid regressions
+        env:
+          PYTHONPATH: scripts:tests
+        run: |
+          python tests/independent/test_rig_eyelid_exact_neutral.py 2>&1 | tee rig-eyelid-exact-neutral.log
+          python tests/independent/test_rig_eyelid_local_pitch.py 2>&1 | tee rig-eyelid-local-pitch.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: rig-animation-ik-test-log
-          path: rig-animation-ik.log
+          path: |
+            rig-animation-ik.log
+            rig-eyelid-exact-neutral.log
+            rig-eyelid-local-pitch.log
   interchange:
     name: Import/export and Khronos interoperability
     runs-on: [self-hosted, linux, x64, cs-linux]
@@ -114,11 +124,20 @@ jobs:
       - run: python scripts/test_rig_gate.py interoperability 2>&1 | tee rig-interchange.log
         env:
           HATCH_RIG_INTEROP_TEST: '1'
+      - name: Run validator-backed Model3D import regressions
+        env:
+          PYTHONPATH: scripts:tests
+        run: |
+          command -v node
+          test -f tools/rig/node_modules/gltf-validator/package.json
+          python -m unittest -v test_model3d_mesh_import.NormalizedCanonicalImportTests 2>&1 | tee rig-model3d-import.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: rig-interchange-test-log
-          path: rig-interchange.log
+          path: |
+            rig-interchange.log
+            rig-model3d-import.log
   blender:
     name: Blender headless save/reopen and deformation
     runs-on: [self-hosted, linux, x64, cs-linux]

@@ -45,9 +45,16 @@ class SkillManifestTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
-    def test_models_entry_links_directly_to_blender_named_parts(self):
-        models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))
-        self.assertIn('references/model3d/blender-named-parts.md', local_links(models))
+    def test_models_entry_links_both_named_parts_and_collider_status(self):
+        entries = [line for line in self.skill.splitlines() if line.startswith("- **Models:**")]
+        self.assertEqual(len(entries), 1)
+        links = local_links(entries[0])
+        self.assertIn('references/model3d/blender-named-parts.md', links)
+        self.assertIn('references/model3d/collider-vertex-limit-status.md', links)
+
+    def test_reference_map_links_continuity_replay_guide(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in SPLIT_GUIDES)):
