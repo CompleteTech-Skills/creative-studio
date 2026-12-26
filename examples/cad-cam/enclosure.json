@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "kind": "snap-fit-enclosure-spec",
+  "id": "sensor-enclosure",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "mm",
+    "angles": "degree",
+    "snap_fit_angles": "from-the-length-of-the-arm",
+    "hinge_slots": "parallel-to-the-bend-axis"
+  },
+  "cantilever_snap_fits": [
+    {
+      "id": "lid-clip",
+      "arm_length_mm": 12,
+      "arm_width_mm": 6,
+      "root_thickness_mm": 1.5,
+      "tip_thickness_mm": 1,
+      "undercut_mm": 0.6,
+      "insertion_angle_deg": 30,
+      "retention_angle_deg": 45,
+      "yield_strain": 0.02
+    }
+  ],
+  "pcb_standoff_bosses": [
+    {
+      "id": "board-post",
+      "height_mm": 8,
+      "outer_diameter_mm": 7,
+      "hole_diameter_mm": 4,
+      "hole_depth_mm": 6,
+      "counterbore": {
+        "diameter_mm": 4.6,
+        "depth_mm": 1
+      },
+      "ribs": {
+        "rib_count": 4,
+        "thickness_mm": 1.2,
+        "length_mm": 3,
+        "height_mm": 5
+      }
+    }
+  ],
+  "living_hinge_patterns": [
+    {
+      "id": "side-wrap",
+      "sheet_thickness_mm": 3,
+      "kerf_mm": 0.15,
+      "slot_length_mm": 25,
+      "slot_gap_mm": 3,
+      "row_spacing_mm": 2.5,
+      "pattern_width_mm": 81,
+      "pattern_length_mm": 40
+    }
+  ]
+}

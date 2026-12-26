@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch sheet-nest-spec v1",
+  "description": "Structural validation only; runtime also checks sizes against each other, IDs and paths.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "sheet-nest-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "basis": "right-handed-z-up",
+        "unit": "mm",
+        "angles": "degree",
+        "origin": "sheet-corner-at-minimum-x-and-y",
+        "rotation": "counterclockwise-seen-from-plus-z",
+        "kerf": "full-width-of-the-cut",
+        "edge_margin": "sheet-edge-to-nearest-removed-material"
+      }
+    },
+    "sheet_width_mm": {
+      "type": "number",
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Size of each sheet along X."
+    },
+    "sheet_height_mm": {
+      "type": "number",
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Size of each sheet along Y."
+    },
+    "maximum_sheets": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1024,
+      "description": "Parts that do not fit on this many sheets are an error."
+    },
+    "kerf_mm": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000.0,
+      "description": "Full width of material that the cut removes. Cut paths move by half of it, away from the part."
+    },
+    "edge_margin_mm": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000.0,
+      "description": "Least distance from a sheet edge to removed material."
+    },
+    "rotation_angles_deg": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "minItems": 1,
+      "maxItems": 360,
+      "uniqueItems": true,
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "exclusiveMaximum": 360
+      },
+      "description": "The only allowed part rotations. Null when rotation_step_deg gives them."
+    },
+    "rotation_step_deg": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0.1,
+      "exclusiveMaximum": 360,
+      "description": "Allows 0 and every multiple of this step below 360. Null when rotation_angles_deg gives them."
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "sheet_width_mm",
+    "sheet_height_mm",
+    "maximum_sheets",
+    "kerf_mm",
+    "edge_margin_mm",
+    "rotation_angles_deg",
+    "rotation_step_deg"
+  ]
+}

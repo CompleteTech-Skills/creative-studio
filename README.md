@@ -62,6 +62,8 @@ Use the existing optional rig dependencies below. The [executable example](examp
 reuses unchanged source and animated GLB files; missing or corrupt required content
 fails verification. Structural-only checks explicitly leave payloads unverified.
 
+The additive [CAD/CAM contracts](references/cad-cam-contracts.md) define records for 2.5D milling, sheet nesting, 3D-print supports and snap-fit enclosures. `python scripts/cad_cam.py validate --file SPEC.json` checks one. No toolpath, G-code, cut layout or mesh is made yet.
+
 The additive [mesh foundation](references/model3d/mesh-foundation.md) creates real
 editable primitives, captures local model sources before decoding, converts
 explicit units/bases/pivots, measures topology, and verifies GLB/glTF/OBJ exports.
