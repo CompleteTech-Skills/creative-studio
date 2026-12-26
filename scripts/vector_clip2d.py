@@ -41,12 +41,13 @@ def _read(path, option):
 
 def _decode(path, option):
     # decode_json rejects anything over the shared limit, duplicate keys and numbers that are not finite.
+    payload = _read(path, option)
     try:
-        return decode_json(_read(path, option))
+        return decode_json(payload)
     except RigError as exc:
-        if exc.report['code'] != 'RIG_JSON_DUPLICATE':
-            raise
-        raise RigError('RIG_JSON_DUPLICATE', 'A JSON object repeats a key.', stage='vector-clip2d') from exc
+        code = exc.report['code']
+        message = 'A JSON object repeats a key.' if code == 'RIG_JSON_DUPLICATE' else exc.report['message']
+        raise RigError(code, f'{option}: {message}', stage='vector-clip2d') from exc
 
 
 def validate_file(path, rig=None):

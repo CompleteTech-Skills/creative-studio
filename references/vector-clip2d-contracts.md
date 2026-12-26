@@ -80,17 +80,44 @@ for its parameter, take the curve's value `y` there, and the property is
 `value + y * (next value - value)`.
 
 - `time` is from 0 to 1, so time never runs backward along a segment.
-- `value` may leave 0 to 1 to overshoot. A handle that could take the property outside its
-  range, such as an opacity above 1, is rejected. Readers clamp the last rounding error.
+- `value` may leave 0 to 1 to overshoot. Validation checks the curve at the endpoints
+  and at each turning point. Each property component must stay in range, allowing one
+  billionth of its range for rounding. Readers clamp that last rounding error.
 - Handles are shares of their segment. Changing the frame rate or stretching the clip moves
   the keys and leaves the handles as they are.
 - Both axes of `translation` and `scale` share one curve, so a translation runs along a
   straight line between two keys. An arc needs keys along it.
 
-An `nla-fcurve` handle is an absolute `{frame, value}` point instead. Convert it by subtracting
-the key and dividing by the distance to the next key, then clamp `time` to 0 to 1. Between two
-equal values there is nothing to divide by, and Lottie cannot hold such a bump either: add a
-key at its top.
+## Converting an `nla-fcurve`
+
+For each segment, use the starting key's `handle_right` for `handle_out` and the **next**
+key's `handle_left` for `handle_in`. Store both on the starting clip key. Convert each
+absolute point `(f, v)` using the same start `(f0, v0)` and end `(f1, v1)`.
+
+- `time = (f - f0) / (f1 - f0)`
+- `value = (v - v0) / (v1 - v0)`
+
+For example, a rotation goes from 30 degrees at frame 10 to 10 degrees at frame 30.
+With the first key's right handle at (15, 25) and the second key's left handle at
+(26, 12), the first clip key is
+
+```json
+{"frame": 10, "value": 30, "easing": "cubic-bezier",
+ "handle_out": {"time": 0.25, "value": 0.25},
+ "handle_in": {"time": 0.8, "value": 0.9}}
+```
+
+Some segments need adjustment before conversion.
+
+- Compute null `AUTO_CLAMPED` and `VECTOR` handles first.
+- For equal endpoint values, use linear easing for a constant segment. Split a bump
+  at its turning points before dividing by the change in value.
+- Clamp time shares to [0, 1] only if a change in motion is acceptable. Value shares
+  outside [-1,000, 1,000], negative key frames and repeating extrapolation have no
+  direct counterpart.
+- X and Y curves need matching key frames and easing to share a `translation` or
+  `scale` track.
+- Going back to `nla-fcurve`, `hold` has no direct counterpart.
 
 ## Pose
 

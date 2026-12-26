@@ -130,6 +130,25 @@ def _components(value):
     return value if isinstance(value, list) else [value]
 
 
+def _easing_range(p1, p2):
+    # The derivative divided by three is a*u² + 2*b*u + p1.
+    a, b = 1 + 3 * p1 - 3 * p2, p2 - 2 * p1
+    values = [0, 1]
+    if a == 0:
+        roots = (-p1 / (2 * b),) if b else ()
+    else:
+        discriminant = b * b - a * p1
+        if discriminant <= 0:  # No change of direction.
+            return 0, 1
+        # Avoid subtracting nearly equal numbers when one root is close to zero.
+        q = -b - math.copysign(math.sqrt(discriminant), b)
+        roots = (q / a, p1 / q)
+    for u in roots:
+        if 0 < u < 1:
+            values.append(3 * u * (1 - u) * ((1 - u) * p1 + u * p2) + u ** 3)
+    return min(values), max(values)
+
+
 def _track(track, last_tick, asset):
     rule, keys = PROPERTIES[track['property']], track['keyframes']
     slack = RANGE_TOLERANCE * (rule['maximum'] - rule['minimum'])
@@ -146,13 +165,13 @@ def _track(track, last_tick, asset):
         for name in ('handle_out', 'handle_in'):
             _check((key[name] is None) == (key['easing'] != 'cubic-bezier'), 'HANDLES',
                    'A cubic-bezier keyframe needs both handles; any other has none.', f'{where}/{name}')
-            if key[name] is None:
-                continue
-            # A Bezier curve stays between its four control values, and the two keys are already in range.
+        if key['easing'] == 'cubic-bezier':
+            bounds = _easing_range(key['handle_out']['value'], key['handle_in']['value'])
             for start, end in zip(_components(key['value']), _components(keys[index + 1]['value'])):
-                eased = start + key[name]['value'] * (end - start)
-                _check(rule['minimum'] - slack <= eased <= rule['maximum'] + slack, 'EASED_RANGE',
-                       'This handle can take the property outside its range.', f'{where}/{name}/value')
+                for y in bounds:
+                    eased = start + y * (end - start)
+                    _check(rule['minimum'] - slack <= eased <= rule['maximum'] + slack, 'EASED_RANGE',
+                           'This easing takes the property outside its range.', where)
 
 
 def file_references(value):

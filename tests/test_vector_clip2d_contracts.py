@@ -238,16 +238,45 @@ class KeyTests(ClipCase):
                       eased('opacity', .1, .8, 0, 9 / 7), eased('opacity', .9, .3, 0, 1.5),
                       eased('opacity', 1, 1, -1000, 1000)):
             validate_contract(value)
-        # The two before the last one miss the range by rounding, not by overshoot.
-        self.assertTrue(.1 + 9 / 7 * (.8 - .1) > 1 and .9 + 1.5 * (.3 - .9) < 0)
-        for value, name in ((eased('opacity', .2, .6, -.51, 1), 'handle_out'),
-                            (eased('opacity', 0, 1, 0, 1.01), 'handle_in'),
-                            (eased('opacity', 1, 0, 0, 1.01), 'handle_in'),
-                            (eased('weight', 0, 1, -.1, 1, 'smile'), 'handle_out'),
-                            (eased('scale', [1, 0], [1, 1000], 0, 1.01), 'handle_in'),
-                            (eased('translation', [0, 0], [1e6, 0], 0, 1000), 'handle_in')):
-            with self.subTest(name=name, keys=value['tracks'][0]['property']):
-                self.rejects(value, 'EASED_RANGE', f'/tracks/0/keyframes/0/{name}/value')
+        validate_contract(eased('opacity', .2, .6, -.51, 1))
+        for value in (eased('opacity', 0, 1, 0, 1.01), eased('opacity', 1, 0, 0, 1.01),
+                      eased('weight', 0, 1, -.1, 1, 'smile'), eased('weight', 0, 1, 1.56, 1, 'smile'),
+                      eased('scale', [1, 0], [1, 1000], 0, 1.01),
+                      eased('translation', [0, 0], [1e6, 0], 0, 1000),
+                      eased('rotation', 0, 360000, -.6, 1.6)):
+            with self.subTest(track=value['tracks'][0]):
+                self.rejects(value, 'EASED_RANGE', '/tracks/0/keyframes/0')
+
+    def test_bounded_overshoot(self):
+        for name, start, end, out, into in (
+                ('weight', 0, .8, (.34, 1.56), (.64, 1)),
+                ('weight', .15, .85, (.68, -.6), (.32, 1.6)),
+                ('opacity', .9, .2, (.36, 0), (.66, -.56))):
+            target = 'smile' if name == 'weight' else 'arm'
+            validate_contract(single(key(0, start, 'cubic-bezier', out, into), key(60, end),
+                                     target=target, name=name))
+
+    def test_quadratic_easing_at_the_range_limit(self):
+        # y = 2u² - u reaches -1/8 at u = 1/4. Starting at 1/9 just touches zero.
+        for into in (0, 1e-15):  # Linear and nearly linear derivatives.
+            def curve(start):
+                return single(key(0, start, 'cubic-bezier', (.3, -1 / 3), (.7, into)),
+                              key(60, 1), name='opacity')
+
+            validate_contract(curve(1 / 9))
+            validate_contract(curve(1 / 9 - 8e-10))
+            self.rejects(curve(1 / 9 - 1e-9), 'EASED_RANGE', '/tracks/0/keyframes/0')
+
+    def test_guide_converts_both_handles_of_one_segment(self):
+        guide = (ROOT / 'references/vector-clip2d-contracts.md').read_text(encoding='utf-8')
+        section = guide.split('## Converting an `nla-fcurve`')[-1]
+        first = json.loads(section.split('```json')[-1].split('```')[0])
+        validate_contract(single(first, key(30, 10)))
+        # Recover the absolute right handle at frame 10 and left handle at frame 30.
+        for name, point in [('handle_out', (15, 25)), ('handle_in', (26, 12))]:
+            handle = first[name]
+            self.assertEqual((first['frame'] + handle['time'] * (30 - first['frame']),
+                              first['value'] + handle['value'] * (10 - first['value'])), point)
 
     def test_one_track_drives_one_property(self):
         value = clip()
@@ -398,6 +427,19 @@ class CommandTests(unittest.TestCase):
         with mock.patch('rig_errors.MAX_JSON_BYTES', 100), mock.patch.object(vector_clip2d, 'MAX_JSON_BYTES', 100):
             self.write(clip())
             self.rejects('RIG_LIMIT_JSON')
+
+    def test_damaged_document_identifies_the_option(self):
+        for option, path in (('--file', self.document), ('--rig', self.rig)):
+            original = path.read_bytes()
+            for data, code in ((b'{', 'RIG_JSON'), (b'NaN', 'RIG_NONFINITE'),
+                               (b'{"private":1,"private":2}', 'RIG_JSON_DUPLICATE'),
+                               (b'[' * 80 + b']' * 80, 'RIG_JSON_DEPTH')):
+                with self.subTest(option=option, code=code):
+                    path.write_bytes(data)
+                    report = self.rejects(code, None, '--rig', str(self.rig))
+                    self.assertTrue(report['message'].startswith(option + ': '), report)
+                    self.assertNotIn('private', json.dumps(report))
+            path.write_bytes(original)
 
     def test_unreadable_files_are_reported_without_the_local_path(self):
         for path in (self.root / 'none.json', self.root / 'none/clip.json', self.root, self.document / 'x.json',
