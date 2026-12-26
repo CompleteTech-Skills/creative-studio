@@ -733,9 +733,9 @@ def _destination_failure(number, code, action):
     return RigError(code,f"{action}: {os.strerror(number)}.")
 
 
-def _entry_mode(path):
+def _entry_mode(path, *, dir_fd=None):
     """Mode of a path itself, not of a link's target; None when nothing is there."""
-    try:return os.lstat(path).st_mode
+    try:return os.lstat(path, dir_fd=dir_fd).st_mode
     except (FileNotFoundError,NotADirectoryError,ValueError):return None
     except OSError as error:number=error.errno
     # Raised outside the handler, so the chained error can't show the path either.
@@ -744,20 +744,19 @@ def _entry_mode(path):
 
 def _check_destination(destination):
     """Refuse a destination that can't be created, or that exists, before anything is staged."""
-    # Linux allows 255 bytes and macOS 255 UTF-16 units, so more than 255
-    # characters never fits. Shorter names are left to the file system.
+    # Common Linux and macOS file systems limit names to 255 bytes or UTF-16
+    # units. Shorter names are left to the file system.
     require(all(len(part)<=255 for part in destination.parts),
             "TEXTURE_PATH","Destination names must be at most 255 characters long.")
     encodable=True
     try:
         # Windows' own encoding lets lone surrogates through; UTF-8 gives every platform one answer.
-        for part in destination.parts:os.fsencode(part);part.encode("utf-8","surrogateescape")
+        for part in destination.parts:os.fsencode(part);part.encode("utf-8")
     except UnicodeEncodeError:encodable=False
     require(encodable,"TEXTURE_PATH","Destination names must be encodable as file names.")
     for part in destination.parents:
         mode=_entry_mode(part)
         require(mode is not None and stat.S_ISDIR(mode),"TEXTURE_PATH","Destination parents must be existing real directories.")
-    require(_entry_mode(destination) is None,"TEXTURE_EXISTS","Destination already exists.")
 
 
 def publish_texture(source, destination, *, role, encoding, attribution, license_id, operations=(), limits=Limits()):
@@ -781,7 +780,10 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
     receipt={"schema_version":1,"generator_version":VERSION,"source":{"sha256":texture.source_sha256,"bytes":len(source),
              "file":"source.bin","format":texture.format,"width":texture.width,"height":texture.height,"role":role,"encoding":encoding},
              "attribution":attribution,"license":license_id,"operations":list(operations),"review_status":"unreviewed"}
-    require(os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin'),
+    supported = os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin')
+    if not supported:
+        require(_entry_mode(destination) is None, 'TEXTURE_EXISTS', 'Destination already exists.')
+    require(supported,
             'TEXTURE_PLATFORM', 'Safe texture-package publication currently requires Linux/macOS; use the asset-library owner on other systems.')
     fd = os.open(parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
     stage_name = '.texture-stage-' + secrets.token_hex(16)
@@ -791,6 +793,8 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
         for part in parent.parts[1:]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd);fd = child
+        require(_entry_mode(destination.name, dir_fd=fd) is None,
+                "TEXTURE_EXISTS", "Destination already exists.")
         os.mkdir(stage_name, mode=0o700, dir_fd=fd);created = True
         stage_fd = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
         for name, data in (('source.bin', source), ('receipt.json', canonical_bytes(receipt))):

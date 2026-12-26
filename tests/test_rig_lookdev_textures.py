@@ -4,6 +4,7 @@ import errno
 import hashlib
 import io
 import os
+import stat
 from pathlib import Path
 import sys
 import tempfile
@@ -331,12 +332,19 @@ class TextureTests(unittest.TestCase):
         too_long='Destination names must be at most 255 characters long.'
         unencodable='Destination names must be encodable as file names.'
         cases=[(('a'*256,),too_long),(('\u00e9'*300,),too_long),(('a'*300,'out'),too_long),
-               (('\ud800x',),unencodable),(('\ud800x','out'),unencodable)]
+               (('\ud800x',),unencodable),(('\ud800x','out'),unencodable),
+               (('\udc80x',),unencodable),(('\udcffx',),unencodable),
+               (('caf\udce9',),unencodable),(('caf\udce9','out'),unencodable)]
         for parts,message in cases:
             for convert in (str,Path):
                 with self.subTest(parts=[ascii(part[:8]) for part in parts],convert=convert),tempfile.TemporaryDirectory() as temporary:
                     root=Path(temporary).resolve()
                     self.assert_refused(root,convert(root.joinpath(*parts)),'TEXTURE_PATH',message)
+        # Windows' filesystem encoding may accept surrogates; strict UTF-8 must still reject.
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve()
+            self.assert_refused(root,root/'\ud800x','TEXTURE_PATH',unencodable,
+                                during=mock.patch.object(t.os,'fsencode',lambda name:str(name).encode('utf-8','surrogatepass')))
         # A Python started with an ASCII locale can't write this name, though UTF-8 could.
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary).resolve()
@@ -360,10 +368,49 @@ class TextureTests(unittest.TestCase):
                 with self.subTest(number=number,refused=refused),tempfile.TemporaryDirectory() as temporary:
                     root=Path(temporary).resolve();(root/'parent').mkdir()
                     def refuse(path,**options):
-                        if Path(path)==root/refused:raise OSError(number,os.strerror(number),str(path))
+                        if Path(path)==root/refused or (refused=='parent/out' and path=='out' and options.get('dir_fd') is not None):
+                            raise OSError(number,os.strerror(number),str(path))
                         return lstat(path,**options)
                     self.assert_refused(root,root/'parent'/'out','TEXTURE_PATH',message,
                                         during=mock.patch.object(t.os,'lstat',refuse))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Requires Linux PATH_MAX behavior.')
+    def test_publish_leaf_beyond_path_max(self):
+        data=png(np.zeros((2,2,3),np.uint8))
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve();parent=root
+            while len(os.fsencode(parent)) < 3990:
+                remaining=4000-len(os.fsencode(parent))-1
+                part='p'*min(240,remaining)
+                parent=parent/part
+                parent.mkdir()
+            leaf='x'*100
+            self.assertGreater(len(os.fsencode(parent/leaf)),4096)
+            t.publish_texture(data,parent/leaf,role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
+            fd=os.open(parent,os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                self.assertTrue(stat.S_ISDIR(os.stat(leaf,dir_fd=fd,follow_symlinks=False).st_mode))
+                self.assertEqual(os.listdir(fd),[leaf])
+                with self.assertRaises(RigError) as caught:
+                    t.publish_texture(data,parent/leaf,role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
+                self.assertEqual(caught.exception.report['code'],'TEXTURE_EXISTS')
+                self.assertEqual(os.listdir(fd),[leaf])
+            finally:os.close(fd)
+
+    def test_dangling_destination_symlink_is_taken_before_staging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve()
+            try:(root/'out').symlink_to(root/'missing',target_is_directory=True)
+            except OSError:self.skipTest('Symbolic links are unavailable on this filesystem.')
+            self.assert_refused(root,root/'out','TEXTURE_EXISTS','Destination already exists.')
+
+    def test_existing_non_utf8_parent_is_refused(self):
+        if os.name != 'posix':self.skipTest('Raw byte names require POSIX.')
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve();parent=root/os.fsdecode(b'caf\xe9')
+            try:parent.mkdir()
+            except (OSError,UnicodeError):self.skipTest('Filesystem does not support this byte name.')
+            self.assert_refused(root,parent/'out','TEXTURE_PATH','Destination names must be encodable as file names.')
 
     def test_failed_rename_is_typed_and_leaves_no_staging_folder(self):
         publishes=sys.platform.startswith('linux') or sys.platform=='darwin'

@@ -79,7 +79,9 @@ not replaced. Every ancestor of the destination must be a real directory:
 symlinked components reject with `TEXTURE_PATH`, so pass an already resolved
 path (on macOS the default temporary directory sits below the `/var` ->
 `/private/var` symlink; use `Path(...).resolve()`). A name or parent that is too
-long or can't be encoded also rejects with `TEXTURE_PATH`, a name taken in the
+long or cannot be encoded both by the file system and as strict UTF-8 rejects
+with `TEXTURE_PATH`. This also rejects non-UTF-8 POSIX names and existing parents
+that previously worked. A name taken in the
 meantime with `TEXTURE_EXISTS`, and any other failed rename with
 `TEXTURE_PUBLISH`. None of these errors shows the local path.
 CI exercises publication on
