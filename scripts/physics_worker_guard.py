@@ -24,6 +24,7 @@ import ctypes
 import os
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -157,9 +158,42 @@ def _launcher_pipe():
         return read, write
 
 
-def _take_lock(path):
+def _open_lock(path, *, directory=None, root_info=None, create=True):
+    flags = os.O_RDWR | os.O_APPEND | getattr(os, 'O_BINARY', 0)
+    flags |= getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
+    if create:
+        flags |= os.O_CREAT
+    if directory is None:
+        if path.is_symlink():
+            raise OSError('Worker lock cannot be a link.')
+        descriptor = os.open(path, flags, 0o600)
+    else:
+        descriptor = os.open(path.name, flags, 0o600, dir_fd=directory)
+    try:
+        if directory is None:
+            named = path.lstat()
+            if root_info is not None and not os.path.samestat(path.parent.lstat(), root_info):
+                raise OSError('Worker slot directory changed.')
+        else:
+            named = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        opened = os.fstat(descriptor)
+        if (not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(named.st_mode)
+                or not os.path.samestat(opened, named) or opened.st_nlink != 1
+                or (hasattr(os, 'getuid') and opened.st_uid != os.getuid())
+                or getattr(named, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
+            raise OSError('Worker lock file is unsafe.')
+        # Older versions used the umask. Secure the validated file in place.
+        if os.name == 'posix' and stat.S_IMODE(opened.st_mode) != 0o600:
+            os.fchmod(descriptor, 0o600)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _take_lock(path, **options):
     with _fork_lock:
-        lock = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        lock = _open_lock(path, **options)
         try:
             lock = _above_stdio(lock)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -171,21 +205,36 @@ def _take_lock(path):
 
 
 @contextmanager
-def command_lock(path):
-    """Keep the POSIX command slot through worker teardown."""
-    lock = _take_lock(path)
+def command_lock(path, **options):
+    """Keep the command slot through worker teardown."""
+    if os.name == 'nt':
+        import msvcrt
+        lock = _open_lock(path, **options)
+        try:
+            try:
+                msvcrt.locking(lock, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise BlockingIOError from exc
+            try:
+                yield
+            finally:
+                msvcrt.locking(lock, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(lock)
+        return
+    lock = _take_lock(path, **options)
     try:
         yield
     finally:
         _close_host_fd(lock)
 
 
-def hold_worker_lock(path):
+def hold_worker_lock(path, **options):
     """Take the lock that the worker inherits; BlockingIOError means one still runs."""
-    return _take_lock(path) if os.name == 'posix' else None
+    return _take_lock(path, **options) if os.name == 'posix' else None
 
 
-def drop_worker_lock(lock, path, *, timeout=2):
+def drop_worker_lock(lock, path, *, timeout=2, **options):
     """Close this command's copy, then wait until the stopped worker's copies are gone.
 
     A killed process lets go a moment after the signal. The lock is never unlocked
@@ -197,7 +246,7 @@ def drop_worker_lock(lock, path, *, timeout=2):
     deadline = time.monotonic() + timeout
     while True:
         try:
-            probe = hold_worker_lock(path)
+            probe = hold_worker_lock(path, create=False, **options)
         except FileNotFoundError:
             return  # The private slot directory was removed during the run.
         except BlockingIOError:

@@ -17,6 +17,7 @@ from jsonschema import Draft202012Validator
 from lookdev_contracts import (KINDS, Registry, canonical_bytes, check_compatibility,
                                definitions, schemas, validate_resource)
 from rig_errors import RigError, decode_json
+from symlink_fixtures import symlink_or_skip
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -105,6 +106,16 @@ def fixtures():
 
 
 class LookdevContractTests(unittest.TestCase):
+    def test_surface_contracts_ci_runs_groom_texture_tests(self):
+        workflow = (ROOT / '.github/workflows/lookdev-pbr.yml').read_text(encoding='utf-8')
+        _, heading, jobs = workflow.partition('\n  surface-contracts:\n')
+        self.assertTrue(heading, 'Missing LookDev surface-contracts job')
+        steps = jobs.split('\n  physical-surfaces:', 1)[0].splitlines()
+        self.assertIn(
+            '      - run: python -m unittest discover -s tests -p test_rig_groom_textures.py -v',
+            steps,
+        )
+
     def test_all_kinds_roundtrip_and_schema_runtime_source_parity(self):
         examples = fixtures()
         self.assertEqual(set(KINDS), {x['kind'] for x in examples})
@@ -479,7 +490,7 @@ assert len(lookdev_contracts.schemas()) == 9
                 pipe = root/'pipe.json'; os.mkfifo(pipe)
                 with self.assertRaises(RigError): read_document(pipe)
             link = root/'link.json'
-            link.symlink_to(real)
+            symlink_or_skip(self, link, real)
             with self.assertRaises(RigError): read_document(link)
 
     def test_central_schema_generator_keeps_model_and_lookdev_hooks(self):

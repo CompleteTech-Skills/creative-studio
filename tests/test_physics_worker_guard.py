@@ -526,6 +526,25 @@ print('finished')
         holder.wait(timeout=20)
         guard.drop_worker_lock(guard.hold_worker_lock(path), path)
 
+    def test_explicit_slot_checks_the_worker_lock_before_launch(self):
+        slot = self.root / 'explicit'
+        slot.mkdir(mode=0o700)
+        lock = slot / 'worker.lock'
+        with patch.dict(os.environ, HATCH_PHYSICS_SLOT_ROOT=str(self.root / 'other')):
+            holder = guard.hold_worker_lock(lock)
+            try:
+                self.assert_busy(lambda: self.run_worker(slot_root=slot))
+                self.assertEqual(self.run_worker()['exit_code'], 0)
+            finally:
+                guard.drop_worker_lock(holder, lock)
+            target = self.root / 'target'
+            os.link(lock, target)
+            with self.assertRaises(physics.BackendError) as raised:
+                self.run_worker(slot_root=slot)
+            self.assertEqual(raised.exception.report['code'], 'PHYSICS_LOCK')
+            lock.unlink()
+            self.assertEqual(self.run_worker(slot_root=slot)['exit_code'], 0)
+
     def test_worker_lock_rejects_a_symlink(self):
         lock = self.root / 'worker.lock'
         target = self.root / 'target'
