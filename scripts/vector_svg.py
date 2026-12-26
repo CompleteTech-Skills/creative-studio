@@ -41,7 +41,8 @@ UNSUPPORTED_FEATURES = ('blend-mode', 'clip-path', 'conditional', 'dash-pattern'
 
 SHAPES = frozenset(('path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon'))
 GROUPS = frozenset(('g', 'a'))
-OMITTED_ELEMENTS = dict(text='text', image='image', use='use', switch='switch', svg='nested-svg')
+OMITTED_ELEMENTS = dict(text='text', flowRoot='text', textArea='text',
+                        image='image', use='use', switch='switch', svg='nested-svg')
 SCRIPT_ELEMENTS = frozenset(('script', 'foreignobject', 'handler', 'listener'))
 INHERITED = {'color': 'black', 'fill': 'black', 'fill-opacity': '1', 'fill-rule': 'nonzero', 'stroke': 'none',
              'stroke-opacity': '1', 'stroke-width': '1', 'stroke-linecap': 'butt', 'stroke-linejoin': 'miter',

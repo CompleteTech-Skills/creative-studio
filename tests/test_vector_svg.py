@@ -365,6 +365,20 @@ class VectorSvgTests(unittest.TestCase):
                                        '<path stroke="red" stroke-dasharray="0 0" marker-end="none"/>'
                                        '<defs><linearGradient id="a"/><text/></defs>')).unsupported[1:], ())
 
+    def test_flowed_text_is_reported_and_refused_at_both_levels(self):
+        for text in ('<flowRoot id="box"><flowRegion><rect width="8" height="8"/></flowRegion>'
+                     '<flowPara>Name</flowPara></flowRoot>',
+                     '<textArea id="box" width="8" height="8">Name</textArea>'):
+            for layer, body in (('box', text), ('label', f'<g id="label">{text}</g>')):
+                with self.subTest(body=body):
+                    document = parse_svg(svg(body))
+                    self.assertEqual([item.id for item in document.layers], [layer])
+                    self.assertEqual([(item.feature, item.layer, item.svg_id) for item in document.unsupported],
+                                     [('text', layer, 'box')])
+                    self.assertEqual(omitted(document, layer), document.unsupported)
+                    self.refuses('SVG_UNSUPPORTED', rasterize, document, layer)
+                    self.assertIsNone(rasterize(document, layer, allow_unsupported=True).getbbox())
+
     def test_conditional_attributes_are_reported_even_when_empty(self):
         for attribute in ('requiredFeatures', 'requiredExtensions', 'systemLanguage'):
             with self.subTest(attribute=attribute):
