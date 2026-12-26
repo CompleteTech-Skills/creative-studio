@@ -32,6 +32,15 @@ METADATA = dict(description='Authored test geometry', category='geometry',
                 capabilities=[], review_status='unreviewed')
 
 
+class ImportGuideTests(unittest.TestCase):
+    def test_fixture_marking_documents_replacement_and_source_preservation(self):
+        guide = (ROOT / 'references/asset-library/import.md').read_text(encoding='utf-8')
+        guide = ' '.join(guide.split())
+        self.assertIn('Fixture marking replaces a non-object value at either '
+                      '`asset.extras` or `asset.extras.hatchSource` in `normalized.glb`.', guide)
+        self.assertIn('The retained source preserves the original bytes.', guide)
+
+
 @unittest.skipUnless(shutil.which('node') and (VALIDATOR / 'package.json').is_file(),
                      'Requires the pinned offline Khronos glTF validator')
 class NativeImportTests(unittest.TestCase):
