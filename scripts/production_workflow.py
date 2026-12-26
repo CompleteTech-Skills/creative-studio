@@ -21,7 +21,7 @@ from PIL import Image
 from asset_contracts import check_image, hash_object, strict_keys, text
 import hatch
 from portable_runs import MAX_ARCHIVE_BYTES, verify_archive
-from production_render import path_free_errors, require_regular_file
+from production_render import open_regular_file, path_free_errors
 
 WORKFLOW_VERSION = 2
 WORKFLOW_FILE = 'production-workflow.json'
@@ -78,7 +78,8 @@ def _new_state(bundle):
 def _state(root, bundle=None):
     bundle = _bundle(root, bundle)
     path = Path(root) / WORKFLOW_FILE
-    value = hatch.read(path) if path.is_file() else _new_state(bundle)
+    with open_regular_file(path, WORKFLOW_FILE, missing_ok=True) as (stream, _):
+        value = _new_state(bundle) if stream is None else json.loads(stream.read().decode('utf-8'))
     if value.get('schema_version') != WORKFLOW_VERSION:
         raise ValueError('unsupported production workflow schema; run production migrate explicitly')
     if value.get('project_id') != bundle['project']['id'] or value.get('fixture') is not bundle['project']['fixture']:
@@ -562,7 +563,7 @@ def _bound_runs(root, state):
         data = hatch.manifest(run)
         if data['run_id'] != binding['run_id'] or data['fixture_mode'] is not state['fixture']:
             raise ValueError('bound acquisition identity or fixture label changed')
-        if file_hash(run / 'pet_request.json') != binding['request_sha256']:
+        if hatch.input_digest(run / 'pet_request.json') != binding['request_sha256']:
             raise ValueError('bound original request changed; create a separately identified acquisition')
         if 'director_budget' in state or 'director_budget' in data:
             from director_budget import require_production_budget
@@ -603,11 +604,20 @@ def _generation_report(bundle, state, runs):
             'accounting': 'Every recorded hatch claim counts, including failed or uncertain attempts; repair does not erase call history.'}
 
 
+@path_free_errors('project.json cannot be read')
+def _generation_bundle(root, project):
+    from production_contracts import load_project
+    manifest = root / 'project.json'
+    if project is None:
+        return load_project(manifest, verify_hashes=False, allow_missing_assets=True, manifest_only=True)
+    with open_regular_file(manifest, 'project.json'):
+        return _bundle(root, project)
+
+
 @path_free_errors('production generation status cannot be read')
 def generation_status(root, project=None, reconcile=True):
     root = Path(root).resolve()
-    require_regular_file(root / 'project.json', 'project.json')
-    bundle = _bundle(root, project, verify_hashes=False)
+    bundle = _generation_bundle(root, project)
     state = _state(root, bundle)
     runs = _bound_runs(root, state)
     if reconcile:

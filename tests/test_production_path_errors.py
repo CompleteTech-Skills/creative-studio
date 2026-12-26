@@ -1,5 +1,6 @@
 """Bad production locations fail as typed errors that never show a local path."""
 import argparse
+import builtins
 import contextlib
 import errno
 import io
@@ -40,7 +41,7 @@ class ProductionPathErrorTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="hatch-path-errors-")
         self.addCleanup(temporary.cleanup)
-        self.home = Path(temporary.name)
+        self.home = Path(temporary.name).resolve()
         self.private = self.home/"private-marker"
         self.private.mkdir()
 
@@ -87,9 +88,21 @@ class ProductionPathErrorTests(unittest.TestCase):
     def host_error(number):
         return lambda path: OSError(number, os.strerror(number), str(path))
 
+    def failing_file_open(self, name, failure):
+        original = os.open
+
+        def fail(path, flags, *args, **kwargs):
+            if Path(path).name == name:
+                raise failure(path)
+            return original(path, flags, *args, **kwargs)
+        return patch.object(os, "open", fail)
+
     def acquisition(self):
         """A project with one bound acquisition; returns its root and run."""
         root = self.copy("project")
+        project = hatch.read(root/"project.json")
+        project["limits"]["max_generation_calls"] = 1
+        hatch.atomic(root/"project.json", project)
         run = root/"acquisition/a"
         run.parent.mkdir(parents=True)
         hatch.atomic(self.home/"profile.json", small_profile())
@@ -134,14 +147,14 @@ class ProductionPathErrorTests(unittest.TestCase):
     def test_unreadable_files_keep_the_reason(self):
         drawing = self.copy("handoff")/"drawings/frame-000000.ora"
         project = self.copy("project")
-        cases = ((lambda: render.file_hash(drawing), "open", drawing.name),
-                 (lambda: adapter.validate_handoff(drawing.parents[1]), "read_text", "handoff.json"),
-                 (lambda: adapter.validate_handoff(drawing.parents[1]), "open", drawing.name),
-                 (lambda: workflow.generation_status(project), "read_text", "project.json"))
+        cases = ((lambda: render.file_hash(drawing), drawing.name),
+                 (lambda: adapter.validate_handoff(drawing.parents[1]), "handoff.json"),
+                 (lambda: adapter.validate_handoff(drawing.parents[1]), drawing.name),
+                 (lambda: workflow.generation_status(project), "project.json"))
         for number in (errno.EACCES, errno.EIO, errno.EMFILE):
-            for operation, method, name in cases:
-                with self.subTest(number=number, name=name, method=method), \
-                        self.failing(method, name, self.host_error(number)):
+            for operation, name in cases:
+                with self.subTest(number=number, name=name), \
+                        self.failing_file_open(name, self.host_error(number)):
                     self.assert_path_free(operation, os.strerror(number))
             for operation, location in self.entrypoints(drawing):
                 with self.subTest(number=number, operation=operation.__name__), \
@@ -151,20 +164,21 @@ class ProductionPathErrorTests(unittest.TestCase):
                 self.assert_path_free(lambda: adapter.read_openraster(drawing), os.strerror(number))
 
     def test_files_that_disappear_after_the_check_are_typed(self):
-        original = render.require_regular_file
-
-        def vanish(path, label):
-            original(path, label)
+        def vanish(path):
             Path(path).unlink()
+            return self.host_error(errno.ENOENT)(path)
+
         drawing = self.copy("handoff")/"drawings/frame-000000.ora"
-        with patch.object(render, "require_regular_file", vanish):
+        with self.failing_file_open(drawing.name, vanish):
             self.assert_path_free(lambda: render.file_hash(drawing), os.strerror(errno.ENOENT))
-        drawing = shutil.copyfile(self.shared/"handoff/drawings/frame-000000.ora", self.private/"copy.ora")
-        with patch.object(adapter, "require_regular_file", vanish):
+        drawing = self.private/"copy.ora"
+        shutil.copyfile(self.shared/"handoff/drawings/frame-000000.ora", drawing)
+        with self.failing_file_open(drawing.name, vanish):
             self.assert_path_free(lambda: adapter.read_openraster(drawing), os.strerror(errno.ENOENT))
+        with self.failing_file_open("handoff.json", vanish):
             self.assert_path_free(lambda: adapter.validate_handoff(self.private/"handoff"), os.strerror(errno.ENOENT))
         project = self.copy("project")
-        with patch.object(workflow, "require_regular_file", vanish):
+        with self.failing_file_open("project.json", vanish):
             self.assert_path_free(lambda: workflow.generation_status(project), os.strerror(errno.ENOENT))
 
     def test_symlink_loops_reported_as_runtime_errors_are_typed(self):
@@ -184,6 +198,44 @@ class ProductionPathErrorTests(unittest.TestCase):
             for info in archive.infolist():
                 output.writestr(info, b"not an image" if info.filename.startswith("data/") else archive.read(info))
         self.assert_path_free(lambda: adapter.read_openraster(damaged), "UnidentifiedImageError")
+
+    def test_zip_end_record_seek_failure_keeps_the_system_reason(self):
+        drawing = self.copy("handoff")/"drawings/frame-000000.ora"
+        original_open = os.fdopen
+        seek_attempts = []
+        failure = self.host_error(errno.EIO)(drawing)
+
+        class UnreadableEndRecord(contextlib.AbstractContextManager):
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+
+            def seek(self, offset, whence=os.SEEK_SET):
+                if offset == -22 and whence == os.SEEK_END:
+                    seek_attempts.append(offset)
+                    raise failure
+                return self.stream.seek(offset, whence)
+
+            def __exit__(self, *exc):
+                self.stream.close()
+
+        def fault_fdopen(descriptor, *args, **kwargs):
+            return UnreadableEndRecord(original_open(descriptor, *args, **kwargs))
+
+        # Patch the underlying stream used by both path- and descriptor-based
+        # ZIP readers, and let the real parser attempt to read the archive.
+        original_io_open = io.open
+
+        def fault_io_open(file, *args, **kwargs):
+            stream = original_io_open(file, *args, **kwargs)
+            return UnreadableEndRecord(stream) if file == drawing or file == str(drawing) else stream
+
+        with patch.object(os, "fdopen", fault_fdopen), patch.object(io, "open", fault_io_open):
+            message = self.assert_path_free(lambda: adapter.read_openraster(drawing), os.strerror(errno.EIO))
+        self.assertEqual(seek_attempts, [-22])
+        self.assertNotIn("invalid OpenRaster ZIP wrapper", message)
 
     def test_damaged_project_manifests_name_only_their_portable_path(self):
         project = self.copy("project")
@@ -206,7 +258,7 @@ class ProductionPathErrorTests(unittest.TestCase):
             self.assert_path_free(lambda: workflow.generation_status(root), os.strerror(errno.ENOSPC))
         with self.failing("open", ".a.hatch.lock", self.host_error(errno.EACCES)):
             self.assert_path_free(lambda: workflow.generation_status(root), os.strerror(errno.EACCES))
-        with self.failing("read_text", workflow.WORKFLOW_FILE, self.host_error(errno.EACCES)):
+        with self.failing_file_open(workflow.WORKFLOW_FILE, self.host_error(errno.EACCES)):
             self.assert_path_free(lambda: workflow.generation_status(root), os.strerror(errno.EACCES))
         for name in ("pet_request.json", "imagegen-jobs.json"):
             (run/name).unlink()
@@ -238,14 +290,20 @@ class ProductionPathErrorTests(unittest.TestCase):
         self.assertEqual(message, "inputs changed: " + os.strerror(errno.EACCES))
 
         class Stream(io.BytesIO):
+            def __init__(self, descriptor):
+                super().__init__()
+                self.descriptor = descriptor
+
             def read(self, size=-1):
                 raise full("private-marker")
 
             def close(self):
-                super().close()
-                raise denied("private-marker")
+                if not self.closed:
+                    super().close()
+                    os.close(self.descriptor)
+                    raise denied("private-marker")
         project = root/"project.json"
-        with patch.object(Path, "open", return_value=Stream()):
+        with patch.object(os, "fdopen", side_effect=lambda descriptor, mode: Stream(descriptor)):
             message = self.assert_path_free(lambda: render.file_hash(project))
         self.assertEqual(message, "file cannot be read: " + os.strerror(errno.ENOSPC)
                          + "; then " + os.strerror(errno.EACCES))
@@ -284,20 +342,80 @@ class ProductionPathErrorTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             render.file_hash(None)
 
-    def test_generation_status_command_reports_no_local_path(self):
+    def cli_error(self, project):
         output, errors = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            status = production.main(["generation-status", "--project", str(self.private)])
+            status = production.main(["generation-status", "--project", str(project)])
         self.assertEqual((status, output.getvalue()), (2, ""))
-        self.assertEqual(json.loads(errors.getvalue())["error"],
+        self.assertNotIn("private-marker", errors.getvalue())
+        self.assertNotIn(self.home.name, errors.getvalue())
+        return json.loads(errors.getvalue())["error"]
+
+    def test_generation_status_command_reports_no_local_path(self):
+        self.assertEqual(self.cli_error(self.private),
                          "project.json cannot be read: " + os.strerror(errno.ENOENT))
+
+    def test_generation_status_command_sanitizes_project_argument_errors(self):
+        project = self.copy("project")
+        with self.subTest(reason="permission"), self.failing("stat", project.name, self.host_error(errno.EACCES)):
+            self.assertIn(os.strerror(errno.EACCES), self.cli_error(project))
+        loop = RuntimeError("Symlink loop from " + repr(str(project)))
+        with self.subTest(reason="symlink loop"), patch.object(Path, "resolve", side_effect=loop):
+            self.assertIn(os.strerror(errno.ELOOP), self.cli_error(project))
+
+    def test_generation_status_command_accepts_project_directory_and_manifest(self):
+        project = self.copy("project")
+        for location in (project, project/"project.json"):
+            with self.subTest(location=location.name):
+                output, errors = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    status = production.main(["generation-status", "--project", str(location)])
+                self.assertEqual((status, errors.getvalue()), (0, ""))
+                self.assertEqual(json.loads(output.getvalue()), workflow.generation_status(project))
+
+    def test_workflow_directory_does_not_erase_recorded_generation_claims(self):
+        root, _ = self.acquisition()
+        workflow.claim_generation(root, "a", "base")
+        status = workflow.generation_status(root, reconcile=False)
+        self.assertEqual(status["calls_used"], 1)
+        self.assertIn("a", status["bindings"])
+        state = root/workflow.WORKFLOW_FILE
+        saved = state.read_bytes()
+        state.unlink()
+        state.mkdir()
+        self.assert_path_free(lambda: workflow.generation_status(root), state.name, "not a regular file")
+        state.rmdir()
+        state.write_bytes(saved)
+        self.assertEqual(workflow.generation_status(root, reconcile=False), status)
+
+    def test_workflow_state_that_disappears_at_open_is_an_error(self):
+        root, _ = self.acquisition()
+
+        def vanish(path):
+            Path(path).unlink()
+            return self.host_error(errno.ENOENT)(path)
+
+        with self.failing_file_open(workflow.WORKFLOW_FILE, vanish):
+            self.assert_path_free(lambda: workflow.generation_status(root), os.strerror(errno.ENOENT))
 
     # Public delivery treats unexpected skips as failures, so define these
     # controls only where the host can create links and named pipes.
     if os.name == "posix":
+        if os.geteuid() != 0:
+            def test_generation_status_command_rejects_unsearchable_ancestors(self):
+                project = self.copy("project")
+                self.private.chmod(0o600)
+                try:
+                    for location in (project, project/"project.json"):
+                        with self.subTest(location=location.name):
+                            self.assertIn(os.strerror(errno.EACCES), self.cli_error(location))
+                finally:
+                    self.private.chmod(0o700)
+
         def test_self_referencing_links_are_typed(self):
             loop = self.private/"loop"
             loop.symlink_to(loop)
+            self.assertIn(os.strerror(errno.ELOOP), self.cli_error(loop))
             for path in (loop, loop/"child"):
                 for operation, location in self.entrypoints(path):
                     with self.subTest(operation=operation.__name__, path=path.name):
@@ -317,11 +435,85 @@ class ProductionPathErrorTests(unittest.TestCase):
                 with self.subTest(operation=operation.__name__):
                     self.assert_path_free(lambda: operation(location), "not a regular file")
 
+        def test_workflow_pipe_and_dangling_link_are_not_absent_state(self):
+            root, _ = self.acquisition()
+            state = root/workflow.WORKFLOW_FILE
+            state.unlink()
+            os.mkfifo(state)
+            self.assert_path_free(lambda: workflow.generation_status(root), state.name, "not a regular file")
+            state.unlink()
+            state.symlink_to(root/"unavailable-workflow")
+            self.assert_path_free(lambda: workflow.generation_status(root), os.strerror(errno.ENOENT))
+
+        def test_readers_refuse_pipes_substituted_at_open(self):
+            handoff = self.copy("handoff")
+            project, _ = self.acquisition()
+            bundle = workflow._bundle(project)
+            drawing = handoff/"drawings/frame-000000.ora"
+            cast = project/hatch.read(project/"project.json")["cast"]["path"]
+            cases = (
+                (lambda: render.file_hash(drawing), drawing, 1),
+                (lambda: adapter.read_openraster(drawing), drawing, 1),
+                (lambda: adapter.validate_handoff(handoff), handoff/"handoff.json", 1),
+                (lambda: adapter.validate_handoff(handoff), handoff/"source-render-manifest.json", 3),
+                (lambda: adapter.validate_handoff(handoff), handoff/"animation/000000.png", 3),
+                (lambda: adapter.validate_handoff(handoff), handoff/"audio.wav", 2),
+                (lambda: workflow.generation_status(project), project/"project.json", 1),
+                (lambda: workflow.generation_status(project, project=bundle), project/"project.json", 1),
+                (lambda: workflow.generation_status(project), project/workflow.WORKFLOW_FILE, 1),
+                (lambda: workflow.generation_status(project), cast, 2),
+            )
+            original_open, original_io, original_builtin = os.open, io.open, builtins.open
+            for operation, target, occurrence in cases:
+                saved = target.read_bytes()
+                attempts = 0
+
+                def replace_at_open(file):
+                    nonlocal attempts
+                    if not isinstance(file, int) and Path(file) == target:
+                        attempts += 1
+                        if attempts == occurrence:
+                            target.unlink()
+                            os.mkfifo(target)
+                            return True
+                    return False
+
+                def descriptor_open(file, flags, *args, **kwargs):
+                    if replace_at_open(file):
+                        self.assertTrue(flags & os.O_NONBLOCK, "opening a replacement pipe must not block")
+                    return original_open(file, flags, *args, **kwargs)
+
+                def checked_open(original):
+                    def open_stream(file, *args, **kwargs):
+                        self.assertFalse(replace_at_open(file), "opening a replacement pipe must not block")
+                        return original(file, *args, **kwargs)
+                    return open_stream
+
+                with self.subTest(target=target.name, occurrence=occurrence):
+                    try:
+                        with patch.object(os, "open", descriptor_open), \
+                                patch.object(io, "open", checked_open(original_io)), \
+                                patch.object(builtins, "open", checked_open(original_builtin)):
+                            self.assert_path_free(operation, "not a regular file")
+                        self.assertEqual(attempts, occurrence)
+                    finally:
+                        target.unlink()
+                        target.write_bytes(saved)
+
         def test_links_to_regular_files_still_work(self):
             drawing, link = self.shared/"handoff/drawings/frame-000000.ora", self.private/"link.ora"
             link.symlink_to(drawing)
             self.assertEqual(render.file_hash(link), render.file_hash(drawing))
             adapter.read_openraster(link)[0].close()
+
+        def test_linked_project_manifest_uses_its_portable_name_in_errors(self):
+            project = self.copy("project")
+            manifest = project/"project.json"
+            target = manifest.rename(project/"private-marker.json")
+            manifest.symlink_to(target)
+            self.assertEqual(workflow.generation_status(project)["calls_used"], 0)
+            target.write_bytes(b"{")
+            self.assert_path_free(lambda: workflow.generation_status(project), "project.json")
 
 
 if __name__ == "__main__":

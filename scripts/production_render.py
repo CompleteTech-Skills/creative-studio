@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import array
 from collections import OrderedDict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import errno
 from fractions import Fraction
 from functools import wraps
@@ -101,25 +101,55 @@ def path_free_errors(message):
     return decorate
 
 
-def require_regular_file(path, label):
-    """Refuse folders and pipes, which cannot be read or would block forever."""
+@contextmanager
+def open_regular_file(path, label, *, missing_ok=False):
+    """Yield the stream and stat of the same regular file, following existing links."""
+    path = Path(path)
+    message = label + " cannot be read"
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        regular = stat.S_ISREG(Path(path).stat().st_mode)
-        reason = "not a regular file"
-    except OSError as exc:
-        regular, reason = False, _host_reason(exc)
-    if not regular:
-        raise ValueError(label + " cannot be read: " + reason)
+        # Avoid opening known special files, including on platforms without
+        # O_NONBLOCK. A replacement may still race this check.
+        info = path.stat()
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+        # An existing entry such as a dangling link still requires attention.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            info = None
+        else:
+            raise
+    if info is None:
+        yield None, None
+        return
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(message + ": not a regular file")
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(message + ": not a regular file")
+        stream = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
+        yield stream, info
+
+
+def _stream_hash(stream):
+    result = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        result.update(block)
+    return result.hexdigest()
 
 
 @path_free_errors("file cannot be read")
 def file_hash(path):
-    require_regular_file(path, "file")
-    result = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            result.update(block)
-    return result.hexdigest()
+    with open_regular_file(path, "file") as (stream, _):
+        return _stream_hash(stream)
 
 
 def atomic_json(path, value):
@@ -376,27 +406,31 @@ def _settings(bundle, shot):
 
 def _wave_info(root, reference, expected_rate=None):
     path = safe_path(root, reference["path"])
-    if not path.is_file() or path.stat().st_size > MAX_AUDIO_BYTES:
+    if not path.is_file():
         raise ValueError("audio file missing or larger than 512 MiB: " + reference["path"])
-    digest = file_hash(path)
-    if reference.get("sha256") and reference["sha256"] != digest:
-        raise ValueError("audio source hash changed: " + reference["path"])
-    try:
-        with wave.open(str(path), "rb") as source:
-            info = {"sample_rate": source.getframerate(), "channels": source.getnchannels(),
-                    "sample_width": source.getsampwidth(), "sample_count": source.getnframes()}
-            if source.getcomptype() != "NONE" or info["sample_width"] != 2 or info["channels"] not in (1, 2):
-                raise ValueError("audio must be uncompressed PCM signed 16-bit mono or stereo WAV")
-            if not 8000 <= info["sample_rate"] <= 192000 or info["sample_count"] > MAX_AUDIO_SAMPLES:
-                raise ValueError("audio rate/sample count exceeds resource limits")
-            if expected_rate and info["sample_rate"] != expected_rate:
-                raise ValueError("audio sample rate mismatch; explicitly convert supplied audio before importing")
-            if info["sample_count"]:
-                source.setpos(info["sample_count"]-1)
-                if len(source.readframes(1)) != info["channels"]*info["sample_width"]:
-                    raise ValueError("truncated audio PCM payload: " + reference["path"])
-    except wave.Error as exc:
-        raise ValueError("invalid PCM WAV: " + reference["path"]) from exc
+    with open_regular_file(path, reference["path"]) as (stream, file_info):
+        if file_info.st_size > MAX_AUDIO_BYTES:
+            raise ValueError("audio file missing or larger than 512 MiB: " + reference["path"])
+        digest = _stream_hash(stream)
+        if reference.get("sha256") and reference["sha256"] != digest:
+            raise ValueError("audio source hash changed: " + reference["path"])
+        stream.seek(0)
+        try:
+            with wave.open(stream, "rb") as source:
+                info = {"sample_rate": source.getframerate(), "channels": source.getnchannels(),
+                        "sample_width": source.getsampwidth(), "sample_count": source.getnframes()}
+                if source.getcomptype() != "NONE" or info["sample_width"] != 2 or info["channels"] not in (1, 2):
+                    raise ValueError("audio must be uncompressed PCM signed 16-bit mono or stereo WAV")
+                if not 8000 <= info["sample_rate"] <= 192000 or info["sample_count"] > MAX_AUDIO_SAMPLES:
+                    raise ValueError("audio rate/sample count exceeds resource limits")
+                if expected_rate and info["sample_rate"] != expected_rate:
+                    raise ValueError("audio sample rate mismatch; explicitly convert supplied audio before importing")
+                if info["sample_count"]:
+                    source.setpos(info["sample_count"]-1)
+                    if len(source.readframes(1)) != info["channels"]*info["sample_width"]:
+                        raise ValueError("truncated audio PCM payload: " + reference["path"])
+        except wave.Error as exc:
+            raise ValueError("invalid PCM WAV: " + reference["path"]) from exc
     return path, digest, info
 
 

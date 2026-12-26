@@ -6,6 +6,8 @@ remain in the production project; edited art needs an explicit new asset version
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
 import io
 import json
 import math
@@ -22,7 +24,7 @@ from PIL import Image, ImageChops
 
 from production_render import (MAX_FRAME_PIXELS, MAX_RENDER_FRAMES, _color,
     _output_record_valid, _wave_info, atomic_json, file_hash, fps_fraction,
-    path_free_errors, require_regular_file, safe_path, sample_at_frame, validate_render)
+    open_regular_file, path_free_errors, safe_path, sample_at_frame, validate_render)
 
 ADAPTER_VERSION = "1.0.0"
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
@@ -125,6 +127,51 @@ def _member_path(value):
     return path
 
 
+class _ZipInput:
+    """Keep stream faults visible when ZipFile catches OSError in its end-record search."""
+
+    def __init__(self, stream, size):
+        self.stream = stream
+        self.size = size
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        try:
+            return self.stream.seek(offset, whence)
+        except OSError as exc:
+            # ZIP probes before the beginning of short, malformed archives.
+            if exc.errno == errno.EINVAL and whence == os.SEEK_END and offset < -self.size:
+                raise
+            raise ValueError("OpenRaster file cannot be read") from exc
+
+    def read(self, size=-1):
+        try:
+            return self.stream.read(size)
+        except OSError as exc:
+            raise ValueError("OpenRaster file cannot be read") from exc
+
+    def tell(self):
+        try:
+            return self.stream.tell()
+        except OSError as exc:
+            raise ValueError("OpenRaster file cannot be read") from exc
+
+    def seekable(self):
+        return self.stream.seekable()
+
+
+@contextmanager
+def _open_openraster_zip(source):
+    with open_regular_file(source, "OpenRaster file") as (stream, info):
+        if info.st_size > MAX_ARCHIVE_BYTES:
+            raise ValueError("OpenRaster file exceeds 1 GiB bound")
+        try:
+            archive = zipfile.ZipFile(_ZipInput(stream, info.st_size))
+        except zipfile.BadZipFile as exc:
+            raise ValueError("invalid OpenRaster ZIP wrapper") from exc
+        with archive:
+            yield archive
+
+
 @path_free_errors("OpenRaster file cannot be read")
 def read_openraster(source):
     """Validate a bounded source-over ORA and reconstruct it without extraction.
@@ -132,15 +179,7 @@ def read_openraster(source):
     Integer offsets, visibility, opacity and isolated groups remain editable.
     Unsupported blending/effects fail instead of being silently approximated.
     """
-    source = Path(source)
-    require_regular_file(source, "OpenRaster file")
-    if source.stat().st_size > MAX_ARCHIVE_BYTES:
-        raise ValueError("OpenRaster file exceeds 1 GiB bound")
-    try:
-        archive = zipfile.ZipFile(source)
-    except zipfile.BadZipFile as exc:
-        raise ValueError("invalid OpenRaster ZIP wrapper") from exc
-    with archive:
+    with _open_openraster_zip(source) as archive:
         infos = archive.infolist()
         names = [entry.filename for entry in infos]
         if not infos or len(infos) > MAX_ARCHIVE_MEMBERS or len(set(names)) != len(names):
@@ -324,13 +363,18 @@ neither import reconstructs the source rig or an editable transform timeline.
     return result
 
 
+@path_free_errors("handoff.json cannot be read")
+def _read_handoff_manifest(destination):
+    handoff = safe_path(destination, "handoff.json")
+    with open_regular_file(handoff, "handoff.json") as (stream, _):
+        return json.loads(stream.read().decode("utf-8"))
+
+
 @path_free_errors("editor handoff cannot be read")
 def validate_handoff(destination):
     """Verify retained source identity, actual animation timing, audio and ORA pixels."""
     destination = Path(destination).resolve()
-    handoff = safe_path(destination, "handoff.json")
-    require_regular_file(handoff, "handoff.json")
-    manifest = json.loads(handoff.read_text("utf-8"))
+    manifest = _read_handoff_manifest(destination)
     if manifest.get("schema_version") != 1 or manifest.get("kind") != "krita-portable-handoff":
         raise ValueError("unsupported editor handoff")
     actual = set()
@@ -361,7 +405,8 @@ def validate_handoff(destination):
     if ("source-render-manifest.json" not in manifest["files"]
             or file_hash(retained) != manifest.get("source_render_manifest_sha256")):
         raise ValueError("handoff source render manifest hash does not match retained evidence")
-    source = json.loads(retained.read_text("utf-8"))
+    with open_regular_file(retained, "source-render-manifest.json") as (stream, _):
+        source = json.loads(stream.read().decode("utf-8"))
     if (source.get("schema_version") != 1 or source.get("kind") not in ("scene-render", "shot-render")
             or source.get("status") != "complete"):
         raise ValueError("handoff source render manifest must describe a completed supported render")
@@ -387,7 +432,7 @@ def validate_handoff(destination):
     for entry, path in zip(source["frames"], frames):
         if file_hash(path) != entry["sha256"]:
             raise ValueError("handoff animation differs from retained source frame: " + str(entry["index"]))
-        with Image.open(path) as image:
+        with open_regular_file(path, "handoff frame") as (stream, _), Image.open(stream) as image:
             if image.format != "PNG" or image.mode != "RGBA" or list(image.size) != size:
                 raise ValueError("handoff frame format/resolution/alpha differs from source contract")
             image.verify()
@@ -414,7 +459,8 @@ def validate_handoff(destination):
             raise ValueError("handoff drawing hashes do not match retained file and source frame")
         reconstructed, info = read_openraster(path)
         try:
-            with Image.open(destination/"animation"/f"{index:06d}.png") as frame:
+            frame_path = destination/"animation"/f"{index:06d}.png"
+            with open_regular_file(frame_path, "handoff frame") as (stream, _), Image.open(stream) as frame:
                 if (list(reconstructed.size) != size or reconstructed.tobytes() != frame.convert("RGBA").tobytes()
                         or not info["merged_image_matches"]):
                     raise ValueError("OpenRaster roundtrip disagrees with numbered PNG frame")
