@@ -181,7 +181,9 @@ The record is a request while `wav_ref` is null, and a receipt once it names the
 | `applied_gain_db` | What was added to the true pressure to reach `peak_dbfs`, or null without a file |
 
 - **Time:** sample 0 is the moment of emission. Every direct arrival defined by the output mode
-  must fit. Round each arrival to the nearest sample index with halves up. The frame count
+  must fit. Round each arrival to the nearest sample index with halves up. For arrivals at
+  the listener center, use the decimal coordinates as written in JSON. A distance of
+  0.50378125 m at 16000 Hz gives 23.5 samples, so index 24 must fit. The frame count
   rounds `duration_s * sample_rate` to the nearest integer with halves up, using the decimal
   duration as written in JSON. The last sample index is one less than the frame count.
 - **Length:** nothing checks that the tail fits. The longest predicted time is a good length, and

@@ -6,7 +6,7 @@ Silent video has no part in these records and stays without audio.
 from __future__ import annotations
 
 from copy import deepcopy
-from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
+from decimal import Context, Decimal, Inexact, ROUND_HALF_UP, localcontext
 from functools import lru_cache
 import math
 
@@ -178,7 +178,7 @@ def file_references(value):
 
 
 class AcousticJsonFloat(float):
-    """Keep the decimal spelling for duration rounding while validating floats as usual."""
+    """Keep the decimal spelling for frame rounding while validating floats as usual."""
 
     def __new__(cls, token):
         value = super().__new__(cls, token)
@@ -186,9 +186,13 @@ class AcousticJsonFloat(float):
         return value
 
 
+def _decimal_token(value):
+    return value.decimal_token if isinstance(value, AcousticJsonFloat) else str(value)
+
+
 def sample_count(duration_s, sample_rate):
     """Round a decimal duration to the nearest frame, with an exact half rounded up."""
-    seconds = Decimal(duration_s.decimal_token if isinstance(duration_s, AcousticJsonFloat) else str(duration_s))
+    seconds = Decimal(_decimal_token(duration_s))
     # Keep even long JSON decimals exact through multiplication, independent of the caller's decimal context.
     precision = len(seconds.as_tuple().digits) + len(str(sample_rate))
     with localcontext(Context(prec=precision, rounding=ROUND_HALF_UP)):
@@ -341,10 +345,36 @@ def check_impulse(impulse, room, table):
                    expected=found, observed=stated)
     delay = _last_direct_distance(room, impulse['output_mode']) / SPEED_OF_SOUND_M_S
     rate = impulse['sample_rate']
-    arrival = math.floor(delay * rate + .5)
-    _check(arrival < sample_count(impulse['duration_s'], rate), 'DURATION',
+    frames = sample_count(impulse['duration_s'], rate)
+    if impulse['output_mode'] == 'binaural_hrtf':
+        fits = math.floor(delay * rate + .5) < frames
+    else:
+        fits = _center_arrival_fits(room, frames, rate)
+    _check(fits, 'DURATION',
            'The response ends before all direct arrivals fit.', '/duration_s',
            expected=dict(above=delay), observed=impulse['duration_s'])
+
+
+def _center_arrival_fits(room, frames, rate):
+    def position(name):
+        # Bound the work even if a tiny JSON token has an enormous negative exponent.
+        tokens = map(_decimal_token, room[name]['position_m'])
+        try:
+            return tuple(Context(prec=len(t), Emin=-LIMITS['record_bytes'], traps=[Inexact]).create_decimal(t)
+                         for t in tokens)
+        except Inexact:
+            raise RigError('ACOUSTIC_LIMIT', 'Coordinate precision exceeds the record budget.',
+                           stage=STAGE, asset=f'/room#/{name}/position_m') from None
+
+    source, listener = position('source'), position('listener')
+    places = max(0, *(-v.as_tuple().exponent for v in source + listener))
+    # Coordinates are bounded by 10^6 and twice the rate by 10^6. Allow 30
+    # integer digits for the scaled sum of squares plus all fractional digits.
+    with localcontext(Context(prec=30 + 2 * places)):
+        # A tie at frames - 1/2 rounds to the first missing frame. Compare
+        # squares to avoid rounding the square root or the propagation time.
+        squared = sum((a - b) ** 2 for a, b in zip(source, listener))
+        return squared * (2 * rate) ** 2 < ((2 * frames - 1) * int(SPEED_OF_SOUND_M_S)) ** 2
 
 
 def _last_direct_distance(room, mode):

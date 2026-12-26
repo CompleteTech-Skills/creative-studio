@@ -528,6 +528,20 @@ class ContractTests(unittest.TestCase):
                               lambda item: check_impulse(item, place, materials))
         self.assertAlmostEqual(report['expected']['above'], delay)
 
+    def test_center_arrival_rounds_half_frames_up(self):
+        place, materials = room(geometry=box(corner=(-1, 0, 0))), table()
+        place['listener']['position_m'] = [0, 1, 1]
+        for mode in ('pressure_mono', 'stereo_vbap', 'ambisonics_foa'):
+            with self.subTest(mode=mode):
+                # At 16 kHz, 0.50378125 m is exactly 23.5 frames from the listener.
+                place['source']['position_m'] = [.50378125, 1, 1]
+                value = impulse(mode, times=check_room(place, materials), sample_rate=16000, duration_s=.0015)
+                self.rejects(value, 'ACOUSTIC_DURATION', '/duration_s',
+                             lambda item: check_impulse(item, place, materials))
+                check_impulse(dict(value, duration_s=25 / 16000), place, materials)
+                place['source']['position_m'][0] = .5037812499999999
+                check_impulse(value, place, materials)
+
     def test_stereo_direct_arrival_uses_listener_center(self):
         place, materials = room(), table()
         times, delay = check_room(place, materials), math.sqrt(13) / 343
@@ -772,6 +786,31 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.passes(dict(value, extensions=notes(file())))['files'], 4)
         self.write('table.json', b'x' * (self.root / 'table.json').stat().st_size)
         self.fails(value, 'ACOUSTIC_HASH', '/room#/material_table')
+
+    def test_center_arrival_uses_coordinates_as_written_in_json(self):
+        # A 3-4-5 triangle at the same 23.5-frame cutoff, translated away from the origin.
+        place = room(source=dict(position_m=[1.30226875, 1.403025, 1]))
+        place['listener']['position_m'] = [1, 1, 1]
+        value = self.project(place=place, sample_rate=16000, duration_s=.0015)
+        payload = (self.root / 'room.json').read_bytes()
+        for x, fits in ((b'1.302268749999999999999999999999999', True),
+                        (b'1.30226875', False), (b'1.302268750000000000000000000000001', False)):
+            with self.subTest(x=x):
+                value['room'] = self.write('room.json', payload.replace(b'1.30226875', x))
+                if fits:
+                    self.passes(value)
+                else:
+                    self.fails(value, 'ACOUSTIC_DURATION', '/duration_s')
+
+    def test_center_arrival_bounds_coordinate_precision(self):
+        value = self.project(place=room(geometry=box(size=(5, 3, 5), corner=(-1, 0, 0)),
+                                        source=dict(position_m=[0.25, 1, 1])))
+        payload = (self.root / 'room.json').read_bytes()
+        for x in (b'0e-9999999999999999999999', b'1e-400'):
+            value['room'] = self.write('room.json', payload.replace(b'0.25', x))
+            self.passes(value)
+        value['room'] = self.write('room.json', payload.replace(b'0.25', b'1e-9999999999999999999999'))
+        self.fails(value, 'ACOUSTIC_LIMIT', '/room#/source/position_m')
 
     def test_wav_size_uses_duration_as_written_in_json(self):
         # These JSON decimals parse to the same binary float, but straddle the half-frame boundary.
