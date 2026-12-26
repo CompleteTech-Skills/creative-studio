@@ -82,10 +82,12 @@ def validate_file(path, root=None):
         with _open(root, name, where) as (stream, info):
             require(info.st_size == remaining, 'CLOTH_PATTERN_SIZE', 'File size does not match its declaration.',
                     stage=STAGE, asset=where, expected=remaining, observed=info.st_size)
-            # Stop at the declared size; open_payload then rejects a file that grew meanwhile.
+            # Stable metadata can still disagree with the number of bytes the stream returns.
             while remaining and (chunk := stream.read(min(1024 * 1024, remaining))):
                 remaining -= len(chunk)
                 digest.update(chunk)
+            require(remaining == 0 and not stream.read(1), 'CLOTH_PATTERN_SIZE',
+                    'File size does not match its declaration.', stage=STAGE, asset=where, expected=record['bytes'])
         require(digest.hexdigest() == record['sha256'], 'CLOTH_PATTERN_HASH',
                 'File content does not match its declared SHA-256.', stage=STAGE, asset=where)
     return dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],

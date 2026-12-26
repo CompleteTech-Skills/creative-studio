@@ -708,6 +708,19 @@ class CommandTests(CommandCase):
             (self.root / 'swatch.png').write_bytes(content)
             self.rejects('CLOTH_PATTERN_SIZE', where)
 
+    def test_validate_requires_exact_stream_length_even_when_metadata_matches(self):
+        info = (self.root / 'swatch.png').stat()
+        payload = self.value['extensions'][0]['payload']
+        for content in (b'fix', b'fixture!'):
+            with self.subTest(content=content):
+                # The digest matches exactly what the bounded read loop can see.
+                payload['sha256'] = hashlib.sha256(content[:info.st_size]).hexdigest()
+                self.write(self.value)
+                opens = [cloth_pattern.open_payload(self.manifest.parent, self.manifest.name),
+                         contextlib.nullcontext((io.BytesIO(content), info))]
+                with mock.patch.object(cloth_pattern, 'open_payload', side_effect=opens):
+                    self.rejects('CLOTH_PATTERN_SIZE', '/extensions/0/payload')
+
     def test_validate_locates_bad_kinds_without_repeating_them(self):
         for value, where in ((dict(cotton(), kind=SECRET), '/kind'), ({}, '/kind'), (SECRET, '/')):
             with self.subTest(where=where):
