@@ -137,8 +137,8 @@ class RigidContractTests(unittest.TestCase):
 def worker_trajectory_checks():
     """Load only the pure trajectory checks; importing the worker needs bpy."""
     source=(Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text(encoding='utf-8')
-    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','to_local','slab_faces','slab_detour','trajectory_motion',
-           'box_crossing_frame','static_box_crossing','dot','cross','authored_collider','colliders_overlap','authored_overlaps',
+    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','rotate','slab_faces','slab_detour','can_reach_slab_side',
+           'trajectory_motion','box_crossing_frame','static_box_crossing','dot','cross','initial_collider','colliders_overlap','initial_overlaps',
            'energy_gain','check_trajectories'}
     body=[node for node in ast.parse(source).body if getattr(node,'name',None) in names or
           isinstance(node,ast.Assign) and node.targets[0].id in names]
@@ -172,15 +172,27 @@ class TrajectoryCheckTests(unittest.TestCase):
         if failure is not None:
             return str(failure),self.worker['LAST_VALID_FRAME']
 
-    def trajectory_failure(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240,substeps=1):
+    @staticmethod
+    def half_extent(body):
+        shape=body['colliders'][0]['shape']
+        return (shape['radius'],) if shape['type']=='sphere' else tuple(size/2 for size in shape['size'])
+
+    def overlaps(self,bodies):
+        colliders={body['id']:self.worker['initial_collider'](body['transform'],self.half_extent(body)) for body in bodies}
+        return self.worker['initial_overlaps'](bodies,colliders)
+
+    def trajectory_failure(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240,substeps=1,
+                           half_extents=None):
         world=dict(bodies=bodies,gravity=list(gravity),forces=list(forces),joints=list(joints),fps=dict(numerator=fps,denominator=1),
             solver=dict(fixed_step=dict(numerator=1,denominator=step),substeps=substeps))
         count=len(next(iter(paths.values())))
         states=[dict(frame=k,bodies=[dict(id=b['id'],translation=list(paths[b['id']][k]) if b['id'] in paths else b['transform']['translation'],
             rotation=b['transform']['rotation']) for b in bodies]) for k in range(count)]
+        extents={body['id']:self.half_extent(body) for body in bodies}
+        extents.update(half_extents or {})
         self.worker['LAST_VALID_FRAME']=count-1
         try:
-            self.worker['check_trajectories'](world,states)
+            self.worker['check_trajectories'](world,states,extents)
         except self.worker['NativeFailure'] as failure:
             self.assertEqual(failure.code,'PHYSICS_NUMERICAL_INSTABILITY')
             return failure
@@ -251,9 +263,9 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertIn('passed through',self.check(bodies,dict(ball=path),gravity=(0,0,0))[0])
         # A quarter turn about y takes local z to x; a half turn about x+y swaps them.
         half=math.sqrt(.5)
-        for rotation,local in [((0,half,0,half),(-3,2,1)),((half,half,0,0),(2,1,-3)),
-                               ((0,half*1.000004,0,half*1.000004),(-3,2,1))]:
-            for value,expected in zip(self.worker['to_local'](rotation,(1,2,3)),local):self.assertAlmostEqual(value,expected)
+        for rotation,point in [((0,half,0,half),(3,2,-1)),((half,half,0,0),(2,1,-3)),
+                               ((0,half*1.000004,0,half*1.000004),(3,2,-1))]:
+            for value,expected in zip(self.worker['rotate'](rotation,(1,2,3)),point):self.assertAlmostEqual(value,expected)
         # A force does not excuse a crossing, here sideways through a wall.
         bodies=[self.body('ball','dynamic',.1,(-1,0,0)),self.body('wall','static',(.1,4,4),(0,0,0))]
         push=dict(vector=[1,0,0],strength=5)
@@ -266,6 +278,14 @@ class TrajectoryCheckTests(unittest.TestCase):
         options=dict(fps=2,gravity=(0,0,0))
         self.assertIn('passed through',self.check([ball,slab],dict(ball=path),**options)[0])
         self.assertIsNone(self.check([ball,slab],dict(ball=path),forces=[dict(vector=[1,0,0],strength=5)],**options))
+
+    def test_detour_uses_the_effective_dynamic_radius(self):
+        path=[(0,y,0) for y in (.5,.3,-.3,-.5)]
+        ball=self.body('ball','dynamic',.1,path[0])
+        slab=self.body('slab','static',(1,.2,1),(0,0,0))
+        options=dict(fps=2,gravity=(0,0,0),forces=[dict(vector=[1,0,0],strength=2.6)])
+        self.assertIn('passed through',self.check([ball,slab],dict(ball=path),**options)[0])
+        self.assertIsNone(self.check([ball,slab],dict(ball=path),half_extents={'ball':(.01,)},**options))
 
     def test_dynamic_and_kinematic_boxes_are_not_static_slabs(self):
         path=[(0,y,0) for y in (.75,.375,-.375,-.75)]
@@ -329,7 +349,8 @@ class TrajectoryCheckTests(unittest.TestCase):
         slab=self.body('slab','static',(4,.25,4),(0,-.125,0))
         prefix=[(1.75,.375,0),(1.75,-.125,0),(1.75,-.25,0)]
         for suffix in ([(1.75,-.125,0),(2.25,-.125,0),(2.25,-.375,0)],
-                       [(2,-.25,0),(2.25,-.25,0),(2.25,-.375,0)]):
+                       [(2,-.25,0),(2.25,-.25,0),(2.25,-.375,0)],
+                       [(2.25,-.375,0)]):
             with self.subTest(suffix=suffix):
                 ball=self.body('ball','dynamic',.001,prefix[0])
                 self.assertIsNone(self.check([ball,slab],dict(ball=prefix+suffix),gravity=(0,0,0)))
@@ -347,6 +368,19 @@ class TrajectoryCheckTests(unittest.TestCase):
         path=[(1.98,.375,0),(1.98,-.25,0),(1.98,-1.25,0)]
         ball=self.body('ball','dynamic',.001,path[0])
         self.assertIsNone(self.check([ball,slab],dict(ball=path),gravity=(0,0,0)))
+
+    def test_far_face_exit_requires_the_side_to_be_out_of_reach(self):
+        slab=self.body('slab','static',(4,.25,4),(0,-.125,0))
+        prefix=[(1.625,.5,0),(1.625,-.125,0)]
+        # The neighboring chords allow a side exit and a return to the lateral
+        # span below the box, even when both samples are inside that span.
+        for middle,end in [([(1.75,-.25,0)],(1.9,-.375,0)),
+                           ([(1.75,-.25,0)],(2.25,-.375,0)),
+                           ([],(2.125,-.375,0))]:
+            with self.subTest(middle=middle,end=end):
+                ball=self.body('ball','dynamic',.001,prefix[0])
+                path=prefix+middle+[end,(end[0],end[1]-.5,end[2])]
+                self.assertIsNone(self.check([ball,slab],dict(ball=path),gravity=(0,0,0)))
 
     def test_large_energy_group_reports_the_gain_and_every_body_id(self):
         ids=[f'ball-{n:02d}-'+'x'*55 for n in range(31)]
@@ -421,23 +455,33 @@ class TrajectoryCheckTests(unittest.TestCase):
         path=[(0,y,0) for y in self.BOUNCE_1]
         self.assertIsNone(self.check([ball,wall],dict(ball=path)))
 
-    def test_authored_overlap_uses_primitive_surfaces_and_box_rotation(self):
-        overlaps=self.worker['authored_overlaps']
+    def test_initial_overlap_uses_effective_bounds_and_pose(self):
+        ball=self.body('ball','dynamic',.25,(0,2,0))
+        wall=self.body('wall','static',(.2,10,10),(.3,0,0))
+        paths=dict(ball=[(0,y,0) for y in self.BOUNCE_1])
+        self.assertIsNone(self.check([ball,wall],paths))
+        message,_=self.check([ball,wall],paths,half_extents={'wall':(.04,5,5)})
+        self.assertIn('gained at least',message)
+        paths['wall']=[(.36,0,0)]*len(paths['ball'])
+        message,_=self.check([ball,wall],paths)
+        self.assertIn('gained at least',message)
+
+    def test_initial_overlap_uses_primitive_surfaces_and_box_rotation(self):
         origin=self.body('ball','dynamic',.25,(0,0,0))
         for mode in ('static','dynamic'):
             for x in (.49,.5,.51):
                 with self.subTest(mode=mode,x=x):
                     other=self.body('other',mode,.25,(x,0,0))
                     expected=({'ball','other'} if mode=='dynamic' else {'ball'}) if x<.5 else set()
-                    self.assertEqual(overlaps([origin,other]),expected)
+                    self.assertEqual(self.overlaps([origin,other]),expected)
         quarter_turn=(0,0,math.sin(math.pi/8),math.cos(math.pi/8))
         beam=self.body('beam','dynamic',(4,.2,.2),(0,0,0),rotation=quarter_turn)
         for shape in (.25,(.5,.25,.25)):
             for point,expected in [((1,1,0),{'beam'}),((1,0,0),set())]:
                 with self.subTest(shape=shape,point=point):
                     other=self.body('other','static',shape,point)
-                    self.assertEqual(overlaps([beam,other]),expected)
-                    self.assertEqual(overlaps([other,beam]),expected)
+                    self.assertEqual(self.overlaps([beam,other]),expected)
+                    self.assertEqual(self.overlaps([other,beam]),expected)
 
     def test_skew_boxes_can_have_separation_only_on_an_edge_cross_product(self):
         # The long axes are X and (Y+Z), with separation along (Z-Y).
@@ -448,7 +492,7 @@ class TrajectoryCheckTests(unittest.TestCase):
         for gap,expected in [(.20,{'beam'}),(.35,set())]:
             with self.subTest(gap=gap):
                 skew=self.body('skew','static',(4,.2,.2),(0,-gap*half,gap*half),rotation=rotation)
-                self.assertEqual(self.worker['authored_overlaps']([beam,skew]),expected)
+                self.assertEqual(self.overlaps([beam,skew]),expected)
 
     def test_energy_is_counted_per_group_of_bodies_that_can_touch(self):
         floor=self.body('floor','static',(40,.2,40),(0,-.1,0));count=len(self.BOUNCE_1)
@@ -729,3 +773,47 @@ class NativeRigidTests(unittest.TestCase):
         self.assertEqual(raised.exception.report['category'],'numerical-instability')
         self.assertEqual(raised.exception.report['body_ids'],['ball'])
         self.assertIn('gained at least',str(raised.exception))
+
+    def test_real_drop_clears_the_admitted_mesh_beside_the_declared_slab(self):
+        from physics_backend_example import _box, _sphere
+        world,payloads=build_inputs()
+        ball,floor=world['bodies']
+        radius=.001
+        x=199.99951171875
+        ball['transform']['translation']=[x,2,0]
+        ball['colliders'][0]['shape']['radius']=radius
+        ball['mass']['inertia']=[[.4*radius**2 if i==j else 0 for j in range(3)] for i in range(3)]
+        floor['transform']['translation']=[0,-1,0]
+        floor['colliders'][0]['shape']['size']=[400,2,4]
+        scene=json.loads(payloads['physics-scene.json'])
+        project=json.loads(payloads['project.json'])
+        # The OBJ is narrower than the declared box by an admitted amount.
+        # The sphere clears its native edge despite falling inside the proxy.
+        for index,(points,triangles) in enumerate((_sphere(radius),_box([399.99609375,2,4]))):
+            node=scene['nodes'][index]
+            node['transform']['translation']=world['bodies'][index]['transform']['translation']
+            reference=node['asset']
+            asset=json.loads(payloads[reference['path']])
+            mesh=''.join('v %.17g %.17g %.17g\n' % point for point in points)
+            mesh+=''.join('f %d %d %d\n' % tuple(i+1 for i in face) for face in triangles)
+            mesh=mesh.encode()
+            payloads[asset['content']['path']]=mesh
+            mesh_digest=physics.digest(mesh)
+            for entry in (asset['content'],asset['source'],*asset['meshes'],world['assets'][index]):
+                entry['sha256']=mesh_digest
+            asset['bounds']=dict(minimum=[min(axis) for axis in zip(*points)],maximum=[max(axis) for axis in zip(*points)])
+            asset['resources']['bytes']=len(mesh)
+            payloads[reference['path']]=physics.canonical(asset)
+            reference['sha256']=physics.digest(payloads[reference['path']])
+            for entries in (scene['dependencies'],project['assets'],project['dependency_lock']):
+                next(entry for entry in entries if entry['id']==reference['id']).update(reference)
+        payloads['physics-scene.json']=physics.canonical(scene)
+        world['scene']['sha256']=physics.digest(payloads['physics-scene.json'])
+        project['scenes'][0]['sha256']=world['scene']['sha256']
+        next(entry for entry in project['dependency_lock'] if entry['kind']=='scene3d-scene').update(project['scenes'][0])
+        payloads['project.json']=physics.canonical(project)
+
+        states,_=self.run_world('blender',world,payloads)
+        end=self.pose(states,48)['translation']
+        self.assertAlmostEqual(end[0],x,delta=1e-5)
+        self.assertAlmostEqual(end[1],2-9.81*2**2/2,delta=.1)

@@ -164,16 +164,6 @@ def samples(scene, bodies, frames):
     return result
 
 
-def to_local(rotation, vector):
-    """Rotate a canonical vector by the inverse of an XYZW quaternion."""
-    x, y, z, w = rotation
-    a, b, c = vector
-    # Authored quaternions may carry rounding. t = 2 * (-q.xyz x v) / |q|².
-    scale = 2/(x*x+y*y+z*z+w*w)
-    t = (scale*(z*b-y*c), scale*(x*c-z*a), scale*(y*a-x*b))
-    return (a+w*t[0]+z*t[1]-y*t[2], b+w*t[1]+x*t[2]-z*t[0], c+w*t[2]+y*t[0]-x*t[1])
-
-
 def slab_faces(start, end, half):
     """The (axis, side) faces by which a segment enters and leaves a centered box.
 
@@ -213,6 +203,21 @@ def slab_detour(start, end, half, inner, axis):
     return around
 
 
+def can_reach_slab_side(start, end, half, axis, travel):
+    """Test whether travel can reach a side plane perpendicular to the exit face."""
+    for other in {0, 1, 2}-{axis}:
+        if max(abs(start[other]), abs(end[other])) >= half[other]:
+            return True
+        remaining = 3-axis-other
+        for edge in (half[other], -half[other]):
+            # The shortest route via the side plane has this much normal
+            # travel and can take a straight line in the other dimensions.
+            across = abs(start[other]-edge)+abs(end[other]-edge)
+            if math.hypot(across, end[axis]-start[axis], end[remaining]-start[remaining]) <= travel:
+                return True
+    return False
+
+
 def trajectory_motion(world, tracks):
     """Seconds per output frame and each body's possible travel per interval.
 
@@ -237,8 +242,13 @@ def box_crossing_frame(track, half, inner, travel):
     entered, pending = [], []
     pending_frame = None
     for k, (start, end) in enumerate(zip(track, track[1:])):
-        if any(side*end[axis] > half[axis] for axis, side in pending):
-            return pending_frame
+        if pending:
+            pending = [(axis, side) for axis, side in pending
+                       if not can_reach_slab_side(start, end, half, axis, travel[k])]
+            if not pending:
+                entered = []
+            elif any(side*end[axis] > half[axis] for axis, side in pending):
+                return pending_frame
 
         in_closed_box = all(abs(value) <= limit for value, limit in zip(end, half))
         faces = slab_faces(start, end, half)
@@ -256,10 +266,15 @@ def box_crossing_frame(track, half, inner, travel):
         # but the original entry still applies if the center only turned back.
         pending = []
         opposite = [(axis, side) for axis, side in leave if (axis, -side) in (entered or entry)]
-        if not entered and opposite:
-            opposite = [(axis, side) for axis, side in opposite
-                        if slab_detour(start, end, half, inner, axis) > travel[k]]
+        if opposite:
+            if entered:
+                opposite = [(axis, side) for axis, side in opposite
+                            if not can_reach_slab_side(start, end, half, axis, travel[k])]
+            else:
+                opposite = [(axis, side) for axis, side in opposite
+                            if slab_detour(start, end, half, inner, axis) > travel[k]]
             if not opposite:
+                entered = []
                 continue
         if any(side*end[axis] > half[axis] for axis, side in opposite):
             return k
@@ -272,7 +287,7 @@ def box_crossing_frame(track, half, inner, travel):
     return None
 
 
-def static_box_crossing(world, tracks, travel):
+def static_box_crossing(world, colliders, tracks, travel):
     """First dynamic center that went through a static box to its opposite face.
 
     Rolling off an edge or falling through a gap can also put two successive
@@ -283,16 +298,13 @@ def static_box_crossing(world, tracks, travel):
     for body in world['bodies']:
         if body['mode'] != 'dynamic':
             continue
-        shape = body['colliders'][0]['shape']
-        inner = shape['radius'] if shape['type'] == 'sphere' else min(shape['size'])/2
+        inner = min(colliders[body['id']][1])
         for slab in world['bodies']:
-            box = slab['colliders'][0]['shape']
-            if slab['mode'] != 'static' or box['type'] != 'box':
+            origin, half, axes = colliders[slab['id']]
+            if slab['mode'] != 'static' or not axes:
                 continue
-            half = [value/2 for value in box['size']]
-            origin = slab['transform']['translation']
-            local = [to_local(slab['transform']['rotation'], [a-b for a, b in zip(point, origin)])
-                     for point in tracks[body['id']]]
+            relative = [tuple(a-b for a, b in zip(point, origin)) for point in tracks[body['id']]]
+            local = [tuple(dot(point, axis) for axis in axes) for point in relative]
             frame = box_crossing_frame(local, half, inner, travel[body['id']])
             if frame is not None and (found is None or frame < found[0]):
                 found = (frame, 'Dynamic body '+body['id']+' passed through static box '+slab['id'],
@@ -310,19 +322,34 @@ def cross(a, b):
     return (y*w-z*v, z*u-x*w, x*v-y*u)
 
 
-def authored_collider(body):
-    """Centered, unscaled primitives are the only colliders admitted here."""
-    transform = body['transform']
-    shape = body['colliders'][0]['shape']
-    if shape['type'] == 'sphere':
-        return transform['translation'], (shape['radius'],), ()
-    x, y, z, w = transform['rotation']
-    axes = tuple(to_local((-x, -y, -z, w), axis) for axis in ((1,0,0), (0,1,0), (0,0,1)))
-    return transform['translation'], tuple(size/2 for size in shape['size']), axes
+def rotate(rotation, vector):
+    """Rotate a canonical vector by an XYZW quaternion."""
+    x, y, z, w = rotation
+    imaginary = (x, y, z)
+    # Sampled quaternions may carry rounding.
+    scale = 2/dot(rotation, rotation)
+    t = cross(imaginary, vector)
+    return tuple(value+scale*(w*term+correction)
+                 for value, term, correction in zip(vector, t, cross(imaginary, t)))
+
+
+def native_half_extents(obj):
+    """Match Blender's rigid-body primitive dimensions from its local mesh bounds."""
+    # Blender takes the object bounding box's max minus min in float32 and
+    # centers the shape at the object origin, even for asymmetric bounds.
+    size = Vector(obj.bound_box[6])-Vector(obj.bound_box[0])
+    half = tuple(map(abs, BASIS.to_3x3().transposed() @ (size*.5)))
+    return (max(half),) if obj.rigid_body.collision_shape == 'SPHERE' else half
+
+
+def initial_collider(pose, half):
+    axes = () if len(half) == 1 else tuple(rotate(pose['rotation'], axis)
+                                          for axis in ((1,0,0), (0,1,0), (0,0,1)))
+    return pose['translation'], half, axes
 
 
 def colliders_overlap(left, right):
-    """Positive penetration at the authored pose, in canonical coordinates."""
+    """Positive penetration at the initial native pose, in canonical coordinates."""
     origin_a, half_a, axes_a = left
     origin_b, half_b, axes_b = right
     offset = tuple(b-a for a, b in zip(origin_a, origin_b))
@@ -348,19 +375,18 @@ def colliders_overlap(left, right):
     return True
 
 
-def authored_overlaps(bodies):
-    colliders = [authored_collider(body) for body in bodies]
+def initial_overlaps(bodies, colliders):
     overlapping = set()
     for index, left in enumerate(bodies):
         for other in range(index+1, len(bodies)):
             right = bodies[other]
             dynamic = [body['id'] for body in (left, right) if body['mode'] == 'dynamic']
-            if dynamic and colliders_overlap(colliders[index], colliders[other]):
+            if dynamic and colliders_overlap(colliders[left['id']], colliders[right['id']]):
                 overlapping.update(dynamic)
     return overlapping
 
 
-def energy_gain(world, tracks, dt, travel):
+def energy_gain(world, colliders, tracks, dt, travel):
     """First unexplained energy gain in a world that only gravity drives.
 
     Every body starts at rest, so bodies that never come near another group
@@ -375,9 +401,7 @@ def energy_gain(world, tracks, dt, travel):
     bodies = [body for body in world['bodies'] if body['mode'] == 'dynamic']
     count = len(tracks[bodies[0]['id']])
     group = {body['id']: body['id'] for body in bodies}
-    shapes = {body['id']: body['colliders'][0]['shape'] for body in bodies}
-    radius = {name: shape['radius'] if shape['type'] == 'sphere' else math.hypot(*shape['size'])/2
-              for name, shape in shapes.items()}
+    radius = {name: math.hypot(*colliders[name][1]) for name in group}
     for index, left in enumerate(bodies):
         for right in bodies[index+1:]:
             a, b = left['id'], right['id']
@@ -388,7 +412,7 @@ def energy_gain(world, tracks, dt, travel):
                 group = {name: new if value == old else value for name, value in group.items()}
     solver = world['solver']
     step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
-    overlapping = authored_overlaps(world['bodies'])
+    overlapping = initial_overlaps(world['bodies'], colliders)
     half_gravity_interval = pull*dt/2
     speed_scale = math.sqrt(1+ENERGY_GAIN_LIMIT)
     speed_offset = half_gravity_interval*speed_scale
@@ -428,16 +452,17 @@ def energy_gain(world, tracks, dt, travel):
     return found
 
 
-def check_trajectories(world, states):
+def check_trajectories(world, states, half_extents):
     """Refuse a completed bake whose samples cannot be a rigid-body motion."""
     global LAST_VALID_FRAME
+    colliders = {pose['id']: initial_collider(pose, half_extents[pose['id']]) for pose in states[0]['bodies']}
     tracks = {body['id']: [] for body in world['bodies']}
     for sample in states:
         for pose in sample['bodies']:
             tracks[pose['id']].append(pose['translation'])
     dt, travel = trajectory_motion(world, tracks)
-    faults = [fault for fault in (static_box_crossing(world, tracks, travel),
-                                  energy_gain(world, tracks, dt, travel)) if fault is not None]
+    faults = [fault for fault in (static_box_crossing(world, colliders, tracks, travel),
+                                  energy_gain(world, colliders, tracks, dt, travel)) if fault is not None]
     if faults:
         frame, message, advice, body_ids = min(faults, key=lambda fault: fault[0])
         LAST_VALID_FRAME = frame
@@ -589,13 +614,16 @@ def create(root, job):
     cache.frame_start = 1
     cache.frame_end = scene.frame_end
     scene.frame_set(1)
+    graph = bpy.context.evaluated_depsgraph_get()
+    half_extents = {body['id']: native_half_extents(bpy.data.objects[body['id']].evaluated_get(graph))
+                    for body in world['bodies']}
     bpy.ops.wm.save_as_mainfile(filepath=str(root / 'scene.blend'))
     with bpy.context.temp_override(scene=scene, point_cache=cache):
         outcome = bpy.ops.ptcache.bake(bake=True)
     if outcome != {'FINISHED'} or not cache.is_baked:
         raise ValueError('Native rigid-body point cache bake did not complete.')
     values = samples(scene, world['bodies'], range(scene.frame_end))
-    check_trajectories(world, values)
+    check_trajectories(world, values, half_extents)
     (root / 'states.json').write_bytes(canonical(dict(schema_version=1,
         kind='hatch-physics-samples', world_sha256=job['world_sha256'],
         frame_range=world['frame_range'], fps=world['fps'],

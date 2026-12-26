@@ -221,19 +221,21 @@ bake, the Blender worker reads its own samples and fails the run with
 `PHYSICS_NUMERICAL_INSTABILITY` in these two cases. The error report includes
 the last valid frame and the complete list of involved `body_ids`. The adapter
 publishes no samples or cache from a refused bake.
+The check uses the starting native poses and the primitive dimensions Blender
+derives from the mesh bounds.
 
 - **Static box crossing:** the center of a dynamic body entered a static box by one
   face and left by the opposite face, in any direction. When that happened between
   two samples, it counts only if the body could not have traveled around the box in
   that time. Starting below or beside a slab, rolling off its edge, falling through
   a gap, or sinking in briefly and returning to the entry side all pass. A
-  sample exactly on the opposite face needs a later sample beyond that face to
-  confirm a crossing.
+  sample exactly on the opposite face needs a later sample beyond that face
+  with too little travel to have reached a side in the meantime.
 - **Energy gain:** in a world with gravity and no force, joint or kinematic body, a group
   of bodies that can touch each other gained more than 3% of the energy gravity
   could have released, with an allowance for one solver step of travel. The
   budget includes drops that can occur between samples. If any member starts
-  with its authored collider overlapping another collider, the group is exempt
+  with its native collider overlapping another collider, the group is exempt
   because the solver can add energy when it pushes the bodies apart.
 
 For a crossing, use a smaller solver step by raising `substeps`, or make the
