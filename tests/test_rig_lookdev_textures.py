@@ -402,6 +402,29 @@ class TextureTests(unittest.TestCase):
                                     'Destination name or path is too long for this file system.',
                                     during=mock.patch.object(t.os, 'lstat', refuse_leaf))
 
+    def test_windows_length_lookup_with_enoent_is_typed_before_staging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            parent = root / 'parent'
+            parent.mkdir()
+            destination = parent / 'out'
+            lstat = os.lstat
+
+            for refused in (parent, destination):
+                def refuse_lookup(path, **options):
+                    if path == refused:
+                        # CPython maps ERROR_FILENAME_EXCED_RANGE to ENOENT.
+                        error = FileNotFoundError(errno.ENOENT, 'The filename is too long.', str(path))
+                        error.winerror = 206
+                        raise error
+                    return lstat(path, **options)
+
+                with self.subTest(refused=refused.name), mock.patch.object(t.sys, 'platform', 'win32'), \
+                     mock.patch.object(t.os, 'open', side_effect=AssertionError('opened')):
+                    self.assert_refused(root, destination, 'TEXTURE_PATH',
+                                        'Destination name or path is too long for this file system.',
+                                        during=mock.patch.object(t.os, 'lstat', refuse_lookup))
+
     @unittest.skipUnless(sys.platform.startswith('linux') or sys.platform == 'darwin', 'Native publication required.')
     def test_deferred_length_error_survives_parent_open_failure(self):
         with tempfile.TemporaryDirectory() as temporary:

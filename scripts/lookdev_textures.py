@@ -735,11 +735,18 @@ def _destination_failure(number, code, action):
 
 def _entry_mode(path, *, dir_fd=None, defer_long=False):
     """Look up an entry without following links. Leave length errors for an opted-in retry."""
-    try:return os.lstat(path, dir_fd=dir_fd).st_mode
-    except (FileNotFoundError,NotADirectoryError,ValueError):return None
+    try:
+        return os.lstat(path, dir_fd=dir_fd).st_mode
+    except ValueError:
+        return None
     except OSError as error:
         number = error.errno
-        if defer_long and number == errno.ENAMETOOLONG:
+        # CPython maps Windows ERROR_FILENAME_EXCED_RANGE to ENOENT.
+        if getattr(error, "winerror", None) == 206:
+            number = errno.ENAMETOOLONG
+        elif isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            return None
+        elif defer_long and number == errno.ENAMETOOLONG:
             raise
     raise _destination_failure(number, "TEXTURE_PATH", "Destination can't be checked") from None
 
