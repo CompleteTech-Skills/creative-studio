@@ -766,8 +766,28 @@ class ReviewAdmissionRegressions(unittest.TestCase):
             self.assert_document_failure('/private-folder/\ud800.json','\ud800.json',reason='Invalid file path')
 
     def test_foreign_document_path_separators_do_not_show_folder(self):
-        self.assert_document_failure('Q:\\private-folder\\doc.json','doc.json')
-        self.assert_document_failure('\\\\private-folder\\share\\doc.json','doc.json')
+        for path in (r'Q:\private-folder\doc.json', r'\\private-folder\share\doc.json'):
+            with self.subTest(path=path), \
+                 patch('editor3d_contracts.Path.is_symlink', return_value=False) as is_symlink, \
+                 patch('editor3d_contracts.os.open',
+                       side_effect=FileNotFoundError(errno.ENOENT, 'missing', path)) as open_file:
+                self.assert_document_failure(path, 'doc.json', reason=os.strerror(errno.ENOENT))
+                is_symlink.assert_called_once_with()
+                open_file.assert_called_once()
+
+    @unittest.skipIf(os.name == 'nt', 'exercise foreign mixed-separator paths on a POSIX host')
+    def test_document_auto_path_style_strips_mixed_separator_directories(self):
+        with patch('editor3d_contracts.Path.is_symlink', return_value=False), \
+             patch('editor3d_contracts.os.open', side_effect=FileNotFoundError(errno.ENOENT, 'missing')):
+            for raw, name in ((r'assets/private-folder\doc.json', 'doc.json'),
+                              (r'/assets/private-folder\doc.json', 'doc.json'),
+                              (r'assets/private-folder\.', '')):
+                for path in (raw, Path(raw)):
+                    with self.subTest(path=path):
+                        self.assert_document_failure(path, name, reason=os.strerror(errno.ENOENT))
+
+        path = 'assets/private-folder\\doc\0name.json'
+        self.assert_document_failure(path, 'doc\0name.json', reason='Invalid file path')
 
     @unittest.skipIf(os.name == 'nt', 'double slash is a UNC path on Windows')
     def test_double_slash_posix_document_keeps_basename(self):
@@ -779,15 +799,13 @@ class ReviewAdmissionRegressions(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
     def test_posix_document_keeps_backslash_in_basename(self):
         with patch('editor3d_contracts.os.open', side_effect=OSError(errno.ENOENT, 'missing')):
-            for raw, options in (
-                (r'/private-folder/report\2026.json', {}),
-                (r'//private-folder/report\2026.json', {'path_style': 'posix'}),
-                (r'private-folder/report\2026.json', {}),
-            ):
+            for raw in (r'/private-folder/report\2026.json',
+                        r'//private-folder/report\2026.json',
+                        r'private-folder/report\2026.json'):
                 for path in (raw, Path(raw)):
                     with self.subTest(path=path):
                         self.assert_document_failure(path, r'report\2026.json', reason=os.strerror(errno.ENOENT),
-                                                     **options)
+                                                     path_style='posix')
 
     @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
     def test_document_path_style_overrides_posix_diagnostics(self):
@@ -870,6 +888,15 @@ class ReviewAdmissionRegressions(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assert_document_cli_failure(directory, path, 'doc.json')
 
+    def test_document_cli_auto_path_style_strips_mixed_separator_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child = Path(directory) / 'child'
+            child.mkdir()
+            for path in (r'assets/private-folder\doc.json', r'./private-folder\doc.json',
+                         r'../private-folder\doc.json'):
+                with self.subTest(path=path):
+                    self.assert_document_cli_failure(child, path, 'doc.json')
+
     @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
     def test_document_cli_preserves_posix_relative_basename(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -877,7 +904,7 @@ class ReviewAdmissionRegressions(unittest.TestCase):
             child.mkdir()
             for path in (r'./report\2026.json', r'../report\2026.json'):
                 with self.subTest(path=path):
-                    self.assert_document_cli_failure(child, path, r'report\2026.json')
+                    self.assert_document_cli_failure(child, path, r'report\2026.json', '--path-style', 'posix')
 
     @unittest.skipIf(os.name == 'nt', 'exercise ambiguous paths on a POSIX host')
     def test_document_cli_accepts_explicit_path_styles(self):

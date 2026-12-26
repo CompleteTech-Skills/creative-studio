@@ -13,19 +13,19 @@ The other roots illustrate intent/revision/session/derived/service records;
 
 Run `python scripts/editor3d_contracts.py --validate FILE` for one root. If the
 file cannot be opened, the `EDITOR3D_FILE` report gives the system's reason and
-the document basename. On Windows, all path styles use Windows basename rules
-to strip native directories. On POSIX, the default `auto` mode recognizes
-drive-prefixed paths, backslash-rooted paths, mixed-separator UNC paths, and
-paths containing backslashes with no forward slashes as Windows spellings.
-Other spellings use POSIX rules, including `./` and `../` relative paths and
-double-slash paths that use only forward slashes.
+a filename when one can be safely identified. On Windows, all path styles use
+Windows basename rules. On POSIX, the default `auto` mode uses Windows rules
+for drive-letter paths and POSIX rules for other forward-slash-only paths.
+For other paths containing backslashes, it reports only a filename suffix
+shared by both interpretations. For example, `assets/folder\doc.json` reports
+`doc.json`, and the `asset` is empty when the interpretations have no shared
+filename suffix.
 
 For an ambiguous spelling on POSIX, pass `--path-style posix` or
 `--path-style windows`. The CLI option requires `--validate FILE`. Python callers
 can pass the same value as the `path_style` keyword to `load_document`. The
-setting controls the reported name only. On POSIX, `//server/share/report\2026.json`
-gives `report\2026.json` with `posix` and `2026.json` with `windows`. Pass the
-original spelling as a string to preserve prefixes such as `./` that `Path` removes.
+setting controls the reported name only. On POSIX, use `posix` to preserve a
+literal backslash in a name such as `report\2026.json`.
 
 Run `test_rig_editor3d_contracts` for relational closure and negative controls. Structural
 admission and exact JSON hashes cannot establish native resource truth, actual

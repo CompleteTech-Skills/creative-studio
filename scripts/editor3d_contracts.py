@@ -547,22 +547,23 @@ def _document_error_name(path, path_style):
         return PureWindowsPath(path).name
     if path_style == 'auto':
         windows_path = PureWindowsPath(path)
-        has_backslash = '\\' in path
-        # A slash-rooted UNC spelling needs a backslash to distinguish it from
-        # a POSIX double-slash path in auto mode.
-        if (path.startswith('\\')
-                or (windows_path.drive and (has_backslash or not path.startswith('/')))
-                or (has_backslash and '/' not in path)):
+        if windows_path.drive and not path.startswith(('/', '\\')):
             return windows_path.name
+        if '\\' in path:
+            # A trailing backslash-dot can resolve to a Windows directory.
+            # Keep only a filename suffix shared by both interpretations.
+            suffix = PurePosixPath(path).name.rsplit('\\', 1)[-1]
+            return windows_path.name if windows_path.name == suffix else ''
     return PurePosixPath(path).name
 
 
 def load_document(path, *, path_style='auto'):
     """Read a bounded regular descriptor; reject nonregular and symlink inputs.
 
-    A host failure is reported by its reason and the document's own name.
-    Windows hosts always strip native directory components. On POSIX hosts,
-    use ``path_style='posix'`` or ``'windows'`` for an ambiguous spelling.
+    A host failure reports its reason and a filename when one can be safely
+    identified. Windows hosts always strip native directory components. On
+    POSIX hosts, use ``path_style='posix'`` for literal backslashes or
+    ``'windows'`` to select Windows basename rules.
     """
     return _load_document(path, os.fspath(path), path_style)
 
