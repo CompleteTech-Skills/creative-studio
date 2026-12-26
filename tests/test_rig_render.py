@@ -1,21 +1,27 @@
 from copy import deepcopy
 import io
+import json
 from pathlib import Path
 import tempfile
+import tracemalloc
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import numpy as np
 from PIL import Image
 from rig_test_helpers import fixture
 from test_rig_math import chain_skeleton
+from continuity_capability_owners import RigOwner
+from rig_animation import clip_from_poses
 from rig_contracts import DEFAULT_LIMITS
 from rig_gltf import export_geometry
-from rig_jobs import create_run
+from rig_jobs import create_run,save_rig
 from rig_models import Geometry,Mesh,RigAsset,TextureImage,validate_geometry
 import rig_render
-from rig_render import render_rig_preview,render_frame_sequence,render_pose_sheet,texture_shading
+from rig_render import render_rig_preview,render_frame_sequence,render_pose_sheet
 from rig_errors import RigError,sha256
+from rig_skeleton import neutral_pose
 from rig_skinning import generate_skin_weights
+from scene3d_import import _preview
 
 RED,BLUE,GREEN,WHITE=(200,30,20,255),(20,60,220,255),(30,180,40,255),(255,255,255,255)
 CLEAR=(255,255,255,0)
@@ -103,13 +109,54 @@ class RigTextureRenderTests(unittest.TestCase):
             rig=card_rig((0,texture([BLUE]),dict(alphaMode=mode)),overlay(RED))
             expected=linear(RED[:3])*128/255+linear(BLUE[:3])*127/255
             with self.subTest(mode=mode):self.assertColor(self.render(rig)[63,64],[*encoded(expected*LIGHT),255],tolerance=2)
+    def test_blend_depth_matches_opaque_depth_away_from_view_origin(self):
+        bounds=[[-1,-1,0],[1,1,200]]
+        back=(0.0000005,texture([(*RED[:3],128)]),dict(alphaMode='BLEND'))
+        front=(0.000001,texture([BLUE]),{})
+        self.assertColor(self.render(card_rig(back,front),bounds=bounds)[63,64],[*lit(BLUE),255])
+        self.assertColor(self.render(card_rig(front,(0.0000015,*back[1:])),bounds=bounds)[63,64],
+                         [*encoded((linear(RED[:3])*128+linear(BLUE[:3])*127)/255*LIGHT),255])
+
+    def test_blend_alpha_that_underflows_in_storage_leaves_no_color(self):
+        faint=(0,texture([BLUE]),dict(alphaMode='BLEND',pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,1e-50])))
+        near=(.1,texture([(*RED[:3],128)]),dict(alphaMode='BLEND'))
+        with np.errstate(invalid='raise',divide='raise'):
+            self.assertFalse(np.any(self.render(card_rig(faint))))
+            np.testing.assert_array_equal(self.render(card_rig(faint,near)),self.render(card_rig(near)))
+
     def test_blend_fragment_budget_fails_explicitly(self):
         rig=card_rig((0,texture([(*RED[:3],128)]),dict(alphaMode='BLEND')));rig.manifest['limits']['memory_bytes']=4096
         with self.assertRaises(RigError) as caught:self.render(rig)
         self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+    def test_blend_workspace_is_admitted_after_fragment_collection(self):
+        red=texture([(*RED[:3],128)])
+        rig=card_rig((0,red,dict(alphaMode='BLEND')),(.1,red,dict(alphaMode='BLEND')))
+        rig.geometry.meshes[1].positions[:,:2]*=.1
+        options=dict(width=832,height=832,camera='front',transparent=True)
+        rig.manifest['limits']['memory_bytes']=64*1024**2
+        collect=rig_render._blend_fragments
+        completed=[]
+        def record_collection(*args):
+            result=collect(*args)
+            completed.append(True)
+            return result
+        with patch.object(rig_render,'_blend_fragments',record_collection), \
+                patch.object(rig_render,'_composite_layers',wraps=rig_render._composite_layers) as composite:
+            with self.assertRaises(RigError) as caught:
+                render_rig_preview(rig,**options)
+            self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+            # The triangles fit the collection limit. The pixel workspace does not.
+            self.assertEqual(completed,[True])
+            composite.assert_not_called()
+        rig.manifest['limits']['memory_bytes']=256*1024**2
+        self.assertColor(np.asarray(render_rig_preview(rig,**options))[407,416],[*lit(RED),192])
+
     def test_invisible_blend_triangles_store_no_fragments(self):
         collect=rig_render._blend_fragments;stored=[]
-        def record(*args):stored.append(collect(*args));return stored[-1]
+        def record(*args):
+            result=collect(*args)
+            stored.append(result[0])
+            return result
         with patch.object(rig_render,'_blend_fragments',record):
             image=self.render(card_rig((0,texture([CLEAR]),dict(alphaMode='BLEND'))))
             self.render(card_rig((0,texture([(*RED[:3],1)]),dict(alphaMode='BLEND'))))
@@ -163,10 +210,53 @@ class RigTextureRenderTests(unittest.TestCase):
         for pixel in self.quadrants(self.render(rig)):self.assertColor(pixel,lit(BLUE))
     def test_sixteen_bit_grayscale_is_scaled(self):
         rig=card_rig((0,png(np.full((2,2),0x8000,dtype=np.uint16)),{}));self.assertColor(self.render(rig)[63,64],lit((128,128,128)))
+    def test_sixteen_bit_grayscale_conversion_stays_within_admitted_workspace(self):
+        gray=np.full((1024,1024),0x8012,dtype=np.uint16)
+        gray[0,1]=0x8013
+        stream=io.BytesIO()
+        Image.fromarray(gray).save(stream,format='PNG',transparency=0x8012)
+        rig=card_rig((0,stream.getvalue(),{}))
+        rig.manifest['limits']['memory_bytes']=32*gray.size
+        tracemalloc.start()
+        try:
+            surfaces=rig_render._load_surfaces(rig)
+            _,peak=tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # NumPy allocations and Pillow's byte export fit even with 4 bytes/pixel
+        # reserved separately for Pillow's native raster.
+        self.assertLess(peak,12*gray.size)
+        np.testing.assert_array_equal(surfaces[0].pixels[0,:2],[[128,128,128,0],[128,128,128,255]])
+
     def test_texture_budget_fails_before_decoding(self):
-        rig=card_rig((0,texture([RED,BLUE]),{}));rig.manifest['limits']['memory_bytes']=60
-        with self.assertRaises(RigError) as caught:self.render(rig)
+        rig=card_rig((0,texture([RED]),{}),(.1,texture([BLUE]),{}))
+        rig.manifest['limits']['memory_bytes']=60
+        with patch.object(Image,'open') as opener,self.assertRaises(RigError) as caught:
+            self.render(rig)
         self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+        opener.assert_not_called()
+
+    def test_opened_texture_size_must_match_admission_before_loading(self):
+        rig=card_rig((0,texture([RED,BLUE]),{}))
+        for size in ((4097,4097),(50,50),(1,2)):
+            with self.subTest(size=size):
+                opened=MagicMock(size=size,mode='RGBA')
+                opened.__enter__.return_value=opened
+                opened.convert.side_effect=AssertionError('Texture conversion ran before dimension checks.')
+                with patch.object(Image,'open',return_value=opened),self.assertRaises(RigError) as caught:
+                    self.render(rig)
+                self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+                opened.load.assert_not_called()
+                opened.convert.assert_not_called()
+
+    def test_pillow_size_refusal_uses_texture_budget_diagnostic(self):
+        rig=card_rig((0,texture([RED]),{}))
+        for error in (Image.DecompressionBombWarning,Image.DecompressionBombError):
+            with self.subTest(error=error.__name__):
+                with patch.object(Image,'open',side_effect=error),self.assertRaises(RigError) as caught:
+                    self.render(rig)
+                self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+
     def test_shading_metadata_names_what_ran(self):
         with tempfile.TemporaryDirectory() as parent:
             rig=fixture(parent);sheet=Path(parent)/'sheet.png'
@@ -174,12 +264,59 @@ class RigTextureRenderTests(unittest.TestCase):
             geometry=rig.geometry;geometry.images=[TextureImage('red','image/png',texture([RED]))];geometry.textures=[dict(source=0)]
             geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0))))
             # An unassigned textured material is never sampled.
-            self.assertEqual(texture_shading(geometry),'base-color-only')
+            self.assertEqual(render_pose_sheet(rig,sheet,cell=64)['texture_shading'],'base-color-only')
             mesh=geometry.meshes[0];mesh.material=len(geometry.materials)-1;mesh.attributes['TEXCOORD_0']=np.zeros((len(mesh.positions),2))
             self.assertEqual(render_pose_sheet(rig,sheet,cell=64)['texture_shading'],'base-color-texture')
             frames=render_frame_sequence(rig,Path(parent)/'frames',clip='bend',fps=2,width=64,height=64)
             pixels=np.asarray(Image.open(Path(parent)/'frames'/frames['frames'][0]['path']));visible=pixels[pixels[:,:,3]>0]
             self.assertTrue(np.all(visible[:,0]>visible[:,2]+20))
+
+    def test_pose_sheet_combines_sampling_across_visible_and_occluded_cells(self):
+        rig=card_rig((.2,None,{}),(0,texture([RED]),{}))
+        rig.manifest['id']='cards'
+        front=rig.geometry.meshes[0]
+        front.positions[:,:2]*=1.5
+        front.morphs['move']={'POSITION':np.tile([5.,0,0],(len(front.positions),1))}
+        hidden=neutral_pose(rig.skeleton)
+        shown=deepcopy(hidden)
+        shown['morphs']={front.id:{'move':1.}}
+        rig.clips['hidden']=clip_from_poses(rig,'hidden',[0.,1.],[hidden,hidden])
+        with tempfile.TemporaryDirectory() as parent:
+            sheet=Path(parent)/'cards.png'
+            self.assertEqual(render_pose_sheet(rig,sheet,cell=64)['texture_shading'],'base-color-only')
+            exposed=clip_from_poses(rig,'exposed',[0.,1.],[hidden,shown])
+            rig.clips={'exposed':exposed,**rig.clips}
+            self.assertEqual(render_pose_sheet(rig,sheet,cell=64)['texture_shading'],'base-color-texture')
+
+    def test_native_receipts_report_occluded_and_sampled_textures(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root=Path(parent).resolve()
+            (root/'evidence').mkdir()
+            geometry=card_rig((.2,None,{}),(0,texture([RED]),{})).geometry
+            geometry.meshes[0].positions[:,:2]*=1.5
+            source=root/'cards.glb'
+            export_geometry(geometry,source,provenance={'fixture':True})
+            rig=create_run(source,root/'cards',identifier='cards')
+            rig.manifest['skeleton']=chain_skeleton(2)
+            rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+            for expected in ('base-color-only','base-color-texture'):
+                save_rig(rig,operation='test-cards')
+                with self.subTest(shading=expected,receipt='Scene3D'):
+                    self.assertEqual(_preview(rig,root/'scene.png')['textures'],expected)
+                with self.subTest(shading=expected,receipt='continuity'):
+                    owner=RigOwner(root,'cards/rig.json','evidence','visual-reference')
+                    receipt=next(entry for entry in owner.snapshot()['evidence'] if entry['path'].endswith('.json'))
+                    evidence=json.loads((root/receipt['path']).read_text(encoding='utf-8'))
+                    self.assertEqual(evidence['measurements']['texture_shading'],expected)
+                rig.geometry.meshes[0].positions[:,0]+=5
+
+    def test_discarded_texture_samples_still_count_as_sampling(self):
+        for mode in ('MASK','BLEND'):
+            with self.subTest(mode=mode):
+                rig=card_rig((0,texture([CLEAR]),dict(alphaMode=mode)))
+                image=render_rig_preview(rig,width=64,height=64,camera='front',transparent=True)
+                self.assertEqual(image.info['texture_shading'],'base-color-texture')
+                self.assertIsNone(image.getbbox())
 
 
 class RigRenderTests(unittest.TestCase):
