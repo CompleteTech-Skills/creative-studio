@@ -14,7 +14,7 @@ from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, require, slug, timestamp
 from rig_geometry import analyze_geometry, vertex_normals
 from rig_gltf import GltfDocument, _index, node_matrix, read_gltf, scene_graph
-from rig_math import decompose, transform_points
+from rig_math import decompose, transform_matrix, transform_points
 from rig_models import Geometry, Mesh, SkinWeights, TextureImage, validate_geometry
 from rig_skeleton import validate_skeleton
 
@@ -238,11 +238,6 @@ def _rest_worlds(nodes, parents, order, source):
     skeleton that would be refused is changed, and every joint keeps its source
     position. Larger scale differences and reflections stay, so they are still refused.
     """
-    try:
-        for i in order:decompose(source[i])
-        return source, False
-    except RigError as exc:
-        if exc.report['code'] != 'RIG_SHEAR':raise
     result = {}
     for i in order:
         linear = node_matrix(nodes[i])[:3, :3]
@@ -258,7 +253,7 @@ def _rest_worlds(nodes, parents, order, source):
     return result, True
 
 
-def _import_skeleton(document: GltfDocument, parents, world, order, scale):
+def _import_skeleton(document: GltfDocument, parents, world, order, scale, repair=False):
     nodes = document.json['nodes']
     needed, deform, virtual = skeleton_nodes(document, parents, world, order)
     if not needed:return None, {}, world, False
@@ -270,8 +265,9 @@ def _import_skeleton(document: GltfDocument, parents, world, order, scale):
         require(isinstance(name, str) and name not in used, 'RIG_DUPLICATE_BONE', 'Imported bone identity is repeated.')
         ids[i] = name;used.add(name)
     roots = [i for i in order if i not in parents]
-    normalized, evened = _rest_worlds(nodes, parents, order,
-                                      {i: np.diag([scale, scale, scale, 1.]) @ world[i] for i in order})
+    normalized = {i: np.diag([scale, scale, scale, 1.]) @ world[i] for i in order}
+    evened = False
+    if repair:normalized, evened = _rest_worlds(nodes, parents, order, normalized)
     bones = []
     if virtual:
         require('import-root' not in used, 'RIG_DUPLICATE_BONE', 'Reserved import root collides with source bone.')
@@ -331,7 +327,16 @@ def _animations(document, ids, node_meshes, geometry, parents, scale, even_scale
                 values = raw.reshape(len(times), 3, width) if interpolation == 'CUBICSPLINE' else raw.reshape(len(times), width)
                 if path == 'scale' and even_scales:
                     # Sampled poses repeat the rest noise and would bring the shear back.
-                    if interpolation == 'CUBICSPLINE':values[:, 1] = _even_scales(values[:, 1])
+                    if interpolation == 'CUBICSPLINE':
+                        values = values.copy()
+                        original = values[:, 1].copy()
+                        values[:, 1] = _even_scales(original)
+                        for j, dt in enumerate(np.diff(times)):
+                            for k, tangent, sign in ((j, 2, 1), (j+1, 0, -1)):
+                                control = original[k] + sign*values[k, tangent]*dt/3
+                                clean = _even_scales(control)
+                                if control.min() > 0 and np.ptp(control) <= SCALE_NOISE*control.min():
+                                    values[k, tangent] = sign*(clean-values[k, 1])*3/dt
                     else:values = _even_scales(values)
                 if path in ('translation', 'scale') and node not in parents:values = values*scale
                 item = dict(schema_version=1, target=destination, path=path, interpolation=interpolation, times=times.tolist())
@@ -350,11 +355,59 @@ def _animations(document, ids, node_meshes, geometry, parents, scale, even_scale
     return clips
 
 
+def _scale_controls(track):
+    """Bezier control hull bounds every scale value, including between keys."""
+    values = np.asarray(track['values'])
+    controls = list(values)
+    if track['interpolation'] == 'CUBICSPLINE':
+        for i, dt in enumerate(np.diff(track['times'])):
+            controls.extend((values[i] + np.asarray(track['out_tangents'][i])*dt/3,
+                             values[i+1] - np.asarray(track['in_tangents'][i+1])*dt/3))
+    return np.asarray(controls)
+
+
+def _check_animation_drift(document, skeleton, ids, parents, scale, source_clips, clips):
+    """Conservatively bound axis error at all times and for arbitrary rotations."""
+    bones = {bone['id']: bone for bone in skeleton['bones']}
+    for name, clip in clips.items():
+        original = {(t['target'], t['path']): t for t in source_clips[name]['tracks']}
+        cleaned = {(t['target'], t['path']): t for t in clip['tracks']}
+        bounds = {}
+        for node, bone_id in ids.items():
+            bone = bones[bone_id]
+            key = (bone_id, 'scale')
+            if key in original:
+                before = _scale_controls(original[key]);after = _scale_controls(cleaned[key])
+            else:
+                before = np.asarray([decompose(node_matrix(document.json['nodes'][node]))['scale']])
+                if node not in parents:before = before*scale
+                after = np.asarray([bone['rest']['scale']])
+            minimum = float(np.min(before));maximum = float(np.max(np.abs(before)))
+            delta = float(np.max(np.abs(after-before)))
+            if (bone_id, 'rotation') not in original:
+                source_rest = decompose(node_matrix(document.json['nodes'][node]))
+                source_rotation = transform_matrix(dict(rotation=source_rest['rotation']))[:3, :3]
+                clean_rotation = transform_matrix(dict(rotation=bone['rest']['rotation']))[:3, :3]
+                delta += float(np.linalg.norm(clean_rotation-source_rotation, 2)*np.max(np.abs(after)))
+            prior = bounds.get(bone['parent'], 0.)
+            if minimum <= 0 or not np.isfinite(minimum):
+                error = float('inf') if prior or delta else 0.
+            else:
+                error = prior*maximum/minimum + (1+prior)*delta/minimum
+            require(np.isfinite(error) and error <= AXIS_DRIFT, 'RIG_SHEAR',
+                    'Scale-noise repair may exceed the animation world-axis drift limit in clip '+name+'.')
+            bounds[bone_id] = error
+
+
 def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_targets=None) -> ImportedModel:
     document = read_gltf(path, limits, source_reader=source_reader)
     require(np.isfinite(scale) and 0 < scale <= 10000, 'RIG_SCALE', 'Import scale must be finite and positive.')
     parents, world, order = scene_graph(document, import_scale=scale)
-    skeleton, ids, normalized, evened = _import_skeleton(document, parents, world, order, scale)
+    try:
+        skeleton, ids, normalized, evened = _import_skeleton(document, parents, world, order, scale)
+    except RigError as exc:
+        if exc.report['code'] != 'RIG_SHEAR':raise
+        skeleton, ids, normalized, evened = _import_skeleton(document, parents, world, order, scale, repair=True)
     geometry = Geometry([], deepcopy(document.json.get('materials', [])), _images(document),
                         deepcopy(document.json.get('textures', [])), deepcopy(document.json.get('samplers', [])),
                         [x for x in document.json.get('extensionsUsed', []) if x in document.json.get('extensionsRequired', []) or x.startswith('KHR_materials') or x == 'KHR_texture_transform'])
@@ -460,6 +513,10 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
         from rig_skinning import validate_skin
         for mesh in geometry.meshes:validate_skin(weights[mesh.id], mesh, skeleton, document.limits)
     clips = _animations(document, ids, node_meshes, geometry, parents, scale, evened)
+    if evened:
+        source_clips = _animations(document, ids, node_meshes, geometry, parents, scale)
+        _check_animation_drift(document, skeleton, ids, parents, scale, source_clips, clips)
+        document.warnings.append('Bone scales whose axes differed only by rounding were evened out.')
     report = analyze_geometry(geometry, document.limits)
     report.update(import_format=Path(path).suffix.lower(), scale_conversion=scale,
                   preserved_existing_rig=skeleton is not None, preserved_animation_clips=len(clips),

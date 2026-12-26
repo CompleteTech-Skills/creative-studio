@@ -11,6 +11,7 @@ from rig_jobs import create_run
 from rig_errors import RigError, sha256
 from rig_math import axis_angle, decompose
 from rig_skeleton import evaluate_fk
+from rig_animation import evaluate_track
 
 ROOT = Path(__file__).resolve().parents[1]
 # The local scale Blender wrote for the left thigh of the committed humanoid sample.
@@ -156,7 +157,7 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.positions = np.array([[0, 0, 0], [1, 1, 0], [0, 0, 1.]])
 
-    def chain(self, scales, *, matrix=False, clip=None, turns=None):
+    def chain(self, scales, *, matrix=False, clip=None, turns=None, skew=False, all_scales=False):
         """Skin one triangle to a bone chain; by default every child bends away from its parent."""
         turns = [0.]+[.8]*(len(scales)-1) if turns is None else turns
         builder = GltfBuilder();nodes = [];world = np.eye(4);inverse = []
@@ -164,6 +165,9 @@ class RigImportScaleNoiseTests(unittest.TestCase):
             node = dict(translation=[0., .25, .1], scale=list(map(float, scale)),
                         rotation=axis_angle([1, .3, .2], turn).tolist())
             local = node_matrix(node);world = world @ local
+            if skew and i < 2:
+                local[0, 1] += 8e-7
+                world = (np.linalg.inv(inverse[-1]) if inverse else np.eye(4)) @ local
             if matrix:node = dict(matrix=local.T.ravel().tolist())
             if i+1 < len(scales):node['children'] = [i+1]
             nodes.append(node);inverse.append(np.linalg.inv(world))
@@ -177,7 +181,8 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         if clip:
             interpolation, times, keys = clip
             sampler = dict(input=builder.accessor(times, 'SCALAR', bounds=True), output=builder.accessor(keys, 'VEC3'), interpolation=interpolation)
-            builder.json['animations'] = [dict(name='move', samplers=[sampler], channels=[dict(sampler=0, target=dict(node=0, path='scale'))])]
+            targets = range(len(scales)-1) if all_scales else [0]
+            builder.json['animations'] = [dict(name='move', samplers=[sampler], channels=[dict(sampler=0, target=dict(node=i, path='scale')) for i in targets])]
         path = self.root/'chain.glb'
         builder.write(path)
         return path
@@ -270,3 +275,43 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                 np.testing.assert_allclose(track['values'][0], [10*np.mean(BLENDER_SCALE)]*3, rtol=1e-12)
                 np.testing.assert_allclose(track['values'][1], [10, 15, 10], rtol=1e-12)
                 if cubic:np.testing.assert_allclose(track['in_tangents'], [[1, 2, 3]]*2, rtol=1e-6)
+
+    def test_matrix_skew_accepted_by_existing_validation_is_unchanged(self):
+        model = load_character_model(self.chain([[1, 1, 1], [1, 1, 1], [1, 1, 1.00005]],
+                                                matrix=True, skew=True, turns=[0, 0, 0]))
+        np.testing.assert_allclose(self.scales(model)[2], [1, 1, 1.00005], atol=1e-12)
+        self.assertFalse(any('evened out' in w for w in model.report['warnings']))
+
+    def test_repair_warning_only_when_needed(self):
+        for scales, expected in (([BLENDER_SCALE, [1, 1, 1]], True),
+                                 ([[1, 1, 1], [1, 1, 1]], False),
+                                 ([[1, 1, 1], [1, 2, 1]], False)):
+            path = self.chain(scales)
+            model = load_character_model(path)
+            self.assertEqual(any('evened out' in w for w in model.report['warnings']), expected)
+            if expected:
+                run = create_run(path, self.root/'run', identifier='noise-fixture', fixture=True)
+                report = json.loads((run.root/'validation/import.json').read_text())
+                self.assertTrue(any('evened out' in w for w in report['warnings']))
+
+    def test_cubic_control_noise_does_not_restore_shear(self):
+        tangent = [1, 1, 1.00002]
+        keys = [tangent, BLENDER_SCALE, tangent, tangent, BLENDER_SCALE, tangent]
+        model = load_character_model(self.chain([BLENDER_SCALE, [1, 1, 1]],
+                                                clip=('CUBICSPLINE', [0, 2], keys)))
+        track = model.clips['move']['tracks'][0]
+        for time in np.linspace(0, 2, 21):
+            pose = {'bones': {track['target']: {'scale': evaluate_track(track, time).tolist()}}}
+            for world in evaluate_fk(model.skeleton, pose).values():decompose(world)
+
+    def test_accumulated_animated_scale_repair_is_refused(self):
+        scales = [BLENDER_SCALE]+[[1, 1, 1]]*24
+        clips = [('LINEAR', [0, 1], [[1, 1, 1.00009]]*2),
+                 ('CUBICSPLINE', [0, 2], [[0, 0, 0], [1, 1, 1], [0, 0, .00012],
+                                          [0, 0, -.00012], [1, 1, 1], [0, 0, 0]])]
+        for clip in clips:
+            with self.subTest(interpolation=clip[0]):
+                path = self.chain(scales, turns=[0]*24+[.8], clip=clip, all_scales=True)
+                with self.assertRaises(RigError) as caught:load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
+                self.assertIn('animation world-axis drift', str(caught.exception))
