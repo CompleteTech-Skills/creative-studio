@@ -118,8 +118,6 @@ def _check_atlas(payload, name, layout, *, profile_backed):
     """Decode the whole atlas once, after its size is known to match the profile."""
     Image, _ = _dependencies()
     kind = 'PNG' if name.endswith('.png') else 'WEBP'
-    # The lossless WebP encoder omits alpha when every pixel is opaque.
-    modes = ('RGBA', 'RGB') if kind == 'WEBP' and profile_backed else ('RGBA',)
     expected = [layout['width'], layout['height']]
     try:
         with warnings.catch_warnings():
@@ -129,8 +127,12 @@ def _check_atlas(payload, name, layout, *, profile_backed):
                 size, mode, frames = list(image.size), image.mode, getattr(image, 'n_frames', 1)
                 _need(size == expected, 'GAME2D_ATLAS_SIZE', 'Atlas size differs from the profile layout.',
                       asset=name, expected=expected, observed=size)
-                _need(mode in modes and frames == 1, 'GAME2D_ATLAS_FORMAT',
-                      'The atlas must be one still ' + ' or '.join(modes) + ' image.', asset=name)
+                # PNG can store a transparent sample or palette entries in tRNS.
+                transparent = 'A' in image.getbands() or (kind == 'PNG' and 'transparency' in image.info)
+                # The lossless WebP encoder omits alpha when every pixel is opaque.
+                opaque_webp = kind == 'WEBP' and profile_backed and mode == 'RGB'
+                _need(frames == 1 and (transparent or opaque_webp), 'GAME2D_ATLAS_FORMAT',
+                      'Expected a still atlas with transparency or a profile-backed RGB WebP.', asset=name)
                 image.verify()
             with Image.open(io.BytesIO(payload), formats=[kind]) as image:
                 image.load()
@@ -177,10 +179,19 @@ def _load_run(root, image):
     import hatch
     try:
         with hatch.ownership(root):
-            hatch.require_valid(root, hatch.manifest(root), read_only=True)
-            profile = _profile(_read(root, 'profile.json', MAX_DOCUMENT_BYTES))
+            data = hatch.manifest(root)
+            hatch.require_valid(root, data, read_only=True)
+            # Ownership serializes controllers, but external editors can still replace files.
+            hashes = data['gates']['validated']['hashes']
+            document = _read(root, 'profile.json', MAX_DOCUMENT_BYTES)
+            if hashlib.sha256(document).hexdigest() != hashes.get('profile.json'):
+                raise _run_error()
+            profile = _profile(document)
             name = _choose(root, 'final', image, IMAGES.values())
-            payload = _read_atlas(root, 'final/' + name, profile['layout'])
+            member = 'final/' + name
+            payload = _read_atlas(root, member, profile['layout'])
+            if hashlib.sha256(payload).hexdigest() != hashes.get(member):
+                raise _run_error()
     except RigError as exc:
         if exc.report['code'].startswith('GAME2D_'):
             raise
@@ -321,6 +332,14 @@ def export_aseprite(run_dir, destination, image=None):
              for name, value in zip(names, documents)}
     files[source.image] = source.payload
     try:
+        # Case-insensitive volumes may preserve different spellings after resolve().
+        for parent in target.parents:
+            try:
+                overlaps = parent.samefile(root)
+            except FileNotFoundError:
+                continue
+            _need(not overlaps, 'GAME2D_DESTINATION',
+                  'The destination and the source must be separate directories.')
         hashes = _publish(target, files, profile)
     except OSError as exc:
         raise RigError('GAME2D_OUTPUT', 'The export could not be written; nothing was published.',

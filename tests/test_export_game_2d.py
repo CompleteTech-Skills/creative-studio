@@ -176,6 +176,27 @@ class MetadataTests(ExportCase):
         self.assertEqual({name: value for name, value in tree(self.out).items() if name != 'export-receipt.json'},
                          receipt['files'])
 
+    def test_indexed_pet_png(self):
+        profile = load_profile()
+        self.source.mkdir()
+        (self.source / 'pet.json').write_text(json.dumps({'spritesheetPath': 'spritesheet.png'}), encoding='utf-8')
+        indexed = atlas(profile).convert('RGB').quantize()
+        data = encoded(indexed, transparency=indexed.getpixel((0, 0)))
+        (self.source / 'spritesheet.png').write_bytes(data)
+        result = export_game_2d.export_aseprite(self.source, self.out)
+        self.assertEqual(result['source'], 'pet')
+        self.assertEqual((self.out / 'spritesheet.png').read_bytes(), data)
+        self.check_against_profile(profile)
+
+    def test_png_transparency_encodings(self):
+        profile = custom_profile()
+        self.folder(profile)
+        for mode, options in [('LA', {}), ('RGB', {'transparency': (0, 0, 0)}), ('L', {'transparency': 0})]:
+            with self.subTest(mode=mode):
+                data = encoded(atlas(profile).convert(mode), **options)
+                (self.source / 'spritesheet.png').write_bytes(data)
+                self.assertEqual(export_game_2d.load_source(self.source).payload, data)
+
     def test_compiled_state_selection_through_the_real_exporter(self):
         profile = compile_profile(states=['idle', 'happy', 'thinking'], cell_width=48, cell_height=52)['profile']
         frames, sheet = self.home / 'run/frames', atlas(profile)
@@ -314,6 +335,30 @@ class MetadataTests(ExportCase):
         changed.putpixel((0, 0), (1, 2, 3, 255))
         changed.save(atlas_path)
         self.rejects('GAME2D_RUN', source=run)
+
+    def test_run_payload_replaced_after_validation(self):
+        import hatch
+        validate = hatch.require_valid
+        for member in ('profile.json', 'final/spritesheet.png'):
+            with self.subTest(member=member):
+                run = self.home / Path(member).stem
+                self.out = self.home / (Path(member).stem + '-out')
+                build_run(run)
+                path = run / member
+
+                def replace_after_gate(*args, **kwargs):
+                    validate(*args, **kwargs)
+                    if member == 'profile.json':
+                        # Same canonical profile, different file hash.
+                        path.write_bytes(path.read_bytes() + b' ')
+                    else:
+                        with Image.open(path) as original:
+                            changed = original.convert('RGBA')
+                        changed.putpixel((0, 0), (1, 2, 3, 255))
+                        changed.save(path)
+
+                with mock.patch.object(hatch, 'require_valid', replace_after_gate):
+                    self.rejects('GAME2D_RUN', source=run)
 
     def test_stale_generation_rejection_leaves_run_intact(self):
         for name in ('decoded/jump.png', 'prompts/rows/jump.md'):
@@ -477,6 +522,23 @@ class HostileSourceTests(ExportCase):
         self.rejects('GAME2D_OUTPUT', destination=blocked / 'out')
         self.assertEqual(blocked.read_bytes(), b'kept')
         self.assertEqual(tree(self.source), before)
+
+    def test_destination_under_source_alias(self):
+        alias = self.home / self.source.name.upper()
+        target = alias / 'missing' / 'engine'
+        if alias.exists():
+            self.assertTrue(alias.samefile(self.source))
+            self.rejects('GAME2D_DESTINATION', destination=target)
+        else:
+            # Simulate case-insensitive lookup while preserving the spelling.
+            stat = Path.stat
+
+            def alias_stat(path, *args, **kwargs):
+                return stat(self.source if path == alias else path, *args, **kwargs)
+
+            with mock.patch.object(Path, 'stat', alias_stat):
+                self.rejects('GAME2D_DESTINATION', destination=target)
+        self.assertFalse(target.parent.exists())
 
     def test_racing_destination_is_kept(self):
         import atomic_publish
