@@ -250,6 +250,24 @@ class LatticeTests(unittest.TestCase):
             self.assertAlmostEqual(centroid(mark)[1], 52, delta=.6)
             self.assertEqual(summary['warnings'], [])
 
+    def test_a_point_between_pixel_boundaries_lands_where_it_is_sent(self):
+        lattice = [[(0, 0), (0, -70), (0, 0)]] * 2
+        for opacity in (255, 254):
+            image = drawing('rectangle', (60, 90, 65, 110), opacity=opacity)
+            with self.subTest(opacity=opacity):
+                result, _ = squash(image, lattice=lattice)
+                self.assertAlmostEqual(bounds(result, 1)[1], 20, delta=2)
+                transposed = image.transpose(Image.Transpose.TRANSPOSE)
+                result, _ = squash(transposed, lattice=[[(0, 0)] * 2, [(-70, 0)] * 2, [(0, 0)] * 2])
+                self.assertAlmostEqual(bounds(result, 1)[0], 20, delta=2)
+
+    def test_fractional_cell_edges_do_not_drop_samples_on_the_seam(self):
+        image = drawing('rectangle', (4, 4, 95, 82), scale=1)
+        image.paste((*BLUE, 255), (49, 4, 50, 82))  # its center lies on a shared mesh edge
+        lattice = [[(0, 0)] * 5] * 6
+        result, _ = squash(image, lattice=lattice)
+        self.assertEqual(result.tobytes(), image.tobytes())
+
     def test_the_first_row_is_the_top_and_the_first_point_is_on_the_left(self):
         image = drawing('rectangle', (40, 40, 80, 80))
         result, _ = squash(image, lattice=[[(-10, 0), (0, 0)], [(0, 0), (0, 0)]], pivot_xy=(80, 80))
@@ -278,8 +296,9 @@ class LatticeTests(unittest.TestCase):
                 self.assertEqual((xs[0], xs[-1], ys[0], ys[-1]), (0, width, 0, height))
                 self.assertLessEqual((len(xs) - 1) * (len(ys) - 1), 32_768)
                 for lines, length in ((xs, width), (ys, height)):
+                    self.assertTrue(all(length * i / 15 in lines for i in range(16)))
                     if length <= 180:
-                        self.assertEqual(max(b - a for a, b in zip(lines, lines[1:])), max(1, length // 60))
+                        self.assertLessEqual(max(b - a for a, b in zip(lines, lines[1:])), max(1, length // 60))
                 raise MeshChecked
 
             image = Image.new('RGBA', (width, height), (*RED, 255))
@@ -335,6 +354,34 @@ class LatticeTests(unittest.TestCase):
             self.assertAlmostEqual(area(result) / area(image), 1, delta=.005)
             self.assertLess(summary['width_factor'], .95 / factor)
             self.assertEqual((summary['baseline_y'], summary['warnings']), ([202, 202], []))
+
+    def test_area_correction_weights_uneven_ink_inside_each_cell(self):
+        image = drawing('rectangle', (40, 40, 80, 42), size=(400, 400))
+        image.putpixel((40, 79), (*RED, 1))  # extends the lattice without adding significant area
+        lattice = [[(0, 0), (0, 0)], [(0, 0), (200, 0)]]
+        for transpose in (False, True):
+            with self.subTest(transpose=transpose):
+                source = image.transpose(Image.Transpose.TRANSPOSE) if transpose else image
+                offsets = [[(0, 0), (0, 0)], [(0, 0), (0, 200)]] if transpose else lattice
+                result, summary = squash(source, lattice=offsets)
+                self.assertAlmostEqual(summary['width_factor'], 1 / 1.125, delta=.001)
+                self.assertAlmostEqual(area(result) / area(source), 1, delta=.02)
+
+    def test_triangle_ink_splits_pixels_touched_by_fractional_edges(self):
+        alpha = Image.new('L', (3, 3))
+        alpha.putpixel((0, 0), 200)  # one quarter inside the first triangle
+        alpha.putpixel((1, 1), 80)   # half inside each triangle
+        alpha.putpixel((2, 2), 120)  # one quarter inside the second triangle
+        self.assertEqual(vfx2d_squash._triangle_ink(alpha, (.5, .5, 2.5, 2.5)), (90, 70))
+
+    def test_a_zero_bottom_row_anchors_a_faint_shadow_below_the_ground(self):
+        image = drawing('rectangle', (40, 40, 80, 80))
+        image.putpixel((50, 100), (*RED, 15))
+        lattice = [[(0, -10)] * 2, [(0, 0)] * 2]
+        result, summary = squash(image, lattice=lattice)
+        self.assertEqual(bounds(result, 1)[3], 101)
+        self.assertEqual(summary['baseline_y'], [80, 77])
+        self.assertTrue(any('lowest row' in warning for warning in summary['warnings']))
 
     def test_no_seam_shows_between_the_pieces(self):
         image = drawing('rectangle', (14, 14, 114, 114))
@@ -480,6 +527,20 @@ class CommandTests(unittest.TestCase):
             with self.subTest(extra), self.assertRaises(SystemExit) as caught:
                 self.run_command(*extra)
             self.assertEqual(caught.exception.code, 2)
+
+    def test_pivots_fit_wide_and_tall_canvases(self):
+        for size, pixel, pivot in (((120_000, 8), (100_000, 3), '100000,4'),
+                                   ((1, 1_000_000), (0, 999_999), '0.5,1000000')):
+            with self.subTest(size=size):
+                image = Image.new('RGBA', size)
+                image.putpixel(pixel, (*RED, 255))
+                image.save(self.sprite)
+                code, out, err = self.run_command('--pivot', pivot, output=f'out-{size[0]}')
+                self.assertEqual((code, err), (0, ''))
+                self.assertEqual(json.loads(out)['pivot_xy'], [float(value) for value in pivot.split(',')])
+        code, _, err = self.run_command('--pivot', '0,1000001')
+        self.assertEqual(code, 1)
+        self.assertIn('pivot Y', json.loads(err)['error'])
 
     def test_rejects_hostile_drawings(self):
         good = self.sprite.read_bytes()

@@ -1,6 +1,6 @@
 # 2D squash and stretch
 
-[`vfx2d_squash.py`](../scripts/vfx2d_squash.py) squashes or stretches a transparent sprite without changing its area: a drawing that gets shorter gets wider by the same factor, and its feet stay on the ground. Use it for the crouch before a jump, the landing after it, or a breathing idle. A lattice of control points can also bend the drawing.
+[`vfx2d_squash.py`](../scripts/vfx2d_squash.py) squashes or stretches a transparent sprite around a ground pivot. It scales the height and width by reciprocal factors to preserve area and reports any change in ground contact. Use it for the crouch before a jump, the landing after it, or a breathing idle. A lattice of control points can also bend the drawing.
 
 Only Pillow is required; NumPy is not used.
 
@@ -16,7 +16,7 @@ This writes `sprite.png`, here 0.8 times as tall and 1 / 0.8 = 1.25 times as wid
 | --- | --- | --- |
 | `--squash-factor` | 1 | New height as a share of the old, 0.25 to 4. Below 1 squashes, above 1 stretches. |
 | `--shear-x` | 0 | Leans the drawing: pixels to the right for each pixel above the pivot, -2 to 2. Write a negative number as `--shear-x=-0.2`. |
-| `--pivot` | ground | The point `X,Y` that stays put. By default Y is the lower edge of the lowest row with alpha 16 or more, and X the middle of the drawing's mass. |
+| `--pivot` | ground | The fixed point `X,Y` for the squash, lean and width correction. By default Y is the lower edge of the lowest row with alpha 16 or more, and X is the middle of the drawing's mass. The lattice can move the drawing at that point. |
 | `--lattice` | none | A JSON file with control points, see below. |
 | `--padding` | 0 | Clear pixels added on every side, 0 to 1024. |
 
@@ -34,10 +34,10 @@ From Python, `squash(image, 0.8, shear_x=0, pivot_xy=None, lattice=None, padding
 ]}
 ```
 
-The points form an even grid over the bounds of the drawing, 2 to 16 rows from top to bottom and 2 to 16 points per row from left to right. Each pair says how many pixels its point moves right and down; the drawing between the points follows smooth Catmull-Rom curves through them. This example sways the head to the right and the belly to the left. The bend comes first, then the squash and the lean.
+The points form an even grid over the bounds of all pixels with nonzero alpha, 2 to 16 rows from top to bottom and 2 to 16 points per row from left to right. Each pair moves its point right and down in pixels. The render mesh includes every control point and approximates the Catmull-Rom curves between them. This example sways the head to the right and the belly to the left. The bend comes first, then the width correction, squash and lean.
 
-- Keep the last row at `[0, 0]` to keep the feet on the ground.
-- A bend can add or remove area. The width is scaled around the pivot to take that back, so points can land a little to the side of where you put them. `width_factor` in the record is the total change of width.
+- A last row of `[0, 0]` offsets anchors the bottom of the nonzero-alpha bounds during the bend. A faint shadow below the feet can extend those bounds below the measured ground, which uses alpha 16 and up. In that case, the feet can still move.
+- A bend can add or remove area. The width correction scales around the pivot to compensate, so it can move the bent points sideways. `width_factor` in the record is the total width multiplier applied after the bend.
 - A lattice that folds the drawing over, or flattens a part of it, is refused.
 
 ## What the result guarantees

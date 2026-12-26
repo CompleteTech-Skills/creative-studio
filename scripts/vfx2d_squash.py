@@ -3,8 +3,8 @@
 
 A squash factor of 0.8 makes the drawing 0.8 times as tall and 1 / 0.8 = 1.25 times
 as wide around a pivot, by default the ground under its feet. An optional lattice of
-control points bends the drawing first, along Catmull-Rom curves that pass through
-every point.
+control points bends the drawing first. The mesh follows Catmull-Rom curves at its
+vertices, including every control point.
 
 Coordinates are pixels, X right and Y down; pixel (x, y) covers x to x + 1 and y to
 y + 1. Only Pillow and the standard library are needed.
@@ -79,25 +79,29 @@ def _spline(count, position):
     return weights
 
 
-def _lines(low, high, step):
-    return [*range(low, high, step), high]
+def _lines(low, high, step, intervals=1):
+    lines = set(range(low, high, step))
+    lines.update(low + (high - low) * index / intervals for index in range(1, intervals))
+    return [*sorted(lines), high]
 
 
 def _mesh_lines(box, offsets):
     """Choose a step along each axis and bound the mesh before allocating it."""
-    steps = [_PATCH, _PATCH]
-    if offsets is not None:
-        lengths = [box[2] - box[0], box[3] - box[1]]
-        intervals = [len(offsets[0]) - 1, len(offsets) - 1]
-        steps = [max(1, min(_BENT_PATCH, length // (4 * count))) for length, count in zip(lengths, intervals)]
-        cells = [math.ceil(length / step) for length, step in zip(lengths, steps)]
-        while math.prod(cells) > _MAX_BENT_CELLS:
-            # Coarsen the denser axis first. If both are dense, coarsen the other on the next pass.
-            axis = 0 if cells[0] >= cells[1] else 1
-            limit = max(math.isqrt(_MAX_BENT_CELLS), _MAX_BENT_CELLS // cells[1 - axis])
-            steps[axis] = math.ceil(lengths[axis] / limit)
-            cells[axis] = math.ceil(lengths[axis] / steps[axis])
-    return _lines(box[0], box[2], steps[0]), _lines(box[1], box[3], steps[1])
+    if offsets is None:
+        return _lines(box[0], box[2], _PATCH), _lines(box[1], box[3], _PATCH)
+    lengths = [box[2] - box[0], box[3] - box[1]]
+    intervals = [len(offsets[0]) - 1, len(offsets) - 1]
+    steps = [max(1, min(_BENT_PATCH, length // (4 * count))) for length, count in zip(lengths, intervals)]
+    # Reserve a line for every interior control point, even if one already lies on a step.
+    extra = [count - 1 for count in intervals]
+    cells = [math.ceil(length / step) + added for length, step, added in zip(lengths, steps, extra)]
+    while math.prod(cells) > _MAX_BENT_CELLS:
+        # Coarsen the denser axis first, keeping its control points in place.
+        axis = 0 if cells[0] >= cells[1] else 1
+        limit = max(math.isqrt(_MAX_BENT_CELLS), _MAX_BENT_CELLS // cells[1 - axis])
+        steps[axis] = math.ceil(lengths[axis] / (limit - extra[axis]))
+        cells[axis] = math.ceil(lengths[axis] / steps[axis]) + extra[axis]
+    return tuple(_lines(box[axis], box[axis + 2], steps[axis], intervals[axis]) for axis in (0, 1))
 
 
 def _bend(xs, ys, offsets):
@@ -124,6 +128,50 @@ def _cross(corner, right, below):
     return ((right[0] - corner[0]) * (below[1] - corner[1]) - (right[1] - corner[1]) * (below[0] - corner[0]))
 
 
+def _pixel_box(cell):
+    """The integer crop containing every pixel touched by a mesh cell."""
+    left, top, right, bottom = cell
+    return math.floor(left), math.floor(top), math.ceil(right), math.ceil(bottom)
+
+
+def _triangle_ink(alpha, cell):
+    """Integrate source alpha over the two triangles of a possibly fractional cell."""
+    left, top, right, bottom = cell
+    width, height = right - left, bottom - top
+    pixel_left, pixel_top, pixel_right, pixel_bottom = _pixel_box(cell)
+    patch = alpha.crop((pixel_left, pixel_top, pixel_right, pixel_bottom))
+    min_alpha, max_alpha = patch.getextrema()
+    if min_alpha == max_alpha:
+        half = min_alpha * width * height / 2
+        return half, half
+
+    total, first = 0., 0.
+    pixels = patch.tobytes()
+    for y in range(pixel_top, pixel_bottom):
+        y0, y1 = max(top, y), min(bottom, y + 1)
+        row_height = y1 - y0
+        # The diagonal runs from top right to bottom left. Track its X at both row edges.
+        upper = width * (bottom - y0) / height
+        lower = width * (bottom - y1) / height
+        start = (y - pixel_top) * patch.width
+        for x, opacity in enumerate(pixels[start:start + patch.width], pixel_left):
+            if not opacity:
+                continue
+            x0, x1 = max(left, x) - left, min(right, x + 1) - left
+            pixel_width = x1 - x0
+            ink = opacity * pixel_width * row_height
+            total += ink
+            if x1 <= lower:
+                first += ink
+            elif x0 < upper:
+                # Across this row, coverage is a full-width strip followed by a ramp.
+                wide = min(pixel_width, upper - x0)
+                narrow = max(0., lower - x0)
+                covered = pixel_width * max(0., upper - x1) + (wide - narrow) * (wide + narrow) / 2
+                first += opacity * row_height * covered / (upper - lower)
+    return first, total - first
+
+
 def _draw(source, box, xs, ys, grid, inked, extent, detail, *, bent):
     """Draw every inked cell at its new place, detail samples per pixel along each axis."""
     left, top, right, bottom = extent
@@ -132,14 +180,19 @@ def _draw(source, box, xs, ys, grid, inked, extent, detail, *, bent):
         # Finish each cross section before drawing the next one along the long axis.
         inked.sort(key=lambda cell: (cell[1], cell[0]))
     keep_if_zero = [255] + [0] * 255
+    full_sample = Image.new('1', (1, 1), 1)
     for row, column in inked:
         width, height = xs[column + 1] - xs[column], ys[row + 1] - ys[row]
         origin_x, origin_y = xs[column] - box[0], ys[row] - box[1]
         patch = source
+        fractional = False
         if bent:
             # The outline includes a margin for rounding. Keep it from borrowing ink from neighboring cells.
-            patch = source.crop((origin_x, origin_y, origin_x + width, origin_y + height))
-            origin_x, origin_y = 0, 0
+            cell = (origin_x, origin_y, xs[column + 1] - box[0], ys[row + 1] - box[1])
+            crop = _pixel_box(cell)
+            patch = source.crop(crop)
+            fractional = cell != crop
+            origin_x, origin_y = origin_x - crop[0], origin_y - crop[1]
         for corner, along, below, way in _triangles(grid, row, column):
             points = [((x - left) * detail, (y - top) * detail) for x, y in (corner, along, below)]
             start = [math.floor(min(point[i] for point in points)) - 2 for i in (0, 1)]
@@ -149,9 +202,9 @@ def _draw(source, box, xs, ys, grid, inked, extent, detail, *, bent):
             u = way * by * width / twice, -way * bx * width / twice
             v = -way * ay * height / twice, way * ax * height / twice
             home = (origin_x, origin_y) if way > 0 else (origin_x + width, origin_y + height)
-            piece = patch.transform(size, Image.Transform.AFFINE,
-                                    (*u, home[0] - u[0] * x - u[1] * y, *v, home[1] - v[0] * x - v[1] * y),
-                                    Image.Resampling.NEAREST)
+            offset_x = home[0] - u[0] * x - u[1] * y
+            offset_y = home[1] - v[0] * x - v[1] * y
+            piece = patch.transform(size, Image.Transform.AFFINE, (*u, offset_x, *v, offset_y), Image.Resampling.NEAREST)
             # Neighbors agree along their border, and outside the drawing a piece is clear. So each may
             # cover one more sample all round, which leaves no gap where Pillow rounds an outline inward.
             mask, corners = Image.new('1', size), [(x - .5, y - .5), (x + ax - .5, y + ay - .5), (x + bx - .5, y + by - .5)]
@@ -159,6 +212,18 @@ def _draw(source, box, xs, ys, grid, inked, extent, detail, *, bent):
             pen.polygon(corners, fill=1)
             pen.line([*corners, corners[0]], fill=1, width=3)
             if bent:
+                if fractional:
+                    # Clip the margin to the true source cell, whose edges can cut through crop pixels.
+                    # A perspective transform with no perspective terms avoids Pillow's fixed-point
+                    # affine sampler. Leave room for roundoff at shared edges.
+                    margin = 1e-7
+                    clip_width, clip_height = width + 2 * margin, height + 2 * margin
+                    cell_mask = full_sample.transform(
+                        size, Image.Transform.PERSPECTIVE,
+                        (u[0] / clip_width, u[1] / clip_width, (offset_x - origin_x + margin) / clip_width,
+                         v[0] / clip_height, v[1] / clip_height, (offset_y - origin_y + margin) / clip_height, 0, 0),
+                        Image.Resampling.NEAREST)
+                    mask = ImageChops.logical_and(mask, cell_mask)
                 previous = canvas.crop((start[0], start[1], start[0] + size[0], start[1] + size[1]))
                 # Subtract clips at zero, so the incoming sample wins when it is at least as opaque.
                 alpha_loss = ImageChops.subtract(previous.getchannel('a'), piece.getchannel('a'))
@@ -212,11 +277,16 @@ def squash(image, squash_factor=1., *, shear_x=0., pivot_xy=None, lattice=None, 
             halves = [_cross(*half[:3]) for half in _triangles(grid, row, column)]
             if min(halves) < .01 * size:
                 raise ValueError('the lattice folds the drawing over or flattens it; move its points less')
-            ink = sum(alpha.crop(cell).tobytes())
-            if ink:
+            if offsets is None:
+                if alpha.crop(cell).getbbox():
+                    inked.append((row, column))
+            else:
+                ink = _triangle_ink(alpha, cell)
+                if not any(ink):
+                    continue
                 inked.append((row, column))
-                bent_area.append(ink * sum(halves) / (2 * size))
-    # Bending changes the area; the width takes that back, so the height and the feet stay put.
+                bent_area.append(math.fsum(coverage * twice for coverage, twice in zip(ink, halves)) / size)
+    # Correct for the bend's effect on area by scaling only the width of the bent drawing.
     area = sum(alpha.tobytes())
     wide = area / math.fsum(bent_area) / factor if offsets else 1 / factor
     grid = [[(pivot[0] + (x - pivot[0]) * wide - shear * factor * (y - pivot[1]), pivot[1] + (y - pivot[1]) * factor)
@@ -331,7 +401,9 @@ def write_squash(source, destination, squash_factor=1., **options):
 
 
 def _pivot(text):
-    match = re.fullmatch(r'([0-9]{1,5}(?:\.[0-9]{1,9})?),([0-9]{1,5}(?:\.[0-9]{1,9})?)', text)
+    digits = len(str(MAX_SOURCE_PIXELS))
+    coordinate = rf'([0-9]{{1,{digits}}}(?:\.[0-9]{{1,9}})?)'
+    match = re.fullmatch(rf'{coordinate},{coordinate}', text)
     if not match:
         raise argparse.ArgumentTypeError('write the pivot as X,Y in pixels, for example 96,203')
     return float(match[1]), float(match[2])
@@ -346,7 +418,7 @@ def main(argv=None):
     parser.add_argument('--shear-x', type=float, default=0., metavar='S',
                         help='pixels to the right per pixel above the pivot, -2 to 2 (default: 0)')
     parser.add_argument('--pivot', type=_pivot, metavar='X,Y',
-                        help='point that stays put (default: under the middle of the drawing, at its lowest row)')
+                        help='fixed point for scaling and leaning (default: under the middle of the drawing, at its lowest row)')
     parser.add_argument('--lattice', metavar='FILE', help='JSON file with control point offsets that bend the drawing first')
     parser.add_argument('--padding', type=int, default=0, metavar='N', help='clear pixels to add on every side (default: 0)')
     args = parser.parse_args(argv)
