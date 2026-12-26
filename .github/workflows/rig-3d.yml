@@ -146,6 +146,8 @@ jobs:
           echo '975c58fcb244273838534bba771e64ad87739216b0f9b39a888531a49a72d845  /tmp/blender.tar.xz' | sha256sum -c -
           tar -xJf /tmp/blender.tar.xz -C /tmp
       - run: echo 'HATCH_BLENDER=/tmp/blender-4.5.3-linux-x64/blender' >> "$GITHUB_ENV"
+      - name: Verify the Geometry Nodes allowlist against real Blender sockets
+        run: python scripts/geonodes.py capabilities --verify-catalog
       - run: python scripts/verify_rig_demos.py --generate --destination /tmp/rig-blender-gate --blender
       - name: Verify canonical AssetLibrary Blender fixture roundtrip
         shell: bash

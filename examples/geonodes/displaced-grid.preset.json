@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "kind": "geonodes-preset",
+  "id": "displaced-grid",
+  "catalog": "blender-4.5",
+  "description": "A grid displaced upward by seeded noise, with UVs and smooth shading.",
+  "graph": {
+    "schema_version": 1,
+    "kind": "geonodes-graph",
+    "id": "displaced-grid",
+    "catalog": "blender-4.5",
+    "seed": 7,
+    "budgets": {"max_vertices": 65536, "max_triangles": 131072, "max_instances": 0},
+    "group_inputs": [
+      {"name": "Resolution", "type": "int", "default": 64, "minimum": 2, "maximum": 256},
+      {"name": "Height", "type": "float", "default": 0.5, "minimum": 0.0, "maximum": 4.0},
+      {"name": "Noise Scale", "type": "float", "default": 1.5, "minimum": 0.1, "maximum": 20.0},
+      {"name": "Drift", "type": "vector", "default": [0.0, 0.0, 0.0], "minimum": [-10.0, -10.0, -10.0], "maximum": [10.0, 10.0, 10.0]}
+    ],
+    "group_outputs": [{"name": "Geometry", "type": "geometry"}],
+    "nodes": [
+      {"id": "grid", "bl_idname": "GeometryNodeMeshGrid", "properties": {}, "inputs": [{"socket": 0, "value": 4.0}, {"socket": 1, "value": 4.0}]},
+      {
+        "id": "store_uv",
+        "bl_idname": "GeometryNodeStoreNamedAttribute",
+        "properties": {"data_type": "FLOAT2", "domain": "CORNER"},
+        "inputs": [{"socket": 2, "value": "UVMap"}]
+      },
+      {"id": "position", "bl_idname": "GeometryNodeInputPosition", "properties": {}, "inputs": []},
+      {
+        "id": "offset_seed",
+        "bl_idname": "FunctionNodeRandomValue",
+        "properties": {"data_type": "FLOAT_VECTOR"},
+        "inputs": [{"socket": 0, "value": [-100.0, -100.0, -100.0]}, {"socket": 1, "value": [100.0, 100.0, 100.0]}, {"socket": 7, "value": 0}]
+      },
+      {"id": "move", "bl_idname": "ShaderNodeVectorMath", "properties": {"operation": "ADD"}, "inputs": []},
+      {"id": "drift", "bl_idname": "ShaderNodeVectorMath", "properties": {"operation": "ADD"}, "inputs": []},
+      {
+        "id": "noise",
+        "bl_idname": "ShaderNodeTexNoise",
+        "properties": {"noise_dimensions": "3D", "noise_type": "FBM"},
+        "inputs": [{"socket": 3, "value": 4.0}]
+      },
+      {"id": "scale", "bl_idname": "ShaderNodeMath", "properties": {"operation": "MULTIPLY"}, "inputs": []},
+      {"id": "up", "bl_idname": "ShaderNodeCombineXYZ", "properties": {}, "inputs": [{"socket": 0, "value": 0.0}, {"socket": 1, "value": 0.0}]},
+      {"id": "displace", "bl_idname": "GeometryNodeSetPosition", "properties": {}, "inputs": []},
+      {"id": "smooth", "bl_idname": "GeometryNodeSetShadeSmooth", "properties": {}, "inputs": [{"socket": 2, "value": true}]}
+    ],
+    "links": [
+      {"from": {"node": "group_input", "socket": 0}, "to": {"node": "grid", "socket": 2}},
+      {"from": {"node": "group_input", "socket": 0}, "to": {"node": "grid", "socket": 3}},
+      {"from": {"node": "grid", "socket": 0}, "to": {"node": "store_uv", "socket": 0}},
+      {"from": {"node": "grid", "socket": 1}, "to": {"node": "store_uv", "socket": 3}},
+      {"from": {"node": "graph_seed", "socket": 0}, "to": {"node": "offset_seed", "socket": 8}},
+      {"from": {"node": "offset_seed", "socket": 0}, "to": {"node": "move", "socket": 0}},
+      {"from": {"node": "position", "socket": 0}, "to": {"node": "move", "socket": 1}},
+      {"from": {"node": "move", "socket": 0}, "to": {"node": "drift", "socket": 0}},
+      {"from": {"node": "group_input", "socket": 3}, "to": {"node": "drift", "socket": 1}},
+      {"from": {"node": "drift", "socket": 0}, "to": {"node": "noise", "socket": 0}},
+      {"from": {"node": "group_input", "socket": 2}, "to": {"node": "noise", "socket": 2}},
+      {"from": {"node": "noise", "socket": 0}, "to": {"node": "scale", "socket": 0}},
+      {"from": {"node": "group_input", "socket": 1}, "to": {"node": "scale", "socket": 1}},
+      {"from": {"node": "scale", "socket": 0}, "to": {"node": "up", "socket": 2}},
+      {"from": {"node": "up", "socket": 0}, "to": {"node": "displace", "socket": 3}},
+      {"from": {"node": "store_uv", "socket": 0}, "to": {"node": "displace", "socket": 0}},
+      {"from": {"node": "displace", "socket": 0}, "to": {"node": "smooth", "socket": 0}},
+      {"from": {"node": "smooth", "socket": 0}, "to": {"node": "group_output", "socket": 0}}
+    ]
+  },
+  "parameters": [
+    {"id": "resolution", "label": "Resolution", "type": "int", "default": 64, "minimum": 8, "maximum": 256, "bind": {"group_input": "Resolution"}},
+    {"id": "height", "label": "Height", "type": "float", "default": 0.5, "minimum": 0.0, "maximum": 2.0, "bind": {"group_input": "Height"}},
+    {
+      "id": "drift",
+      "label": "Drift",
+      "type": "vec3",
+      "default": [0.0, 0.0, 0.0],
+      "minimum": [-5.0, -5.0, -5.0],
+      "maximum": [5.0, 5.0, 5.0],
+      "bind": {"group_input": "Drift"}
+    },
+    {
+      "id": "pattern",
+      "label": "Pattern",
+      "type": "enum",
+      "default": "FBM",
+      "options": ["FBM", "RIDGED_MULTIFRACTAL", "HETERO_TERRAIN"],
+      "bind": {"node": "noise", "property": "noise_type"}
+    }
+  ]
+}
