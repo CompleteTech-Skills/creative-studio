@@ -442,9 +442,26 @@ class ContractTests(unittest.TestCase):
 
     # Time
 
+    def test_skill_links_midi_guide(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertIn('](references/midi-contracts.md)', skill)
+
+    def test_midi_import_rules(self):
+        guide = GUIDE.read_text(encoding='utf-8').split('### From and to a MIDI file')[1].split('## ')[0]
+        for rule in ('Refuse type 2', 'later tracks', 'last tempo', '120 to 127',
+                     'report the extension', '268435455 ticks', '3600 seconds'):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, guide)
+        hit = track('kit', note(1920, 1, 36, 9))
+        self.rejects(sequence(hit, length_ticks=1920), 'MIDI_LENGTH')
+        length = re.search(r'at tick 1920, set `length_ticks` to (\d+)', guide)
+        self.assertIsNotNone(length)
+        self.assertEqual(int(length[1]), 1921)
+        validate_contract(sequence(hit, length_ticks=int(length[1])))
+
     def test_tempo_is_a_whole_number_of_microseconds(self):
         for bpm, microseconds in ((120, 500_000), (90, 666_667), (140, 428_571), (4, 15_000_000), (1000, 60_000),
-                                  (59.94, 1_001_001), (60_000_000 / 100_000.5, 100_001)):
+                                  (999.9916667361106, 60_000), (59.94, 1_001_001), (60_000_000 / 100_000.5, 100_001)):
             self.assertEqual(tempo_microseconds(bpm), microseconds)
         # What a file holds comes back, and fits into its three bytes.
         self.assertLess(tempo_microseconds(4), 2 ** 24)
@@ -612,6 +629,17 @@ class ContractTests(unittest.TestCase):
             song = sequence(track('lead', note(tick, duration, pitch)))
             found = check_arrangement(arrangement(), song, [patch('drum_kit')])
             self.assertEqual(found['samples'], round(seconds * 48000))
+
+    def test_ring_out_rounds_decimal_half_samples_up(self):
+        # 0.175 s is exactly 7717.5 samples. Both tails start at four seconds.
+        instrument, kit = patch(), patch('drum_kit')
+        instrument['envelope']['release_s'] = kit['drum_kit']['drums'][0]['decay_s'] = .175
+        for sound, event in ((instrument, note(0, 3840)), (kit, note(3840, 1, 36))):
+            with self.subTest(engine=sound['engine']):
+                song = sequence(track('lead', event), length_ticks=event['tick'] + event['duration_ticks'])
+                result = check_arrangement(arrangement(sample_rate=44100), song, [sound])
+                self.assertEqual(result['samples'], 184118)
+        self.assertEqual(sample_count(.17499999999999996, 44100), 7717)
 
     def test_ring_out_counts_stolen_notes_in_full(self):
         instrument = patch(max_voices=1)

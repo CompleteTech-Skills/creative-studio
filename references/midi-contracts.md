@@ -164,22 +164,35 @@ that the grid is valid or that the tempo of the piece fits it.
 ### From and to a MIDI file
 
 This is how a [standard MIDI file](https://www.music.mcgill.ca/~ich/classes/mumt306/StandardMIDIfileformat.html)
-and a sequence correspond:
+and a sequence correspond. Read types 0 and 1. Refuse type 2 because its tracks have independent
+timelines. Refuse any conversion that cannot meet the sequence limits.
 
 | In the file | In the sequence |
 | --- | --- |
-| Division, 1 to 32767 | `ppqn`. Below 48, multiply every tick to reach it. Above 960, or when it counts film frames, version 1 cannot hold the file exactly, so refuse it |
+| Division, 1 to 32767 | `ppqn`. Below 48, multiply the division and all ticks by the smallest integer that brings the division to at least 48. Above 960, or when it counts film frames, version 1 cannot hold the file exactly, so refuse it |
 | Note-on and its note-off | One entry of `notes` |
 | Note-on that never gets a note-off | A note that ends at `length_ticks`. Report it. Without a tick left, leave it out and report that |
 | Note-on while the same note is held | The earlier note ends there. Of two at one tick, keep the later one in the file. Report it |
-| Note-off at the tick of its note-on | `duration_ticks` 1. Some files write drums that way |
+| Note-off at the tick of its note-on | `duration_ticks` 1. Some files write drums that way. Apply the end-of-track rule below |
 | Velocity of a note-off | Not kept |
-| Set tempo, 24 bits | `tempo_events` |
-| First track of a type 1 file | Holds the tempos, time signatures and keys. It becomes a track of the sequence only if it also has notes, controllers or programs |
+| Controllers 0 to 119 and program changes | Keep in `controls` and `programs`, preserving file order within each list at a tick |
+| Channel mode commands (controllers 120 to 127) | Omit and report each command. Do not treat it as a note-off |
+| Set tempo, 24 bits | Convert 60000 to 15000000 microseconds per quarter to `bpm` in `tempo_events`. Refuse values outside that range |
+| First track of a type 1 file | On export, put all tempos, time signatures and keys here. It becomes a track of the sequence only if it also has notes, controllers or programs |
 | Time signature | `time_signatures`. Metronome clicks are not kept. A file whose quarter note does not hold 8 thirty-seconds cannot be held |
 | Key signature | `keys` with `major` or `minor`. The other way, a file only gets the sharps or flats, so `dorian` does not come back |
-| End of track | The latest one gives `length_ticks` |
+| End of track | Use the latest end as the initial `length_ticks`, then allow for same-tick hits below |
 | Pitch bend, pressure, lyrics, markers and system messages | No field. Report what was left out |
+
+On import, collect tempos, time signatures and keys from every track. Report any in later tracks
+of a type 1 file. Sort by tick, then track number, then order within the track. At each tick keep
+only the last tempo, last time signature and last key, reporting discarded entries. Supply the
+defaults above for tempo and meter missing at tick 0.
+
+If a same-tick hit starts at the latest track end, extend the sequence by one tick for all such
+hits and report the extension. For example, if the hit and track both end at tick 1920, set `length_ticks` to 1921.
+Refuse the file if that would exceed 268435455 ticks or 3600 seconds. Use the resulting length
+when closing notes without a note-off. If the length is still zero, refuse the file.
 
 ## `synth-patch-spec`
 
@@ -289,6 +302,7 @@ of the synthesizer.
 - **`ring_out`** counts every selected note in full, even after voice stealing. Take the latest
   of the sequence end, each pitched note's end sample plus its full release, and each drum's
   start sample plus its full decay. Round each tail separately to the nearest sample, halves up.
+  Use decimal durations so that 0.175 s at 44100 Hz gives 7717.5 samples and rounds to 7718.
   Simultaneous notes all count. Keep any resulting silence. For example, a note held to 4 s
   with a 2 s release requires 288000 samples at 48000 Hz even if another note steals its voice
   at 0.5 s.

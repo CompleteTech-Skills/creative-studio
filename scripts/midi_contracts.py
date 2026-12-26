@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from copy import deepcopy
+from fractions import Fraction
 from functools import lru_cache
 import math
 
@@ -207,7 +208,7 @@ def file_references(value):
 
 def tempo_microseconds(bpm):
     """Return the whole microseconds in a quarter note that a tempo stands for; a half rounds up."""
-    return math.floor(MICROSECONDS / bpm + .5)
+    return math.floor(MICROSECONDS / Fraction(str(bpm)) + Fraction(1, 2))
 
 
 class Clock:
@@ -237,7 +238,7 @@ class Clock:
 
 def sample_count(duration_s, sample_rate):
     """Return the whole number of samples nearest to a length; a half rounds up."""
-    return math.floor(duration_s * sample_rate + .5)
+    return math.floor(Fraction(str(duration_s)) * sample_rate + Fraction(1, 2))
 
 
 def bar_starts(sequence):
