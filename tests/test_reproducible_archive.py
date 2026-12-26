@@ -184,24 +184,38 @@ class ReproducibleArchiveTests(unittest.TestCase):
     def test_distinct_source_parents_that_normalize_to_the_same_name_are_refused(self):
         composed = 'caf\u00e9'
         decomposed = unicodedata.normalize('NFD', composed)
-        source = self.tree('source', {f'nested/{composed}/one.txt': b'x', f'nested/{decomposed}/two.txt': b'y'})
+        first = f'nested/{composed}/one.txt'
+        second = f'nested/{decomposed}/two.txt'
+        source = self.tree('source', {first: b'x', second: b'y'})
         if (source / 'nested' / composed).samefile(source / 'nested' / decomposed):
-            self.skipTest('Filesystem aliases canonically equivalent directory names')
+            # APFS can only expose one spelling. Supply both as seen by the scanner.
+            names = archives._Names(max_files=2)
+            names.add(first, source_name=first)
+            self.refuses('ARCHIVE_COLLISION', names.add, unicodedata.normalize('NFC', second),
+                         source_name=second)
+            return
         for suffix in FORMATS:
             with self.subTest(suffix=suffix):
                 self.refuses('ARCHIVE_COLLISION', archives.pack, source, self.root / ('out' + suffix))
 
     def test_hard_linked_source_files_are_refused(self):
-        def link(target, name):
-            try:
-                os.link(target, name)
-            except OSError as exc:
-                self.skipTest(f'Filesystem cannot create hard links: {exc}')
-
         internal = self.tree('internal', {'original.txt': b'x'})
-        link(internal / 'original.txt', internal / 'copy.txt')
         external = self.tree('external', {'ok.txt': b'y'})
-        link(self.write(b'z', 'outside.txt'), external / 'linked.txt')
+        outside = self.write(b'z', 'outside.txt')
+        try:
+            os.link(internal / 'original.txt', internal / 'copy.txt')
+            os.link(outside, external / 'linked.txt')
+        except OSError:
+            # On volumes without hard links, simulate the link count at open time.
+            open_payload = archives.open_payload
+
+            @contextlib.contextmanager
+            def linked_payload(root, relative):
+                with open_payload(root, relative) as (stream, info):
+                    yield stream, mock.Mock(wraps=info, st_nlink=2)
+
+            self.enterContext(mock.patch.object(archives, 'open_payload', linked_payload))
+
         for source in (internal, external):
             for suffix in FORMATS:
                 with self.subTest(source=source.name, suffix=suffix):
