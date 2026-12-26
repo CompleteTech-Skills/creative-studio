@@ -156,6 +156,8 @@ jobs:
           test -x /usr/bin/prlimit
           test -f tools/rig/node_modules/gltf-validator/package.json
           python -m unittest -v test_rig_asset_library_import 2>&1 | tee rig-blender-asset-library.log
+      - name: Import a Blender-exported FBX character back into canonical GLB
+        run: python -m unittest discover -s tests -p test_rig_interop_fbx.py -v 2>&1 | tee rig-blender-fbx.log
       - name: Install isolated schema validator for Blender Python 3.11
         run: |
           python -m pip install --target /tmp/camera-blender-site --python-version 3.11 --only-binary=:all: jsonschema==4.25.1
@@ -178,6 +180,7 @@ jobs:
             rig-blender-silent-png.log
             /tmp/camera-optics-gate/*
             rig-blender-asset-library.log
+            rig-blender-fbx.log
   browser:
     name: Three.js browser playback and vertex comparison
     # Playwright 1.55.0 supports Ubuntu 24.04; ubuntu-latest now selects 26.04.
