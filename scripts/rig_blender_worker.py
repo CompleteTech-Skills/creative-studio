@@ -160,6 +160,9 @@ def main():
         bpy.context.scene.frame_start=0;bpy.context.scene.frame_end=round(job.get('duration',2)*bpy.context.scene.render.fps)
         activate_clip('neutral');bpy.context.scene.frame_set(0)
         bpy.ops.wm.save_as_mainfile(filepath=job['output'],compress=True)
+    elif mode=='decode':
+        bpy.ops.object.select_all(action='SELECT');bpy.ops.object.delete(use_global=False)
+        bpy.ops.import_scene.gltf(filepath=job['input'],merge_vertices=False,import_pack_images=True,bone_heuristic='BLENDER',disable_bone_shape=True)
     elif mode in ('reopen','import','render'):
         bpy.ops.wm.open_mainfile(filepath=job['input'],load_ui=False,use_scripts=False)
         if mode=='import':
@@ -178,7 +181,7 @@ def main():
                     for track in owner.animation_data.nla_tracks:track.mute=False;track.is_solo=False
         export_glb(job['export'])
     report['ok']=report['armatures']>0 and report['armature_modifiers']>0 and report['vertex_groups']>0
-    if mode=='import':report['ok']=report['meshes']>0
+    if mode in ('import','decode'):report['ok']=report['meshes']>0
     Path(job['report']).write_text(json.dumps(report,indent=2))
 
 

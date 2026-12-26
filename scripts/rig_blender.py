@@ -15,13 +15,13 @@ def find_blender(executable=None):
     return str(Path(value).absolute())
 
 
-def _run(job,*,executable=None,timeout=300):
+def _run(job,*,executable=None,timeout=300,prefix=()):
     blender=find_blender(executable)
     with tempfile.TemporaryDirectory(prefix='hatch-blender-') as temporary:
         job_path=Path(temporary)/'job.json';atomic_json(job_path,job)
         command=[blender,'--background','--factory-startup','--disable-autoexec','--python-exit-code','1',
                  '--python',str(Path(__file__).with_name('rig_blender_worker.py')),'--',str(job_path)]
-        try:result=subprocess.run(command,capture_output=True,text=True,timeout=timeout,check=False)
+        try:result=subprocess.run([*prefix,*command],capture_output=True,text=True,timeout=timeout,check=False)
         except subprocess.TimeoutExpired as exc:raise RigError('RIG_BLENDER_TIMEOUT','Blender exceeded the configured deadline.',retryable=True,preserved=job.get('input')) from exc
         require(result.returncode==0 and Path(job['report']).is_file(),'RIG_BLENDER_FAILED','Blender failed before producing its inspected output.',
                 observed=(result.stderr+result.stdout)[-8000:],preserved=job.get('input'))
@@ -79,6 +79,15 @@ def import_blend(path,*,scale=1.,limits=None,executable=None):
         imported.source_files=[path];imported.report.update(import_format='.blend',source_sha256=sha256(path),blender=report,
             warnings=imported.report.get('warnings',[])+['External Blender linked libraries must be made local and textures packed before portable import.'])
         return imported
+
+
+def decode_gltf(path,output,*,executable,timeout,prefix=()):
+    """Re-export a compressed glTF as plain GLB; Blender may split or reorder vertices."""
+    with tempfile.TemporaryDirectory(prefix='hatch-blender-decode-') as temporary:
+        report=_run(dict(mode='decode',input=str(path),export=str(output),report=str(Path(temporary)/'report.json'),samples=[]),
+                    executable=executable,timeout=timeout,prefix=prefix)
+        require(report['ok'] and Path(output).is_file(),'RIG_BLENDER_FAILED','Blender found no mesh in the compressed model.')
+        return report
 
 
 def render_blender_preview(rig,destination,*,clip=None,times=None,pose=None,blend_path=None,

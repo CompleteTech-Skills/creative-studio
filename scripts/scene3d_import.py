@@ -26,7 +26,7 @@ from asset_library_contracts import MAX_FILE_BYTES, portable_path as library_pat
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, decode_json
 from rig_errors import timestamp
-from rig_gltf import MATERIAL_EXTENSIONS, export_geometry, export_gltf, node_matrix, read_gltf, scene_graph
+from rig_gltf import MATERIAL_EXTENSIONS, QUANTIZATION, export_geometry, export_gltf, node_matrix, read_gltf, scene_graph
 from rig_jobs import create_run, save_rig
 from scene3d_contracts import COORDINATES, all_refs, canonical_bytes, portable_path, validate_document
 from scene3d_example import node as make_node
@@ -324,7 +324,7 @@ def import_gltf(source, library: AssetLibrary, *, asset_id, version='1.0.0',
             if len(mesh_uses) > len(set(mesh_uses)):
                 losses.append(dict(feature='source-mesh-instancing',
                     disposition='normalized-native-geometry-materializes-instances; original-indexes-and-source-bytes-retained; scene-components-share-one-asset-version'))
-            for extension in sorted(set(document.json.get('extensionsUsed', []))-MATERIAL_EXTENSIONS):
+            for extension in sorted(set(document.json.get('extensionsUsed', []))-MATERIAL_EXTENSIONS-{QUANTIZATION}):
                 losses.append(dict(feature='optional-extension:'+extension,
                     disposition='retained-in-original-source; not-executed-by-native-geometry-preview'))
             normalized = base/'normalized.glb'

@@ -13,7 +13,7 @@ import numpy as np
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, require, slug, timestamp
 from rig_geometry import analyze_geometry, vertex_normals
-from rig_gltf import GltfDocument, _index, node_matrix, read_gltf, scene_graph
+from rig_gltf import COMPRESSION_CODECS, GltfDocument, _index, node_matrix, read_gltf, scene_graph
 from rig_math import decompose, transform_points
 from rig_models import Geometry, Mesh, SkinWeights, TextureImage, validate_geometry
 from rig_skeleton import validate_skeleton
@@ -302,8 +302,34 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
     return clips
 
 
-def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_targets=None) -> ImportedModel:
-    document = read_gltf(path, limits, source_reader=source_reader)
+def _compressed_model(document, codecs, *, scale, blender, closure_only) -> ImportedModel:
+    """Decode with an authorized tool, keeping the original bytes as the identity."""
+    from rig_gltf_compression import admit_geometry, decode_compressed
+
+    def admit(source):
+        admit_geometry(source, codecs)
+        _images(source)  # Bound textures and resolve every local dependency before a tool reads them.
+
+    admit(document)
+    if closure_only:return ImportedModel(None, document.dependencies)
+    require(document.source_reader is None, 'RIG_SOURCE_READER', 'Compressed glTF must be decoded from a frozen source closure.')
+    imported, decoded = decode_compressed(document, codecs, admit=admit, blender=blender,
+        load=lambda output: _gltf_model(output, scale=scale, limits=document.limits, codecs=frozenset()))
+    imported.source_files = document.dependencies
+    imported.report.update(import_format=document.path.suffix.lower(), source_sha256=document.source_sha256, decoded=decoded)
+    for clip in imported.clips.values():clip['provenance']['input_hashes']['source'] = document.source_sha256
+    return imported
+
+
+def _gltf_model(path, *, scale=1., limits=None, blender=None, source_reader=None, _animation_targets=None,
+                _closure_only=False, codecs=COMPRESSION_CODECS) -> ImportedModel:
+    """``codecs`` is empty for decoder output, which must never start a decoder again."""
+    from rig_gltf_compression import dequantize, required_codecs
+    document = read_gltf(path, limits, source_reader=source_reader, codecs=codecs)
+    codecs = codecs and required_codecs(document)
+    if codecs:
+        return _compressed_model(document, codecs, scale=scale, blender=blender, closure_only=_closure_only)
+    dequantize(document)
     require(np.isfinite(scale) and 0 < scale <= 10000, 'RIG_SCALE', 'Import scale must be finite and positive.')
     parents, world, order = scene_graph(document, import_scale=scale)
     skeleton, ids, normalized = _import_skeleton(document, parents, world, order, scale)
@@ -423,8 +449,12 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
 
 
 def load_character_model(path: str | Path, *, scale=1., limits=None, blender=None,
-                         source_reader=None, _animation_targets=None) -> ImportedModel:
-    """Load a model, optionally exposing the glTF target ID maps to the verifier."""
+                         source_reader=None, _animation_targets=None, _closure_only=False) -> ImportedModel:
+    """Load a model, optionally exposing the glTF target ID maps to the verifier.
+
+    ``_closure_only`` lets the snapshot owner list a compressed model's files
+    without starting its decoder; that result carries no geometry.
+    """
     path = Path(path)
     require(path.is_file() and not path.is_symlink(), 'RIG_SOURCE', 'Choose a regular model file.')
     suffix = path.suffix.lower()
@@ -436,5 +466,5 @@ def load_character_model(path: str | Path, *, scale=1., limits=None, blender=Non
         from rig_blender import import_blend
         return import_blend(path, scale=scale, limits=limits, executable=blender)
     require(suffix in ('.gltf', '.glb'), 'RIG_FORMAT', 'Supported model inputs are GLB, glTF, OBJ and Blender.')
-    return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
-                       _animation_targets=_animation_targets)
+    return _gltf_model(path, scale=scale, limits=limits, blender=blender, source_reader=source_reader,
+                       _animation_targets=_animation_targets, _closure_only=_closure_only)
