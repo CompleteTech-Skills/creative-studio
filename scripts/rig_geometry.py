@@ -23,7 +23,66 @@ def mesh_edges(triangles: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
 
 
-def connected_components(mesh: Mesh) -> list[np.ndarray]:
+def seam_links(mesh: Mesh) -> np.ndarray:
+    """Vertex pairs that rejoin one surface where an exporter split its vertices.
+
+    Hard edges, UV seams and separately triangulated CAD faces repeat vertices,
+    so the index topology of a flat-shaded box is six loose faces. Only an edge
+    that is open in the index topology can be a seam, and only against another
+    open edge between exactly the same two positions. Merely touching parts stay
+    apart: a closed indexed part has no open edge, and where more than two open
+    edges coincide each face continues across the material behind it, which needs
+    consistent outward winding. An edge that stays ambiguous, or that more than
+    64 open edges share, is not linked.
+    """
+    none = np.zeros((0, 2), dtype=np.int64)
+    if not len(mesh.triangles):
+        return none
+    points, place = np.unique(np.asarray(mesh.positions, dtype=np.float64), axis=0, return_inverse=True)
+    place = place.reshape(-1)
+    t = np.asarray(mesh.triangles, dtype=np.int64)
+    directed = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    opposite = np.concatenate([t[:, 2], t[:, 0], t[:, 1]])
+    _, edge, uses = np.unique(np.sort(directed, axis=1), axis=0, return_inverse=True, return_counts=True)
+    keep = (uses[edge.reshape(-1)] == 1) & (place[directed[:, 0]] != place[directed[:, 1]])
+    directed, opposite = directed[keep], opposite[keep]
+    if not len(directed):
+        return none
+    forward = place[directed[:, 0]] < place[directed[:, 1]]
+    # Both columns now run from the lower to the higher position number.
+    ends = np.where(forward[:, None], directed, directed[:, ::-1])
+    _, seam, uses = np.unique(place[ends], axis=0, return_inverse=True, return_counts=True)
+    order = np.argsort(seam.reshape(-1), kind='stable')
+    starts = np.concatenate([[0], np.cumsum(uses)[:-1]])
+    pairs = [np.stack([order[starts[uses == 2]], order[starts[uses == 2]+1]], axis=1)]
+    crowded = (uses > 2) & (uses <= 64)
+    for start, count in zip(starts[crowded], uses[crowded]):
+        group = order[start:start+count]
+        ahead, back = group[forward[group]], group[~forward[group]]
+        if not len(ahead) or not len(back):
+            continue
+        origin = points[place[ends[group[0], 0]]]
+        axis = points[place[ends[group[0], 1]]]-origin
+        axis = axis/np.linalg.norm(axis)
+        side = np.cross(axis, np.eye(3)[np.argmin(np.abs(axis))])
+        side /= np.linalg.norm(side)
+        up = np.cross(axis, side)
+        def angle(rows):
+            offset = points[place[opposite[rows]]]-origin
+            return np.arctan2(offset @ up, offset @ side)
+        # The angle through the material from each forward face to each backward one.
+        # Two faces in one place are the contact of two parts, not a thin sheet.
+        turn = np.mod(angle(ahead)[:, None]-angle(back)[None, :], 2*np.pi)
+        turn[turn < 1e-3] = 2*np.pi
+        for i, j in enumerate(np.argmin(turn, axis=1)):
+            if np.argmin(turn[:, j]) == i:
+                pairs.append(np.array([[ahead[i], back[j]]]))
+    pairs = np.concatenate(pairs)
+    return np.concatenate([np.stack([ends[pairs[:, 0], k], ends[pairs[:, 1], k]], axis=1) for k in (0, 1)])
+
+
+def connected_components(mesh: Mesh, links: np.ndarray | None = None) -> list[np.ndarray]:
+    """Vertex groups joined by triangle edges, and by extra vertex pairs if given."""
     parent = np.arange(len(mesh.positions))
 
     def root(i):
@@ -32,6 +91,8 @@ def connected_components(mesh: Mesh) -> list[np.ndarray]:
         return int(i)
 
     edges, _ = mesh_edges(mesh.triangles)
+    if links is not None:
+        edges = np.concatenate([edges, links])
     for a, b in edges:
         a, b = root(a), root(b)
         if a != b:
