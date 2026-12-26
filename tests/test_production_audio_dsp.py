@@ -432,6 +432,16 @@ class AudioDspTests(unittest.TestCase):
 
     # Command and files
 
+    def test_master_rejects_nul_before_staging_or_publishing_a_shorter_name(self):
+        source = write_wav(self.home / 'source.wav', [100, -100])
+        for name in ('mix\0.wav', 'mix\0folder/out.wav'):
+            with self.subTest(name=name):
+                with (patch.object(dsp.tempfile, 'TemporaryDirectory', side_effect=AssertionError('staged')),
+                      self.assertRaises(RigError) as caught):
+                    dsp.master_wav(source, self.home / name, ceiling_dbfs=-1)
+                self.assertEqual('AUDIO_DESTINATION', caught.exception.report['code'])
+                self.assertEqual([source], list(self.home.iterdir()))
+
     def test_command_reports_levels_and_never_replaces_a_file(self):
         source, output = write_wav(self.home / 'in.wav', tone(440, 3000, 1)), self.home / 'out.wav'
         original, stdout = source.read_bytes(), io.StringIO()
@@ -620,6 +630,21 @@ class ProductionMasteringTests(unittest.TestCase):
                     render(bundle, identifier, output, mastering={'target_lufs': -16})
                 self.assertEqual('AUDIO_LIMIT', caught.exception.report['code'])
                 self.assertFalse(output.exists())
+
+    def test_mastered_scene_checks_silent_shot_at_its_own_rate_before_rendering(self):
+        bundle = load_project(self.project / 'project.json')
+        bundle['project']['render']['fps'] = {'numerator': 1, 'denominator': 1}
+        bundle['project']['limits'].update(max_frames=2801, max_work_bytes=768 * 1024 * 1024)
+        silent, cue = bundle['shots']['second'], bundle['shots']['first']
+        silent['duration_frames'] = 2800  # Stereo at 48 kHz exceeds 512 MiB, unlike the 8 kHz scene.
+        cue['duration_frames'] = 1
+        cue['audio'] = [{**cue['audio'][0], 'duration_frames': 1}]
+        bundle['scenes'][0]['shots'] = [silent, cue]
+        output = self.home / 'scene'
+        with (patch('production_render._lock_output', side_effect=AssertionError('entered render')),
+              self.assertRaisesRegex(ValueError, '512 MiB')):
+            render_scene(bundle, 'scene-one', output, mastering={'ceiling_dbfs': -1})
+        self.assertFalse(output.exists())
 
     def test_mastering_work_counts_against_the_render_budget(self):
         bundle = load_project(self.project / 'project.json')

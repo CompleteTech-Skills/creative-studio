@@ -456,6 +456,8 @@ def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
     settings = mastering_settings(target_lufs, ceiling_dbfs)
     _need(settings is not None, 'AUDIO_SETTINGS', 'Give a loudness target, a peak ceiling or both.')
     destination = Path(destination)
+    _need('\0' not in os.fspath(destination), 'AUDIO_DESTINATION',
+          'The destination path must not contain a null character.')
 
     def output_error():
         return RigError('AUDIO_OUTPUT', 'The mastered file could not be written; nothing was published.',

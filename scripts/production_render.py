@@ -775,6 +775,11 @@ def render_scene(bundle, scene_id, output_dir, *, resume=True, track_layers=True
         raise ValueError("combined scene/shot manifest work estimate exceeds max_work_bytes; split the scene or reduce layers")
     first_track = next((track for shot in scene["shots"] for track in shot.get("audio", [])), None)
     audio_rate = _preflight_mastering(bundle, first_track, count, settings["fps"], mastering, remaining)
+    if audio_rate is not None:
+        # Each shot also writes a plain stereo WAV, including silent shots at 48 kHz.
+        for shot in scene["shots"]:
+            shot_rate = _audio_rate(bundle["root"], next(iter(shot.get("audio", [])), None))
+            _mix_sample_count(shot["duration_frames"], settings["fps"], shot_rate, 2)
     output_dir.mkdir(parents=True, exist_ok=True)
     with _lock_output(safe_path(output_dir, ".scene.lock")):
         has_checkpoint = _check_scene_destination(output_dir, bundle["project"]["id"], scene_id)
