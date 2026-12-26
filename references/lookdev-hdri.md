@@ -60,6 +60,10 @@ luminance otherwise. Every format stores these values exactly.
 
 ## Directions
 
+Both formats sample the equirectangular map at pixel centers. The EXR omits the optional
+`envmap` attribute because OpenEXR’s latitude-longitude convention places samples at
+the poles and repeats the first meridian in the last column.
+
 Rows go from the top (up) to the bottom (down). Azimuth 0 is the image center, 90 degrees
 is to its right, and the left and right edges meet at the back. In Blender, with a default
 `Environment Texture`, center is +X, right is -Y and up is +Z.

@@ -26,8 +26,8 @@ import atomic_publish
 from lookdev_contracts import canonical_bytes, portable_path
 from rig_errors import RigError, require, timestamp
 
-# Raise this whenever a recipe gives different pixels than before.
-VERSION = '1.0.1'
+# Raise this whenever the same recipe and EXR bit depth give different image bytes.
+VERSION = '1.0.2'
 GENERATOR = 'lookdev_hdri_gen'
 # The generator caps width at 2048 to bound rendering time and memory.
 MIN_WIDTH, MAX_WIDTH, WIDTH_STEP = 128, 2048, 16
@@ -387,8 +387,6 @@ def _exr_header(width, height, bits):
                   struct.pack('<8f', .64, .33, .30, .60, .15, .06, .3127, .3290)),
         attribute(b'compression', b'compression', b'\0'),
         attribute(b'dataWindow', b'box2i', window), attribute(b'displayWindow', b'box2i', window),
-        # 0 marks a latitude-longitude map.
-        attribute(b'envmap', b'envmap', b'\0'),
         attribute(b'lineOrder', b'lineOrder', b'\0'),
         attribute(b'pixelAspectRatio', b'float', struct.pack('<f', 1)),
         attribute(b'screenWindowCenter', b'v2f', struct.pack('<2f', 0, 0)),

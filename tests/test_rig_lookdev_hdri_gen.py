@@ -29,14 +29,14 @@ STUDIO, SKY, CHECKER = 'studio_softbox_3point', 'physical_sky_day', 'calibration
 # existing recipes give other files, so VERSION must go up as well.
 DIGESTS = {
     STUDIO: ('2fdcd399f9e5f0b4d9a083bcace6965febbe705b5a6d4d569949625009dfd896',
-        '11c2b7fb56a9b82827491ff08412ab0f6ce325638358243e5e64d6c46099abf8',
-        'f3355ade29d5102d6dfa918ea154627418b0547704efad21b8412fa783268dc3'),
+        '22c11803a96dbf6bac8ed072a3b203a085c0868bfff616bda6096ec4cc0da33c',
+        'bdd4e531ff590a56354cbad6d486ff5c1038f12c27984191b2c11334008aa00e'),
     SKY: ('d614b3c086e68c4947f4ca0d6e2b43b2e83651f447c9c904a44f52036fa949a0',
-        'bf07dec436c3bcf3e1ab156a78403a7d45a31f71d66d87558291b6f7e25b5b5e',
-        '8bd0bd97fee55a3f4c8f2996583b6970e39436225528241b1d3569cd917d30df'),
+        '78131529afa481e73639798864fe1a8d1ef318c9ea8ad1704d2fbb952530a8e3',
+        '93da096aa37790fc2ad9a615421bc37d108066f685b905a0a67546014363a0fc'),
     CHECKER: ('ef117cf45bb5b13650f01d9f06ca31cfbf49027a0c3f467e44c4b1796f946f3c',
-        '76760ff9dc20b9eb925c15f8ea94bc430b33bfaccde9f213a6007c486dc9d52d',
-        '7ff9325277cfd2cf789683f646f93e7c2e9f7b8df3bca04367b58e602d3831d1'),
+        '0f023eede302ea69ae48d2824dc88eeca8717a39974244437c83363f2aa90aba',
+        '5f9b587e3801b0942e3fdb5f99899980d97f9cafdd13f2de45f982286866b32f'),
 }
 
 
@@ -197,13 +197,17 @@ class FileTests(unittest.TestCase):
                 size = struct.unpack_from('<I', data, cursor)[0]
                 found[name.decode()] = (form.decode(), data[cursor + 4:cursor + 4 + size])
                 cursor += 4 + size
+            # These samples straddle the seam below the north pole. ENVMAP_LATLONG
+            # would assign both to the pole and repeat the first meridian.
+            np.testing.assert_array_equal(pixels(data)[0, [0, -1]], [[3] * 3, [16] * 3])
+            self.assertNotIn('envmap', found)
             window = struct.pack('<4i', 0, 0, 127, 63)
             channel = struct.pack('<iIii', kind, 0, 1, 1)
             self.assertEqual(found, {
                 'channels': ('chlist', b'B\0' + channel + b'G\0' + channel + b'R\0' + channel + b'\0'),
                 'chromaticities': ('chromaticities', struct.pack('<8f', .64, .33, .3, .6, .15, .06, .3127, .329)),
                 'compression': ('compression', b'\0'), 'dataWindow': ('box2i', window),
-                'displayWindow': ('box2i', window), 'envmap': ('envmap', b'\0'), 'lineOrder': ('lineOrder', b'\0'),
+                'displayWindow': ('box2i', window), 'lineOrder': ('lineOrder', b'\0'),
                 'pixelAspectRatio': ('float', struct.pack('<f', 1)), 'screenWindowCenter': ('v2f', bytes(8)),
                 'screenWindowWidth': ('float', struct.pack('<f', 1))})
 
@@ -418,7 +422,7 @@ class RecipeTests(unittest.TestCase):
 
     def test_the_complete_recipe_is_recorded(self):
         self.assertEqual(hdri.recipe(SKY, parameters=dict(turbidity=3)), dict(
-            generator='lookdev_hdri_gen', version='1.0.1', preset=SKY, width=1024, height=512, parameters=dict(
+            generator='lookdev_hdri_gen', version='1.0.2', preset=SKY, width=1024, height=512, parameters=dict(
                 sun_elevation_degrees=35, sun_azimuth_degrees=-60, turbidity=3, ground_albedo=.2)))
         self.assertEqual(hdri.recipe(STUDIO, width=128)['parameters'], {})
 
