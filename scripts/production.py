@@ -10,6 +10,7 @@ import sys
 import tempfile
 import hatch
 import production_workflow as workflow
+from production_audio_dsp import add_mastering_arguments, mastering_settings
 
 
 def _root(value):
@@ -170,10 +171,11 @@ def dispatch(args):
     if args.command == 'render':
         from production_contracts import load_project
         from production_render import render_shot, render_scene, validate_render, mux_video
+        mastering = mastering_settings(args.target_lufs, args.ceiling_dbfs)
         bundle = load_project(root / 'project.json')
         if args.max_frames is not None and not args.shot:
             raise ValueError('--max-frames is supported only for an individual shot')
-        kwargs = {'track_layers': not args.no_layers, 'progress': _progress}
+        kwargs = {'track_layers': not args.no_layers, 'progress': _progress, 'mastering': mastering}
         if args.shot:
             manifest = render_shot(bundle, args.shot, args.destination, max_frames=args.max_frames, **kwargs)
         else:
@@ -234,6 +236,7 @@ def build_parser():
     render.add_argument('--max-frames', type=int)
     render.add_argument('--no-layers', action='store_true')
     render.add_argument('--video', action='store_true')
+    add_mastering_arguments(render)
     storyboard = command('storyboard', False)
     storyboard.add_argument('--render-dir', required=True)
     storyboard.add_argument('--destination', required=True)

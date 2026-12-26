@@ -39,7 +39,7 @@ Open the written file to inspect the report. Existing output receipts are preser
 | `review-template` | Target flags, optional repeated `--dimension`, `--render-manifest` | Unreviewed receipt with exact dependency hashes |
 | `review` | `--project`, `--receipt` | Append an explicit review attestation |
 | `reviews` | `--project` and target flags | Current, stale, failed or missing review dimensions |
-| `render` | `--project`, `--scene` or `--shot`, `--destination` | Deterministic frames, layers, audio and preview |
+| `render` | `--project`, `--scene` or `--shot`, `--destination`, optional [`--target-lufs`, `--ceiling-dbfs`](production-rendering.md#loudness-and-peak-limiting) | Deterministic frames, layers, audio and preview |
 | `storyboard` | `--render-dir`, `--destination`, optional `--frames` | Selected-frame contact sheet |
 | `export-editor` | `--render-dir`, `--destination`, optional `--frames` | Layered editor handoff and adapter verification |
 | `archive` | `--project`, new `--destination` ZIP | Complete verified portable project |
