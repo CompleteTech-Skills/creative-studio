@@ -1,10 +1,16 @@
 # Shared private staging and exclusive publication
 
 `atomic_publish` remains standard-library-only. Existing
-`_rename_no_replace(source, destination)` behavior is unchanged: default path
+`_rename_no_replace(source, destination)` retains its exclusive semantics: default path
 calls retain Windows exclusive rename and the existing Linux/macOS platform
 operations. Optional `source_dir_fd` and `destination_dir_fd` must be supplied
 together, identify open directories, and use basenames without traversal.
+
+Publication requires a drive and operating system that support an atomic
+exclusive rename, so a destination is never replaced. If the operation is not
+supported, publication fails with a drive diagnostic; choose a folder on another
+drive. Some network or WSL-mounted drives may lack this support. No fallback
+rename is used, and support is not checked before staging work begins.
 
 New publishers use this additive API:
 
