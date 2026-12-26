@@ -11,10 +11,18 @@ class QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self,*args):pass
 
 
+def inspected_bone(skeleton):
+    """Return the second listed bone, or the only bone of a valid single-bone rig."""
+    bones=skeleton['bones']
+    require(len(bones)>0,'RIG_BROWSER_BONES','Browser verification needs at least one bone.')
+    return bones[1 if len(bones)>1 else 0]['id']
+
+
 def verify_browser(rig,viewer,*,screenshot=None,headless=True):
     from playwright.sync_api import sync_playwright
     from rig_animation import evaluate_animation
     from rig_skinning import evaluate_deformation
+    from rig_skeleton import neutral_pose
     from rig_models import rig_signature
     from rig_errors import read_json
     viewer_config=read_json(Path(viewer)/'review.json')
@@ -26,6 +34,7 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
     reduced=viewer_config.get('reduced_motion_clip',aliases.get('neutral','neutral' if 'neutral' in rig.clips else None))
     require(reduced is None or isinstance(reduced,str) and reduced in rig.clips,
             'RIG_BROWSER_REDUCED','Reduced-motion target is absent from this rig version.')
+    bone=inspected_bone(rig.skeleton)
     server=ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=str(viewer)))
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     try:
@@ -51,10 +60,10 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
                         local=max(local,error);compared+=len(indices[mesh.id])
                     maximum=max(maximum,local);clip_reports.append(dict(clip=name,time=t,max_vertex_error_m=local))
             # Exercise controls through the DOM, not only internal sampling helpers.
-            selected='walk' if 'walk' in rig.clips else list(rig.clips)[-1]
+            selected='walk' if 'walk' in rig.clips and 'walk'!=reduced else next((name for name in rig.clips if name!=reduced),list(rig.clips)[-1])
             page.select_option('#clip',selected);page.click('#play');page.wait_for_timeout(200);page.click('#play')
             advanced=page.evaluate('window.hatchReview.time');require(advanced>0,'RIG_BROWSER_PLAYBACK','Play did not advance animation time.')
-            page.check('#skeleton');page.check('#wireframe');page.check('#weights');page.select_option('#bone',rig.skeleton['bones'][1]['id'])
+            page.check('#skeleton');page.check('#wireframe');page.check('#weights');page.select_option('#bone',bone)
             page.click('#step');step_time=page.evaluate('window.hatchReview.time');require(step_time>advanced,'RIG_BROWSER_STEP','Frame stepping did not advance time.')
             page.uncheck('#weights');page.uncheck('#wireframe');page.uncheck('#skeleton')
             expressions=[name for name,value in rig.manifest['facial']['expressions'].items() if value['morphs'] or value['bones']]
@@ -75,7 +84,30 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
                 solved=page.evaluate('args=>window.hatchReview.solveIK(...args)',[chain['id'],target])
                 require(np.isfinite(solved['residual_m']),'RIG_BROWSER_IK','Interactive IK returned a nonfinite residual.')
                 ik_edit=True;page.select_option('#control-mode','fk');page.click('#reset-pose')
-            page.check('#reduced');require(page.input_value('#clip')==(reduced or ''),'RIG_BROWSER_REDUCED','Reduced motion did not select the declared clip or actual rest pose.')
+            page.select_option('#clip',selected)
+            page.evaluate('value=>window.hatchReview.evaluate(value)',rig.clips[selected]['duration']*.37)
+            page.click('#play')
+            page.check('#reduced')
+            reduced_mode='clip' if reduced is not None else 'rest'
+            require(page.input_value('#clip')==(reduced or ''),
+                    'RIG_BROWSER_REDUCED','Reduced motion did not select the neutral clip or clear the animated clip for rest.')
+            # Read the displayed vertices without selecting a clip or resetting the
+            # scene: doing either here would hide a broken reduced-motion control.
+            reduced_vertices=page.evaluate("""requests=>{const result={};window.hatchReview.scene.traverse(mesh=>{
+                const id=mesh.userData.hatchMeshId||mesh.name;
+                if(mesh.isMesh&&requests[id])result[id]=requests[id].map(index=>{
+                    const point=mesh.position.clone();mesh.getVertexPosition(index,point);
+                    mesh.localToWorld(point);return point.toArray();});});return result;}""",indices)
+            reduced_pose=(evaluate_animation(rig,rig.clips[reduced],0.)['pose']
+                          if reduced_mode=='clip' else neutral_pose(rig.skeleton))
+            reduced_native=evaluate_deformation(rig,reduced_pose);reduced_error=0.
+            for mesh in rig.geometry.meshes:
+                points=np.asarray(reduced_vertices.get(mesh.id,[]),dtype=float)
+                expected=reduced_native[mesh.id]['positions'][indices[mesh.id]]
+                require(points.shape==expected.shape and np.isfinite(points).all(),
+                        'RIG_BROWSER_REDUCED','Reduced-motion vertex samples are missing or invalid.',asset=mesh.id)
+                reduced_error=max(reduced_error,float(np.linalg.norm(expected-points,axis=1).max()))
+            require(reduced_error<=.01,'RIG_BROWSER_REDUCED','Reduced motion did not display the evaluated neutral/rest pose.',observed=reduced_error)
             stopped=page.evaluate('window.hatchReview.time');page.wait_for_timeout(120)
             require(page.evaluate('window.hatchReview.time')==stopped,'RIG_BROWSER_REDUCED','Reduced motion did not stop playback.')
             page.uncheck('#reduced');page.select_option('#clip',selected)
@@ -87,6 +119,7 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
             report=dict(reader='Three.js',version='0.180.0',browser=version,independent=True,ok=maximum<=.01,rig_sha256=rig_signature(rig.manifest),
                         max_vertex_error_m=maximum,tolerance_m=.01,compared_vertices=compared,clips=clip_reports,
                         ui_playback=True,ui_frame_step=True,ui_skeleton=True,ui_weights=True,ui_ik=ik_edit,ui_expressions=expression_edit,ui_reduced_motion=True,
+                        reduced_motion_mode=reduced_mode,reduced_motion_max_vertex_error_m=reduced_error,
                         errors=errors,asset_sha256=sha256(Path(viewer)/'character.glb'))
             if screenshot:report['screenshot_sha256']=sha256(screenshot)
             browser.close();return report
