@@ -1,0 +1,456 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch mesh repair report v1",
+  "description": "Structural validation only; runtime checks sequence, grid, consistency and exact payloads.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "kind": {
+      "const": "mesh-repair-report"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "spec": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/file"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "source": {
+      "$ref": "#/$defs/file"
+    },
+    "output": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/file"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "pattern": "^[^\\x00-\\x1f\\x7f\\ud800-\\udfff]+(?![\\s\\S])"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^[^\\x00-\\x1f\\x7f\\ud800-\\udfff]+(?![\\s\\S])"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "version"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "weld_tolerance_m": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000000.0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "enum": [
+              "fix_non_manifold",
+              "fill_holes",
+              "decimate_preserve_uv",
+              "voxel_remesh",
+              "feature_diag"
+            ]
+          },
+          "status": {
+            "enum": [
+              "completed",
+              "failed",
+              "not-run"
+            ]
+          },
+          "counts": {
+            "type": "object",
+            "propertyNames": {
+              "pattern": "^[a-z][a-z0-9_]{0,63}(?![\\s\\S])"
+            },
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000000000
+            },
+            "maxProperties": 32
+          }
+        },
+        "required": [
+          "type",
+          "status",
+          "counts"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 5
+    },
+    "before": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "vertices": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "edges": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 6000000
+        },
+        "triangles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000000
+        },
+        "open_boundary_edges": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 6000000
+        },
+        "open_boundary_loops": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "non_manifold_edges": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 6000000
+        },
+        "inconsistent_winding_edges": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 6000000
+        },
+        "pinch_vertices": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "degenerate_triangles": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2000000
+        },
+        "duplicate_triangles": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2000000
+        },
+        "self_intersections": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "euler_characteristic": {
+          "type": "integer",
+          "minimum": -6000000,
+          "maximum": 3000000
+        },
+        "signed_volume_m3": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": -1e+27,
+              "maximum": 1e+27
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "vertices",
+        "edges",
+        "triangles",
+        "open_boundary_edges",
+        "open_boundary_loops",
+        "non_manifold_edges",
+        "inconsistent_winding_edges",
+        "pinch_vertices",
+        "degenerate_triangles",
+        "duplicate_triangles",
+        "self_intersections",
+        "euler_characteristic",
+        "signed_volume_m3"
+      ]
+    },
+    "after": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "vertices": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000
+            },
+            "edges": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 6000000
+            },
+            "triangles": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2000000
+            },
+            "open_boundary_edges": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6000000
+            },
+            "open_boundary_loops": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 6000000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "non_manifold_edges": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6000000
+            },
+            "inconsistent_winding_edges": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6000000
+            },
+            "pinch_vertices": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "degenerate_triangles": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000000
+            },
+            "duplicate_triangles": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000000
+            },
+            "self_intersections": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2000000000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "euler_characteristic": {
+              "type": "integer",
+              "minimum": -6000000,
+              "maximum": 3000000
+            },
+            "signed_volume_m3": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": -1e+27,
+                  "maximum": 1e+27
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "vertices",
+            "edges",
+            "triangles",
+            "open_boundary_edges",
+            "open_boundary_loops",
+            "non_manifold_edges",
+            "inconsistent_winding_edges",
+            "pinch_vertices",
+            "degenerate_triangles",
+            "duplicate_triangles",
+            "self_intersections",
+            "euler_characteristic",
+            "signed_volume_m3"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "volume_delta_m3": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": -2e+27,
+          "maximum": 2e+27
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "status": {
+      "enum": [
+        "completed",
+        "failed"
+      ]
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "spec",
+    "source",
+    "output",
+    "tools",
+    "weld_tolerance_m",
+    "operations",
+    "before",
+    "after",
+    "volume_delta_m3",
+    "status"
+  ]
+}
