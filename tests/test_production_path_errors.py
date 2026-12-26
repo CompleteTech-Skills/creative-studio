@@ -59,14 +59,20 @@ class ProductionPathErrorTests(unittest.TestCase):
         except ValueError as error:
             message, shown = str(error), traceback.format_exc()
             chain = []
-            link = error.__cause__ or error.__context__
-            while link is not None:
+            pending = [error]
+            seen = set()
+            while pending:
+                link = pending.pop()
+                if link is None or id(link) in seen:
+                    continue
+                seen.add(id(link))
                 chain.append(link)
-                link = link.__cause__ or link.__context__
+                pending.extend((link.__context__, link.__cause__))
         else:
             self.fail("The operation must fail")
         self.assertFalse([link for link in chain if isinstance(link, (OSError, RuntimeError))])
-        for text in (message, shown, *map(str, chain)):
+        reports = [str(link.report) for link in chain if isinstance(link, RigError)]
+        for text in (shown, *map(str, chain), *reports):
             self.assertNotIn("private-marker", text)
             self.assertNotIn(self.home.name, text)
         for text in expected:
@@ -483,6 +489,23 @@ class ProductionPathErrorTests(unittest.TestCase):
                 message = self.assert_path_free(lambda: operation(location))
                 self.assertEqual(message, label + " cannot be read: " + os.strerror(errno.EACCES))
 
+    def test_explicit_cause_cannot_hide_a_host_context(self):
+        private = self.private/"secret"
+        cause = LookupError("unavailable")
+        cause.__cause__ = cause
+
+        class Location:
+            def __fspath__(self):
+                try:
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(private))
+                except PermissionError as error:
+                    raise wrapper(str(error)) from cause
+
+        for wrapper in (ValueError, RuntimeError):
+            for operation, location in self.entrypoints(Location()):
+                with self.subTest(reader=operation.__name__, wrapper=wrapper):
+                    self.assert_path_free(lambda: operation(location), os.strerror(errno.EACCES))
+
     def test_network_share_names_are_not_shown(self):
         # The last part of a share can be its server, so no part of it may appear.
         share = "\\\\private-marker\\private-marker"
@@ -546,6 +569,20 @@ class ProductionPathErrorTests(unittest.TestCase):
         self.assertNotIn("private-marker", errors.getvalue())
         self.assertNotIn(self.home.name, errors.getvalue())
         return json.loads(errors.getvalue())["error"]
+
+    def test_required_manifest_failures_inside_a_host_handler(self):
+        root = self.copy("project")
+        relative = hatch.read(root/"project.json")["cast"]["path"]
+        cast = root/relative
+        cast.unlink()
+        try:
+            (self.private/"primary").read_bytes()
+        except FileNotFoundError:
+            for reason in (os.strerror(errno.ENOENT), "not a regular file"):
+                with self.subTest(reason=reason):
+                    message = self.assert_path_free(lambda: workflow.generation_status(root), relative, reason)
+                    self.assertEqual(self.cli_error(root), message)
+                cast.mkdir(exist_ok=True)
 
     def test_unreadable_dependency_does_not_blame_project_manifest(self):
         project = self.copy("project")
@@ -615,6 +652,41 @@ class ProductionPathErrorTests(unittest.TestCase):
                             self.assertIn(os.strerror(errno.EACCES), self.cli_error(location))
                 finally:
                     self.private.chmod(0o700)
+
+            def test_unsearchable_component_before_parent_prevents_reconciliation(self):
+                root, _ = self.acquisition()
+                bundle = workflow._bundle(root)
+                handoff = self.copy("handoff")
+                for parent in (root, handoff):
+                    locked = parent/"locked"
+                    locked.mkdir()
+                    self.addCleanup(locked.chmod, 0o700)
+                    locked.chmod(0o600)
+                denied = os.strerror(errno.EACCES)
+                with patch("hatch.reconcile") as reconcile:
+                    with self.subTest(location="handoff"):
+                        self.assert_path_free(lambda: adapter.validate_handoff(handoff/"locked/.."), denied)
+                    for location in (root/"locked/..", root):
+                        if location == root:
+                            (root/"project.json").rename(root/"real.json")
+                            (root/"project.json").symlink_to("locked/../real.json")
+                        for project in (None, bundle):
+                            with self.subTest(location=location.name, supplied=project is not None):
+                                self.assert_path_free(lambda: workflow.generation_status(location, project), denied)
+                        for argument in (location, location/"project.json"):
+                            with self.subTest(argument=argument):
+                                self.assertIn(denied, self.cli_error(argument))
+                    reconcile.assert_not_called()
+
+        def test_bound_pipe_drops_native_report_and_caller_context(self):
+            root, run = self.acquisition()
+            jobs = run/"imagegen-jobs.json"
+            jobs.unlink()
+            os.mkfifo(jobs)
+            try:
+                (self.private/"primary").read_bytes()
+            except FileNotFoundError:
+                self.assert_path_free(lambda: workflow.generation_status(root), "LIBRARY_PAYLOAD")
 
         def test_symlink_rejections_drop_caller_host_context(self):
             root, run = self.acquisition()

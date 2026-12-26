@@ -21,7 +21,7 @@ from PIL import Image
 from asset_contracts import LocationError, check_image, hash_object, strict_keys, text
 import hatch
 from portable_runs import MAX_ARCHIVE_BYTES, verify_archive
-from production_render import open_regular_file, path_free_errors
+from production_render import open_regular_file, path_free_errors, resolve_existing
 
 WORKFLOW_VERSION = 2
 WORKFLOW_FILE = 'production-workflow.json'
@@ -633,7 +633,7 @@ def _generation_bundle(root, project):
 
 @path_free_errors('production generation status cannot be read')
 def generation_status(root, project=None, reconcile=True):
-    root = path_free_errors('project.json cannot be read')(Path(root).resolve)(strict=True)
+    root = path_free_errors('project.json cannot be read')(resolve_existing)(Path(root))
     bundle = _generation_bundle(root, project)
     state = _state(root, bundle)
     runs = _bound_runs(root, state)

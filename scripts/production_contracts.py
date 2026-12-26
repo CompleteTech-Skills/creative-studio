@@ -17,7 +17,7 @@ from pathlib import Path
 from PIL import Image
 
 from asset_contracts import LocationError, MAX_SOURCE_PIXELS, MAX_WORK_BYTES
-from production_render import open_regular_file, path_free_errors
+from production_render import open_regular_file, path_free_errors, resolve_existing
 from rig_errors import open_payload_at, owned_directory_fd
 
 SCHEMA_VERSION = 1
@@ -823,7 +823,7 @@ def load_project(path, verify_hashes=True, *, allow_missing_assets=False, manife
     path = Path(path)
     manifest_label = path.name if manifest_only else None
     if manifest_only:
-        path = path_free_errors(manifest_label + ' cannot be read')(path.resolve)(strict=True)
+        path = path_free_errors(manifest_label + ' cannot be read')(resolve_existing)(path)
     else:
         path = path.resolve()
     if not manifest_only and path.is_dir():
@@ -910,7 +910,7 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
         if relative in expected_hashes and expected_hashes[relative] != expected:
             _fail(label, 'conflicting hashes for one portable path: ' + relative)
         expected_hashes[relative] = expected
-        if open_file is None and not target.is_file():
+        if open_file is None and not (manifest and manifest_label is not None) and not target.is_file():
             if not allow_missing_assets or manifest:
                 _fail(label, 'missing dependency: ' + relative + '; restore or import this exact asset')
             if relative not in inventory:
@@ -949,7 +949,13 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
         return target
 
     def load_reference(record, label):
-        return read_manifest(inspect(record, label, True), record['sha256'] if open_file is not None else None)
+        def read_reference():
+            target = inspect(record, label, True)
+            return read_manifest(target, record['sha256'] if open_file is not None else None)
+
+        if manifest_label is not None:
+            return path_free_errors(record['path'] + ' cannot be read')(read_reference)()
+        return read_reference()
 
     cast = validate_cast(load_reference(project['cast'], 'project.cast'), project['fixture'])
     characters = _unique(cast['characters'], 'cast.characters', True)

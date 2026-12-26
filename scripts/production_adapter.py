@@ -24,7 +24,7 @@ from PIL import Image, ImageChops
 
 from production_render import (MAX_FRAME_PIXELS, MAX_RENDER_FRAMES, NonRegularFileError, _color,
     _output_record_valid, _wave_info, atomic_json, file_hash, fps_fraction,
-    open_regular_file, path_free_errors, safe_path, sample_at_frame, validate_render)
+    open_regular_file, path_free_errors, resolve_existing, safe_path, sample_at_frame, validate_render)
 
 ADAPTER_VERSION = "1.0.0"
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
@@ -373,7 +373,7 @@ def _read_handoff_manifest(destination):
 @path_free_errors("editor handoff cannot be read")
 def validate_handoff(destination):
     """Verify retained source identity, actual animation timing, audio and ORA pixels."""
-    destination = Path(destination).resolve(strict=True)
+    destination = resolve_existing(Path(destination))
     manifest = _read_handoff_manifest(destination)
     if manifest.get("schema_version") != 1 or manifest.get("kind") != "krita-portable-handoff":
         raise ValueError("unsupported editor handoff")

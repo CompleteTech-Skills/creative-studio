@@ -67,10 +67,35 @@ def _host_reason(exc):
     return type(exc).__name__
 
 
-def _validation_with_reason(error, reasons, links, message):
+def _exception_links(error, outer):
+    """Visit both branches once, stopping at the caller's active exception."""
+    pending = [error]
+    seen = set()
+    while pending:
+        link = pending.pop()
+        if link is None or link is outer or id(link) in seen:
+            continue
+        seen.add(id(link))
+        yield link
+        pending.extend((link.__context__, link.__cause__))
+
+
+def _detach_context(error, outer):
+    """Keep explicit parser causes, but never expose a native input report."""
+    seen = set()
+    while error is not None:
+        seen.add(id(error))
+        error.__context__ = None
+        cause = error.__cause__
+        if cause is outer or id(cause) in seen or isinstance(cause, RigError):
+            error.__cause__ = None
+            break
+        error = cause
+
+
+def _validation_with_reason(error, reasons, outer, message):
     """Keep validation details, including parser causes unrelated to host failures."""
-    causes = links[links.index(error) + 1:]
-    wraps_host = any(_host_failure(cause) for cause in causes)
+    wraps_host = any(_host_failure(link) for link in _exception_links(error, outer))
     # An arbitrary wrapper may have copied the host filename into its text.
     # A host failure during later cleanup does not taint the original parser error.
     if wraps_host and not isinstance(error, (RigError, LocationError)):
@@ -84,18 +109,9 @@ def _validation_with_reason(error, reasons, links, message):
     else:
         error.args = (str(error) + ": " + reasons,)
 
-    error.__context__ = None
     if wraps_host:
         error.__cause__ = None
-    else:
-        # Even a safe parser cause can carry the caller's active exception.
-        link = error
-        for cause in causes:
-            if link.__cause__ is not cause:
-                break
-            cause.__context__ = None
-            link = cause
-        link.__cause__ = None
+    _detach_context(error, outer)
     return error
 
 
@@ -117,22 +133,19 @@ def path_free_errors(message):
             try:
                 return function(*args, **kwargs)
             except (ValueError, OSError, RuntimeError) as exc:
-                links, link = [], exc
-                while link is not None and link is not outer and link not in links:
-                    links.append(link)
-                    link = link.__cause__ or link.__context__
+                links = list(_exception_links(exc, outer))
                 reasons = "; then ".join(dict.fromkeys(
                     _host_reason(link) for link in reversed(links) if _host_failure(link)))
-                if not reasons or not isinstance(exc, ValueError) and not _host_failure(exc):
-                    if isinstance(exc, LocationError):
-                        exc.__context__ = None
+                if not reasons:
+                    if isinstance(exc, LocationError) or _host_failure(outer):
+                        _detach_context(exc, outer)
                     raise
                 validation = next((link for link in links
                                    if isinstance(link, ValueError) and not _host_failure(link)), None)
                 if validation is None:
                     replacement = ValueError(message + ": " + reasons)
                 else:
-                    replacement = _validation_with_reason(validation, reasons, links, message)
+                    replacement = _validation_with_reason(validation, reasons, outer, message)
                 if replacement is exc:
                     raise
             try:
@@ -143,6 +156,12 @@ def path_free_errors(message):
                 raise
         return guarded
     return decorate
+
+
+def resolve_existing(path):
+    """Check OS traversal before resolve can collapse an inaccessible child/.."""
+    path.stat()
+    return path.resolve(strict=True)
 
 
 @contextmanager
