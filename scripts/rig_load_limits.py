@@ -243,6 +243,15 @@ class _HeaderReader:
 MAX_ARRAY_DIMENSION = 2_000_000
 
 
+def _reported_header_integer(value: int) -> int | str:
+    """Keep ordinary sizes numeric and bound decimal conversion in JSON errors."""
+    bits = value.bit_length()
+    if bits <= 64:
+        return value
+    sign = 'negative ' if value < 0 else ''
+    return f'{sign}{bits}-bit integer'
+
+
 def _image_label(key: str, name=None) -> str:
     """Name an embedded image by its native key (``image<index>``) and source name."""
     return key[:80] + (' (' + name[:80] + ')' if isinstance(name, str) and name else '')
@@ -307,6 +316,7 @@ def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None
                         'Image refers to missing native data.')
                 image_labels.setdefault(image['data'], _image_label(image['data'], image.get('name')))
             headers = {}
+            header_byte_limit = limits['memory_bytes'] // 4
             for info in infos:
                 if not info.filename.endswith('.npy'):
                     continue
@@ -323,18 +333,17 @@ def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None
                     # Checked first: only a plain byte vector is exempt from the element limit.
                     require(key not in image_labels or len(shape) == 1 and dtype == np.dtype('u1'),
                             'RIG_BINARY', 'Native image must be a byte vector.', asset=label)
-                    count = 1
+                    image_only = key in image_labels and key not in geometry_keys and kind != 'skin'
+                    array_bytes = dtype.itemsize
                     for dimension in shape:
-                        require(type(dimension) is int and dimension >= 0
-                                and (key in image_labels and key not in geometry_keys and kind != 'skin'
-                                     or dimension <= MAX_ARRAY_DIMENSION),
-                                'RIG_BINARY', 'Invalid NumPy array dimension.', asset=label,
-                                expected=MAX_ARRAY_DIMENSION, observed=dimension)
-                        count *= dimension
-                        require(count * dtype.itemsize <= limits['memory_bytes'] // 4,
-                                'RIG_LIMIT_MEMORY', 'NumPy header exceeds the load memory budget.', asset=label,
-                                expected=limits['memory_bytes'] // 4, observed=count * dtype.itemsize)
-                    array_bytes = count * dtype.itemsize
+                        if (type(dimension) is not int or dimension < 0
+                                or (not image_only and dimension > MAX_ARRAY_DIMENSION)):
+                            raise RigError('RIG_BINARY', 'Invalid NumPy array dimension.', asset=label,
+                                           expected=MAX_ARRAY_DIMENSION, observed=_reported_header_integer(dimension))
+                        array_bytes *= dimension
+                        if array_bytes > header_byte_limit:
+                            raise RigError('RIG_LIMIT_MEMORY', 'NumPy header exceeds the load memory budget.', asset=label,
+                                           expected=header_byte_limit, observed=_reported_header_integer(array_bytes))
                     require(stream.tell() + array_bytes == info.file_size, 'RIG_BINARY',
                             'NumPy header and ZIP member byte count disagree.', asset=info.filename)
                     headers[key] = (shape, dtype, stream.tell(), fortran)

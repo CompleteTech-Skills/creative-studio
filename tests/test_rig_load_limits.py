@@ -420,6 +420,42 @@ class NativeLoadLimitTests(unittest.TestCase):
                     self.assertEqual((report['asset'], report['expected'], report['observed']),
                                      ('image0 (wood)', limit, claimed))
 
+    def test_cli_reports_unprintably_large_header_integers_as_json(self):
+        manifest_path = self.root / 'rig.json'
+        manifest = json.loads(manifest_path.read_bytes())
+        geometry = manifest['geometry']['data']
+        path = self.root / geometry['path']
+        # Hexadecimal literals parse even when decimal conversion exceeds 4,300 digits.
+        magnitude = b'0x1' + b'0' * 3600
+        for image, negative in ((False, False), (True, False), (True, True)):
+            with self.subTest(image=image, negative=negative):
+                dimension = b'-' + magnitude if negative else magnitude
+                header = b"{'descr': '|u1', 'fortran_order': False, 'shape': (" + dimension + b",)}"
+                header += b' ' * (-(10 + len(header) + 1) % 64) + b'\n'
+                metadata = {'images': [{'name': 'wood', 'data': 'image0'}]} if image else {}
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('metadata.json', json.dumps(metadata))
+                    archive.writestr('image0.npy', np.lib.format.magic(1, 0) + struct.pack('<H', len(header)) + header)
+                geometry['sha256'] = sha256(path)
+                manifest_path.write_text(json.dumps(manifest))
+
+                result = subprocess.run(
+                    [sys.executable, '-X', 'int_max_str_digits=4300', str(ROOT / 'scripts/rig.py'),
+                     'validate', '--run-dir', str(self.root)], capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertTrue(result.stdout, result.stderr)
+                response = json.loads(result.stdout)
+                self.assertIs(response['ok'], False)
+                report = response['error']
+                if image and not negative:
+                    self.assertEqual(report['code'], 'RIG_LIMIT_MEMORY')
+                    self.assertEqual(report['expected'], manifest['limits']['memory_bytes'] // 4)
+                else:
+                    self.assertEqual(report['code'], 'RIG_BINARY')
+                    self.assertEqual(report['expected'], 2_000_000)
+                self.assertEqual(report['asset'], 'image0 (wood)' if image else 'image0.npy')
+                self.assertEqual(report['observed'], 'negative 14401-bit integer' if negative else '14401-bit integer')
+
     def test_repeated_image_records_probe_shared_bytes_once_but_charge_each(self):
         path = self.bundle({'image0': np.frombuffer(self.padded_png(3_000_000), dtype='u1')},
                            [('image0', str(i)) for i in range(50)])

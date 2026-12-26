@@ -63,8 +63,9 @@ also used by geometry is exempt; skin bundles cannot contain image records. With
 the default 2 GiB the charges admit one incompressible image of about 429 MB when little
 else is loaded; import is stricter, at 256 MiB for the whole source file. Shared image
 bytes are read and probed once, while every record is charged its decoded pixels. An
-error over a budget gives the limit and the observed value when available. The expanded
-bundle byte and working-set checks name the largest member, where `image3.npy` is the
+error over a budget gives the limit and the observed value when available. NumPy
+header integers wider than 64 bits are reported by bit length. The expanded bundle
+byte and working-set checks name the largest member, where `image3.npy` is the
 model's image 3 counted from 0. Image-specific checks name the image and its source
 name. Earlier snapshot, directory and metadata charges name the bundle or stage instead.
 The separate geometry processing estimate counts encoded bytes for each image record;
