@@ -100,8 +100,8 @@ class GafferRigTests(unittest.TestCase):
                 for role in small:
                     with self.subTest(style=style, bounds=bounds, role=role):
                         near, far = frame(small[role])[0], frame(large[role])[0]
-                        distance = np.linalg.norm(near - subject_center(bounds))
-                        self.assertAlmostEqual(np.linalg.norm(far - subject_center(doubled)) / distance, 2, places=6)
+                        np.testing.assert_allclose(far - subject_center(doubled),
+                                                   2*(near - subject_center(bounds)), atol=3e-9)
                         self.assertAlmostEqual(large[role]['intensity']['value'] / small[role]['intensity']['value'], 4, places=6)
                         for a, b in zip(small[role]['area_size_meters'], large[role]['area_size_meters']):
                             self.assertAlmostEqual(b / a, 2, places=9)
@@ -163,10 +163,51 @@ class GafferRigTests(unittest.TestCase):
                         if role.startswith('backdrop'):
                             continue
                         toward = subject_center(bounds) - center
-                        self.assertGreater(np.linalg.norm(toward), 2*radius)
+                        self.assertGreater(np.linalg.norm(toward), radius)
                         self.assertAlmostEqual(float(facing @ toward / np.linalg.norm(toward)), 1, places=9)
-        raised = {item['role']: item['raised_to_clear_floor'] for item in gaffer_rig(PROP, 'butterfly_beauty')['lights']}
-        self.assertEqual(raised, {'key': False, 'fill': True, 'rim': False})
+
+    def test_subject_lights_match_their_style_in_the_camera_frame(self):
+        expected = {
+            'three_point_neutral': {'key': (-45, 35), 'fill': (50, 15), 'rim': (155, 45)},
+            'rembrandt_dramatic': {'key': (-45, 45), 'fill': (45, 10), 'rim': (150, 40)},
+            'butterfly_beauty': {'key': (0, 50), 'fill': (0, -20), 'rim': (180, 55)},
+            'rim_silhouette': {'key': (-145, 25), 'fill': (30, 20), 'rim': (145, 25)},
+            'product_cyclorama': {'key': (-40, 45), 'fill': (50, 20), 'rim': (180, 60)},
+        }
+        self.assertEqual(set(expected), set(STYLES))
+        camera = math.radians(37)
+        center = subject_center(CHARACTER)
+        # This standing box has room for the nominal elevations of all styles.
+        for style, roles in expected.items():
+            lights, _ = documents(gaffer_rig(CHARACTER, style, camera_azimuth_radians=camera))
+            for role, (azimuth, elevation) in roles.items():
+                with self.subTest(style=style, role=role):
+                    x, y, z = frame(lights[role])[0] - center
+                    relative_azimuth = math.degrees(math.atan2(x, z) - camera)
+                    observed_elevation = math.degrees(math.atan2(y, math.hypot(x, z)))
+                    self.assertAlmostEqual(math.remainder(relative_azimuth - azimuth, 360), 0, places=6)
+                    self.assertAlmostEqual(observed_elevation, elevation, places=6)
+
+    def test_butterfly_fill_height_depends_on_floor_clearance(self):
+        cube = ((-1.0, 0.0, -1.0), (1.0, 2.0, 1.0))
+        for bounds, elevation, raised in ((CHARACTER, -20, False), (PROP, -13.502, True),
+                                          (cube, -10.124, True), (FLAT, 10.650, True)):
+            with self.subTest(bounds=bounds):
+                radius = math.dist(*bounds) / 2
+                result = gaffer_rig(bounds, 'butterfly_beauty')
+                lights, _ = documents(result)
+                fill = lights['fill']
+                x, y, z = frame(fill)[0] - subject_center(bounds)
+                self.assertAlmostEqual(math.degrees(math.atan2(y, math.hypot(x, z))), elevation, places=3)
+                self.assertAlmostEqual(math.hypot(x, y, z) / radius, 1.6, places=7)
+                np.testing.assert_allclose(np.array(fill['area_size_meters']) / radius, (1.6, 0.5), rtol=0, atol=1e-9)
+                clearance = (min(corner[1] for corner in corners(fill)) - bounds[0][1]) / radius
+                if raised:
+                    self.assertAlmostEqual(clearance, 0.05, places=7)
+                else:
+                    self.assertGreater(clearance, 0.05)
+                self.assertEqual({item['role']: item['raised_to_clear_floor'] for item in result['lights']},
+                                 {'key': False, 'fill': raised, 'rim': False})
 
     def test_cyclorama_lights_reach_the_backdrop_and_miss_the_subject(self):
         azimuth = 1.1

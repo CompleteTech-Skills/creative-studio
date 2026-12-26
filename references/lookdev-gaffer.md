@@ -1,6 +1,6 @@
 # Studio gaffer rigs
 
-`lookdev_gaffer_presets.py` places and powers studio lights from a subject's world bounding box, so a 0.2 m prop and a 2 m character get the same lighting. It writes ordinary `light3d` and `lighting-rig3d` documents, described in [look-development contracts](lookdev-contracts.md). It renders nothing and creates no scene geometry.
+`lookdev_gaffer_presets.py` places and powers studio lights from a subject's world bounding box. Boxes with the same proportions get the same light angles and center irradiance at different scales. The script writes ordinary `light3d` and `lighting-rig3d` documents without rendering or creating scene geometry. See [look-development contracts](lookdev-contracts.md).
 
 ```bash
 python scripts/lookdev_gaffer_presets.py --min -0.1 0 -0.05 --max 0.1 0.2 0.05 \
@@ -15,7 +15,7 @@ From Python, `gaffer_rig((minimum, maximum), style)` returns the documents as ex
 | --- | --- | --- |
 | `three_point_neutral` | 2:1 | Key 45° to camera left, broad fill, rim behind; all 6500 K |
 | `rembrandt_dramatic` | 8:1 | Small, high 3200 K key 45° to camera left; 5600 K fill and rim |
-| `butterfly_beauty` | 2:1 | Key high above the camera axis, fill below it, hair light behind |
+| `butterfly_beauty` | 2:1 | High frontal key, shallow frontal fill, hair light behind |
 | `rim_silhouette` | 8:1 | Two tall strips behind the subject, the left one being the key; dim frontal fill |
 | `product_cyclorama` | 2:1 | Large key and fill, top light behind, and two lights that face only the backdrop |
 
@@ -25,7 +25,9 @@ The ratios are `2:1`, `4:1` and `8:1`. They compare the key alone with the fill 
 
 Azimuth 0 puts the camera on the subject's +Z side and 90° puts it on the +X side. Every distance and light size is a multiple of the bounding radius, which is half the box diagonal. Doubling the box therefore doubles the distances and sizes, quadruples the power and leaves the irradiance at the center unchanged.
 
-The bottom of the box is taken as the floor. A light that would reach below it is raised until it clears it, and `raised_to_clear_floor` reports this. For a small prop, the butterfly fill then sits almost level with the subject, so check that it stays out of the shot.
+The bottom of the box is taken as the floor. A light with less than 0.05 bounding radii of floor clearance is raised to that clearance. The `raised_to_clear_floor` flag reports the adjustment.
+
+The butterfly fill sits between the camera and subject on the camera azimuth, 20° below the subject's center when there is enough floor clearance. The box's proportions determine how far the fill moves up. It can sit above the center for a flat box.
 
 For the cyclorama style, `backdrop` gives the point and normal where the caller should put the backdrop. The rig contract holds lights only.
 
@@ -39,7 +41,7 @@ Each area light is treated as a Lambertian rectangle whose watts are multiplied 
 
 ## Limits
 
-These are geometric and photometric calculations, tested against the emitted documents by numerical integration. No renderer has confirmed the values. Self-shadowing, bounce light, fog and whether a light is visible in the frame are not evaluated.
+The bounding radius must be between 0.001 m and 1000 m. The tests check the emitted documents by numerical integration. The preset does not evaluate self-shadowing, bounce light, fog or whether a light is visible in the frame.
 
 ```bash
 python -m unittest discover -s tests -p 'test_rig_lookdev_gaffer.py' -v
