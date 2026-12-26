@@ -239,6 +239,39 @@ class SanitizedEvidenceBindings(unittest.TestCase):
                 else:
                     self.assertEqual(entry["sha256"], hashlib.sha256(evidence.read_bytes()).hexdigest())
 
+    def test_historical_physics_index_binds_every_archived_file(self):
+        folder = RESULTS / "physics-backends-20261024"
+        index = folder / "historical-index.json"
+        record = self.load_json(index)
+        archive = folder / "historical-acf0531"
+        self.assertEqual(ROOT_DIR / record["archive_prefix"], archive)
+        self.assertEqual(set(record["files"]), {
+            path.relative_to(archive).as_posix() for path in archive.rglob("*") if path.is_file()
+        })
+        for name, entry in record["files"].items():
+            with self.subTest(path=name):
+                path = archive / name
+                data = path.read_bytes()
+                self.assertEqual(entry["bytes"], len(data))
+                self.assertEqual(entry["sha256"], hashlib.sha256(data).hexdigest())
+                change = self.receipt_files.get(path.relative_to(ROOT_DIR).as_posix())
+                if change:
+                    self.assertEqual(entry["original_evidence"], {
+                        "commit": self.base, "sha256": change["before_sha256"], "bytes": change["before_bytes"],
+                    })
+                    self.assertEqual((entry["sha256"], entry["bytes"]),
+                                     (change["after_sha256"], change["after_bytes"]))
+                else:
+                    self.assertNotIn("original_evidence", entry)
+        self.assertIs(record["original_bytes_unchanged"], False)
+        self.assertEqual(record["sanitization_receipt"], SANITIZATION.relative_to(ROOT_DIR).as_posix())
+        for path in (index, folder / "README.md"):
+            with self.subTest(path=path.name):
+                entry = self.receipt_files[path.relative_to(ROOT_DIR).as_posix()]
+                data = path.read_bytes()
+                self.assertEqual((entry["after_sha256"], entry["after_bytes"]),
+                                 (hashlib.sha256(data).hexdigest(), len(data)))
+
     def test_pybullet_acceptance_binds_adjacent_manifest(self):
         physics = RESULTS / "physics-backends-20261024"
         for folder in (physics, physics / "historical-acf0531"):

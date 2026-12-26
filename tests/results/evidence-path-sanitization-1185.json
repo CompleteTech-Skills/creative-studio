@@ -102,6 +102,13 @@
       "after_bytes": 6221
     },
     {
+      "path": "tests/results/physics-backends-20261024/README.md",
+      "before_sha256": "41121f38f2502b21fab9bb01a0b1aff46c3fe1adacf001d3cbdb7d4514926ba8",
+      "after_sha256": "79391e77020416f85e1c94d8dcfeaed588453349cfa031ad4606f10c859e5f06",
+      "before_bytes": 977,
+      "after_bytes": 1205
+    },
+    {
       "path": "tests/results/physics-backends-20261024/blender-probe.log",
       "before_sha256": "65a2b69a4877d245cfc813056056d09d2b12c5b45ec33d905541fa2a90e5e95c",
       "after_sha256": "79e284fb25392d9adab460747d47b410be90edc9b8163186f688e370972167cc",
@@ -163,6 +170,13 @@
       "after_sha256": "09de30464ac17836fbfef8f80b1ce825b2107d88e5bb908e595efaee1b3e27ff",
       "before_bytes": 10507,
       "after_bytes": 10985
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-index.json",
+      "before_sha256": "034b7e3fe1c6f022cd939a951c41f03f016471a9a3acd89c45240c7c41dd75f9",
+      "after_sha256": "5180af5291693ee8d1ce5ffe197c5fb4550876eb28f33911555eda3f6a0eb2dd",
+      "before_bytes": 13102,
+      "after_bytes": 14846
     },
     {
       "path": "tests/results/physics-backends-20261024/pybullet-demo/acceptance.json",
@@ -510,9 +524,9 @@
     {
       "path": "tests/test_evidence_paths.py",
       "before_sha256": "cced63cb044ff8892e19613e181758301484c7fac6d2df0a02aa821074a9522a",
-      "after_sha256": "a08188d60cd28508ae9e55e3b96c7a26bb7307724d8e00a0615b0080861e6950",
+      "after_sha256": "f9b3055b9ffa27ae2d11d724c0def0907f0730a5f1436496b7ef2558004ff0b6",
       "before_bytes": 3925,
-      "after_bytes": 14003
+      "after_bytes": 15924
     },
     {
       "path": "tests/test_model3d_mesh_asset.py",

@@ -4,7 +4,8 @@
   "original_prefix": "tests/results/physics-backends-20261024/",
   "archive_prefix": "tests/results/physics-backends-20261024/historical-acf0531/",
   "scope": "Original successful pre-review execution evidence. Superseded by stricter evidence validation and descendant cleanup fixes; no current-head PASS claim.",
-  "original_bytes_unchanged": true,
+  "original_bytes_unchanged": false,
+  "sanitization_receipt": "tests/results/evidence-path-sanitization-1185.json",
   "files": {
     "authored-whitespace.log": {
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -159,8 +160,13 @@
       "bytes": 693
     },
     "blender-probe.log": {
-      "sha256": "81a92af8d397a98972651e8adc5bb79cba4972a6dce551f29092a6e0d4177aac",
-      "bytes": 9005
+      "sha256": "0607e68f653def5d3ab01cf4685017341054b73dbee5a0165b04fd0f48aa29b0",
+      "bytes": 9005,
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "81a92af8d397a98972651e8adc5bb79cba4972a6dce551f29092a6e0d4177aac",
+        "bytes": 9005
+      }
     },
     "existing-isolation.log": {
       "sha256": "14e03e681cf3c13a84c88f063d8e480eb652161e8712bf978ac61db2a62753d5",
@@ -195,8 +201,13 @@
       "bytes": 924
     },
     "pybullet-demo/acceptance.json": {
-      "sha256": "9bdc15fcb18abb660f9be9d32746efa019e38cd1104bb66a0e84225c4071d42e",
-      "bytes": 2219
+      "sha256": "a709dced563624365829c70aef52538f82e7d2545b9ee8db00905a6505b2b4fc",
+      "bytes": 2452,
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "9bdc15fcb18abb660f9be9d32746efa019e38cd1104bb66a0e84225c4071d42e",
+        "bytes": 2219
+      }
     },
     "pybullet-demo/animation/export.json": {
       "sha256": "304d49aeda251d549c8d5258a144a4513057ba23df7bbc404a16e6a0d80d739e",
@@ -207,8 +218,13 @@
       "bytes": 9551
     },
     "pybullet-demo/cache/cache.json": {
-      "sha256": "4b0e89e34f8e5cbd4f718c06a17f71f4d49fd399b8423da89aa82683d7dd82e7",
-      "bytes": 3332
+      "sha256": "19df90cf2ae7926b59efa39770f9678f1b7a427058d797c6e351f12074092833",
+      "bytes": 3332,
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "4b0e89e34f8e5cbd4f718c06a17f71f4d49fd399b8423da89aa82683d7dd82e7",
+        "bytes": 3332
+      }
     },
     "pybullet-demo/cache/contacts.json": {
       "sha256": "05614262af9945e08a31c42b65fb79c52e45ae885bab42a4fa03bde20e27df5e",
@@ -239,8 +255,13 @@
       "bytes": 1962
     },
     "pybullet-demo/cache/simulation-report.json": {
-      "sha256": "79b86a561b4d32823c5daae2cae4b269fe332e5cff82fcd711513b45dcb68715",
-      "bytes": 966
+      "sha256": "c9335bdad3b6e0bcd9399b62ea48cac778b4fd464d4b3517b5662f1c83436ec0",
+      "bytes": 966,
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "79b86a561b4d32823c5daae2cae4b269fe332e5cff82fcd711513b45dcb68715",
+        "bytes": 966
+      }
     },
     "pybullet-demo/cache/simulation-stderr.log": {
       "sha256": "e35d107f1d6e99beca8bd3bf477a668f080e6dd52b8b519c32ac035fcd84d2d3",
@@ -255,16 +276,26 @@
       "bytes": 9149
     },
     "pybullet-demo/cache/verification.json": {
-      "sha256": "e8b1518241bf1e8706febfde023d5b81ec665775a0f85be3e0e561a63bc43561",
-      "bytes": 1871
+      "sha256": "fd45b9b138bdc217f022596b3c5c2555c201cfc991fb2128aecf75b671ccc9ef",
+      "bytes": 1871,
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "e8b1518241bf1e8706febfde023d5b81ec665775a0f85be3e0e561a63bc43561",
+        "bytes": 1871
+      }
     },
     "pybullet-demo/cache/worker-job.json": {
       "sha256": "56047837a96180816cf184ecbece0d474e80a6c57f2b8d4dbf7d28103d71fd44",
       "bytes": 3841
     },
     "pybullet-demo/cache/worker-report.json": {
-      "sha256": "79b86a561b4d32823c5daae2cae4b269fe332e5cff82fcd711513b45dcb68715",
-      "bytes": 966
+      "sha256": "c9335bdad3b6e0bcd9399b62ea48cac778b4fd464d4b3517b5662f1c83436ec0",
+      "bytes": 966,
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "79b86a561b4d32823c5daae2cae4b269fe332e5cff82fcd711513b45dcb68715",
+        "bytes": 966
+      }
     },
     "pybullet-demo/cache/worker.py": {
       "sha256": "49a363b905a9556e84be961309e9186d0f0e9c8168dfa12cf03cea1b4ad6420f",
@@ -307,8 +338,13 @@
       "bytes": 296
     },
     "pybullet-probe.log": {
-      "sha256": "845798b83d7985008f73c39db78b0eb42a6977e9f63c166e388523afd06dbb36",
-      "bytes": 5853
+      "sha256": "d322ab57322b7135e1b4d5f17b820e23f30ed9308a464a3020d4a07ddfb64e20",
+      "bytes": 5853,
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "845798b83d7985008f73c39db78b0eb42a6977e9f63c166e388523afd06dbb36",
+        "bytes": 5853
+      }
     },
     "scene-contracts.log": {
       "sha256": "38f5dd567f7baf6e997f1e5bbce6e838608d9ddbfc5bd82b2e8b6e826a9ba12c",
@@ -335,8 +371,13 @@
       "bytes": 0
     },
     "validation.json": {
-      "sha256": "ef45158aaa5f0cf153f4499d45cd0e0582f01bc0309182ae82f9aa2eb4536195",
-      "bytes": 10507
+      "sha256": "09de30464ac17836fbfef8f80b1ce825b2107d88e5bb908e595efaee1b3e27ff",
+      "bytes": 10985,
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "ef45158aaa5f0cf153f4499d45cd0e0582f01bc0309182ae82f9aa2eb4536195",
+        "bytes": 10507
+      }
     }
   }
 }
