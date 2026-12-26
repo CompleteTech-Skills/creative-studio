@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Pack a folder into a byte-reproducible ZIP or TAR.GZ, and extract one safely.
 
-An archive depends only on relative names, file bytes, the owner's execute
-permission and SOURCE_DATE_EPOCH, never on where or when it was packed. Standard
-library only.
+With the same zlib build, relative names, file bytes, the owner's execute
+permission and SOURCE_DATE_EPOCH determine the archive bytes. Different zlib
+builds can produce different compressed bytes. Compare inventory_sha256 to
+check names, contents and execute permissions across builds. Standard library only.
 """
 from __future__ import annotations
 
@@ -112,6 +113,12 @@ def _new_destination(path):
     return path
 
 
+def _is_link(info):
+    # Windows junctions are directory links reported as mount-point reparse tags.
+    return (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_reparse_tag', 0)
+            == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', None))
+
+
 def _scan(root, max_files):
     """Return sorted (archive name, name on disk) pairs and the number of empty folders."""
     names, found, empty, pending = _Names(max_files), [], 0, ['']
@@ -122,9 +129,7 @@ def _scan(root, max_files):
             for entry in entries:
                 relative = folder + entry.name
                 info = entry.stat(follow_symlinks=False)
-                # A Windows junction is a folder link that is not reported as a symlink.
-                require(not stat.S_ISLNK(info.st_mode) and getattr(info, 'st_reparse_tag', 0)
-                        != getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', None),
+                require(not _is_link(info),
                         'ARCHIVE_LINK', 'Links cannot be archived.', asset=relative, stage=STAGE)
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(relative + '/')
@@ -193,7 +198,7 @@ def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, ma
     kind, epoch = _format(destination), _epoch(source_date_epoch)
     if kind == 'zip':
         epoch = max(epoch, ZIP_EPOCH) // 2 * 2
-    require(source.is_dir() and not source.is_symlink(), 'ARCHIVE_SOURCE', 'Choose an existing folder, not a link.',
+    require(source.is_dir() and not _is_link(source.lstat()), 'ARCHIVE_SOURCE', 'Choose an existing folder, not a link.',
             asset=source.name, stage=STAGE)
     root = source.resolve()
     require(not destination.is_relative_to(root), 'ARCHIVE_DESTINATION', 'Write the archive outside its source folder.',
@@ -231,15 +236,20 @@ def _check_zip_directory(stream, max_files):
     """Count the directory entries before zipfile builds an object for each one."""
     def valid(condition):
         require(condition, 'ARCHIVE_INVALID', 'Malformed or unsupported ZIP directory.', stage=STAGE)
+    locator_size, end_size, max_comment = 20, 22, 65535
+    tail_size = locator_size + end_size + max_comment
     length = stream.seek(0, os.SEEK_END)
-    start = stream.seek(max(0, length - 65557))
-    tail = stream.read(65557)
+    start = stream.seek(max(0, length - tail_size))
+    tail = stream.read(tail_size)
     end = tail.rfind(b'PK\x05\x06')
     # A ZIP64 locator would send zipfile to another directory than the one checked here.
-    valid(end >= 0 and tail[max(0, end - 20):end][:4] != b'PK\x06\x07')
+    valid(end >= 0 and (end < locator_size or not tail.startswith(b'PK\x06\x07', end - locator_size)))
     disk, directory_disk, disk_count, count, size, offset, comment = struct.unpack_from('<4H2LH', tail, end + 4)
-    valid(disk == directory_disk == 0 and disk_count == count and end + 22 + comment == len(tail)
+    valid(disk == directory_disk == 0 and disk_count == count and end + end_size + comment == len(tail)
           and offset + size == start + end)
+    directory_limit = 8192 * max_files
+    require(size <= directory_limit, 'ARCHIVE_LIMIT', 'ZIP directory exceeds its byte limit.',
+            stage=STAGE, expected=directory_limit)
     actual = 0
     while size:
         stream.seek(offset)
@@ -256,6 +266,8 @@ def _zip_members(stream, max_files, _):
     _check_zip_directory(stream, max_files)
     with zipfile.ZipFile(stream) as archive:
         members = archive.infolist()
+        require(not members or min(info.header_offset for info in members) == 0, 'ARCHIVE_INVALID',
+                'Data precedes the ZIP.', stage=STAGE)
         require(len({info.header_offset for info in members}) == len(members), 'ARCHIVE_INVALID',
                 'ZIP members share their data.', stage=STAGE)
         for info in members:
@@ -263,9 +275,12 @@ def _zip_members(stream, max_files, _):
             require(stat.S_IFMT(mode) in (0, stat.S_IFREG) and not info.flag_bits & 1
                     and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
                     'ARCHIVE_TYPE', 'Only plain regular files can be extracted.', asset=info.orig_filename, stage=STAGE)
+            # Give zipfile one byte of room to detect output beyond the declared size.
+            size = info.file_size
+            info.file_size = size + 1
             # zipfile rewrites separators and cuts names at NUL; judge the stored name.
             with archive.open(info) as source:
-                yield info.orig_filename, bool(mode & stat.S_IXUSR), info.file_size, source
+                yield info.orig_filename, bool(mode & stat.S_IXUSR), size, source
 
 
 class _TarStream:
@@ -273,6 +288,7 @@ class _TarStream:
 
     def __init__(self, stream, limit):
         self.stream, self.limit = stream, limit
+        self.last_block = b''
 
     def tell(self):
         return self.stream.tell()
@@ -282,6 +298,7 @@ class _TarStream:
         require(0 <= size <= CHUNK, 'ARCHIVE_INVALID', 'Unsupported TAR header size.', stage=STAGE)
         block = self.stream.read(size)
         require(self.tell() <= self.limit, 'ARCHIVE_LIMIT', 'Archive expands beyond its limit.', stage=STAGE)
+        self.last_block = block
         return block
 
     def seek(self, position):
@@ -300,6 +317,9 @@ def _tar_members(stream, max_files, max_bytes):
                         'ARCHIVE_TYPE', 'Only plain regular files can be extracted.', asset=info.name, stage=STAGE)
                 with archive.extractfile(info) as source:
                     yield info.name, bool(info.mode & stat.S_IXUSR), info.size, source
+            # tarfile stops on a damaged later header as if it reached the end.
+            require(bounded.last_block == bytes(tarfile.BLOCKSIZE), 'ARCHIVE_INVALID',
+                    'TAR is missing a full zero end block.', stage=STAGE)
         # Reaching the end checks the gzip CRC and finds data hidden behind the end marker.
         while block := bounded.read(CHUNK):
             require(not block.strip(b'\0'), 'ARCHIVE_INVALID', 'Data follows the end of the TAR.', stage=STAGE)
@@ -324,6 +344,7 @@ def _unpack(members, stream, max_files, max_bytes, target):
         try:
             while block := source.read(CHUNK):
                 written += len(block)
+                require(written <= size, 'ARCHIVE_INVALID', 'Member is longer than declared.', asset=name, stage=STAGE)
                 digest.update(block)
                 if output is not None:
                     output.write(block)

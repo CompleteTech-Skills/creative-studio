@@ -56,7 +56,7 @@ Cleanup's compact repair archive can also be restored, but requires rebuilding r
 
 ## Reproducible archives of any folder
 
-`scripts/reproducible_archive.py` packs a folder of finished files into a ZIP or TAR.GZ whose SHA-256 is the same on every run. It needs only the standard library. The archives above, which bind review evidence, keep their own formats.
+`scripts/reproducible_archive.py` packs a folder of finished files into a ZIP or TAR.GZ. With the same inputs and zlib build, each format gives the same SHA-256 on repeated runs. It needs only the standard library. The archives above, which bind review evidence, keep their own formats.
 
 ```powershell
 python scripts/reproducible_archive.py pack work/deliverables work/deliverables.zip
@@ -64,8 +64,8 @@ python scripts/reproducible_archive.py pack work/deliverables work/deliverables.
 python scripts/reproducible_archive.py extract work/deliverables.zip work/elsewhere/deliverables --sha256 SHA256_FROM_PACK
 ```
 
-The bytes depend only on relative names, file contents, the owner's execute permission and `SOURCE_DATE_EPOCH`. Names are sorted and stored in NFC form. Files get mode 0644, or 0755 if their owner can execute them. User, group and host details are left out. Member times are `SOURCE_DATE_EPOCH` when it is set, otherwise 1980-01-01 in a ZIP and 1970-01-01 in a TAR. ZIP times are never earlier than 1980 and are rounded down to an even second. The gzip header time is always 0.
+Names are sorted and stored in NFC form. File contents are stored byte for byte, including metadata such as Blender PNG render stamps. If those stamps change between renders, the archive hash and inventory hash also change. Files get mode 0644, or 0755 if their owner can execute them. User, group and host details are left out of archive headers. Member times are `SOURCE_DATE_EPOCH` when it is set, otherwise 1980-01-01 in a ZIP and 1970-01-01 in a TAR. ZIP times are never earlier than 1980 and are rounded down to an even second. The gzip header time is always 0.
 
-- **Another machine:** the compressed bytes also depend on the zlib build that Python uses, which `pack` reports as `zlib`. `inventory_sha256` covers the names, contents and execute permissions instead, so it is the same for both formats and any zlib build. Windows has no execute permission, so files packed there are never marked executable.
+- **Another machine.** `pack` reports the zlib build version as `zlib`. Compare `inventory_sha256` across formats and zlib builds. It covers the names, contents and execute permissions. Windows has no execute permission, so files packed there are never marked executable.
 - **What is refused:** links, Windows junctions and special files, names that are not portable or that collide when case is ignored, more than 10,000 files or 1 GiB, and a destination that already exists. Empty folders are not stored; `pack` reports how many it left out.
-- **Extraction:** the same rules apply to every member, and archives from other tools must follow them too. Folder entries, encrypted, sparse and ZIP64 members, and data before or after the archive are also refused. The new folder appears only after every size and checksum has been verified. An archive proves which bytes were packed, not that they were reviewed.
+- **Extraction.** The same rules apply to archives from other tools. Extraction refuses folder entries, encrypted or sparse members, ZIP64 directory locators and data before the archive. A ZIP must end with its directory's end record and any declared comment. Unused bytes between ZIP members or between the last member and the directory are ignored. ZIP directory metadata has a limit of 8 KiB per allowed file. A TAR must end with a full zero block followed only by optional zero padding. The new folder appears only after each member's size and checksum checks pass. Review status is recorded separately.

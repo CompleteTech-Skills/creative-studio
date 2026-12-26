@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 import warnings
 import zipfile
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import reproducible_archive as archives
@@ -89,8 +90,8 @@ class ReproducibleArchiveTests(unittest.TestCase):
         self.assertEqual(sorted(self.root.rglob('*')), before)
         return caught.exception.report
 
-    def refuses_archive(self, code, payload, **options):
-        return self.refuses(code, archives.extract, self.write(payload), self.root / 'out', **options)
+    def refuses_archive(self, code, payload, *, destination='out', **options):
+        return self.refuses(code, archives.extract, self.write(payload), self.root / destination, **options)
 
     # Packing
 
@@ -182,13 +183,14 @@ class ReproducibleArchiveTests(unittest.TestCase):
     def test_links_are_refused(self):
         outside = self.tree('outside', {'secret.txt': b'secret'})
         cases = {'folder': outside}
-        if os.name != 'nt':
+        if os.name == 'nt':
+            import _winapi
+        else:
             cases.update(file=outside / 'secret.txt', dangling=self.root / 'missing')
         for label, target in cases.items():
             source = self.tree('with-' + label, {'sub/ok.txt': b'ok'})
             link = source / 'sub' / 'link'
             if os.name == 'nt':
-                import _winapi
                 _winapi.CreateJunction(str(target), str(link))  # Needs no privilege, unlike a symlink.
             else:
                 link.symlink_to(target)
@@ -198,9 +200,14 @@ class ReproducibleArchiveTests(unittest.TestCase):
                     self.assertEqual(report['asset'], 'sub/link')
             if os.name == 'nt':
                 os.rmdir(link)
+        root_link = self.root / 'root-link'
+        if os.name == 'nt':
+            _winapi.CreateJunction(str(outside), str(root_link))
+            self.addCleanup(os.rmdir, root_link)
+        else:
+            root_link.symlink_to(outside, target_is_directory=True)
+        self.refuses('ARCHIVE_SOURCE', archives.pack, root_link, self.root / 'o.zip')
         if os.name != 'nt':
-            (self.root / 'root-link').symlink_to(outside)
-            self.refuses('ARCHIVE_SOURCE', archives.pack, self.root / 'root-link', self.root / 'o.zip')
             os.mkfifo(outside / 'pipe')
             self.refuses('ARCHIVE_TYPE', archives.pack, outside, self.root / 'o.zip')
 
@@ -386,10 +393,43 @@ class ReproducibleArchiveTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.refuses_archive('ARCHIVE_INVALID', payload)
 
+    def test_zip64_locator_is_checked_before_zipfile_with_a_maximum_comment(self):
+        for has_locator in (False, True):
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, 'w') as archive:
+                info = zipfile.ZipInfo('a.txt')
+                if has_locator:
+                    # This locator ends the directory entry, immediately before the end record.
+                    info.comment = struct.pack('<4sLQL', b'PK\x06\x07', 0, 0, 1)
+                archive.writestr(info, b'one')
+                archive.comment = b'x' * 65535
+            if has_locator:
+                with mock.patch('zipfile.ZipFile', side_effect=AssertionError('opened ZIP with a ZIP64 locator')):
+                    self.refuses_archive('ARCHIVE_INVALID', stream.getvalue())
+            else:
+                result = archives.extract(self.write(stream.getvalue()), self.root / 'with-comment')
+                self.assertEqual(result['files'][0]['path'], 'a.txt')
+
+    def test_zip_prefix_is_refused_even_when_offsets_include_it(self):
+        stream = io.BytesIO(b'MZ')
+        stream.seek(0, os.SEEK_END)
+        with zipfile.ZipFile(stream, 'w') as archive:
+            archive.writestr('a.txt', b'one')
+        self.refuses_archive('ARCHIVE_INVALID', stream.getvalue())
+
     def test_the_directory_is_counted_before_zipfile_reads_it(self):
         payload = zip_bytes([(f'{index}.txt', b'') for index in range(6)])
         with mock.patch('zipfile.ZipFile', side_effect=AssertionError('parsed an unchecked directory')):
             self.refuses_archive('ARCHIVE_LIMIT', payload, max_files=5)
+
+    def test_zip_directory_size_is_bounded_before_zipfile_reads_it(self):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w') as archive:
+            info = zipfile.ZipInfo('a.txt')
+            info.comment = b'x' * 8192
+            archive.writestr(info, b'one')
+        with mock.patch('zipfile.ZipFile', side_effect=AssertionError('parsed an oversized directory')):
+            self.refuses_archive('ARCHIVE_LIMIT', stream.getvalue(), max_files=1)
 
     def test_damaged_members_are_refused(self):
         stored = bytearray(zip_bytes([('a.txt', b'payload')]))
@@ -402,6 +442,33 @@ class ReproducibleArchiveTests(unittest.TestCase):
         self.refuses_archive('ARCHIVE_INVALID', packed[:-8] + bytes(4) + packed[-4:])
         self.refuses_archive('ARCHIVE_INVALID', packed[:len(packed) // 2])
         self.refuses_archive('ARCHIVE_INVALID', gzip.compress(b'not a tar' * 200))
+
+    def test_zip_members_larger_than_declared_are_refused(self):
+        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            for declared in (0, 10, archives.CHUNK):
+                with self.subTest(method=method, declared=declared):
+                    prefix = b'x' * declared
+                    payload = bytearray(zip_bytes([('a.txt', prefix + b'more')], compression=method))
+                    crc = zlib.crc32(prefix)
+                    # The size and CRC match only a prefix of the member's decoded bytes.
+                    struct.pack_into('<L', payload, 14, crc)
+                    struct.pack_into('<L', payload, 22, declared)
+                    directory = payload.index(b'PK\x01\x02')
+                    struct.pack_into('<L', payload, directory + 16, crc)
+                    struct.pack_into('<L', payload, directory + 24, declared)
+                    self.refuses_archive('ARCHIVE_INVALID', bytes(payload), destination=f'out-{method}-{declared}')
+
+    def test_tar_requires_a_full_zero_end_block_after_the_last_member(self):
+        first = gzip.decompress(tar_bytes([('ok.txt', b'ok')]))[:1024]
+        for size in (0, 4096):
+            with self.subTest(damaged_member_size=size):
+                following = bytearray(gzip.decompress(tar_bytes([('later.txt', bytes(size))])))
+                following[148:156] = b'000000\0 '
+                self.refuses_archive('ARCHIVE_INVALID', gzip.compress(first + following), destination=f'out-{size}')
+        for label, tail in (('junk header', b'x' * 512 + bytes(1024)),
+                            ('short end block', bytes(511)), ('missing end block', b'')):
+            with self.subTest(label=label):
+                self.refuses_archive('ARCHIVE_INVALID', gzip.compress(first + tail), destination=f'out-{label}')
 
     def test_hostile_tar_headers_are_refused(self):
         self.refuses_archive('ARCHIVE_INVALID', tar_bytes([('a', b'x')], tail=bytes(1024) + b'hidden'))
@@ -444,6 +511,14 @@ class ReproducibleArchiveTests(unittest.TestCase):
         self.write(b'a file', 'file')
         code, output, errors = self.run_cli('pack', source, self.root / 'file/o.zip')
         self.assertEqual((code, output, json.loads(errors)['ok']), (2, '', False))
+
+    def test_help_names_the_zlib_dependency_and_inventory_digest(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as caught:
+            archives.main(['--help'])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertIn('zlib', output.getvalue())
+        self.assertIn('inventory_sha256', output.getvalue())
 
 
 if __name__ == '__main__':
