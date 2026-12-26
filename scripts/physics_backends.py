@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from fractions import Fraction
-from physics_timing import clock as timing_clock, interpolate as interpolate_state, rational
+from physics_timing import bracket as timing_bracket, clock as timing_clock, interpolate as interpolate_state, rational
 import hashlib
 import json
 import math
@@ -589,39 +589,71 @@ def _half_extent(body, direction):
     return sum(abs(sum(a*d for a, d in zip(axis, direction)))*size/2 for axis, size in zip(axes, shape['size']))
 
 
+def _bounds_overlap(left, right):
+    left_center, left_extent = left
+    right_center, right_extent = right
+    # Keep near-touching bounds paired to allow for native coordinate rounding.
+    return all(abs(a-b) <= r+s+1e-6*max(1., abs(a), abs(b), r+s)
+               for a, b, r, s in zip(left_center, right_center, left_extent, right_extent))
+
+
 def _step_travel_pairs(world):
     """Conservative linear travel bounds; spin and collision transfer are excluded."""
-    step = float(_ratio(world['solver']['fixed_step']) / world['solver']['substeps'])
-    fps = float(_ratio(world['fps']))
-    duration = (world['frame_range']['end']-1)/fps + step
+    effective = _ratio(world['solver']['fixed_step']) / world['solver']['substeps']
+    fps = _ratio(world['fps'])
+    final_frame = world['frame_range']['end']-1
+    _, steps, _ = timing_bracket(final_frame/fps, effective)
+    step, duration = float(effective), float(steps*effective)
     gravity = world['gravity']
     gravity_size = math.hypot(*gravity)
     gravity_gain = gravity_size*duration
     dynamic = [body for body in world['bodies'] if body['mode'] == 'dynamic']
     fixed = [body for body in world['bodies'] if body['mode'] != 'dynamic']
-    driven, reached = {}, {}
+    axes = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    contact_bounds = {body['id']: (body['transform']['translation'], [_half_extent(body, axis) for axis in axes])
+                      for body in fixed if body['mode'] == 'static'}
+    has_kinematic = len(contact_bounds) != len(fixed)
+    driven, swept, radii = {}, {}, {}
     for body in dynamic:
+        identifier = body['id']
         mass = body['mass']['kilograms']
         extra = 0.
+        axis_speed = list(map(abs, body['linear_velocity']))
         for force in world['forces']:
-            if body['id'] not in force['bodies'] or force['type'] not in ('force', 'impulse'):
+            if identifier not in force['bodies'] or force['type'] not in ('force', 'impulse'):
                 continue
-            change = math.hypot(*force['vector'])*force['strength']/mass
+            scale = force['strength']/mass
             if force['type'] == 'force':
-                frames = min(force['frame_range']['end'], world['frame_range']['end']) - force['frame_range']['start']
-                change *= min(duration, frames/fps + step)
-            extra += change
-        driven[body['id']] = math.hypot(*body['linear_velocity']) + extra
-        timed = driven[body['id']] + gravity_gain
-        size = body['colliders'][0]['shape'].get('size')
-        radius = math.hypot(*size)/2 if size else body['colliders'][0]['shape']['radius']
+                frames = force['frame_range']['end'] - force['frame_range']['start']
+                scale *= min(duration, float(frames/fps + effective))
+            change = [abs(component)*scale for component in force['vector']]
+            extra += math.hypot(*change)
+            axis_speed = [speed+gain for speed, gain in zip(axis_speed, change)]
+        driven[identifier] = math.hypot(*body['linear_velocity']) + extra
+        shape = body['colliders'][0]['shape']
+        radius = math.hypot(*shape['size'])/2 if shape['type'] == 'box' else shape['radius']
+        radii[identifier] = radius
+        # Rotation can move the collider center by twice the COM offset.
+        reach = radius + 2*math.hypot(*body['mass']['center_of_mass'])
+        swept[identifier] = (body['transform']['translation'],
+            [reach + duration*(speed + abs(acceleration)*duration)
+             for speed, acceleration in zip(axis_speed, gravity)])
+    contact_bounds.update(swept)
+    pairs = []
+    for body in dynamic:
+        identifier = body['id']
+        # If any first contact is possible, a later contact can redirect the
+        # body outside its free-flight sweep. Kinematic motion is unknown here.
+        if not has_kinematic and not any(
+                _bounds_overlap(swept[identifier], other) for key, other in contact_bounds.items() if key != identifier):
+            continue
+        timed = driven[identifier] + gravity_gain
         for other in fixed:
             offset = [b-a for a, b in zip(body['transform']['translation'], other['transform']['translation'])]
-            work = max(0., sum(a*b for a, b in zip(gravity, offset)) + _half_extent(other, gravity) + radius*gravity_size)
+            work = max(0., sum(a*b for a, b in zip(gravity, offset)) + _half_extent(other, gravity) + radii[identifier]*gravity_size)
             # Forces and impulses may act after a fall or launch an excursion.
-            energy = math.sqrt(2*work) + driven[body['id']] + step*gravity_size
-            reached[body['id'], other['id']] = min(timed, energy)
-    pairs = [(body, other, reached[body['id'], other['id']]) for body in dynamic for other in fixed]
+            energy = math.sqrt(2*work) + driven[identifier] + step*gravity_size
+            pairs.append((body, other, min(timed, energy)))
     materials = {m['id']: m for m in world['materials']}
     for index, body in enumerate(dynamic):
         for other in dynamic[index+1:]:
@@ -639,6 +671,37 @@ def _step_travel_pairs(world):
                 speed = min(speed, relative+extra)
             pairs.append((body, other, speed))
     return step, pairs
+
+
+def _solver_states_byte_bound(world, effective, steps):
+    # A finite binary64 float needs at most 24 bytes in Python's compact JSON
+    # encoding. Use that width for all seven pose components, including static
+    # poses, whose values can change representation during native conversion.
+    longest = -1.2345678901234567e-123
+    poses = [dict(id=body['id'], translation=[longest]*3, rotation=[longest]*4)
+             for body in world['bodies']]
+    sample_bytes = len(canonical(dict(step=steps, bodies=poses)))
+    header_bytes = len(canonical(dict(schema_version=1, kind='hatch-physics-solver-states',
+        world_sha256='0'*64, effective_step=rational(effective), samples=[])))
+    # The worker writes step zero, every completed step, and a comma between samples.
+    return header_bytes + (steps+1)*sample_bytes + steps
+
+
+def _native_allocation(world, backend, effective, steps, *, source_bytes=0, mesh_vertices=0):
+    frames = world['frame_range']['end']
+    samples = steps+1 if backend == 'pybullet' else frames
+    allocation = len(world['bodies'])*samples*1024
+    memory = 512*1024**2 + source_bytes*8 + mesh_vertices*128 + allocation
+    output = 8*1024**2 + source_bytes*2 + allocation
+    budgets = world['budgets']
+    require(memory <= budgets['memory_bytes'] and
+            output <= min(budgets['cache_bytes'], budgets['temporary_bytes'], budgets['bake_file_bytes']),
+            'PHYSICS_RESOURCE_LIMIT', 'Conservative native allocation estimate exceeds resource admission.',
+            category='resource-exhaustion')
+    require(backend != 'pybullet' or _solver_states_byte_bound(world, effective, steps) <= MAX_DOCUMENT_BYTES,
+            'PHYSICS_RESOURCE_LIMIT', 'Conservative solver-states.json size exceeds the 32 MiB document limit.',
+            category='resource-exhaustion')
+    return memory, output
 
 
 def _admit_step_travel(world, backend):
@@ -665,15 +728,14 @@ def _admit_step_travel(world, backend):
         if any((Fraction(force['frame_range']['start'], 1)/fps/effective).denominator != 1
                for force in candidate['forces'] if force['type'] in ('impulse', 'angular-impulse')):
             continue
-        steps = math.ceil(Fraction(candidate['frame_range']['end']-1, 1)/fps/effective)
+        _, steps, _ = timing_bracket((candidate['frame_range']['end']-1)/fps, effective)
         job_steps = math.ceil(Fraction(candidate['frame_range']['end'], 1)/fps /
                               _ratio(candidate['solver']['fixed_step']))*count
         if max(steps, job_steps) > candidate['budgets']['steps'] or sum(len(force['bodies']) for force in candidate['forces'])*steps > 5_000_000:
             continue
-        samples = steps+1 if backend == 'pybullet' else candidate['frame_range']['end']
-        allocation = len(candidate['bodies'])*samples*1024
-        budget = candidate['budgets']
-        if 512*1024**2+allocation > budget['memory_bytes'] or 8*1024**2+allocation > min(budget['cache_bytes'], budget['temporary_bytes'], budget['bake_file_bytes']):
+        try:
+            _native_allocation(candidate, backend, effective, steps)
+        except BackendError:
             continue
         new_step, new_pairs = _step_travel_pairs(candidate)
         if all(v*new_step <= (_thickness(a)+_thickness(b))*MAX_STEP_TRAVEL for a,b,v in new_pairs):
@@ -968,19 +1030,15 @@ class BlenderBackend:
                     unsupported_categories=[c for c in ALL_CATEGORIES if c != 'rigid-body'])
 
     def estimate_resources(self, world, *, source_bytes=0, mesh_vertices=0, mesh_triangles=0):
-        world, steps = _admit_world(world, self.backend_id)
+        world, _ = _admit_world(world, self.backend_id)
         require(type(source_bytes) is int and 0 <= source_bytes <= MAX_INPUT_BYTES,
                 'PHYSICS_RESOURCE_LIMIT', 'Native source byte bound exceeded.', category='resource-exhaustion')
-        frames, bodies = world['frame_range']['end'], len(world['bodies'])
-        cache_samples = timing_clock(world)['solver_steps']+1 if self.backend_id=='pybullet' else frames
-        memory = 512*1024**2 + source_bytes*8 + mesh_vertices*128 + bodies*cache_samples*1024
-        output = 8*1024**2 + source_bytes*2 + bodies*cache_samples*1024
-        budgets = world['budgets']
-        require(memory <= budgets['memory_bytes'] and output <= min(budgets['cache_bytes'], budgets['temporary_bytes']) and
-                output <= budgets['bake_file_bytes'],
-                'PHYSICS_RESOURCE_LIMIT', 'Conservative native allocation estimate exceeds resource admission.', category='resource-exhaustion')
-        return ResourceEstimate(source_bytes, mesh_vertices, mesh_triangles, frames, timing_clock(world)['solver_steps'],
-                                memory, output, min(float(budgets['timeout_seconds']), 300.))
+        clock = timing_clock(world)
+        effective, steps = _ratio(clock['effective_solver_step']), clock['solver_steps']
+        memory, output = _native_allocation(world, self.backend_id, effective, steps,
+                                            source_bytes=source_bytes, mesh_vertices=mesh_vertices)
+        return ResourceEstimate(source_bytes, mesh_vertices, mesh_triangles, clock['sample_count'], steps,
+                                memory, output, min(float(world['budgets']['timeout_seconds']), 300.))
 
     def prepare(self, world, source_payloads: Mapping[str, bytes], *, project_manifest='project.json'):
         world, _ = _admit_world(world, self.backend_id)

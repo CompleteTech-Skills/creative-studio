@@ -125,8 +125,10 @@ than the world schema.
   `PHYSICS_TIME_UNSUPPORTED`. When a legal setting suffices, the message names
   a `substeps` value; source resource estimates can impose further limits. Bullet tests contact
   once per step, so faster travel can skip a thin collider. Speed is bounded from
-  gravity, drop, initial velocity, forces and impulses. Kinematic motion, spin and
-  speed passed on by collisions are not predicted. Dynamic pairs use a time-based
+  gravity, drop, initial velocity, forces and impulses through the last completed
+  step needed to sample the clip. Static pairs are excluded when free-flight bounds
+  rule out first contact with any collider. Kinematic motion, spin and speed passed
+  on by collisions are not predicted. Dynamic pairs use a time-based
   bound independent of fixed colliders, so long resting stacks can be refused
   conservatively. In a world without fixed colliders, gravity cancels for pairs
   with equal linear damping and sleeping disabled on both bodies. PyBullet checks
@@ -152,7 +154,9 @@ than the world schema.
   Seed is retained in the immutable identity, but this adapter has no stochastic
   solver control. Quality labels do not secretly retune explicit solver settings.
 - Source bytes<=64MiB and cache/temporary caps<=256MiB. Conservative admission
-  requires at least512MiB host memory plus input/mesh/sample allowances. The
+  requires at least512MiB host memory plus input/mesh/sample allowances. PyBullet
+  also budgets its complete solver-state JSON, including every body at step zero
+  and at each completed step, against the 32MiB document limit. The
   actual process RSS, elapsed time, output bytes and solver-step count are recorded.
   Log/file count/byte caps, deadlines and cancellation are enforced while running.
   After exit, owned descendants are stopped and final file/log sizes are checked
