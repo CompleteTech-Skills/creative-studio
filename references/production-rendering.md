@@ -114,20 +114,24 @@ python scripts/production.py render \
   --destination work/seed-exchange --target-lufs -16.0 --ceiling-dbfs -1.0
 ```
 
-`--target-lufs` (-40 to -5) applies one gain to the whole mix. `--ceiling-dbfs` (-20 to 0, default -1 when only a target is given) limits its peaks, and works alone. The limiter receives the sum before it is clipped to 16 bits, so overlapping tracks are turned down instead of cut off. It has a 3 dB soft knee, starts about 5 ms before a peak, recovers over about 32 ms and gives both channels the same gain. Peaks are measured at four times the sample rate, because the wave between two samples can be higher than either.
+`--target-lufs` (-40 to -5) applies one gain to the whole mix. `--ceiling-dbfs` (-20 to 0, default -1 when only a target is given) limits its peaks and works alone. The limiter receives the unclipped sum of overlapping tracks. It has a 3 dB soft knee, starts about 5 ms before a peak, recovers over about 32 ms and gives both channels the same gain. The ceiling uses a true-peak measurement at four times the sample rate. A meter with finer oversampling can read above that ceiling, especially on bright or noisy sounds. Brief noise bursts can differ by more than 1 dB.
 
-The written file is measured again before it is accepted. It must be within 1 LU of the target and at or below the ceiling. A few loud hits in near silence may not reach the target under the ceiling; the render then stops, keeps its frames and asks for a lower target or a higher ceiling. A silent mix stays silent. Gain is limited to 40 dB.
+The written file is measured again before it is accepted. It must be within 1 LU of the target and at or below the ceiling. A ceiling can make the target unreachable for a mix with a few loud hits in near silence. A very quiet mix can also hit the 40 dB gain limit. Digital silence passes through unchanged. A requested target fails if the mix contains sound and its loudness is undefined, for example when every measurement block falls below the meter's absolute gate.
+
+The renderer checks the one-hour mastering limit, WAV size and project `max_work_bytes` before drawing any frames. If mastering fails after frames have been drawn, the renderer discards the staged WAV and keeps the frames for reuse. Retrying in a previously completed folder can return its manifest to `partial` until a successful render completes it again.
 
 `audio.mastering` in the manifest records the settings, gain, largest reduction, levels before and after, and how many samples the plain mix would have clipped. For a scene, only the assembled mix is mastered; the WAVs of its shots are not. Render again without the options to get the plain mix back.
 
-The same tools work on any 16-bit PCM WAV and need only Python:
+The standalone `measure` and `master` commands need only Python. Both accept uncompressed signed 16-bit PCM WAV files with one or two channels, sample rates from 8 to 192 kHz, a file size of at most 512 MiB, and a duration of at most one hour.
 
 ```bash
 python scripts/production_audio_dsp.py measure --input work/seed-exchange/audio.wav
 python scripts/production_audio_dsp.py master --input voice.wav --destination voice-mastered.wav --target-lufs -16.0
 ```
 
-`lufs_approx` follows the K-weighting and gating of ITU-R BS.1770-4. It counts a mono file as one channel, so the same sound in stereo reads 3 LU louder. A clip under 0.4 seconds is shorter than one gating block and is measured as if it repeated. These are measurements; nobody has listened to the result.
+For 48 kHz stereo, allow roughly 0.1–0.2 seconds of processing per second of audio for measurement and roughly 0.2–1.3 seconds for mastering. Times vary with the material, machine and number of passes. The audio processing runs without progress updates.
+
+`lufs_approx` follows the K-weighting and gating of ITU-R BS.1770-4. It counts a mono file as one channel, so the same sound in stereo reads 3 LU louder. A clip under 0.4 seconds is shorter than one gating block and is measured as if it repeated. These are measurements of the PCM samples.
 
 ## Resume, dependency reuse, and resource bounds
 

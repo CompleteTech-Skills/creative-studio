@@ -26,6 +26,7 @@ FULL_SCALE = 32768
 # The same WAV bounds as production_render, which cannot be imported without Pillow.
 MAX_BYTES = 512 * 1024 * 1024
 MIN_RATE, MAX_RATE = 8000, 192000
+MAX_DURATION_SECONDS = 60 * 60
 
 TARGET_RANGE = (-40.0, -5.0)
 CEILING_RANGE = (-20.0, 0.0)
@@ -54,6 +55,29 @@ def _decibels(ratio):
 
 def _rounded(value):
     return None if value is None else round(value, 3) + 0.0
+
+
+def _check_duration(count, rate):
+    _need(count <= rate * MAX_DURATION_SECONDS, 'AUDIO_LIMIT',
+          f'Audio exceeds the {MAX_DURATION_SECONDS}-second DSP limit; split it into shorter files or renders.',
+          expected=rate * MAX_DURATION_SECONDS, observed=count)
+
+
+def check_mastering_work(count, rate, *, available_bytes=None):
+    """Check the shared duration bound and the render workspace when supplied."""
+    _check_duration(count, rate)
+    if available_bytes is None:
+        return
+    blocks = -(-count // _control_block_size(rate))
+    # Allow for input and written peaks, temporary sample maxima, two envelopes,
+    # and array growth. The loudness gate stores one entry per 100 ms hop.
+    work = 2 * 1024 * 1024 + 56 * blocks + 144 * (10 * count // rate)
+    if 0 < 5 * count < 2 * rate:
+        # Short clips can expand to just over four seconds of 32-bit stereo.
+        work += 16 * (4 * rate + count)
+    _need(work <= available_bytes, 'AUDIO_LIMIT',
+          'Mastering work exceeds the render max_work_bytes budget; split the render or omit mastering.',
+          expected=available_bytes, observed=work)
 
 
 def _interpolators():
@@ -167,11 +191,15 @@ def _loudness(signal):
     power = gated(-70.0)
     if power is None:
         return None
-    return _lufs(gated(_lufs(power) - 10))
+    return _lufs(gated(max(-70.0, _lufs(power) - 10)))
 
 
 def _lufs(power):
     return -0.691 + 10 * math.log10(power)
+
+
+def _control_block_size(rate):
+    return max(1, rate // 2000)
 
 
 class Peaks:
@@ -179,7 +207,7 @@ class Peaks:
 
     def __init__(self, signal):
         self.signal = signal
-        self.size = max(1, signal.rate // 2000)
+        self.size = _control_block_size(signal.rate)
         self.blocks = -(-signal.count // self.size)
         channels, span = signal.channels, self.size * signal.channels
         loudest, self.square_sum = array('q'), 0
@@ -211,11 +239,10 @@ class Peaks:
         return self.known[block]
 
     def highest(self):
-        best = 0.0
-        for block in sorted(range(self.blocks), key=self.bounds.__getitem__, reverse=True):
-            if self.bounds[block] <= best:
-                break
-            best = max(best, self.exact(block))
+        best = self.sample_peak
+        for block, bound in enumerate(self.bounds):
+            if bound > best:
+                best = max(best, self.exact(block))
         return best
 
 
@@ -234,6 +261,7 @@ def _public(measurement):
 
 def measure(signal):
     """Return rounded levels; a level that silence leaves undefined is None."""
+    _check_duration(signal.count, signal.rate)
     return _public(_measure(signal))
 
 
@@ -248,21 +276,28 @@ def _reduction(level_db, ceiling_db):
 def _envelope(peaks, gain, ceiling_db):
     """Integer gains at control-block edges, each low enough for both neighbours."""
     start = FULL_SCALE * 10 ** ((ceiling_db - KNEE_DB / 2) / 20)
-    wanted = [UNITY] * (peaks.blocks + 2)
+    last = peaks.blocks + ATTACK_BLOCKS
+    edges = array('I', [UNITY]) * (last + 2)
     for block, bound in enumerate(peaks.bounds):
         if bound * gain > start and (level := peaks.exact(block) * gain) > start:
-            wanted[block + 1] = int(UNITY * 10 ** (-_reduction(_decibels(level / FULL_SCALE), ceiling_db) / 20))
-    edges, held = [], UNITY
-    for before, after in zip(wanted, wanted[1:]):
+            reduction = _reduction(_decibels(level / FULL_SCALE), ceiling_db)
+            edges[block + ATTACK_BLOCKS + 1] = int(UNITY * 10 ** (-reduction / 20))
+    held = UNITY
+    for index in range(ATTACK_BLOCKS, last + 1):
         held += (UNITY - held) >> RELEASE_SHIFT
         if UNITY - held < UNITY >> 14:
             held = UNITY
-        held = min(held, before, after)
-        edges.append(held)
-    # Look ahead for the lowest gain, then average: a ramp that arrives in time.
-    lowest = [min(edges[max(0, i):i + ATTACK_BLOCKS + 1]) for i in range(-ATTACK_BLOCKS, peaks.blocks + 1)]
-    return array('q', (sum(lowest[i:i + ATTACK_BLOCKS + 1]) // (ATTACK_BLOCKS + 1)
-                       for i in range(peaks.blocks + 1)))
+        held = edges[index] = min(held, edges[index], edges[index + 1])
+    # Both passes look forward, so each can overwrite the current entry. The
+    # prefix lets the first average include the look-ahead before sample zero.
+    window = ATTACK_BLOCKS + 1
+    del edges[last + 1:]
+    for index in range(last + 1):
+        edges[index] = min(edges[max(ATTACK_BLOCKS, index):index + window])
+    for index in range(peaks.blocks + 1):
+        edges[index] = sum(edges[index:index + window]) // window
+    del edges[peaks.blocks + 1:]
+    return edges
 
 
 def _write(signal, path, gain, edges, size):
@@ -311,10 +346,14 @@ def master(signal, path, settings):
     Each pass measures the file it wrote: limiting lowers loudness and rounding
     moves peaks, so only a file inside both limits is ever accepted.
     """
+    _check_duration(signal.count, signal.rate)
     target, ceiling = settings['target_lufs'], settings['ceiling_dbfs']
     peaks = Peaks(signal)
     before = _measure(signal, peaks)
-    if before['lufs_approx'] is None:
+    if target is not None and before['lufs_approx'] is None:
+        _need(peaks.sample_peak == 0, 'AUDIO_TARGET_UNREACHABLE',
+              'The mix cannot reach the loudness target because its loudness is undefined. '
+              'Supply audio with measurable loudness or use a peak ceiling alone.', expected=target)
         target = None
     gain_db = 0.0 if target is None else target - before['lufs_approx']
     # Start a little lower: other meters interpolate peaks slightly differently.
@@ -344,9 +383,13 @@ def master(signal, path, settings):
             gain_db += error / min(1.0, max(.2, slope))
     _need(safe, 'AUDIO_CEILING_UNREACHABLE', 'The limiter could not hold the requested peak ceiling.',
           expected=ceiling, observed=_rounded(level))
+    message = ('The mix cannot reach the loudness target below the peak ceiling. '
+               'Choose a lower target or a higher ceiling.')
+    if gain_db == MAX_GAIN_DB and error > TOLERANCE_LU:
+        message = (f'The mix cannot reach the loudness target within the {MAX_GAIN_DB:g} dB gain limit. '
+                   'Choose a lower target.')
     _need(abs(error) <= TOLERANCE_LU, 'AUDIO_TARGET_UNREACHABLE',
-          'The mix cannot reach the loudness target below the peak ceiling; '
-          'choose a lower target or a higher ceiling.', expected=target, observed=_rounded(loudness))
+          message, expected=target, observed=_rounded(loudness))
     return {'version': VERSION, 'processor_sha256': sha256(__file__),
             **settings, 'normalized': target is not None, 'gain_db': gain_db,
             'max_reduction_db': _rounded(-_decibels(min(edges) / UNITY)), 'passes': passes,
@@ -369,7 +412,16 @@ def _with_wave(path, use):
                           'The input must be uncompressed signed 16-bit mono or stereo PCM.')
                     _need(MIN_RATE <= source.getframerate() <= MAX_RATE, 'AUDIO_FORMAT',
                           f'The sample rate must be from {MIN_RATE} to {MAX_RATE} Hz.')
-                    return use(_wave_signal(source))
+                    signal = _wave_signal(source)
+                    if signal.count > signal.rate * MAX_DURATION_SECONDS:
+                        # A false length in the header is still a truncated WAV.
+                        try:
+                            signal.read(signal.count - 1, 1)
+                        except (EOFError, RuntimeError):
+                            raise RigError('AUDIO_TRUNCATED', 'The audio ends before its declared sample count.',
+                                           stage='production-audio') from None
+                        _check_duration(signal.count, signal.rate)
+                    return use(signal)
             except (wave.Error, EOFError):
                 problem = 'AUDIO_FORMAT', 'The input is not a complete PCM WAV file.'
             raise RigError(*problem, stage='production-audio')

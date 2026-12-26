@@ -6,16 +6,19 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import patch
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import production_audio_dsp as dsp
+from production_contracts import load_project
 from production_fixture import refresh_project_hashes
 from production_render import canonical, file_hash, mix_audio, render_scene, render_shot, validate_render
 from rig_errors import RigError
@@ -121,6 +124,16 @@ class AudioDspTests(unittest.TestCase):
         self.assertAlmostEqual(-3.78, measured['peak_dbfs'], delta=.02)
         self.assertAlmostEqual(-.77, measured['true_peak_dbtp'], delta=.02)
 
+    def test_peak_search_matches_exhaustive_search_after_a_loud_plateau(self):
+        rng = random.Random(4)
+        values = array('h', [12000] * 256 + [rng.choice((-11000, 11000)) for _ in range(256)])
+        signal = dsp.raw_signal(io.BytesIO(values.tobytes()), 'h', 1, RATE, len(values))
+        peaks = dsp.Peaks(signal)
+        reported = peaks.highest()
+        exact = max(peaks.exact(block) for block in range(peaks.blocks))
+        self.assertGreater(exact, peaks.sample_peak)
+        self.assertEqual(exact, reported)
+
     def test_silence_around_a_sound_is_gated_out(self):
         sound = tone(440, 8000, 3)
         padded = self.levels([0] * 3 * RATE + sound + [0] * 3 * RATE)
@@ -128,6 +141,18 @@ class AudioDspTests(unittest.TestCase):
         # The quiet part is above the absolute gate and only the relative gate removes it.
         quiet = self.levels(sound + tone(440, 80, 6))
         self.assertAlmostEqual(self.levels(sound)['lufs_approx'], quiet['lufs_approx'], delta=.7)
+
+    def test_relative_gating_keeps_the_absolute_floor(self):
+        loud = [15, -15] * (2 * RATE)
+        quiet = [5, -5] * (20 * RATE)
+        self.assertIsNone(self.levels(quiet[:RATE])['lufs_approx'])
+        loudness = self.levels(loud)['lufs_approx']
+        self.assertAlmostEqual(-63.22, loudness, delta=.1)
+        self.assertAlmostEqual(loudness, self.levels(loud + quiet)['lufs_approx'], delta=.25)
+
+    def test_overlapping_gating_blocks_include_audio_after_the_first_block(self):
+        values = [0] * 3440 + tone(440, 20000, .12)
+        self.assertGreater(self.levels(values)['lufs_approx'], -30)
 
     def test_a_clip_shorter_than_one_gating_block_is_still_measured(self):
         long, short = tone(500, 8000, 2), tone(500, 8000, .1)
@@ -191,6 +216,54 @@ class AudioDspTests(unittest.TestCase):
 
     # Limiting
 
+    def test_soft_knee_reduces_gain_even_just_below_the_ceiling(self):
+        self.assertEqual(0, dsp._reduction(-7.5, -6))
+        self.assertAlmostEqual(.375, dsp._reduction(-6, -6))
+        self.assertEqual(1.5, dsp._reduction(-4.5, -6))
+
+    def test_gain_ramps_into_a_peak_and_releases_gradually(self):
+        first, stop = 1600, 1620
+        values = array('h', [1000] * first + [30000] * (stop - first) + [1000] * 4000)
+        signal = dsp.raw_signal(io.BytesIO(values.tobytes()), 'h', 1, RATE, len(values))
+        peaks = dsp.Peaks(signal)
+        edges = dsp._envelope(peaks, 1.0, -6.0)
+        attack, release = first // peaks.size, stop // peaks.size
+        self.assertEqual(dsp.UNITY, edges[attack - 20])
+        self.assertGreater(dsp.UNITY, edges[attack - 8])
+        self.assertGreater(edges[attack - 8], edges[attack])
+        self.assertLess(edges[release + 20], edges[release + 80])
+        self.assertLess(edges[release + 80], dsp.UNITY)
+        self.assertEqual(dsp.UNITY, edges[-1])
+
+    def test_gain_interpolates_between_control_edges(self):
+        values = array('h', [10000] * 8)
+        signal = dsp.raw_signal(io.BytesIO(values.tobytes()), 'h', 2, RATE, 4)
+        output = self.home / 'ramp.wav'
+        dsp._write(signal, output, 1, [dsp.UNITY, dsp.UNITY // 2], 4)
+        self.assertEqual([10000, 10000, 8750, 8750, 7500, 7500, 6250, 6250], list(read_wav(output)[1]))
+
+    def test_control_workspace_scales_without_per_block_python_objects(self):
+        class SteadyPeaks:
+            blocks = 20000
+            sample_peak = 28000
+            bounds = array('d', [30000]) * blocks
+
+            def exact(self, block):
+                return self.sample_peak
+
+        peaks = SteadyPeaks()
+        tracemalloc.start()
+        try:
+            dsp._envelope(peaks, 1.0, -6.0)
+            envelope_bytes = tracemalloc.get_traced_memory()[1]
+            tracemalloc.reset_peak()
+            dsp.Peaks.highest(peaks)
+            search_bytes = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(envelope_bytes, peaks.blocks * 12)
+        self.assertLess(search_bytes, peaks.blocks * 4)
+
     def test_a_short_clip_with_high_peaks_reaches_its_target(self):
         # The case a fixed three-second loudness window misses by almost 10 LU.
         source = write_wav(self.home / 'steps.wav', hits(2.5, (.2, .9, 1.5, 2.1), 30000, 400))
@@ -201,6 +274,15 @@ class AudioDspTests(unittest.TestCase):
         self.assertLessEqual(result['mastering']['after']['true_peak_dbtp'], -1)
         self.assertGreater(result['mastering']['max_reduction_db'], 3)
         self.assertEqual(int(2.5 * RATE), result['sample_count'])
+
+    def test_normalization_continues_when_limiting_absorbs_part_of_a_gain_step(self):
+        period = RATE // 5
+        values = [value if index % period < period // 10 else round(value / 15)
+                  for index, value in enumerate(tone(997, 30000, 1))]
+        source = write_wav(self.home / 'accents.wav', values)
+        result = dsp.master_wav(source, self.home / 'limited.wav', target_lufs=-9, ceiling_dbfs=-4)['mastering']
+        self.assertAlmostEqual(-9, result['after']['lufs_approx'], delta=1)
+        self.assertLessEqual(result['after']['true_peak_dbtp'], -4)
 
     def test_peaks_between_samples_are_limited_too(self):
         source = write_wav(self.home / 'between.wav', tone(RATE / 4, 32000, 1, phase=math.pi / 4))
@@ -254,6 +336,53 @@ class AudioDspTests(unittest.TestCase):
         self.assertEqual('AUDIO_TARGET_UNREACHABLE', self.failure(
             'master', '--input', source, '--destination', output, '--target-lufs', '-16.0'))
         self.assertEqual([], list(output.parent.iterdir()))
+
+    def test_undefined_loudness_refuses_a_target_for_nonzero_audio(self):
+        for name, values in (('late', [0] * 3280 + tone(440, 20000, .08)),
+                             ('quiet', tone(440, 3, 1))):
+            with self.subTest(name=name):
+                source = write_wav(self.home / f'{name}.wav', values)
+                output = self.home / f'{name}-mastered.wav'
+                self.assertIsNone(dsp.measure_wav(source)['levels']['lufs_approx'])
+                self.assertEqual('AUDIO_TARGET_UNREACHABLE', self.failure(
+                    'master', '--input', source, '--destination', output, '--target-lufs', '-16'))
+                self.assertFalse(output.exists())
+                limited = dsp.master_wav(source, output, ceiling_dbfs=-1)
+                self.assertFalse(limited['mastering']['normalized'])
+                self.assertEqual(values, list(read_wav(output)[1]))
+
+    def test_gain_cap_error_names_the_cap_and_suggests_a_lower_target(self):
+        source = write_wav(self.home / 'quiet.wav', tone(997, 16, 1))
+        output = self.home / 'limited.wav'
+        self.assertIsNotNone(dsp.measure_wav(source)['levels']['lufs_approx'])
+        with self.assertRaises(RigError) as caught:
+            dsp.master_wav(source, output, target_lufs=-16)
+        report = caught.exception.report
+        self.assertEqual('AUDIO_TARGET_UNREACHABLE', report['code'])
+        self.assertIn('40 dB gain limit', report['message'])
+        self.assertIn('lower target', report['message'])
+        self.assertNotIn('higher ceiling', report['message'])
+        self.assertFalse(output.exists())
+
+    def test_wav_duration_limit_applies_to_both_commands(self):
+        short = write_wav(self.home / 'short.wav', [0] * RATE)
+        long = write_wav(self.home / 'long.wav', [0] * (RATE + 1))
+        output = self.home / 'unwritten' / 'out.wav'
+        with patch.object(dsp, 'MAX_DURATION_SECONDS', 1, create=True):
+            self.assertEqual(RATE, dsp.measure_wav(short)['sample_count'])
+            self.assertEqual('AUDIO_LIMIT', self.failure('measure', '--input', long))
+            self.assertEqual('AUDIO_LIMIT', self.failure('master', '--input', long, '--destination', output,
+                                                        '--ceiling-dbfs', '-1'))
+        self.assertFalse(output.parent.exists())
+
+    def test_direct_mix_checks_mastering_duration_before_opening_the_bus(self):
+        output = self.home / 'unwritten' / 'out.wav'
+        with (patch('production_render.tempfile.TemporaryFile', side_effect=AssertionError('opened mix bus')),
+              self.assertRaises(RigError) as caught):
+            mix_audio(self.home, [], output, 7200, {'numerator': 1, 'denominator': 1},
+                      sample_rate=RATE, mastering={'ceiling_dbfs': -1})
+        self.assertEqual('AUDIO_LIMIT', caught.exception.report['code'])
+        self.assertFalse(output.parent.exists())
 
     # Command and files
 
@@ -386,9 +515,53 @@ class ProductionMasteringTests(unittest.TestCase):
         self.assertIn('cannot reach the loudness target', errors)
         self.assertNotIn(self.home.name, errors)
         self.assertEqual('partial', self.manifest(output)['status'])
+        self.assertFalse((output / 'audio.wav.partial').exists())
         result = render_shot(self.project / 'project.json', 'first', output, mastering={'target_lufs': -16.0})
         self.assertEqual(6, result['operation']['reused_frames'])
         self.assertTrue(result['audio']['mastering']['normalized'])
+
+    def test_failed_scene_retry_preserves_existing_audio_and_reuses_frames(self):
+        output = self.home / 'scene'
+        bundle = self.project / 'project.json'
+        original = render_scene(bundle, 'scene-one', output)
+        status, errors = self.command('--scene', 'scene-one', '--destination', str(output),
+                                      '--target-lufs', '-5', '--ceiling-dbfs', '-20')
+        self.assertEqual(2, status)
+        self.assertIn('cannot reach the loudness target', errors)
+        partial = self.manifest(output)
+        self.assertEqual('partial', partial['status'])
+        self.assertEqual(original['frames'], partial['frames'])
+        self.assertEqual(original['audio']['sha256'], file_hash(output / 'audio.wav'))
+        self.assertFalse((output / 'audio.wav.partial').exists())
+        repeated = render_scene(bundle, 'scene-one', output)
+        self.assertEqual({'rendered_frames': 0, 'reused_frames': 6}, repeated['operation'])
+        self.assertTrue(validate_render(output)['ok'])
+
+    def test_long_mastered_render_fails_preflight_for_shots_and_scenes(self):
+        bundle = load_project(self.project / 'project.json')
+        bundle['project']['render']['fps'] = {'numerator': 1, 'denominator': 1}
+        bundle['project']['limits']['max_frames'] = 7200
+        bundle['project']['limits']['max_work_bytes'] = 512 * 1024 * 1024
+        bundle['shots']['first']['duration_frames'] = 7200
+        for render, identifier in ((render_shot, 'first'), (render_scene, 'scene-one')):
+            with self.subTest(render=render.__name__):
+                output = self.home / render.__name__
+                with (patch('production_render._lock_output', side_effect=AssertionError('entered render')),
+                      self.assertRaises(RigError) as caught):
+                    render(bundle, identifier, output, mastering={'target_lufs': -16})
+                self.assertEqual('AUDIO_LIMIT', caught.exception.report['code'])
+                self.assertFalse(output.exists())
+
+    def test_mastering_work_counts_against_the_render_budget(self):
+        bundle = load_project(self.project / 'project.json')
+        bundle['project']['limits']['max_work_bytes'] = 1024 * 1024
+        for render, identifier in ((render_shot, 'first'), (render_scene, 'scene-one')):
+            with self.subTest(render=render.__name__):
+                output = self.home / render.__name__
+                with self.assertRaisesRegex(RigError, 'max_work_bytes'):
+                    render(bundle, identifier, output, mastering={'ceiling_dbfs': -1})
+                self.assertFalse(output.exists())
+                self.assertEqual('complete', render(bundle, identifier, output)['status'])
 
 
 if __name__ == '__main__':
