@@ -58,7 +58,7 @@ def whole_milliseconds(seconds):
 
 
 def timing_boxes(media_scale, media_units, movie_scale, movie_units, *, edit_units=None,
-                 version=0, extended=False):
+                 version=0, extended=False, major_brand=b'isom'):
     def box(kind, body):
         size = len(body) + (16 if extended else 8)
         return ((b'\0\0\0\1' + kind + size.to_bytes(8, 'big')) if extended
@@ -73,7 +73,8 @@ def timing_boxes(media_scale, media_units, movie_scale, movie_units, *, edit_uni
     edits = (box(b'edts', box(b'elst', flags + (1).to_bytes(4, 'big')
                              + edit_units.to_bytes(width, 'big') + bytes(width) + b'\0\1\0\0'))
              if edit_units is not None else b'')
-    return box(b'free', b'data') + box(b'moov', mvhd + box(b'trak', tkhd + edits + box(b'mdia', mdhd)))
+    ftyp = box(b'ftyp', major_brand + bytes(4) + b'mp41')
+    return ftyp + box(b'moov', mvhd + box(b'trak', tkhd + edits + box(b'mdia', mdhd)))
 
 
 class DurationArithmetic(unittest.TestCase):
@@ -212,10 +213,10 @@ class DurationInVerifier(unittest.TestCase):
             self.names.append('%d.png' % index)
             Image.new('RGB', (64, 48), (index*40, 60, 90)).save(self.root/self.names[-1])
         self.artifact = self.root/'synthetic.bin'
-        self.artifact.write_bytes(b'synthetic fixture; not media')
 
     def verify(self, fps, count, length, *, profile='h264-mp4', counted=None, stamps=None,
-               media_scale=None, media_units=None, movie_scale=1000, edit=True, previous_receipt=None):
+               media_scale=None, media_units=None, movie_scale=1000, edit=True, previous_receipt=None,
+               major_brand=b'isom'):
         fps = Fraction(fps)
         source = video.build_source(self.root, self.names[:count],
                                     {'numerator': fps.numerator, 'denominator': fps.denominator})
@@ -228,9 +229,12 @@ class DurationInVerifier(unittest.TestCase):
                 media_units = round(count/fps/tick)
             self.artifact.write_bytes(timing_boxes(tick.denominator, media_units,
                                                    movie_scale, movie_units,
-                                                   edit_units=movie_units if edit else None))
+                                                   edit_units=movie_units if edit else None,
+                                                   major_brand=major_brand))
         else:
             tick = Fraction(1, 1000)
+            # EBML header with a single DocType element.
+            self.artifact.write_bytes(b'\x1a\x45\xdf\xa3\x87\x42\x82\x84webm')
         counted = count if counted is None else counted
         if stamps is None:
             stamps = [round(index/fps/tick) for index in range(counted)]
@@ -261,6 +265,11 @@ class DurationInVerifier(unittest.TestCase):
                 # Receipts written before this rule compare this field exactly.
                 self.assertEqual(Fraction(*receipt['timebase_tolerance'].values()),
                                  2*mp4_tick(Fraction(fps)))
+
+    def test_rounded_duration_still_requires_mp4_identity(self):
+        self.assertTrue(self.verify('24', 5, '0.208008')['verified'])
+        with self.assertRaisesRegex(ValueError, 'encoded container mismatch'):
+            self.verify('24', 5, '0.208008', major_brand=b'qt  ')
 
     def test_legacy_coarse_movie_summary_and_receipt_are_accepted(self):
         # ffprobe 5.1 reports 30 ms from mvhd for three exact 120 fps samples.
