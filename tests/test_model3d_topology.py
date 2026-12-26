@@ -1,6 +1,7 @@
 """Analytic real-mesh tests for explicit bounded topology operations."""
 import copy
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import numpy as np
 from rig_errors import RigError
-from rig_models import Mesh
+from rig_models import Geometry, Mesh, load_geometry, save_geometry
 from model3d_topology import (clean_mesh, face_components, fill_planar_hole,
                               orient_mesh, shade_mesh, subdivide_mesh, topology_report)
 
@@ -496,6 +497,97 @@ class TopologyTests(unittest.TestCase):
         mesh.positions = mesh.positions.astype(np.float32)
         mesh.positions[1, 0] = np.nextafter(np.float32(1), np.float32(2))
         self.assertCode('MODEL3D_TOPOLOGY_LIMIT', lambda: subdivide_mesh(mesh, limits={'memory_bytes': 9900}))
+
+    def test_native_geometry_save_rejects_collapsed_subdivision(self):
+        for dtype in (np.float32, np.float64):
+            with self.subTest(dtype=dtype), tempfile.TemporaryDirectory() as directory:
+                step = np.finfo(dtype).smallest_subnormal
+                mesh = Mesh('subnormal', step * np.array([[0, 0, 0], [0, 2, 0], [2, 3, 0]], dtype=dtype),
+                            np.array([[0, 1, 2]]))
+                if dtype == np.float64 and np.finfo(np.longdouble).nmant == np.finfo(dtype).nmant:
+                    self.assertCode('MODEL3D_TOPOLOGY_PRECISION', lambda: subdivide_mesh(mesh))
+                    continue
+                subdivided = subdivide_mesh(mesh)
+                self.assertEqual(len(subdivided.triangles), 4)
+                self.assertEqual(topology_report(subdivided)['degenerate_faces'], [])
+                root = Path(directory)
+                geometry = Geometry([subdivided], [{}])
+                if dtype == np.float64:
+                    self.assertCode('RIG_GEOMETRY_PRECISION', lambda: save_geometry(root, geometry))
+                    self.assertEqual(list(root.iterdir()), [])
+                else:
+                    descriptor = save_geometry(root, geometry)
+                    restored, = load_geometry(root, descriptor).meshes
+                    np.testing.assert_array_equal(restored.positions, subdivided.positions)
+                    np.testing.assert_array_equal(restored.triangles, subdivided.triangles)
+                    self.assertEqual(topology_report(restored)['degenerate_faces'], [])
+
+    def test_native_geometry_save_rejects_reversed_winding(self):
+        offset = 2**53
+        positions = offset + np.array([[0, 1, 0], [1, 2, 0], [2, 4, 0]], dtype=np.int64)
+        mesh = Mesh('winding', positions, np.array([[0, 1, 2], [0, 0, 1]]))
+        geometry = Geometry([mesh], [{}])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertCode('RIG_GEOMETRY_PRECISION', lambda: save_geometry(root, geometry))
+            self.assertEqual(list(root.iterdir()), [])
+
+            # Rounded coordinates with the same winding and an existing
+            # degenerate face can still be written and loaded.
+            mesh.positions[1, :2] = [offset, offset + 3]
+            descriptor = save_geometry(root, geometry)
+            restored, = load_geometry(root, descriptor).meshes
+            np.testing.assert_array_equal(restored.positions, mesh.positions.astype('<f8'))
+            self.assertEqual(topology_report(restored)['degenerate_faces'], [1])
+
+    def test_native_geometry_save_rejects_inexact_subdivision_uvs(self):
+        offset = 2**60
+        mesh = Mesh('uv', np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]]), np.array([[0, 1, 2]]),
+                    attributes={'TEXCOORD_0': np.array([[offset, 0], [offset + 1, 0], [offset, 1]],
+                                                       dtype=np.int64)})
+        if np.finfo(np.longdouble).nmant < 61:
+            self.assertCode('MODEL3D_TOPOLOGY_PRECISION', lambda: subdivide_mesh(mesh))
+            return
+        subdivided = subdivide_mesh(mesh)
+        self.assertEqual(subdivided.attributes['TEXCOORD_0'][3, 0] - offset, 0.5)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            geometry = Geometry([subdivided], [{}])
+            self.assertCode('RIG_GEOMETRY_PRECISION', lambda: save_geometry(root, geometry))
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_native_geometry_save_rejects_position_overflow(self):
+        if np.finfo(np.longdouble).maxexp <= np.finfo(np.float64).maxexp:
+            self.skipTest('requires a floating dtype with greater range than float64')
+        mesh = tetra()
+        mesh.positions = mesh.positions.astype(np.longdouble)
+        mesh.positions[0, 0] = np.finfo(np.longdouble).max
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertCode('RIG_GEOMETRY_PRECISION', lambda: save_geometry(root, Geometry([mesh], [{}])))
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_native_geometry_saves_exact_wide_vertex_data_as_float64(self):
+        mesh = tetra()
+        mesh.attributes['TEXCOORD_0'] = mesh.positions[:, :2].astype(np.longdouble)
+        mesh.attributes['COLOR_0'] = np.ones((4, 4), dtype=np.float32)
+        mesh.morphs['shape'] = {'POSITION': mesh.positions.astype(np.longdouble) * 0.5}
+        geometry = Geometry([mesh], [{}])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            descriptor = save_geometry(root, geometry)
+            restored, = load_geometry(root, descriptor).meshes
+            for source, saved, dtype in (
+                (mesh.attributes['TEXCOORD_0'], restored.attributes['TEXCOORD_0'], '<f8'),
+                (mesh.attributes['COLOR_0'], restored.attributes['COLOR_0'], mesh.attributes['COLOR_0'].dtype),
+                (mesh.morphs['shape']['POSITION'], restored.morphs['shape']['POSITION'], '<f8'),
+            ):
+                self.assertEqual(saved.dtype, np.dtype(dtype))
+                np.testing.assert_array_equal(saved, source)
+            if np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant:
+                mesh.morphs['shape']['POSITION'][0, 0] = np.nextafter(np.longdouble(1), np.longdouble(2))
+                self.assertCode('RIG_GEOMETRY_PRECISION', lambda: save_geometry(root, geometry))
+                self.assertEqual(list((root / 'geometry').iterdir()), [root / descriptor['data']['path']])
 
     def test_cleanup_checks_widened_index_budget_before_selection(self):
         import model3d_topology as topology
