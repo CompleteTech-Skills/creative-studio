@@ -100,14 +100,19 @@ def plane(width=1, depth=1):
     return Mesh([[-w,0,-d],[-w,0,d],[w,0,d],[w,0,-d]], [[0,1,2],[0,2,3]])
 
 
-def revolve(profile, segments=24):
+def revolve(profile, segments=24, *, closed=None):
+    """Revolve a profile, detecting a repeated seam unless closed=False keeps it open."""
     count(segments,'segments')
+    profile=list(profile)
     require(len(profile) >= 2 and all(math.isfinite(r) and math.isfinite(y) and r >= 0 for r,y in profile), 'Invalid revolution profile.')
+    require(closed is None or closed is False, 'Closure must be automatic or explicitly open.')
     # Repeating the first point closes the profile: the last band joins the first
     # ring instead of a coincident copy that would leave an open seam. The tolerance
     # only absorbs rounding; two distinct points enclose nothing and stay open.
-    tolerance = 1e-12*max(max(abs(r),abs(y)) for r,y in profile)
-    closed = len(profile) >= 4 and all(abs(a-b) <= tolerance for a,b in zip(profile[0],profile[-1]))
+    tolerance = 1e-12*max(max(r for r,y in profile)-min(r for r,y in profile),
+                          max(y for r,y in profile)-min(y for r,y in profile))
+    closed = (closed is None and len(profile) >= 4 and len({tuple(p) for p in profile[:-1]}) >= 3
+              and all(abs(a-b) <= tolerance for a,b in zip(profile[0],profile[-1])))
     vertices, rings, faces = [], [], []
     for radius,y in profile[:-1] if closed else profile:
         if radius == 0:
@@ -150,7 +155,7 @@ def primitive(kind, **p):
     segments=count(p.get('segments',24),'segments')
     r=positive(p.get('radius',1),'radius'); h=positive(p.get('height',2),'height')
     if kind in ('cylinder','cone'):
-        return revolve([(0,-h/2),(r,-h/2),(r if kind=='cylinder' else 0,h/2)]+([(0,h/2)] if kind=='cylinder' else []),segments)
+        return revolve([(0,-h/2),(r,-h/2),(r if kind=='cylinder' else 0,h/2)]+([(0,h/2)] if kind=='cylinder' else []),segments,closed=False)
     if kind in ('sphere','capsule'):
         rings=count(p.get('rings',12),'rings',4,128)
         require(kind!='capsule' or h>=2*r, 'Capsule height must include its hemispheres.')
@@ -160,7 +165,7 @@ def primitive(kind, **p):
         if half: profile.append((r,half))
         profile += [(r*math.sin(math.pi*i/rings),half-r*math.cos(math.pi*i/rings)) for i in range(rings//2+1,rings)]
         profile += [(0,half+r)]
-        return revolve(profile,segments)
+        return revolve(profile,segments,closed=False)
     if kind in ('ramp','stairs'):
         w,h,d=[positive(p.get(k,1),k) for k in ('width','height','depth')]
         if kind=='stairs':

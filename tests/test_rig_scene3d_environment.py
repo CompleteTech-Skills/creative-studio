@@ -1,5 +1,6 @@
 """Real generated geometry, spatial limits and immutable save/reopen regressions."""
 from copy import deepcopy
+from collections import deque
 import json
 import hashlib
 import math
@@ -138,10 +139,33 @@ class GeometryTests(unittest.TestCase):
                 self.assert_watertight(revolve(profile),volume)
 
     def test_open_profiles_keep_every_ring(self):
-        for profile in ([(1,0),(1,1)],[(1,0),(2,1),(1,2)],[(1,0),(2,0),(2,1),(1,1e-6)],[(1,0),(1,1),(1,0)]):
+        for profile in ([(1,0),(1,1)],[(1,0),(2,1),(1,2)],[(1,0),(2,0),(2,1),(1,1e-6)],[(1,0),(1,1),(1,0)],[(1,0),(1,1),(1,0),(1,1),(1,0)]):
             with self.subTest(profile=profile):
                 mesh=revolve(profile,8)
                 self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(8*len(profile),16*(len(profile)-1)))
+
+    def test_thin_cylinder_keeps_both_cap_centers_and_volume(self):
+        radius=1000; height=1e-9; segments=24
+        mesh=primitive('cylinder',radius=radius,height=height,segments=segments)
+        centers=[v for v in mesh.vertices if v[0]==0 and v[2]==0]
+        self.assertEqual(centers,[[0,-height/2,0],[0,height/2,0]])
+        v=np.array(mesh.vertices); f=np.array(mesh.triangles)
+        volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
+        expected=segments/2*math.sin(2*math.pi/segments)*radius**2*height
+        self.assertTrue(math.isclose(volume,expected,rel_tol=1e-12))
+
+    def test_profile_gap_is_translation_invariant_and_can_be_forced_open(self):
+        elevated=[(1,500000),(2,500000),(2,500000.000001),(1,500000.00000025)]
+        for profile in (elevated,[(r,y-500000) for r,y in elevated]):
+            with self.subTest(profile=profile):
+                self.assertEqual(len(revolve(profile,8).vertices),32)
+        nearly_closed=[(10000,0),(20000,0),(20000,10000),(10000,1e-9)]
+        self.assertEqual(len(revolve(nearly_closed,8).vertices),24)
+        self.assertEqual(len(revolve(nearly_closed,8,closed=False).vertices),32)
+
+    def test_closed_deque_profile(self):
+        profile=[(1,0),(2,0),(1,1),(1,0)]
+        self.assertEqual(revolve(deque(profile),8),revolve(profile,8))
 
     def test_invalid_dimensions_and_profiles_rejected(self):
         for kwargs in (dict(width=0),dict(width=float('nan')),dict(no_such_parameter=1)):
