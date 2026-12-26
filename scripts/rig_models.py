@@ -352,6 +352,8 @@ def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
         meshes.append(dict(id=mesh.id, name=mesh.name, region=mesh.region, source_node=mesh.source_node,
                            material=mesh.material, positions=prefix+'.positions', triangles=prefix+'.triangles',
                            attributes=attributes, morphs=morphs, morph_defaults=mesh.morph_defaults))
+        if mesh.fixture:
+            meshes[-1]['fixture'] = True
     images = []
     for i, image in enumerate(geometry.images):
         name = f'image{i}'; arrays[name] = np.frombuffer(image.data, dtype='u1')
@@ -371,7 +373,8 @@ def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max
     meshes = [Mesh(m['id'], arrays[m['positions']], arrays[m['triangles']], m['material'],
                    {k: arrays[v] for k, v in m['attributes'].items()},
                    {k: {s: arrays[v] for s, v in fields.items()} for k, fields in m['morphs'].items()},
-                   m['name'], m['region'], m['source_node'], m.get('morph_defaults', {})) for m in meta['meshes']]
+                   m['name'], m['region'], m['source_node'], m.get('morph_defaults', {}),
+                   m.get('fixture', False)) for m in meta['meshes']]
     # Distinct image metadata can legally share one native byte vector. Retain
     # one immutable byte copy per data key, not an unbudgeted copy per reference.
     encoded_images = {}

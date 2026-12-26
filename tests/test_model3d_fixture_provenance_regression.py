@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 import numpy as np
@@ -24,7 +25,7 @@ from rig_errors import RigError
 from rig_gltf import export_geometry, export_gltf
 from rig_import import load_character_model
 from rig_jobs import create_run, save_rig
-from rig_models import Geometry, load_rig
+from rig_models import Geometry, load_geometry, load_rig, save_geometry
 from rig_obj import FIXTURE_COMMENT, import_obj
 from rig_retarget import retarget_animation
 from test_model3d_mesh_asset import provenance, record, source
@@ -104,6 +105,34 @@ class FixtureProvenanceRegression(unittest.TestCase):
                 self.assertNotIn(b'hatchSource', path.read_bytes())
                 self.assertFalse(any('fixture' in text for text in manifest['limitations']))
                 self.assertIs(create_run(path, self.root / f'rig-{name}').manifest['source']['fixture'], False)
+
+    def test_native_geometry_preserves_each_mesh_and_exports_its_mark(self):
+        real = load_character_model(self.source('native-real.glb', fixture=False, kind='torus')).geometry
+        test = load_character_model(self.source('native-test.glb', fixture=True)).geometry
+        for geometries, expected in (((real, test), [False, True]), ((test, real), [True, False])):
+            with self.subTest(expected=expected):
+                native = save_geometry(self.root, combine(*geometries))
+                restored = load_geometry(self.root, native)
+                self.assertEqual([mesh.fixture for mesh in restored.meshes], expected)
+                for extension in FORMATS:
+                    folder = self.root / f'native-{expected[0]}-{extension}'
+                    export_mesh(restored, folder, format=extension)
+                    path = folder / f'model.{extension}'
+                    self.assertTrue(marked(path))
+                restored.meshes = [mesh for mesh in restored.meshes if not mesh.fixture]
+                path = self.root / f'native-real-{expected[0]}.glb'
+                export_geometry(restored, path)
+                self.assertFalse(marked(path))
+
+    def test_unmarked_native_bundle_omits_mark_and_loads_as_legacy(self):
+        geometry = load_character_model(self.source('legacy.glb', fixture=False)).geometry
+        native = save_geometry(self.root, geometry)
+        with zipfile.ZipFile(self.root / native['data']['path']) as archive:
+            metadata = json.loads(archive.read('metadata.json'))
+        self.assertTrue(all('fixture' not in mesh for mesh in metadata['meshes']))
+        restored = load_geometry(self.root, native)
+        self.assertFalse(restored.fixture)
+        self.assertEqual(save_geometry(self.root, restored), native)
 
     def test_editing_the_import_record_neither_removes_nor_adds_the_mark(self):
         plain, fixture = self.source('plain.glb', fixture=False), self.source('fixture.glb', fixture=True)
