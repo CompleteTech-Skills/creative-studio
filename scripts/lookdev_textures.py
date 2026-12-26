@@ -84,12 +84,25 @@ def _finite(value, low=None, high=None, name="value"):
     return float(value)
 
 
-def _numbers(value, code, name, dtype=None):
+def _numbers(value, code, name, dtype=None, *, max_elements, max_rows=None):
     """Array of real numbers. NumPy alone would also read "1" and True as 1."""
     np = _np()
     try:
-        if isinstance(value, np.ndarray) and value.dtype.kind != "O":
-            real = value.dtype.kind in "iuf"
+        # Buffer views retain their native dtype and shape without boxing their contents.
+        if isinstance(value, np.ndarray):
+            native = value
+        elif isinstance(value, bytes):
+            native = None
+        else:
+            try:
+                native = np.asarray(memoryview(value))
+            except TypeError:
+                native = None
+        if native is not None:
+            require(native.size <= max_elements and (max_rows is None or native.ndim == 0 or native.shape[0] <= max_rows),
+                    code, name + " exceeds its supported size.")
+        if native is not None and native.dtype.kind != "O":
+            real = native.dtype.kind in "iuf"
         else:
             real = all(issubclass(kind, (Real, Decimal)) and kind not in (bool, np.timedelta64)
                        for kind in set(map(type, np.asarray(value, object).ravel())))
@@ -433,7 +446,7 @@ def procedural_maps(kind, *, width=256, height=256, seed=0, scale=1.0, frequency
     frequency = _finite(frequency, 0.01, 1024, "frequency")
     variation = _finite(variation, 0, 1, "variation")
     turbulence = _finite(turbulence, 0, 1, "turbulence")
-    low, high = (_numbers(color, "TEXTURE_COLOR", "Color components", np.float32) for color in (color_low, color_high))
+    low, high = (_numbers(color, "TEXTURE_COLOR", "Color components", np.float32, max_elements=3) for color in (color_low, color_high))
     require(low.shape == high.shape == (3,) and np.isfinite(low).all() and np.isfinite(high).all()
             and (low >= 0).all() and (high <= 1).all() and (high >= low).all(),
             "TEXTURE_COLOR", "Colors must be ordered linear RGB values in [0,1].")
@@ -556,8 +569,8 @@ def pack_channels(textures, *, channels=("r", "r", "r"), limits=Limits()):
 def transform_uv(uv, *, scale=(1,1), offset=(0,0), rotation=0.0, wrap="repeat"):
     """glTF KHR_texture_transform order: scale, rotate around origin, translate."""
     np = _np()
-    values, scale, offset = (_numbers(value, "TEXTURE_UV", name, np.float64) for value, name in
-                             ((uv, "UVs"), (scale, "UV scale"), (offset, "UV offset")))
+    values, scale, offset = (_numbers(value, "TEXTURE_UV", name, np.float64, max_elements=limit, max_rows=rows) for value, name, limit, rows in
+                             ((uv, "UVs", 2_000_000, 1_000_000), (scale, "UV scale", 2, 2), (offset, "UV offset", 2, 2)))
     require(values.ndim==2 and values.shape[1]==2 and len(values)<=1_000_000 and scale.shape==offset.shape==(2,)
             and np.isfinite(values).all() and np.isfinite(scale).all() and np.isfinite(offset).all(),
             "TEXTURE_UV", "UV transform requires bounded finite Nx2 UVs and 2D scale/offset.")
@@ -581,7 +594,7 @@ def validate_uvs(uv_sets, triangles, *, tangents=None, max_pairs=1_000_000):
     """
     np = _np()
     require(type(max_pairs) is int and 0<=max_pairs<=1_000_000, "TEXTURE_LIMIT", "Invalid pair-work bound.")
-    faces=_numbers(triangles,"TEXTURE_UV","Triangle indices")
+    faces=_numbers(triangles,"TEXTURE_UV","Triangle indices",max_elements=300_000,max_rows=100_000)
     require(faces.ndim==2 and faces.shape[1]==3 and len(faces)<=100_000 and np.issubdtype(faces.dtype,np.integer)
             and (faces>=0).all(), "TEXTURE_UV", "Expected bounded nonnegative integer triangle indices.")
     require(isinstance(uv_sets,(list,tuple)) and len(uv_sets)<=8, "TEXTURE_UV", "At most eight UV sets are supported.")
@@ -686,7 +699,7 @@ def validate_uvs(uv_sets, triangles, *, tangents=None, max_pairs=1_000_000):
 
     vertex_count = None
     for index, values in enumerate(uv_sets):
-        values = _numbers(values, "TEXTURE_UV", "UVs", np.float64)
+        values = _numbers(values, "TEXTURE_UV", "UVs", np.float64, max_elements=2_000_000, max_rows=1_000_000)
         require(values.ndim==2 and values.shape[1]==2 and len(values)<=1_000_000 and np.isfinite(values).all()
                 and (not faces.size or int(faces.max())<len(values)), "TEXTURE_UV", "UV set does not cover finite mesh vertices.")
         if vertex_count is None:
@@ -698,7 +711,7 @@ def validate_uvs(uv_sets, triangles, *, tangents=None, max_pairs=1_000_000):
         except FloatingPointError as exc:
             raise RigError("TEXTURE_UV", "UV overlap arithmetic exceeded the finite numeric range.") from exc
     if tangents is not None:
-        tangent=_numbers(tangents,"TEXTURE_TANGENT","Tangents",np.float64)
+        tangent=_numbers(tangents,"TEXTURE_TANGENT","Tangents",np.float64,max_elements=4*(vertex_count or 0),max_rows=vertex_count or 0)
         require(vertex_count is not None and tangent.shape==(vertex_count,4) and np.isfinite(tangent).all()
                 and np.allclose(np.linalg.norm(tangent[:,:3],axis=1),1,atol=1e-5)
                 and np.isin(tangent[:,3],(-1,1)).all(),"TEXTURE_TANGENT","Tangents require unit XYZ and +/-1 handedness.")
@@ -706,7 +719,7 @@ def validate_uvs(uv_sets, triangles, *, tangents=None, max_pairs=1_000_000):
 
 
 def project_uvs(positions, *, mode="planar", axis="z"):
-    np=_np();vertices=_numbers(positions,"TEXTURE_UV","Positions",np.float64)
+    np=_np();vertices=_numbers(positions,"TEXTURE_UV","Positions",np.float64,max_elements=3_000_000,max_rows=1_000_000)
     require(vertices.ndim==2 and vertices.shape[1]==3 and len(vertices)<=1_000_000 and np.isfinite(vertices).all(),
             "TEXTURE_UV","Expected bounded finite positions.")
     require(mode in ("planar","cylindrical","spherical") and axis in "xyz" and len(axis)==1,

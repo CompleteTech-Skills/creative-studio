@@ -227,6 +227,40 @@ class TextureTests(unittest.TestCase):
         with self.assertRaises(RigError) as caught:t.validate_uvs([uv],[[0,1,10**400]])
         self.assertEqual(caught.exception.report['code'],'TEXTURE_UV')
 
+    def test_numeric_buffers_are_bounded_before_conversion(self):
+        from unittest import mock
+        # Broadcasting supplies a huge logical buffer without allocating its contents.
+        def view(width, dtype=np.float32):
+            return np.broadcast_to(np.zeros((1, width), dtype), (100_000_000, width))
+
+        uv = [[0, 0], [1, 0], [0, 1]]
+        cases = [
+            (lambda v: t.transform_uv(v), 2, 'TEXTURE_UV'),
+            (lambda v: t.transform_uv(uv, scale=v), 2, 'TEXTURE_UV'),
+            (lambda v: t.transform_uv(uv, offset=v), 2, 'TEXTURE_UV'),
+            (lambda v: t.validate_uvs([uv], v), 3, 'TEXTURE_UV'),
+            (lambda v: t.validate_uvs([v], [[0, 1, 2]]), 2, 'TEXTURE_UV'),
+            (lambda v: t.validate_uvs([uv], [[0, 1, 2]], tangents=v), 4, 'TEXTURE_TANGENT'),
+            (lambda v: t.project_uvs(v), 3, 'TEXTURE_UV'),
+            (lambda v: t.procedural_maps('clay', width=1, height=1, color_low=v), 3, 'TEXTURE_COLOR'),
+        ]
+        original = np.asarray
+        def guarded(value, dtype=None, *args, **kwargs):
+            if dtype is not None and getattr(value, 'size', 0) > 4_000_000:
+                raise AssertionError('oversized input converted before validation')
+            if dtype is not None and isinstance(value, memoryview) and value.nbytes > 16_000_000:
+                raise AssertionError('oversized buffer converted before validation')
+            return original(value, dtype, *args, **kwargs)
+        for call, width, code in cases:
+            for as_buffer in (False, True):
+                value = view(width)
+                if as_buffer: value = memoryview(value)
+                with self.subTest(code=code, width=width, buffer=as_buffer), mock.patch.object(np, 'asarray', side_effect=guarded):
+                    with self.assertRaises(RigError) as caught: call(value)
+                    self.assertEqual(caught.exception.report['code'], code)
+        np.testing.assert_array_equal(t.transform_uv(memoryview(np.array([[.25, .5]])), wrap='none'), [[.25, .5]])
+        with self.assertRaises(RigError): t.transform_uv(memoryview(np.array([[True, False]])))
+
     def test_array_inputs_keep_every_kind_of_real_number(self):
         from decimal import Decimal
         from fractions import Fraction
