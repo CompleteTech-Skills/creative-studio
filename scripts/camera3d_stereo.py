@@ -13,7 +13,7 @@ import sys
 import camera3d_contracts
 from camera3d_stereo_contracts import (CAMERA, CUBE_FACES, DEFAULT_IPD_M, EYES, EYE_PLACEMENTS, KINDS, LAYOUTS,
                                        MAX_FILE_BYTES, MAX_PIXELS, MAX_SIDE, PACKINGS, PROJECTION_MODES,
-                                       STAGE, VERSION, file_references, validate_contract)
+                                       STAGE, VERSION, file_references, register_path, validate_contract)
 from rig_errors import RigError, decode_json, open_payload, require
 
 MAX_RECORD_BYTES = camera3d_contracts.MAX_BYTES
@@ -70,12 +70,11 @@ def _read_record(root, name, where, sha256=None):
         raise RigError(exc.report['code'], message, stage=STAGE, asset=where) from None
 
 
-def _verify(root, value, prefix=''):
-    """Check every file a valid record declares; return their paths."""
-    paths = set()
+def _verify(root, value, paths, prefix=''):
+    """Check every declared file against the same root and path map."""
     for where, item in file_references(value):
         where = prefix + where
-        paths.add(item['path'])
+        register_path(paths, item, where)
         if 'kind' not in item:
             digest, remaining = hashlib.sha256(), item['bytes']
             with _open(root, item['path'], where) as (stream, info):
@@ -101,8 +100,7 @@ def _verify(root, value, prefix=''):
         require(all(document[name] == item[name] for name in ('kind', 'id', 'version')), 'STEREO_REFERENCE',
                 'The referenced record has another kind, id or version.', stage=STAGE, asset=where)
         if item['kind'] != CAMERA:
-            paths |= _verify(root, document, where)
-    return paths
+            _verify(root, document, paths, where)
 
 
 def validate_file(path, root=None):
@@ -117,7 +115,8 @@ def validate_file(path, root=None):
     for directory, option in ((folder, 'The folder of --file'), (root, '--root')):
         require(os.path.isdir(directory), 'STEREO_IO', option + ' is not an existing folder.', stage=STAGE)
     value = validate_contract(_read_record(folder, path.name, '--file'))
-    files = _verify(root, value)
+    files = {}
+    _verify(root, value, files)
     return dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],
                 contract_valid=True, references_verified=True, files=len(files), rendered=False,
                 network_calls=False)

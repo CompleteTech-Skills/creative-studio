@@ -408,6 +408,24 @@ class FileTests(unittest.TestCase):
                 self.assertEqual((report['ok'], report['references_verified'], report['files'], report['rendered']),
                                  (True, True, files, False))
 
+    def test_panorama_and_rig_share_one_portable_path_map(self):
+        camera = reference('main-camera.json', self.camera)
+        inner = self.write('rig.json', rig(camera=camera))
+        link = reference('rig.json', inner, STEREO_RIG, 'sample')
+        payload = dict(path=camera['path'], sha256=camera['sha256'], bytes=len(self.camera))
+        value = pano('vr180_sbs', 'half_equirectangular', (1024, 1024), camera=link,
+                     horizon=dict(level=True, tilt_rad=None), extensions=[dict(namespace='notes', payload=payload)])
+        self.write('record.json', value)
+        report = self.run_cli('validate', '--file', self.root / 'record.json')
+        self.assertEqual((report['ok'], report['files']), (True, 2))
+
+        self.write('Main-camera.json', self.camera)
+        for field, changed in (('path', 'Main-camera.json'), ('sha256', '0' * 64)):
+            with self.subTest(field=field):
+                self.fails(edit(value, 'extensions/0/payload/' + field, changed),
+                           'STEREO_PATH', '/extensions/0/payload')
+        self.fails(edit(value, 'extensions/0/payload/bytes', 1), 'STEREO_SIZE', '/extensions/0/payload')
+
     def test_root_and_extension_payloads(self):
         (self.root / 'shots').mkdir()
         notes = self.write('notes.txt', b'notes')

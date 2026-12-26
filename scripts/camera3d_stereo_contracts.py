@@ -214,6 +214,14 @@ def _schema_check(value, kind):
                    expected=expected)
 
 
+def register_path(paths, item, where):
+    """Require one spelling and digest per portable path under a shared root."""
+    key = unicodedata.normalize('NFC', item['path']).casefold()
+    entry = (item['path'], item['sha256'])
+    _check(paths.setdefault(key, entry) == entry, 'STEREO_PATH',
+           'Two records disagree about one file, or their paths differ only in case.', where)
+
+
 def validate_contract(value):
     """Validate strict shape and internal consistency; never read files or render."""
     try:
@@ -233,7 +241,5 @@ def validate_contract(value):
         except ValueError:
             raise RigError('STEREO_PATH', 'Use a relative path that is portable to every system.', stage=STAGE,
                            asset=where) from None
-        path = paths.setdefault(unicodedata.normalize('NFC', item['path']).casefold(), item)
-        _check((path['path'], path['sha256']) == (item['path'], item['sha256']), 'STEREO_PATH',
-               'Two records disagree about one file, or their paths differ only in case.', where)
+        register_path(paths, item, where)
     return value
