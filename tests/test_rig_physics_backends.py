@@ -1000,13 +1000,20 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
         for number in (signal.SIGTERM,signal.SIGKILL):
             with self.subTest(signal=number.name):
                 temporary=self.path/number.name;temporary.mkdir(mode=0o700)
-                environment=dict(os.environ,TMPDIR=str(temporary));environment.pop('HATCH_PHYSICS_SLOT_ROOT',None)
+                slot = self.path / ('slot-' + number.name)
+                environment = dict(os.environ, TMPDIR=str(temporary), HATCH_PHYSICS_SLOT_ROOT=str(slot))
+
+                def probe_slot():
+                    with physics._slot(slot):
+                        pass
+
                 command=subprocess.Popen([sys.executable,physics.__file__,'demo',*selection,str(self.path/('demo-'+number.name))],
                     env=environment,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                     preexec_fn=reset_termination_signals)
                 worker = None
                 try:
                     worker = self._stop_started_solver(command, temporary)
+                    error_code(self, 'PHYSICS_BUSY', probe_slot)
                     exited = select.poll()
                     exited.register(worker, select.POLLIN)
                     self.assertFalse(exited.poll(0), 'The solver exited before the command was signalled.')
@@ -1024,17 +1031,17 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
                         finally:
                             os.close(worker)
                 # The slot has its own lifetime and may take a moment to release.
-                with patch.object(physics.tempfile,'gettempdir',return_value=str(temporary)):
-                    deadline=time.monotonic()+5
-                    while True:
-                        try:
-                            with physics._slot():break
-                        except physics.BackendError as exc:
-                            self.assertEqual(exc.report['code'], 'PHYSICS_BUSY')
-                            self.assertLess(time.monotonic(),deadline,'The physics slot stayed busy after the solver exited.')
-                            time.sleep(.02)
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        probe_slot()
+                        break
+                    except physics.BackendError as exc:
+                        self.assertEqual(exc.report['code'], 'PHYSICS_BUSY')
+                        self.assertLess(time.monotonic(), deadline, 'The physics slot stayed busy after the solver exited.')
+                        time.sleep(.02)
                 if number==signal.SIGTERM:
-                    self.assertEqual([path.name for path in temporary.iterdir() if not path.name.startswith('hatch-physics-workers-')],[])
+                    self.assertEqual(list(temporary.iterdir()), [])
                     self.assertEqual(list(self.path.glob('.demo-*')),[])
 
     def test_missing_outputs_are_failure_even_if_process_reports_success(self):
