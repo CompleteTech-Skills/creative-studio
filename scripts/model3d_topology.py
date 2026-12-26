@@ -12,6 +12,7 @@ import math
 from collections import deque
 from dataclasses import replace
 from fractions import Fraction
+from itertools import groupby
 import numpy as np
 
 from rig_contracts import DEFAULT_LIMITS
@@ -41,14 +42,19 @@ def _check_working_set(vertices, triangles, attribute_bytes, limits):
             'MODEL3D_TOPOLOGY_LIMIT', 'Topology working set exceeds memory budget.')
 
 
-def _check(mesh, limits=None, *, vertices=None, triangles=None):
-    limits = _limits(limits)
+def _mesh_arrays(mesh):
     require(isinstance(mesh, Mesh), 'MODEL3D_TOPOLOGY', 'Expected a native Mesh.')
     v, t = mesh.positions, mesh.triangles
     require(isinstance(v, np.ndarray) and isinstance(t, np.ndarray)
             and v.ndim == t.ndim == 2 and v.shape[1:] == t.shape[1:] == (3,)
             and v.dtype.kind in 'fiu' and t.dtype.kind in 'iu',
             'MODEL3D_TOPOLOGY', 'Expected numeric native positions and integer triangle arrays.')
+    return v, t
+
+
+def _check(mesh, limits=None, *, vertices=None, triangles=None):
+    limits = _limits(limits)
+    v, t = _mesh_arrays(mesh)
     nv, nt = len(v) if vertices is None else vertices, len(t) if triangles is None else triangles
     require(nv <= limits['vertices'] and nt <= limits['triangles'],
             'MODEL3D_TOPOLOGY_LIMIT', 'Topology output exceeds vertex/triangle budget.')
@@ -232,10 +238,10 @@ def _refine_crease_faces(mesh, cross, logs, error, faces):
 
 def _normals(mesh):
     cross, logs = _face_vectors(mesh)
-    return _vertex_normals(mesh.triangles, len(mesh.positions), cross, logs)
+    return _unit_vertex_normals(_vertex_normal_sums(mesh.triangles, len(mesh.positions), cross, logs))
 
 
-def _vertex_normals(triangles, vertices, cross, logs):
+def _vertex_normal_sums(triangles, vertices, cross, logs):
     maximum = np.full(vertices, -np.inf)
     for i in range(3):
         np.maximum.at(maximum, triangles[:, i], logs)
@@ -246,6 +252,10 @@ def _vertex_normals(triangles, vertices, cross, logs):
         valid = np.isfinite(logs) & np.isfinite(maximum[corner])
         weight[valid] = np.exp(logs[valid]-maximum[corner[valid]])
         np.add.at(normals, corner, cross * weight[:, None])
+    return normals
+
+
+def _unit_vertex_normals(normals):
     # Normalize each vertex independently: tiny disconnected components keep
     # their own valid normals instead of inheriting a whole-mesh area cutoff.
     scale = np.max(np.abs(normals), axis=1)
@@ -254,6 +264,33 @@ def _vertex_normals(triangles, vertices, cross, logs):
     normals /= scale[:, None]
     length = np.linalg.norm(normals, axis=1)
     return normals / length[:, None]
+
+
+def _crease_vertex_normals(mesh, groups, vertices, cross, logs, error, measurable):
+    faces = np.flatnonzero(measurable)
+    normals = _vertex_normal_sums(groups, vertices, cross[faces], logs[faces])
+    count = np.bincount(groups.ravel(), minlength=vertices)
+    relative_error = np.zeros(vertices)
+    np.maximum.at(relative_error, groups, np.deg2rad(error[faces, None]))
+    # The scaled cross-product bound also covers relative area error. Each
+    # weighted component is at most one, so the fan size bounds total error.
+    # Allow for rounding in the log/exp weights across the supported exponent
+    # range and for up to one floating-point addition per incident corner.
+    eps = np.finfo(np.float64).eps
+    bound = count * (relative_error + 1e-10 + 2 * count * eps)
+    uncertain = (count > 1) & (np.max(np.abs(normals), axis=1) <= bound)
+    rows, columns = np.nonzero(uncertain[groups])
+    selected = groups[rows, columns]
+    # Keep just one exact sum at a time, even when many fans cancel.
+    for group, entries in groupby(np.argsort(selected), key=selected.__getitem__):
+        total = [0, 0, 0]
+        for entry in entries:
+            face = faces[rows[entry]]
+            area = _exact_cross(mesh.positions[mesh.triangles[face]])
+            total = [a + b for a, b in zip(total, area)]
+        scale = max(map(abs, total))
+        normals[group] = [float(component / scale) for component in total] if scale else 0
+    return _unit_vertex_normals(normals)
 
 
 def topology_report(mesh: Mesh, limits=None) -> dict:
@@ -607,7 +644,7 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
     normals = {}
     if corners:
         roots, group = np.unique([_root(parent, c) for c in corners], return_inverse=True)
-        smoothed = _vertex_normals(group.reshape(-1, 3), len(roots), cross[measurable], logs[measurable])
+        smoothed = _crease_vertex_normals(mesh, group.reshape(-1, 3), len(roots), cross, logs, error, measurable)
         normals = dict(zip(roots.tolist(), smoothed))
     # Regions meeting only at this vertex need no split when their normals agree.
     agreeing = {}
@@ -676,6 +713,9 @@ def split_geometry_normals(geometry: Geometry, crease_angle_deg=30.0, *, limits=
     """Apply split_normals_by_angle to each mesh; separate meshes never smooth together."""
     require(isinstance(geometry, Geometry), 'MODEL3D_TOPOLOGY', 'Expected native Geometry.')
     limits = _limits(limits)
+    for mesh in geometry.meshes:
+        _mesh_arrays(mesh)
+    require(geometry.triangle_count <= limits['triangles'], 'RIG_LIMIT_TRIANGLES', 'Triangle budget exceeded.')
     vertices = 0
     allocation = sum(len(image.data) for image in geometry.images)
 

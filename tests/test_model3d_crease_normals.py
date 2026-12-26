@@ -2,7 +2,7 @@
 import contextlib
 import copy
 import io
-from itertools import combinations
+from itertools import combinations, permutations
 import json
 from pathlib import Path
 import sys
@@ -278,6 +278,37 @@ class CreaseNormals(unittest.TestCase):
         expected /= np.linalg.norm(expected, axis=1)[:, None]
         np.testing.assert_allclose(result.attributes['NORMAL'], expected, atol=1e-12)
 
+    def test_nearly_cancelling_fan_keeps_its_residual_in_every_face_order(self):
+        triangles = np.array([[0, 1, 2], [3, 0, 1], [0, 4, 1]])
+        for height in (2.**-60, np.finfo(np.float64).smallest_subnormal):
+            positions = np.array([[0., 0, 0], [1, 0, 0], [0, 4, 0], [0, height, 0], [1, 4, 0]])
+            for order in permutations(range(len(triangles))):
+                with self.subTest(height=height, order=order):
+                    source = Mesh('fan', positions, triangles[list(order)])
+                    result = split_normals_by_angle(source, 180)
+                    self.assertShaded(result, source)
+                    np.testing.assert_array_equal(result.triangles, source.triangles)
+                    np.testing.assert_array_equal(result.attributes['NORMAL'][:2], [[0, 0, 1]]*2)
+
+    def test_nearly_cancelling_hinge_recovers_the_area_lost_in_edge_subtraction(self):
+        height = 2.**-60
+        positions = np.array([[0., height, 0], [1, height, 0], [0, 1, 0], [1, -1, height]])
+        source = Mesh('hinge', positions, np.array([[0, 1, 2], [0, 1, 3]]))
+        result = split_normals_by_angle(source, 180)
+        self.assertShaded(result, source)
+        # The two area vectors sum to (0, -height, -2*height).
+        expected = np.tile(np.array([0, -1, -2]) / np.sqrt(5), (2, 1))
+        np.testing.assert_allclose(result.attributes['NORMAL'][:2], expected, atol=1e-12)
+
+    def test_exactly_cancelling_fan_fails_even_when_rounded_sum_is_nonzero(self):
+        height = 2.**-60
+        positions = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, height, 0], [1, 1, 0], [1, height, 0]])
+        triangles = np.array([[0, 1, 2], [0, 1, 3], [0, 4, 1], [0, 5, 1]])
+        for order in permutations(range(len(triangles))):
+            with self.subTest(order=order):
+                source = Mesh('fan', positions, triangles[list(order)])
+                self.assertCode('MODEL3D_TOPOLOGY_NORMAL', lambda: split_normals_by_angle(source, 180))
+
     def test_cancellation_does_not_create_a_false_crease(self):
         positions = np.array([[0., 0, 0], [3, 2, 1], [3, 2.0000000000000444, 1], [1.052, -2.739, 2.322]])
         triangles = np.array([[0, 1, 2], [1, 0, 3]])
@@ -377,6 +408,18 @@ class CreaseNormals(unittest.TestCase):
         with patch.object(model3d_topology, '_select', wraps=model3d_topology._select) as select:
             self.assertCode('RIG_LIMIT_VERTICES', lambda: split_geometry_normals(geometry, limits=dict(vertices=47)))
             select.assert_called_once()
+
+    def test_geometry_total_triangle_budget_is_checked_before_any_split(self):
+        first, second = primitive('box', name='a').mesh, primitive('box', name='b').mesh
+        geometry = Geometry([first, second], [{}])
+        with patch.object(model3d_topology, '_split_normals_by_angle',
+                          wraps=model3d_topology._split_normals_by_angle) as split:
+            for limit in (11, 20):
+                with self.subTest(limit=limit):
+                    self.assertCode('RIG_LIMIT_TRIANGLES', lambda: split_geometry_normals(
+                        geometry, limits=dict(triangles=limit)))
+            split.assert_not_called()
+        self.assertEqual(split_geometry_normals(geometry, limits=dict(triangles=24)).triangle_count, 24)
 
     def test_expanded_morph_budget_is_checked_before_copying_vertices(self):
         t = np.arange(30) / 30
