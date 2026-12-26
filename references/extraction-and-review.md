@@ -61,14 +61,14 @@ python scripts/puppet2d_onionskin.py --frames work/shot/frames --output work/han
 
 `--motion-arc` draws the alpha-weighted center of mass of every frame. `--points` instead follows a tracked socket from `{"points": [[x, y], null, ...]}`, one entry per frame in top-left image pixels; `null` leaves a gap. `--frame` selects one preview by its file number and `--loop` wraps neighbours between the last and first frame. `onion-skin.json` records the options, source hashes, neighbours, measured points and `arc_step_px`, the distance from the previous frame's point, which helps locate spacing pops and timing hitches. The numbers do not decide whether a change is intended.
 
-Choose a new output folder outside any Hatch run. Missing frame numbers, mixed sizes, animated files and unreadable images are rejected. A fully opaque frame hides its ghosts and has no measurable silhouette, so render production shots with a transparent background when you need ghosts; a tracked `--points` arc still works on opaque shots.
+Choose a new output folder outside any Hatch run, package or export. Use regular files without symlinks for frames and tracked points. Missing frame numbers, mixed sizes, animated files and unreadable images are rejected. A fully opaque frame hides its ghosts and has no measurable silhouette, so render production shots with a transparent background when you need ghosts; a tracked `--points` arc still works on opaque shots.
 
 Two existing steps offer the same previews for every state, wrapping only states whose playback loops:
 
 - `inspect_frames.py --onion-skin` writes a new `<json-out name>-onion-skin` folder beside its report. Set `--json-out` to a separate report outside the Hatch run, such as `work/jump-inspection.json`.
 - `hatch.py review-ui --onion-skin` adds a frame slider with the previews to each state in the review desk. Set `--destination` to a folder outside the Hatch run.
 
-Both are off by default. The previews stay outside reviewed artifacts, exports and packages, and never alter `spritesheet.webp`. If preview storage fails, the inspection report and review desk still record their results. The inspection report records the reason in `onion_skin.error` with a null `onion_skin.folder`, and the review desk shows the reason above its form.
+Both are off by default. Keep inspection reports and review desks outside existing packages and exports even when previews are off. The previews stay outside reviewed artifacts, exports and packages, and never alter `spritesheet.webp`. If preview storage fails, the inspection report and review desk still record their results. The inspection report records the reason in `onion_skin.error` with a null `onion_skin.folder`, and the review desk shows the reason above its form.
 
 ## Review desk and receipts
 

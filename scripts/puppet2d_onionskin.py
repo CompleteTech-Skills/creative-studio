@@ -193,7 +193,7 @@ def _read_bounded_input(path, limit, message):
     from asset_library import read_source_bytes
     from rig_errors import RigError
     try:
-        return read_source_bytes(Path(path).resolve(), limit, allow_empty=True)
+        return read_source_bytes(path, limit, allow_empty=True)
     except (RigError, OSError, RuntimeError) as exc:
         raise ValueError(message) from exc
 
@@ -217,7 +217,11 @@ def ordered_frames(folder):
         raise ValueError('frame folder does not exist')
     numbered = {}
     for path in folder.iterdir():
-        if path.suffix.lower() not in FRAME_SUFFIXES or not path.is_file():
+        if path.suffix.lower() not in FRAME_SUFFIXES:
+            continue
+        if path.is_symlink():
+            raise ValueError(f'{path.name}: frame must not be a symbolic link')
+        if not path.is_file():
             continue
         match = re.search(r'([0-9]+)\Z', path.stem)
         if match is None:
@@ -363,19 +367,27 @@ def _render(paths, folder, options, arc, points, only=None):
     return report
 
 
-def require_outside_hatch_run(path):
-    """Keep an already resolved output path outside Hatch's run artifacts."""
-    if any((directory / 'imagegen-jobs.json').is_file() for directory in (path, *path.parents)):
-        raise ValueError('choose a destination outside the Hatch run for onion-skin output')
+def check_output(path, *, onion_skin=True, fresh_desk=None):
+    """Check resolved destinations before creating any files or directories."""
+    path = Path(path).resolve()
+    for directory in (path, *path.parents):
+        if onion_skin and (directory / 'imagegen-jobs.json').is_file():
+            raise ValueError('choose a destination outside the Hatch run for onion-skin output')
+        # A new review desk writes its own export receipt before adding previews.
+        own_export = directory == fresh_desk and path == directory / 'onion-skin'
+        if ((directory / 'receipt.json').is_file() or
+                (not own_export and (directory / 'export-receipt.json').is_file())):
+            raise ValueError('choose a destination outside the Hatch package or export')
+    return path
 
 
-def new_destination(destination, source):
+def new_destination(destination, source, *, fresh_desk=None):
     """Require an unused folder that does not overlap the source frames."""
     path = Path(destination)
     if path.exists() or path.is_symlink():
         raise ValueError(f'onion-skin destination already exists: {path.name}; choose a new folder')
-    path, source = path.parent.resolve() / path.name, Path(source).resolve()
-    require_outside_hatch_run(path)
+    path = check_output(path, fresh_desk=fresh_desk)
+    source = Path(source).resolve()
     if path.is_relative_to(source) or source.is_relative_to(path):
         raise ValueError('onion-skin destination must be outside the source frames')
     return path
@@ -405,7 +417,7 @@ def render_sequence(paths, destination, options=OnionSkinOptions(), *, arc=None,
         return _render(paths, stage, options, arc, points, only)
 
 
-def render_profile_states(frames_root, profile, destination):
+def render_profile_states(frames_root, profile, destination, *, fresh_desk=None):
     """Render every state of an extracted run with center-of-mass arcs.
 
     Unusable states are skipped. If staging or publishing fails, return an
@@ -414,7 +426,7 @@ def render_profile_states(frames_root, profile, destination):
     from profile_spec import indexed_frames
     states = {}
     try:
-        destination = new_destination(destination, frames_root)
+        destination = new_destination(destination, frames_root, fresh_desk=fresh_desk)
         with _published(destination) as stage:
             for state in profile['states']:
                 name = state['id']

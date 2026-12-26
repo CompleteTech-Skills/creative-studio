@@ -14,9 +14,8 @@ def build_review(root, data, destination, *, onion_skin=False):
     import hatch
     from export_assets import export_assets
     out = hatch._destination(root, destination)
-    if onion_skin:
-        from puppet2d_onionskin import render_profile_states, require_outside_hatch_run
-        require_outside_hatch_run(out)
+    from puppet2d_onionskin import check_output, render_profile_states
+    check_output(out, onion_skin=onion_skin)
     template = hatch.review_template(root, data)
     if out.exists():
         raise ValueError('review destination must be new; rebuild after artifact changes')
@@ -38,7 +37,7 @@ def build_review(root, data, destination, *, onion_skin=False):
     hatch.atomic(out / 'style-provenance.json', style)
     skins = {}
     if onion_skin:
-        skins = {'onion_skin': render_profile_states(root / 'frames', profile, out / 'onion-skin')}
+        skins = {'onion_skin': render_profile_states(root / 'frames', profile, out / 'onion-skin', fresh_desk=out)}
     payload = json.dumps({**skins, 'template': template, 'evidence': evidence,
         'state_guidance': {state['id']: {'purpose': state['purpose'],
             'generation': state['generation'], 'playback': state.get('playback', {}),

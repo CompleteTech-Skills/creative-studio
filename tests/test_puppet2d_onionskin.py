@@ -41,7 +41,7 @@ class Workspace(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='onion-skin-')
         self.addCleanup(self.temp.cleanup)
-        self.home = Path(self.temp.name)
+        self.home = Path(self.temp.name).resolve()
 
     def sequence(self, images, name='frames', pattern='{:02d}.png'):
         folder = self.home / name
@@ -222,6 +222,31 @@ class SequenceTests(Workspace):
         self.assertEqual([f['center_of_mass'] for f in report['frames']], [None] * 3)
         with Image.open(self.home / 'out/00.png') as image:
             self.assertEqual(image.getpixel((10, 4)), (*OPTIONS().after_tint, 255))
+
+    def test_linked_inputs_are_rejected_before_publication(self):
+        frames = self.sequence([block(1)])
+        external = self.home / 'external.png'
+        block(10).save(external)
+        link = frames / '01.png'
+        try:
+            link.symlink_to(external)
+        except OSError as exc:
+            self.skipTest(f'cannot create symlinks: {exc}')
+        output = self.home / 'out'
+        with self.assertRaisesRegex(ValueError, 'link'):
+            onion.ordered_frames(frames)
+        code, _ = self.run_cli('--frames', frames, '--output', output)
+        self.assertEqual(code, 1)
+        self.assertFalse(output.exists())
+        with self.assertRaisesRegex(ValueError, 'stable regular file'):
+            onion.render_sequence([link], output)
+        self.assertFalse(output.exists())
+        points = self.home / 'points.json'
+        points.write_text('{"points": [null]}', encoding='utf-8')
+        alias = self.home / 'alias.json'
+        alias.symlink_to(points)
+        with self.assertRaisesRegex(ValueError, 'stable JSON'):
+            onion.read_points(alias)
 
     def test_untrusted_frames_fail_without_partial_output(self):
         good = io.BytesIO()
@@ -425,6 +450,42 @@ class InspectionToggleTests(Workspace):
         self.assertEqual(hatch.artifact_hashes(self.root), artifacts)
         hatch.require_review(self.root, self.data)
 
+    def test_existing_deliveries_stay_verifiable(self):
+        record_fixture_review(self.root, self.data)
+        package, export = self.home / 'package', self.home / 'export'
+        hatch.package(self.root, self.data, package)
+        hatch.export(self.root, self.data, export)
+        receipt = hatch.verify_package(package)
+        for delivery in (package, export):
+            with self.subTest(delivery=delivery.name):
+                original = hatch.tree_hashes(delivery)
+                code, result = self.run_cli('--frames', delivery / 'frames/jump',
+                                            '--output', delivery / 'extra/previews')
+                self.assertEqual(code, 1)
+                self.assertIn('outside', result['error'])
+                for enabled in (True, False):
+                    with self.assertRaisesRegex(ValueError, 'outside'):
+                        build_review(self.root, self.data, delivery / 'extra/desk', onion_skin=enabled)
+                    argv = ['inspect_frames.py', '--frames-root', str(self.root / 'frames'),
+                            '--json-out', str(delivery / 'spritesheet.webp')]
+                    if enabled:
+                        argv.append('--onion-skin')
+                    with mock.patch.object(sys, 'argv', argv), contextlib.redirect_stderr(io.StringIO()), \
+                            self.assertRaises(SystemExit) as stop:
+                        inspect_frames.main()
+                    self.assertEqual(stop.exception.code, 2)
+                self.assertFalse((delivery / 'extra').exists())
+                self.assertEqual(hatch.tree_hashes(delivery), original)
+        self.assertEqual(hatch.verify_package(package), receipt)
+
+    def test_package_receipt_alone_protects_resolved_destinations(self):
+        package = self.home / 'package'
+        package.mkdir()
+        (package / 'receipt.json').write_text('{}', encoding='utf-8')
+        output = self.home / 'unused/../package/extra'
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            onion.new_destination(output, self.root / 'frames')
+
     def test_standalone_previews_reject_hatch_run_destinations(self):
         output = self.root / 'final/extra'
         code, result = self.run_cli('--frames', self.root / 'frames/rest', '--output', output)
@@ -439,6 +500,18 @@ class InspectionToggleTests(Workspace):
             build_review(self.root, self.data, output, onion_skin=True)
         self.assertFalse(output.exists())
         hatch.require_valid(self.root, self.data)
+
+    def test_inspection_does_not_follow_a_linked_preview_root(self):
+        alias = self.home / 'alias'
+        try:
+            alias.symlink_to(self.root / 'frames', target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f'cannot create symlinks: {exc}')
+        code, result = self.inspect('review.json', '--frames-root', str(alias), '--onion-skin')
+        self.assertEqual(code, 0)
+        for state in result['onion_skin']['states'].values():
+            self.assertIn('stable regular file', state['skipped'])
+        self.assertFalse(list((self.home / 'review-onion-skin').rglob('*.png')))
 
     def test_inspection_toggle_keeps_reporting_broken_states(self):
         (self.root / 'frames/jump/02.png').unlink()

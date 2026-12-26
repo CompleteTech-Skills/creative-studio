@@ -318,13 +318,11 @@ def main():
                         help='Render previews beside --json-out, which must be outside any Hatch run')
     args = parser.parse_args()
     root = Path(args.frames_root).resolve()
-    json_out = Path(args.json_out).resolve()
-    if args.onion_skin:
-        from puppet2d_onionskin import render_profile_states, require_outside_hatch_run
-        try:
-            require_outside_hatch_run(json_out)
-        except ValueError as exc:
-            parser.error(str(exc))
+    from puppet2d_onionskin import check_output, render_profile_states
+    try:
+        json_out = check_output(args.json_out, onion_skin=args.onion_skin)
+    except ValueError as exc:
+        parser.error(str(exc))
     from profile_spec import load_profile
     args.profile_data = load_profile(args.profile or (root.parent / 'profile.json' if (root.parent / 'profile.json').exists() else None))
     try:
@@ -343,7 +341,7 @@ def main():
     if args.onion_skin:
         previews = json_out.with_name(json_out.stem + '-onion-skin')
         try:
-            result['onion_skin'] = render_profile_states(root, args.profile_data, previews)
+            result['onion_skin'] = render_profile_states(Path(args.frames_root), args.profile_data, previews)
         except ValueError as exc:
             parser.error(str(exc))
     atomic_json(json_out, result)
