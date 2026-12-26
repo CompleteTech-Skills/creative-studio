@@ -80,7 +80,7 @@ def _verify(root, value, prefix=''):
             digest, remaining = hashlib.sha256(), item['bytes']
             with _open(root, item['path'], where) as (stream, info):
                 require(info.st_size == remaining, 'STEREO_SIZE', 'File size does not match its declaration.',
-                        stage=STAGE, asset=where, expected=remaining, observed=info.st_size)
+                        stage=STAGE, asset=where, observed=info.st_size)
                 # Stop at the declared size; open_payload then rejects a file that grew meanwhile.
                 while remaining and (chunk := stream.read(min(1024 * 1024, remaining))):
                     remaining -= len(chunk)

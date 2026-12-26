@@ -132,7 +132,7 @@ class ContractTests(unittest.TestCase):
     def test_unknown_kinds_and_versions(self):
         for value in (None, [], {}, STEREO_RIG, dict(kind='camera3d-camera'), dict(kind=[PANO360]), dict(kind=HOME)):
             with self.subTest(value=value):
-                self.rejects(value, 'STEREO_KIND')
+                self.rejects(value, 'STEREO_KIND', '/kind' if isinstance(value, dict) else '/')
         for value in (rig(), pano()):
             for version in (0, 2, True, 1.0, '1', None):
                 with self.subTest(kind=value['kind'], version=version):
@@ -155,9 +155,10 @@ class ContractTests(unittest.TestCase):
                                 (rig(), 'far_clip_m'), (rig(), 'comfort_max_disparity_deg'),
                                 (pano(), 'view_width_px'), (pano(), 'horizon/tilt_rad/pitch')):
                 with self.subTest(path=path, number=number):
-                    self.rejects(edit(value, path, number), 'RIG_NONFINITE')
+                    self.rejects(edit(value, path, number), 'RIG_NONFINITE', '/')
         # Python may refuse to print this integer in the library's message.
-        self.rejects(edit(pano(), 'view_width_px', 10 ** 5000), 'STEREO_SCHEMA')
+        report = self.rejects(edit(pano(), 'view_width_px', 10 ** 5000), 'STEREO_SCHEMA')
+        self.assertIn(report['asset'], ('/', '/view_width_px'))
 
     def test_ranges(self):
         half_turn = math.pi
@@ -417,8 +418,12 @@ class FileTests(unittest.TestCase):
         report = self.run_cli('validate', '--file', self.root / 'shots/rig.json', '--root', self.root)
         self.assertEqual(report['files'], 2)
         self.fails(None, 'RIG_MISSING_ASSET', '/camera', name='shots/rig.json')
-        self.fails(edit(value, 'extensions/0/payload/bytes', 4), 'STEREO_SIZE', '/extensions/0/payload')
-        self.fails(edit(value, 'extensions/0/payload/bytes', 6), 'STEREO_SIZE', '/extensions/0/payload')
+        for declared in (4, 6):
+            with self.subTest(declared=declared):
+                changed = edit(value, 'extensions/0/payload/bytes', declared)
+                error = self.fails(changed, 'STEREO_SIZE', '/extensions/0/payload')
+                self.assertIsNone(error['expected'])
+                self.assertEqual(error['observed'], len(notes))
         self.fails(edit(value, 'extensions/0/payload/sha256', '0' * 64), 'STEREO_HASH', '/extensions/0/payload')
 
     def test_leveling_with_caller_camera_directly_or_through_rig(self):
@@ -458,9 +463,11 @@ class FileTests(unittest.TestCase):
     def test_hostile_json(self):
         for payload, code in ((b'{"alice": 1, "alice": 2}', 'RIG_JSON_DUPLICATE'), (b'\xff', 'RIG_JSON'),
                               (b'{', 'RIG_JSON'), (b'[' * 70 + b']' * 70, 'RIG_JSON_DEPTH'), (b'{"a": NaN}', 'RIG_NONFINITE'),
-                              (b'{"a": 1e999}', 'RIG_NONFINITE'), (b'"alice"', 'STEREO_KIND')):
+                              (b'{"a": 1e999}', 'RIG_NONFINITE')):
             with self.subTest(payload=payload[:24]):
-                self.fails(payload, code, '--file' if code.startswith('RIG') else None)
+                self.fails(payload, code, '--file')
+        self.fails(b'"alice"', 'STEREO_KIND', '/')
+        self.fails(edit(rig(), 'kind', 'alice'), 'STEREO_KIND', '/kind')
         with mock.patch.object(camera3d_stereo, 'MAX_RECORD_BYTES', 10):
             self.fails(rig(camera=None), 'STEREO_LIMIT', '--file')
 
@@ -504,7 +511,8 @@ class FileTests(unittest.TestCase):
         result = subprocess.run([sys.executable, '-c', code, str(EXAMPLES / 'stereo-rig.json')], cwd=ROOT / 'scripts',
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stderr)['error']['code'], 'STEREO_DEPENDENCY')
+        error = json.loads(result.stderr)['error']
+        self.assertEqual((error['code'], error['asset']), ('STEREO_DEPENDENCY', '/'))
         report = json.loads(result.stdout)
         self.assertEqual(report['camera_axes'], dict(right='+X', up='+Y', forward='-Z'))
         self.assertEqual(report['eye_placements'], ['fixed', 'turning'])

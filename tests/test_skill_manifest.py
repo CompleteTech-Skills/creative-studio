@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # The strictest supported harness refuses a larger entry point at small context sizes.
 MAX_ENTRY_POINT_CHARS = 15_000
-REFERENCE_GUIDES = ('3d-foundations.md', 'cast-production.md', 'lookdev-gaffer.md',
+REFERENCE_GUIDES = ('3d-foundations.md', 'camera3d-stereo-contracts.md', 'cast-production.md', 'lookdev-gaffer.md',
                     'rig-workflow.md', 'state-selection.md', 'style-selection.md')
 LINK = re.compile(r'\]\(([^)\s]+)\)')
 

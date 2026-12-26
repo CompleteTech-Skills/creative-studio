@@ -187,7 +187,7 @@ def _schema_check(value, kind):
         from jsonschema import Draft202012Validator, validators
     except ImportError as exc:
         raise RigError('STEREO_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
-                       stage=STAGE) from exc
+                       stage=STAGE, asset='/') from exc
     # JSON Schema calls 1024.0 an integer, but a consumer cannot use it as an image size.
     strict = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: type(item) is int)
     validator = validators.extend(Draft202012Validator, type_checker=strict)(schemas()[kind + '.schema.json'])
@@ -195,7 +195,7 @@ def _schema_check(value, kind):
         error = next(validator.iter_errors(value), None)
     except ValueError as exc:
         # Python refuses to print an integer of more than 4300 digits in the library's message.
-        raise RigError('STEREO_SCHEMA', 'A number is far outside its allowed range.', stage=STAGE) from exc
+        raise RigError('STEREO_SCHEMA', 'A number is far outside its allowed range.', stage=STAGE, asset='/') from exc
     if error is None:
         return
     while error.validator == 'anyOf':  # Only nullable fields use it, and the value is not null.
@@ -216,10 +216,14 @@ def _schema_check(value, kind):
 
 def validate_contract(value):
     """Validate strict shape and internal consistency; never read files or render."""
-    finite_json(value)
+    try:
+        finite_json(value)
+    except RigError as exc:
+        # The shared JSON check has no schema-safe field names to report.
+        raise RigError(exc.report['code'], exc.report['message'], stage=STAGE, asset='/') from None
     kind = value.get('kind') if isinstance(value, dict) else None
     require(kind in KINDS, 'STEREO_KIND', 'Expected a stereo-camera-rig or pano360-spec document.', stage=STAGE,
-            expected=list(KINDS))
+            asset='/kind' if isinstance(value, dict) else '/', expected=list(KINDS))
     _schema_check(value, kind)
     _SEMANTICS[kind](value)
     paths = {}
