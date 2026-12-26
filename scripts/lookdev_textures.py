@@ -778,21 +778,22 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
     # this parent; the returned receipt makes later byte verification explicit.
     _check_destination(destination)
     require(bool(destination.name), "TEXTURE_EXISTS", "Destination already exists.")
+    supported = os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin')
     # A searchable directory need not be readable. Classify the leaf before
-    # opening its parent; a full-path length failure can still work relative
-    # to the held parent descriptor below.
-    require(_entry_mode(destination, defer_long=True) is None,
+    # opening its parent. Defer full-path length failures only if publication
+    # can retry the lookup relative to the parent descriptor.
+    require(_entry_mode(destination, defer_long=supported) is None,
             "TEXTURE_EXISTS", "Destination already exists.")
     receipt={"schema_version":1,"generator_version":VERSION,"source":{"sha256":texture.source_sha256,"bytes":len(source),
              "file":"source.bin","format":texture.format,"width":texture.width,"height":texture.height,"role":role,"encoding":encoding},
              "attribution":attribution,"license":license_id,"operations":list(operations),"review_status":"unreviewed"}
-    supported = os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin')
     require(supported,
             'TEXTURE_PLATFORM', 'Safe texture-package publication currently requires Linux/macOS; use the asset-library owner on other systems.')
     fd = os.open(parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
     stage_name = '.texture-stage-' + secrets.token_hex(16)
     stage_fd = None
     created = False
+    primary = None
     try:
         for part in parent.parts[1:]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
@@ -823,8 +824,10 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
             raise _destination_failure(ctypes.get_errno(), 'TEXTURE_PUBLISH', 'Texture package could not be published')
         created = False
         os.fsync(fd)
+    except BaseException as error:
+        primary = error
+        raise
     finally:
-        primary = sys.exc_info()[1]
         cleanup_failed = False
         if stage_fd is not None:
             if created:

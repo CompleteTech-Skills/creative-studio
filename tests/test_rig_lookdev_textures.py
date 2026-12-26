@@ -372,12 +372,29 @@ class TextureTests(unittest.TestCase):
                     self.assert_refused(root,root/'parent'/'out','TEXTURE_PATH',message,
                                         during=mock.patch.object(t.os,'lstat',refuse))
 
+    def test_long_leaf_lookup_is_typed_without_relative_publication(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            destination = root / 'out'
+            lstat = os.lstat
+
+            def refuse_leaf(path, **options):
+                if Path(path) == destination:
+                    raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), str(path))
+                return lstat(path, **options)
+
+            with mock.patch.object(t.sys, 'platform', 'win32'), \
+                 mock.patch.object(t.os, 'open', side_effect=AssertionError('opened')):
+                self.assert_refused(root, destination, 'TEXTURE_PATH',
+                                    'Destination name or path is too long for this file system.',
+                                    during=mock.patch.object(t.os, 'lstat', refuse_leaf))
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Requires Linux PATH_MAX behavior.')
     def test_publish_leaf_beyond_path_max(self):
         data=png(np.zeros((2,2,3),np.uint8))
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary).resolve();parent=root
-            while len(os.fsencode(parent)) < 3990:
+            while len(os.fsencode(parent)) < 4000:
                 remaining=4000-len(os.fsencode(parent))-1
                 part='p'*min(240,remaining)
                 parent=parent/part
@@ -488,13 +505,59 @@ class TextureTests(unittest.TestCase):
                 with self.assertRaises(OSError):os.fstat(fd)
             self.assertTrue(any(p.name.startswith('.texture-stage-') for p in root.iterdir()))
 
-    def test_existing_non_utf8_parent_is_refused(self):
-        if os.name != 'posix':self.skipTest('Raw byte names require POSIX.')
+    @unittest.skipUnless(sys.platform.startswith('linux') or sys.platform == 'darwin', 'Native publication required.')
+    def test_final_close_failure_does_not_change_callers_error(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root=Path(temporary).resolve();parent=root/os.fsdecode(b'caf\xe9')
-            try:parent.mkdir()
-            except (OSError,UnicodeError):self.skipTest('Filesystem does not support this byte name.')
-            self.assert_refused(root,parent/'out','TEXTURE_PATH','Destination names must be encodable as file names.')
+            root = Path(temporary).resolve()
+            destination = root / 'out'
+            data = png(np.zeros((2, 2, 3), np.uint8))
+            fsync, close = os.fsync, os.close
+            synced_fd = None
+
+            def record_sync(fd):
+                nonlocal synced_fd
+                fsync(fd)
+                synced_fd = fd
+
+            def fail_last_synced_close(fd):
+                close(fd)
+                if fd == synced_fd:
+                    raise OSError(errno.EIO, os.strerror(errno.EIO), str(root))
+
+            caller_error = RigError('TEXTURE_EXISTS', 'The first destination was taken.')
+            original_report = caller_error.report.copy()
+            try:
+                raise caller_error
+            except RigError:
+                with mock.patch.object(t.os, 'fsync', record_sync), \
+                     mock.patch.object(t.os, 'close', fail_last_synced_close), self.assertRaises(RigError) as caught:
+                    t.publish_texture(data, destination, role='base-color', encoding='srgb',
+                                      attribution='fixture', license_id='CC0')
+            self.assertEqual(caught.exception.report['code'], 'TEXTURE_PUBLISH')
+            self.assertEqual(str(caught.exception), 'Staging cleanup was incomplete.')
+            self.assertNotIn(str(root), ''.join(traceback.format_exception(caught.exception)))
+            self.assertEqual(str(caller_error), 'The first destination was taken.')
+            self.assertEqual(caller_error.report, original_report)
+            self.assertEqual(list(root.iterdir()), [destination])
+            self.assertEqual((destination / 'source.bin').read_bytes(), data)
+
+    @unittest.skipUnless(os.name == 'posix', 'Raw byte names require POSIX.')
+    def test_existing_parent_with_surrogate_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            for byte in range(0x80, 0x100):
+                name = os.fsdecode(b'caf' + bytes([byte]))
+                if not any('\udc80' <= char <= '\udcff' for char in name):
+                    continue
+                parent = root / name
+                try:
+                    parent.mkdir()
+                except (OSError, UnicodeError):
+                    continue
+                self.assert_refused(root, parent / 'out', 'TEXTURE_PATH',
+                                    'Destination names must be encodable as file names.')
+                return
+            self.skipTest('No raw byte name decodes to a surrogate and can be created here.')
 
     def test_failed_rename_is_typed_and_leaves_no_staging_folder(self):
         publishes=sys.platform.startswith('linux') or sys.platform=='darwin'
