@@ -11,6 +11,7 @@ from copy import deepcopy
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -23,11 +24,87 @@ if os.environ.get('HATCH_CAMERA_TEST_SITE'):
     sys.path.append(os.environ['HATCH_CAMERA_TEST_SITE'])
 
 
+def check_limits(bpy, apply_camera, limits, scene, optics, render, world):
+    """Hold the adapter's limits and rotation wrapping against this Blender."""
+    before = len(bpy.data.cameras)
+    probe = bpy.data.cameras.new('limits')
+    owners = {key: probe.dof if key.startswith('aperture_') else probe for key in limits}
+    for key, (setting, low, high) in limits.items():
+        rna = owners[key].bl_rna.properties[key]
+        for expected, actual in ((low, rna.hard_min), (high, rna.hard_max)):
+            if expected is not None and abs(expected - actual) > abs(expected) * 1e-7:
+                raise AssertionError(f'{setting} limit {expected} is {actual} in this Blender')
+    bpy.data.cameras.remove(probe)
+
+    def attempt(section, field, value):
+        document = deepcopy(optics)
+        document[section][field] = value
+        return apply_camera(scene, document, render, world_matrix=world)
+
+    def discard(camera):
+        data = camera.data
+        bpy.data.objects.remove(camera, do_unlink=True)
+        bpy.data.cameras.remove(data)
+
+    lens, dof = 'projection', 'depth_of_field'
+    for section, field, key, accepted, refused in (
+            (lens, 'focal_length_mm', 'lens', (1, math.nextafter(1, 2), 1.5), (math.nextafter(1, 0), .5)),
+            (lens, 'sensor_width_mm', 'sensor_width', (1, math.nextafter(1, 2), 1.5), (math.nextafter(1, 0), .5)),
+            (lens, 'near_clip_m', 'clip_start', (1e-6, math.nextafter(1e-6, 1), 2e-6), (math.nextafter(1e-6, 0), 5e-7)),
+            (dof, 'anamorphic_ratio', 'aperture_ratio', (.01, math.nextafter(.01, 1), .02), (math.nextafter(.01, 0), .005)),
+            (dof, 'aperture_blades', 'aperture_blades', (0, 15, 16, 16.0), (17, 32))):
+        for value in accepted:
+            camera = attempt(section, field, value)
+            observed = getattr(camera.data.dof if section == dof else camera.data, key)
+            if not math.isclose(observed, value, rel_tol=2e-6):
+                raise AssertionError(f'{field} {value} became {observed}')
+            discard(camera)
+        for value in refused:
+            try:
+                attempt(section, field, value)
+            except ValueError as exc:
+                if not str(exc).startswith(f'camera3d Blender supports {field}'):
+                    raise
+            else:
+                raise AssertionError(f'{field} {value} was applied')
+    for angle in (0, 4.0, -4.0, math.pi, -math.pi, 2 * math.pi, 3 * math.pi, math.nextafter(math.pi, 4), 1e9, -1e9):
+        camera = attempt(dof, 'aperture_rotation_rad', angle)
+        observed = camera.data.dof.aperture_rotation
+        if abs(math.sin(observed) - math.sin(angle)) > 1e-6 or abs(math.cos(observed) - math.cos(angle)) > 1e-6:
+            raise AssertionError(f'aperture rotation {angle} became {observed}')
+        discard(camera)
+    # Callers apply one resolved sample per animated frame, so every key is
+    # checked; a refused one must leave the previous sample's camera in place.
+    camera = None
+    for focal in (50, 2, 1, .999, 3):
+        document = deepcopy(optics)
+        document['projection']['focal_length_mm'] = focal
+        try:
+            camera = apply_camera(scene, document, render, world_matrix=world, camera_object=camera)
+        except ValueError:
+            if focal != .999 or camera.data.lens != 1 or scene.camera != camera:
+                raise
+        else:
+            if focal == .999 or camera.data.lens != focal:
+                raise AssertionError(f'animated focal length {focal} was not checked')
+    discard(camera)
+    for size in (dict(width=3), dict(height=3), dict(width=1, pixel_aspect=dict(numerator=201, denominator=1))):
+        try:
+            apply_camera(scene, optics, dict(render, **size), world_matrix=world)
+        except ValueError as exc:
+            if not str(exc).startswith('camera3d Blender supports '):
+                raise
+        else:
+            raise AssertionError(f'raster {size} was applied')
+    if len(bpy.data.cameras) != before:
+        raise AssertionError('Limit checks leaked a camera datablock')
+
+
 def main():
     import bpy
     import numpy as np
     from mathutils import Vector
-    from camera3d_blender import apply_camera
+    from camera3d_blender import BLENDER_LIMITS, apply_camera
     from camera3d_math import projection_matrix, world_transform
     from rig_math import BLENDER_FROM_CANONICAL
 
@@ -63,6 +140,7 @@ def main():
         raise AssertionError('Blender silently admitted an unrepresentable lens')
     if len(bpy.data.cameras) != before_camera_count:
         raise AssertionError('Rejected optics leaked a camera datablock')
+    check_limits(bpy, apply_camera, BLENDER_LIMITS, scene, optics, render, transformed_world)
     for projection_type in ('perspective', 'orthographic'):
         for fit in ('horizontal', 'vertical', 'auto'):
             for gate_fit in ('crop', 'expand'):

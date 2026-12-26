@@ -7,11 +7,12 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from camera3d_blender import camera_world, optical_plan
+from camera3d_blender import BLENDER_LIMITS, _preflight, camera_world, optical_plan
 from camera3d_math import field_of_view, projection_matrix, project, world_transform, scene_camera_optics, with_field_of_view
 
 
@@ -105,6 +106,95 @@ class CameraOptics(unittest.TestCase):
         self.optics['depth_of_field']['aperture_blades'] = 2
         with self.assertRaisesRegex(ValueError, 'blades'):
             optical_plan(self.optics, self.render)
+
+    def rotation(self, radians):
+        self.optics['depth_of_field']['aperture_rotation_rad'] = radians
+        return optical_plan(self.optics, self.render)['aperture_rotation']
+
+    def test_aperture_rotation_wraps_into_blender_range(self):
+        inside = (0, 0.0, 1, .1, -1.5, 1e-9, math.pi, -math.pi,
+                  math.nextafter(math.pi, 0), math.nextafter(-math.pi, 0))
+        for angle in inside:
+            with self.subTest(unchanged=angle):
+                self.assertEqual(self.rotation(angle), angle)
+        for angle, expected in ((4.0, 4.0 - 2 * math.pi), (-4.0, 2 * math.pi - 4.0),
+                                (2 * math.pi, 0), (-2 * math.pi, 0), (5 * math.pi / 2, math.pi / 2),
+                                (math.nextafter(math.pi, 4), -math.pi), (math.nextafter(-math.pi, -4), math.pi)):
+            with self.subTest(wrapped=angle):
+                self.assertAlmostEqual(self.rotation(angle), expected, places=14)
+        for angle in (3 * math.pi, -3 * math.pi, 7, -7, 1e6, -1e6, 1e9, -1e9, 999999999.5):
+            with self.subTest(large=angle):
+                wrapped = self.rotation(angle)
+                self.assertLessEqual(abs(wrapped), math.pi)
+                self.assertAlmostEqual(math.sin(wrapped), math.sin(angle), places=14)
+                self.assertAlmostEqual(math.cos(wrapped), math.cos(angle), places=14)
+                self.assertEqual(self.optics['depth_of_field']['aperture_rotation_rad'], angle)
+        for angle in (float('nan'), float('inf'), float('-inf'), True, 1.1e9):
+            with self.subTest(refused=angle), self.assertRaises(ValueError):
+                self.rotation(angle)
+
+    def test_blender_hard_limits_are_explicit(self):
+        cases = (('projection', 'focal_length_mm', 'lens', 1.0),
+                 ('projection', 'sensor_width_mm', 'sensor_width', 1.0),
+                 ('projection', 'near_clip_m', 'clip_start', 1e-6),
+                 ('depth_of_field', 'anamorphic_ratio', 'aperture_ratio', .01))
+        for section, field, key, low in cases:
+            for value in (low, math.nextafter(low, 1e9), low * 1.5):
+                with self.subTest(field=field, accepted=value):
+                    optics = deepcopy(self.optics)
+                    optics[section][field] = value
+                    self.assertEqual(optical_plan(optics, self.render)[key], value)
+            for value in (math.nextafter(low, 0), low / 2, 5e-324):
+                with self.subTest(field=field, refused=value):
+                    optics = deepcopy(self.optics)
+                    optics[section][field] = value
+                    with self.assertRaisesRegex(ValueError, f'^camera3d Blender supports {field}.* of at least {low:g}$'):
+                        optical_plan(optics, self.render)
+        for blades in (0, 3, 15, 16, 16.0):
+            self.optics['depth_of_field']['aperture_blades'] = blades
+            result = optical_plan(self.optics, self.render)['aperture_blades']
+            self.assertEqual(result, blades)
+            self.assertIs(type(result), int)
+        for blades in (17, 17.0, 32):
+            self.optics['depth_of_field']['aperture_blades'] = blades
+            with self.subTest(blades=blades), self.assertRaisesRegex(ValueError, 'supports aperture_blades of at most 16$'):
+                optical_plan(self.optics, self.render)
+
+    def test_blender_limits_apply_to_the_value_blender_receives(self):
+        projection = self.optics['projection']
+        projection['sensor_width_mm'] = .5
+        self.render.update(overscan=2, max_pixels=360 * 240 * 4)
+        self.assertEqual(optical_plan(self.optics, self.render)['sensor_width'], 1.0)
+        self.render['overscan'] = 1
+        projection['sensor_fit'] = 'vertical'  # The width follows the sensor height.
+        self.assertGreater(optical_plan(self.optics, self.render)['sensor_width'], 1)
+        projection.update(sensor_width_mm=36, sensor_height_mm=.5)
+        with self.assertRaisesRegex(ValueError, 'after fit and overscan of at least 1$'):
+            optical_plan(self.optics, self.render)
+        projection['sensor_height_mm'] = 5e-324
+        self.render.update(width=120, height=360)
+        with self.assertRaisesRegex(ValueError, 'after fit and overscan of at least 1$'):
+            optical_plan(self.optics, self.render)
+        projection.update(sensor_fit='horizontal', sensor_width_mm=5e-324)
+        self.render.update(width=360, height=120)
+        with self.assertRaisesRegex(ValueError, 'after fit and overscan of at least 1$'):
+            optical_plan(self.optics, self.render)
+        # No lens or sensor reaches an orthographic Blender camera.
+        self.optics['projection'] = dict(type='orthographic', orthographic_height_m=.001,
+                                        shift_x=0, shift_y=0, near_clip_m=1e-6, far_clip_m=100)
+        self.assertIsNone(optical_plan(self.optics, self.render)['lens'])
+        self.optics['projection']['near_clip_m'] = 9e-7
+        with self.assertRaisesRegex(ValueError, 'near_clip_m of at least 1e-06$'):
+            optical_plan(self.optics, self.render)
+
+    def test_live_blender_limit_error_names_setting_and_range(self):
+        limits = SimpleNamespace(hard_min=4, hard_max=65536)
+        owner = SimpleNamespace(bl_rna=SimpleNamespace(properties={'resolution_x': limits}))
+        for value in (4, 65536):
+            _preflight(owner, 'resolution_x', value)
+        for value in (3, 65537):
+            with self.assertRaisesRegex(ValueError, '^camera3d Blender supports resolution_x from 4 to 65536$'):
+                _preflight(owner, 'resolution_x', value)
 
     @unittest.skipUnless(os.environ.get('HATCH_CAMERA3D_BLENDER_TEST') == '1', 'explicit actual Blender optical acceptance gate')
     def test_actual_blender_optical_acceptance(self):
