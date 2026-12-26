@@ -384,6 +384,7 @@ flowchart LR
 | `scripts/extract_strip_frames.py` | Conservative slots, shared viewport/scale, masking and hash provenance |
 | `scripts/inspect_frames.py` | Exact files/provenance, geometry, temporal and consistency measurements |
 | `scripts/compose_atlas.py` | Builds the `1536×1872` PNG + WebP atlas |
+| `scripts/export_game_2d.py` | Aseprite and TexturePacker JSON for an existing atlas, whose pixels stay unchanged |
 | `scripts/validate_atlas.py` | Checks geometry, used and unused cells, and transparency |
 | `scripts/make_contact_sheet.py` | Lays out every frame on one sheet for a human-eye check |
 | `scripts/render_animation_previews.py` | Renders one GIF per row so motion can be judged |
