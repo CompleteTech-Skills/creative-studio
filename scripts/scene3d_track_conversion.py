@@ -2,11 +2,12 @@
 
 A shot track holds a node's own transform channel, relative to its parent and
 with its pivot applied. An Animation3D node track says which space its values
-are in. Nothing is evaluated here: ``evaluate_scene`` plays the result.
+are in. Use ``evaluate_scene`` to play the result.
 """
 from __future__ import annotations
 
 from functools import lru_cache
+from itertools import pairwise
 
 import numpy as np
 
@@ -42,7 +43,7 @@ def _shot_shape(track):
     _require(all(not key['time'].get('subframe_ticks') for key in source), 'SCENE3D_TRACK_UNSUPPORTED',
              'Shot keys sit on whole frames; this track has a key between frames.', name)
     # A key's interpolation covers the segment after it, so the last one is never played.
-    modes = {key.get('interpolation', DEFAULT_MODES[prop]) for key in source[:-1]} or {'step'}
+    modes = {key.get('interpolation', DEFAULT_MODES[prop]) for key in source[:-1]} or {DEFAULT_MODES[prop]}
     _require('hermite' not in modes, 'SCENE3D_TRACK_UNSUPPORTED', 'A shot track cannot hold hermite curves.', name)
     _require(len(modes) == 1, 'SCENE3D_TRACK_UNSUPPORTED',
              'A shot track has one interpolation, and this track mixes '+', '.join(sorted(modes))+'.', name)
@@ -128,7 +129,6 @@ class _Channels:
             return quaternion(self.authored['rotation'])
         value = quaternion(self._source('rotation', frame))
         if self._world('rotation'):
-            # Quaternion products keep the sign relation between keys, and so the way round.
             value = quaternion(qmul(self.turn, value))
             self._parent_scale(value)
         return value
@@ -163,22 +163,64 @@ class _Channels:
             return ('rotation',)
         return ()
 
+    @staticmethod
+    def _check_key_limit(name, count):
+        _require(count <= MAX_KEYS, 'SCENE3D_TRACK_LIMIT',
+                 'The '+name+' track needs more than 10,000 keys after conversion.')
+
+    def _add_dependency_frames(self, name, frames, other):
+        source = self.tracks[other]
+        held = source['interpolation'] == 'step'
+        if held and self.tracks[name]['interpolation'] == 'step':
+            return
+        if name == 'scale' and not held:
+            # A shear-free continuous turn keeps the same parent stretch along each axis.
+            return
+        for a, b in pairwise(source['keys']):
+            start, end = a['frame'], b['frame']
+            if end-start <= 1 or a['value'] == b['value']:
+                continue
+            if other == 'rotation':
+                first, last = quaternion(a['value']), quaternion(b['value'])
+                if np.array_equal(first, last) or np.array_equal(first, -last):
+                    continue
+            if held:
+                # Delay a correction for a held change until the last frame before it.
+                frames.add(end-1)
+            else:
+                # Both endpoints are already present, so bound the range before expanding it.
+                self._check_key_limit(name, end-start+1)
+                frames.update(range(start+1, end))
+            self._check_key_limit(name, len(frames))
+
     def frames(self, name):
-        if name not in self.tracks:
-            return set()
-        return set(self.exact[name]).union(*(self.frames(other) for other in self._depends(name)))
+        source = self.tracks[name]
+        frames = set(self.exact[name])
+        if name == 'rotation' and source['interpolation'] == 'slerp':
+            for a, b in pairwise(source['keys']):
+                start, end = a['frame'], b['frame']
+                if end-start > 1 and abs(np.dot(quaternion(a['value']), quaternion(b['value']))) < TOLERANCE:
+                    # Source sampling fixes the direction before rounding can flip a half turn.
+                    frames.add((start+end)//2)
+        for other in self._depends(name):
+            if other in self.tracks:
+                frames.update(self.frames(other))
+                self._check_key_limit(name, len(frames))
+                self._add_dependency_frames(name, frames, other)
+        self._check_key_limit(name, len(frames))
+        return frames
 
     def track(self, name):
         frames = sorted(self.frames(name))
         source = self.tracks[name]
-        _require(len(frames) <= MAX_KEYS, 'SCENE3D_TRACK_LIMIT',
-                 'The '+name+' track needs a key at every rotation and scale key, more than 10,000 in all.')
         values = [getattr(self, name)(frame) for frame in frames]
-        if name == 'rotation' and self._world(name) and source['interpolation'] == 'slerp' and not self.even:
-            # A turn that starts and ends without shear can still pass through it. No
-            # quarter of a shortest turn reaches the next angle that is free of it.
-            for a, b in zip(values, values[1:]):
+        if (name == 'rotation' and (self._world(name) or self._world('scale'))
+                and source['interpolation'] == 'slerp' and not self.even):
+            # The midpoint can be shear-free in a half turn. For a quarter turn,
+            # it can expose shear beyond the tolerance when the first quarter does not.
+            for a, b in pairwise(values):
                 self._parent_scale(slerp(a, b, .25))
+                self._parent_scale(slerp(a, b, .5))
         return dict(source, keys=[dict(frame=frame, value=value.tolist()) for frame, value in zip(frames, values)])
 
 
@@ -229,10 +271,9 @@ def convert_node_tracks(tracks, scene, *, shot=None):
 
     movers, animated = _movers(nodes, shot, converted)
     for identifier, used in spaces.items():
-        if set(used.values()) == {'local'}:
-            continue
-        _require(identifier not in movers, 'SCENE3D_DRIVEN',
-                 'Node '+identifier+' '+movers.get(identifier, '')+', so these tracks alone cannot set its pose.')
+        if any(space != 'local' for space in used.values()):
+            _require(identifier not in movers, 'SCENE3D_DRIVEN',
+                     'Node '+identifier+' '+movers.get(identifier, '')+', so these tracks alone cannot set its pose.')
         parent = np.eye(4)
         cursor = nodes[identifier]['parent']
         if 'world' in used.values() and cursor is not None:
@@ -248,12 +289,6 @@ def convert_node_tracks(tracks, scene, *, shot=None):
 
     result = [channels[track['target']][track['property']] for track in converted]
     for track in result:
-        for key in track['keys']:
-            if track['property'] == 'rotation':
-                # A shot wants unit quaternions more exactly than Animation3D does.
-                key['value'] = quaternion(key['value']).tolist()
-            elif isinstance(key['value'], list):
-                key['value'] = list(key['value'])
         error = next(validator('track').iter_errors(track), None)
         _require(error is None, 'SCENE3D_TRACK_RANGE',
                  'A converted '+track['property']+' key of node '+track['target']+' is outside what a shot allows: ' +

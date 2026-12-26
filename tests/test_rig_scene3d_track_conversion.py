@@ -89,7 +89,7 @@ class TrackConversionTests(unittest.TestCase):
         turns = {5: axis_angle(YAW, 0), 13: axis_angle(YAW, 2.5)}
         scale = decompose(self.world(0))['scale']
         result = self.play([track('translation', places), track('rotation', turns)])
-        self.assertEqual([key['frame'] for key in result['mesh', 'translation']['keys']], [0, 5, 13, 20])
+        self.assertEqual([key['frame'] for key in result['mesh', 'translation']['keys']], [0, *range(5, 14), 20])
         self.assertEqual([key['frame'] for key in result['mesh', 'rotation']['keys']], [5, 13])
         for frame, turn in {0: turns[5], 5: turns[5], 13: turns[13], 20: turns[13]}.items():
             self.assert_pose(frame, np.array([4, 2, -6])*frame/20, turn, scale)
@@ -109,6 +109,42 @@ class TrackConversionTests(unittest.TestCase):
         result = self.play([track('translation', places, mode='step'), track('rotation', turns, mode='step')])
         self.assertEqual({item['interpolation'] for item in result.values()}, {'step'})
         self.assert_pose(14, places[7], turns[7], scale)
+
+    def test_constant_positions_stay_put_during_a_pivot_turn(self):
+        place = [1, 2, 3]
+        turns = {0: axis_angle(YAW, 0), 12: axis_angle(YAW, math.pi/2)}
+        for space in ('parent', 'world'):
+            parent = self.world(0, 'rig') if space == 'parent' else np.eye(4)
+            scale = np.array(self.mesh['transform']['scale']) * (2.5 if space == 'world' else 1)
+            for keys, mode in (({}, None), ({0: place}, None), ({0: place}, 'step')):
+                with self.subTest(space=space, keys=keys, mode=mode):
+                    result = self.play([track('translation', keys, space=space, mode=mode, default_value=place),
+                                        track('rotation', turns, space=space)])
+                    self.assertEqual(result['mesh', 'translation']['interpolation'], 'linear')
+                    for frame in range(13):
+                        expected = parent @ compose(place, slerp(turns[0], turns[12], frame/12), scale)
+                        np.testing.assert_allclose(self.world(frame), expected, atol=1e-6, rtol=0)
+
+    def test_held_pivot_changes_do_not_move_linear_positions_early(self):
+        places = {0: [1, 2, 3], 12: [4, 2, 3]}
+        turns = {0: axis_angle(YAW, 0), 8: axis_angle(YAW, math.pi/2)}
+        scales = {0: [1, 2, 3], 10: [2, 3, 4]}
+        self.play([track('translation', places), track('rotation', turns, mode='step'),
+                   track('scale', scales, mode='step')])
+        for frame in range(13):
+            self.assert_pose(frame, [1+frame/4, 2, 3],
+                             turns[0 if frame < 8 else 8], scales[0 if frame < 10 else 10])
+
+    def test_step_positions_follow_continuous_pivot_scale_and_turn(self):
+        places = {0: [1, 2, 3], 6: [4, 2, 3]}
+        turns = {0: axis_angle(YAW, 0), 12: axis_angle(YAW, math.pi/2)}
+        scales = {0: [1, 2, 3], 16: [3, 4, 5]}
+        self.play([track('translation', places, mode='step'), track('rotation', turns),
+                   track('scale', scales)])
+        for frame in range(17):
+            scale = np.array(scales[0]) + frame/8
+            self.assert_pose(frame, places[0 if frame < 6 else 6],
+                             slerp(turns[0], turns[12], min(frame, 12)/12), scale)
 
     def test_world_scale(self):
         places, turns = self.pair()
@@ -134,9 +170,53 @@ class TrackConversionTests(unittest.TestCase):
         self.refused('SCENE3D_UNREPRESENTABLE', [track('rotation', {0: turns[0], 23: quarter})])
         # Held keys never pass through the turn between them; the scale track needs a key where it jumps.
         result = self.play([track('rotation', {0: turns[0], 12: quarter}, mode='step'), track('scale', {0: [1, 2, 3]})])
-        self.assertEqual([key['frame'] for key in result['mesh', 'scale']['keys']], [0, 12])
+        self.assertEqual([key['frame'] for key in result['mesh', 'scale']['keys']], [0, 11, 12])
         for frame, turn in ((0, turns[0]), (12, quarter)):
             np.testing.assert_allclose(self.world(frame)[:3, :3], compose(rotation=turn, scale=[1, 2, 3])[:3, :3], atol=1e-6)
+
+    def test_world_scale_refuses_intermediate_shear_in_mixed_spaces(self):
+        turns = {0: axis_angle(YAW, 0), 1: axis_angle([1, 0, 0], math.pi/2)}
+        scale = track('scale', {0: [1, 1, 1]})
+        for stretch in ([2, 5, 2], [1, 1+1.1e-6, 1]):
+            self.nodes['rig']['transform']['scale'] = stretch
+            for space in ('local', 'parent'):
+                with self.subTest(space=space, stretch=stretch):
+                    rotation = track('rotation', turns, space=space)
+                    self.refused('SCENE3D_UNREPRESENTABLE', [scale, rotation])
+                    convert_node_tracks([dict(scale, coordinate_space='local'), rotation], self.scene)
+
+    def test_world_scale_holds_its_conversion_until_a_held_turn_jumps(self):
+        self.nodes['rig']['transform']['scale'] = [2, 5, 2]
+        self.mesh['transform']['pivot'] = [0, 0, 0]
+        turns = {0: axis_angle(YAW, 0), 12: axis_angle([1, 0, 0], math.pi/2)}
+        parent_rotation = qmatrix(decompose(self.world(0, 'rig'))['rotation'])
+        self.play([track('rotation', turns, space='local', mode='step'),
+                   track('scale', {0: [1, 1, 1], 16: [3, 5, 7]})])
+        for frame in range(17):
+            scale = 1 + np.array([2, 4, 6])*frame/16
+            expected = parent_rotation @ qmatrix(turns[0 if frame < 12 else 12]) @ np.diag(scale)
+            np.testing.assert_allclose(self.world(frame)[:3, :3], expected, atol=1e-6, rtol=0)
+
+    def test_half_turns_follow_the_source_in_every_space(self):
+        place, scale = [1, 2, 3], [1, 2, .5]
+        start, end = [0, 0, 0, 1], [0, 1+9e-6, 0, 0]
+        pivot = np.array(self.mesh['transform']['pivot'])
+        for axis in ([0, 1, 0], [1, 2, 3]):
+            self.nodes['rig']['transform']['rotation'] = axis_angle(axis, 1.1).tolist()
+            parent = self.world(0, 'rig')
+            for space in ('world', 'parent', 'local'):
+                with self.subTest(axis=axis, space=space):
+                    result = self.play([track('translation', {0: place}, space=space),
+                                        track('rotation', {0: start, 5: end, 6: start}, space=space)])
+                    self.assertEqual([key['frame'] for key in result['mesh', 'rotation']['keys']], [0, 2, 5, 6])
+                    for frame in range(7):
+                        turn = slerp(start, end, frame/5) if frame < 6 else start
+                        expected = compose(place, turn, np.array(scale)*2.5 if space == 'world' else scale)
+                        if space == 'local':
+                            expected[:3, 3] += pivot - expected[:3, :3] @ pivot
+                        if space != 'world':
+                            expected = parent @ expected
+                        np.testing.assert_allclose(self.world(frame), expected, atol=1e-6, rtol=0)
 
     def test_sheared_parent_still_takes_positions(self):
         self.nodes['root']['transform']['scale'] = [1, 4, 1]
@@ -301,6 +381,22 @@ class TrackConversionTests(unittest.TestCase):
             self.refused('SCENE3D_TRACK_LIMIT', halves)
             self.mesh['transform']['pivot'] = [0, 0, 0]
             convert_node_tracks(halves, self.scene)
+
+    def test_key_limits_include_sampling_and_half_turn_keys(self):
+        position = track('translation', {0: [1, 2, 3]})
+        start = [0, 0, 0, 1]
+        with mock.patch('scene3d_track_conversion.MAX_KEYS', 5):
+            rotation = track('rotation', {0: start, 4: axis_angle(YAW, 1)})
+            result = convert_node_tracks([position, rotation], self.scene)
+            self.assertEqual(len(result[0]['keys']), 5)
+            rotation['keys'][1]['time']['frame'] = 1_000_000
+            self.refused('SCENE3D_TRACK_LIMIT', [position, rotation])
+            rotation['keys'][1]['value'] = [0, 0, 0, -1]
+            result = convert_node_tracks([position, rotation], self.scene)
+            self.assertEqual(len(result[0]['keys']), 2)
+        with mock.patch('scene3d_track_conversion.MAX_KEYS', 2):
+            rotation = track('rotation', {0: start, 4: [0, 1, 0, 0]}, space='local')
+            self.refused('SCENE3D_TRACK_LIMIT', [rotation])
 
     def test_malformed_input_gives_a_structured_error(self):
         good = track('translation', {0: [0, 0, 0], 5: [1, 1, 1]})

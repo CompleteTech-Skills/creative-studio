@@ -58,7 +58,7 @@ from scene3d_track_conversion import convert_node_tracks
 shot['tracks'] += convert_node_tracks(tracks, scene, shot=shot)
 ```
 
-`tracks` is a list of nested track records, `scene` is the Scene3D scene document, and frame N of a track becomes frame N of the shot. Inputs stay unchanged. Expand prefab instances first: a scene that still has one is refused with `SCENE3D_PREFAB`. `shot` is optional. With it, the shot's own tracks, clips, constraints and camera override are checked for conflicts, and keys must fit its duration. Without it, only the scene and the given tracks are checked.
+`tracks` is a list of nested track records and `scene` is the Scene3D scene document. Frame numbers are copied, so tracks play at the shot's frame rate. Inputs stay unchanged. Expand prefab instances before conversion to avoid `SCENE3D_PREFAB`. `shot` is optional. With it, the shot's own tracks, clips, constraints and camera override are checked for conflicts, and keys must fit its duration. Without it, only the scene and the given tracks are checked.
 
 Every translation, rotation and scale track must set `coordinate_space`:
 
@@ -70,7 +70,13 @@ Every translation, rotation and scale track must set `coordinate_space`:
 
 A channel without a track keeps the node's authored value, so a rotation track alone turns the node about its pivot. `visibility` becomes `visible`. A track without keys becomes one key with its default value.
 
-**Values match at whole keys.** The world matrix equals the source at every key of the node's tracks, within 1e-6. Where one channel depends on another, such as the translation of a node with a pivot that also rotates, the converted track gets a key at each key of both. Between keys the motion can differ when the node has a pivot, because rotation then changes the translation too. Add source keys where that matters. Also add a key inside a half turn, which has no shorter way round.
+**Playback matches at whole frames.** When one channel depends on another, the converter combines their key frames and adds keys where the conversion changes:
+
+- A parent- or world-space translation gets a key on every whole frame while an interpolated turn or scale change needs a pivot correction. This includes positions specified by one key or a default value.
+- When a held turn or scale jumps, a linear translation that needs a pivot correction also gets a key on the preceding frame. A linear world-scale track under an unevenly scaled parent gets the same treatment for a held turn, even with no pivot.
+- For a SLERP segment at or near a half turn, the converter samples a middle rotation key when the endpoints leave room for one. With adjacent keys, both whole-frame poses match and the direction between frames can vary.
+
+Between whole frames, the shot interpolates the converted channels independently. A pivot offset of 1 m and a 90-degree turn over 24 frames can put a linear position about 0.5 mm off its source arc at a subframe. A step position can differ by up to about 65 mm just before the next frame in the same turn. A held turn can make a dependent linear position or scale start changing during the frame before the jump.
 
 These are refused with a structured `RigError`:
 

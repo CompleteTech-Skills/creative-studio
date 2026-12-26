@@ -9,6 +9,7 @@ from __future__ import annotations
 from copy import deepcopy
 from fractions import Fraction
 import bisect
+from operator import itemgetter
 from pathlib import Path, PurePosixPath
 
 from rig_errors import RigError
@@ -43,7 +44,7 @@ def _select(bundle, selector, kind):
 def _sample(track, frame):
     """Sample the existing track contract, using the canonical quaternion math."""
     keys = track['keys']
-    right = bisect.bisect_right([key['frame'] for key in keys], frame)
+    right = bisect.bisect_right(keys, frame, key=itemgetter('frame'))
     if right == 0:
         return deepcopy(keys[0]['value'])
     if right == len(keys) or track['interpolation'] == 'step':
