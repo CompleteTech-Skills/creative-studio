@@ -25,10 +25,10 @@ from production_sources import _path as delivery_path
 
 # Match paths in prose as well as standalone values, without matching URL paths.
 LOCAL_PATH = re.compile(
-    r'(?<![\w./:\\-])(?:'
+    r'(?<![\w./\\-])(?:'
     r'/(?:home|Users|root|tmp|var|opt|mnt|private|Volumes|etc|usr|workspace)(?:/|$)'
     r'|[A-Za-z]:[/\\]|\\\\[^\\\s]+\\'
-    r"|//[^/\\\s<>\"'`]+/[^/\\\s<>\"'`]+"
+    r"|(?<!:)//[^/\\\s<>\"'`]+/[^/\\\s<>\"'`]+"
     r"|file:(?://[^/\\\s<>\"'`]*/|/(?!/))"
     r')', re.IGNORECASE)
 
@@ -178,13 +178,25 @@ def rig_review_references(base, reference):
         yield Reference(None, location)
 
 
+def regular_evidence_file(root, name):
+    relative = Path(name)
+    if relative.anchor or '..' in relative.parts:
+        return False
+    current = root
+    for part in relative.parts[:-1]:
+        current = current / part
+        if not stat.S_ISDIR(current.lstat().st_mode):
+            return False
+    path = root / relative
+    return stat.S_ISREG(path.lstat().st_mode) and path.resolve() == root.resolve() / relative
+
+
 def audit_file(root, name, mode='100644', tracked=None):
     """Check one tracked working-tree file without following symlinks."""
     path = root / name
     problems = []
     try:
-        if (mode not in ('100644', '100755') or not stat.S_ISREG(path.lstat().st_mode)
-                or not path.resolve().is_relative_to(root.resolve())):
+        if mode not in ('100644', '100755') or not regular_evidence_file(root, name):
             return [f'{name}: not a regular contained file']
         value = parse_finite_json(path.read_text(encoding='utf-8'))
     except (OSError, ValueError, RuntimeError):
@@ -237,6 +249,15 @@ class EvidenceAuditBehavior(unittest.TestCase):
         self.assertTrue(contains_local_path({'note': 'file://' + '/home/' + 'operator/item'}))
         self.assertTrue(contains_local_path(['C:' + '\\' + 'Users' + '\\' + 'operator' + '\\item']))
         self.assertFalse(contains_local_path({'url': 'https://example.org/a', 'path': 'examples/a.json'}))
+
+    def test_colon_delimited_receipt_paths(self):
+        for path in ('/' + 'home' + '/operator/render.png', '/tmp/render.png',
+                     'C:' + '/exports/render.png', 'file:///exports/render.png'):
+            with self.subTest(path=path):
+                self.assertTrue(contains_local_path({'note': f'Render output:{path}'}))
+        for url in ('https://example.invalid/tmp/render.png', 'http://tmp/render.png'):
+            with self.subTest(url=url):
+                self.assertFalse(contains_local_path({'note': f'Render output:{url}'}))
 
     def test_recognizes_unc_and_file_urls_without_matching_web_urls(self):
         for value in ('//example.invalid/share/render.png', r'\\example.invalid\share\render.png',
@@ -293,6 +314,19 @@ class EvidenceAuditBehavior(unittest.TestCase):
             except (OSError, NotImplementedError):
                 return  # Windows may not grant symlink creation privileges.
             self.assertIn('not a regular', audit_file(ROOT, name)[0])
+
+    def test_rejects_symlinked_ancestor_inside_checkout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target = root / 'examples' / 'original'
+            (target / 'nested').mkdir(parents=True)
+            (target / 'nested' / 'receipt.json').write_text('{}', encoding='utf-8')
+            try:
+                (root / 'examples' / 'alias').symlink_to(target, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('Directory symlinks unavailable')
+            name = 'examples/alias/nested/receipt.json'
+            self.assertEqual(audit_file(root, name), [f'{name}: not a regular contained file'])
 
     def test_reference_diagnostic_hides_value(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
