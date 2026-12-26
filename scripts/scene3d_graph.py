@@ -658,19 +658,22 @@ class SceneGraph:
         require(not any('prefab' in node for node in self._scene['nodes']),
                 'Expand prefab instances through PrefabLibrary before graph evaluation.', 'SCENE3D_PREFAB')
 
-    def evaluate_base(self, identifier=None):
+    def evaluate_base(self, identifier=None, *, aggregate_bounds=True):
         """Evaluate exact authored matrices, supported constraints and visibility.
 
         Source animations remain referenced, not sampled. Each result explicitly
         says ``base_pose_only``; this is not a render/animation evaluation receipt.
+        Set ``aggregate_bounds=False`` to omit descendant bounds from a pose lookup.
         """
         nodes = self._nodes()
         require(identifier is None or isinstance(identifier,str) and identifier in nodes, 'Unknown evaluation node.')
         self._require_expanded()
-        children = {i: [] for i in nodes}
-        for n in nodes.values():
-            if n['parent'] is not None:
-                children[n['parent']].append(n['id'])
+        children = {}
+        if aggregate_bounds:
+            children = {i: [] for i in nodes}
+            for n in nodes.values():
+                if n['parent'] is not None:
+                    children[n['parent']].append(n['id'])
         groups = ({c['id']: c for c in self._scene['collections']}, {c['id']: c for c in self._scene['layers']})
         def evaluate(current):
             if current in self._cache:
@@ -732,7 +735,8 @@ class SceneGraph:
         for current in chosen:
             result = deepcopy({k: v for k, v in evaluate(current).items() if not k.startswith('_')})
             result['own_world_bounds'] = deepcopy(result['world_bounds'])
-            result['world_bounds'] = deepcopy(aggregate(current))
+            if aggregate_bounds:
+                result['world_bounds'] = deepcopy(aggregate(current))
             if self._isolate is not None:
                 result['editor_visible'] = result['editor_visible'] and current in self._isolate
                 result['selectable'] = result['selectable'] and current in self._isolate

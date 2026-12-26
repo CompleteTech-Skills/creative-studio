@@ -11,10 +11,10 @@ import numpy as np
 from animation3d_contracts import KINDS, validate_contract
 from rig_errors import RigError
 from rig_math import axis_angle, compose, decompose, qmatrix, slerp
-from scene3d_contracts import validate_document
+from scene3d_contracts import canonical_bytes, validate_document
 from scene3d_evaluate import evaluate_scene
 from scene3d_example import build_example, node
-from scene3d_track_conversion import convert_node_tracks
+from scene3d_track_conversion import _Channels, convert_node_tracks
 
 YAW = [0, 1, 0]
 VALUE_TYPES = dict(translation='vec3', rotation='quaternion', scale='vec3', visibility='boolean')
@@ -223,6 +223,29 @@ class TrackConversionTests(unittest.TestCase):
         self.play([track('scale', {0: [1, 1, 1]}), track('rotation', {0: turn})])
         np.testing.assert_allclose(self.world(0)[:3, :3], qmatrix(turn), atol=1e-6, rtol=0)
 
+    def test_world_position_precision_includes_other_transform_keys(self):
+        identity = [0, 0, 0, 1]
+        self.nodes['root']['transform'].update(translation=[0, 0, 0], rotation=identity, scale=[524288]*3)
+        self.nodes['rig']['transform'].update(translation=[524288, 0, 0], rotation=identity, scale=[1]*3)
+        self.mesh['transform'].pop('pivot')
+        position = track('translation', {0: [0, 0, 0], 3: [1, 0, 0]})
+        self.play([position], shot=self.shot)
+        self.assertEqual(self.world(0)[0, 3], 0)
+        self.assertEqual(self.world(3)[0, 3], 1)
+        self.assertGreater(abs(self.world(1)[0, 3] - 1/3), 1e-6)
+        self.shot['tracks'] = []
+
+        # Frame 1 is either authored or inserted to preserve a half turn.
+        for turns in ({1: identity}, {0: identity, 3: [0, 1, 0, 0]}):
+            with self.subTest(turns=turns):
+                rotation = track('rotation', turns, space='local')
+                message = self.refused('SCENE3D_TRACK_PRECISION', [position, rotation], shot=self.shot)
+                self.assertIn('frame 1', message)
+
+        exact = track('translation', {0: [0, 0, 0], 2: [2, 0, 0]})
+        self.play([exact, track('rotation', {1: identity}, space='local')], shot=self.shot)
+        self.assertEqual(self.world(1)[0, 3], 1)
+
     def test_pivot_correction_uses_the_scale_the_shot_plays(self):
         self.nodes['root']['transform']['rotation'] = [0, 0, 0, 1]
         self.nodes['rig']['transform'].update(rotation=[0, 0, 0, 1], scale=[1, 1+8e-7, 1])
@@ -410,6 +433,18 @@ class TrackConversionTests(unittest.TestCase):
         for space in ('world', 'parent'):
             self.refused('SCENE3D_DRIVEN', [track('translation', {0: [0, 0, 0]}, space=space)])
 
+    def test_fixed_parent_lookup_ignores_descendants_fixed_by_the_shot(self):
+        aiming = node('aiming', 'locator', parent='rig')
+        aiming['constraints'] = [dict(id='look', type='look-at', target='aim-target', influence=1)]
+        self.scene['nodes'].extend([aiming, node('aim-target', 'locator', parent='rig')])
+        self.shot['tracks'] = [dict(target='aim-target', property='translation', interpolation='step',
+                                    keys=[dict(frame=0, value=[1, 0, 0])])]
+        target = self.world(0, 'aim-target')
+        place = [1, 2, 3]
+        self.shot['tracks'] += convert_node_tracks([track('translation', {0: place})], self.scene, shot=self.shot)
+        np.testing.assert_allclose(self.world(0)[:3, 3], place, atol=1e-6, rtol=0)
+        np.testing.assert_array_equal(self.world(0, 'aim-target'), target)
+
     def test_shot_conflicts(self):
         tracks = [track('translation', {0: [0, 0, 0]})]
         clip = self.bundle['project']['animations'][0]
@@ -480,6 +515,33 @@ class TrackConversionTests(unittest.TestCase):
             rotation = track('rotation', {0: start, 4: [0, 1, 0, 0]}, space='local')
             self.refused('SCENE3D_TRACK_LIMIT', [rotation])
 
+    def test_combined_shot_budget_counts_existing_content_and_converted_keys(self):
+        self.shot['metadata']['note'] = 'é😀' * 1000
+        position = track('translation', {0: [1, 2, 3]})
+        rotation = track('rotation', {0: [0, 0, 0, 1], 7: axis_angle(YAW, 1)}, space='local')
+        tracks = [position, rotation]
+        existing = dict(target='rig', property='visible', interpolation='step', keys=[dict(frame=0.0, value=True)])
+        result = convert_node_tracks(tracks, self.scene, shot=self.shot)
+        self.assertEqual(len(result[0]['keys']), 8)
+
+        for before in ([], [existing]):
+            with self.subTest(existing_tracks=len(before)):
+                shot = dict(self.shot, tracks=before)
+                combined = dict(shot, tracks=before + result)
+                exact = len(canonical_bytes(combined))
+                with mock.patch('scene3d_contracts.MAX_DOCUMENT_BYTES', exact):
+                    self.assertEqual(convert_node_tracks(tracks, self.scene, shot=shot), result)
+                with mock.patch('scene3d_contracts.MAX_DOCUMENT_BYTES', exact-1):
+                    message = self.refused('SCENE3D_CONTRACT', tracks, shot=shot)
+                    self.assertIn('Canonical manifest exceeds 16 MiB', message)
+
+        # Once the first generated track exhausts the budget, later tracks are not built.
+        limit = len(canonical_bytes(dict(self.shot, tracks=[result[1]]))) - 1
+        with mock.patch('scene3d_contracts.MAX_DOCUMENT_BYTES', limit), \
+                mock.patch.object(_Channels, 'track', autospec=True, side_effect=_Channels.track) as build:
+            self.refused('SCENE3D_CONTRACT', tracks, shot=self.shot)
+        self.assertEqual([call.args[1] for call in build.call_args_list], ['rotation'])
+
     def test_malformed_input_gives_a_structured_error(self):
         good = track('translation', {0: [0, 0, 0], 5: [1, 1, 1]})
         def bad(**changes):
@@ -534,6 +596,27 @@ class TrackConversionTests(unittest.TestCase):
         self.play([track('scale', {0: limit}, space='local')])
         expected = self.world(0, 'rig')[:3, :3] @ np.diag(limit)
         np.testing.assert_allclose(self.world(0)[:3, :3], expected, atol=1e-6, rtol=0)
+
+    def test_linear_scale_at_ratio_boundary_plays_between_keys(self):
+        low = [.0001, 1, 10000]
+        for high in (low, [.0002, 2, 20000]):
+            with self.subTest(high=high):
+                self.play([track('scale', {0: low, 7: high}, space='local')])
+                parent = self.world(0, 'rig')[:3, :3]
+                for frame in (0, Fraction(1, 7), 3, Fraction(7, 2), 6, 7):
+                    u = float(frame / 7)
+                    expected = parent @ np.diag((1-u) * np.array(low) + u * np.array(high))
+                    np.testing.assert_allclose(self.world(frame)[:3, :3], expected, atol=1e-6, rtol=0)
+
+    def test_linear_transform_components_stay_within_key_bounds(self):
+        for prop, value, duration, frame in (
+                ('translation', [1e9, -1e9, 0], 14, 1),
+                ('scale', [1e6]*3, 15, 2),
+                ('scale', [math.nextafter(1e-8, math.inf)]*3, 10, 3)):
+            with self.subTest(prop=prop, value=value):
+                self.play([track(prop, {0: value, duration: value}, space='local')])
+                pose = evaluate_scene(self.bundle, 'example-scene', 'example-shot', frame)
+                self.assertEqual(pose['nodes']['mesh']['channels'][prop], value)
 
 
 if __name__ == '__main__':
