@@ -39,6 +39,9 @@ def _existing_directory(path, label):
     try:
         resolved = Path(path).resolve(strict=True)
         if resolved.is_dir():
+            # Stat through the directory itself: statting its entry alone does
+            # not require search permission on POSIX.
+            os.stat(os.path.join(resolved, '.'))
             return resolved
     except (OSError, RuntimeError):
         pass
@@ -104,9 +107,17 @@ class IdentityRegistry:
                 self.db.execute('CREATE TABLE IF NOT EXISTS revisions (id TEXT PRIMARY KEY, identity_id TEXT NOT NULL REFERENCES identities(id), version TEXT NOT NULL, hash TEXT NOT NULL REFERENCES contents(hash), review BLOB NOT NULL, deprecated INTEGER NOT NULL DEFAULT 0, UNIQUE(identity_id, version))')
                 self.db.execute('CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, document BLOB NOT NULL, hash TEXT NOT NULL)')
                 self.db.execute('CREATE TABLE IF NOT EXISTS history (sequence INTEGER PRIMARY KEY, action TEXT NOT NULL, subject TEXT NOT NULL, details BLOB NOT NULL)')
+        except sqlite3.Error as exc:
+            self.db.close()
+            code = getattr(exc, 'sqlite_errorcode', None)
+            if code is None or (code & 0xff) not in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_PERM):
+                raise
         except BaseException:
             self.db.close()
             raise
+        else:
+            return
+        raise ValueError('CONTINUITY_PATH: registry database cannot be accessed during initialization')
 
     def close(self):
         self.db.close()

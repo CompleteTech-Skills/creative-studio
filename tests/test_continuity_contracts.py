@@ -903,6 +903,58 @@ with tempfile.TemporaryDirectory() as temp:
         self.assert_path_rejected(self.root/'db.sqlite',self.root/'missing','CONTINUITY_PATH: asset root')
         self.assertEqual(sorted(self.root.rglob('*')),before)
 
+    if os.name=='posix':
+        def test_unsearchable_asset_root_is_rejected_before_database_creation(self):
+            blocked=self.root/'blocked';blocked.mkdir();blocked.chmod(0)
+            try:
+                if os.access(blocked,os.X_OK):
+                    self.skipTest('process can traverse mode-000 directories')
+                path=self.root/'new.sqlite'
+                self.assert_path_rejected(path,blocked,'CONTINUITY_PATH: asset root')
+                self.assertFalse(path.exists())
+            finally:blocked.chmod(0o700)
+
+        def test_readonly_journal_directory_is_typed_and_connection_closed(self):
+            import sqlite3
+            folder=self.root/'journal';folder.mkdir();path=folder/'partial.sqlite'
+            connection=sqlite3.connect(path)
+            connection.execute('PRAGMA application_id=1212372017')
+            connection.execute('CREATE TABLE meta(version TEXT NOT NULL)')
+            connection.execute("INSERT INTO meta VALUES ('1.0.0')")
+            connection.commit();connection.close()
+            before=path.read_bytes();folder.chmod(0o500)
+            try:
+                if os.access(folder,os.W_OK):
+                    self.skipTest('process can write to read-only directories')
+                with self.capture_initialization_connections() as captured:
+                    self.assert_path_rejected(path,self.assets,'CONTINUITY_PATH: registry database')
+                    self.assertEqual(len(captured),1)
+                    self.assert_native_connection_closed(captured[0])
+                self.assertEqual(path.read_bytes(),before)
+            finally:folder.chmod(0o700)
+
+    def test_initialization_sqlite_error_codes_are_classified_and_closed(self):
+        import sqlite3
+        for code,typed in ((sqlite3.SQLITE_READONLY | (6 << 8),True),
+                           (sqlite3.SQLITE_CANTOPEN,True), (sqlite3.SQLITE_PERM,True),
+                           (sqlite3.SQLITE_BUSY,False), (sqlite3.SQLITE_CORRUPT,False),
+                           (sqlite3.SQLITE_ERROR,False)):
+            failure=sqlite3.OperationalError('failure in '+str(self.root))
+            failure.sqlite_errorcode=code
+            @contextmanager
+            def fail_transaction(registry):
+                raise failure
+                yield
+            with self.subTest(code=code), self.capture_initialization_connections() as captured:
+                with patch.object(IdentityRegistry,'_transaction',fail_transaction):
+                    if typed:
+                        self.assert_path_rejected(self.root/'identity.sqlite',self.assets,'CONTINUITY_PATH: registry database')
+                    else:
+                        with self.assertRaises(sqlite3.OperationalError) as raised:
+                            IdentityRegistry(self.root/'identity.sqlite',asset_root=self.assets)
+                        self.assertIs(raised.exception,failure)
+                self.assert_native_connection_closed(captured[0])
+
     def test_files_in_place_of_directories_and_the_reverse_are_rejected(self):
         plain=self.root/'plain';plain.write_bytes(b'owner data');occupied=self.root/'occupied';occupied.mkdir()
         self.assert_path_rejected(plain/'db.sqlite',self.assets,'CONTINUITY_PATH: registry parent')
