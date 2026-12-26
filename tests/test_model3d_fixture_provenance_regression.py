@@ -230,10 +230,12 @@ class FixtureProvenanceRegression(unittest.TestCase):
         for name, lines, expected in (
                 ('first', FIXTURE_COMMENT + '\n# another comment\n\n' + TRIANGLE, True),
                 ('second', TRIANGLE + FIXTURE_COMMENT + '\n' + TRIANGLE, True),
+                ('cr', (FIXTURE_COMMENT + '\n' + TRIANGLE).replace('\n', '\r'), True),
                 ('windows', (FIXTURE_COMMENT + '\n' + TRIANGLE).replace('\n', '\r\n'), True),
                 ('after-byte-order-mark', '\ufeff# exported\n' + FIXTURE_COMMENT + '\n' + TRIANGLE, True),
                 ('first-after-byte-order-mark', '\ufeff' + FIXTURE_COMMENT + '\n' + TRIANGLE, True),
                 ('plain', '# hatchSource\n# a fixture\n' + TRIANGLE, False),
+                ('unicode-quote', '# example:\u2028' + FIXTURE_COMMENT + '\n' + TRIANGLE, False),
                 ('quoted', '# not a fixture: ' + FIXTURE_COMMENT + '\n' + TRIANGLE, False),
                 ('false', '# hatchSource {"fixture":false}\n' + TRIANGLE, False),
                 ('name', TRIANGLE.replace('f ', 'o "' + FIXTURE_COMMENT + '"\nf '), False),
@@ -372,7 +374,13 @@ class FixtureProvenanceRegression(unittest.TestCase):
         self.assertEqual(caught.exception.report['code'], 'RIG_FIXTURE')
         self.assertEqual((rig.root / 'rig.json').read_bytes(), before)
         self.assertFalse(load_rig(rig.root).geometry.fixture)
-        self.assertTrue(create_run(path, self.root / 'declared', fixture=True).geometry.fixture)
+        declared = create_run(path, self.root / 'declared', fixture=True)
+        self.assertTrue(declared.geometry.fixture)
+        # Read the first bundle without load_rig restoring marks from the manifest.
+        saved = load_geometry(declared.root, declared.manifest['geometry'])
+        self.assertTrue(all(mesh.fixture for mesh in saved.meshes))
+        export_geometry(saved, self.root / 'declared.glb')
+        self.assertTrue(marked(self.root / 'declared.glb'))
 
     def test_command_line_import_keeps_the_mark(self):
         path = self.source('original.glb', fixture=True)

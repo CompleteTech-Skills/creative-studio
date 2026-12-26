@@ -91,7 +91,9 @@ def create_run(model, root, *, identifier=None, scale=1., limits=None, fixture=F
         with import_snapshot(model, scale=scale, limits=limits, blender=blender) as snapshot:
             imported = snapshot.model
             fixture = bool(fixture or imported.report.get('fixture'))
-            if fixture:origin = 'procedural-fixture'
+            if fixture:
+                origin = 'procedural-fixture'
+                imported.geometry.mark_fixture()
             identifier = slug(identifier or model.stem)
             records = {record['path']: record for record in snapshot.source_records}
             entry = snapshot.provenance['source_entry']

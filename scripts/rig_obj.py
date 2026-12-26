@@ -1,6 +1,7 @@
 """Local OBJ/MTL geometry importer. OBJ has no skeleton/animation preservation."""
 from __future__ import annotations
 
+import codecs
 import math
 import hashlib
 from pathlib import Path
@@ -87,7 +88,9 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None):
                 textures.append(dict(source=len(images)-1))
                 material['pbrMetallicRoughness']['baseColorTexture'] = dict(index=len(textures)-1)
 
-    for line in entry_bytes.decode('utf-8-sig').splitlines():
+    # Split before decoding so only CR, LF and CRLF end an OBJ comment.
+    for raw_line in entry_bytes.removeprefix(codecs.BOM_UTF8).splitlines():
+        line = raw_line.decode('utf-8')
         fields = shlex.split(line, comments=True)
         if not fields:
             fixture = fixture or line.strip() == FIXTURE_COMMENT
