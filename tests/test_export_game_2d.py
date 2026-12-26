@@ -20,6 +20,7 @@ from fixture_workflow import build_run, small_profile
 import export_assets
 import export_game_2d
 from profile_spec import load_profile
+from rig_errors import RigError
 from state_catalog import compile_profile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,9 +57,13 @@ def encoded(image, form='PNG', **options):
     return stream.getvalue()
 
 
+def png_chunk(kind, data):
+    chunk = kind + data
+    return struct.pack('>I', len(data)) + chunk + struct.pack('>I', zlib.crc32(chunk))
+
+
 def header(width, height):
-    chunk = b'IHDR' + struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
-    return struct.pack('>I', 13) + chunk + struct.pack('>I', zlib.crc32(chunk))
+    return png_chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0))
 
 
 def custom_profile():
@@ -103,7 +108,9 @@ class ExportCase(unittest.TestCase):
         self.assertEqual((code, stdout), (2, ''), stderr)
         report = json.loads(stderr)
         self.assertFalse(report['ok'])
-        self.assertEqual(report['error']['code'], expected)
+        if isinstance(expected, str):
+            expected = (expected,)
+        self.assertIn(report['error']['code'], expected)
         self.assertNotIn(self.home.name, stderr)
         self.assertFalse(os.path.lexists(self.out))
         self.assertEqual(list(self.home.glob('.game2d-*')), [])
@@ -182,6 +189,9 @@ class MetadataTests(ExportCase):
             out = self.home / image
             result = export_game_2d.export_aseprite(self.source, out, image)
             self.assertEqual((result['source'], result['source_verified']), ('export', True))
+            self.assertEqual(result['not_exported'],
+                             ['events', 'playback', 'completion', 'interruptible',
+                              'reduced_motion_frame', 'texturepacker-once'])
             self.assertEqual(digest(out / ('spritesheet.' + image)), before['spritesheet.' + image])
             self.check_against_profile(load_profile(profile), out)
         self.assertEqual(tree(self.source), before)
@@ -190,7 +200,8 @@ class MetadataTests(ExportCase):
         profile = custom_profile()
         self.folder(profile)
         result = export_game_2d.export_aseprite(self.source, self.out)
-        self.assertEqual(result['not_exported'], ['events', 'completion'])
+        self.assertIs(result['source_verified'], False)
+        self.assertEqual(result['not_exported'], ['events', 'completion', 'texturepacker-once'])
         aseprite, packed = self.check_against_profile(profile)
         rest, land, hold = aseprite['meta']['frameTags']
         self.assertEqual((rest['from'], rest['to'], land['from'], land['to']), (0, 2, 3, 4))
@@ -206,6 +217,32 @@ class MetadataTests(ExportCase):
         self.assertEqual(packed['frames']['rest/01.png']['pivot'], {'x': .5, 'y': .9})
         self.assertEqual(packed['frames']['rest/01.png']['anchor'], {'x': .5, 'y': .9})
         self.assertNotIn('pivot', packed['frames']['land/00.png'])
+
+    def test_reports_each_omitted_playback_setting(self):
+        cases = (
+            ('plain loop and hold', {}, {}, []),
+            ('empty event rules', {'playback': {'events': {}}}, {}, []),
+            ('event mapping', {'events': {'landed': 'land'}}, {}, ['events']),
+            ('event rule', {'events': {'landed': 'land'}, 'playback': {'events': {'landed': {'target': 'land'}}}},
+             {}, ['events']),
+            ('initial state', {'playback': {'initial': 'rest'}}, {}, ['playback']),
+            ('cancel state', {'playback': {'cancel_state': 'rest'}}, {}, ['playback']),
+            ('queue limit', {'playback': {'queue_limit': 0}}, {}, ['playback']),
+            ('interruption limit', {'playback': {'max_consecutive_interruptions': 0}}, {}, ['playback']),
+            ('interruptible', {}, {'interruptible': False}, ['interruptible']),
+            ('reduced motion', {}, {'reduced_motion_frame': 0}, ['reduced_motion_frame']),
+            ('one-shot', {}, {'mode': 'once'}, ['texturepacker-once']),
+            ('completion', {}, {'mode': 'once', 'completion': 'rest'}, ['completion', 'texturepacker-once']),
+        )
+        for label, profile_options, state_playback, expected in cases:
+            with self.subTest(label=label):
+                profile = custom_profile()
+                profile['events'] = {}
+                profile.update(profile_options)
+                profile['states'][1]['playback'] = state_playback
+                self.folder(profile)
+                result = export_game_2d.export_aseprite(self.source, self.home / label)
+                self.assertEqual(result['not_exported'], expected)
 
     def test_output_is_deterministic(self):
         self.folder(custom_profile())
@@ -291,6 +328,14 @@ class HostileSourceTests(ExportCase):
                 self.atlas.write_bytes(payload)
                 self.rejects(code)
 
+    def test_png_with_valid_checksums_must_still_decode(self):
+        end = self.good.rindex(b'IEND') - 4
+        payload = self.good[:33] + png_chunk(b'IDAT', b'not a zlib stream') + self.good[end:]
+        with Image.open(io.BytesIO(payload)) as image:
+            image.verify()
+        self.atlas.write_bytes(payload)
+        self.rejects('GAME2D_ATLAS_DECODE')
+
     def test_bad_documents_do_not_echo_their_content(self):
         text = json.dumps(self.profile)
         cases = {
@@ -365,6 +410,23 @@ class HostileSourceTests(ExportCase):
         self.assertEqual(list(self.out.iterdir()), [])
         self.assertEqual(list(self.home.glob('.game2d-*')), [])
 
+    def test_legacy_resolve_error_is_a_path_free_diagnostic(self):
+        resolve = Path.resolve
+        for option, path in (('source', self.source), ('destination', self.out)):
+            with self.subTest(option=option):
+                def resolve_with_loop(candidate, *args, **kwargs):
+                    if candidate == path:
+                        raise RuntimeError(f'Symlink loop from {candidate}')
+                    return resolve(candidate, *args, **kwargs)
+
+                with mock.patch.object(Path, 'resolve', resolve_with_loop):
+                    self.rejects('GAME2D_PATH', **{option: path})
+                    if option == 'source':
+                        with self.assertRaises(RigError) as raised:
+                            export_game_2d.load_source(path)
+                        self.assertEqual(raised.exception.report['code'], 'GAME2D_PATH')
+                        self.assertNotIn(self.home.name, json.dumps(raised.exception.report))
+
     if os.name != 'nt':
         # Defined only where links need no extra privilege; the delivery gate allows no skip.
         def test_linked_members_are_refused(self):
@@ -376,6 +438,30 @@ class HostileSourceTests(ExportCase):
                     self.rejects('GAME2D_INPUT')
                     path.unlink()
                     moved.rename(path)
+
+        def test_looping_paths_are_refused(self):
+            loop = self.home / 'loop'
+            loop.symlink_to(loop.name)
+            self.rejects(('GAME2D_PATH', 'GAME2D_SOURCE'), source=loop)
+            self.rejects(('GAME2D_PATH', 'GAME2D_OUTPUT'), destination=loop / 'out')
+
+        def test_looping_source_members_are_refused(self):
+            for name in ('spritesheet.png', 'profile.json', 'export-receipt.json'):
+                with self.subTest(name=name):
+                    path = self.source / name
+                    path.unlink(missing_ok=True)
+                    path.symlink_to(name)
+                    self.rejects('GAME2D_INPUT')
+                    path.unlink()
+                    self.folder(self.profile)
+
+        def test_looping_run_artifact_is_refused(self):
+            run = self.home / 'run'
+            build_run(run)
+            settings = run / 'extraction-settings.json'
+            settings.unlink()
+            settings.symlink_to(settings.name)
+            self.rejects('GAME2D_RUN', source=run)
 
 
 if __name__ == '__main__':

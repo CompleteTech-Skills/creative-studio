@@ -51,6 +51,15 @@ def _dependencies():
     return Image, profile_spec
 
 
+def _resolve_path(path):
+    try:
+        return Path(path).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        # Python 3.12 raises RuntimeError for a symlink loop.
+        raise RigError('GAME2D_PATH', 'The source or destination path cannot be used.',
+                       stage='game-export') from exc
+
+
 def _read(root, name, limit):
     """Read one fixed member; diagnostics name the member, never its location."""
     try:
@@ -58,7 +67,7 @@ def _read(root, name, limit):
             _need(info.st_size <= limit, 'GAME2D_LIMIT', 'Source file exceeds its size limit.',
                   asset=name, expected=limit, observed=info.st_size)
             return stream.read(limit)
-    except (RigError, OSError) as exc:
+    except (RigError, OSError, RuntimeError) as exc:
         if isinstance(exc, RigError) and exc.report['code'].startswith('GAME2D_'):
             raise
         raise RigError('GAME2D_INPUT', 'Source file is missing, linked or cannot be read safely.',
@@ -158,7 +167,8 @@ def _load_run(root, image):
         if exc.report['code'].startswith('GAME2D_'):
             raise
         raise _run_error() from exc
-    except (ArithmeticError, AttributeError, LookupError, OSError, StopIteration, TypeError, ValueError) as exc:
+    except (ArithmeticError, AttributeError, LookupError, OSError, RuntimeError,
+            StopIteration, TypeError, ValueError) as exc:
         raise _run_error() from exc
     return SpriteSource('run', profile, name, payload, True)
 
@@ -176,7 +186,7 @@ def load_source(directory, image=None):
     """
     _need(image is None or image in IMAGES, 'GAME2D_IMAGE', 'Choose png or webp.')
     _, profile_spec = _dependencies()
-    root = Path(directory).resolve()
+    root = _resolve_path(directory)
     _need(root.is_dir(), 'GAME2D_SOURCE', 'The source must be an existing directory.')
     if os.path.lexists(root / 'imagegen-jobs.json'):
         source = _load_run(root, image)
@@ -262,11 +272,26 @@ def _publish(destination, files, profile):
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def _unexported_playback(profile):
+    state_rules = [state.get('playback', {}) for state in profile['states']]
+    omitted = []
+    if profile['events']:
+        omitted.append('events')
+    if profile.get('playback', {}).keys() - {'events'}:
+        omitted.append('playback')
+    for key in ('completion', 'interruptible', 'reduced_motion_frame'):
+        if any(key in rule for rule in state_rules):
+            omitted.append(key)
+    if any(rule.get('mode') == 'once' for rule in state_rules):
+        omitted.append('texturepacker-once')
+    return omitted
+
+
 def export_aseprite(run_dir, destination, image=None):
     """Export both metadata files beside an exact copy of the source atlas."""
     target = Path(destination).absolute()
     _need(not os.path.lexists(target), 'GAME2D_DESTINATION', 'The destination already exists; choose a new path.')
-    target, root = target.resolve(), Path(run_dir).resolve()
+    target, root = _resolve_path(target), _resolve_path(run_dir)
     _need(not target.is_relative_to(root) and not root.is_relative_to(target), 'GAME2D_DESTINATION',
           'The destination and the source must be separate directories.')
     source = load_source(root, image)
@@ -281,13 +306,10 @@ def export_aseprite(run_dir, destination, image=None):
     except OSError as exc:
         raise RigError('GAME2D_OUTPUT', 'The export could not be written; nothing was published.',
                        stage='game-export', correction='Choose a new path on a writable local disk.') from exc
-    not_exported = [name for name, used in (
-        ('events', profile['events']),
-        ('completion', any('completion' in state.get('playback', {}) for state in profile['states']))) if used]
     return {'ok': True, 'profile_id': profile['id'], 'source': source.kind, 'source_verified': source.verified,
             'image': source.image, 'states': len(profile['states']),
             'frames': sum(state['frames'] for state in profile['states']),
-            'files': hashes, 'not_exported': not_exported, 'integration_verified': False}
+            'files': hashes, 'not_exported': _unexported_playback(profile), 'integration_verified': False}
 
 
 def main(argv=None):
