@@ -1,7 +1,10 @@
 """Offline native-owner accounting; synthetic evidence never implies provider execution."""
 import argparse
+from contextlib import redirect_stderr
 from copy import deepcopy
 from concurrent.futures import ProcessPoolExecutor
+import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -626,3 +629,13 @@ class NativeBudgetTests(unittest.TestCase):
         self.bind(root)
         self.assertIn('budget_reservation_id', self.claim(root))
         self.assertEqual(len(self.ledger.snapshot()['state']['reservations']), 1)
+
+    def test_command_line_report_of_lost_evidence_shows_no_local_path(self):
+        (self.ledger.root / self.proof[0]['path']).unlink()
+        shown = io.StringIO()
+        with patch('sys.argv', ['hatch', 'status', '--run-dir', str(self.root)]), \
+                redirect_stderr(shown), self.assertRaises(SystemExit):
+            hatch.main()
+        error = json.loads(shown.getvalue())['error']
+        self.assertIn(self.proof[0]['path'], error)
+        self.assertNotIn(self.owner.name, error)

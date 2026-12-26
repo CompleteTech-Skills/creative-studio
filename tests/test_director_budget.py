@@ -1,11 +1,17 @@
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
+import errno
+import json
 from multiprocessing import get_context
 from pathlib import Path
 import os
 import tempfile
+import traceback
 import unittest
+from unittest.mock import patch
 
+import asset_library
+import director_budget
 from director_budget import BudgetLedger, METRICS
 from rig_errors import RigError, job_lock
 
@@ -349,3 +355,164 @@ class BudgetTests(unittest.TestCase):
         release['context']['idempotency_key']='release-context'
         release['input'].update(reservation_id=identifier,expected_ledger_revision=self.ledger.snapshot()['sha256'],evidence=[reference])
         with self.assertRaisesRegex(RigError,'cannot be released'):execute(self.ledger,release,evidence_root=self.root)
+
+
+class PathFreeFailureTests(unittest.TestCase):
+    """A file that cannot be read or saved is a typed error without a local path."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.private = Path(temporary.name).resolve() / 'private-marker'
+        self.private.mkdir()
+        self.root = self.private / 'ledger'
+        self.ledger = BudgetLedger.create(self.root, quantities(100),
+                                          provider_limits={'local': quantities(10)}, currency='USD')
+        self.source = self.private / 'usage.json'
+        self.source.write_text('{"provider_calls":1}')
+        self.proof = self.ledger.retain_evidence(self.source)
+        self.evidence = self.root / self.proof['path']
+        self.reserve = dict(operation_id='op', provider='local', estimate=quantities(provider_calls=1),
+                            retry_allowance=0, expected_revision=self.ledger.snapshot()['sha256'],
+                            idempotency_key='reserve', evidence=[self.proof])
+
+    def host(self, number, path=None):
+        """The error a host raises, with the full path in its text."""
+        return OSError(number, os.strerror(number), str(path or self.private / 'usage.json'))
+
+    def assert_path_free(self, code, operation, *, asset=None, reason=None):
+        try:
+            operation()
+        except RigError as error:
+            shown = [str(error), json.dumps(error.report), ''.join(traceback.format_exception(error))]
+            self.assertEqual((error.report['code'], error.report['stage'], error.report['asset']),
+                             ('DIRECTOR_BUDGET_' + code, 'budget', asset))
+            # A logger can print either one, even where a traceback hides it.
+            self.assertIsNone(error.__cause__)
+            self.assertIsNone(error.__context__)
+        else:
+            self.fail('The operation must fail')
+        for text in shown:
+            self.assertNotIn('private-marker', text)
+            self.assertNotIn(self.private.parent.name, text)
+        if asset:
+            self.assertIn(asset, shown[0])
+        if reason:
+            self.assertIn(os.strerror(reason) if type(reason) is int else reason, shown[0])
+
+    def test_unreadable_source_evidence_names_only_the_file(self):
+        def retain(path):
+            return lambda: self.ledger.retain_evidence(path)
+        self.assert_path_free('SOURCE', retain(self.private / 'absent.json'), asset='absent.json', reason=errno.ENOENT)
+        self.assert_path_free('SOURCE', retain(self.private / 'absent' / 'usage.json'), asset='usage.json', reason=errno.ENOENT)
+        (self.private / 'folder').mkdir()
+        self.assert_path_free('SOURCE', retain(self.private / 'folder'), asset='folder')
+        (self.private / 'empty.json').touch()
+        self.assert_path_free('SOURCE', retain(self.private / 'empty.json'), asset='empty.json', reason='nonempty')
+        self.assert_path_free('SOURCE', retain(str(self.private) + '\0/usage.json'), asset='usage.json', reason='Invalid file path')
+        self.assert_path_free('SOURCE', retain(None), reason='Invalid file path')
+        for number in (errno.EACCES, errno.ELOOP, errno.EIO):
+            with self.subTest(number=number), patch('director_budget._read_source_bytes', side_effect=self.host(number)):
+                self.assert_path_free('SOURCE', retain(self.source), asset='usage.json', reason=number)
+        self.assertEqual(self.ledger.retain_evidence(self.source), self.proof)
+
+    if os.name == 'posix':  # Creating a link can need a privilege on Windows.
+        def test_a_link_to_itself_is_refused_for_every_file(self):
+            loop = self.private / 'loop.json'
+            loop.symlink_to(loop)
+            self.assert_path_free('SOURCE', lambda: self.ledger.retain_evidence(loop), asset='loop.json', reason='symlinks')
+            self.assert_path_free('SOURCE', lambda: self.ledger.retain_evidence(loop / 'usage.json'), asset='usage.json')
+            self.ledger.reserve(**self.reserve)
+            self.evidence.unlink()
+            self.evidence.symlink_to(self.evidence)
+            self.assert_path_free('STORAGE', self.ledger.snapshot, asset=self.proof['path'], reason='symlinks')
+
+    def test_a_network_share_does_not_show_its_server(self):
+        for path, name in (('\\\\private-marker\\share\\usage.json', 'usage.json'),
+                           ('\\\\?\\UNC\\private-marker\\share\\usage.json', 'usage.json'),
+                           ('//private-marker/share/usage.json', 'usage.json'),
+                           ('\\\\private-marker\\share', None), ('\\\\private-marker', None),
+                           ('\\\\.\\UNC\\private-marker', None), ('//private-marker/private-marker/', None)):
+            with self.subTest(path=path), \
+                    patch('director_budget._read_source_bytes', side_effect=self.host(errno.ENOENT, path)):
+                self.assert_path_free('SOURCE', lambda: self.ledger.retain_evidence(path), asset=name, reason=errno.ENOENT)
+
+    def test_a_file_that_changes_while_it_is_read_is_refused(self):
+        original = os.fdopen
+        def growing(descriptor, *args, **kwargs):
+            stream = original(descriptor, *args, **kwargs)
+            read = stream.read
+            class Growing:
+                def __enter__(self): return self
+                def __exit__(self, *details): stream.close()
+                def fileno(self): return stream.fileno()
+                def read(self, size):
+                    with open(changed, 'ab') as writer:
+                        writer.write(b' ')
+                    return read(size)
+            return Growing()
+        for changed, operation, code, asset in (
+                (self.source, lambda: self.ledger.retain_evidence(self.source), 'SOURCE', 'usage.json'),
+                (self.evidence, lambda: self.ledger.reserve(**self.reserve), 'STORAGE', self.proof['path'])):
+            snapshot = self.ledger.snapshot()
+            with self.subTest(code=code), patch.object(self.ledger, 'snapshot', return_value=snapshot), \
+                    patch.object(asset_library.os, 'fdopen', growing):
+                self.assert_path_free(code, operation, asset=asset, reason='changed during bounded reading')
+
+    def test_unreadable_ledger_files_name_only_the_ledger_entry(self):
+        self.ledger.reserve(**self.reserve)
+        entry = sorted(self.root.glob('*.json'))[-1]
+        read = director_budget._read_source_bytes
+        for path, asset in ((entry, entry.name), (self.evidence, self.proof['path'])):
+            def denied(target, *args, **kwargs):
+                if Path(target) == path:
+                    raise self.host(errno.EACCES, path)
+                return read(target, *args, **kwargs)
+            with self.subTest(asset=asset), patch('director_budget._read_source_bytes', denied):
+                self.assert_path_free('STORAGE', self.ledger.snapshot, asset=asset, reason=errno.EACCES)
+        for method in ('is_dir', 'iterdir', 'stat'):
+            with self.subTest(method=method), patch.object(Path, method, side_effect=self.host(errno.EACCES)):
+                self.assert_path_free('STORAGE', self.ledger.snapshot, reason=errno.EACCES)
+        kept = self.evidence.read_bytes()
+        self.evidence.unlink()
+        for operation in (self.ledger.snapshot, lambda: self.ledger.reserve(**self.reserve)):
+            self.assert_path_free('STORAGE', operation, asset=self.proof['path'], reason=errno.ENOENT)
+        self.evidence.mkdir()
+        self.assert_path_free('STORAGE', self.ledger.snapshot, asset=self.proof['path'])
+        self.evidence.rmdir()
+        self.evidence.write_bytes(kept)
+        self.assertEqual(self.ledger.snapshot()['state']['revision'], 1)
+
+    def test_an_unreadable_owner_association_is_typed(self):
+        name = director_budget.NATIVE_OWNER_FILE
+        def reject():
+            director_budget.reject_legacy_budget_rollback(self.private, {'run_id': 'run'})
+        (self.private / name).mkdir()
+        self.assert_path_free('STORAGE', reject, asset=name)
+        self.assert_path_free('STORAGE', lambda: director_budget._read_native_owner(self.private / 'absent' / name),
+                              asset=name, reason=errno.ENOENT)
+        with patch.object(Path, 'is_symlink', side_effect=self.host(errno.EACCES)):
+            self.assert_path_free('STORAGE', reject, reason=errno.EACCES)
+
+    def test_a_full_disk_keeps_its_reason_even_when_cleanup_fails(self):
+        other = self.private / 'other.json'
+        other.write_text('{"provider_calls":2}')
+        operations = (lambda: self.ledger.retain_evidence(other), lambda: self.ledger.reserve(**self.reserve),
+                      lambda: BudgetLedger.create(self.private / 'second', quantities()))
+        before = self.ledger.snapshot()
+        for operation in operations:
+            for fault in ('director_budget.tempfile.mkstemp', 'director_budget.os.fsync'):
+                with self.subTest(fault=fault), patch(fault, side_effect=self.host(errno.ENOSPC)), \
+                        patch.object(Path, 'unlink', side_effect=self.host(errno.EACCES)):
+                    self.assert_path_free('STORAGE', operation, reason=errno.ENOSPC)
+        with patch('director_budget._rename_no_replace', side_effect=self.host(errno.ENOSPC)), \
+                patch('os.rmdir', side_effect=self.host(errno.EBUSY)) as cleanup:
+            self.assert_path_free('STORAGE', operations[2], reason=errno.ENOSPC)
+        cleanup.assert_called()
+        self.assertEqual(self.ledger.snapshot(), before)
+        self.assertEqual(self.ledger.reserve(**self.reserve)['state'], 'reserved')
+
+    def test_an_existing_ledger_is_never_replaced(self):
+        before = self.ledger.snapshot()
+        self.assert_path_free('STORAGE', lambda: BudgetLedger.create(self.root, quantities()), reason=errno.EEXIST)
+        self.assertEqual(self.ledger.snapshot(), before)
