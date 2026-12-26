@@ -149,8 +149,7 @@ def restore_rig(archive_path,destination,*,limits=None):
     destination.parent.mkdir(parents=True,exist_ok=True)
     temporary=Path(tempfile.mkdtemp(prefix='.rig-restore-',dir=destination.parent))
     try:
-        archive = open_zip_reader(archive_path, code='RIG_ARCHIVE_FORMAT', codec_code='RIG_ARCHIVE_CODEC', stage='restore')
-        with archive:
+        with open_zip_reader(archive_path, code='RIG_ARCHIVE_FORMAT', codec_code='RIG_ARCHIVE_CODEC', stage='restore') as archive:
             infos=archive.infolist();names={};total=0
             require(len(infos)<=limits['archive_files'],'RIG_ARCHIVE_LIMIT','Archive contains too many entries.')
             for info in infos:

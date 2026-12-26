@@ -5,6 +5,7 @@ import errno
 import importlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -104,8 +105,19 @@ class RestoreErrorTests(unittest.TestCase):
         return report
 
     def test_malformed_and_truncated_outer_containers_are_structured(self):
+        self.reject(b'','empty-file')
         self.reject(b'not a zip archive','malformed')
         self.reject(self.original[:-30],'truncated')
+
+    def test_empty_zip_reaches_inventory_validation(self):
+        archive = self.root / 'empty-archive.zip'
+        with zipfile.ZipFile(archive, 'w'):
+            pass
+        destination = self.root / 'empty-archive-out'
+        with self.assertRaises(RigError) as caught:
+            restore_rig(archive, destination)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ARCHIVE_INVENTORY')
+
     def test_bad_inventory_crc_and_deflate_stream_are_structured(self):
         crc=self.reject(corrupt_member(inventory_archive()),'bad-crc')
         self.assertEqual(crc['observed']['exception'],'BadZipFile')
@@ -260,20 +272,45 @@ raise SystemExit(main(sys.argv[1:]))
                     self.assertFalse(target.exists())
 
     def test_directory_read_errno_is_preserved(self):
-        io_error=OSError(errno.EIO,'directory read failed')
-        real_open=zipfile.io.open
-        class FailedRead:
-            def __init__(self, stream):self.stream=stream
-            def __getattr__(self, name):return getattr(self.stream,name)
-            def read(self, *args):raise io_error
-        def fail_directory(file, mode='r', *args, **kwargs):
-            stream=real_open(file,mode,*args,**kwargs)
-            return FailedRead(stream) if str(file)==str(self.valid) and mode=='rb' else stream
-        with patch.object(zipfile.io,'open',side_effect=fail_directory):
-            with self.assertRaises(OSError) as caught:restore_rig(self.valid,self.root/'directory-io-out')
-        self.assertIs(caught.exception,io_error)
-        self.assertFalse((self.root/'directory-io-out').exists())
+        error = OSError(errno.EIO, 'directory read failed')
+        destination = self.root / 'directory-io-out'
+        with (io.open(self.valid, 'rb') as stream,
+              patch.object(stream, 'read', side_effect=error),
+              patch.object(io, 'open', return_value=stream)):
+            with self.assertRaises(OSError) as caught:
+                restore_rig(self.valid, destination)
+            self.assertIs(caught.exception, error)
+            self.assertTrue(stream.closed)
+        self.assertFalse(destination.exists())
         self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_directory_seek_errno_is_preserved(self):
+        destination = self.root / 'directory-seek-out'
+        # CPython versions locate the ZIP64 locator with either a relative
+        # offset from the end or an absolute offset from the start.
+        targets = {
+            'size': {(0, os.SEEK_END)},
+            'end record': {(-22, os.SEEK_END)},
+            'ZIP64 locator': {(-42, os.SEEK_END), (len(self.original) - 42, os.SEEK_SET)},
+        }
+        for label, offsets in targets.items():
+            with self.subTest(seek=label), io.open(self.valid, 'rb') as stream:
+                error = OSError(errno.EIO, 'directory seek failed')
+                real_seek = stream.seek
+
+                def fail_seek(offset, whence=os.SEEK_SET):
+                    if (offset, whence) in offsets:
+                        raise error
+                    return real_seek(offset, whence)
+
+                with (patch.object(stream, 'seek', side_effect=fail_seek),
+                      patch.object(io, 'open', return_value=stream)):
+                    with self.assertRaises(OSError) as caught:
+                        restore_rig(self.valid, destination)
+                self.assertIs(caught.exception, error)
+                self.assertTrue(stream.closed)
+                self.assertFalse(destination.exists())
+                self.assertFalse(list(self.root.glob('.rig-restore-*')))
 
     def test_errno_bearing_read_errors_and_output_write_errors_remain_distinct(self):
         archive=self.root/'errno-bzip2.zip';archive.write_bytes(rewrite_zip(self.original,zipfile.ZIP_BZIP2))

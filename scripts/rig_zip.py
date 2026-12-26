@@ -1,6 +1,8 @@
 """Narrow input-read diagnostics shared by rig package and native ZIP readers."""
 from contextlib import contextmanager
 import importlib
+import io
+import os
 import zipfile
 from rig_errors import RigError
 
@@ -50,20 +52,56 @@ def zip_read_scope(path, *, member=None, compression=None, code='RIG_BINARY_FORM
         raise
 
 
-def open_zip_reader(path, **diagnostics):
-    """Open ZIP input; constructor-only unsupported features are input errors."""
-    with zip_read_scope(path, **diagnostics):
-        try:return zipfile.ZipFile(path)
-        except zipfile.BadZipFile as exc:
-            # zipfile wraps directory-read OSErrors as BadZipFile. Preserve the
-            # original filesystem failure, while still translating bad data.
-            cause = exc.__cause__ or exc.__context__
-            if isinstance(cause, OSError) and cause.errno is not None:
-                raise cause from exc
+class _ZipInput:
+    def __init__(self, stream):
+        self.stream = stream
+        self.reading_directory = True
+        self.end = None
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if not self.reading_directory:
+            return self.stream.seek(offset, whence)
+
+        # A short archive or an absent ZIP64 locator can leave a probe before
+        # byte zero. Let zipfile handle that case without an OS-specific errno.
+        if whence == os.SEEK_END and self.end is not None and self.end + offset < 0:
+            raise OSError('ZIP directory probe before the start of the file')
+        try:
+            position = self.stream.seek(offset, whence)
+        except OSError as exc:
+            if exc.errno is not None:
+                # zipfile can discard seek OSErrors. Carry the original error
+                # through the constructor as the cause of BadZipFile.
+                raise zipfile.BadZipFile('ZIP directory seek failed') from exc
             raise
-        except NotImplementedError as exc:
-            raise RigError(diagnostics.get('code','RIG_BINARY_FORMAT'),
-                'ZIP input requires unsupported extraction features.',
-                stage=diagnostics.get('stage','binary-read'), asset=str(path),
-                observed=dict(exception=type(exc).__name__,message=str(exc)[:1000]), preserved=str(path),
-                correction='Repack the original input using supported ZIP extraction features.') from exc
+        if whence == os.SEEK_END:
+            self.end = position - offset
+        return position
+
+
+@contextmanager
+def open_zip_reader(path, **diagnostics):
+    """Open ZIP input and translate format errors during directory discovery."""
+    with io.open(path, 'rb') as stream:
+        reader = _ZipInput(stream)
+        with zip_read_scope(path, **diagnostics):
+            try:
+                archive = zipfile.ZipFile(reader)
+            except zipfile.BadZipFile as exc:
+                # zipfile also wraps some read OSErrors without an explicit cause.
+                cause = exc.__cause__ or exc.__context__
+                if isinstance(cause, OSError) and cause.errno is not None:
+                    raise cause from None
+                raise
+            except NotImplementedError as exc:
+                raise RigError(diagnostics.get('code','RIG_BINARY_FORMAT'),
+                    'ZIP input requires unsupported extraction features.',
+                    stage=diagnostics.get('stage','binary-read'), asset=str(path),
+                    observed=dict(exception=type(exc).__name__,message=str(exc)[:1000]), preserved=str(path),
+                    correction='Repack the original input using supported ZIP extraction features.') from exc
+        reader.reading_directory = False
+        with archive:
+            yield archive
