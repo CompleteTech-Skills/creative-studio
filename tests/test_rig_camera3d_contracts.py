@@ -1,4 +1,5 @@
 """Camera foundation admission, actual file resolution, numerical and legacy checks."""
+from contextlib import contextmanager
 from copy import deepcopy
 from fractions import Fraction
 import hashlib
@@ -9,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -376,9 +378,17 @@ class CameraContractTests(unittest.TestCase):
             self.assertEqual(json.loads((ROOT/'profiles'/('production-'+kind+'.schema.json')).read_text()),schemas()[kind])
 
 
+@contextmanager
 def without_jsonschema():
     """Make import jsonschema fail, as it does in Blender's bundled Python."""
-    return mock.patch.dict(sys.modules,{'jsonschema':None})
+    missing=object()
+    original=sys.modules.get('jsonschema',missing)
+    sys.modules['jsonschema']=None
+    try:
+        yield
+    finally:
+        if original is missing:sys.modules.pop('jsonschema',None)
+        else:sys.modules['jsonschema']=original
 
 
 def structural_variants():
@@ -426,6 +436,30 @@ def edited_copies(value,replacements):
         if isinstance(item,dict):yield path,edited(path,unknown)
         if isinstance(item,list):yield path,edited(path,grow)
         if path:yield path,edited(path,remove)
+
+
+class MissingJsonschemaContextTests(unittest.TestCase):
+    def test_preserves_unrelated_modules_and_restores_jsonschema(self):
+        missing=object()
+        original=sys.modules.get('jsonschema',missing)
+        name='_camera_test_unrelated_module'
+        self.addCleanup(sys.modules.pop,name,None)
+        try:
+            for initial in (missing,types.ModuleType('jsonschema')):
+                if initial is missing:sys.modules.pop('jsonschema',None)
+                else:sys.modules['jsonschema']=initial
+                with self.assertRaisesRegex(RuntimeError,'exit'):
+                    with without_jsonschema():
+                        with self.assertRaises(ImportError):import jsonschema
+                        module=types.ModuleType(name);sys.modules[name]=module
+                        with without_jsonschema():
+                            with self.assertRaises(ImportError):import jsonschema
+                        raise RuntimeError('exit')
+                self.assertIs(sys.modules.get(name),module)
+                self.assertIs(sys.modules.get('jsonschema',missing),initial)
+        finally:
+            if original is missing:sys.modules.pop('jsonschema',None)
+            else:sys.modules['jsonschema']=original
 
 
 class CameraValidationWithoutJsonschemaTests(unittest.TestCase):
