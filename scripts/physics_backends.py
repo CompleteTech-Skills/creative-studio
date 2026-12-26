@@ -521,17 +521,24 @@ def _slot(slot_root=None):
             (os.name != 'posix' or info.st_mode & 0o077 == 0) and
             not getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0),
             'PHYSICS_LOCK', 'Worker slot directory is not private and owned.')
-    require(not (root / 'slot').is_symlink(), 'PHYSICS_LOCK', 'Worker slot child cannot be a link.')
     directory = None
     descriptor = None
     acquired = False
     try:
+        require(not (root / 'slot').is_symlink(), 'PHYSICS_LOCK', 'Worker slot child cannot be a link.')
         flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, 'O_BINARY', 0)
         flags |= getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         if os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'):
-            # Looking up the fixed lock name requires search permission only.
-            directory_access = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', os.O_RDONLY))
-            directory = os.open(root, directory_access | os.O_DIRECTORY | os.O_NOFOLLOW)
+            search_flag = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', None))
+            access = os.O_RDONLY if search_flag is None else search_flag
+            try:
+                directory = os.open(root, access | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except PermissionError:
+                if search_flag is not None:
+                    raise
+                # A searchable legacy directory may deny a read-only open.
+                # The fixed sidecar can still be opened by name with O_NOFOLLOW.
+        if directory is not None:
             opened = os.fstat(directory)
             require((opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
                     'PHYSICS_LOCK', 'Worker slot directory changed.')
@@ -543,6 +550,9 @@ def _slot(slot_root=None):
                 raise BackendError('PHYSICS_LOCK', 'Worker lock cannot be a link.')
             descriptor = os.open(lock, flags, 0o600)
             named = lock.lstat()
+            current = root.lstat()
+            require((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino),
+                    'PHYSICS_LOCK', 'Worker slot directory changed.')
         opened = os.fstat(descriptor)
         require(stat.S_ISREG(opened.st_mode) and stat.S_ISREG(named.st_mode) and
                 (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino) and

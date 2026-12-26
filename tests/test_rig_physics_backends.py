@@ -206,15 +206,18 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         owner=str(os.getuid())
         default=self.root/('hatch-physics-workers-'+owner)
         explicit=self.root/'explicit-slot'
-        modes = (0o700, 0o300) if hasattr(os, 'O_PATH') or hasattr(os, 'O_SEARCH') else (0o700,)
+        cases = ((0o700, True), (0o300, True), (0o300, False))
         for root in (default,explicit):
             root.mkdir(mode=0o700)
             lock=root/'.slot.rig.lock'
             lock.touch()
             argument = None if root == default else root
             with patch.object(physics.tempfile, 'gettempdir', return_value=str(self.root)), patch.dict(os.environ, HATCH_PHYSICS_SLOT_ROOT=''):
-                for mode in modes:
-                    with self.subTest(root=root.name, mode=oct(mode)):
+                for mode, search_flags in cases:
+                    with self.subTest(root=root.name, mode=oct(mode), search_flags=search_flags), patch.dict(vars(os)):
+                        if not search_flags:
+                            os.__dict__.pop('O_PATH', None)
+                            os.__dict__.pop('O_SEARCH', None)
                         lock.chmod(0o664)
                         root.chmod(mode)
                         try:
@@ -225,6 +228,24 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                                 pass
                         finally:
                             root.chmod(0o700)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX directory permissions')
+    def test_unsearchable_slot_root_is_rejected_before_launch(self):
+        slot = self.root / 'unsearchable'
+        slot.mkdir(mode=0o700)
+        slot.chmod(0o600)
+        try:
+            if os.access(slot, os.X_OK):
+                self.skipTest('Current user can bypass directory search permissions')
+            with patch.object(physics.subprocess, 'Popen', side_effect=AssertionError('Worker must not launch')) as launch:
+                error_code(self, 'PHYSICS_LOCK', lambda: physics._run_process(
+                    [sys.executable, '-I', '-c', 'pass'], self.root, timeout=5,
+                    memory_bytes=1024**3, output_bytes=16*1024**2,
+                    label='unsearchable', slot_root=slot))
+                launch.assert_not_called()
+            self.assertFalse((self.root / 'unsearchable-stdout.log').exists())
+        finally:
+            slot.chmod(0o700)
 
     def test_unsafe_slot_roots_are_rejected_before_launch(self):
         private=self.root/'private';private.mkdir(mode=0o700)
