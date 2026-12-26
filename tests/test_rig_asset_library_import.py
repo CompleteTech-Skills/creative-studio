@@ -34,6 +34,39 @@ METADATA = dict(description='Authored test geometry', category='geometry',
                 capabilities=[], review_status='unreviewed')
 
 
+class ProbeCleanupTests(unittest.TestCase):
+    def test_cleanup_failure_preserves_cancellation_and_reports_success_cleanup(self):
+        original = RigError('CALLER_DEADLINE', 'Caller deadline expired.', correction='Retry later.')
+        cleanup = tempfile.TemporaryDirectory.cleanup
+
+        def cleanup_error(directory):
+            cleanup(directory)
+            raise OSError('synthetic temporary cleanup failure')
+
+        checks = iter((False, original))
+
+        def cancel_at_second_check():
+            answer = next(checks)
+            if isinstance(answer, RigError):
+                raise answer
+            return answer
+
+        pipeline = ImportPipeline.__new__(ImportPipeline)
+        pipeline.cancelled = cancel_at_second_check
+        pipeline.limits = {}
+        snapshot = dict(path=Path('triangle.glb'), original_filename='triangle.glb')
+        with patch.object(pipeline, '_snapshot', return_value=snapshot), \
+             patch('asset_library_import._inspect', return_value=(None, None, [], [], {})), \
+             patch.object(tempfile.TemporaryDirectory, 'cleanup', autospec=True, side_effect=cleanup_error):
+            with self.assertRaises(RigError) as error:
+                pipeline.probe('triangle.glb')
+            self.assertIs(error.exception, original)
+            pipeline.cancelled = None
+            with self.assertRaises(RigError) as error:
+                pipeline.probe('triangle.glb')
+            self.assertEqual(error.exception.report['code'], 'ASSET_IMPORT_IO')
+
+
 @unittest.skipUnless(shutil.which('node') and (VALIDATOR / 'package.json').is_file(),
                      'Requires the pinned offline Khronos glTF validator')
 class NativeImportTests(unittest.TestCase):

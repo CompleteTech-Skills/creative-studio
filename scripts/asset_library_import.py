@@ -267,12 +267,23 @@ class ImportPipeline:
         """Inspect declarations and report exact closure prior to geometry decoding."""
         with _private_diagnostics('source'):
             self._check_cancelled()
-            with tempfile.TemporaryDirectory(prefix='asset-gltf-probe-') as temporary:
-                snapshot = self._snapshot(source, Path(temporary) / 'source')
+            temporary = tempfile.TemporaryDirectory(prefix='asset-gltf-probe-')
+            cancelled = False
+            try:
+                snapshot = self._snapshot(source, Path(temporary.name) / 'source')
                 _, _, inventory, embedded, preflight = _inspect(snapshot, self.limits)
                 self._check_cancelled()
                 return dict(format=snapshot['path'].suffix[1:], original_filename=snapshot['original_filename'],
                             files=inventory, embedded=embedded, preflight=preflight, geometry_validated=False)
+            except _CancellationSignal:
+                cancelled = True
+                raise
+            finally:
+                try:
+                    temporary.cleanup()
+                except OSError:
+                    if not cancelled:
+                        raise
 
     def import_asset(self, source, *, identity, version, metadata, license_file,
                      unit_scale=1.0, fixture=False):
