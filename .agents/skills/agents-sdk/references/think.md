@@ -67,7 +67,8 @@ export default {
 | Hook | When | Use for |
 |------|------|---------|
 | `configureSession()` | Agent starts | Set up memory, context providers |
-| `beforeTurn(ctx)` | Before each LLM call | Per-turn model/tools/system prompt; return `TurnConfig` |
+| `beforeTurn(ctx)` | Once per turn before `streamText` | Return `TurnConfig` to override the model, tools or system prompt |
+| `beforeStep(ctx)` | Before each model step | Run checks on every call, including calls after tool results |
 | `onChunk(chunk)` | Each streaming chunk | Progress tracking |
 | `onChatResponse(result)` | After LLM turn completes | Chaining, follow-up `saveMessages` |
 | `onChatError(error)` | On LLM error | Error handling |
@@ -83,11 +84,23 @@ async beforeTurn(ctx: TurnContext): Promise<TurnConfig> {
 
 ## Sub-Agents
 
+Inside an async parent method, await the child lookup and pass a `StreamCallback`
+to `chat`. Each `onEvent` receives a JSON-serialized `UIMessageChunk`.
+
 ```typescript
-const child = this.subAgent(SpecialistAgent, "specialist-1");
-await child.chat("Analyze this data...", (chunk) => {
-  // stream callback
+const child = await this.subAgent(SpecialistAgent, "specialist-1");
+const chunks: string[] = [];
+await child.chat("Analyze this data...", {
+  onStart() {},
+  onEvent(json) {
+    chunks.push(json);
+  },
+  onDone() {},
+  onError(message) {
+    throw new Error(message);
+  }
 });
+return chunks;
 ```
 
 ## Client

@@ -117,7 +117,9 @@ export class Counter extends Agent<Env, State> {
   initialState = { count: 0 };
 
   validateStateChange(nextState: State, source: Connection | "server") {
-    if (nextState.count < 0) throw new Error("Count cannot be negative");
+    if (!Number.isFinite(nextState?.count) || nextState.count < 0) {
+      throw new Error("Count must be a finite nonnegative number");
+    }
   }
 
   onStateChanged(state: State, source: Connection | "server") {

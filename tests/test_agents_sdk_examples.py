@@ -53,6 +53,11 @@ class AgentsSdkReferenceTests(unittest.TestCase):
         config = json.loads(example(name, '"include"', "jsonc"))
         self.assertIn("worker-configuration.d.ts", config["include"])
 
+    def test_think_turn_and_step_timing(self):
+        text = document("think.md")
+        self.assertRegex(text, r"\| `beforeTurn\(ctx\)` \| Once per turn before `streamText` \|")
+        self.assertRegex(text, r"\| `beforeStep\(ctx\)` \| Before each model step \| .*tool results")
+
     def test_think_experimental_api_uses_node_compatibility(self):
         config = json.loads(example("think.md", "compatibility_flags", "jsonc"))
         self.assertEqual(config["compatibility_flags"], ["nodejs_compat"])
@@ -239,13 +244,13 @@ const binding = options.agent.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase();
 assert.deepEqual(route, [binding, options.name, "custom-subpath"]);
 """)
 
-    def test_counter_logs_accepted_server_change(self):
+    def test_counter_accepted_and_rejected_state_changes(self):
         self.run_example("SKILL.md", "class Counter", r"""
 class Agent {
-  setState(next) {
-    this.validateStateChange(next, "server");
+  setState(next, source = "server") {
+    this.validateStateChange(next, source);
     this.state = next;
-    this.onStateChanged(next, "server");
+    this.onStateChanged(next, source);
   }
 }
 """, r"""
@@ -253,8 +258,14 @@ const counter = new Counter();
 counter.state = counter.initialState;
 const logs = [];
 console.log = (...args) => logs.push(args);
-assert.equal(counter.increment(), 1);
-assert.deepEqual(logs, [["State updated:", { count: 1 }]]);
+const client = { id: "client" };
+counter.setState({ count: 2 }, client);
+for (const count of ["2", null, true, undefined, -1, NaN, Infinity]) {
+  assert.throws(() => counter.setState({ count }, client));
+  assert.equal(counter.state.count, 2);
+}
+assert.equal(counter.increment(), 3);
+assert.deepEqual(logs, [["State updated:", { count: 2 }], ["State updated:", { count: 3 }]]);
 """)
 
     def test_code_mode_chat_uses_history_and_read_only_tools(self):
@@ -464,6 +475,30 @@ assert.deepEqual(options.map(({ messages }) => messages), [
   [...history, { role: "user", content: "Second" }],
 ]);
 assert.ok(options.every(({ abortSignal }) => abortSignal === signal));
+""")
+
+    def test_think_sub_agent_streams_after_async_lookup(self):
+        self.run_example("think.md", "this.subAgent(", r"""
+class SpecialistAgent {}
+const event = JSON.stringify({ type: "text-delta", id: "1", delta: "Hello" });
+const parent = {
+  async subAgent(agent, name) {
+    assert.equal(agent, SpecialistAgent);
+    assert.equal(name, "specialist-1");
+    return {
+      async chat(prompt, callback) {
+        assert.equal(typeof callback.onError, "function");
+        await callback.onStart({ requestId: "request" });
+        await callback.onEvent(event);
+        await callback.onDone();
+      }
+    };
+  },
+  async analyze() {
+""", r"""
+  }
+};
+assert.deepEqual(await parent.analyze(), [event]);
 """)
 
     def test_think_tool_uses_ai_sdk_input_schema(self):
