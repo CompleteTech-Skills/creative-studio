@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import numpy as np
@@ -18,6 +19,18 @@ def png(array):
 
 
 class TextureTests(unittest.TestCase):
+    def test_encode_png_integer_srgb_uses_float32_working_pixels(self):
+        for dtype in (np.uint8, np.uint16, np.int8, np.int64):
+            for channels in (3, 4):
+                with self.subTest(dtype=dtype, channels=channels):
+                    pixels = np.array([[[0, 1, 0, 1][:channels]]], dtype=dtype)
+                    with patch.object(t, 'linear_to_srgb', wraps=t.linear_to_srgb) as convert:
+                        encoded = t.encode_png(pixels, encoding='srgb', limits=t.Limits(working_bytes=96))
+                    self.assertEqual(convert.call_count, 1)
+                    self.assertEqual(convert.call_args.args[0].dtype, np.float32)
+                    with Image.open(io.BytesIO(encoded)) as image:
+                        np.testing.assert_array_equal(np.asarray(image), pixels.astype(np.uint8) * 255)
+
     def test_encode_png_binary_pixels_for_all_supported_dtypes(self):
         for dtype in (np.float16, np.float32, np.float64, np.bool_,
                       np.uint8, np.uint16, np.int64, np.int8):
