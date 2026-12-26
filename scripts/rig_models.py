@@ -13,6 +13,7 @@ from typing import Any
 import zipfile
 import numpy as np
 
+from rig_mesh_precision import preserves_face_winding
 from rig_contracts import COORDINATES, DEFAULT_LIMITS, valid_import_scale, validate_contract
 from rig_errors import (atomic_bytes, decode_json, finite_json, object_hash, require,
                         safe_path, sha256, normalize_root)
@@ -323,20 +324,58 @@ def _store(root: Path, folder: str, payload: bytes) -> dict:
     return dict(path=name, sha256=digest)
 
 
+def _native_positions(mesh: Mesh, triangles: np.ndarray) -> np.ndarray:
+    positions = np.asarray(mesh.positions)
+    kind, width = positions.dtype.kind, positions.dtype.itemsize
+    require(kind in 'fiub', 'RIG_GEOMETRY_PRECISION',
+            'Native positions must be real numbers.', asset=mesh.id)
+    with np.errstate(over='ignore', under='ignore'):
+        stored = positions.astype('<f8', copy=False)
+    if kind == 'f' and (width <= 8 or np.array_equal(positions, stored)):
+        return stored
+    # Mixed integer/float equality can round the source before comparing.
+    if kind in 'iub' and (width < 8 or -2**53 <= int(positions.min()) <= int(positions.max()) <= 2**53):
+        return stored
+    require(np.isfinite(stored).all(), 'RIG_GEOMETRY_PRECISION',
+            'Native float64 storage cannot represent finite positions.', asset=mesh.id)
+    require(preserves_face_winding(positions, triangles, stored, triangles),
+            'RIG_GEOMETRY_PRECISION',
+            'Native float64 storage would collapse a face or change its winding.', asset=mesh.id)
+    return stored
+
+
+def _portable_vertex_data(values: np.ndarray, asset: str) -> np.ndarray:
+    if values.dtype.kind in 'fiu' and values.dtype.itemsize <= 8:
+        return values
+    require(values.dtype.kind == 'f', 'RIG_GEOMETRY_PRECISION',
+            'Native vertex data must use a portable numeric dtype.', asset=asset)
+    with np.errstate(over='ignore', under='ignore'):
+        stored = values.astype('<f8')
+    require(np.array_equal(values, stored), 'RIG_GEOMETRY_PRECISION',
+            'Native float64 storage cannot preserve the vertex data exactly.', asset=asset)
+    return stored
+
+
 def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
+    """Store portable geometry, raising RIG_GEOMETRY_PRECISION for unsafe narrowing."""
     validate_geometry(geometry, limits)
     arrays, meshes = {}, []
     for i, mesh in enumerate(geometry.meshes):
         prefix = f'm{i}'
-        arrays[prefix + '.positions'] = np.asarray(mesh.positions, dtype='<f8')
-        arrays[prefix + '.triangles'] = np.asarray(mesh.triangles, dtype='<u4')
+        triangles = np.asarray(mesh.triangles)
+        arrays[prefix + '.positions'] = _native_positions(mesh, triangles)
+        arrays[prefix + '.triangles'] = triangles.astype('<u4', copy=False)
         attributes, morphs = {}, {}
         for key, values in mesh.attributes.items():
-            name = prefix + '.' + key; arrays[name] = values; attributes[key] = name
+            name = prefix + '.' + key
+            arrays[name] = _portable_vertex_data(values, mesh.id + ':' + key)
+            attributes[key] = name
         for j, (key, values) in enumerate(mesh.morphs.items()):
             morphs[key] = {}
             for semantic, data in values.items():
-                name = f'{prefix}.morph{j}.{semantic}'; arrays[name] = data; morphs[key][semantic] = name
+                name = f'{prefix}.morph{j}.{semantic}'
+                arrays[name] = _portable_vertex_data(data, mesh.id + ':' + key + ':' + semantic)
+                morphs[key][semantic] = name
         meshes.append(dict(id=mesh.id, name=mesh.name, region=mesh.region, source_node=mesh.source_node,
                            material=mesh.material, positions=prefix+'.positions', triangles=prefix+'.triangles',
                            attributes=attributes, morphs=morphs, morph_defaults=mesh.morph_defaults))

@@ -1,5 +1,6 @@
 from copy import deepcopy
 from contextlib import contextmanager
+import inspect
 import os
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 from rig_test_helpers import fixture
 import rig_package
 import rig_jobs
+import rig_models
 import rig_source_snapshot
 from rig_contracts import validate_contract
 from rig_corrections import apply_rig_corrections
@@ -172,6 +174,17 @@ class RigWorkflowTests(unittest.TestCase):
     def test_weight_edit_locks_vertex_without_removing_clips(self):
         updated,_=apply_rig_corrections(self.rig,self.correction([dict(operation='weights',target='strip',value={'assignments':{'0':{'b1':1.}}})]))
         self.assertIn(0,updated.weights['strip'].locked);self.assertIn('bend',updated.clips)
+    def test_job_signature_tracks_native_winding_check(self):
+        source = Path(inspect.getfile(rig_models.preserves_face_winding))
+        scripts = Path(self.temp.name) / 'scripts'
+        scripts.mkdir()
+        helper = scripts / source.name
+        helper.write_bytes(source.read_bytes())
+        with patch.object(rig_jobs, '__file__', str(scripts / 'rig_jobs.py')):
+            before = rig_jobs.code_signature()
+            helper.write_bytes(helper.read_bytes() + b'\n# revised winding check\n')
+            self.assertNotEqual(before, rig_jobs.code_signature())
+
     def test_job_cache_bound_to_artifacts_and_single_writer(self):
         root=self.rig.root;calls=[]
         def action(r):calls.append(1);atomic_json(r.root/'validation/check.json',{'ok':True});return {'artifact_paths':['validation/check.json']}
