@@ -149,6 +149,7 @@ class ContinuityInspectionTests(unittest.TestCase):
         self.assertEqual(inspection['hierarchy'][1]['parent'], 'bone-0')
         self.assertEqual(inspection['skins']['mesh-0']['weights']['shape'], [4, 4])
         self.assertEqual(len(inspection['skins']['mesh-0']['inverse_bind_matrices']), 3)
+        self.assertEqual(inspection['skins']['mesh-0']['inverse_bind_space'], 'saved native rest space')
         self.assertTrue(inspection['source_features']['animation_channels'])
         self.assertGreater(inspection['native_analysis_admission']['estimated_memory_bytes'],
                            inspection['native_load_admission']['estimated_memory_bytes'])
@@ -160,6 +161,27 @@ class ContinuityInspectionTests(unittest.TestCase):
                              capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(cli.stdout), comparison['right'])
         self.assertFalse((self.root / '.restored.rig.lock').exists())
+
+    def test_saved_clip_inventory_discloses_unverified_targets_and_playback(self):
+        from rig_animation import validate_animation
+        from rig_errors import RigError
+        from rig_jobs import save_rig
+        from rig_test_helpers import fixture
+
+        rig = fixture(self.root)
+        clip = rig.clips['bend']
+        track = clip['tracks'][0]
+        track['target'] = 'missing-bone'
+        save_rig(rig, operation='fixture-missing-animation-target')
+        with self.assertRaises(RigError) as invalid:
+            validate_animation(rig, clip)
+        self.assertEqual(invalid.exception.report['code'], 'RIG_ANIMATION_REFERENCE')
+
+        inspection = inspect_asset(self.root, **self.native_request(rig.root))['inspection']
+        self.assertIn(dict(clip=0, target_sha256=digest('missing-bone'), path=track['path']),
+                      inspection['source_features']['animation_channels'])
+        self.assertIn('Saved animation channels are inventoried. Target validity and playback are unverified.',
+                      inspection['limitations'])
 
     def test_saved_receipt_coordinates_do_not_alias_owner_or_other_receipts(self):
         from unittest.mock import patch
@@ -209,25 +231,49 @@ class ContinuityInspectionTests(unittest.TestCase):
         rig = fixture(self.root)
         original = rig.root / rig.manifest['source']['path']
         original_limit = original.stat().st_size
+        self.assertGreater((rig.root / 'rig.json').stat().st_size, original_limit)
+
+        def assert_admitted(request):
+            direct = inspect_asset(self.root, **request)
+            comparison = compare_assets(self.root, request, request)
+            self.assertEqual(comparison['left'], direct)
+            self.assertEqual(comparison['right'], direct)
+            self.assertTrue(comparison['byte_identity'])
+            self.assertEqual(direct['inspection']['native_load_admission']['limits']['source_bytes'],
+                             original_limit)
+
+        def assert_rejected(request):
+            with self.assertRaises(RigError) as below:
+                inspect_asset(self.root, **request)
+            self.assertEqual(below.exception.report['code'], 'RIG_LIMIT_BINARY')
+            self.assertEqual(below.exception.report['observed'], original_limit)
+
+        request = self.native_request(rig.root)
+        assert_admitted(dict(request, limits={'source_bytes': original_limit}))
+        assert_rejected(dict(request, limits={'source_bytes': original_limit - 1}))
+
         rig.manifest['limits']['source_bytes'] = original_limit
         save_rig(rig, operation='fixture-source-limit')
-        self.assertGreater((rig.root / 'rig.json').stat().st_size, original_limit)
-        request = self.native_request(rig.root)
-
-        direct = inspect_asset(self.root, **request)
-        comparison = compare_assets(self.root, request, request)
-        self.assertEqual(comparison['left'], direct)
-        self.assertEqual(comparison['right'], direct)
-        self.assertTrue(comparison['byte_identity'])
-        self.assertEqual(direct['inspection']['native_load_admission']['limits']['source_bytes'],
-                         original_limit)
-
+        assert_admitted(self.native_request(rig.root))
         rig.manifest['limits']['source_bytes'] = original_limit - 1
         save_rig(rig, operation='fixture-source-limit-one-byte-below')
-        with self.assertRaises(RigError) as below:
-            inspect_asset(self.root, **self.native_request(rig.root))
-        self.assertEqual(below.exception.report['code'], 'RIG_LIMIT_BINARY')
-        self.assertEqual(below.exception.report['observed'], original_limit)
+        assert_rejected(self.native_request(rig.root))
+
+    def test_saved_rig_capture_retains_aggregate_closure_limits(self):
+        from unittest.mock import patch
+        from rig_load_limits import _JSON_FACTOR
+        from rig_test_helpers import fixture
+
+        request = self.native_request(fixture(self.root).root)
+        sizes = [(self.root / ref['path']).stat().st_size
+                 for ref in [request['source'], *request['dependencies']]]
+        cap = sum(sizes) - 1
+        self.assertLessEqual(max(sizes), cap)
+        with patch('rig_models.load_rig', side_effect=AssertionError('loaded before closure admission')):
+            for limits in ({'dependency_bytes': cap}, {'memory_bytes': cap * _JSON_FACTOR}):
+                with self.subTest(limits=limits):
+                    with self.assertRaisesRegex(ValueError, 'CONTINUITY_INSPECTION_LIMIT.*encoded closure'):
+                        inspect_asset(self.root, **request, limits=limits)
 
     def test_material_identity_is_unknown_across_saved_rig_and_source_gltf(self):
         from rig_test_helpers import fixture

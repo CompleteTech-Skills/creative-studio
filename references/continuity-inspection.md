@@ -49,15 +49,17 @@ each consumed path once. History and other project files outside that inventory
 stay on disk. A rig restored through the native ZIP API uses the same inspection
 request and pin rules.
 
-The file pins use the inspector's closure limits during capture and the final
-comparison recheck. The native loader also applies the manifest's effective
-limits, including its byte cap on the original source asset.
+The inspector bounds the total size of the saved-rig pins by its dependency
+byte and memory budgets during capture, before returning an inspection, and
+before returning a comparison. The native loader combines the request and
+manifest limits and applies `source_bytes` to the original model.
 The native preflight checks the consumed inventory and reserves capacity for
 geometry analysis and receipt projection before the loader materializes arrays.
 The receipt reports the combined estimate in `native_analysis_admission`. The
 native loader accounts for image framing and clip limits in its load estimate.
 This path reports the saved rest hierarchy, inverse binds, weights, and geometry
-of the pinned rig. The source directory and its parent require read access.
+of the pinned rig. It inventories saved animation channels. Target validity and
+playback are unverified. The source directory and its parent require read access.
 The inspector creates its copy in temporary storage and rechecks source pins
 before returning. Production artwork approval requires a separate review.
 
@@ -69,9 +71,11 @@ texture hashes, sampler and UV bindings, morphs, and source extension and
 animation-channel inventories. Skin records carry the canonical importer's
 method. `imported` identifies a source skin carried into the normalized model.
 `rigid` identifies a binding synthesized by the importer for an unskinned
-instance in a scene with a skeleton. The inverse bind matrices use the
-normalized importer rest space. Software hashes identify selected on-disk
-implementations, including the native JPEG verifier.
+instance in a scene with a skeleton. Each skin record's `inverse_bind_space`
+identifies the space used by its inverse bind matrices. GLB/glTF matrices use
+normalized importer rest space. Saved-rig matrices use saved native rest space.
+Software hashes identify selected on-disk implementations, including the
+native JPEG verifier.
 
 Public observations use stable node, primitive, and bone indices. They retain
 typed core shader fields, validated extension texture bindings, sampler settings, and

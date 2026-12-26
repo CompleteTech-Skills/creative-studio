@@ -60,14 +60,16 @@ def _references(source, dependencies):
     return refs
 
 
-def _read_closure(root, root_identity, refs, limits, snapshot=None):
+def _read_closure(root, root_identity, refs, limits, snapshot=None, *, saved_rig=False):
     """Hash the exact bytes read from the owning descriptor; optionally copy them."""
     from rig_load_limits import _JSON_FACTOR
     total = 0
     closure_cap = min(limits['dependency_bytes'], limits['memory_bytes'] // _JSON_FACTOR)
+    # The native loader applies source_bytes to the original model in a saved closure.
+    file_cap = limits['dependency_bytes' if saved_rig else 'source_bytes']
     for ref in refs:
         relative = ref['path']
-        maximum = min(limits['source_bytes'], closure_cap - total)
+        maximum = min(file_cap, closure_cap - total)
         try:
             with ExitStack() as scope:
                 stream, info = scope.enter_context(open_payload(root, relative, root_identity=root_identity))
@@ -358,7 +360,7 @@ def _loaded_saved_rig(root, root_identity, source, dependencies, requested):
 
     with tempfile.TemporaryDirectory(prefix='continuity-rig-inspect-') as scratch:
         snapshot = Path(scratch).resolve()
-        total = _read_closure(root, root_identity, refs, limits, snapshot)
+        total = _read_closure(root, root_identity, refs, limits, snapshot, saved_rig=True)
         try:
             rig = load_rig(snapshot / parent, limits=limits, expected_manifest_sha256=refs[0]['sha256'],
                            inspect_admission=admit)
@@ -416,7 +418,7 @@ def _loaded_saved_rig(root, root_identity, source, dependencies, requested):
         except (KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
             fail('NATIVE_DOCUMENT', 'native structure is invalid: ' + type(exc).__name__)
         finally:
-            _read_closure(root, root_identity, refs, limits)
+            _read_closure(root, root_identity, refs, limits, saved_rig=True)
 
 
 def _source_features(document):
@@ -707,6 +709,8 @@ def _inspection_receipt(root, root_identity, geometry, skeleton, weights, hierar
                      'Anatomical labels and production artwork require human review.'])
     if saved:
         result['unavailable_fields'].append('original-source-node-hierarchy')
+        result['limitations'].append(
+            'Saved animation channels are inventoried. Target validity and playback are unverified.')
     receipt = dict(inspection=result, sha256=digest(result))
     _read_closure(root, root_identity, variants, caps)
     return receipt
@@ -750,7 +754,8 @@ def _finish_comparison(root, root_identity, result, receipts):
         inspection = receipt['inspection']
         admission = inspection['native_load_admission']
         caps = admission.get('closure_limits', admission['limits'])
-        _read_closure(root, root_identity, inspection['dependencies'], caps)
+        _read_closure(root, root_identity, inspection['dependencies'], caps,
+                      saved_rig=inspection['source']['kind'] == 'hatch-3d-rig')
         _read_closure(root, root_identity, inspection['variant_references'], caps)
     return result
 
