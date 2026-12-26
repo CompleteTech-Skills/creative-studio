@@ -113,6 +113,12 @@ class RigAnimationTests(unittest.TestCase):
             retarget_animation(source,target,clip,profile=profile)
         self.assertEqual(caught.exception.report['code'],'RIG_SINGULAR_TRANSFORM')
 
+        del profile['mapping']['b2']
+        del profile['orientation_offsets']['b2']
+        baked = retarget_animation(source, target, clip, profile=profile)['clip']
+        self.assertFalse(any(track['path'] == 'scale' for track in baked['tracks']))
+        evaluate_fk(target.skeleton, evaluate_animation(target, baked, .5)['pose'])
+
     def test_partial_retarget_locks_rotation_before_unmapped_suffix_fk(self):
         source = self.rig
         target = fixture(self.temp.name, name='partial-target')
@@ -136,16 +142,25 @@ class RigAnimationTests(unittest.TestCase):
         source.skeleton['bones'] = deepcopy(bones[:len(scales)])
         source.skeleton['bones'][0]['rest']['scale'] = [2.**-20, 1., 1.]
         source.manifest['controllers']['constraints'] = []
-        target.manifest['controllers']['constraints'] = [
-            dict(schema_version=1, id='terminal-lock', bone=terminal, type='locked'),
-        ]
+        target.manifest['controllers']['constraints'] = []
 
         pose = neutral_pose(source.skeleton)
         pose['bones'] = {f'b{index}': dict(scale=scale) for index, scale in enumerate(scales)}
-        # The sampled rotation sends local Z into the enlarged world X axis.
-        # In that pose the unmapped suffix lifts its scale past float64 range.
-        pose['bones'][terminal]['rotation'] = [.5, .5, .5, .5]
-        clip = clip_from_poses(source, 'partial-chain', [0., 1.], [pose, pose], fps=1)
+        # The final sample rotates local Z into the enlarged world X axis.
+        # The unmapped suffix then lifts the scale past float64 range.
+        rotated = deepcopy(pose)
+        rotated['bones'][terminal]['rotation'] = [.5, .5, .5, .5]
+        clip = clip_from_poses(source, 'partial-chain', [0., 1.], [pose, rotated], fps=1)
+        profile = build_retarget_profile(source, target, partial=True)
+        with self.subTest(rotation_locked=False), np.errstate(over='ignore'):
+            with self.assertRaises(RigError) as caught:
+                retarget_animation(source, target, clip, profile=profile)
+            self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+            self.assertEqual(caught.exception.report['asset'], bones[-1]['id'])
+
+        target.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='terminal-lock', bone=terminal, type='locked'),
+        ]
         with np.errstate(over='ignore'):
             baked = retarget_animation(source, target, clip, partial=True)['clip']
 

@@ -141,9 +141,13 @@ def retarget_animation(source, target, clip: dict | str, *, profile=None, partia
         contacts.append(value)
     result = clip_from_poses(target, clip['id']+'-retargeted', times, poses, fps=clip['fps'], loop=clip['loop'],
         contacts=contacts, events=clip['events'], root_motion=clip['root_motion'], provenance=clip['provenance'])
+    has_unmapped_joints = len(profile['mapping']) < len(target.skeleton['bones'])
     target_error = 0.
     for t in times:
         evaluated = evaluate_animation(target, result, t, _validated=True)
+        if has_unmapped_joints:
+            # The pose pass can skip unmapped joints. Check them after baking and constraints.
+            evaluate_fk(target.skeleton, evaluated['pose'])
         target_error = max(target_error, max((r['residual_m'] for r in evaluated['contacts']), default=0.))
     return dict(clip=result, profile=profile, report=dict(source_contact_max_error_m=source_error,
                 target_contact_max_error_m=target_error, root_scale=profile['root_scale'], omissions=omissions,
