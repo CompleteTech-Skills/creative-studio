@@ -157,13 +157,15 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.positions = np.array([[0, 0, 0], [1, 1, 0], [0, 0, 1.]])
 
-    def chain(self, scales, *, matrix=False, clip=None, turns=None, skew=False, all_scales=False):
+    def chain(self, scales, *, matrix=False, clip=None, turns=None, skew=False, all_scales=False,
+              translation_clip=None, child_translation=None):
         """Skin one triangle to a bone chain; by default every child bends away from its parent."""
         turns = [0.]+[.8]*(len(scales)-1) if turns is None else turns
         builder = GltfBuilder();nodes = [];world = np.eye(4);inverse = []
         for i, (scale, turn) in enumerate(zip(scales, turns)):
             node = dict(translation=[0., .25, .1], scale=list(map(float, scale)),
                         rotation=axis_angle([1, .3, .2], turn).tolist())
+            if i == 1 and child_translation is not None:node['translation'] = child_translation
             local = node_matrix(node);world = world @ local
             if skew and i < 2:
                 local[0, 1] += 8e-7
@@ -183,6 +185,13 @@ class RigImportScaleNoiseTests(unittest.TestCase):
             sampler = dict(input=builder.accessor(times, 'SCALAR', bounds=True), output=builder.accessor(keys, 'VEC3'), interpolation=interpolation)
             targets = range(len(scales)-1) if all_scales else [0]
             builder.json['animations'] = [dict(name='move', samplers=[sampler], channels=[dict(sampler=0, target=dict(node=i, path='scale')) for i in targets])]
+        if translation_clip:
+            interpolation, times, keys = translation_clip
+            animation = builder.json.setdefault('animations', [dict(name='move', samplers=[], channels=[])])[0]
+            sampler = len(animation['samplers'])
+            animation['samplers'].append(dict(input=builder.accessor(times, 'SCALAR', bounds=True),
+                                               output=builder.accessor(keys, 'VEC3'), interpolation=interpolation))
+            animation['channels'].append(dict(sampler=sampler, target=dict(node=1, path='translation')))
         path = self.root/'chain.glb'
         builder.write(path)
         return path
@@ -315,3 +324,36 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                 with self.assertRaises(RigError) as caught:load_character_model(path)
                 self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
                 self.assertIn('animation world-axis drift', str(caught.exception))
+
+    def test_repaired_child_translation_curves_keep_source_positions(self):
+        rest = [0, 0, 1000]
+        for interpolation in ('STEP', 'LINEAR', 'CUBICSPLINE'):
+            for unit in (.01, 1.):
+                with self.subTest(interpolation=interpolation, unit=unit):
+                    keys = ([0, 0, 0], rest, [2, -3, 4], [-1, 2, 3], rest, [0, 0, 0]) if interpolation == 'CUBICSPLINE' else [rest, rest]
+                    path = self.chain([[1, 1, 1.00009], [1, 1, 1]], child_translation=rest,
+                                      translation_clip=(interpolation, [0, 2], keys))
+                    model = load_character_model(path, scale=unit)
+                    track = model.clips['move']['tracks'][0]
+                    original = dict(track, values=[rest, rest])
+                    if interpolation == 'CUBICSPLINE':
+                        original.update(in_tangents=[keys[0], keys[3]], out_tangents=[keys[2], keys[5]])
+                    parent = node_matrix(read_document(path)['nodes'][0])
+                    child = self.bones(model)[1]['id']
+                    for time in np.linspace(0, 2, 9):
+                        pose = {'bones': {child: {'translation': evaluate_track(track, time).tolist()}}}
+                        actual = evaluate_fk(model.skeleton, pose)[child][:3, 3]
+                        expected = (parent[:3, :3] @ evaluate_track(original, time) + parent[:3, 3])*unit
+                        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-8*max(1, unit))
+
+    def test_repaired_child_translation_with_animated_parent_axes_is_refused(self):
+        for interpolation in ('STEP', 'LINEAR', 'CUBICSPLINE'):
+            rest = [0, 0, 1000]
+            keys = [[0, 0, 0], rest, [0, 0, 0]]*2 if interpolation == 'CUBICSPLINE' else [rest]*2
+            path = self.chain([BLENDER_SCALE, [1, 1, 1]],
+                              clip=('LINEAR', [0, 1], [BLENDER_SCALE]*2),
+                              translation_clip=(interpolation, [0, 1], keys), child_translation=rest)
+            with self.subTest(interpolation=interpolation), self.assertRaises(RigError) as caught:
+                load_character_model(path)
+            self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
+            self.assertIn('joint displacement limit', str(caught.exception))

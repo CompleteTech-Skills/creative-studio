@@ -26,6 +26,8 @@ SCALE_NOISE = 1e-4
 # The most that evening out such scales may move one bone's world axes in total.
 # Simulated 12-bone chains made only of worst-case bones reached 1.2e-4.
 AXIS_DRIFT = 5e-4
+# Maximum additional joint displacement from a repaired translation curve, in meters.
+TRANSLATION_DRIFT = 1e-4
 
 
 @dataclass
@@ -366,9 +368,40 @@ def _scale_controls(track):
     return np.asarray(controls)
 
 
+def _repair_translation_tracks(clips, ids, parents, world, normalized, bounds):
+    """Convert translation curves and bound their error under moving parent axes."""
+    nodes = {bone: node for node, bone in ids.items()}
+    for clip in clips.values():
+        animated_axes = {nodes[t['target']] for t in clip['tracks']
+                         if t['path'] in ('rotation', 'scale') and t['target'] in nodes}
+        for track in clip['tracks']:
+            if track['path'] != 'translation':continue
+            node = nodes[track['target']]
+            if node not in parents:continue
+            parent = parents[node]
+            # Both world matrices include the same import scale, which cancels.
+            conversion = np.linalg.solve(normalized[parent][:3, :3], world[parent][:3, :3])
+            ancestor = parent
+            moving = False
+            while True:
+                moving |= ancestor in animated_axes
+                if ancestor not in parents:break
+                ancestor = parents[ancestor]
+            if moving:
+                error, magnitude = bounds[clip['id']][ids[parent]]
+                change = np.linalg.norm(conversion-np.eye(3), 2)
+                displacement = magnitude*(error+(1+error)*change)*np.max(np.linalg.norm(_scale_controls(track), axis=1))
+                require(np.isfinite(displacement) and displacement <= TRANSLATION_DRIFT, 'RIG_SHEAR',
+                        'Scale-noise repair may exceed the animation joint displacement limit in clip '+clip['id']+'.')
+            for field in ('values', 'in_tangents', 'out_tangents'):
+                if field in track:
+                    track[field] = (np.asarray(track[field]) @ conversion.T).tolist()
+
+
 def _check_animation_drift(document, skeleton, ids, parents, scale, source_clips, clips):
     """Conservatively bound axis error at all times and for arbitrary rotations."""
     bones = {bone['id']: bone for bone in skeleton['bones']}
+    all_bounds = {}
     for name, clip in clips.items():
         original = {(t['target'], t['path']): t for t in source_clips[name]['tracks']}
         cleaned = {(t['target'], t['path']): t for t in clip['tracks']}
@@ -389,14 +422,16 @@ def _check_animation_drift(document, skeleton, ids, parents, scale, source_clips
                 source_rotation = transform_matrix(dict(rotation=source_rest['rotation']))[:3, :3]
                 clean_rotation = transform_matrix(dict(rotation=bone['rest']['rotation']))[:3, :3]
                 delta += float(np.linalg.norm(clean_rotation-source_rotation, 2)*np.max(np.abs(after)))
-            prior = bounds.get(bone['parent'], 0.)
+            prior, parent_magnitude = bounds.get(bone['parent'], (0., 1.))
             if minimum <= 0 or not np.isfinite(minimum):
                 error = float('inf') if prior or delta else 0.
             else:
                 error = prior*maximum/minimum + (1+prior)*delta/minimum
             require(np.isfinite(error) and error <= AXIS_DRIFT, 'RIG_SHEAR',
                     'Scale-noise repair may exceed the animation world-axis drift limit in clip '+name+'.')
-            bounds[bone_id] = error
+            bounds[bone_id] = (error, parent_magnitude*maximum)
+        all_bounds[name] = bounds
+    return all_bounds
 
 
 def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_targets=None) -> ImportedModel:
@@ -515,7 +550,9 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
     clips = _animations(document, ids, node_meshes, geometry, parents, scale, evened)
     if evened:
         source_clips = _animations(document, ids, node_meshes, geometry, parents, scale)
-        _check_animation_drift(document, skeleton, ids, parents, scale, source_clips, clips)
+        bounds = _check_animation_drift(document, skeleton, ids, parents, scale, source_clips, clips)
+        source_world = {i: np.diag([scale, scale, scale, 1.]) @ world[i] for i in ids}
+        _repair_translation_tracks(clips, ids, parents, source_world, normalized, bounds)
         document.warnings.append('Bone scales whose axes differed only by rounding were evened out.')
     report = analyze_geometry(geometry, document.limits)
     report.update(import_format=Path(path).suffix.lower(), scale_conversion=scale,
