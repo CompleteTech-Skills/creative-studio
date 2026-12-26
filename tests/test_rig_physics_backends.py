@@ -201,6 +201,67 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                 error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
                 self.assertIn('against floor', str(error))
 
+    def test_separated_dynamic_bodies_only_need_a_bound_if_contact_can_redirect_them(self):
+        for backend in (self.backend, physics.PyBulletBackend('/missing')):
+            for reverse in (False, True):
+                with self.subTest(backend=backend.backend_id, reverse=reverse):
+                    world = self.drop(.001, 1, 2)
+                    world['frame_range']['end'] = 24
+                    world['solver']['backend'] = backend.backend_id
+                    ball, floor = world['bodies']
+                    other = self.body('other', ball, dict(type='sphere', radius=.001), [5, 2, 0], 1)
+                    dynamic = [other, ball] if reverse else [ball, other]
+                    floor['transform']['translation'][0] = 100
+                    world['bodies'] = [*dynamic, floor]
+                    backend.validate_scene(world)
+                    other['transform']['translation'] = [0, 2.1, 0]
+                    backend.validate_scene(world)
+                    other['transform']['translation'] = [5, 2, 0]
+
+                    # A thick floor can redirect only the first ball. Neither
+                    # order should omit the dynamic pair's duration bound.
+                    floor['colliders'][0]['shape']['size'][0] = 2
+                    floor['transform']['translation'][0] = 0
+                    error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                    self.assertIn('against ' + ('ball' if reverse else 'other'), str(error))
+
+                    # A third dynamic body can also redirect the first ball.
+                    redirector = self.body('redirector', ball, dict(type='box', size=[2, 1, 2]), [0, -.5, 0], 1)
+                    world['bodies'] = [*dynamic, redirector]
+                    error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                    self.assertIn('against ' + ('ball' if reverse else 'other'), str(error))
+
+                    # Even a kinematic collider far away initially could move
+                    # into the path of one of the bodies during the clip.
+                    world['bodies'] = [*dynamic, floor]
+                    floor.update(mode='kinematic', authority='animation', animation='floor-motion')
+                    floor['transform']['translation'][0] = 100
+                    world['assets'].append(dict(id='floor-motion', version='1.0.0', path='floor-motion.json',
+                                                sha256='0'*64, kind='animation'))
+                    error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                    self.assertIn('against ' + ('ball' if reverse else 'other'), str(error))
+
+    def test_force_travel_matches_native_intervals(self):
+        bullet = physics.PyBulletBackend('/missing')
+        for backend, rate, frames, start, end, height, allowed, rejected in (
+                (bullet, 24, 24, 0, 1, .11, 7.2, 12),
+                (bullet, 30, 4, 1, 2, .025, 14, 15),
+                (bullet, 30, 3, 1, 3, .025, 10, 11),
+                (self.backend, 240, 24, 1, 2, .025, 110, 120),
+                (self.backend, 24, 3, 1, 3, .025, 7.2, 12)):
+            with self.subTest(backend=backend.backend_id, rate=rate, frames=frames):
+                world = self.drop(.01, .01, height)
+                world['frame_range']['end'] = frames
+                world['solver'].update(backend=backend.backend_id, fixed_step=dict(numerator=1, denominator=rate))
+                world['gravity'] = [0, 0, 0]
+                push = dict(id='push', type='force', bodies=['ball'], vector=[0, -1, 0], point=[0, 0, 0],
+                            application='center', frame_range=dict(start=start, end=end), strength=allowed,
+                            seed=0, categories=['rigid-body'])
+                world['forces'] = [push]
+                backend.validate_scene(world)
+                push['strength'] = rejected
+                error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+
     def test_step_travel_uses_real_drop_and_combined_thickness(self):
         # Resting, thick-floor and large-body worlds stay admitted at 240 Hz.
         for radius,thickness,height in [(.001,.002,.001),(.001,.2,2),(.05,.002,2),(.5,.002,100)]:
@@ -323,7 +384,7 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
             frame_range=dict(start=0,end=2),strength=100,seed=0,categories=['rigid-body'])]
         _,pairs=physics._step_travel_pairs(world)
         self.assertEqual(pairs[0][1]['mode'],'kinematic')
-        self.assertAlmostEqual(pairs[0][2],50*(2/24+1/240))
+        self.assertAlmostEqual(pairs[0][2],50*2/24)
 
     def test_pybullet_observed_velocity_limit_does_not_cap_step_travel(self):
         backend = physics.PyBulletBackend('/missing')
@@ -369,7 +430,7 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(world))
         self.assertIn('no legal substep count',str(error))
 
-    def test_recommendation_and_resources_enforce_pybullet_document_limit(self):
+    def test_recommendation_requires_pybullet_document_to_fit_at_worst_case_size(self):
         backend = physics.PyBulletBackend('/missing')
         world = self.drop(.001, .002, .1)
         world['solver'].update(backend=backend.backend_id, fixed_step=dict(numerator=1, denominator=24))
@@ -390,9 +451,10 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         backend.estimate_resources(world)
 
         world['frame_range']['end'] = 1000
-        self.assertLess(8 * 1024**2 + len(world['bodies']) * 9991 * 1024, world['budgets']['cache_bytes'])
-        error = error_code(self, 'PHYSICS_RESOURCE_LIMIT', lambda: backend.estimate_resources(world))
-        self.assertIn('solver-states.json', str(error))
+        estimate = backend.estimate_resources(world)
+        self.assertLess(estimate.estimated_cache_bytes, world['budgets']['cache_bytes'])
+        self.assertGreater(physics._solver_states_byte_bound(world, physics.Fraction(1, 240), estimate.solver_steps),
+                           physics.MAX_DOCUMENT_BYTES)
         world['solver']['substeps'] = 1
         error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
         self.assertIn('no legal substep count', str(error))
@@ -915,6 +977,35 @@ class PyBulletPhysicsLifecycleTests(BlenderPhysicsLifecycleTests):
             raise unittest.SkipTest('Optional PyBullet interpreter not configured; no readiness claimed.')
         cls.backend_class=lambda:physics.PyBulletBackend(path)
         super().setUpClass()
+
+    def test_large_solver_state_document_uses_actual_bytes(self):
+        for moving in (False, True):
+            with self.subTest(moving=moving):
+                world = deepcopy(self.world)
+                world['gravity'] = [0, 0, 0]
+                world['frame_range']['end'] = 127 if moving else 101
+                world['solver']['fixed_step'] = dict(numerator=1, denominator=24000)
+                world['budgets'].update(steps=127000, timeout_seconds=120, cache_bytes=256*1024**2,
+                                        temporary_bytes=256*1024**2, bake_file_bytes=256*1024**2)
+                if moving:
+                    ball = world['bodies'][0]
+                    ball['linear_velocity'] = [.1234, .2345, .3456]
+                    ball['angular_velocity'] = [.1234, .2345, .3456]
+                prepared = self.backend.prepare(world, self.payloads)
+                try:
+                    document = prepared.root/'solver-states.json'
+                    if moving:
+                        error = error_code(self, 'PHYSICS_RESOURCE_LIMIT', lambda: self.backend.simulate(prepared))
+                        self.assertIn('solver-states.json', str(error))
+                        self.assertFalse(document.exists())
+                        self.assertFalse(document.with_suffix('.json.tmp').exists())
+                        self.assertFalse((prepared.root/'cache.json').exists())
+                    else:
+                        self.backend.simulate(prepared)
+                        self.assertLess(document.stat().st_size, physics.MAX_DOCUMENT_BYTES)
+                        self.assertEqual(prepared.estimate.solver_steps, 100000)
+                finally:
+                    self.backend.cleanup(prepared)
 
 
 if __name__=='__main__':unittest.main()

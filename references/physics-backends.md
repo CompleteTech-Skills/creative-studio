@@ -122,16 +122,19 @@ than the world schema.
   ratios as low as6:1 even with zero restitution; smaller steps did not prevent it.
 - One solver step may carry a body across at most2/3 of the combined thickness of
   it and any collider it could meet; otherwise admission fails with
-  `PHYSICS_TIME_UNSUPPORTED`. When a legal setting suffices, the message names
-  a `substeps` value; source resource estimates can impose further limits. Bullet tests contact
+  `PHYSICS_TIME_UNSUPPORTED`. The message names a `substeps` value when the
+  travel and resource bounds guarantee it will suffice. Source resource
+  estimates can impose further limits. Bullet tests contact
   once per step, so faster travel can skip a thin collider. Speed is bounded from
   gravity, drop, initial velocity, forces and impulses through the last completed
-  step needed to sample the clip. Static pairs are excluded when free-flight bounds
-  rule out first contact with any collider. Kinematic motion, spin and speed passed
-  on by collisions are not predicted. Dynamic pairs use a time-based
-  bound independent of fixed colliders, so long resting stacks can be refused
-  conservatively. In a world without fixed colliders, gravity cancels for pairs
-  with equal linear damping and sleeping disabled on both bodies. PyBullet checks
+  step needed to sample the clip. Force duration follows Blender's baked effector
+  frames or PyBullet's exact step overlap. Swept free-flight bounds skip checks
+  for an isolated dynamic body against static colliders and for pairs of isolated
+  dynamic bodies when there are no kinematic colliders. Kinematic motion, spin and
+  speed passed on by collisions are not predicted. Dynamic pairs use a time-based
+  bound, so long resting stacks can be refused conservatively. Common gravity
+  cancels for pairs with equal linear damping and sleeping disabled when neither
+  body can hit another collider first and there are no kinematic colliders. PyBullet checks
   its velocity limit after each step. Admission estimates travel independently of
   that limit. In measured drops nothing passed
   through at or below1/2; between1/2 and2/3 about one drop in six still did.
@@ -155,8 +158,9 @@ than the world schema.
   solver control. Quality labels do not secretly retune explicit solver settings.
 - Source bytes<=64MiB and cache/temporary caps<=256MiB. Conservative admission
   requires at least512MiB host memory plus input/mesh/sample allowances. PyBullet
-  also budgets its complete solver-state JSON, including every body at step zero
-  and at each completed step, against the 32MiB document limit. The
+  writes each body's pose at step zero and every completed step, subject to a
+  32 MiB limit on the encoded solver-state document. Substep suggestions also
+  account for the worst-case encoded size. The
   actual process RSS, elapsed time, output bytes and solver-step count are recorded.
   Log/file count/byte caps, deadlines and cancellation are enforced while running.
   After exit, owned descendants are stopped and final file/log sizes are checked

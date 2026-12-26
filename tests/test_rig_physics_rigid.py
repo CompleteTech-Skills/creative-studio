@@ -220,6 +220,21 @@ class NativeRigidTests(unittest.TestCase):
                     observed.append(x)
                 self.assertAlmostEqual(observed[0]/observed[1],2,delta=.01)
 
+    def test_real_blender_force_pulse_follows_baked_frames(self):
+        for substeps in (1, 10):
+            with self.subTest(substeps=substeps):
+                world, payloads = build_inputs()
+                world['gravity'] = [0, 0, 0]
+                world['frame_range']['end'] = 5
+                world['solver'].update(fixed_step=dict(numerator=1, denominator=24), substeps=substeps)
+                world['forces'] = [force(vector=[7.2, 0, 0], start=1, end=2)]
+                states, _ = self.run_world('blender', world, payloads)
+                x = [self.pose(states, frame)['translation'][0] for frame in range(5)]
+                self.assertAlmostEqual(x[1], 0, delta=1e-5)
+                self.assertAlmostEqual(x[2], 7.2 * (substeps+1) / (2*substeps*24**2), delta=1e-5)
+                for frame in (3, 4):
+                    self.assertAlmostEqual(x[frame]-x[frame-1], 7.2/24**2, delta=1e-5)
+
     def test_real_direct_impulse_torque_initial_velocity_and_custom_inertia(self):
         for kind,vector in [('impulse',[1,0,0]),('angular-impulse',[0,0,.1]),('torque',[0,0,.1])]:
             world,payloads=build_inputs(backend='pybullet');world['gravity']=[0,0,0]

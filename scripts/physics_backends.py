@@ -508,6 +508,8 @@ def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_t
                 failure=parse((root/'worker-report.json').read_bytes())
                 if isinstance(failure,dict) and failure.get('ok') is False and isinstance(failure.get('error'),dict):
                     detail=failure['error']
+                    if detail.get('code')=='PHYSICS_RESOURCE_LIMIT' and isinstance(detail.get('message'),str):
+                        raise BackendError('PHYSICS_RESOURCE_LIMIT',detail['message'][:2048],category='resource-exhaustion')
                     if detail.get('code')=='PHYSICS_NUMERICAL_INSTABILITY':
                         frame=detail.get('last_valid_frame')
                         raise BackendError('PHYSICS_NUMERICAL_INSTABILITY',str(detail.get('message','Native numerical state failed.'))[:2048],
@@ -603,7 +605,15 @@ def _step_travel_pairs(world):
     fps = _ratio(world['fps'])
     final_frame = world['frame_range']['end']-1
     _, steps, _ = timing_bracket(final_frame/fps, effective)
-    step, duration = float(effective), float(steps*effective)
+    terminal = steps*effective
+    step, duration = float(effective), float(terminal)
+    # Blender keys a constant effector on frames start+2 through end+1.
+    # Baked intervals use their ending frame (2 through final_frame+1).
+    # DIRECT weights each step by its exact overlap through the upper bracket.
+    force_terminal = final_frame/fps if world['solver']['backend'] == 'blender' else terminal
+    force_durations = {force['id']: float(min(force['frame_range']['end']/fps, force_terminal) -
+                                          force['frame_range']['start']/fps)
+                       for force in world['forces'] if force['type'] == 'force'}
     gravity = world['gravity']
     gravity_size = math.hypot(*gravity)
     gravity_gain = gravity_size*duration
@@ -624,8 +634,7 @@ def _step_travel_pairs(world):
                 continue
             scale = force['strength']/mass
             if force['type'] == 'force':
-                frames = force['frame_range']['end'] - force['frame_range']['start']
-                scale *= min(duration, float(frames/fps + effective))
+                scale *= force_durations[force['id']]
             change = [abs(component)*scale for component in force['vector']]
             extra += math.hypot(*change)
             axis_speed = [speed+gain for speed, gain in zip(axis_speed, change)]
@@ -639,13 +648,15 @@ def _step_travel_pairs(world):
             [reach + duration*(speed + abs(acceleration)*duration)
              for speed, acceleration in zip(axis_speed, gravity)])
     contact_bounds.update(swept)
+    possible_contacts = {identifier: {key for key, other in contact_bounds.items()
+                                      if key != identifier and _bounds_overlap(bounds, other)}
+                         for identifier, bounds in swept.items()}
     pairs = []
     for body in dynamic:
         identifier = body['id']
         # If any first contact is possible, a later contact can redirect the
         # body outside its free-flight sweep. Kinematic motion is unknown here.
-        if not has_kinematic and not any(
-                _bounds_overlap(swept[identifier], other) for key, other in contact_bounds.items() if key != identifier):
+        if not has_kinematic and not possible_contacts[identifier]:
             continue
         timed = driven[identifier] + gravity_gain
         for other in fixed:
@@ -658,14 +669,18 @@ def _step_travel_pairs(world):
     for index, body in enumerate(dynamic):
         for other in dynamic[index+1:]:
             a, b = body['id'], other['id']
+            if not has_kinematic and not (possible_contacts[a] or possible_contacts[b]):
+                continue
             # A fixed collider's distance cannot bound a collision elsewhere
             # between dynamic bodies. Use the clip duration for this pair.
             speed = driven[a] + driven[b] + gravity_gain
-            # Cancel gravity only when neither body can change its sleep state.
+            # Common gravity cancels before the pair meets only if neither body
+            # can change its activation or hit a third collider first.
             ma = materials[body['colliders'][0]['material']]['linear_damping']
             mb = materials[other['colliders'][0]['material']]['linear_damping']
             can_sleep = body.get('sleep', {}).get('enabled', False) or other.get('sleep', {}).get('enabled', False)
-            if not fixed and ma == mb and not can_sleep:
+            if (not has_kinematic and ma == mb and not can_sleep and
+                    not (possible_contacts[a] - {b} or possible_contacts[b] - {a})):
                 relative = math.hypot(*(x-y for x, y in zip(body['linear_velocity'], other['linear_velocity'])))
                 extra = driven[a]+driven[b]-math.hypot(*body['linear_velocity'])-math.hypot(*other['linear_velocity'])
                 speed = min(speed, relative+extra)
@@ -687,7 +702,7 @@ def _solver_states_byte_bound(world, effective, steps):
     return header_bytes + (steps+1)*sample_bytes + steps
 
 
-def _native_allocation(world, backend, effective, steps, *, source_bytes=0, mesh_vertices=0):
+def _native_allocation(world, backend, steps, *, source_bytes=0, mesh_vertices=0):
     frames = world['frame_range']['end']
     samples = steps+1 if backend == 'pybullet' else frames
     allocation = len(world['bodies'])*samples*1024
@@ -697,9 +712,6 @@ def _native_allocation(world, backend, effective, steps, *, source_bytes=0, mesh
     require(memory <= budgets['memory_bytes'] and
             output <= min(budgets['cache_bytes'], budgets['temporary_bytes'], budgets['bake_file_bytes']),
             'PHYSICS_RESOURCE_LIMIT', 'Conservative native allocation estimate exceeds resource admission.',
-            category='resource-exhaustion')
-    require(backend != 'pybullet' or _solver_states_byte_bound(world, effective, steps) <= MAX_DOCUMENT_BYTES,
-            'PHYSICS_RESOURCE_LIMIT', 'Conservative solver-states.json size exceeds the 32 MiB document limit.',
             category='resource-exhaustion')
     return memory, output
 
@@ -734,15 +746,17 @@ def _admit_step_travel(world, backend):
         if max(steps, job_steps) > candidate['budgets']['steps'] or sum(len(force['bodies']) for force in candidate['forces'])*steps > 5_000_000:
             continue
         try:
-            _native_allocation(candidate, backend, effective, steps)
+            _native_allocation(candidate, backend, steps)
         except BackendError:
+            continue
+        if backend == 'pybullet' and _solver_states_byte_bound(candidate, effective, steps) > MAX_DOCUMENT_BYTES:
             continue
         new_step, new_pairs = _step_travel_pairs(candidate)
         if all(v*new_step <= (_thickness(a)+_thickness(b))*MAX_STEP_TRAVEL for a,b,v in new_pairs):
             suggestion = count
             break
     remedy = ('Use %d substeps (subject to source resource estimates) or thicker colliders.' % suggestion
-              if suggestion is not None else 'Use thicker colliders or reduce speeds, forces, gravity or fall distances; no legal substep count suffices within the clock and budgets.')
+              if suggestion is not None else 'There is no legal substep count guaranteed to fit the clock and budgets. Use thicker colliders or reduce speeds, forces, gravity or fall distances.')
     raise BackendError('PHYSICS_TIME_UNSUPPORTED',
         'Solver step is too coarse: %s can travel up to %.6g m per step against %s, above 2/3 of their combined %.6g m thickness, and could pass through undetected. %s' %
         (body['id'], speed*step, other['id'], thickness, remedy), category='capability-gap')
@@ -1034,8 +1048,8 @@ class BlenderBackend:
         require(type(source_bytes) is int and 0 <= source_bytes <= MAX_INPUT_BYTES,
                 'PHYSICS_RESOURCE_LIMIT', 'Native source byte bound exceeded.', category='resource-exhaustion')
         clock = timing_clock(world)
-        effective, steps = _ratio(clock['effective_solver_step']), clock['solver_steps']
-        memory, output = _native_allocation(world, self.backend_id, effective, steps,
+        steps = clock['solver_steps']
+        memory, output = _native_allocation(world, self.backend_id, steps,
                                             source_bytes=source_bytes, mesh_vertices=mesh_vertices)
         return ResourceEstimate(source_bytes, mesh_vertices, mesh_triangles, clock['sample_count'], steps,
                                 memory, output, min(float(world['budgets']['timeout_seconds']), 300.))
@@ -1456,7 +1470,9 @@ class PyBulletBackend(BlenderBackend):
         _validate_samples(states,world,prepared.world_sha256,prepared.fixture)
         contacts=parse((root/'contacts.json').read_bytes())
         _validate_contacts(contacts,world,prepared.world_sha256)
-        _validate_solver_samples(parse((root/'solver-states.json').read_bytes()),world,prepared.world_sha256,prepared.fixture,states)
+        with (root/'solver-states.json').open('rb') as stream:
+            solver_samples = parse(stream.read(MAX_DOCUMENT_BYTES+1))
+        _validate_solver_samples(solver_samples,world,prepared.world_sha256,prepared.fixture,states)
         _write(root/'timing.json',canonical(_timing_receipt(world, identity)))
         _write(root/'simulation-report.json',canonical(report))
         _write(root/'verification.json',canonical(dict(schema_version=1,world_sha256=prepared.world_sha256,
