@@ -444,6 +444,34 @@ class InputTests(unittest.TestCase):
         self.assertEqual(result.tobytes(), image.tobytes())
         self.assertEqual(summary['warnings'], [])
 
+    def test_sheared_l_at_the_pixel_limit(self):
+        image = Image.new('RGBA', (1000, 2000))
+        image.paste((*RED, 255), (0, 0, 40, 2000))
+        image.paste((*RED, 255), (0, 1960, 990, 2000))
+        result, summary = squash(image, shear_x=.125)
+        self.assertEqual(result.getbbox(), (0, 0, 995, 2000))
+        self.assertEqual(summary['area_px'], [118000, 118000])
+        with self.assertRaisesRegex(ValueError, 'cover more than'):
+            squash(image, shear_x=.5)
+
+    def test_lattice_ignores_clear_cell_corners_at_the_limit(self):
+        image = Image.new('RGBA', (64, 64))
+        image.paste((*RED, 255), (0, 0, 4, 64))
+        image.paste((*BLUE, 255), (0, 62, 62, 64))
+        lattice = [[(32, 0), (32, 0)], [(0, 0), (0, 0)]]
+        expected, _ = squash(image, lattice=lattice)
+        with mock.patch.object(vfx2d_squash, 'MAX_SOURCE_PIXELS', 64 * 64):
+            result, _ = squash(image, lattice=lattice)
+        self.assertEqual(result.tobytes(), expected.tobytes())
+
+    def test_bent_run_can_reach_furthest_at_the_cell_diagonal(self):
+        alpha = Image.new('L', (8, 8))
+        alpha.paste(255, (0, 4, 8, 5))
+        grid = [[(0, 0), (8, 0)], [(0, 8), (-4, 14)]]
+        points = vfx2d_squash._bent_corners(alpha, [0, 8], [0, 8], grid, [(0, 0)])
+        # The top edge reaches x=4 at the diagonal, then bends back to x=2.
+        self.assertEqual(vfx2d_squash._bounds(points), (0, 4, 4, 9))
+
     def test_rejects_oversized_work_before_doing_it(self):
         image = drawing('rectangle', (10, 10, 1100, 20), size=(1200, 40), scale=1)
         with mock.patch.object(vfx2d_squash, '_draw', side_effect=AssertionError('drawn')):

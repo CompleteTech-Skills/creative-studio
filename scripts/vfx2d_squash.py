@@ -172,6 +172,63 @@ def _triangle_ink(alpha, cell):
     return first, total - first
 
 
+def _bounds(points):
+    """Round outward without storing all the transformed points."""
+    points = iter(points)
+    left, top = right, bottom = next(points)
+    for x, y in points:
+        left, top = min(left, x), min(top, y)
+        right, bottom = max(right, x), max(bottom, y)
+    return math.floor(left), math.floor(top), math.ceil(right), math.ceil(bottom)
+
+
+def _row_corners(alpha, transform):
+    """Under one affine transform only the outer ends of each occupied row matter."""
+    pixels = alpha.tobytes()
+    for y in range(alpha.height):
+        row = pixels[y * alpha.width:(y + 1) * alpha.width]
+        right = len(row.rstrip(b'\0'))
+        if right:
+            left = alpha.width - len(row.lstrip(b'\0'))
+            for edge in (y, y + 1):
+                yield transform(left, edge)
+                yield transform(right, edge)
+
+
+def _bent_corners(alpha, xs, ys, grid, inked):
+    """Map occupied runs through the two affine triangles of each cell."""
+    for row, column in inked:
+        left, right = xs[column:column + 2]
+        top, bottom = ys[row:row + 2]
+        width, height = right - left, bottom - top
+        a, b = grid[row][column:column + 2]
+        c, d = grid[row + 1][column:column + 2]
+        crop = _pixel_box((left, top, right, bottom))
+        patch = alpha.crop(crop)
+        if patch.getextrema()[0]:
+            yield from (a, b, c, d)
+            continue
+        pixels = patch.tobytes()
+        for j in range(patch.height):
+            y = crop[1] + j
+            v0, v1 = max(0., (y - top) / height), min(1., (y + 1 - top) / height)
+            for run in re.finditer(rb'[^\0]+', pixels[j * patch.width:(j + 1) * patch.width]):
+                u0 = max(0., (crop[0] + run.start() - left) / width)
+                u1 = min(1., (crop[0] + run.end() - left) / width)
+                # Extrema occur at rectangle corners or where the shared diagonal
+                # u + v = 1 enters and leaves the rectangle.
+                for u in (u0, u1):
+                    for v in (v0, v1):
+                        if u + v <= 1:
+                            yield tuple(a[i] + u * (b[i] - a[i]) + v * (c[i] - a[i]) for i in (0, 1))
+                        else:
+                            yield tuple(d[i] + (1 - u) * (c[i] - d[i]) + (1 - v) * (b[i] - d[i]) for i in (0, 1))
+                start, end = max(u0, 1 - v1), min(u1, 1 - v0)
+                if start <= end:
+                    for u in (start, end):
+                        yield tuple(c[i] + u * (b[i] - c[i]) for i in (0, 1))
+
+
 def _draw(source, box, xs, ys, grid, inked, extent, detail, *, bent):
     """Draw every inked cell at its new place, detail samples per pixel along each axis."""
     left, top, right, bottom = extent
@@ -195,8 +252,12 @@ def _draw(source, box, xs, ys, grid, inked, extent, detail, *, bent):
             origin_x, origin_y = origin_x - crop[0], origin_y - crop[1]
         for corner, along, below, way in _triangles(grid, row, column):
             points = [((x - left) * detail, (y - top) * detail) for x, y in (corner, along, below)]
-            start = [math.floor(min(point[i] for point in points)) - 2 for i in (0, 1)]
-            size = tuple(math.ceil(max(point[i] for point in points)) + 2 - start[i] for i in (0, 1))
+            # Refined bounds can exclude large transparent parts of a triangle.
+            start = [max(0, math.floor(min(point[i] for point in points))) - 2 for i in (0, 1)]
+            size = tuple(min(canvas.size[i], math.ceil(max(point[i] for point in points))) + 2 - start[i]
+                         for i in (0, 1))
+            if min(size) <= 0:
+                continue
             (x, y), (ax, ay), (bx, by) = [(u - start[0], v - start[1]) for u, v in points]
             ax, ay, bx, by, twice = ax - x, ay - y, bx - x, by - y, _cross(*points)
             u = way * by * width / twice, -way * bx * width / twice
@@ -289,18 +350,24 @@ def squash(image, squash_factor=1., *, shear_x=0., pivot_xy=None, lattice=None, 
     # Correct for the bend's effect on area by scaling only the width of the bent drawing.
     area = sum(alpha.tobytes())
     wide = area / math.fsum(bent_area) / factor if offsets else 1 / factor
-    grid = [[(pivot[0] + (x - pivot[0]) * wide - shear * factor * (y - pivot[1]), pivot[1] + (y - pivot[1]) * factor)
-             for x, y in line] for line in grid]
 
-    corners = [grid[row + down][column + right] for row, column in inked for down in (0, 1) for right in (0, 1)]
-    extent = [pick(corner[i] for corner in corners) for pick in (min, max) for i in (0, 1)]
-    left, top = map(math.floor, extent[:2])
-    right, bottom = map(math.ceil, extent[2:])
+    def transform(x, y):
+        return (pivot[0] + (x - pivot[0]) * wide - shear * factor * (y - pivot[1]),
+                pivot[1] + (y - pivot[1]) * factor)
+
+    grid = [[transform(x, y) for x, y in line] for line in grid]
+    corners = (grid[row + down][column + right] for row, column in inked for down in (0, 1) for right in (0, 1))
+    left, top, right, bottom = _bounds(corners)
     width, height = right - left, bottom - top
+    if width * height > MAX_SOURCE_PIXELS:
+        # Clear corners can move far beyond the ink. Refine before allocating the render buffer.
+        points = _bent_corners(alpha, xs, ys, grid, inked) if offsets else _row_corners(alpha, transform)
+        left, top, right, bottom = _bounds(points)
+        width, height = right - left, bottom - top
     if width * height > MAX_SOURCE_PIXELS:
         raise ValueError(f'the result would cover more than {MAX_SOURCE_PIXELS} pixels')
     # Keep the rounding margin only when it fits the render budget. The rounded
-    # bounds already contain every triangle, even on a one-pixel-wide canvas.
+    # bounds already contain the ink, even on a one-pixel-wide canvas.
     margin = 1 if (width + 2) * (height + 2) <= MAX_SOURCE_PIXELS else 0
     extent = (left - margin, top - margin, right + margin, bottom + margin)
     pixels = (width + 2 * margin) * (height + 2 * margin)
