@@ -312,6 +312,15 @@ def _dimension_dependencies(dependencies, dimension):
     return {key: value for key, value in dependencies.items() if not any(key == prefix or (prefix.endswith(':') and key.startswith(prefix)) for prefix in excluded)}
 
 
+def _check_mastering_processor(manifest):
+    audio = manifest.get('audio')
+    if isinstance(audio, dict) and 'mastering' in audio:
+        from production_audio_dsp import processor_sha256
+        receipt = audio['mastering']
+        if not isinstance(receipt, dict) or receipt.get('processor_sha256') != processor_sha256():
+            raise ValueError('audio mastering processor changed; rerender before using this mix')
+
+
 def _render_artifacts(root, relative, target, dependencies=None, bundle=None):
     path = safe_path(root, relative)
     manifest = hatch.read(path)
@@ -323,6 +332,7 @@ def _render_artifacts(root, relative, target, dependencies=None, bundle=None):
         raise ValueError('render scene differs from the review target')
     if manifest.get('renderer') != _renderer_identity():
         raise ValueError('renderer version changed; rerender before reviewing final artifacts')
+    _check_mastering_processor(manifest)
     if dependencies is not None and manifest.get('dependencies') != dependencies:
         raise ValueError('render dependencies are stale; rerender affected frames/audio before final review')
     bundle = _bundle(root, bundle, verify_hashes=False)
@@ -912,6 +922,7 @@ def _cached_render_freshness(root, bundle):
                     offset += count
                 if manifest.get('dependencies') != combined:
                     raise ValueError('cached scene dependencies differ from current child renders')
+                _check_mastering_processor(manifest)
                 validate_render(path.parent)
             else:
                 raise ValueError('unsupported cached render manifest kind')

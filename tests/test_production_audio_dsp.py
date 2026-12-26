@@ -165,9 +165,12 @@ class AudioDspTests(unittest.TestCase):
     # Mixing
 
     def test_the_default_mix_is_byte_identical_and_never_mastered(self):
+        partial = self.home / 'plain.wav.partial'
+        partial.write_bytes(b'other work')
         # Recorded from the mixer before mastering existed.
         for options in ({}, {'mastering': None}):
             result = self.mix('plain.wav', **options)
+            self.assertEqual(b'other work', partial.read_bytes())
             self.assertEqual('329f3a8467351944bb7889458a414f0976be1471981fc79127af0bedc8f7034e', result['sha256'])
             self.assertEqual('257d07c746ecfd15bf65a459fdc3479c3ce65474f9513fef0f719d0e2eec7d04',
                              result['mix_sha256'])
@@ -329,6 +332,49 @@ class AudioDspTests(unittest.TestCase):
         self.assertGreater(result['mastering']['passes'], 1)
         self.assertLessEqual(result['mastering']['after']['true_peak_dbtp'], -6)
 
+    def test_changed_source_prevents_publication_and_allows_retry(self):
+        source = write_wav(self.home / 'source.wav', tone(440, 3000, 1))
+        output = self.home / 'out.wav'
+        master = dsp.master
+
+        def edit_after_processing(*args):
+            receipt = master(*args)
+            with source.open('ab') as stream:
+                stream.write(b'changed')
+            return receipt
+
+        with patch.object(dsp, 'master', edit_after_processing):
+            self.assertEqual('AUDIO_INPUT', self.failure(
+                'master', '--input', source, '--destination', output, '--ceiling-dbfs', '-1'))
+        self.assertEqual([source], list(self.home.iterdir()))
+        self.assertTrue(dsp.master_wav(source, output, ceiling_dbfs=-1)['ok'])
+
+    def test_early_refusal_preserves_existing_partial(self):
+        source = write_wav(self.home / 'quiet.wav', tone(440, 3, 1))
+        tracks = [{'file': {'path': source.name, 'sha256': file_hash(source)}}]
+        partial = self.home / 'audio.wav.partial'
+        partial.write_bytes(b'other work')
+        with self.assertRaises(RigError) as caught:
+            self.mix('audio.wav', tracks, mastering={'target_lufs': -16})
+        self.assertEqual('AUDIO_TARGET_UNREACHABLE', caught.exception.report['code'])
+        self.assertEqual({source, partial}, set(self.home.iterdir()))
+        self.assertEqual(b'other work', partial.read_bytes())
+
+    def test_failed_pass_preserves_previous_mix_and_link(self):
+        tracks = self.tracks()
+        self.mix('audio.wav', tracks)
+        output = self.home / 'audio.wav'
+        original = file_hash(output)
+        partial = self.home / 'audio.wav.partial'
+        os.link(output, partial)
+        files = set(self.home.iterdir())
+        with self.assertRaises(RigError) as caught:
+            self.mix('audio.wav', tracks, mastering={'target_lufs': -5, 'ceiling_dbfs': -20})
+        self.assertEqual('AUDIO_TARGET_UNREACHABLE', caught.exception.report['code'])
+        self.assertEqual(file_hash(output), original)
+        self.assertEqual(files, set(self.home.iterdir()))
+        self.assertTrue(partial.samefile(output))
+
     def test_an_unreachable_target_publishes_nothing(self):
         click = [0] * RATE
         click[3000] = 20000
@@ -482,6 +528,29 @@ class ProductionMasteringTests(unittest.TestCase):
 
     def manifest(self, folder):
         return json.loads((folder / 'render-manifest.json').read_text('utf-8'))
+
+    def test_processor_change_stales_only_mastered_reviews_and_cached_renders(self):
+        from production_workflow import _cached_render_freshness, _render_artifacts
+
+        bundle = load_project(self.project / 'project.json')
+        for name, settings in (('plain', None), ('mastered', {'ceiling_dbfs': -1})):
+            render_shot(bundle, 'first', self.project / name, mastering=settings)
+            render_scene(bundle, 'scene-one', self.project / (name + '-scene'), mastering=settings)
+        target = {'scene_id': 'scene-one', 'shot_id': 'first'}
+        shot = 'mastered/render-manifest.json'
+        scene = 'mastered-scene/render-manifest.json'
+        before = _cached_render_freshness(self.project, bundle)
+        self.assertEqual([], before['affected_renders'])
+        _render_artifacts(self.project, shot, target, bundle=bundle)
+        with patch.object(dsp, '__file__', __file__):
+            after = _cached_render_freshness(self.project, bundle)
+            with self.subTest(check='restore'):
+                self.assertEqual({shot, scene}, {item['path'] for item in after['affected_renders']})
+                self.assertEqual(set(before['reusable_renders']) - {shot, scene}, set(after['reusable_renders']))
+            with self.subTest(check='review'):
+                _render_artifacts(self.project, 'plain/render-manifest.json', target, bundle=bundle)
+                with self.assertRaisesRegex(ValueError, 'mastering processor'):
+                    _render_artifacts(self.project, shot, target, bundle=bundle)
 
     def test_scene_render_is_mastered_only_on_request(self):
         plain, mastered = self.home / 'plain', self.home / 'mastered'

@@ -983,9 +983,9 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
                          "gain": gain, "id": track.get("id", "audio-" + str(len(prepared)))})
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_name(output.name + ".partial")
     clipped = 0
-    with ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix=".audio-", dir=output.parent) as folder, ExitStack() as stack:
+        temporary = Path(folder) / "mix.wav"
         for entry in prepared:
             entry["stream"] = stack.enter_context(wave.open(str(entry["path"]), "rb"))
         if mastering is None:
@@ -1034,13 +1034,8 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
                 result.byteswap()
             destination.writeframesraw(result.tobytes())
         if mastering is not None:
-            try:
-                mastered = master(raw_signal(bus, "i", channels, sample_rate, count), temporary, mastering)
-                stack.close()
-                temporary.replace(output)
-            finally:
-                temporary.unlink(missing_ok=True)
-    if mastering is None:
+            mastered = master(raw_signal(bus, "i", channels, sample_rate, count), temporary, mastering)
+        stack.close()
         temporary.replace(output)
     sources = [{"id": e["id"], "path": e["relative_path"], "sha256": e["sha256"],
                 "start_sample": e["start_sample"], "end_sample": e["end_sample"],

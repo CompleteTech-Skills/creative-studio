@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
+from contextlib import ExitStack
 import io
 import json
 import math
@@ -339,6 +340,10 @@ def mastering_settings(target_lufs=None, ceiling_dbfs=None):
                                    CEILING_RANGE, 'AUDIO_CEILING', 'The peak ceiling')}
 
 
+def processor_sha256():
+    return sha256(__file__)
+
+
 def master(signal, path, settings):
     """Normalize and limit into a WAV at path, then check the written samples.
 
@@ -390,7 +395,7 @@ def master(signal, path, settings):
                    'Choose a lower target.')
     _need(abs(error) <= TOLERANCE_LU, 'AUDIO_TARGET_UNREACHABLE',
           message, expected=target, observed=_rounded(loudness))
-    return {'version': VERSION, 'processor_sha256': sha256(__file__),
+    return {'version': VERSION, 'processor_sha256': processor_sha256(),
             **settings, 'normalized': target is not None, 'gain_db': gain_db,
             'max_reduction_db': _rounded(-_decibels(min(edges) / UNITY)), 'passes': passes,
             'before': _public(before), 'after': _public(after)}
@@ -452,22 +457,33 @@ def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
     _need(settings is not None, 'AUDIO_SETTINGS', 'Give a loudness target, a peak ceiling or both.')
     destination = Path(destination)
 
+    def output_error():
+        return RigError('AUDIO_OUTPUT', 'The mastered file could not be written; nothing was published.',
+                        stage='production-audio', correction='Choose a new path on a writable local disk.')
+
     def use(signal):
         try:
             _need(not os.path.lexists(destination), 'AUDIO_DESTINATION',
                   'The destination already exists; choose a new path.')
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix='.audio-', dir=destination.parent) as folder:
-                stage = Path(folder) / 'mastered.wav'
-                receipt = master(signal, stage, settings)
-                digest = sha256(stage)
-                _rename_no_replace(stage, destination)
-            return {'ok': True, **_shape(signal), 'sha256': digest, 'mastering': receipt, 'listened': False}
+            folder = stack.enter_context(tempfile.TemporaryDirectory(prefix='.audio-', dir=destination.parent))
+            stage = Path(folder) / 'mastered.wav'
+            receipt = master(signal, stage, settings)
+            return stage, {'ok': True, **_shape(signal), 'sha256': sha256(stage),
+                           'mastering': receipt, 'listened': False}
         except (OSError, RuntimeError):
             pass
-        raise RigError('AUDIO_OUTPUT', 'The mastered file could not be written; nothing was published.',
-                       stage='production-audio', correction='Choose a new path on a writable local disk.')
-    return _with_wave(path, use)
+        raise output_error()
+
+    try:
+        with ExitStack() as stack:
+            stage, result = _with_wave(path, use)
+            # open_payload checks the source again as _with_wave exits.
+            _rename_no_replace(stage, destination)
+            return result
+    except (OSError, RuntimeError):
+        pass
+    raise output_error()
 
 
 def main(argv=None):
