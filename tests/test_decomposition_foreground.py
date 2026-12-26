@@ -28,6 +28,24 @@ def png_chunk(kind, data):
     return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
 
 
+def corrupt_png_chunk_crc(data, target_kind):
+    out = bytearray(data[:8])
+    offset = 8
+    found = False
+    while offset < len(data):
+        length, kind = struct.unpack_from('>I4s', data, offset)
+        payload = data[offset + 8:offset + 8 + length]
+        crc = bytearray(data[offset + 8 + length:offset + 12 + length])
+        if kind == target_kind and not found:
+            crc[0] ^= 1
+            found = True
+        out.extend(struct.pack('>I', length) + kind + payload + bytes(crc))
+        offset += 12 + length
+    if not found:
+        raise AssertionError(f'missing PNG chunk {target_kind!r}')
+    return bytes(out)
+
+
 def requires_foreground_publication(test):
     @functools.wraps(test)
     def check(self):
@@ -497,6 +515,9 @@ class ForegroundContracts(unittest.TestCase):
         self.assert_load_and_export_reject(run, 'foreground selection')
         (run / fg.RETAINED_RECEIPT).unlink()
         self.assert_load_and_export_reject(run, 'foreground selection')
+        (run / fg.RETAINED_DIRECTORY / 'overlay.png').unlink()
+        (run / fg.RETAINED_DIRECTORY / 'source/original.png').unlink()
+        self.assert_load_and_export_reject(run, 'foreground selection')
 
     @requires_foreground_publication
     def test_selected_lineage_survives_package_round_trip_and_manual_correction(self):
@@ -706,6 +727,65 @@ class ForegroundContracts(unittest.TestCase):
                 self.save()
                 with self.assertRaisesRegex(ValueError, 'display metadata'):
                     fg.load(self.root)
+
+    def test_png_idat_crc_damage_with_unchanged_samples_is_rejected(self):
+        source = self.root / 'source/original.png'
+        with Image.open(source) as image:
+            expected_source = image.tobytes()
+        damaged_source = self.root / 'source/damaged.png'
+        damaged_source.write_bytes(corrupt_png_chunk_crc(source.read_bytes(), b'IDAT'))
+        with Image.open(damaged_source) as decoded:
+            self.assertEqual(decoded.tobytes(), expected_source)
+        with self.assertRaisesRegex(ValueError, 'invalid bounded foreground image'):
+            fg._verified_image(damaged_source, sha(damaged_source))
+        destination = Path(self.temp.name) / 'damaged-proposal'
+        with patch.object(fg, 'capabilities', return_value={'available': True, 'versions': {}}), \
+             patch.object(fg, '_weight', return_value=Path('unused')), \
+             patch.object(fg.subprocess, 'run', side_effect=AssertionError('worker called')):
+            with self.assertRaisesRegex(ValueError, 'invalid bounded foreground image'):
+                fg.propose(damaged_source, destination, weights='unused', enabled=True,
+                           origin='Synthetic source', fixture=True)
+        self.assertFalse(destination.exists())
+        damaged_source.unlink()
+
+        for role, relative, update in (
+            ('source', 'source/original.png', lambda r, a: r['source'].__setitem__('asset', a)),
+            ('candidate mask', 'masks/candidate-1.png', lambda r, a: r['candidates'][0].__setitem__('mask', a)),
+            ('overlap mask', 'masks/overlap.png', lambda r, a: r.__setitem__('overlap', a)),
+            ('overlay', 'overlay.png', lambda r, a: r.__setitem__('overlay', a)),
+        ):
+            with self.subTest(role=role):
+                path = self.root / relative
+                original_bytes = path.read_bytes()
+                original_receipt = copy.deepcopy(self.receipt)
+                with Image.open(path) as image:
+                    expected_pixels = image.tobytes()
+                try:
+                    path.write_bytes(corrupt_png_chunk_crc(original_bytes, b'IDAT'))
+                    with Image.open(path) as decoded:
+                        self.assertEqual(decoded.tobytes(), expected_pixels)
+                    update(self.receipt, fg._asset(self.root, relative))
+                    self.save()
+                    with self.assertRaisesRegex(ValueError, 'invalid bounded foreground image'):
+                        fg.load(self.root)
+                finally:
+                    path.write_bytes(original_bytes)
+                    self.receipt = original_receipt
+                    self.save()
+
+        overlay = self.root / 'overlay.png'
+        original_overlay = overlay.read_bytes()
+        original_receipt = copy.deepcopy(self.receipt)
+        try:
+            overlay.write_bytes(corrupt_png_chunk_crc(original_overlay, b'IEND'))
+            self.receipt['overlay'] = fg._asset(self.root, 'overlay.png')
+            self.save()
+            with self.assertRaisesRegex(ValueError, 'invalid PNG checksum'):
+                fg.load(self.root)
+        finally:
+            overlay.write_bytes(original_overlay)
+            self.receipt = original_receipt
+            self.save()
 
     def test_current_runtime_counts_are_bound_and_historical_threads_remain_readable(self):
         self.assertEqual(fg.load(self.root)['parameters']['threads'],2)

@@ -92,6 +92,8 @@ def _check_overlay_png(data):
         if kind == b'IDAT':
             continue
         if kind == b'IEND' and length == 0 and offset == len(data):
+            if data[offset - 4:offset] != b'\xae\x42\x60\x82':
+                raise ValueError('foreground overlay has an invalid PNG checksum')
             return
         raise ValueError('foreground overlay contains display metadata or noncanonical PNG chunks')
     raise ValueError('foreground overlay has an invalid PNG chunk layout')
@@ -115,12 +117,14 @@ def _verified_image(path, expected_hash=None, *, png_only=False, overlay=False):
                 raise ValueError('foreground artifact must be encoded as PNG')
             if image.width * image.height > MAX_PIXELS:
                 raise ValueError('source exceeds foreground pixel bound')
+            image.verify()
+        with Image.open(io.BytesIO(data)) as image:
             if png_only:
                 image.load()
                 if 'transparency' in image.info or image.getexif().get(274, 1) != 1:
                     raise ValueError('foreground artifact contains display metadata that changes opacity or orientation')
             return image.copy()
-    except (OSError, Image.DecompressionBombError) as exc:
+    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError('invalid bounded foreground image: ' + str(exc)) from exc
 
 
@@ -535,20 +539,31 @@ SELECTION['properties']['identity_method'] = {'const': SELECTION_IDENTITY}
 
 
 def _has_retained_proposal(retained):
-    # Manual runs may store unrelated files here. Check canonical roles even
-    # when the receipt itself has been removed.
+    # Manual runs may store unrelated files here, including a standalone
+    # overlay. Require receipt evidence or at least two canonical proposal
+    # artifact groups even when the receipt itself has been removed.
     if retained.is_symlink():
         return True
     if not retained.is_dir():
         return False
+
+    def present(path):
+        return path.exists() or path.is_symlink()
+
+    if present(retained / RECEIPT_NAME):
+        return True
     masks = retained / 'masks'
     source = retained / 'source'
     if masks.is_symlink() or source.is_symlink():
         return True
-    paths = [retained / RECEIPT_NAME, retained / 'overlay.png', masks / 'overlap.png']
-    paths.extend(masks / f'candidate-{i}.png' for i in range(1, MAX_CANDIDATES + 1))
-    paths.extend(source / ('original' + suffix) for suffix in IMAGE_SUFFIXES)
-    return any(path.exists() or path.is_symlink() for path in paths)
+    has_candidate = masks.is_dir() and any(
+        present(masks / f'candidate-{i}.png') for i in range(1, MAX_CANDIDATES + 1)
+    )
+    has_overlap = masks.is_dir() and present(masks / 'overlap.png')
+    has_source = source.is_dir() and any(
+        present(source / ('original' + suffix)) for suffix in IMAGE_SUFFIXES
+    )
+    return sum((has_candidate, has_overlap, has_source)) >= 2
 
 
 def verify_selection(root, manifest, annotation):
