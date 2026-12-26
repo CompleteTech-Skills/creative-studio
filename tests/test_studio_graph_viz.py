@@ -1,7 +1,6 @@
 """Dependency graph drawing: statuses, edge direction, escaping and hostile manifests."""
 import hashlib
 import html
-import importlib.util
 import io
 import json
 import os
@@ -22,6 +21,7 @@ from rig_errors import RigError
 import studio_graph_viz as viz
 
 LOOKDEV = ROOT / 'examples/lookdev-contracts'
+LOOK_SNAPSHOTS = ('pip 1.0.0', 'clay 1.0.0')
 
 
 def lookdev(name):
@@ -123,10 +123,17 @@ class StudioGraphTests(unittest.TestCase):
         self.assertEqual(graph['edges'], sorted(graph['edges'], key=lambda edge: (edge['source'], edge['target'])))
         statuses, edges = self.summary(graph)
         self.assertEqual(statuses, dict.fromkeys(('ceramic-look.json', 'ceramic.json', 'draft.json', 'key.json',
-                                                  'studio.json'), 'verified'))
+                                                  'studio.json'), 'verified') |
+                         dict.fromkeys(LOOK_SNAPSHOTS, 'unchecked'))
         self.assertEqual(edges, {('ceramic.json', 'ceramic-look.json'): False,
                                  ('draft.json', 'ceramic-look.json'): False,
-                                 ('studio.json', 'ceramic-look.json'): False, ('key.json', 'studio.json'): False})
+                                 ('studio.json', 'ceramic-look.json'): False, ('key.json', 'studio.json'): False,
+                                 **{(name, 'ceramic-look.json'): False for name in LOOK_SNAPSHOTS}})
+        look = lookdev('ceramic-look.json')
+        for field in ('identity', 'style'):
+            pin = look[field]
+            snapshot = next(node for node in graph['nodes'] if node['kind'] == field + ' snapshot')
+            self.assertEqual((snapshot['path'], snapshot['sha256']), (None, pin['sha256']))
 
     def test_a_changed_dependency_marks_everything_built_on_it(self):
         self.look()
@@ -134,7 +141,8 @@ class StudioGraphTests(unittest.TestCase):
         graph = self.graph('ceramic-look.json')
         statuses, edges = self.summary(graph)
         self.assertEqual(statuses, {'key.json': 'stale', 'studio.json': 'affected', 'ceramic-look.json': 'affected',
-                                    'ceramic.json': 'verified', 'draft.json': 'verified'})
+                                    'ceramic.json': 'verified', 'draft.json': 'verified'} |
+                         dict.fromkeys(LOOK_SNAPSHOTS, 'unchecked'))
         self.assertEqual([edge for edge, stale in edges.items() if stale], [('key.json', 'studio.json')])
         self.assertEqual(viz.to_mermaid(graph).count('-.->|hash differs|'), 1)
         self.assertEqual(viz.to_dot(graph).count('style=dashed'), 1)
@@ -147,7 +155,8 @@ class StudioGraphTests(unittest.TestCase):
         self.write('ceramic.json', dict(lookdev('ceramic.json'), version='one'))
         statuses, _ = self.summary(self.graph('ceramic-look.json'))
         self.assertEqual(statuses, {'draft.json': 'missing', 'ceramic.json': 'invalid', 'key.json': 'verified',
-                                    'studio.json': 'verified', 'ceramic-look.json': 'affected'})
+                                    'studio.json': 'verified', 'ceramic-look.json': 'affected'} |
+                         dict.fromkeys(LOOK_SNAPSHOTS, 'unchecked'))
         # Matching bytes do not make up for a broken contract.
         self.rig('rig.json', self.write('key.json', dict(lookdev('key.json'), version='one')))
         self.assertEqual(self.summary(self.graph('rig.json'))[0], {'key.json': 'invalid', 'rig.json': 'affected'})
@@ -165,7 +174,8 @@ class StudioGraphTests(unittest.TestCase):
             (self.root / name).unlink()
         statuses, _ = self.summary(self.graph('ceramic-look.json', check_files=False))
         self.assertEqual(statuses, {'ceramic-look.json': 'verified', 'ceramic.json': 'unchecked',
-                                    'draft.json': 'unchecked', 'studio.json': 'unchecked'})
+                                    'draft.json': 'unchecked', 'studio.json': 'unchecked'} |
+                         dict.fromkeys(LOOK_SNAPSHOTS, 'unchecked'))
         self.rig('other.json', 'f' * 64)
         graph = self.graph('studio.json', 'other.json', check_files=False)
         light = next(node for node in graph['nodes'] if node['path'] == 'key.json')
@@ -204,6 +214,36 @@ class StudioGraphTests(unittest.TestCase):
         # The lock repeats the whole closure; an asset that only scenes use is drawn from them.
         self.assertIn(('triangle.json', 'example-scene.json'), edges)
         self.assertNotIn(('triangle.json', 'project.json'), edges)
+        locked_asset = next(pin for pin in project['dependency_lock'] if pin['path'] == 'triangle.json')
+        locked_asset['sha256'] = '0' * 64
+        self.write('project.json', project)
+        _, edges = self.summary(self.graph('project.json'))
+        self.assertTrue(edges['triangle.json', 'project.json'])
+        self.assertFalse(edges['triangle.json', 'example-scene.json'])
+
+    def test_each_project_keeps_its_own_lock_only_dependencies(self):
+        source = ROOT / 'examples/scene3d-contracts'
+        project = json.loads((source / 'project.json').read_text(encoding='utf-8'))
+        for path in source.iterdir():
+            if path.name not in ('project.json', 'example-render.json', 'README.md'):
+                self.write(path.name, path.read_bytes().replace(b'\r\n', b'\n'))
+        self.write('project.json', project)
+        self.write('second.json', dict(project, id='second'))
+        for check_files, file_status, project_status in ((True, 'missing', 'affected'),
+                                                        (False, 'unchecked', 'verified')):
+            with self.subTest(check_files=check_files):
+                options = dict(check_files=check_files)
+                graph = self.graph('project.json', 'second.json', **options)
+                self.assertEqual(graph, self.graph('second.json', 'project.json', **options))
+                statuses, edges = self.summary(graph)
+                self.assertEqual(statuses['example-render.json'], file_status)
+                for user in ('project.json', 'second.json'):
+                    alone, alone_edges = self.summary(self.graph(user, **options))
+                    self.assertEqual(statuses[user], project_status)
+                    self.assertEqual(statuses[user], alone[user])
+                    self.assertEqual({edge for edge in edges if edge[1] == user},
+                                     {edge for edge in alone_edges if edge[1] == user})
+                    self.assertIn(('example-render.json', user), edges)
 
     def test_model3d_outputs_point_away_from_the_record(self):
         def file(path, payload, media):
@@ -257,15 +297,53 @@ class StudioGraphTests(unittest.TestCase):
         self.write('plan.json', plan)
         self.assertEqual(self.code('plan.json'), 'DIRECTOR_GRAPH_CYCLE')
 
-    def test_compiled_director_graph(self):
+    def compiled_result(self):
         documents = json.loads((ROOT / 'examples/director-contracts/contracts.json').read_text(encoding='utf-8'))
-        result = next(item for item in documents if item['kind'] == 'director-result' and
-                      item['method'] == 'GraphCompiler.compile')
-        self.write('result.json', result)
+        return next(item for item in documents if item['kind'] == 'director-result' and
+                    item['method'] == 'GraphCompiler.compile')
+
+    def test_compiled_director_graph(self):
+        self.write('result.json', self.compiled_result())
         graph = self.graph('result.json')
         self.assertEqual(self.summary(graph), ({'result.json': 'verified', 'fixture': 'step'},
                                                {('result.json', 'fixture'): False}))
         self.assertEqual(next(node['title'] for node in graph['nodes'] if node['path']), 'GraphCompiler.compile')
+
+    def test_planned_step_provenance_affects_both_graph_forms(self):
+        result = self.compiled_result()
+        proof = self.artifact('proof.txt', self.write('proof.txt', b'proof'))
+        provenance = self.artifact('provenance.txt', self.write('provenance.txt', b'data'), dependencies=[proof])
+        shared = self.artifact('shared.txt', self.write('shared.txt', b'data'))
+        plan_nodes, compiled_nodes = [], []
+        for name, refs in (('first', [provenance]), ('downstream', [])):
+            metadata = dict(schema_version=2, estimated_usage=result['usage'], actual_usage=result['usage'],
+                            retry_classification='unclassified', idempotency_key=name, execution_status='planned',
+                            checkpoint_refs=[], output_artifacts=[], validation_results=[], provenance=refs,
+                            failure_reason=None, native_job_ref=None)
+            node = dict(id=name, operation='FrameEvaluator.evaluate', inputs=[shared], output_schema='evaluated-frame',
+                        resource_class='cpu', native_owner='FrameEvaluator', execution_metadata=metadata)
+            plan_nodes.append(dict(node, required_capabilities=['native-cpu'], estimated_seconds=1,
+                                   requirement_ids=['produce']))
+            compiled_nodes.append(dict(node, cache_key='0' * 64, gates=[]))
+        edges = [dict(source='first', target='downstream', artifact=shared)]
+        plan = dict(schema_version=2, kind='execution-plan', state='planned', nodes=plan_nodes, edges=edges,
+                    requirements=[dict(id='produce', test='test', evidence=[])])
+        result['value'].update(schema_version=2, nodes=compiled_nodes, edges=edges)
+        self.write('plan.json', plan)
+        self.write('result.json', result)
+        for path in ('plan.json', 'result.json'):
+            with self.subTest(path=path):
+                self.write('provenance.txt', b'data')
+                statuses, edges = self.summary(self.graph(path))
+                self.assertEqual(statuses['provenance.txt'], 'verified')
+                self.assertEqual(statuses['first'], 'step')
+                self.assertFalse(edges['provenance.txt', 'first'])
+                self.assertFalse(edges['proof.txt', 'provenance.txt'])
+                self.write('provenance.txt', b'edit')
+                statuses, edges = self.summary(self.graph(path))
+                self.assertEqual((statuses['provenance.txt'], statuses['first'], statuses['downstream']),
+                                 ('stale', 'affected', 'affected'))
+                self.assertTrue(edges['provenance.txt', 'first'])
 
     def test_asset_library_versions_link_by_manifest_hash(self):
         base = self.library('base')
@@ -286,7 +364,38 @@ class StudioGraphTests(unittest.TestCase):
         statuses, edges = self.summary(self.graph('user/manifest.json', 'base/manifest.json'))
         self.assertEqual((statuses['base/manifest.json'], statuses['user/manifest.json']), ('stale', 'affected'))
         self.assertTrue(edges['base/manifest.json', 'user/manifest.json'])
-        self.write('copy/manifest.json', (self.root / 'base/manifest.json').read_bytes())
+
+    def test_asset_library_style_refs_link_and_check_manifest_hashes(self):
+        style = self.library('style')
+        metadata = json.loads((self.root / 'style/manifest.json').read_text())['metadata']
+        self.library('user', metadata=dict(metadata, style_refs=[style]))
+        statuses, edges = self.summary(self.graph('user/manifest.json'))
+        self.assertEqual(statuses['style 1.0.0'], 'unchecked')
+        self.assertFalse(edges['style 1.0.0', 'user/manifest.json'])
+        paths = ('user/manifest.json', 'style/manifest.json')
+        statuses, edges = self.summary(self.graph(*paths))
+        self.assertEqual(statuses['user/manifest.json'], 'verified')
+        self.assertFalse(edges['style/manifest.json', 'user/manifest.json'])
+        self.library('style', metadata=dict(metadata, description='Changed style'))
+        statuses, edges = self.summary(self.graph(*paths))
+        self.assertEqual((statuses['style/manifest.json'], statuses['user/manifest.json']), ('stale', 'affected'))
+        self.assertTrue(edges['style/manifest.json', 'user/manifest.json'])
+
+    def test_asset_library_identical_copies_keep_their_own_payload_paths(self):
+        self.library('base')
+        manifest = self.root / 'base/manifest.json'
+        payload = manifest.read_bytes()
+        texture = lookdev('albedo.json')
+        texture['file'] = dict(path='copy/manifest.json', bytes=len(payload),
+                               sha256=self.write('copy/manifest.json', payload))
+        self.write('texture.json', texture)
+        statuses, edges = self.summary(self.graph('base/manifest.json', 'texture.json'))
+        self.assertEqual((statuses['base/manifest.json'], statuses['copy/manifest.json']), ('verified', 'affected'))
+        self.assertIn(('copy/mesh/triangle.obj', 'copy/manifest.json'), edges)
+        self.assertIn(('copy/manifest.json', 'texture.json'), edges)
+        changed = json.loads(payload)
+        changed['metadata']['description'] = 'A distinct manifest'
+        self.write('copy/manifest.json', seal(changed))
         self.assertEqual(self.code('base/manifest.json', 'copy/manifest.json'), 'STUDIO_GRAPH_DUPLICATE')
 
     def opencad_build(self):
@@ -321,10 +430,12 @@ class StudioGraphTests(unittest.TestCase):
             self.check_opencad()
         self.assertEqual([item['id'] for item in seen], ['bracket'])
 
-    @unittest.skipUnless(importlib.util.find_spec('opencad_contracts'), 'needs scripts/opencad_contracts.py')
-    def test_opencad_build_with_its_own_contract(self):
+    def test_opencad_build_with_optional_contracts(self):
         build = self.opencad_build()
         self.write('build.json', build)
+        if viz._opencad() is None:
+            self.assertEqual(self.code('build.json'), 'STUDIO_GRAPH_KIND')
+            return
         self.check_opencad()
         self.write('build.json', dict(build, parts=[]))
         self.assertEqual(self.code('build.json'), 'OPENCAD_PARTS')
@@ -365,7 +476,7 @@ class StudioGraphTests(unittest.TestCase):
         titles = ['a"b', 'x"] --> evil["y', '%%{init: {"theme":"dark"}}%%', 'click n1 "javascript:alert(1)"',
                   '<img src=x onerror=alert(1)>', 'a&lt;b & c;', '#35; #quot;', 'style x:#"y";', 'classDef z:"q";',
                   '`**bold** _it_`', 'end', '\\N \\G', 'trail\\', '", shape="star', '{{x}} | y', '$$$$x$$$$', 'fa:fa-car',
-                  'naïve 日本']
+                  'naïve 日本', '1. intro.png', '2) next.png', '- notes', '* notes', '+ notes', '  # Heading']
         graph = dict(edges=[], nodes=[dict(id='n%d' % index, title=title, kind=None, path=None, sha256=None,
                                            status='verified') for index, title in enumerate(titles, 1)])
         expected = {'n%d' % index: [title, 'status verified'] for index, title in enumerate(titles, 1)}
@@ -379,6 +490,8 @@ class StudioGraphTests(unittest.TestCase):
         decoded = re.sub(r'#(\d+);', lambda code: chr(int(code[1])), text)
         self.assertNotIn('$$', decoded)
         self.assertNotIn(':fa-', decoded)
+        for marker in titles[-6:]:
+            self.assertNotIn('["' + marker + '<br/>', decoded)
 
     def test_characters_that_hide_or_reorder_text_are_spelled_out(self):
         node = dict(id='n1', title='a\u202eb\nc\u2028d\x00', kind=None, path=None, sha256=None, status='verified')
@@ -419,11 +532,20 @@ class StudioGraphTests(unittest.TestCase):
     def test_unreadable_json_that_a_manifest_pins_is_invalid(self):
         texture = lookdev('albedo.json')
         for payload, status in ((b'{"a":1,"a":2}', 'invalid'), (b'[' * 100_000, 'invalid'), (b'[1]', 'verified'),
-                                (b'{"kind":"unknown"}', 'verified')):
+                                (b'{"kind":"unknown"}', 'verified'), (b'[' * 65 + b'0' + b']' * 65, 'invalid')):
             with self.subTest(payload=payload[:20]):
                 texture['file'] = dict(path='x.json', sha256=self.write('x.json', payload), bytes=len(payload))
                 self.write('texture.json', texture)
                 self.assertEqual(self.summary(self.graph('texture.json'))[0]['x.json'], status)
+
+    def test_portable_paths_can_start_with_a_space(self):
+        name = ' textures/ albedo.png'
+        texture = lookdev('albedo.json')
+        texture['file'] = dict(path=name, sha256=self.write(name, b'rgba'), bytes=4)
+        self.write('texture.json', texture)
+        statuses, edges = self.summary(self.graph('texture.json'))
+        self.assertEqual(statuses, {name: 'verified', 'texture.json': 'verified'})
+        self.assertFalse(edges[name, 'texture.json'])
 
     def test_paths_cannot_leave_the_root(self):
         outside = tempfile.TemporaryDirectory()
@@ -440,8 +562,10 @@ class StudioGraphTests(unittest.TestCase):
         self.write('texture.json', texture)
         try:
             (self.root / 'link.png').symlink_to(Path(outside.name) / 'key.json')
-        except OSError:
-            self.skipTest('symbolic links are unavailable')
+        except OSError as exc:
+            if os.name == 'nt' and exc.winerror == 1314:
+                return  # This Windows account cannot create symlinks.
+            raise
         graph = self.graph('texture.json')
         self.assertEqual(self.summary(graph)[0]['link.png'], 'invalid')
         self.assertEqual(next(node['sha256'] for node in graph['nodes'] if node['path'] == 'link.png'), '0' * 64)
@@ -465,8 +589,8 @@ class StudioGraphTests(unittest.TestCase):
         status, output, _ = self.cli('--file', manifest, '--format', 'dot', '--output', target)
         report = json.loads(output)
         self.assertEqual(target.read_bytes(), viz.to_dot(self.graph('ceramic-look.json')).encode())
-        self.assertEqual((status, report['ok'], report['nodes'], report['edges'], report['statuses']['verified']),
-                         (0, True, 5, 4, 5))
+        self.assertEqual((status, report['ok'], report['nodes'], report['edges'], report['statuses']['verified'],
+                          report['statuses']['unchecked']), (0, True, 7, 6, 5, 2))
         self.assertEqual(report['sha256'], hashlib.sha256(target.read_bytes()).hexdigest())
         before = manifest.read_bytes()
         status, output, errors = self.cli('--file', manifest, '--output', manifest)

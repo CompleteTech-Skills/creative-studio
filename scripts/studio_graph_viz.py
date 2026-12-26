@@ -8,7 +8,7 @@ matching hash shows that bytes are unchanged, not that anyone approved them.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import hashlib
 import json
 from pathlib import Path
@@ -83,7 +83,7 @@ def _artifacts(value):
 
 
 class _Graph:
-    """Nodes are keyed ('file', path), ('step', path, id) or ('library', id, version).
+    """File, step, library version and look snapshot nodes use separate keys.
 
     An edge runs from a dependency to its user and keeps the hashes the record
     states, as (node, sha256). The node is the target for a file the record made.
@@ -91,8 +91,8 @@ class _Graph:
 
     def __init__(self, root, check_files):
         self.root, self.check_files = root, check_files
-        self.nodes, self.edges, self.pinned = {}, {}, set()
-        self.pending, self.locks, self.library = [], [], {}
+        self.nodes, self.edges, self.incoming = {}, {}, {}
+        self.pending, self.locks, self.library = [], deque(), {}
         self.files = self.read_bytes = 0
 
     def limit(self, name, observed, **details):
@@ -108,7 +108,7 @@ class _Graph:
 
     def edge(self, source, target, *pins):
         self.edges.setdefault((source, target), set()).update(pins)
-        self.pinned.update(pins)
+        self.incoming.setdefault(target, set()).add(source)
         self.limit('edges', len(self.edges))
 
     def file(self, record, base=''):
@@ -138,7 +138,7 @@ class _Graph:
         """Hash one file inside the root; keep the bytes of JSON documents."""
         digest, size = hashlib.sha256(), 0
         kept = [] if path.casefold().endswith('.json') else None
-        with open_payload(self.root, path, profile='scene3d') as (stream, _):
+        with open_payload(self.root, path) as (stream, _):
             while chunk := stream.read(1024 * 1024):
                 size += len(chunk)
                 self.read_bytes += len(chunk)
@@ -160,13 +160,20 @@ class _Graph:
         elif family == 'scene3d':
             value = scene3d_contracts.validate_document(value)
             # A lock repeats references that other records make, so it only fills gaps later.
-            self.locks += [(key, item) for item in value.pop('dependency_lock', [])]
+            self.locks.extend((key, item) for item in value.pop('dependency_lock', []))
             for item in scene3d_contracts.all_refs(value):
                 self.uses(key, item)
         elif family == 'lookdev':
             lookdev_contracts.validate_resource(value)
             for item in value['dependencies'] + ([value['file']] if kind == 'texture3d' else []):
                 self.uses(key, item)
+            if kind == 'look3d':
+                for field in ('identity', 'style'):
+                    pin = value[field]
+                    snapshot = self.node(('snapshot', field, pin['id'], pin['version'], pin['sha256']),
+                                         title=pin['id'] + ' ' + pin['version'], kind=field + ' snapshot',
+                                         sha256=pin['sha256'], status='unchecked')
+                    self.edge(snapshot, key)
         else:
             owner = model3d_contracts if family == 'model3d' else _opencad()
             owner.validate_contract(value)
@@ -184,12 +191,17 @@ class _Graph:
     def library_version(self, key, value):
         asset_library_contracts.validate(value)
         identity = ('library', value['identity']['id'], value['version'])
-        require(identity not in self.library, 'STUDIO_GRAPH_DUPLICATE', 'Two manifests describe one asset version.',
+        first, _ = self.library.get(identity, (key, None))
+        require(self.nodes[first]['sha256'] == self.nodes[key]['sha256'], 'STUDIO_GRAPH_DUPLICATE',
+                'Two different manifests describe one asset version.',
                 asset=key[1], stage='studio-graph')
-        self.library[identity] = key, value['manifest_sha256']
+        self.library.setdefault(identity, (key, value['manifest_sha256']))
         for item in value['files']:  # Payload paths are relative to the manifest.
             self.uses(key, item, posixpath.dirname(key[1]))
-        for item in [entry['target'] for entry in value['dependencies']] + value['provenance']['parents']:
+        references = [entry['target'] for entry in value['dependencies']]
+        references.extend(value['provenance']['parents'])
+        references.extend(value['metadata']['style_refs'])
+        for item in references:
             source = self.node(('library', item['id'], item['version']), title=item['id'] + ' ' + item['version'],
                                kind='asset-library-version', status='unchecked')
             self.edge(source, key, (source, item['sha256']))
@@ -210,7 +222,7 @@ class _Graph:
         for step in graph['nodes']:
             # Both contracts admit planned steps only, so no step names an output yet.
             target = self.node(('step', key[1], step['id']), title=step['id'], kind=step['operation'], status='step')
-            for item in step['inputs']:
+            for item in _artifacts(step):
                 self.artifact(target, item)
         for edge in graph['edges']:
             self.edge(('step', key[1], edge['source']), ('step', key[1], edge['target']))
@@ -255,18 +267,35 @@ class _Graph:
         while self.pending:
             self.follow(self.pending.pop())
 
+    def already_depends_on(self, user, file, digest):
+        """Find an exact input pin anywhere upstream of this project."""
+        if file not in self.nodes:
+            return False
+        pending, seen = [user], set()
+        while pending:
+            target = pending.pop()
+            if target in seen:
+                continue
+            seen.add(target)
+            # Only an input pin can report stale bytes to its user.
+            if file != target and (file, digest) in self.edges.get((file, target), ()):
+                return True
+            pending.extend(self.incoming.get(target, ()))
+        return False
+
     def finish(self):
         """Follow every reference, then settle statuses; return the edges whose hash differs."""
         self.drain()
         while self.locks:
-            user, item = self.locks.pop(0)
-            if (('file', item['path']), item['sha256']) not in self.pinned:
+            user, item = self.locks.popleft()
+            if not self.already_depends_on(user, ('file', item['path']), item['sha256']):
                 self.uses(user, item)
                 self.drain()
         # Draw an exact library reference from the manifest that was read for it.
         for (source, target), pins in list(self.edges.items()):
             if source in self.library:
                 del self.edges[source, target]
+                self.incoming[target].remove(source)
                 self.edge(self.library[source][0], target, *pins)
         stale, recorded = set(), {}
         for edge, pins in self.edges.items():
@@ -366,10 +395,13 @@ def _lines(node):
 
 def _mermaid_text(text):
     """Encode all ASCII punctuation that Mermaid, its Markdown or its directives could read."""
+    # Some Mermaid 11 releases parse even quoted labels as Markdown.
+    markdown_start = re.match(r'^ {0,3}(?:[0-9]{1,9}[.)]|[-+*]|#{1,6})(?=[ \t]|$)', text)
     text = ''.join(char if char.isalnum() or char in ' ./-' or ord(char) > 127 else '#%d;' % ord(char)
                    for char in text)
     # Mermaid looks for $$formulas$$ and fa:fa-icons after decoding; an invisible joiner splits them.
-    return re.sub('(?<=#36;)(?=#36;)|(?<=#58;)(?=fa)', '#8288;', text)
+    text = re.sub('(?<=#36;)(?=#36;)|(?<=#58;)(?=fa)', '#8288;', text)
+    return '#8288;' + text if markdown_start else text
 
 
 def to_mermaid(graph):
