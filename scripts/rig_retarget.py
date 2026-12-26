@@ -66,6 +66,7 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
             delta = np.asarray(incoming['translation'])-src_bones[original]['rest']['translation']
             if parent:
                 source_parent = src_bones[original]['parent']
+                # FK applies each parent's full linear transform to local offsets.
                 source_linear = source_rest[source_parent][:3, :3] if source_parent else np.eye(3)
                 target_linear = target_rest[parent][:3, :3]
                 delta = np.linalg.solve(target_linear, source_linear @ delta)
