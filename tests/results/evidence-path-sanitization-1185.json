@@ -6,9 +6,9 @@
     {
       "path": ".github/workflows/rig-3d.yml",
       "before_sha256": "b1671298abdfe80d665af903fd46d3af4503f81ee76999455728fefffc1f87e0",
-      "after_sha256": "d424c8bab03a6eaebd674fa464598bf6c76bc3ab6c7ff3d5f29e71a9be2e4655",
+      "after_sha256": "3cd992833d97879256f8e13d89cbd87eb354ffe2b3dd029f5fc8c7fe527ff097",
       "before_bytes": 10949,
-      "after_bytes": 11020
+      "after_bytes": 11911
     },
     {
       "path": "CONTRIBUTING.md",
@@ -510,9 +510,9 @@
     {
       "path": "tests/results/scene3d-service-20261024/final-integration-823/receipt.json",
       "before_sha256": "b795c2dec6b2ee5026dcdfb18eb1ecc569419a3a2f3b1450c5a1cf17f0b240f9",
-      "after_sha256": "e46d3df2106c9170d04f89241ef91d50358bb2b16e024f0d060bb8088c1ac061",
+      "after_sha256": "08c302a81906758562e72f566c970a7c7a32fc06ad1001661a64aa370658228d",
       "before_bytes": 12351,
-      "after_bytes": 12801
+      "after_bytes": 12986
     },
     {
       "path": "tests/results/silent-video-foundations.json",
@@ -524,9 +524,9 @@
     {
       "path": "tests/test_evidence_paths.py",
       "before_sha256": "cced63cb044ff8892e19613e181758301484c7fac6d2df0a02aa821074a9522a",
-      "after_sha256": "f9b3055b9ffa27ae2d11d724c0def0907f0730a5f1436496b7ef2558004ff0b6",
+      "after_sha256": "4cc031942f4686b3fe08975fa6d03bc4b861c1b582a3afcad3476e47dc7ba4c5",
       "before_bytes": 3925,
-      "after_bytes": 15924
+      "after_bytes": 16523
     },
     {
       "path": "tests/test_model3d_mesh_asset.py",

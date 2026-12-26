@@ -296,10 +296,19 @@ class SanitizedEvidenceBindings(unittest.TestCase):
     def test_scene_receipt_binds_retained_review_records(self):
         scene = RESULTS / "scene3d-service-20261024/final-integration-823"
         record = self.load_json(scene / "receipt.json")
-        for name in ("astra-review.md", "astra-verification.json"):
+        relocation = self.load_json(scene / "independent/native-evidence-relocation.json")
+        relocated = {item["original"]: item["relocated"] for item in relocation["files"]}
+        self.assertEqual(len(record["stored_evidence"]), 27)
+        for name, entry in record["stored_evidence"].items():
             with self.subTest(name=name):
-                entry = record["stored_evidence"][name]
-                self.assert_binding(record, scene / name, entry["sha256"], entry.get("original_evidence"))
+                original = (scene / name).relative_to(ROOT_DIR).as_posix()
+                relative = relocated.get(original, original)
+                path = ROOT_DIR / relative
+                self.assertEqual(entry["bytes"], path.stat().st_size)
+                if relative in self.receipt_files:
+                    self.assert_binding(record, path, entry["sha256"], entry.get("original_evidence"))
+                else:
+                    self.assertEqual(entry["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
 
     def test_native_texture_verification_binds_retained_input_inventory(self):
         texture = RESULTS / "native-texture-integrity-20261024"
