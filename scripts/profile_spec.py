@@ -7,7 +7,7 @@ import json
 import math
 import re
 from pathlib import Path
-from asset_contracts import RESAMPLING, check_resources, read_input_json, strict_keys
+from asset_contracts import InputFileError, RESAMPLING, check_resources, read_input_json, strict_keys
 
 DEFAULT_PROFILE = Path(__file__).resolve().parents[1] / 'profiles' / 'codex-v1.json'
 FORMATS = {'frames', 'atlas', 'gif', 'webp', 'browser', 'cards', 'flipbook', 'board', 'stimuli', 'cursor', 'craft'}
@@ -269,7 +269,11 @@ def load_profile(path=None) -> dict:
     if isinstance(path, dict):
         return validate_profile(path)
     if path:
-        return validate_profile(read_input_json(path, 'profile'))
+        value = read_input_json(path, 'profile')
+        try:
+            return validate_profile(value)
+        except ValueError as exc:
+            raise InputFileError(str(exc)) from None
     return validate_profile(json.loads(DEFAULT_PROFILE.read_text(encoding='utf-8')))
 
 
@@ -311,4 +315,7 @@ if __name__ == '__main__':
     parser.add_argument('--profile')
     parser.add_argument('--table', action='store_true')
     args = parser.parse_args()
-    print(documentation_table(args.profile) if args.table else json.dumps(load_profile(args.profile), indent=2))
+    try:
+        print(documentation_table(args.profile) if args.table else json.dumps(load_profile(args.profile), indent=2))
+    except InputFileError as exc:
+        parser.exit(1, str(exc) + '\n')

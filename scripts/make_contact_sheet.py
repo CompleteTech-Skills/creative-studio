@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from asset_contracts import InputFileError
 from profile_spec import profile_for_run
 
 from PIL import Image, ImageDraw, ImageFont
@@ -90,4 +91,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except InputFileError as exc:
+        raise SystemExit(str(exc)) from None

@@ -27,43 +27,74 @@ class InputFileError(ValueError):
     """A file named on the command line was refused; the message holds no path."""
 
 
-def read_input_bytes(path, label, limit=MAX_SOURCE_BYTES):
-    """Read one user-supplied file through the shared bounded source reader.
+def resolve_input_parent(path, label):
+    """Resolve only the folder, which may be reached through a link."""
+    try:
+        return Path(path).parent.resolve()
+    except (OSError, RuntimeError):
+        raise InputFileError(label + ' folder cannot be resolved safely') from None
 
-    The file itself must be a regular file. Its folder may be reached through a
-    link, as with the temporary folder on macOS, so only the folder is resolved.
-    """
+
+def read_input_at(path, label, limit=MAX_SOURCE_BYTES):
+    """Return the admitted file's parent and bytes from a single bounded read."""
     # Lazy imports keep these contracts independent of the library modules.
     from asset_library import read_source_bytes
     from rig_errors import RigError
     path = Path(path)
+    parent = resolve_input_parent(path, label)
     try:
-        return read_source_bytes(path.parent.resolve() / path.name, limit, allow_empty=True)
+        return parent, read_source_bytes(parent / path.name, limit, allow_empty=True)
     except RigError as exc:
         code = exc.report['code']
-        system = getattr(exc.__cause__, 'strerror', None)
+        system = exc.report.get('observed') if code == 'LIBRARY_SOURCE' else None
         reason = {'LIBRARY_SYMLINK': 'must be a regular file, not a symbolic link or reparse point',
                   'LIBRARY_PAYLOAD': f'must be a regular file of at most {limit} bytes',
                   }.get(code, 'cannot be read safely' + (': ' + system if system else ''))
-        raise InputFileError(f'{label} {reason} ({code})') from exc
-    except (OSError, RuntimeError) as exc:  # The folder itself cannot be resolved.
-        raise InputFileError(label + ' folder cannot be resolved safely') from exc
+        raise InputFileError(f'{label} {reason} ({code})') from None
 
 
-def parse_input_json(payload, label, limit=MAX_SOURCE_BYTES):
+def read_input_bytes(path, label, limit=MAX_SOURCE_BYTES):
+    return read_input_at(path, label, limit)[1]
+
+
+def input_entry_exists(path):
+    """Only skip absent optional inputs. The reader handles invalid entries."""
+    try:
+        Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def parse_input_json(payload, label, limit=MAX_SOURCE_BYTES, *, allow_utf8_bom=True):
     """Decode UTF-8 JSON; refuse nonfinite numbers, duplicate keys and deep nesting."""
     from rig_errors import RigError, decode_json
     try:
-        return decode_json(payload.decode('utf-8'), max_bytes=limit)
+        if len(payload) > limit:
+            raise RigError('RIG_LIMIT_JSON', f'JSON exceeds the {limit}-byte bound.')
+        encoding = 'utf-8-sig' if allow_utf8_bom else 'utf-8'
+        return decode_json(payload.decode(encoding), max_bytes=limit, strict_container_depth=True)
     except (RigError, UnicodeError) as exc:
         detail = str(exc)
         if isinstance(exc, RigError) and exc.report['code'] == 'RIG_JSON_DUPLICATE':
             detail = 'duplicate JSON object key: ' + detail.partition(': ')[2]  # The state catalog's wording.
-        raise InputFileError(f'{label} is not acceptable JSON: {detail}') from exc
+        raise InputFileError(f'{label} is not acceptable JSON: {detail}') from None
 
 
 def read_input_json(path, label, limit=MAX_SOURCE_BYTES):
     return parse_input_json(read_input_bytes(path, label, limit), label, limit)
+
+
+def require_input_object(value, label):
+    if not isinstance(value, dict):
+        raise InputFileError(f'{label}: expected object')
+    return value
+
+
+def read_input_object(path, label, limit=MAX_SOURCE_BYTES):
+    return require_input_object(read_input_json(path, label, limit), label)
 
 
 def sha(path):

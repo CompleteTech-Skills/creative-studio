@@ -1,18 +1,22 @@
 """Files named on the hatch.py command line are read through one bounded, strict JSON loader."""
 import contextlib
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from decomposition_fixtures import FIXTURE_ORIGIN, make_fixture
-from fixture_workflow import build_run, fixture_strip, hatch, small_profile
+from fixture_workflow import build_run, fixture_strip, hatch, record_fixture_review, small_profile
 from in_process_tools import in_process_scripts
 import asset_contracts
-from asset_contracts import InputFileError, MAX_SOURCE_BYTES, read_input_json
+from asset_contracts import InputFileError, MAX_SOURCE_BYTES, parse_input_json, read_input_json
 from profile_spec import load_profile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +35,7 @@ class HatchInputBoundsTests(unittest.TestCase):
     def setUpClass(cls):
         temporary = tempfile.TemporaryDirectory(prefix='hatch-input-bounds-')
         cls.addClassCleanup(temporary.cleanup)
-        cls.home = Path(temporary.name)
+        cls.home = Path(temporary.name).resolve()
         with in_process_scripts():
             cls.build_runs()
         # Every size bound in use is at most this large. One shared file, never parsed.
@@ -57,7 +61,8 @@ class HatchInputBoundsTests(unittest.TestCase):
         code, _, errors = cls.cli('prepare', '--run-dir', cls.open, '--fixture-mode', '--profile', cls.profile,
                                   '--pet-name', 'Fixture', '--style-preset', 'clay')
         assert code == 0, errors
-        cls.token = hatch.claim(cls.open, hatch.manifest(cls.open), 'base')['token']
+        cls.handoff = hatch.claim(cls.open, hatch.manifest(cls.open), 'base')
+        cls.token = cls.handoff['token']
         cls.image = cls.home / 'base.png'
         fixture_strip({'frames': 1, 'motion': 'quiet'}, (96, 96)).save(cls.image)
         cls.character = make_fixture(cls.home / 'character', 'overlap')
@@ -66,6 +71,8 @@ class HatchInputBoundsTests(unittest.TestCase):
                                   '--annotations', cls.character.annotation, '--fixture-mode',
                                   '--origin', FIXTURE_ORIGIN, '--decomposition-mode', 'assisted')
         assert code == 0, errors
+        import decomposition_analysis
+        cls.analysis_job = decomposition_analysis.prepare(cls.parts, 'external', enabled=True)['job']
 
     @staticmethod
     def cli(*arguments):
@@ -109,6 +116,8 @@ class HatchInputBoundsTests(unittest.TestCase):
             ('decomposition annotation', ('decompose-annotate', '--run-dir', self.parts, '--author', 'Fixture',
                                           '--note', 'Fixture', '--annotations')),
             ('decomposition review', ('decompose-review', '--run-dir', self.parts, '--receipt')),
+            ('analysis response', ('decompose-analysis-ingest', '--run-dir', self.parts,
+                                   '--job', self.analysis_job, '--receipt')),
             ('reconstruction receipt', ('decompose-reconstruction-ingest', '--run-dir', self.parts,
                                         '--component', 'torso', '--source', self.image,
                                         '--allow-reconstruction', '--receipt')),
@@ -117,28 +126,41 @@ class HatchInputBoundsTests(unittest.TestCase):
             ('reference roles', (*reuse, '--reference-roles')),
         ]
 
-    def assert_refused(self, path, expected):
+    def assert_refused(self, path, expected, *, analysis_expected=None):
         for label, arguments in self.commands():
             with self.subTest(command=arguments[0], flag=arguments[-1]), in_process_scripts():
                 before = [snapshot(root) for root in (self.done, self.open, self.parts)]
                 code, output, errors = self.cli(*arguments, path)
                 self.assertNotEqual(code, 0, output)
-                message = errors + output
-                self.assertIn(label + ' ' + expected, message)
+                # Doctor also reports the probed destination in its result.
+                message = errors + ('\n'.join(json.loads(output)['errors']) if arguments[0] == 'doctor' else output)
+                reasons = analysis_expected if label == 'analysis response' and analysis_expected else expected
+                if isinstance(reasons, str):
+                    reasons = (reasons,)
+                self.assertTrue(any(label + ' ' + reason in message for reason in reasons), message)
                 for secret in {str(folder) for local in (self.home, ROOT)
                                for folder in (local, local.resolve(), json.dumps(str(local))[1:-1])}:
-                    self.assertNotIn(secret, errors)
+                    self.assertNotIn(secret, message)
                 self.assertNotIn('Traceback', message)
                 self.assertEqual(before, [snapshot(root) for root in (self.done, self.open, self.parts)])
                 self.assertFalse((self.home / 'never-created').exists())
 
     def test_symlinked_files_are_refused_by_every_flag(self):
-        self.assert_refused(self.linked, 'must be a regular file, not a symbolic link')
+        self_link = self.home / 'self-link.json'
+        self_link.symlink_to(self_link.name)
+        loop = self.home / 'loop-dir'
+        loop.symlink_to(loop.name, target_is_directory=True)
+        for path in (self.linked, self_link):
+            self.assert_refused(path, 'must be a regular file, not a symbolic link',
+                                analysis_expected='must be a bounded regular JSON file')
+        self.assert_refused(loop / 'input.json', ('folder cannot be resolved safely', 'cannot be read safely'),
+                            analysis_expected=('folder cannot be resolved safely', 'must be a bounded regular JSON file'))
 
     def test_oversized_files_are_refused_by_every_flag_before_parsing(self):
         with patch('rig_errors.json.loads', side_effect=AssertionError('parsed an oversized file')):
             self.assertRaises(AssertionError, read_input_json, self.regular, 'control')
-        self.assert_refused(self.oversized, 'must be a regular file of at most')
+        self.assert_refused(self.oversized, 'must be a regular file of at most',
+                            analysis_expected='must be a bounded regular JSON file')
 
     def test_nonfinite_numbers_are_refused_by_every_flag(self):
         self.assert_refused(self.nonfinite, 'is not acceptable JSON: JSON numbers must be finite')
@@ -163,11 +185,13 @@ class HatchInputBoundsTests(unittest.TestCase):
                 self.assertNotIn(name, str(caught.exception))
 
     def test_each_format_keeps_its_own_smaller_size_bound(self):
-        limits = {'state selection': (8 * MIB, ('prepare', '--run-dir', self.home / 'never-created',
+        limits = [('state selection', 8 * MIB, ('prepare', '--run-dir', self.home / 'never-created',
                                                 '--pet-name', 'Fixture', '--state-selection')),
-                  'custom pack file': (16 * MIB, ('states', 'validate', '--pack-file')),
-                  'decomposition review': (32 * MIB, ('decompose-review', '--run-dir', self.parts, '--receipt'))}
-        for label, (limit, arguments) in limits.items():
+                  ('custom pack file', 16 * MIB, ('states', 'validate', '--pack-file')),
+                  ('catalog extension file', 16 * MIB, ('states', 'validate', '--catalog-file')),
+                  ('state selection', 16 * MIB, ('states', 'compile', '--selection')),
+                  ('decomposition review', 32 * MIB, ('decompose-review', '--run-dir', self.parts, '--receipt'))]
+        for label, limit, arguments in limits:
             path = self.home / 'bound.json'
             for size, refused in ((limit, False), (limit + 1, True)):
                 with path.open('wb') as stream:
@@ -198,12 +222,22 @@ class HatchInputBoundsTests(unittest.TestCase):
     def test_companion_state_selection_beside_the_profile_is_bounded(self):
         profile = self.home / 'companion.json'
         hatch.atomic(profile, small_profile())
-        (self.home / 'companion.selection.json').symlink_to(self.regular)
+        companion = profile.with_suffix('.selection.json')
+        run = self.home / 'never-created'
+        for target in (self.regular, self.home / 'absent-companion-target'):
+            companion.symlink_to(target)
+            with self.subTest(target=target.name), in_process_scripts():
+                code, _, errors = self.cli('prepare', '--run-dir', run, '--pet-name', 'Fixture', '--profile', profile)
+                self.assertEqual(code, 1)
+                self.assertIn('state selection must be a regular file, not a symbolic link', errors)
+                self.assertFalse(run.exists())
+            companion.unlink()
+        companion.mkdir()
         with in_process_scripts():
-            code, _, errors = self.cli('prepare', '--run-dir', self.home / 'never-created', '--pet-name', 'Fixture',
-                                       '--profile', profile)
+            code, _, errors = self.cli('prepare', '--run-dir', run, '--pet-name', 'Fixture', '--profile', profile)
         self.assertEqual(code, 1)
-        self.assertIn('state selection must be a regular file, not a symbolic link', errors)
+        self.assertIn('state selection must be a regular file of at most', errors)
+        self.assertFalse(run.exists())
 
     def test_brand_discovery_text_that_is_not_utf8_is_refused_without_a_traceback(self):
         path = self.home / 'brand.md'
@@ -250,6 +284,375 @@ class HatchInputBoundsTests(unittest.TestCase):
         reader.assert_called_once_with(self.regular.resolve(), 64, allow_empty=True)
         self.assertEqual(asset_contracts.read_input_bytes(self.regular, 'sample'), b'{}')
         self.assertEqual(load_profile()['id'], load_profile(ROOT / 'profiles/codex-v1.json')['id'])
+
+    def test_missing_profile_diagnostics_keep_os_reason_without_paths(self):
+        missing = self.home / 'missing-helper-profile.json'
+        out = self.home / 'helper-output'
+        helpers = {'profile_spec.py': [],
+                   'extract_strip_frames.py': ['--decoded-dir', self.home, '--output-dir', out],
+                   'inspect_frames.py': ['--frames-root', self.home, '--json-out', out],
+                   'compose_atlas.py': ['--frames-root', self.home, '--output', out],
+                   'export_assets.py': ['--frames-root', self.done / 'frames', '--output-dir', out],
+                   'validate_atlas.py': [self.image],
+                   'make_contact_sheet.py': [self.image, '--output', out],
+                   'render_animation_previews.py': ['--frames-root', self.home, '--output-dir', out]}
+        for script, args in helpers.items():
+            with self.subTest(script=script):
+                result = subprocess.run([sys.executable, str(ROOT / 'scripts' / script), *map(str, args),
+                                         '--profile', missing.name], cwd=self.home, capture_output=True,
+                                        encoding='utf-8', timeout=15)
+                self.assertEqual((result.returncode, result.stdout), (1, ''))
+                self.assertRegex(result.stderr, r'^profile cannot be read safely: .+ \(LIBRARY_SOURCE\)\n$')
+                self.assertNotIn(missing.name, result.stderr)
+                self.assertNotIn(str(self.home), result.stderr)
+                self.assertFalse(out.exists())
+        from rig_errors import RigError
+        refusal = RigError('LIBRARY_SOURCE', str(missing), observed=os.strerror(2))
+        with patch('asset_library.read_source_bytes', side_effect=refusal):
+            with self.assertRaisesRegex(InputFileError, os.strerror(2)) as caught:
+                read_input_json(missing, 'profile')
+        self.assertIsNone(caught.exception.__cause__)
+
+    def test_analysis_receipt_refuses_long_filename_without_path(self):
+        path = self.home / ('long-' + 'x' * 260 + '.json')
+        before = snapshot(self.parts)
+        code, _, errors = self.cli('decompose-analysis-ingest', '--run-dir', self.parts,
+                                   '--job', self.analysis_job, '--receipt', path)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(errors)['error'], 'analysis response must be a bounded regular JSON file')
+        self.assertEqual(before, snapshot(self.parts))
+
+    def test_json_size_and_container_depth_boundaries(self):
+        above_decoder_default = self.home / 'over-decoder-default.json'
+        with above_decoder_default.open('wb') as stream:
+            stream.write(b'{}')
+            for _ in range(32):
+                stream.write(b' ' * MIB)
+        self.assertEqual(read_input_json(above_decoder_default, 'sample'), {})
+        path = self.home / 'depth.json'
+        for levels in (64, 65):
+            path.write_bytes(b'{"extension":' + b'[' * (levels - 1) + b']' * (levels - 1) + b'}')
+            run = self.home / ('depth-' + str(levels))
+            with self.subTest(levels=levels), in_process_scripts():
+                code, _, errors = self.cli('prepare', '--run-dir', run, '--profile', self.profile,
+                                           '--pet-name', 'Fixture', '--constraints', path)
+                if levels == 64:
+                    self.assertEqual(code, 0, errors)
+                    self.assertTrue((run / 'pet_request.json').is_file())
+                else:
+                    self.assertEqual(code, 1)
+                    self.assertIn('JSON nesting exceeds 64 levels', errors)
+                    self.assertFalse(run.exists())
+
+    def test_generation_receipt_accepts_utf8_bom_within_raw_byte_limit(self):
+        from codecs import BOM_UTF8
+        import argparse
+
+        run = self.home / 'bom-run'
+        path = self.home / 'bom-receipt.json'
+        with in_process_scripts():
+            hatch.prepare(run, argparse.Namespace(replace_inputs=False, pet_name='Fixture', pet_notes='',
+                                                   fixture_mode=True, profile=str(self.profile)))
+        handoff = hatch.claim(run, hatch.manifest(run), 'base')
+        receipt_text = json.dumps(handoff['receipt_template'])
+        args = ('ingest', '--run-dir', run, '--job', 'base', '--source', self.image, '--token', handoff['token'],
+                '--fixture', '--note', 'Fixture', '--receipt', path)
+        path.write_bytes(receipt_text.encode('utf-16'))
+        code, _, errors = self.cli(*args)
+        self.assertEqual(code, 1)
+        self.assertIn('generation receipt is not acceptable JSON', errors)
+        path.write_bytes(BOM_UTF8 + receipt_text.encode('utf-8'))
+        code, _, errors = self.cli(*args)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(hatch.job_for(hatch.manifest(run), 'base')['status'], 'generated')
+        self.assertEqual(parse_input_json(BOM_UTF8 + b'{}', 'sample', 5), {})
+        with self.assertRaisesRegex(InputFileError, '4-byte bound'):
+            parse_input_json(BOM_UTF8 + b'{}', 'sample', 4)
+
+    def test_wrong_json_shape_is_refused_without_changing_runs(self):
+        selected = {'ingest', 'review', 'decompose', 'decompose-annotate', 'annotate'}
+        path = self.home / 'wrong-shape.json'
+        for value in (None, [], [1], 'text', 42):
+            hatch.atomic(path, value)
+            for label, args in self.commands():
+                if (args[0] not in selected and args[-1] != '--constraints'
+                        and (args[0], args[-1]) != ('decompose-prepare', '--identity')):
+                    continue
+                with self.subTest(value=value, command=args[0], flag=args[-1]), in_process_scripts():
+                    before = [snapshot(root) for root in (self.open, self.done, self.parts)]
+                    code, output, errors = self.cli(*args, path)
+                    self.assertEqual((code, output), (1, ''))
+                    self.assertIn(label, errors)
+                    self.assertIn('object', errors)
+                    self.assertNotIn('Traceback', errors)
+                    self.assertEqual(before, [snapshot(root) for root in (self.open, self.done, self.parts)])
+                    self.assertFalse((self.home / 'never-created').exists())
+
+    def test_generation_receipt_template_and_review_evidence_require_objects(self):
+        path = self.home / 'nested-wrong-shape.json'
+        for name, key, receipt in (('ingest', 'receipt_template', {}),
+                                   ('review', 'evidence', hatch.review_template(self.done, hatch.manifest(self.done)))):
+            if name == 'review':
+                receipt['reviewer'] = 'Fixture'
+            receipt[key] = None
+            hatch.atomic(path, receipt)
+            arguments = next(args for _, args in self.commands() if args[0] == name)
+            code, _, errors = self.cli(*arguments, path)
+            self.assertEqual(code, 1)
+            self.assertIn('expected object', json.loads(errors)['error'])
+
+    def test_search_only_parent_allows_a_known_profile(self):
+        if not (hasattr(os, 'O_PATH') or hasattr(os, 'O_SEARCH')) or os.geteuid() == 0:
+            self.skipTest('requires an unprivileged user and search-only directory descriptors')
+        folder = self.home / 'search-only'
+        folder.mkdir()
+        profile = folder / 'profile.json'
+        hatch.atomic(profile, small_profile())
+        # As the owner, remove read for all classes to exercise the same
+        # permission check as a non-owner traversing a mode 0711 directory.
+        folder.chmod(0o111)
+        try:
+            with self.assertRaises(PermissionError):
+                list(folder.iterdir())
+            self.assertEqual(load_profile(profile), small_profile())
+        finally:
+            folder.chmod(0o700)
+
+    def test_guidance_and_preserved_brief_use_the_same_bytes(self):
+        import prepare_pet_run
+        path = self.home / 'mutable-brand.json'
+        original = b'{"avoid": ["glitter"]}\r\n'
+        path.write_bytes(original)
+        run = self.home / 'brand-snapshot'
+        actual_read = prepare_pet_run.read_input_bytes
+
+        def replace_after_read(source, label, *args):
+            value = actual_read(source, label, *args)
+            if Path(source) == path:
+                path.write_bytes(b'{"avoid": ["neon"]}')
+            return value
+
+        args = ['prepare_pet_run.py', '--output-dir', str(run), '--pet-name', 'Fixture',
+                '--profile', str(self.profile), '--brand-discovery-file', str(path)]
+        with patch.object(sys, 'argv', args), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(prepare_pet_run, 'read_input_bytes', side_effect=replace_after_read):
+            prepare_pet_run.main()
+        self.assertEqual((run / 'references/brand-discovery.json').read_bytes(), original)
+        self.assertEqual(hatch.read(run / 'pet_request.json')['constraints']['brand_avoid'], ['glitter'])
+
+    def test_catalog_provenance_keeps_exact_bytes_for_each_source(self):
+        import state_catalog
+
+        library = self.home / 'mutable-library'
+        shutil.copytree(state_catalog.DEFAULT_LIBRARY, library)
+        pack = self.home / 'ext-pack.json'
+        pack.write_bytes((ROOT / 'examples/state-packs/quiet-companion.json').read_bytes())
+        catalog = self.home / 'ext-catalog.json'
+        duplicate = self.home / 'duplicate-catalog.json'
+        version = hatch.read(library / 'catalog.json')['catalog_version']
+        extension = json.dumps({'schema_version': 1, 'catalog_version': version, 'states': [], 'categories': []})
+        catalog.write_bytes(extension.encode())
+        duplicate.write_bytes((extension + '\r\n').encode())
+        originals = {path: path.read_bytes() for path in (library / 'packs.json', pack, catalog, duplicate)}
+        from asset_library import read_source_bytes
+
+        def replace_after_read(path, *args, **kwargs):
+            value = read_source_bytes(path, *args, **kwargs)
+            if path in originals:
+                path.write_bytes(b'{}')
+            return value
+
+        with patch('asset_library.read_source_bytes', side_effect=replace_after_read):
+            loaded = state_catalog.load_library(library, pack_files=[pack], catalog_files=[catalog, duplicate])
+        self.assertIn('quiet-companion', loaded.packs)
+        recorded = {entry['name']: entry['sha256'] for entry in loaded.source_files}
+        for path, payload in originals.items():
+            self.assertEqual(recorded[path.name], hashlib.sha256(payload).hexdigest())
+        self.assertNotEqual(recorded[catalog.name], recorded[duplicate.name])
+
+    def test_import_binds_relative_artwork_and_hash_to_admitted_descriptor(self):
+        from asset_library import read_source_bytes
+
+        run = self.home / 'import-bound-run'
+        with in_process_scripts():
+            code, _, errors = self.cli('prepare', '--run-dir', run, '--fixture-mode', '--pet-name', 'Fixture',
+                                       '--profile', self.profile)
+        self.assertEqual(code, 0, errors)
+        admitted = self.home / 'admitted-artwork'
+        replaced = self.home / 'replaced-artwork'
+        alias = self.home / 'artwork-link'
+        for directory in (admitted, replaced):
+            directory.mkdir()
+        primary = admitted / 'descriptor.json'
+        hatch.atomic(primary, {'schema_version': 1, 'kind': 'import', 'layout': 'image', 'files': ['art.png'],
+                               'origin': 'Synthetic fixture', 'fixture': True})
+        original = primary.read_bytes()
+        (replaced / primary.name).write_bytes(b'{}')
+        shutil.copyfile(self.image, admitted / 'art.png')
+        from PIL import Image
+        Image.new('RGBA', (96, 96), 'blue').save(replaced / 'art.png')
+        alias.symlink_to(admitted, target_is_directory=True)
+
+        def replace_after_read(path, *args, **kwargs):
+            value = read_source_bytes(path, *args, **kwargs)
+            if path == primary:
+                alias.unlink()
+                alias.symlink_to(replaced, target_is_directory=True)
+            return value
+
+        with patch('asset_library.read_source_bytes', side_effect=replace_after_read):
+            code, _, errors = self.cli('import-source', '--run-dir', run, '--job', 'base', '--note', 'Fixture',
+                                       '--receipt', alias / primary.name)
+        self.assertEqual(code, 0, errors)
+        receipt = hatch.job_for(hatch.manifest(run), 'base')['import_receipt']
+        self.assertEqual(receipt['descriptor_sha256'], hashlib.sha256(original).hexdigest())
+        self.assertEqual(Path(receipt['files'][0]['origin_path']), admitted / 'art.png')
+        self.assertEqual(receipt['files'][0]['sha256'], hatch.digest(admitted / 'art.png'))
+
+    def test_bad_import_and_review_inputs_do_not_reconcile_stale_jobs(self):
+        root = self.home / 'stale-run'
+        with in_process_scripts():
+            data = build_run(root, validate=False)
+        (root / 'prompts/base-pet.md').write_text('changed prompt', encoding='utf-8')
+        before = snapshot(root)
+        for command, expected, options in (('import-source', 'source descriptor', ['--job', 'rest', '--note', 'Fixture']),
+                                           ('review', 'review receipt', [])):
+            with self.subTest(command=command):
+                code, _, errors = self.cli(command, '--run-dir', root, '--receipt', self.oversized, *options)
+                self.assertEqual(code, 1)
+                self.assertIn(expected + ' must be a regular file of at most', errors)
+                self.assertEqual(snapshot(root), before)
+        hatch.reconcile(root, data)
+        self.assertEqual(hatch.job_for(data, 'base')['status'], 'pending')
+
+    def test_pending_prepare_recovery_is_independent_of_new_input_refusal(self):
+        root = self.home / 'pending-prepare'
+        stage = self.home / '.pending-prepare-prepare-fixture'
+        backup = self.home / 'pending-prepare.previous-fixture'
+        journal = self.home / '.pending-prepare.prepare.json'
+        with in_process_scripts():
+            staged = build_run(stage, validate=False)
+        hatch.atomic(journal, {'stage': str(stage), 'backup': str(backup), 'run_id': staged['run_id'],
+                               'previous_manifest_hash': None})
+        code, _, errors = self.cli('review', '--run-dir', root, '--receipt', self.oversized)
+        self.assertEqual(code, 1)
+        self.assertIn('review receipt must be a regular file of at most', errors)
+        self.assertFalse(journal.exists())
+        recovered = hatch.manifest(root)
+        self.assertEqual(recovered['run_id'], staged['run_id'])
+        self.assertEqual(recovered['history'][-1]['event'], 'prepare-recovered')
+
+    def test_tilde_paths_for_prepare_and_decomposition_reuse(self):
+        from state_catalog import compile_profile
+
+        relative_to_home = Path(os.path.relpath(self.home, Path.home()))
+        tilde_base = Path('~') / relative_to_home
+        compiled = compile_profile(states=['idle'], archetype='humanoid', cell_width=96, cell_height=96)
+        profile = self.home / 'tilde-profile.json'
+        selection = self.home / 'tilde-selection.json'
+        hatch.atomic(profile, compiled['profile'])
+        hatch.atomic(selection, compiled['manifest'])
+        discovery = self.home / 'tilde-brand.md'
+        discovery.write_bytes(b'Avoid: glitter\n')
+        prepared = self.home / 'tilde-prepared'
+        reuse = self.home / 'tilde-reuse'
+        identity = self.home / 'tilde-identity.json'
+        hatch.atomic(identity, {'schema_version': 1, 'markings': ['test marking']})
+        with in_process_scripts():
+            code, _, errors = self.cli('prepare', '--run-dir', prepared, '--pet-name', 'Fixture', '--profile', profile,
+                                       '--state-selection', tilde_base / selection.name,
+                                       '--brand-discovery-file', tilde_base / discovery.name)
+            self.assertEqual(code, 0, errors)
+            code, _, errors = self.cli('decompose-prepare', '--run-dir', self.parts, '--destination', reuse,
+                                       '--identity', tilde_base / identity.name)
+            self.assertEqual(code, 0, errors)
+        self.assertEqual(hatch.read(prepared / 'state-selection.json'), compiled['manifest'])
+        self.assertEqual((prepared / 'references/brand-discovery.md').read_bytes(), discovery.read_bytes())
+        self.assertEqual(hatch.read(reuse / 'pet_request.json')['identity']['markings'], ['test marking'])
+
+    def test_install_bounds_receipt_before_hash_and_copies_checked_bytes(self):
+        from asset_library import read_source_bytes
+
+        run = self.home / 'install-run'
+        package = self.home / 'install-source'
+        target = self.home / 'install-target'
+        with in_process_scripts():
+            data = build_run(run)
+            record_fixture_review(run, data)
+            hatch.package(run, data, package)
+        path = package / 'receipt.json'
+        payload = path.read_bytes()
+        args = ('install', '--run-dir', run, '--package-path', package, '--destination', target, '--test-destination')
+        before = snapshot(run)
+        with path.open('wb') as stream:
+            stream.truncate(MAX_SOURCE_BYTES + 1)
+        code, _, errors = self.cli(*args)
+        self.assertEqual(code, 1)
+        self.assertIn('package receipt must be a regular file of at most', errors)
+        self.assertFalse(target.exists())
+        self.assertEqual(snapshot(run), before)
+        path.write_bytes(payload)
+        source_reads = []
+
+        def replace_after_read(source, *args, **kwargs):
+            value = read_source_bytes(source, *args, **kwargs)
+            if source == path:
+                source_reads.append(source)
+                path.write_bytes(b'{}')
+            return value
+
+        with patch('asset_library.read_source_bytes', side_effect=replace_after_read):
+            code, output, errors = self.cli(*args)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(source_reads, [path])
+        self.assertEqual((target / 'receipt.json').read_bytes(), payload)
+        self.assertEqual(json.loads(output)['receipt_hash'], hashlib.sha256(payload).hexdigest())
+
+    def test_install_recovery_checks_destination_and_both_stage_paths(self):
+        import argparse
+
+        root = self.home / 'install-recovery-run'
+        with in_process_scripts():
+            hatch.prepare(root, argparse.Namespace(replace_inputs=False, pet_name='Fixture', pet_notes='',
+                                                    fixture_mode=True, profile=str(self.profile)))
+        data = hatch.manifest(root)
+        for phase in ('oversized-destination', 'unpromoted-stage', 'residual-stage'):
+            with self.subTest(phase=phase):
+                destination = self.home / phase
+                stage = self.home / ('.' + phase + '-stage-fixture')
+                backup = self.home / (phase + '.previous-fixture')
+                journal = self.home / ('.' + phase + '.install.json')
+                if phase != 'unpromoted-stage':
+                    destination.mkdir()
+                if phase != 'oversized-destination':
+                    stage.mkdir()
+                fixture = b'fixture artifact'
+                receipt = json.dumps({'schema_version': 2, 'files': {'asset': hashlib.sha256(fixture).hexdigest()}}).encode()
+                if phase == 'residual-stage':
+                    (destination / 'asset').write_bytes(fixture)
+                    (destination / 'receipt.json').write_bytes(receipt)
+                oversize_path = (destination if phase == 'oversized-destination' else stage) / 'receipt.json'
+                with oversize_path.open('wb') as stream:
+                    stream.truncate(MAX_SOURCE_BYTES + 1)
+                journal_data = {'stage': str(stage), 'backup': str(backup), 'previous_hashes': None,
+                                'receipt_hash': hashlib.sha256(receipt).hexdigest()}
+                hatch.atomic(journal, journal_data)
+                data['pending_install'] = {'destination': str(destination)}
+                hatch.save(root, data)
+                before = snapshot(root)
+                code, _, errors = self.cli('resume', '--run-dir', root)
+                self.assertEqual(code, 1)
+                self.assertIn('package receipt must be a regular file of at most', errors)
+                self.assertEqual(snapshot(root), before)
+                self.assertEqual(hatch.read(journal), journal_data)
+                self.assertEqual(oversize_path.stat().st_size, MAX_SOURCE_BYTES + 1)
+                self.assertFalse(backup.exists())
+
+    def test_guide_declares_reader_and_recovery_scope(self):
+        guide = (ROOT / 'references/portability-and-operations.md').read_text(encoding='utf-8')
+        self.assertIn('`hatch.py rig` uses a separate JSON reader.', guide)
+        self.assertIn('Save generation receipts previously written in UTF-16 as UTF-8.', guide)
+        self.assertIn('recover an earlier interrupted prepare or decomposition transaction before validating', guide)
 
 
 if __name__ == '__main__':

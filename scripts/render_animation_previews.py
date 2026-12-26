@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from asset_contracts import InputFileError
 from profile_spec import load_profile, profile_for_run, indexed_frames
 
 ROW_DURATIONS = {state['id']: state['durations'] for state in load_profile()['states']}
@@ -81,4 +82,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except InputFileError as exc:
+        raise SystemExit(str(exc)) from None

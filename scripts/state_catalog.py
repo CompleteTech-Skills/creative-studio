@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import sys
 import re
 from pathlib import Path
 
-from asset_contracts import MAX_SOURCE_PIXELS, check_resources, hash_object, read_input_json, sha, strict_keys
+from asset_contracts import (MAX_SOURCE_PIXELS, check_resources, hash_object, parse_input_json,
+                             read_input_bytes, read_input_json, sha, strict_keys)
 from profile_spec import RESERVED_STATES, indexed_frames, load_profile, profile_hash
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -493,13 +495,20 @@ def load_library(path=None, *, pack_files=(), catalog_files=()):
     It cannot change existing state meanings or grant new entry to built-in IDs.
     """
     directory = Path(path or DEFAULT_LIBRARY)
-    documents = {name: _read_json(directory / name) for name in LIBRARY_FILES}
+    sources = []
+
+    def load_source(path, label):
+        payload = read_input_bytes(path, label, MAX_CATALOG_BYTES)
+        document = parse_input_json(payload, label, MAX_CATALOG_BYTES)
+        sources.append({'name': Path(path).name, 'sha256': hashlib.sha256(payload).hexdigest()})
+        return document
+
+    documents = {name: load_source(directory / name, 'state library ' + name) for name in LIBRARY_FILES}
     _root(documents['catalog.json'], 'states', {'catalog_version', 'categories'})
     _root(documents['packs.json'], 'packs')
     _root(documents['archetypes.json'], 'archetypes', {'capabilities'})
     _root(documents['recipes.json'], 'recipes')
     _root(documents['animation-recipes.json'], 'recipes')
-    sources = [{'name': name, 'sha256': sha(directory / name)} for name in LIBRARY_FILES]
     builtin_state_ids = set(_records(documents['catalog.json']['states'], 'built-in state'))
     def merge(document, extension, key, label):
         current = _records(document[key], label)
@@ -510,15 +519,15 @@ def load_library(path=None, *, pack_files=(), catalog_files=()):
             else:
                 document[key].append(copy.deepcopy(record)); current[record['id']] = record
     for path in pack_files:
-        extension = read_input_json(path, 'custom pack file', MAX_CATALOG_BYTES); _root(extension, 'packs')
+        extension = load_source(path, 'custom pack file')
+        _root(extension, 'packs')
         merge(documents['packs.json'], extension, 'packs', 'custom pack')
-        sources.append({'name': Path(path).name, 'sha256': sha(path)})
     processed_extensions = set()
     for path in catalog_files:
-        extension = read_input_json(path, 'catalog extension file', MAX_CATALOG_BYTES); _root(extension, 'states', {'catalog_version', 'categories', 'entry_transitions'})
+        extension = load_source(path, 'catalog extension file')
+        _root(extension, 'states', {'catalog_version', 'categories', 'entry_transitions'})
         extension_hash = hash_object(extension)
         if extension_hash in processed_extensions:
-            sources.append({'name': Path(path).name, 'sha256': sha(path)})
             continue
         _require(extension.get('catalog_version') == documents['catalog.json']['catalog_version'],
                  'catalog extension version must match the base catalog')
@@ -538,7 +547,6 @@ def load_library(path=None, *, pack_files=(), catalog_files=()):
             legal = effective_states[source].get('legal_transitions')
             _strings(legal, source + '.legal_transitions', slugs=True)
             legal.extend(target for target in targets if target not in legal)
-        sources.append({'name': Path(path).name, 'sha256': sha(path)})
         processed_extensions.add(extension_hash)
     return StateLibrary(documents['catalog.json'], documents['packs.json'], documents['archetypes.json'],
                         documents['recipes.json'], documents['animation-recipes.json'], source_files=sources)

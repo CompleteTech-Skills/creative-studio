@@ -55,17 +55,18 @@ def object_hash(value: Any) -> str:
                                      allow_nan=False).encode('utf-8')).hexdigest()
 
 
-def finite_json(value: Any, depth: int = 0) -> None:
-    require(depth <= 64, 'RIG_JSON_DEPTH', 'JSON nesting exceeds 64 levels.')
+def finite_json(value: Any, depth: int = 0, *, strict_container_depth: bool = False) -> None:
+    container_at_limit = strict_container_depth and depth == 64 and isinstance(value, (dict, list, tuple))
+    require(depth <= 64 and not container_at_limit, 'RIG_JSON_DEPTH', 'JSON nesting exceeds 64 levels.')
     if isinstance(value, float):
         require(math.isfinite(value), 'RIG_NONFINITE', 'Numbers must be finite.')
     elif isinstance(value, dict):
         for key, child in value.items():
             require(isinstance(key, str), 'RIG_SCHEMA', 'Object keys must be strings.')
-            finite_json(child, depth + 1)
+            finite_json(child, depth + 1, strict_container_depth=strict_container_depth)
     elif isinstance(value, (list, tuple)):
         for child in value:
-            finite_json(child, depth + 1)
+            finite_json(child, depth + 1, strict_container_depth=strict_container_depth)
 
 
 class RoundedJsonInteger(float):
@@ -85,7 +86,7 @@ def _mark_rounded_integer(token: str) -> float:
 
 
 def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
-                mark_rounded_integers: bool = False) -> Any:
+                mark_rounded_integers: bool = False, strict_container_depth: bool = False) -> Any:
     if max_bytes is None:
         max_bytes = MAX_JSON_BYTES
     require(len(payload) <= max_bytes, 'RIG_LIMIT_JSON', f'JSON exceeds the {max_bytes}-byte bound.')
@@ -119,7 +120,7 @@ def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
         # JSONDecodeError, UnicodeError and integer-conversion limits all reach
         # this decoder boundary as ValueError; preserve the shared report shape.
         raise RigError('RIG_JSON', 'Invalid JSON: ' + str(exc)) from exc
-    finite_json(value)
+    finite_json(value, strict_container_depth=strict_container_depth)
     return value
 
 

@@ -1,19 +1,14 @@
 """Explicit imported-art interface. This module never calls an image model."""
-from pathlib import Path
+import hashlib
+
 from PIL import Image
-from asset_contracts import check_image, read_input_json, sha, strict_keys, text, MAX_SOURCE_PIXELS
+from asset_contracts import check_image, parse_input_json, read_input_at, sha, strict_keys, text, MAX_SOURCE_PIXELS
 
 
 def import_source(root, data, name, descriptor_path, note):
     import hatch
-    hatch.reconcile(root, data)
-    job = hatch.job_for(data, name)
-    if job['status'] == 'running':
-        raise ValueError('reconcile the active generation token before importing; no claim is replaced')
-    if job['status'] == 'generated':
-        raise ValueError('repair the existing source before importing its replacement')
-    spec = read_input_json(descriptor_path, 'source descriptor')
-    descriptor_path = Path(descriptor_path).resolve()
+    parent, payload = read_input_at(descriptor_path, 'source descriptor')
+    spec = parse_input_json(payload, 'source descriptor')
     strict_keys(spec, {'schema_version', 'kind', 'layout', 'files', 'origin', 'fixture'}, 'source descriptor')
     if type(spec.get('schema_version')) is not int or spec['schema_version'] != 1 or spec.get('kind') != 'import':
         raise ValueError('source descriptor requires schema_version 1 and kind import')
@@ -27,6 +22,12 @@ def import_source(root, data, name, descriptor_path, note):
     files = spec.get('files')
     if not isinstance(files, list) or not files or any(not isinstance(p, str) for p in files):
         raise ValueError('source files must be a nonempty ordered path list')
+    hatch.reconcile(root, data)
+    job = hatch.job_for(data, name)
+    if job['status'] == 'running':
+        raise ValueError('reconcile the active generation token before importing; no claim is replaced')
+    if job['status'] == 'generated':
+        raise ValueError('repair the existing source before importing its replacement')
     profile = hatch.load_profile(root / 'profile.json')
     count = 1 if name == 'base' else next(s['frames'] for s in profile['states'] if s['id'] == name)
     if (name == 'base' and layout != 'image') or (name != 'base' and layout == 'image'):
@@ -35,7 +36,7 @@ def import_source(root, data, name, descriptor_path, note):
         raise ValueError('source file count does not match layout and profile frame count')
     if name != 'base' and not hatch.base_review_current(root, data):
         raise ValueError('inspect and record base-review before importing state artwork')
-    paths = [(descriptor_path.parent / p).resolve() for p in files]
+    paths = [(parent / p).resolve() for p in files]
     for path in paths:
         if path == root or path.is_relative_to(root):
             raise ValueError('import originals must be outside the run; internal outputs are not original sources')
@@ -53,7 +54,7 @@ def import_source(root, data, name, descriptor_path, note):
         with Image.open(paths[0]) as frame:
             image = frame.convert('RGBA')
     receipt = {'schema_version': 1, 'kind': 'import', 'layout': layout, 'origin': spec['origin'],
-               'fixture': data['fixture_mode'], 'descriptor_sha256': sha(descriptor_path), 'note': note,
+               'fixture': data['fixture_mode'], 'descriptor_sha256': hashlib.sha256(payload).hexdigest(), 'note': note,
                'files': [{'origin_path': str(p), 'sha256': sha(p)} for p in paths]}
     hatch.invalidate(data, 'explicit artwork import ' + name)
     hatch.save(root, data)

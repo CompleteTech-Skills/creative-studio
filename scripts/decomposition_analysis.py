@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-from asset_contracts import hash_object, MAX_SOURCE_BYTES
+from asset_contracts import hash_object, parse_input_json, resolve_input_parent, MAX_SOURCE_BYTES
 from character_decomposition import (_annotation, load_decomposition, MAX_JSON_BYTES,
                                      rebuild_from_annotation)
 from decomposition_spec import (ANNOTATION_SCHEMA, HASH, TEXT, NOTE, BOOLEAN,
@@ -574,14 +574,15 @@ def ingest(root, identifier, response_path):
     job = _job(root, identifier)
     status(root, identifier)
     path = Path(response_path)
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_RESPONSE_BYTES:
-        raise ValueError('analysis response must be a bounded regular JSON file')
+    path = resolve_input_parent(path, 'analysis response') / path.name
     request = _record_json(job / 'request.json')
-    if request['backend'] == 'opencv-haar' and path.resolve() != (job / 'worker-response.json').resolve():
+    if request['backend'] == 'opencv-haar' and path != job.resolve() / 'worker-response.json':
         raise ValueError('local responses must come from the fixed worker; use external backend for imports')
-    response = _record_json(path)
-    from rig_errors import finite_json
-    finite_json(response)  # A literal such as 1e999 decodes to infinity.
+    try:
+        payload = _record_bytes(path)
+    except (OSError, ValueError):
+        raise ValueError('analysis response must be a bounded regular JSON file') from None
+    response = parse_input_json(payload, 'analysis response', MAX_RESPONSE_BYTES, allow_utf8_bom=False)
     _validated_response(root, identifier, response)
     state = _record_json(job / 'state.json')
     if state['status'] in ('cancelled', 'applied') or (job / 'cancel').exists():

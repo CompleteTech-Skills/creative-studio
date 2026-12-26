@@ -15,9 +15,9 @@ from types import SimpleNamespace
 
 from PIL import Image
 from PIL import ImageDraw
-from profile_spec import load_profile
-from asset_contracts import (InputFileError, check_image, parse_input_json, read_input_bytes, read_input_json,
-                             reference_roles, validate_identity)
+from profile_spec import load_profile, validate_profile
+from asset_contracts import (InputFileError, check_image, input_entry_exists, parse_input_json, read_input_at,
+                             read_input_bytes, read_input_json, reference_roles, validate_identity)
 from style_registry import resolve_style, validate_snapshot, compatibility_warnings, preset_mapping
 
 # Module defaults come from the same profile as every deterministic consumer.
@@ -368,15 +368,16 @@ def _text_list(value, label):
     return list(dict.fromkeys(x.strip() for x in value))
 
 
-def discovery_guidance(path: Path | None) -> dict:
+def discovery_guidance(path: Path | None, *, payload: bytes | None = None) -> dict:
     """Read the established JSON or brief markdown handoff without losing avoidances."""
     if path is None:
         return {"avoid": [], "sources": [], "text": "", "uncertainty": "No researched brand guidance supplied."}
-    payload = read_input_bytes(path, "brand discovery")
+    if payload is None:
+        payload = read_input_bytes(path, "brand discovery")
     try:
-        text = payload.decode("utf-8")
-    except UnicodeError as exc:
-        raise InputFileError("brand discovery is not UTF-8 text") from exc
+        text = payload.decode("utf-8-sig")
+    except UnicodeError:
+        raise InputFileError("brand discovery is not UTF-8 text") from None
     if path.suffix.lower() == ".json" or text.lstrip().startswith("{"):
         value = parse_input_json(payload, "brand discovery")
         if not isinstance(value, dict):
@@ -655,17 +656,22 @@ def main() -> None:
     parser.add_argument('--reference-roles', help='JSON list of role/note records, in --reference order')
     args = parser.parse_args()
     global ATLAS, ROWS
-    profile = load_profile(args.profile)
+    companion = None
+    if args.profile:
+        profile_path = Path(args.profile)
+        profile_parent, profile_bytes = read_input_at(profile_path, 'profile')
+        profile = validate_profile(parse_input_json(profile_bytes, 'profile'))
+        companion = (profile_parent / profile_path.name).with_suffix('.selection.json')
+    else:
+        profile = load_profile()
     args.profile_data = profile
     ATLAS = dict(profile["layout"])
     ROWS = [(s["id"], i, s["frames"], s["purpose"]) for i, s in enumerate(profile["states"])]
     raw_constraints = read_input_json(args.constraints, 'constraints') if args.constraints else {}
     args.identity = validate_identity(read_input_json(args.identity, 'identity') if args.identity else None, profile)
     selection_path = Path(args.state_selection).expanduser() if args.state_selection else None
-    if selection_path is None and args.profile:
-        companion = Path(args.profile).expanduser().resolve().with_suffix('.selection.json')
-        if companion.is_file():
-            selection_path = companion
+    if selection_path is None and companion is not None and input_entry_exists(companion):
+        selection_path = companion
     selection = None
     if selection_path is not None:
         from state_selection import read_selection
@@ -694,7 +700,9 @@ def main() -> None:
     ]
     if not args.pet_id:
         raise SystemExit("pet id must contain at least one letter or digit")
-    constraints = build_constraints(raw_constraints, args.require, args.avoid, discovery_guidance(raw_brand_discovery_path), args.brand_brief, args.brand_source)
+    discovery_bytes = read_input_bytes(raw_brand_discovery_path, 'brand discovery') if raw_brand_discovery_path is not None else None
+    discovery = discovery_guidance(raw_brand_discovery_path, payload=discovery_bytes)
+    constraints = build_constraints(raw_constraints, args.require, args.avoid, discovery, args.brand_brief, args.brand_source)
     conflicts = set(x.casefold() for x in args.identity['markings'] + args.identity['approved_props']) & set(x.casefold() for x in constraints['avoid'])
     if conflicts:
         raise ValueError('identity contradicts explicit avoidances: ' + ', '.join(sorted(conflicts)))
@@ -747,11 +755,9 @@ def main() -> None:
         copied_ref_paths.append(copied)
 
     brand_discovery_path = ""
-    if raw_brand_discovery_path is not None:
-        if not raw_brand_discovery_path.is_file():
-            raise SystemExit(f"brand discovery file not found: {raw_brand_discovery_path}")
+    if discovery_bytes is not None:
         copied_discovery = run_dir / ("references/brand-discovery.json" if raw_brand_discovery_path.suffix.lower() == ".json" else BRAND_DISCOVERY_PATH)
-        shutil.copy2(raw_brand_discovery_path, copied_discovery)
+        copied_discovery.write_bytes(discovery_bytes)
         brand_discovery_path = rel(copied_discovery, run_dir)
 
     args.chroma_key = choose_chroma_key(copied_ref_paths, args.chroma_key)
@@ -849,5 +855,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except InputFileError as exc:
-        raise SystemExit(str(exc))  # A refused file needs no traceback of local paths.
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None

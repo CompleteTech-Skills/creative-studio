@@ -14,7 +14,7 @@ import uuid
 
 from PIL import Image
 from profile_spec import load_profile
-from asset_contracts import RESAMPLING, check_image, extraction_projection
+from asset_contracts import InputFileError, RESAMPLING, check_image, extraction_projection
 
 _DEFAULT = load_profile()
 CELL_WIDTH, CELL_HEIGHT = _DEFAULT['layout']['cell_width'], _DEFAULT['layout']['cell_height']
@@ -510,8 +510,11 @@ def main():
     parser.add_argument('--scale', type=float)
     args = parser.parse_args()
     decoded, out = Path(args.decoded_dir).resolve(), Path(args.output_dir).resolve()
+    try:
+        profile = load_profile(args.profile or (decoded.parent / 'profile.json' if (decoded.parent / 'profile.json').exists() else None))
+    except InputFileError as exc:
+        parser.exit(1, str(exc) + '\n')
     out.mkdir(parents=True, exist_ok=True)
-    profile = load_profile(args.profile or (decoded.parent / 'profile.json' if (decoded.parent / 'profile.json').exists() else None))
     global ROW_FRAME_COUNTS
     ROW_FRAME_COUNTS = {s['id']: s['frames'] for s in profile['states']}
     states = parse_states(args.states)

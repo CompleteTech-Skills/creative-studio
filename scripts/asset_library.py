@@ -78,15 +78,18 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
         info = component.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('SYMLINK', 'Source paths cannot contain symlinks or reparse points.', component)
+        if component == path and not stat.S_ISREG(info.st_mode):
+            _fail('PAYLOAD', 'Expected a bounded regular file.', path)
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     if sys.platform != 'win32' and os.name == 'posix':
         # Walk using retained directory descriptors so a concurrently replaced
         # ancestor cannot redirect an untrusted source read outside that tree.
-        parent_fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+        search = getattr(os, 'O_SEARCH', getattr(os, 'O_PATH', os.O_RDONLY))
+        directory_flags = search | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent_fd = os.open(path.anchor, directory_flags)
         try:
             for part in path.parts[1:-1]:
-                child_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                   dir_fd=parent_fd)
+                child_fd = os.open(part, directory_flags, dir_fd=parent_fd)
                 os.close(parent_fd)
                 parent_fd = child_fd
             fd = os.open(path.name, flags, dir_fd=parent_fd)
@@ -138,7 +141,7 @@ def read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
         return _read_source_bytes(path, limit, allow_empty=allow_empty)
     except (OSError, TypeError) as exc:
         raise RigError('LIBRARY_SOURCE', 'Cannot safely read the source file: ' + str(exc),
-                       asset=str(path)) from exc
+                       asset=str(path), observed=getattr(exc, 'strerror', None)) from exc
 
 
 def detect_format(payload: bytes) -> tuple[AssetFormat, str]:

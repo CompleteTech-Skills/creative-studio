@@ -18,7 +18,9 @@ import zipfile
 
 from PIL import Image
 from profile_spec import load_profile
-from asset_contracts import versions, resolve_ref, check_image, hash_object, REVIEW_DIMENSIONS, generation_projection, extraction_projection, read_input_json, MAX_SOURCE_BYTES
+from asset_contracts import (MAX_SOURCE_BYTES, REVIEW_DIMENSIONS, check_image, extraction_projection,
+    generation_projection, hash_object, input_entry_exists, parse_input_json, read_input_bytes,
+    read_input_json, read_input_object, require_input_object, resolve_ref, versions)
 
 SCRIPTS = Path(__file__).resolve().parent
 SCHEMA = 3
@@ -710,8 +712,8 @@ def ingest(root, data, name, source, token, note, used_inputs, fixture=False):
         raise ValueError('generation token is not active')
     if fixture != bool(data.get('fixture_mode')):
         raise ValueError('fixture artifacts require an explicitly fixture-only run; production must use imagegen')
-    receipt = read_input_json(used_inputs, 'generation receipt')
-    receipt = receipt.get('receipt_template', receipt)
+    receipt = read_input_object(used_inputs, 'generation receipt')
+    receipt = require_input_object(receipt.get('receipt_template', receipt), 'generation receipt template')
     if receipt.get('generation_skill') != ('$fixture' if fixture else '$imagegen'):
         raise ValueError('generation receipt must identify installed imagegen (or fixture-only source)')
     if receipt.get('input_hashes') != job['input_hashes'] or receipt.get('token') != token or receipt.get('job') != name:
@@ -1037,15 +1039,17 @@ def review_template(root, data):
 
 
 def review(root, data, receipt):
+    value = read_input_object(receipt, 'review receipt')
     require_valid(root, data)
-    value = read_input_json(receipt, 'review receipt')
     states = {s['id'] for s in load_profile(root / 'profile.json')['states']}
     if not isinstance(value.get('reviewer'), str) or not value['reviewer'].strip() or value.get('artifact_hashes') != artifact_hashes(root):
         raise ValueError('review must name reviewer and bind exact current artifact_hashes from review-template')
     if value.get('fixture') is not data['fixture_mode']:
         raise ValueError('review must retain the fixture/production label')
-    evidence = value.get('evidence', {})
-    if evidence.get('canonical_reference_viewed') is not True or evidence.get('contact_sheet_viewed') is not True or set(evidence.get('playback_states', [])) != states:
+    evidence = require_input_object(value.get('evidence', {}), 'review receipt evidence')
+    playback = evidence.get('playback_states', [])
+    if (evidence.get('canonical_reference_viewed') is not True or evidence.get('contact_sheet_viewed') is not True
+            or not isinstance(playback, list) or any(not isinstance(state, str) for state in playback) or set(playback) != states):
         raise ValueError('record canonical reference, contact sheet, and timed playback evidence for every state')
     rows = value.get('rows', {})
     if not isinstance(rows, dict) or set(rows) != states or any(not isinstance(r, dict) or r.get('verdict') not in ('pass', 'fail') or not isinstance(r.get('notes'), str) or not r['notes'].strip() for r in rows.values()):
@@ -1053,12 +1057,12 @@ def review(root, data, receipt):
     expected = review_template(root, data)
     for state, row in rows.items():
         dimensions = row.get('dimensions', {})
-        if set(dimensions) != set(REVIEW_DIMENSIONS) or any(not isinstance(d, dict) or d.get('verdict') not in ('pass', 'fail') or not isinstance(d.get('notes'), str) or not d['notes'].strip() for d in dimensions.values()):
+        if not isinstance(dimensions, dict) or set(dimensions) != set(REVIEW_DIMENSIONS) or any(not isinstance(d, dict) or d.get('verdict') not in ('pass', 'fail') or not isinstance(d.get('notes'), str) or not d['notes'].strip() for d in dimensions.values()):
             raise ValueError('review requires identity, action, direction, loop, extraction and reduced_motion verdicts with evidence notes')
         if row['verdict'] == 'pass' and any(d['verdict'] != 'pass' for d in dimensions.values()):
             raise ValueError('passing row cannot contain a failing review dimension')
         notes = row.get('warning_notes', {})
-        if set(notes) != set(expected['rows'][state]['warning_notes']) or any(not isinstance(n, str) or not n.strip() for n in notes.values()):
+        if not isinstance(notes, dict) or set(notes) != set(expected['rows'][state]['warning_notes']) or any(not isinstance(n, str) or not n.strip() for n in notes.values()):
             raise ValueError('specific review notes required for every current warning')
     value['accepted'] = all(r['verdict'] == 'pass' for r in rows.values())
     value['recorded_at'] = time.time()
@@ -1122,13 +1126,18 @@ def export(root, data, destination):
     return {'export': str(destination), 'accepted': _review_ok(root, data), 'fixture': data['fixture_mode']}
 
 
-def tree_hashes(root, exclude=()):
+def tree_hashes(root, exclude=(), *, receipt_hash=None):
     files = {}
     for p in sorted(root.rglob('*')):
         if p.is_symlink() or (hasattr(p, 'is_junction') and p.is_junction()):
             raise ValueError('package/archive trees cannot contain links')
-        if p.is_file() and p.relative_to(root).as_posix() not in exclude:
-            files[p.relative_to(root).as_posix()] = digest(p)
+        relative = p.relative_to(root).as_posix()
+        if relative in exclude:
+            continue
+        if relative == 'receipt.json':
+            files[relative] = receipt_hash if receipt_hash is not None else hashlib.sha256(_package_receipt_bytes(root)).hexdigest()
+        elif p.is_file():
+            files[relative] = digest(p)
     return files
 
 
@@ -1156,18 +1165,31 @@ def package(root, data, destination):
             write_export_receipt(stage, profile)
             atomic(stage / 'receipt.json', {'schema_version': 2, 'run_id': data['run_id'], 'fixture': data['fixture_mode'],
                    'artifacts': artifact_hashes(root), 'files': tree_hashes(stage), 'app_integration_verified': False})
-            verify_package(stage)
+            payload = _package_receipt_bytes(stage)
+            verify_package(stage, payload=payload)
             os.replace(stage, destination)
         finally:
             if stage.exists():
                 shutil.rmtree(stage)
-        data['gates']['packaged'] = {'path': str(destination), 'receipt_hash': digest(destination / 'receipt.json')}
+        data['gates']['packaged'] = {'path': str(destination), 'receipt_hash': hashlib.sha256(payload).hexdigest()}
     return {'package': str(destination), 'installed': False, 'fixture': data['fixture_mode']}
 
 
-def verify_package(package):
+def _package_receipt_bytes(package):
+    return read_input_bytes(package / 'receipt.json', 'package receipt')
+
+
+_NO_RECEIPT_HASH = object()
+
+
+def verify_package(package, *, payload=None, expected_hash=_NO_RECEIPT_HASH,
+                   mismatch='package receipt hash differs from recorded hash'):
     package = Path(package).resolve()
-    receipt = read_input_json(package / 'receipt.json', 'package receipt')
+    if payload is None:
+        payload = _package_receipt_bytes(package)
+    if expected_hash is not _NO_RECEIPT_HASH and hashlib.sha256(payload).hexdigest() != expected_hash:
+        raise ValueError(mismatch)
+    receipt = require_input_object(parse_input_json(payload, 'package receipt'), 'package receipt')
     if receipt.get('schema_version') != 2 or not isinstance(receipt.get('files'), dict) or not receipt['files']:
         raise ValueError('missing or unsupported package receipt')
     if tree_hashes(package, ('receipt.json',)) != receipt['files']:
@@ -1183,45 +1205,50 @@ def recover_install(destination):
     value = read(journal)
     backup = _journal_sibling(value['backup'], destination, destination.name + '.previous-')
     stage = _journal_sibling(value['stage'], destination, '.' + destination.name + '-stage-')
-    promoted = ((destination / 'receipt.json').is_file() and
-                digest(destination / 'receipt.json') == value['receipt_hash'])
+    expected = value['receipt_hash']
+    destination_payload = (_package_receipt_bytes(destination)
+                           if input_entry_exists(destination / 'receipt.json') else None)
+    destination_hash = hashlib.sha256(destination_payload).hexdigest() if destination_payload is not None else None
+    promoted = destination_payload is not None and destination_hash == expected
+    previous_hashes = value.get('previous_hashes')
     if not promoted:
         if destination.exists():
-            if backup.exists() or tree_hashes(destination) != value.get('previous_hashes'):
+            if backup.exists() or tree_hashes(destination, receipt_hash=destination_hash) != previous_hashes:
                 raise ValueError('interrupted installation destination changed; all versions preserved')
         if not stage.is_dir():
             if not destination.exists() and backup.is_dir():
+                if tree_hashes(backup) != previous_hashes:
+                    raise ValueError('interrupted installation backup changed; preserve it for inspection')
                 os.replace(backup, destination)
                 journal.unlink()
                 return {'recovered': 'rolled-back', 'destination': str(destination)}
             raise ValueError('interrupted installation stage is missing; prior files preserved')
-        if digest(stage / 'receipt.json') != value['receipt_hash']:
-            raise ValueError('interrupted installation stage changed; all versions preserved')
-        verify_package(stage)
+        verify_package(stage, expected_hash=expected, mismatch='interrupted installation stage changed; all versions preserved')
         if destination.exists():
             os.replace(destination, backup)
         os.replace(stage, destination)
-    verify_package(destination)
-    if backup.exists() and tree_hashes(backup) != value.get('previous_hashes'):
+        verify_package(destination, expected_hash=expected)
+    else:
+        verify_package(destination, payload=destination_payload)
+    if backup.exists() and tree_hashes(backup) != previous_hashes:
         raise ValueError('interrupted installation backup changed; preserve both versions for inspection')
-    if stage.exists():
-        if digest(stage / 'receipt.json') != value['receipt_hash']:
-            raise ValueError('interrupted installation stage changed; preserved')
-        verify_package(stage)
+    if promoted and stage.exists():
+        verify_package(stage, expected_hash=expected, mismatch='interrupted installation stage changed; preserved')
         shutil.rmtree(stage)
     journal.unlink()
     return {'destination': str(destination), 'backup': str(backup) if backup.exists() else None,
-            'backup_hashes': value.get('previous_hashes'), 'receipt_hash': value['receipt_hash'], 'app_integration_verified': False, 'recovered': 'committed'}
+            'backup_hashes': previous_hashes, 'receipt_hash': expected, 'app_integration_verified': False, 'recovered': 'committed'}
 
 
 def _existing_install(destination):
     if not destination.exists() or not any(destination.iterdir()):
         return
-    if (destination / 'receipt.json').is_file():
+    if input_entry_exists(destination / 'receipt.json'):
         verify_package(destination)
         return
     # Legacy Codex package: only the exact manifest and its sprite are replaceable.
-    value = read_input_json(destination / 'pet.json', 'installed pet.json') if (destination / 'pet.json').is_file() else {}
+    manifest_path = destination / 'pet.json'
+    value = read_input_object(manifest_path, 'installed pet.json') if input_entry_exists(manifest_path) else {}
     sprite = value.get('spritesheetPath')
     if sprite not in ('spritesheet.webp', 'spritesheet.png') or set(p.name for p in destination.iterdir()) != {'pet.json', sprite}:
         raise ValueError('destination contains unrecognized/unrelated files; choose an isolated package directory')
@@ -1233,9 +1260,11 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
     require_review(root, data)
     package_path = Path(package_path).resolve()
     record = data['gates'].get('packaged')
-    if not record or Path(record['path']) != package_path or digest(package_path / 'receipt.json') != record['receipt_hash']:
+    if not record or Path(record['path']) != package_path:
         raise ValueError('package not bound to this reviewed run')
-    receipt = verify_package(package_path)
+    payload = _package_receipt_bytes(package_path)
+    receipt = verify_package(package_path, payload=payload, expected_hash=record['receipt_hash'],
+                             mismatch='package not bound to this reviewed run')
     if receipt['artifacts'] != artifact_hashes(root):
         raise ValueError('stale package')
     if receipt['fixture'] and not allow_fixture:
@@ -1263,11 +1292,15 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
     journal = destination.parent / ('.' + destination.name + '.install.json')
     promoted = False
     try:
-        shutil.copytree(package_path, stage, dirs_exist_ok=True)
-        verify_package(stage)
+        def skip_receipt(directory, _names):
+            return {'receipt.json'} if Path(directory) == package_path else set()
+
+        shutil.copytree(package_path, stage, dirs_exist_ok=True, ignore=skip_receipt)
+        (stage / 'receipt.json').write_bytes(payload)
+        verify_package(stage, payload=payload)
         data['pending_install'] = {'destination': str(destination)}
         save(root, data)
-        atomic(journal, {'backup': str(backup), 'stage': str(stage), 'receipt_hash': digest(stage / 'receipt.json'),
+        atomic(journal, {'backup': str(backup), 'stage': str(stage), 'receipt_hash': record['receipt_hash'],
                          'previous_hashes': tree_hashes(destination) if destination.exists() else None})
         if destination.exists():
             os.replace(destination, backup)
@@ -1277,7 +1310,7 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
         promoted = True
         if fail_after_promote:
             raise OSError('injected installation failure after promotion')
-        verify_package(destination)
+        verify_package(destination, expected_hash=record['receipt_hash'])
         journal.unlink()
     except BaseException:
         if promoted and destination.exists():
@@ -1295,7 +1328,7 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
             shutil.rmtree(stage)
     data['gates']['installed'] = {'destination': str(destination), 'backup': str(backup) if backup.exists() else None,
                                   'backup_hashes': tree_hashes(backup) if backup.exists() else None,
-                                  'receipt_hash': digest(destination / 'receipt.json'), 'app_integration_verified': False}
+                                  'receipt_hash': record['receipt_hash'], 'app_integration_verified': False}
     data.pop('pending_install', None)
     event(data, 'installed', **data['gates']['installed'])
     save(root, data)
@@ -1315,7 +1348,7 @@ def rollback(root, data):
             raise ValueError('previous package is unavailable')
         if record.get('backup_hashes') is None or tree_hashes(backup) != record['backup_hashes']:
             raise ValueError('previous backup is unbound or changed; refusing to restore it')
-        if digest(destination / 'receipt.json') != record['receipt_hash']:
+        if hashlib.sha256(_package_receipt_bytes(destination)).hexdigest() != record['receipt_hash']:
             raise ValueError('installation changed since this run; refusing to displace it')
         _existing_install(backup)
         displaced = destination.with_name(destination.name + '.rolled-back-' + uuid.uuid4().hex)
@@ -1406,7 +1439,8 @@ def status(root, data):
     if reviewed and data.get('gates', {}).get('packaged'):
         p = data['gates']['packaged']
         try:
-            packaged = digest(Path(p['path']) / 'receipt.json') == p['receipt_hash'] and verify_package(Path(p['path']))['artifacts'] == artifact_hashes(root)
+            receipt = verify_package(p['path'], expected_hash=p['receipt_hash'])
+            packaged = receipt['artifacts'] == artifact_hashes(root)
         except (ValueError, OSError, KeyError, TypeError):
             pass
     state = 'packaged' if packaged else 'reviewed' if reviewed else 'validated' if valid else 'generated' if all(j['status'] == 'generated' for j in data['jobs']) else 'running' if any(j['status'] == 'running' for j in data['jobs']) else 'failed' if any(j['status'] == 'failed' for j in data['jobs']) else 'pending'
@@ -1417,7 +1451,7 @@ def status(root, data):
     if packaged and installation:
         try:
             target = Path(installation['destination'])
-            installed = digest(target / 'receipt.json') == installation['receipt_hash'] and bool(verify_package(target))
+            installed = bool(verify_package(target, expected_hash=installation['receipt_hash']))
         except (OSError, ValueError, KeyError, TypeError):
             pass
     result = {'run_id': data['run_id'], 'fixture': data['fixture_mode'], 'status': state, 'jobs': data['jobs'],
@@ -1489,7 +1523,7 @@ def annotate(root, data, name, path):
         raise ValueError('annotations require a current state source')
     from extraction_annotations import annotated_source
     from extract_strip_frames import mask_background, load_extraction_config
-    value = read_input_json(path, 'extraction annotation')
+    value = read_input_object(path, 'extraction annotation')
     config = load_extraction_config(root)
     with Image.open(root / job['output_path']) as image:
         masked, _ = mask_background(image, tuple(config['chroma_key']), config['key_threshold'], config['background'], config['holes'], config['edge_cleanup'])
