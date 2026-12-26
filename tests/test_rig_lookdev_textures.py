@@ -315,16 +315,29 @@ class TextureTests(unittest.TestCase):
         np.testing.assert_allclose(actual.pixels[0,0],[0,0,1,1]);np.testing.assert_allclose(actual.pixels[1,0],[1,0,0,1])
         self.assertEqual(atlas['uv_scale'],[1,.5])
 
-    def assert_refused(self,root,destination,code,message,*,during=contextlib.nullcontext(),staged=False,added=None):
+    def assert_refused(self,root,destination,code,message,*,during=contextlib.nullcontext(),staged=False,added=None,
+                       handling_caller_error=False):
         """A typed refusal shows no local path, also when chained, and leaves the disk as it was."""
         def tree():return {path.relative_to(root).as_posix():path.read_bytes() if path.is_file() else None for path in root.rglob('*')}
         data=png(np.zeros((2,2,3),np.uint8));expected={**tree(),**(added or {})}
-        with mock.patch.object(t.os,'mkdir',wraps=t.os.mkdir) as staging,during,self.assertRaises(RigError) as caught:
-            t.publish_texture(data,destination,role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
-        self.assertEqual((caught.exception.report['code'],str(caught.exception)),(code,message))
-        self.assertIsNone(caught.exception.__cause__);self.assertIsNone(caught.exception.__context__)
-        self.assertNotIn(root.name,''.join(traceback.format_exception(caught.exception))+repr(caught.exception.report))
-        self.assertEqual(staging.called,staged)
+
+        def publish():
+            with mock.patch.object(t.os,'mkdir',wraps=t.os.mkdir) as staging,during,self.assertRaises(RigError) as caught:
+                t.publish_texture(data,destination,role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
+            return caught.exception, staging.called
+
+        if handling_caller_error:
+            try:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(destination))
+            except FileNotFoundError:
+                error, made_stage = publish()
+        else:
+            error, made_stage = publish()
+            self.assertIsNone(error.__context__)
+        self.assertEqual((error.report['code'], str(error)), (code, message))
+        self.assertIsNone(error.__cause__)
+        self.assertNotIn(root.name, ''.join(traceback.format_exception(error)) + repr(error.report))
+        self.assertEqual(made_stage, staged)
         self.assertEqual(tree(),expected)
 
     def test_unusable_destination_names_are_refused_before_staging(self):
@@ -389,16 +402,79 @@ class TextureTests(unittest.TestCase):
                                     'Destination name or path is too long for this file system.',
                                     during=mock.patch.object(t.os, 'lstat', refuse_leaf))
 
+    @unittest.skipUnless(sys.platform.startswith('linux') or sys.platform == 'darwin', 'Native publication required.')
+    def test_deferred_length_error_survives_parent_open_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            parent = root / 'checked-parent'
+            parent.mkdir()
+            destination = parent / ('x' * 256)
+            lstat, open_directory = os.lstat, os.open
+
+            def refuse_leaf(path, **options):
+                if path == destination:
+                    raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), str(path))
+                return lstat(path, **options)
+
+            for denied in (parent.anchor, parent.name):
+                opened = []
+
+                def refuse_open(path, *args, **options):
+                    if path == denied:
+                        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(parent))
+                    fd = open_directory(path, *args, **options)
+                    opened.append(fd)
+                    return fd
+
+                with self.subTest(denied=denied), mock.patch.object(t.os, 'lstat', refuse_leaf), \
+                     mock.patch.object(t.os, 'open', side_effect=refuse_open) as open_attempt:
+                    self.assert_refused(root, destination, 'TEXTURE_PATH',
+                                        'Destination name or path is too long for this file system.')
+                    self.assertEqual(open_attempt.call_args.args[0], denied)
+                    for fd in set(opened):
+                        with self.assertRaises(OSError) as caught:
+                            os.fstat(fd)
+                        self.assertEqual(caught.exception.errno, errno.EBADF)
+
+    def test_destination_checks_hide_active_caller_exception(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / 'occupied').mkdir()
+            lstat = os.lstat
+
+            def refuse_leaf(path, **options):
+                if path == root / 'blocked':
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                return lstat(path, **options)
+
+            cases = (
+                ('null\0byte', 'TEXTURE_PATH', 'Destination name must not contain a null byte.'),
+                ('\udcffx', 'TEXTURE_PATH', 'Destination names must be encodable as file names.'),
+                ('missing/out', 'TEXTURE_PATH', 'Destination parents must be existing real directories.'),
+                ('blocked', 'TEXTURE_PATH', f"Destination can't be checked: {os.strerror(errno.EACCES)}."),
+                ('occupied', 'TEXTURE_EXISTS', 'Destination already exists.'),
+            )
+            with mock.patch.object(t.os, 'lstat', refuse_leaf):
+                for name, code, message in cases:
+                    with self.subTest(name=ascii(name)):
+                        self.assert_refused(root, root / name, code, message, handling_caller_error=True)
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Requires Linux PATH_MAX behavior.')
     def test_publish_leaf_beyond_path_max(self):
         data=png(np.zeros((2,2,3),np.uint8))
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary).resolve();parent=root
-            while len(os.fsencode(parent)) < 4000:
-                remaining=4000-len(os.fsencode(parent))-1
+            # Align the 240-byte components so the parent reaches 3999 bytes.
+            # With one byte left, there is room for the slash alone.
+            padding = (3999 - len(os.fsencode(parent))) % 241
+            if padding:
+                parent = parent / ('p' * (241 if padding == 1 else padding - 1))
+                parent.mkdir()
+            while (remaining := 4000 - len(os.fsencode(parent)) - 1) > 0:
                 part='p'*min(240,remaining)
                 parent=parent/part
                 parent.mkdir()
+            self.assertEqual(len(os.fsencode(parent)), 3999)
             leaf='x'*100
             self.assertGreater(len(os.fsencode(parent/leaf)),4096)
             t.publish_texture(data,parent/leaf,role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
@@ -576,7 +652,9 @@ class TextureTests(unittest.TestCase):
                     patches.enter_context(mock.patch.object(t.os,'fsync',take_name))
                     # None keeps the system's own error for a taken name.
                     if number is not None:patches.enter_context(mock.patch.object(t.ctypes,'get_errno',return_value=number))
-                    if publishes:self.assert_refused(root,root/'out',code,message,staged=True,added={'out':None,'out/keep':b'keep'})
+                    if publishes:
+                        self.assert_refused(root,root/'out',code,message,staged=True,added={'out':None,'out/keep':b'keep'},
+                                            handling_caller_error=number == errno.EACCES)
                     else:
                         self.assert_refused(root,root/'out','TEXTURE_PLATFORM','Safe texture-package publication currently requires '
                                             'Linux/macOS; use the asset-library owner on other systems.')

@@ -734,29 +734,34 @@ def _destination_failure(number, code, action):
 
 
 def _entry_mode(path, *, dir_fd=None, defer_long=False):
-    """Mode of a path itself, not of a link's target; None when nothing is there."""
+    """Look up an entry without following links. Leave length errors for an opted-in retry."""
     try:return os.lstat(path, dir_fd=dir_fd).st_mode
     except (FileNotFoundError,NotADirectoryError,ValueError):return None
-    except OSError as error:number=error.errno
-    if defer_long and number == errno.ENAMETOOLONG:return None
-    # Raised outside the handler, so the chained error can't show the path either.
-    raise _destination_failure(number,"TEXTURE_PATH","Destination can't be checked")
+    except OSError as error:
+        number = error.errno
+        if defer_long and number == errno.ENAMETOOLONG:
+            raise
+    raise _destination_failure(number, "TEXTURE_PATH", "Destination can't be checked") from None
 
 
 def _check_destination(destination):
-    """Refuse a destination that can't be created, or that exists, before anything is staged."""
-    if os.name == 'nt':
-        require(all(len(part)<=255 for part in destination.parts),
-                "TEXTURE_PATH","Destination names must be at most 255 characters long.")
-    encodable=True
+    """Validate path components and check that the ancestors are real directories."""
+    if os.name == 'nt' and any(len(part) > 255 for part in destination.parts):
+        raise RigError("TEXTURE_PATH", "Destination names must be at most 255 characters long.") from None
+    encodable = True
     try:
         # Windows' own encoding lets lone surrogates through; UTF-8 gives every platform one answer.
-        for part in destination.parts:os.fsencode(part);part.encode("utf-8")
-    except UnicodeEncodeError:encodable=False
-    require(encodable,"TEXTURE_PATH","Destination names must be encodable as file names.")
+        for part in destination.parts:
+            os.fsencode(part)
+            part.encode("utf-8")
+    except UnicodeEncodeError:
+        encodable = False
+    if not encodable:
+        raise RigError("TEXTURE_PATH", "Destination names must be encodable as file names.") from None
     for part in destination.parents:
-        mode=_entry_mode(part)
-        require(mode is not None and stat.S_ISDIR(mode),"TEXTURE_PATH","Destination parents must be existing real directories.")
+        mode = _entry_mode(part)
+        if mode is None or not stat.S_ISDIR(mode):
+            raise RigError("TEXTURE_PATH", "Destination parents must be existing real directories.") from None
 
 
 def publish_texture(source, destination, *, role, encoding, attribution, license_id, operations=(), limits=Limits()):
@@ -773,33 +778,53 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
     texture=decode_texture(source,role=role,encoding=encoding,limits=limits)
     destination=Path(destination).absolute();parent=destination.parent
     # Exclusive rename takes a C string: a null byte would publish a shortened name.
-    require("\0" not in destination.name,"TEXTURE_PATH","Destination name must not contain a null byte.")
+    if "\0" in destination.name:
+        raise RigError("TEXTURE_PATH", "Destination name must not contain a null byte.") from None
     # Reject every parent symlink before creating files. Publication callers own
     # this parent; the returned receipt makes later byte verification explicit.
     _check_destination(destination)
-    require(bool(destination.name), "TEXTURE_EXISTS", "Destination already exists.")
+    if not destination.name:
+        raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
     supported = os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin')
     # A searchable directory need not be readable. Classify the leaf before
     # opening its parent. Defer full-path length failures only if publication
     # can retry the lookup relative to the parent descriptor.
-    require(_entry_mode(destination, defer_long=supported) is None,
-            "TEXTURE_EXISTS", "Destination already exists.")
+    length_error = None
+    try:
+        mode = _entry_mode(destination, defer_long=supported)
+    except OSError as error:
+        length_error = _destination_failure(error.errno, "TEXTURE_PATH", "Destination can't be checked")
+    else:
+        if mode is not None:
+            raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
     receipt={"schema_version":1,"generator_version":VERSION,"source":{"sha256":texture.source_sha256,"bytes":len(source),
              "file":"source.bin","format":texture.format,"width":texture.width,"height":texture.height,"role":role,"encoding":encoding},
              "attribution":attribution,"license":license_id,"operations":list(operations),"review_status":"unreviewed"}
-    require(supported,
-            'TEXTURE_PLATFORM', 'Safe texture-package publication currently requires Linux/macOS; use the asset-library owner on other systems.')
-    fd = os.open(parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    if not supported:
+        raise RigError('TEXTURE_PLATFORM', 'Safe texture-package publication currently requires Linux/macOS; '
+                       'use the asset-library owner on other systems.') from None
     stage_name = '.texture-stage-' + secrets.token_hex(16)
+    fd = None
     stage_fd = None
     created = False
     primary = None
     try:
-        for part in parent.parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd);fd = child
-        require(_entry_mode(destination.name, dir_fd=fd) is None,
-                "TEXTURE_EXISTS", "Destination already exists.")
+        try:
+            fd = os.open(parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            for part in parent.parts[1:]:
+                previous_fd = fd
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=previous_fd)
+                os.close(previous_fd)
+        except OSError:
+            if length_error is None:
+                raise
+        else:
+            length_error = None
+        if length_error is not None:
+            # Opening the parent failed before the deferred lookup could run.
+            raise length_error from None
+        if _entry_mode(destination.name, dir_fd=fd) is not None:
+            raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
         os.mkdir(stage_name, mode=0o700, dir_fd=fd);created = True
         stage_fd = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
         for name, data in (('source.bin', source), ('receipt.json', canonical_bytes(receipt))):
@@ -819,9 +844,10 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
             operation.restype = ctypes.c_int
             status = operation(fd, os.fsencode(stage_name), fd, os.fsencode(destination.name), 4)
         else:
-            raise RigError('TEXTURE_PLATFORM', 'Atomic relative no-replace publication is unavailable.')
+            raise RigError('TEXTURE_PLATFORM', 'Atomic relative no-replace publication is unavailable.') from None
         if status:
-            raise _destination_failure(ctypes.get_errno(), 'TEXTURE_PUBLISH', 'Texture package could not be published')
+            raise _destination_failure(ctypes.get_errno(), 'TEXTURE_PUBLISH',
+                                       'Texture package could not be published') from None
         created = False
         os.fsync(fd)
     except BaseException as error:
@@ -840,8 +866,9 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
         if created:
             try:os.rmdir(stage_name,dir_fd=fd)
             except OSError:cleanup_failed = True
-        try:os.close(fd)
-        except OSError:cleanup_failed = True
+        if fd is not None:
+            try:os.close(fd)
+            except OSError:cleanup_failed = True
         if cleanup_failed:
             if isinstance(primary, RigError):
                 message = str(primary) + ' Staging cleanup was incomplete.'
