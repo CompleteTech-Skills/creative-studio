@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlsplit
 import numpy as np
 
 from rig_contracts import DEFAULT_LIMITS, validate_contract
-from rig_errors import RigError, atomic_bytes, decode_json, require, safe_path, normalize_root
+from rig_errors import MAX_JSON_BYTES, RigError, atomic_bytes, decode_json, require, safe_path, normalize_root
 from rig_math import compose, qmatrix, quaternion, vector
 
 DTYPES = {5120: np.dtype('i1'), 5121: np.dtype('u1'), 5122: np.dtype('<i2'),
@@ -397,7 +397,28 @@ class GltfBuilder:
         if destination.suffix.lower() == '.gltf':
             # One embedded, local buffer keeps the two-file promotion problem out
             # of the atomic core while remaining ordinary standards-compliant glTF.
-            self.json['buffers'][0]['uri'] = 'data:application/octet-stream;base64,'+base64.b64encode(self.binary).decode('ascii')
+            prefix = 'data:application/octet-stream;base64,'
+            self.json['buffers'][0]['uri'] = prefix
+            # json.dumps escapes to ASCII, so characters are bytes and base64 passes
+            # through unchanged. The size is exact before the data is encoded.
+            size = len(json.dumps(self.json, separators=(',', ':'), allow_nan=False))+4*((len(self.binary)+2)//3)+1
+            if size > MAX_JSON_BYTES:
+                # The GLB has a URI-free, padded JSON chunk and a padded BIN
+                # chunk, each with an eight-byte header, plus the file header.
+                del self.json['buffers'][0]['uri']
+                json_size = len(json.dumps(self.json, separators=(',', ':'), allow_nan=False))
+                json_size += -json_size % 4
+                binary_size = len(self.binary) + (-len(self.binary) % 4)
+                glb_size = 12 + 8 + json_size + 8 + binary_size
+                if json_size <= MAX_JSON_BYTES and glb_size <= DEFAULT_LIMITS['source_bytes']:
+                    correction = 'Export to .glb, which stores images and geometry outside the JSON.'
+                else:
+                    correction = 'Reduce image sizes or split the model into smaller models.'
+                raise RigError('RIG_LIMIT_JSON',
+                               f'The .gltf file would be {size} bytes; import accepts at most {MAX_JSON_BYTES}. '
+                               + correction, asset=destination.name, expected=MAX_JSON_BYTES, observed=size,
+                               correction=correction)
+            self.json['buffers'][0]['uri'] = prefix+base64.b64encode(self.binary).decode('ascii')
             atomic_bytes(destination, (json.dumps(self.json, separators=(',', ':'), allow_nan=False)+'\n').encode())
         else:
             require(destination.suffix.lower() == '.glb', 'RIG_EXPORT_FORMAT', 'Expected .glb or .gltf destination.')

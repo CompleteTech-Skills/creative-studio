@@ -74,6 +74,13 @@ Identical bytes share a blob while distinct manifests retain their own provenanc
 The registry is the library authority, not a competing native rig or production
 version authority. There is no separate search index in this slice.
 
+The asset search command proposed in #1216 is not available on this baseline.
+The `SearchIndex` module (#501) and the managed asset operations and index-job
+interface on which that command depends are absent. The existing SQLite storage
+index is not the search index described by that proposal. Once those owners are
+integrated, their maintainers can implement and test the read-only command against
+the actual search and job contracts.
+
 - `read_source_bytes(path, limit=64_MiB)` exposes the bounded no-follow source
   reader for integrations; limits must be positive finite integers no larger than 64 MiB. Mathematically
   whole JSON numbers such as `43.0` are accepted; booleans are rejected.
