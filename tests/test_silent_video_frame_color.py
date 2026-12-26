@@ -4,14 +4,17 @@ No media tool runs here, so the result is the same for every FFmpeg version.
 """
 import hashlib
 import io
+from itertools import product
 from pathlib import Path
 import struct
 import sys
 import tempfile
+import tracemalloc
 import unittest
+from unittest.mock import patch
 import zlib
 
-from PIL import Image, ImageCms
+from PIL import Image, ImageChops, ImageCms
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import silent_video as video
@@ -58,8 +61,11 @@ def icc_profile(red, green, blue, curve):
     def fixed(*values):
         return struct.pack('>%di' % len(values), *(round(value * 65536) for value in values))
 
-    kind = 0 if len(curve) == 1 else 3
-    tone = b'para\0\0\0\0' + struct.pack('>HH', kind, 0) + fixed(*curve)
+    if isinstance(curve, bytes):
+        tone = curve
+    else:
+        kind = 0 if len(curve) == 1 else 3
+        tone = b'para\0\0\0\0' + struct.pack('>HH', kind, 0) + fixed(*curve)
     tags = {b'rXYZ': b'XYZ \0\0\0\0' + fixed(*red), b'gXYZ': b'XYZ \0\0\0\0' + fixed(*green),
             b'bXYZ': b'XYZ \0\0\0\0' + fixed(*blue), b'rTRC': tone, b'gTRC': tone, b'bTRC': tone,
             b'wtpt': b'XYZ \0\0\0\0' + fixed(.9505, 1, 1.0891)}
@@ -134,6 +140,9 @@ class FrameColor(unittest.TestCase):
         accepted = {
             'nothing': (), 'sRGB': (SRGB,), 'other intent': ((b'sRGB', b'\3'),), 'gAMA': (GAMMA,), 'cHRM': (PRIMARIES,),
             'all three': (SRGB, GAMMA, PRIMARIES), 'cICP': ((b'cICP', bytes((1, 13, 0, 1))),),
+            'cICP unspecified primaries': ((b'cICP', bytes((2, 13, 0, 1))),),
+            'cICP unspecified transfer': ((b'cICP', bytes((1, 2, 0, 1))),),
+            'cICP both unspecified': ((b'cICP', bytes((2, 2, 0, 1))),),
             'ImageReady gAMA': ((b'gAMA', numbers(45000)),),
             'gAMA lower bound': ((b'gAMA', numbers(44455)),),
             'gAMA upper bound': ((b'gAMA', numbers(46455)),),
@@ -166,10 +175,42 @@ class FrameColor(unittest.TestCase):
         request = video.make_request(video.build_source(self.root, names, FPS))
         self.assertEqual(self.private_copies(request, self.root), [split])
 
+    def test_empty_idat_chunks_do_not_accumulate_in_memory(self):
+        original = self.plain[0]
+        names = self.write([original])
+        source = video.build_source(self.root, names, FPS)
+        split = original[:33] + chunk(b'IDAT', b'') * 65536 + original[33:]
+        frame = tagged(split, SRGB)
+        self.write([frame])
+        source['frames'][0].update(sha256=hashlib.sha256(frame).hexdigest(), bytes=len(frame))
+        request = video.make_request(source)
+        directory = self.root / 'private'
+        directory.mkdir()
+        # Bound the reader's initial allocation so the measurement includes the
+        # input bytes and catches extra allocations proportional to chunk count.
+        with patch.object(video, 'MAX_FRAME_BYTES', len(frame)):
+            for label, read in (
+                    ('admission', lambda: video.build_source(self.root, names, FPS)),
+                    ('verification', lambda: video._snapshot(request, self.root, None)),
+                    ('staging', lambda: video._snapshot(request, self.root, directory))):
+                with self.subTest(path=label):
+                    tracemalloc.start()
+                    try:
+                        read()
+                        _, peak = tracemalloc.get_traced_memory()
+                    finally:
+                        tracemalloc.stop()
+                    self.assertLess(peak, 2 * 1024**2, f'Observed {peak} bytes')
+        self.assertEqual((directory / '000000.png').read_bytes(), split)
+
     def test_frames_that_say_another_color_are_refused_when_they_are_read(self):
         refused = {
             'Display P3 cICP': (b'cICP', bytes((12, 13, 0, 1))), 'PQ cICP': (b'cICP', bytes((9, 16, 0, 1))),
             'BT.709 transfer cICP': (b'cICP', bytes((1, 1, 0, 1))), 'limited range cICP': (b'cICP', bytes((1, 13, 0, 0))),
+            'non-RGB matrix cICP': (b'cICP', bytes((2, 2, 1, 1))),
+            'unspecified primaries with PQ cICP': (b'cICP', bytes((2, 16, 0, 1))),
+            'Display P3 with unspecified transfer cICP': (b'cICP', bytes((12, 2, 0, 1))),
+            'unspecified color with limited range cICP': (b'cICP', bytes((2, 2, 0, 0))),
             'unknown sRGB intent': (b'sRGB', b'\4'), 'long sRGB': (b'sRGB', bytes(2)),
             'short cICP': (b'cICP', bytes((1, 13, 0))),
             'linear gAMA': (b'gAMA', numbers(100000)), 'Mac gAMA': (b'gAMA', numbers(55556)),
@@ -200,11 +241,56 @@ class FrameColor(unittest.TestCase):
                                 ValueError, r'not sRGB at index 2 \(PNG %s chunk\)' % color[0].decode()):
                             video.build_source(self.root, self.write(frames), FPS)
 
+    def test_icc_curve_between_grid_colors_is_checked_on_frame_pixels(self):
+        def srgb_sample(code):
+            value = code / 255
+            linear = value / 12.92 if value <= .04045 else ((value + .055) / 1.055)**2.4
+            return round(linear * 65535)
+
+        samples = [srgb_sample(121 if 122 <= code <= 127 else code) for code in range(256)]
+        curve = b'curv\0\0\0\0' + numbers(len(samples)) + struct.pack('>256H', *samples)
+        profile = icc_profile(*SRGB_COLORANTS, curve)
+        transform = ImageCms.buildTransform(ImageCms.ImageCmsProfile(io.BytesIO(profile)),
+                                            ImageCms.createProfile('sRGB'), 'RGB', 'RGB',
+                                            renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC)
+        probes = Image.new('RGB', (18**2, 18))
+        probes.putdata(list(product(range(0, 256, 15), repeat=3)))
+        converted = ImageCms.applyTransform(probes, transform)
+        self.assertLessEqual(max(high for _, high in ImageChops.difference(probes, converted).getextrema()), 2)
+        pixel = Image.new('RGB', (1, 1), (127, 127, 127))
+        self.assertLessEqual(max(ImageCms.applyTransform(pixel, transform).getpixel((0, 0))), 124)
+
+        image = Image.new('RGBA', (16, 130), (120, 120, 120, 255))
+        original = plain(image)
+        image.putpixel((15, 129), (127, 127, 127, 255))
+        changed = plain(image)
+        for after_pixels in (False, True):
+            with self.subTest(after_pixels=after_pixels):
+                names = self.write([tagged(original, iccp(profile), after_pixels=after_pixels)])
+                source = video.build_source(self.root, names, FPS)
+                frame = tagged(changed, iccp(profile), after_pixels=after_pixels)
+                self.write([frame])
+                source['frames'][0].update(sha256=hashlib.sha256(frame).hexdigest(), bytes=len(frame))
+                request = video.make_request(source)
+                message = r'not sRGB at index 0 \(PNG iCCP chunk\)'
+                with self.assertRaisesRegex(ValueError, message):
+                    video.build_source(self.root, names, FPS)
+                with self.assertRaisesRegex(ValueError, message):
+                    video._snapshot(request, self.root, None)
+                directory = self.root / 'private'
+                directory.mkdir(exist_ok=True)
+                with self.assertRaisesRegex(ValueError, message):
+                    video._snapshot(request, self.root, directory)
+                self.assertEqual(list(directory.iterdir()), [])
+
     def test_a_profile_is_unpacked_with_care(self):
         profile = icc_profile(*SRGB_COLORANTS, SRGB_CURVE)
-        self.assertTrue(video._chunk_is_srgb(*iccp(profile)))
-        self.assertFalse(video._chunk_is_srgb(*iccp(profile + bytes(video.MAX_ICC_BYTES))))
-        self.assertFalse(video._chunk_is_srgb(b'iCCP', b'name\0\1' + zlib.compress(profile)))
+        names = self.write([tagged(self.plain[0], iccp(profile))])
+        video.build_source(self.root, names, FPS)
+        for color in (iccp(profile + bytes(video.MAX_ICC_BYTES)),
+                      (b'iCCP', b'name\0\1' + zlib.compress(profile))):
+            with self.assertRaisesRegex(ValueError, r'not sRGB at index 0 \(PNG iCCP chunk\)'):
+                video.build_source(self.root, self.write([tagged(self.plain[0], color)]), FPS)
 
     def test_oversized_icc_names_the_frame_and_chunk_when_read(self):
         profile = icc_profile(*SRGB_COLORANTS, SRGB_CURVE)

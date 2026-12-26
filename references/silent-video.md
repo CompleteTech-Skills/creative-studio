@@ -70,12 +70,14 @@ and the PNG chunk. Convert such a frame to sRGB first. What counts as sRGB:
 | PNG chunk | Accepted value |
 | --- | --- |
 | `sRGB` | any of the four rendering intents |
-| `cICP` | 1, 13, 0, 1: BT.709 primaries, sRGB transfer, RGB, full range |
+| `cICP` | Primaries 1 (BT.709) or 2 (unspecified), transfer 13 (sRGB) or 2 (unspecified), matrix 0 (RGB), range 1 (full) |
 | `gAMA` | 44455 through 46455, inclusive, including values rounded to 0.45 |
 | `cHRM` | 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000, each give or take 100 |
-| `iCCP` | a profile up to 1 MiB after decompression that moves no test color by more than 2 of 255 on the way to sRGB |
+| `iCCP` | a profile up to 1 MiB after decompression that changes each RGB channel by at most 2 of 255 when converted to sRGB, across the reference grid and every pixel in the frame |
 | `mDCV`, `mDCv`, `cLLI`, `cLLi` | none, they describe HDR pictures |
 
+The ICC reference grid uses all RGB combinations of multiples of 15 from 0
+through 255. The frame comparison uses the decoded pixels in bounded batches.
 Every one of these chunks in a file must pass, wherever it stands, because
 programs differ in which one they follow. `production.py render` writes `sRGB`.
 The production adapter validates the render before silent frame admission.

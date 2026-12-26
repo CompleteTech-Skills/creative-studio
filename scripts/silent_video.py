@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -199,8 +200,8 @@ MAX_ICC_BYTES = 1024**2
 
 
 @lru_cache(maxsize=8)
-def _icc_is_srgb(profile):
-    """Compare what the profile does to colors; its name proves nothing."""
+def _srgb_transform(profile):
+    """Keep transforms that preserve the reference grid for reuse across frames."""
     levels = range(0, 256, 15)
     colors = Image.new('RGB', (len(levels)**2, len(levels)))
     colors.putdata([(r, g, b) for r in levels for g in levels for b in levels])
@@ -208,51 +209,108 @@ def _icc_is_srgb(profile):
         transform = ImageCms.buildTransform(
             ImageCms.ImageCmsProfile(io.BytesIO(profile)), ImageCms.createProfile('sRGB'),
             'RGB', 'RGB', renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC)
-        converted = ImageCms.applyTransform(colors, transform)
+        return transform if _colors_match(colors, transform) else None
     except (ImageCms.PyCMSError, ImportError, OSError, TypeError, ValueError):
+        return None
+
+
+def _colors_match(colors, transform):
+    with ImageCms.applyTransform(colors, transform) as converted:
+        with ImageChops.difference(colors, converted) as difference:
+            return all(high <= 2 for _, high in difference.getextrema())
+
+
+def _icc_chunk_is_srgb(data, start, end, image):
+    end = min(end, len(data))
+    separator = data.find(b'\0', start, end)
+    if separator < 0 or separator + 1 >= end or data[separator + 1] != 0:
         return False
-    return max(high for _, high in ImageChops.difference(colors, converted).getextrema()) <= 2
+    inflate = zlib.decompressobj()
+    try:
+        profile = inflate.decompress(memoryview(data)[separator + 2:end], MAX_ICC_BYTES)
+    except zlib.error:
+        return False
+    transform = _srgb_transform(profile) if inflate.eof else None
+    if transform is None:
+        return False
+    if image is not None:
+        # Even a profile that preserves the grid can change colors between probes.
+        for top in range(0, image.height, 64):
+            with image.crop((0, top, image.width, min(top + 64, image.height))) as rows:
+                if not _colors_match(rows, transform):
+                    return False
+    return True
 
 
 def _chunk_is_srgb(kind, value):
     if kind == b'sRGB':
         return len(value) == 1 and value[0] <= 3
-    if kind == b'cICP':  # BT.709 primaries, sRGB transfer, RGB, full range
-        return value == bytes((1, 13, 0, 1))
-    if kind == b'iCCP':
-        packed = value.partition(b'\0')[2]
-        inflate = zlib.decompressobj()
-        try:
-            profile = inflate.decompress(packed[1:], MAX_ICC_BYTES)
-        except zlib.error:
-            return False
-        return packed[:1] == b'\0' and inflate.eof and _icc_is_srgb(profile)
+    if kind == b'cICP':
+        # Code 2 leaves primaries or transfer unspecified. The matrix and
+        # range still have to describe full-range RGB.
+        return (len(value) == 4 and value[0] in (1, 2) and value[1] in (13, 2)
+                and value[2:] == b'\0\1')
     expected, tolerance = SRGB_NUMBERS.get(kind, ((), 0))
     return bool(expected) and len(value) == 4*len(expected) and all(
         abs(int.from_bytes(value[4*i:4*i+4], 'big') - number) <= tolerance
         for i, number in enumerate(expected))
 
 
-def _encoder_png(data, index):
-    """Refuse a frame that says it isn't sRGB, and return only its picture.
+def _png_chunks(data):
+    offset = 8
+    while offset + 8 <= len(data):
+        length, kind = struct.unpack_from('>I4s', data, offset)
+        end = offset + 12 + length
+        yield kind, offset, end
+        if kind == b'IEND':
+            break
+        offset = end
 
-    FFmpeg versions differ in which optional chunks they read. Some copy the
-    color ones into the movie, which must stay untagged, and one turns the
-    picture by its EXIF orientation. So the encoder gets the header and the
-    compressed pixels, byte for byte, and nothing else. Check color before
-    Pillow can reject an oversized ICC profile without naming the chunk.
-    """
-    kept, offset, kind = [data[:8]], 8, b''
-    while kind != b'IEND' and offset + 8 <= len(data):
-        end = offset + 12 + int.from_bytes(data[offset:offset+4], 'big')
-        kind = data[offset+4:offset+8]
-        if kind in (b'IHDR', b'IDAT', b'IEND'):
-            kept.append(data[offset:end])
-        elif kind in COLOR_CHUNKS and not _chunk_is_srgb(kind, data[offset+8:end-4]):
+
+def _check_png_color(data, index, image=None):
+    has_icc = False
+    view = memoryview(data)
+    for kind, offset, end in _png_chunks(data):
+        if kind == b'iCCP':
+            has_icc = True
+            accepted = _icc_chunk_is_srgb(data, offset + 8, end - 4, image)
+        elif image is None and kind in COLOR_CHUNKS:
+            accepted = _chunk_is_srgb(kind, view[offset + 8:end - 4])
+        else:
+            continue
+        if not accepted:
             raise ValueError('source frame color is not sRGB at index '+str(index)+
                              ' (PNG '+kind.decode()+' chunk); convert it to sRGB first')
-        offset = end
-    return b''.join(kept)
+    return has_icc
+
+
+def _source_image(data, index, expected=None):
+    # Check metadata before Pillow can refuse an oversized ICC profile without
+    # naming the chunk. After decoding, check every ICC profile on the raster.
+    has_icc = _check_png_color(data, index)
+    image = _image(data, expected)
+    if has_icc:
+        try:
+            _check_png_color(data, index, image)
+        except ValueError:
+            image.close()
+            raise
+    return image
+
+
+def _encoder_png_parts(data):
+    """Yield contiguous runs of the PNG header, compressed pixels and end chunk."""
+    view = memoryview(data)
+    start, stop = 0, 8
+    for kind, _, end in _png_chunks(data):
+        if kind in (b'IHDR', b'IDAT', b'IEND'):
+            stop = end
+        else:
+            if start < stop:
+                yield view[start:stop]
+            start = end
+    if start < stop:
+        yield view[start:stop]
 
 
 def validate_source(source):
@@ -296,8 +354,7 @@ def build_source(root, frame_paths, fps, origin='synthetic'):
         total += len(data)
         if total > MAX_SOURCE_BYTES:
             raise ValueError('source inventory exceeds byte budget')
-        _encoder_png(data, index)
-        im = _image(data, size)
+        im = _source_image(data, index, size)
         size = im.size
         im.close()
         frames.append({'index': index, 'path': relative, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)})
@@ -595,14 +652,17 @@ def _snapshot(request, root, directory):
         data = _read_frame(root, frame['path'], index=frame['index'])
         if len(data) != frame['bytes'] or hashlib.sha256(data).hexdigest() != frame['sha256']:
             raise ValueError('source frame missing/stale at index '+str(frame['index']))
-        picture = _encoder_png(data, frame['index'])
-        im = _image(data, (source['width'], source['height']))
+        im = _source_image(data, frame['index'], (source['width'], source['height']))
         im.close()
         if directory is not None:
             name = '%06d.png' % frame['index']
-            (directory / name).write_bytes(picture)
-            written.append({'path': name, 'bytes': len(picture),
-                            'sha256': hashlib.sha256(picture).hexdigest()})
+            digest, size = hashlib.sha256(), 0
+            with (directory / name).open('wb') as stream:
+                for part in _encoder_png_parts(data):
+                    stream.write(part)
+                    digest.update(part)
+                    size += len(part)
+            written.append({'path': name, 'bytes': size, 'sha256': digest.hexdigest()})
     return written
 
 
