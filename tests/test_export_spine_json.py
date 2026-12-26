@@ -627,6 +627,10 @@ class AnimationTests(SpineCase):
 
 
 class RejectionTests(SpineCase):
+    def test_argument_errors_do_not_echo_private_values(self):
+        self.rejects('SPINE_OPTIONS', '--projet', self.home / 'secret')
+        self.rejects('SPINE_OPTIONS', '--require-approved=secret')
+
     def test_options_and_destination(self):
         self.rejects('SPINE_OPTIONS', '--project', self.project)
         self.rejects('SPINE_OPTIONS', '--clip', 'idle@1.0.0')

@@ -495,8 +495,14 @@ def export_spine(source, destination, project=None, character=None, clips=None, 
             'integration_verified': False}
 
 
+class _SpineParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's diagnostic can include private paths and unknown arguments.
+        raise _error('OPTIONS', 'Invalid command arguments. See --help for usage.')
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _SpineParser(description=__doc__)
     parser.add_argument('--source', required=True, help='Decomposition run, or its exported package directory or ZIP.')
     parser.add_argument('--destination', required=True, help='New directory for skeleton.json, images/ and loss_report.json.')
     parser.add_argument('--project', help='Production project whose clips become animations.')
@@ -504,8 +510,8 @@ def main(argv=None):
     parser.add_argument('--clip', action='append', help='Clip id@version to export; repeat for more (default: all).')
     parser.add_argument('--costume', help="Costume ID (default: the character's first).")
     parser.add_argument('--require-approved', action='store_true', help='Refuse a decomposition without current approval.')
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         result = export_spine(args.source, args.destination, args.project, args.character, args.clip, args.costume,
                               args.require_approved)
     except RigError as exc:
