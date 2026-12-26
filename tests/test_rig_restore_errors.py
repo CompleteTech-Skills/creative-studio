@@ -45,18 +45,22 @@ def inventory_archive(compression=zipfile.ZIP_STORED):
     return stream.getvalue()
 
 
-def rewrite_zip(payload,method):
+def rewrite_zip(payload, method, *, replacements=None):
+    replacements = {} if replacements is None else replacements
     output=io.BytesIO()
     with zipfile.ZipFile(io.BytesIO(payload)) as source,zipfile.ZipFile(output,'w',compression=method) as target:
-        for name in source.namelist():target.writestr(name,source.read(name))
+        for name in source.namelist():
+            data = replacements[name] if name in replacements else source.read(name)
+            target.writestr(name, data)
     return output.getvalue()
 
 
-def native_package(original,method,*,corrupt=None):
+def native_package(original, method, *, corrupt=None, metadata=None):
     with zipfile.ZipFile(io.BytesIO(original)) as source:
         payloads={name:source.read(name) for name in source.namelist()}
     manifest=json.loads(payloads['rig.json']);native=manifest['geometry']['data']['path']
-    payloads[native]=rewrite_zip(payloads[native],method)
+    replacements = None if metadata is None else {'metadata.json': metadata}
+    payloads[native] = rewrite_zip(payloads[native], method, replacements=replacements)
     if corrupt is not None:
         if corrupt=='array':
             with zipfile.ZipFile(io.BytesIO(payloads[native])) as source:
@@ -145,11 +149,11 @@ class RestoreErrorTests(unittest.TestCase):
         with zipfile.ZipFile(stream,'w',compression=zipfile.ZIP_DEFLATED) as archive:
             for name,data in payloads.items():archive.writestr(name,data)
         self.reject_native(stream.getvalue(),'invalid-native')
-    def reject_native(self, payload, name):
+    def reject_native(self, payload, name, code='RIG_BINARY'):
         archive=self.root/(name+'.zip');archive.write_bytes(payload)
         destination=self.root/(name+'-out')
         with self.assertRaises(RigError) as caught:restore_rig(archive,destination)
-        self.assertEqual(caught.exception.report['code'],'RIG_BINARY')
+        self.assertEqual(caught.exception.report['code'], code)
         self.assertEqual(archive.read_bytes(),payload)
         self.assertFalse(destination.exists())
         self.assertFalse(list(self.root.glob('.rig-restore-*')))
@@ -168,6 +172,23 @@ class RestoreErrorTests(unittest.TestCase):
             with self.subTest(member=member):
                 self.reject_native(native_package(self.original,zipfile.ZIP_DEFLATED,corrupt=member),
                                    'native-deflate-'+member)
+
+    def test_native_metadata_errors_keep_specific_codes(self):
+        with zipfile.ZipFile(io.BytesIO(self.original)) as package:
+            manifest = json.loads(package.read('rig.json'))
+            bundle = package.read(manifest['geometry']['data']['path'])
+        with zipfile.ZipFile(io.BytesIO(bundle)) as native:
+            metadata = json.loads(native.read('metadata.json'))
+        metadata['schema_version'] = 999
+
+        cases = (
+            ('malformed', b'{', 'RIG_JSON'),
+            ('version', json.dumps(metadata).encode('utf-8'), 'RIG_BINARY_VERSION'),
+        )
+        for name, contents, code in cases:
+            with self.subTest(metadata=name):
+                payload = native_package(self.original, zipfile.ZIP_STORED, metadata=contents)
+                self.reject_native(payload, f'native-metadata-{name}', code)
 
     def test_head_truncation_is_structured(self):
         self.reject(self.original[100:],'head-truncated')

@@ -251,11 +251,13 @@ Archive creation requires a new destination and holds the run writer lock. It st
 
 Archive inventory covers every included file, hash and size. Restoration rejects path escapes, aliases/collisions, links, encrypted/special files, excessive expansion and unexpected/missing members, verifies all bytes in a fresh temporary directory, loads the actual rig, then promotes the directory. A restored fixture is evaluated again by the demonstration gate. Repeated demo verification writes new archives beneath a fresh `packages/verification-*` directory and records those exact relative paths, preserving previously retained packages.
 
-Malformed outer ZIPs and corrupt streams report `RIG_ARCHIVE_FORMAT`; unavailable
+Malformed outer ZIPs and corrupt streams report `RIG_ARCHIVE_FORMAT`. Unavailable
 or unsupported outer codecs report `RIG_ARCHIVE_CODEC`. Stored, deflate, BZIP2
 and LZMA outer members remain supported when their Python codecs are available.
-Native bundles use the loader's stored/deflate policy and invalid native data
-reports `RIG_BINARY`. Filesystem and output errors remain distinct. Failed
+Native bundles use the loader's stored/deflate policy. Native ZIP format, read
+and decompression failures report `RIG_BINARY`. Metadata parsing and validation
+retain their specific diagnostics where applicable, such as `RIG_JSON` for
+malformed `metadata.json`. Filesystem and output errors remain distinct. Failed
 restores preserve the input and do not publish the destination.
 
 Restoration requires a new destination and rejects destination symlinks, including those with missing targets. If another writer creates that destination before publication, even as an empty directory or symlink, restoration fails, preserves the competing destination, and removes only its own temporary extraction directory.
