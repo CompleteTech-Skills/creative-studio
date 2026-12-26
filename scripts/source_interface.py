@@ -4,7 +4,7 @@ from PIL import Image
 from asset_contracts import check_image, sha, strict_keys, text, MAX_SOURCE_PIXELS
 
 
-def import_source(root, data, name, descriptor_path, note):
+def import_source(root, data, name, descriptor_path, note, *, origin_paths=None, rig_2d_bridge=None):
     import hatch
     hatch.reconcile(root, data)
     job = hatch.job_for(data, name)
@@ -55,6 +55,11 @@ def import_source(root, data, name, descriptor_path, note):
     receipt = {'schema_version': 1, 'kind': 'import', 'layout': layout, 'origin': spec['origin'],
                'fixture': data['fixture_mode'], 'descriptor_sha256': sha(descriptor_path), 'note': note,
                'files': [{'origin_path': str(p), 'sha256': sha(p)} for p in paths]}
+    if origin_paths is not None:
+        for record, origin in zip(receipt['files'], origin_paths, strict=True):
+            record['origin_path'] = str(origin)
+    if rig_2d_bridge is not None:
+        receipt['rig_2d_bridge'] = rig_2d_bridge
     hatch.invalidate(data, 'explicit artwork import ' + name)
     hatch.save(root, data)
     target = root / job['output_path']

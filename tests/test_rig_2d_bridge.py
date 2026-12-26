@@ -1,5 +1,6 @@
 """Real 3D triangle pixels enter the existing reviewed 2D import lifecycle."""
 import argparse
+from contextlib import contextmanager
 from copy import deepcopy
 import json
 import os
@@ -146,12 +147,12 @@ class Rig2DBridgeTests(unittest.TestCase):
         self.base();result=self.render('captured')
         import source_interface
         original=source_interface.import_source
-        def race(root,data,job,descriptor,note):
+        def race(root,data,job,descriptor,note,**kwargs):
             # The public originals change after capture; private verified bytes
             # are the source actually consumed by the legacy importer.
             for record in result['manifest']['frames']:
                 (Path(result['path'])/record['path']).write_bytes(b'changed concurrently')
-            return original(root,data,job,descriptor,note)
+            return original(root,data,job,descriptor,note,**kwargs)
         with patch.object(source_interface,'import_source',side_effect=race):
             bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='test')
         data=hatch.manifest(self.run);job=hatch.job_for(data,'jump')
@@ -169,3 +170,116 @@ class Rig2DBridgeTests(unittest.TestCase):
             value=deepcopy(original);mutation(value);path.write_text(json.dumps(value))
             with self.assertRaises(RigError):bridge.verify_bridge(self.rig.root,path.parent,expected_sha256=sha256(path))
         self.assertEqual((self.run/'imagegen-jobs.json').read_bytes(),before)
+
+    def test_first_generated_save_has_complete_receipt_and_history(self):
+        result=self.render('interrupted',job='base')
+        save=hatch.save
+        def interrupt(root,data):
+            save(root,data)
+            if hatch.job_for(data,'base')['status']=='generated':
+                raise OSError('interrupted after save')
+        with patch.object(hatch,'save',side_effect=interrupt), self.assertRaisesRegex(OSError,'interrupted'):
+            bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='test')
+        job=hatch.job_for(hatch.manifest(self.run),'base')
+        receipt=job['import_receipt']
+        self.assertEqual(job['history'][-1]['receipt'],receipt)
+        self.assertEqual(receipt['files'][0]['origin_path'],str(Path(result['path']).resolve()/'frame-0000.png'))
+        self.assertEqual(receipt['rig_2d_bridge']['manifest'],result['manifest'])
+
+    def test_matching_run_hash_cannot_override_verified_timing(self):
+        result=self.render('different-times')
+        self.run=self.home/'other'
+        definition=small_profile()
+        definition['states'][1]['durations']=[50,70,90]
+        self.prepare(self.run,definition)
+        self.profile=self.run/'profile.json'
+        self.base()
+        path=Path(result['path'])/'bridge.json'
+        result['manifest']['profile_sha256']=sha256(self.profile)
+        hatch.atomic(path,result['manifest'])
+        before=(self.run/'imagegen-jobs.json').read_bytes()
+        with self.assertRaisesRegex(RigError,'different exact profile'):
+            bridge.import_bridge(self.rig.root,path.parent,self.run,expected_sha256=sha256(path),note='test')
+        self.assertEqual((self.run/'imagegen-jobs.json').read_bytes(),before)
+
+    def test_missing_digest_never_disables_authentication(self):
+        result=self.render('unpinned',job='base')
+        path=Path(result['path'])/'bridge.json'
+        with self.assertRaises(RigError):
+            bridge.verify_bridge(self.rig.root,path.parent,expected_sha256=None)
+        for key in result['manifest']:
+            if key.endswith('_sha256'):
+                with self.subTest(key=key):
+                    hatch.atomic(path,{**result['manifest'],key:None})
+                    with self.assertRaises(RigError):
+                        bridge.verify_bridge(self.rig.root,path.parent,expected_sha256=sha256(path))
+
+    def test_verify_decodes_authenticated_frame_after_replacement(self):
+        result=self.render('image-race',job='base')
+        frame=Path(result['path'])/'frame-0000.png'
+        original=frame.read_bytes()
+        image_open=Image.open
+        def race(source,*args,**kwargs):
+            Image.new('RGBA',(96,96),'red').save(frame)
+            self.assertEqual(source.read(),original)
+            source.seek(0)
+            return image_open(source,*args,**kwargs)
+        with patch.object(Image,'open',side_effect=race) as opened:
+            bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+        opened.assert_called_once()
+        self.assertNotEqual(frame.read_bytes(),original)
+
+    def test_verify_checks_frame_budget_before_read(self):
+        result=self.render('byte-budget',job='base')
+        open_payload=bridge.open_payload
+        checked=[]
+        @contextmanager
+        def guard(root,name):
+            with open_payload(root,name) as (stream,info):
+                if name.endswith('.png'):
+                    checked.append(name)
+                    with patch.object(stream,'read',side_effect=AssertionError('oversized frame read')):
+                        yield stream,info
+                else:
+                    yield stream,info
+        with patch.object(bridge,'MAX_SOURCE_BYTES',1), patch.object(bridge,'open_payload',guard):
+            with self.assertRaisesRegex(RigError,'byte budget'):
+                bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+        self.assertEqual(checked,['frame-0000.png'])
+
+    def test_pending_prepare_recovered_before_profile_check(self):
+        result=self.render('pending',job='base')
+        stage=self.home/'.run2d-prepare-pending'
+        backup=self.home/'run2d.previous-pending'
+        journal=self.home/'.run2d.prepare.json'
+        definition=small_profile()
+        definition['states'][0]['durations']=[50,70,90]
+        self.prepare(stage,definition)
+        previous=sha256(self.run/'imagegen-jobs.json')
+        replacement=hatch.manifest(stage)['run_id']
+        hatch.atomic(journal,dict(stage=str(stage),backup=str(backup),run_id=replacement,
+                                  previous_manifest_hash=previous))
+        with self.assertRaisesRegex(RigError,'different exact profile'):
+            bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='test')
+        self.assertFalse(journal.exists())
+        self.assertEqual(hatch.manifest(self.run)['run_id'],replacement)
+        self.assertEqual(sha256(backup/'imagegen-jobs.json'),previous)
+
+    def test_render_returns_digest_from_before_publication(self):
+        publish=bridge._rename_no_replace
+        def race(stage,destination):
+            self.staged_digest=sha256(stage/'bridge.json')
+            publish(stage,destination)
+            path=destination/'bridge.json'
+            hatch.atomic(path,{**json.loads(path.read_bytes()),'camera':'back'})
+        with patch.object(bridge,'_rename_no_replace',side_effect=race):
+            result=self.render('published',job='base')
+        self.assertEqual(result['sha256'],self.staged_digest)
+        with self.assertRaises(RigError):
+            bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+
+    def test_skill_links_bridge_guide(self):
+        root=Path(__file__).resolve().parents[1]
+        guide='references/rig-2d-bridge.md'
+        self.assertTrue((root/guide).is_file())
+        self.assertIn(']('+guide+')',(root/'SKILL.md').read_text(encoding='utf-8'))

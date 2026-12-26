@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 from copy import deepcopy
 from fractions import Fraction
+from io import BytesIO
 import json
+import re
 import hashlib
 from pathlib import Path
 import tempfile
@@ -16,8 +18,8 @@ from PIL import Image
 
 from asset_contracts import MAX_SOURCE_PIXELS, MAX_SOURCE_BYTES, hash_object
 from atomic_publish import _rename_no_replace
-from profile_spec import load_profile
-from rig_errors import MAX_JSON_BYTES, atomic_json, decode_json, open_payload, require, safe_path, sha256
+from profile_spec import validate_profile
+from rig_errors import MAX_JSON_BYTES, atomic_json, decode_json, open_payload, require, sha256
 from rig_models import load_rig, rig_signature
 
 MAX_TRIANGLE_SAMPLES=1_000_000
@@ -37,16 +39,30 @@ def _renderer():
         for name in ('rig_render.py','rig_animation.py','rig_skinning.py')}))
 
 
-def _captured_json(root, name, expected_sha256=None):
+def _capture(root, name, limit):
+    with open_payload(Path(root).resolve(),name) as (stream,info):
+        require(info.st_size<=limit,'RIG_BRIDGE_BUDGET','File exceeds its byte budget.',asset=name)
+        payload=stream.read(info.st_size+1)
+        require(len(payload)==info.st_size,'RIG_BRIDGE_HASH','File changed during capture.',asset=name)
+    return payload,hashlib.sha256(payload).hexdigest()
+
+
+def _require_digest(value, name):
+    require(isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',value),
+            'RIG_BRIDGE_HASH','Expected a SHA-256 digest.',asset=name)
+
+
+def _authenticated(root, name, expected_sha256, limit):
+    _require_digest(expected_sha256,name)
+    payload,digest=_capture(root,name,limit)
+    require(digest==expected_sha256,'RIG_BRIDGE_HASH','Bridge file changed.',asset=name)
+    return payload
+
+
+def _captured_json(root, name, expected_sha256):
     """Authenticate and decode one bounded, safely opened byte snapshot."""
-    root=Path(root).resolve()
-    with open_payload(root,name) as (stream,info):
-        require(info.st_size<=MAX_JSON_BYTES,'RIG_BRIDGE_BUDGET','Bridge JSON exceeds its byte budget.',asset=name)
-        payload=stream.read(MAX_JSON_BYTES+1)
-        require(len(payload)==info.st_size,'RIG_BRIDGE_HASH','Bridge JSON changed during capture.',asset=name)
-    digest=hashlib.sha256(payload).hexdigest()
-    require(expected_sha256 is None or digest==expected_sha256,'RIG_BRIDGE_HASH','Bridge JSON changed.',asset=name)
-    return decode_json(payload),digest
+    payload=_authenticated(root,name,expected_sha256,MAX_JSON_BYTES)
+    return decode_json(payload),expected_sha256
 
 
 def _time(value):
@@ -83,7 +99,9 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
     signature=rig_signature(rig.manifest)
     require(signature == expected_rig_sha256, 'RIG_BRIDGE_STALE', 'Rig revision changed before rendering.')
     require(clip in rig.clips, 'RIG_BRIDGE_CLIP', 'Select an existing native animation clip.')
-    profile=Path(profile).absolute();profile_data,profile_hash=_captured_json(profile.parent,profile.name);definition=load_profile(profile_data)
+    profile=Path(profile).absolute()
+    profile_bytes,profile_hash=_capture(profile.parent,profile.name,MAX_JSON_BYTES)
+    definition=validate_profile(decode_json(profile_bytes))
     samples=_timing(definition,job,_time(start_time))
     require(type(width) is int and type(height) is int and 64 <= width <= 2048 and 64 <= height <= 2048,
             'RIG_BRIDGE_SIZE', 'Frame dimensions must be integers from 64 to 2048.')
@@ -134,15 +152,22 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
                     coordinate_system=rig.manifest['coordinate_system'],time_unit='second-rational/duration-millisecond',
                     visual_review='pending')
         atomic_json(stage/'bridge.json',result)
-        require(rig_signature(load_rig(rig_root).manifest)==signature and sha256(profile)==profile_hash,
+        require(rig_signature(load_rig(rig_root).manifest)==signature and
+                _capture(profile.parent,profile.name,MAX_JSON_BYTES)[1]==profile_hash,
                 'RIG_BRIDGE_STALE', 'Rig or profile changed while rendering; staged output was discarded.')
+        digest=sha256(stage/'bridge.json')
         _rename_no_replace(stage,destination)
-    return dict(path=str(destination),sha256=sha256(destination/'bridge.json'),manifest=result)
+    return dict(path=str(destination),sha256=digest,manifest=result)
 
 
 def verify_bridge(rig_root, bridge, *, expected_sha256):
     """Verify exact source/profile/frame bindings; this is not visual approval."""
-    bridge=Path(bridge).absolute()
+    manifest,_=_verify_bridge(rig_root,bridge,expected_sha256=expected_sha256)
+    return manifest
+
+
+def _verify_bridge(rig_root, bridge, *, expected_sha256):
+    bridge=Path(bridge).resolve()
     manifest,_=_captured_json(bridge,'bridge.json',expected_sha256)
     keys={'schema_version','kind','job','clip','rig_sha256','source_sha256','clip_sha256','rig_file_sha256',
           'profile_sha256','profile_file_sha256','descriptor_sha256','fixture','camera','width','height',
@@ -150,6 +175,9 @@ def verify_bridge(rig_root, bridge, *, expected_sha256):
     require(isinstance(manifest,dict) and set(manifest)==keys and manifest['schema_version']==1 and
             type(manifest['schema_version']) is int and manifest['kind']=='hatch-rig-2d-bridge' and manifest['visual_review']=='pending',
             'RIG_BRIDGE_SCHEMA','Unsupported bridge manifest.')
+    for key in keys:
+        if key.endswith('_sha256'):
+            _require_digest(manifest[key],key)
     require(manifest['camera'] in ('front','side','back','three-quarter'),'RIG_BRIDGE_SCHEMA','Unsupported bridge camera.')
     rig=load_rig(rig_root)
     require(rig_signature(rig.manifest)==manifest['rig_sha256'] and
@@ -162,7 +190,7 @@ def verify_bridge(rig_root, bridge, *, expected_sha256):
         copies[path],_=_captured_json(bridge,path,manifest[key])
     require(copies['rig.json']==rig.manifest and copies['clip.json']==rig.clips[manifest['clip']],
             'RIG_BRIDGE_STALE','Copied rig or clip differs from native source.')
-    definition=load_profile(copies['profile.json'])
+    definition=validate_profile(copies['profile.json'])
     require(isinstance(manifest['frames'],list) and 0<len(manifest['frames'])<=64,
             'RIG_BRIDGE_SCHEMA','Bridge needs bounded frames.')
     require(manifest['renderer']==_renderer() and manifest['coordinate_system']==rig.manifest['coordinate_system'] and
@@ -187,10 +215,8 @@ def verify_bridge(rig_root, bridge, *, expected_sha256):
         require(isinstance(frame,dict) and set(frame)=={'path','sha256','time','duration_ms'} and
                 frame['path']==f'frame-{index:04d}.png' and frame['time']==[time.numerator,time.denominator] and
                 frame['duration_ms']==duration,'RIG_BRIDGE_SCHEMA','Frame identity/timing differs from profile.')
-        path=safe_path(bridge,frame['path'],exists=True)
-        require(sha256(path)==frame['sha256'],'RIG_BRIDGE_HASH','Rendered frame changed.',asset=frame['path'])
-        require(path.stat().st_size<=MAX_SOURCE_BYTES,'RIG_BRIDGE_BUDGET','Frame file exceeds the source byte budget.')
-        with Image.open(path) as image:
+        payload=_authenticated(bridge,frame['path'],frame['sha256'],MAX_SOURCE_BYTES)
+        with Image.open(BytesIO(payload),formats=['PNG']) as image:
             require(image.mode=='RGBA' and image.size==(manifest['width'],manifest['height']) and getattr(image,'n_frames',1)==1,
                     'RIG_BRIDGE_IMAGE','Frame pixels differ from their declared RGBA dimensions.')
             image.load()
@@ -199,43 +225,39 @@ def verify_bridge(rig_root, bridge, *, expected_sha256):
     require(descriptor==dict(schema_version=1,kind='import',layout='image' if manifest['job']=='base' else 'frames',
         files=paths,fixture=manifest['fixture'],origin='Derived native 3D frames; source rig '+manifest['rig_sha256']+'; visual review required.'),
         'RIG_BRIDGE_SCHEMA','Import descriptor differs from verified frame order.')
-    return manifest
+    return manifest,definition
 
 
 def import_bridge(rig_root, bridge, run_root, *, expected_sha256, note):
     """Import through existing ownership/review rules and retain portable lineage."""
     import hatch
     from source_interface import import_source
-    manifest=verify_bridge(rig_root,bridge,expected_sha256=expected_sha256)
     run=Path(run_root).resolve();bridge=Path(bridge).resolve()
     require(not bridge.is_relative_to(run),'RIG_BRIDGE_PATH','Bridge originals must be outside the 2D run.')
+    manifest,definition=_verify_bridge(rig_root,bridge,expected_sha256=expected_sha256)
     with hatch.ownership(run), tempfile.TemporaryDirectory(prefix='.rig-2d-import-',dir=run.parent) as temporary:
+        hatch.recover_prepare(run)
         data=hatch.manifest(run)
-        require(sha256(run/'profile.json')==manifest['profile_sha256'],'RIG_BRIDGE_PROFILE',
+        profile_bytes,profile_hash=_capture(run,'profile.json',MAX_JSON_BYTES)
+        require(profile_hash==manifest['profile_sha256'] and validate_profile(decode_json(profile_bytes))==definition,'RIG_BRIDGE_PROFILE',
                 'The 2D run uses a different exact profile.')
         require(rig_signature(load_rig(rig_root).manifest)==manifest['rig_sha256'],
                 'RIG_BRIDGE_STALE','Rig changed before import.')
         stage=Path(temporary)
         # The legacy importer reads images more than once. Give it private
         # exact-byte captures, not concurrently editable external paths.
-        records=[(frame['path'],frame['sha256']) for frame in manifest['frames']]
-        records.append(('source.json',manifest['descriptor_sha256']))
-        for name,digest in records:
-            with open_payload(bridge,name) as (stream,info):
-                require(info.st_size<=MAX_SOURCE_BYTES,'RIG_BRIDGE_BUDGET','Source file exceeds its byte budget.')
-                payload=stream.read(MAX_SOURCE_BYTES+1)
-                require(len(payload)==info.st_size,'RIG_BRIDGE_HASH','Bridge source changed during capture.')
-            (stage/name).write_bytes(payload)
-            require(sha256(stage/name)==digest,'RIG_BRIDGE_HASH','Bridge source changed before import.')
-        result=import_source(run,data,manifest['job'],stage/'source.json',note)
-        job=hatch.job_for(data,manifest['job'])
-        for record,frame in zip(job['import_receipt']['files'],manifest['frames']):
-            record['origin_path']=str(bridge/frame['path'])
-        job['import_receipt']['rig_2d_bridge']=dict(sha256=expected_sha256,manifest=deepcopy(manifest),
-            target_constraints=dict(profile_sha256=sha256(run/'profile.json'),
-                                    request_sha256=sha256(run/'pet_request.json'),
+        origins=[]
+        for frame in manifest['frames']:
+            name=frame['path']
+            (stage/name).write_bytes(_authenticated(bridge,name,frame['sha256'],MAX_SOURCE_BYTES))
+            origins.append(bridge/name)
+        descriptor=stage/'source.json'
+        descriptor.write_bytes(_authenticated(bridge,'source.json',manifest['descriptor_sha256'],MAX_JSON_BYTES))
+        lineage=dict(sha256=expected_sha256,manifest=deepcopy(manifest),
+            target_constraints=dict(profile_sha256=profile_hash,request_sha256=sha256(run/'pet_request.json'),
                                     style_sha256=data.get('style_sha256')))
-        hatch.save(run,data)
+        result=import_source(run,data,manifest['job'],descriptor,note,
+                             origin_paths=origins,rig_2d_bridge=lineage)
     return dict(**result,bridge_sha256=expected_sha256,rig_sha256=manifest['rig_sha256'],review_status='pending')
 
 
