@@ -127,6 +127,29 @@ class GeometryTests(unittest.TestCase):
                     volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
                     self.assertGreater(volume,0)
 
+    def test_odd_capsule_uses_center_equator_for_too_thin_band(self):
+        for radius,segments,rings in ((1,16,5),(.15,24,7),(10,128,9)):
+            for gap in (1e-14,1e-12):
+                height=2*radius+gap
+                with self.subTest(radius=radius,segments=segments,rings=rings,gap=gap):
+                    mesh=primitive('capsule',radius=radius,height=height,segments=segments,rings=rings)
+                    v=np.array(mesh.vertices);f=np.array(mesh.triangles)
+                    levels=v[1:-1].reshape(-1,segments,3)
+                    self.assertEqual(np.count_nonzero(levels[:,0,1]==0),1)
+                    np.testing.assert_array_equal(v[[0,-1],1],[-height/2,height/2])
+                    self.assertEqual(len(levels),rings)
+                    edges=[(int(a),int(b)) for face in f for a,b in zip(face,np.roll(face,-1))]
+                    self.assertEqual(len(set(edges)),len(edges))
+                    self.assertEqual({(b,a) for a,b in edges},set(edges))
+                    self.assertGreater(np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum(),0)
+                    mesh.obj()
+
+        # Once the band clears the area cutoff both equators must be retained.
+        mesh=primitive('capsule',radius=1,height=2+1e-10,segments=16,rings=5)
+        y=np.array(mesh.vertices)[1:-1].reshape(-1,16,3)[:,0,1]
+        self.assertEqual(len(y),6)
+        self.assertEqual(sum(abs(y)<1e-9),2)
+
     def test_invalid_dimensions_and_profiles_rejected(self):
         for kwargs in (dict(width=0),dict(width=float('nan')),dict(no_such_parameter=1)):
             with self.assertRaises(RigError):primitive('box',**kwargs)

@@ -5,6 +5,7 @@ import numpy as np
 from scene3d_graph import require
 
 MAX_TRIANGLES = 200000
+MIN_TRIANGLE_CROSS = 1e-12
 
 
 def numeric_array(value, label):
@@ -48,7 +49,7 @@ class Mesh:
             uv = numeric_array(self.texcoords, 'texture coordinates')
             require(uv.shape == (len(v), 2),'Expected one UV pair per vertex.', 'SCENE3D_GEOMETRY')
         area = np.linalg.norm(np.cross(v[f[:, 1]]-v[f[:, 0]], v[f[:, 2]]-v[f[:, 0]]), axis=1)
-        require(np.isfinite(area).all() and (area > 1e-12).all(), 'Degenerate geometry.', 'SCENE3D_GEOMETRY')
+        require(np.isfinite(area).all() and (area > MIN_TRIANGLE_CROSS).all(), 'Degenerate geometry.', 'SCENE3D_GEOMETRY')
         return self
 
     @property
@@ -150,11 +151,21 @@ def primitive(kind, **p):
         rings=count(p.get('rings',12),'rings',4,128)
         require(kind!='capsule' or h>=2*r, 'Capsule height must include its hemispheres.')
         half=0 if kind=='sphere' else h/2-r
+        shared_equator=False
+        if kind=='capsule' and rings%2 and half:
+            # Use the same vertices and cross products as revolve/Mesh.validate, including
+            # roundoff at each segment, before deciding whether the band is viable.
+            lower=np.array([[r*math.cos(2*math.pi*i/segments),-half,r*math.sin(2*math.pi*i/segments)] for i in range(segments)])
+            upper=lower.copy();upper[:,1]=half
+            next_lower=np.roll(lower,-1,axis=0);next_upper=np.roll(upper,-1,axis=0)
+            area1=np.linalg.norm(np.cross(upper-lower,next_upper-lower),axis=1)
+            area2=np.linalg.norm(np.cross(next_upper-lower,next_lower-lower),axis=1)
+            shared_equator=bool((area1<=MIN_TRIANGLE_CROSS).any() or (area2<=MIN_TRIANGLE_CROSS).any())
         profile=[(0,-half-r)]
         profile += [(r*math.sin(math.pi*i/rings), -half+r*-math.cos(math.pi*i/rings)) for i in range(1,rings//2+1)]
         # An odd ring count has no latitude at the equator, so close the lower hemisphere explicitly.
-        if kind=='capsule' and rings%2: profile.append((r,-half))
-        if half: profile.append((r,half))
+        if kind=='capsule' and rings%2: profile.append((r,0 if shared_equator else -half))
+        if half and not shared_equator: profile.append((r,half))
         profile += [(r*math.sin(math.pi*i/rings),half-r*math.cos(math.pi*i/rings)) for i in range(rings//2+1,rings)]
         profile += [(0,half+r)]
         return revolve(profile,segments)
