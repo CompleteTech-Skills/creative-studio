@@ -240,10 +240,10 @@ def _production():
 def shot_events(bundle, shot_id):
     """List the visible footfalls and prop handoffs of one shot, in frame order.
 
-    A footfall is the first frame of a visible foot contact. At a cut from
-    a clip without foot contacts, or a delayed first clip, the contact must
-    also descend from its previous world position. Only a looping clip can
-    show a landing on the first frame of a shot.
+    A footfall starts with a visible contact during clip playback. At a clip
+    entry without an outgoing marker for that foot, its anchor must also
+    descend from its previous world position. Only a looping clip can show
+    a landing on the first frame of a shot.
     """
     _, performance, render = _production()
     shot, result = bundle['shots'][shot_id], []
@@ -254,41 +254,47 @@ def shot_events(bundle, shot_id):
     for instance in shot['instances']:
         placements = instance['clips']
         clips = [bundle['clips'][placement['clip']] for placement in placements]
-        marked = [any(contact['kind'] == 'foot' for contact in clip['contacts']) for clip in clips]
-        if not any(marked):
+        markers = [feet(clip['contacts']) for clip in clips]
+        if not any(markers):
             continue
-        # At these entries the previous frame's empty contact set gives no
-        # evidence that a foot was raised.
-        unmarked_entries = {placement['start_frame'] for index, placement in enumerate(placements)
-                            if index == 0 or not marked[index - 1]}
-        down = None
-        for frame in range(shot['duration_frames']):
-            state = performance.evaluate_instance_performance(bundle, shot, instance, frame)
-            now = feet(state['contacts'])
-            if down is None:
-                loops = now and clips[0]['mode'] == 'loop'
-                last = clips[0]['duration_frames'] - 1
-                down = feet(performance.evaluate_clip(clips[0], last)['contacts']) if loops else now
-            new_contacts = now - down
-            down = now
-            if not new_contacts or not state['visible']:
-                continue
-            _, actor = render._character_layers(bundle, shot, instance, frame, render.IDENTITY)
-            before = None
-            if frame and frame in unmarked_entries:
-                _, previous = render._character_layers(bundle, shot, instance, frame - 1, render.IDENTITY)
-                before = previous['components']
-            for component, anchor in sorted(new_contacts):
-                part = actor['components'][component]
-                if not part['visible']:
+        previous_end = 0
+        outgoing, down = set(), set()
+        for placement, clip, marked in zip(placements, clips, markers):
+            start, end = placement['start_frame'], placement['end_frame']
+            if clip['mode'] == 'once':
+                end = min(end, start + clip['duration_frames'])
+            if start > previous_end:
+                # A retained pose can keep a foot planted until the next clip.
+                retained = performance.evaluate_instance_performance(bundle, shot, instance, start - 1)
+                down = feet(retained['contacts'])
+                outgoing = set()
+            for frame in range(start, end):
+                state = performance.evaluate_instance_performance(bundle, shot, instance, frame)
+                now = feet(state['contacts'])
+                if frame == 0:
+                    last = clip['duration_frames'] - 1
+                    loops = now and clip['mode'] == 'loop'
+                    down = feet(performance.evaluate_clip(clip, last)['contacts']) if loops else now
+                new_contacts = now - down
+                down = now
+                if not new_contacts or not state['visible']:
                     continue
-                if before is not None:
-                    # World Y increases downwards. Ignore sideways slides and tiny drift.
-                    drop = part['anchors'][anchor][1] - before[component]['anchors'][anchor][1]
-                    if drop <= STILL_PIXELS:
+                _, actor = render._character_layers(bundle, shot, instance, frame, render.IDENTITY)
+                needs_drop = new_contacts - outgoing if frame and frame == start else set()
+                if needs_drop:
+                    _, previous = render._character_layers(bundle, shot, instance, frame - 1, render.IDENTITY)
+                for component, anchor in sorted(new_contacts):
+                    part = actor['components'][component]
+                    if not part['visible']:
                         continue
-                result.append({'frame': frame, 'event': 'foot_contact', 'instance': instance['id'],
-                               'component': component, 'anchor': anchor})
+                    if (component, anchor) in needs_drop:
+                        # World Y increases downwards. Ignore sideways slides and tiny drift.
+                        before = previous['components'][component]['anchors'][anchor]
+                        if part['anchors'][anchor][1] - before[1] <= STILL_PIXELS:
+                            continue
+                    result.append({'frame': frame, 'event': 'foot_contact', 'instance': instance['id'],
+                                   'component': component, 'anchor': anchor})
+            previous_end, outgoing = end, marked
     for prop in shot['props']:
         visibility = prop.get('tracks', {}).get('visible')
         for change in prop['ownership']:
@@ -316,13 +322,14 @@ def _existing_rate(bundle, shots):
     return next(iter(rates), None)
 
 
-def _track(bundle, shot, events, footstep, seed, rate):
-    """Mix the sounds of one shot into one track, from its first event to its last sound."""
+def _track(bundle, shot, events, footstep, seed, rate, *, scene_start):
+    """Mix one shot's sounds at their exact scene sample positions."""
     _, _, render = _production()
     fps = render.fps_fraction(bundle['project']['render']['fps'])
+    origin = render.sample_at_frame(scene_start, rate, fps)
 
     def sample(frame):
-        return render.sample_at_frame(frame, rate, fps)
+        return render.sample_at_frame(scene_start + frame, rate, fps) - origin
 
     cues, limit = [], sample(shot['duration_frames'])
     for event in events:
@@ -394,10 +401,13 @@ def cue_sheet(bundle, *, scene_id=None, shot_id=None, seed=0, footstep='footstep
     _fail_unless(tracks <= MAX_SCENE_TRACKS, 'FOLEY_LIMIT', 'The scene would have more audio tracks than a render mixes.',
                  expected=MAX_SCENE_TRACKS, observed=tracks, correction='Combine or remove tracks in the scene.')
     result, files = {}, {}
-    for shot in shots:
-        if events[shot['id']]:
-            result[shot['id']], payload = _track(bundle, shot, events[shot['id']], footstep, seed, rate)
+    scene_start = 0
+    for shot in scene['shots']:
+        if shot_events_to_mix := events.get(shot['id']):
+            result[shot['id']], payload = _track(bundle, shot, shot_events_to_mix, footstep, seed, rate,
+                                                 scene_start=scene_start)
             files[result[shot['id']]['audio'][0]['file']['path']] = payload
+        scene_start += shot['duration_frames']
     return {'schema_version': 1, 'kind': 'foley-cue-sheet', 'version': VERSION, 'origin': ORIGIN,
             'project_id': bundle['project']['id'], 'scene_id': scene['id'], 'fixture': bundle['project']['fixture'],
             'fps': bundle['project']['render']['fps'], 'seed': seed, 'footstep': footstep, 'sample_rate': rate,

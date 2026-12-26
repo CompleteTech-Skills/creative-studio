@@ -234,6 +234,51 @@ class CueTests(unittest.TestCase):
             clip['contacts'][-1]['start_frame'] = 0
         self.assertEqual([], self.steps())
 
+    def test_a_cut_requires_evidence_for_the_same_foot(self):
+        self.feet((0, 2))
+        with self.edit('cast.json') as cast:
+            part = next(part for part in cast['characters'][0]['components'] if part['id'] == 'hand')
+            part['anchors']['foot'] = part['anchors']['grip']
+        prelude = self.read('idle-a.json')
+        prelude['id'] = 'prelude'
+        self.write('prelude.json', prelude)
+        with self.edit('project.json') as project:
+            project['clips'].append({'path': 'prelude.json', 'sha256': '0' * 64})
+        with self.edit('second-scene.json') as scene:
+            clips = scene['shots'][0]['instances'][0]['clips']
+            clips[0]['start_frame'] = 4
+            clips.insert(0, {**clips[0], 'clip': 'prelude@1.0.0', 'start_frame': 0, 'end_frame': 4})
+
+        for component, anchor, expected in (('body', 'hand', []), ('hand', 'foot', []), ('body', 'foot', [4])):
+            with self.subTest(component=component, anchor=anchor):
+                with self.edit('prelude.json') as clip:
+                    clip['contacts'][0].update(component=component, anchor=anchor)
+                self.assertEqual(expected, self.steps(shot='reuse'))
+
+    def test_a_retained_pose_does_not_start_a_footstep(self):
+        with self.edit('first-scene.json') as scene:
+            shot = scene['shots'][0]
+            prop = shot['props'][0]
+            prop.update(owner='b', attachment=prop['ownership'][0]['attachment'], ownership=[])
+            shot['interactions'] = []
+        for mode, completion, expected in (('once', 'return-to-start', []), ('loop', 'loop', [0])):
+            with self.subTest(mode=mode):
+                self.feet((0, 1), mode=mode, duration=4)
+                with self.edit('idle-a.json') as clip:
+                    clip['completion'] = completion
+                with self.edit('first-scene.json') as scene:
+                    scene['shots'][0]['instances'][0]['clips'][0]['end_frame'] = 4
+                self.assertEqual(expected, self.steps())
+                with self.edit('first-scene.json') as scene:
+                    clips = scene['shots'][0]['instances'][0]['clips']
+                    clips.append({**clips[0], 'start_frame': 8, 'end_frame': 12})
+                self.assertEqual(expected, self.steps())
+                with self.edit('first-scene.json') as scene:
+                    clips = scene['shots'][0]['instances'][0]['clips']
+                    clips.pop()
+                    clips[0]['end_frame'] = 8
+                self.assertEqual([0, 4] if mode == 'loop' else [], self.steps())
+
     def test_an_unmarked_clip_entry_only_sounds_when_the_foot_comes_down(self):
         idle = self.read('idle-a.json')
         idle['id'] = 'prelude'
@@ -311,6 +356,8 @@ class CueTests(unittest.TestCase):
         self.assertEqual(24000, sheet['sample_rate'])  # follows the dialogue
         self.assertIs(result['listened'], False)
         self.assertIs(sheet['listened'], False)
+        _, selected, _ = self.export(shot_id='answer', seed=9, footstep='footstep_stone')
+        self.assertEqual({'answer': sheet['shots']['answer']}, selected['shots'])
         payloads = {name: (folder / name).read_bytes() for name in result['files'][1:]}
         self.assertEqual(2, len(payloads))
         with self.edit('first-scene.json') as scene:
@@ -337,12 +384,26 @@ class CueTests(unittest.TestCase):
         if sys.byteorder != 'little':
             stereo.byteswap()
         left = stereo[::2]
-        fps = {'numerator': 30000, 'denominator': 1001}
-        for offset in (0, 12):
-            start, before = (sample_at_frame(offset + frame, 24000, fps) for frame in (3, 0))
-            self.assertFalse(any(left[before:start]))
-            self.assertTrue(any(left[start:start + 48]))
-        self.assertFalse(left[-1])
+        rate, fps = sheet['sample_rate'], sheet['fps']
+        expected = array('h', [0]) * sample_at_frame(24, rate, fps)
+        for name, offset in (('exchange', 0), ('answer', 12)):
+            end = sample_at_frame(offset + 12, rate, fps)
+            for cue in sheet['shots'][name]['cues']:
+                start = sample_at_frame(offset + cue['frame'], rate, fps)
+                # Rebuild the mix using scene frame positions, including the handoff
+                # after the cut, which used to start one sample late at this FPS.
+                count = min(int(foley.SOUNDS[cue['sound']][1] * rate), end - start)
+                sound = foley.synthesize(cue['sound'], seed=cue['seed'], sample_rate=rate,
+                                         duration_s=count / rate)
+                for index, value in enumerate(sound, start):
+                    expected[index] += value
+        self.assertEqual(len(expected), len(left))
+        mismatch = next((index for index, (a, b) in enumerate(zip(expected, left)) if a != b), None)
+        self.assertIsNone(mismatch, f'Foley mix differs at scene sample {mismatch}')
+        for name, offset in (('exchange', 0), ('answer', 12)):
+            for cue in sheet['shots'][name]['cues']:
+                start = sample_at_frame(offset + cue['frame'], rate, fps)
+                self.assertEqual(start - sample_at_frame(offset, rate, fps), cue['start_sample'])
 
     def test_a_long_walk_stays_within_the_tracks_a_render_mixes(self):
         self.feet((0, 1), (2, 3), mode='loop', duration=4)
@@ -382,7 +443,8 @@ class CueTests(unittest.TestCase):
         bundle = load_project(self.root)
         events = [{'frame': 2, 'event': 'foot_contact', 'instance': 'a', 'component': 'body', 'anchor': f'foot-{n}'}
                   for n in range(24)]
-        track, payload = foley._track(bundle, bundle['shots']['exchange'], events, 'footstep_soft', 1, 24000)
+        track, payload = foley._track(bundle, bundle['shots']['exchange'], events, 'footstep_soft', 1, 24000,
+                                       scene_start=0)
         samples = array('h', payload[44:])
         if sys.byteorder != 'little':
             samples.byteswap()
