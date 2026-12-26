@@ -267,8 +267,29 @@ class RigWorkflowTests(unittest.TestCase):
         restore_rig(first, restored)
         self.assertEqual(sha256(extra), sha256(restored / 'large.bin'))
 
+    def make_package_source_link(self, link):
+        try:
+            link.symlink_to('../rig.json')
+        except OSError as error:
+            if os.name == 'nt' and getattr(error, 'winerror', None) == 1314:
+                self.skipTest('Creating symlinks requires Windows developer mode or privilege')
+            raise
+
+    def test_package_source_link_skips_only_windows_privilege_error(self):
+        link = self.rig.root / 'source' / 'linked.bin'
+        denied = OSError('symlink privilege denied')
+        denied.winerror = 1314
+        other = OSError('another error')
+        for platform, failure, expected in (('nt', denied, unittest.SkipTest),
+                                             ('posix', denied, OSError),
+                                             ('nt', other, OSError)):
+            with self.subTest(platform=platform, failure=failure):
+                with patch.object(os, 'name', platform), patch.object(Path, 'symlink_to', side_effect=failure):
+                    with self.assertRaises(expected):
+                        self.make_package_source_link(link)
+
     def test_package_names_a_link_without_the_local_folder(self):
-        (self.rig.root / 'source' / 'linked.bin').symlink_to('../rig.json')
+        self.make_package_source_link(self.rig.root / 'source' / 'linked.bin')
         with self.assertRaises(RigError) as error:
             package_rig(self.rig.root, Path(self.temp.name) / 'link.zip')
         self.assertEqual((error.exception.report['code'], error.exception.report['asset']),
