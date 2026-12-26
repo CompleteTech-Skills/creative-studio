@@ -53,7 +53,7 @@ def _reading(code, message, correction):
 
 
 def _number(value):
-    """Spine keeps single precision, so six decimals lose nothing; never write -0."""
+    """Round spatial values to six decimals and normalize negative zero."""
     value = round(value, 6) + 0
     return int(value) if value == int(value) else value
 
@@ -72,21 +72,26 @@ class Losses:
 
 @contextmanager
 def _decomposition(source, require_approved):
-    """Yield (root, manifest) of a verified run, package directory or package ZIP."""
+    """Yield the root, verified manifest and digest for a run or package."""
     with tempfile.TemporaryDirectory(prefix='spine-import-') as temporary:
         with _reading('DECOMPOSITION', 'The source is not a valid, current character decomposition.',
                       'Run hatch.py decompose-validate on it for the exact reason.'):
-            from decomposition_package import RECEIPT, _validated, import_decomposition, verify_package
+            from character_decomposition import load_decomposition
+            from decomposition_package import RECEIPT, _package_validation, import_decomposition, verify_package
             root = Path(source).resolve()
+            receipt = None
             if root.is_file():
                 import_decomposition(root, Path(temporary) / 'run')
                 root = Path(temporary).resolve() / 'run'
             elif os.path.lexists(root / RECEIPT):
-                verify_package(root)
-            manifest, _, accepted = _validated(root)
+                receipt = verify_package(root)
+            manifest, digest = load_decomposition(root, with_digest=True)
+            _need(receipt is None or digest == receipt['decomposition_sha256'], 'DECOMPOSITION',
+                  'The package manifest changed during verification.', correction='Restore the exact package and retry.')
+            _, accepted = _package_validation(manifest)
         _need(accepted or not require_approved, 'APPROVAL', 'The decomposition has no current approval.',
               correction='Approve every component, or leave out --require-approved.')
-        yield root, manifest
+        yield root, manifest, digest
 
 
 def _png_headers(payload):
@@ -160,8 +165,6 @@ class Skeleton:
                    'Named attachment points are not exported.')
         losses.add('inferred-artwork', sum(bool(item['provenance'].get('reconstruction')) for item in self.components),
                    'Only observed pixels are exported, not reconstructed hidden artwork.')
-        losses.add('nearest-filter', int(self.canvas['pixel_art']),
-                   'Skeleton JSON has no filter setting. Set nearest filtering where the texture atlas is packed.')
 
     def show(self, component, name, path, digest, size, pivot):
         """Add an image to a slot, placed so that its own pivot lies on the bone."""
@@ -181,7 +184,7 @@ class Skeleton:
                 'y': _number(self.canvas['height'] - bottom), 'width': right - left, 'height': bottom - top,
                 'images': './images/'}
         if fps is not None:
-            head['fps'] = _number(fps)
+            head['fps'] = fps
         document = {'skeleton': head, 'bones': self.bones,
                     'slots': [{'name': item['id'], 'bone': item['id'], 'attachment': item['id']} for item in self.components],
                     'skins': [{'name': 'default', 'attachments': self.skin}], 'events': events, 'animations': animations}
@@ -241,7 +244,8 @@ class Animator:
         self.rate, self.fps = rate, rate['numerator'] / rate['denominator']
 
     def time(self, frame):
-        return _number(frame * self.rate['denominator'] / self.rate['numerator'])
+        # Rounding decimal seconds can shift a discrete key past its frame in a float32 reader.
+        return frame * self.rate['denominator'] / self.rate['numerator']
 
     def picture(self, clip, name, drawing):
         """Return the attachment name of one drawing, adding its image on first use."""
@@ -293,29 +297,28 @@ class Animator:
                 values += [key['value']] * (min(following['frame'], length) - key['frame'])
             return values
 
-        visible, timelines = {}, {}
-
-        def seen(name):
-            if name not in visible:
-                part = self.parts[name]
-                own = steps(tracks.get(name, {}).get('visible'), part['visible'])
-                above = seen(part['parent']) if part['parent'] else own
-                visible[name] = [a and b for a, b in zip(own, above)]
-            return visible[name]
-
-        # Parents come first in the bone list, so seen() never recurses more than one level.
+        visible, timelines = {self.skeleton.root: [True] * length}, {}
+        # Parents come first, including decomposition-only parents.
         for bone in self.skeleton.bones[1:]:
             name = bone['name']
-            if name not in self.parts:
-                continue
-            with _reading('DRAWING', 'A part has no drawing for this clip and costume.', 'Choose another --costume or clip.'):
-                default = selected_drawing(self.parts[name], clip['viewpoint'], self.costume, self.actor)
-            drawings = steps(tracks.get(name, {}).get('drawing'), default)
-            states = [drawing if shown else None for shown, drawing in zip(seen(name), drawings)]
+            parent_visibility = visible[bone['parent']]
+            part = self.parts.get(name)
+            if part is None:
+                visible[name] = parent_visibility
+                drawings = [name] * length
+            else:
+                properties = tracks.get(name, {})
+                own = steps(properties.get('visible'), part['visible'])
+                visible[name] = [a and b for a, b in zip(own, parent_visibility)]
+                with _reading('DRAWING', 'A part has no drawing for this clip and costume.', 'Choose another --costume or clip.'):
+                    default = selected_drawing(part, clip['viewpoint'], self.costume, self.actor)
+                drawings = steps(properties.get('drawing'), default)
+            states = [drawing if shown else None for shown, drawing in zip(visible[name], drawings)]
             if clip['mode'] != 'loop' and clip['completion'] != 'hold':
                 states.append(None if clip['completion'] == 'exit' else states[0])
             keys = [(frame, state) for frame, state in enumerate(states) if frame == 0 or state != states[frame - 1]]
-            keys = [{'time': self.time(frame), 'name': None if state is None else self.picture(clip, name, state)}
+            keys = [{'time': self.time(frame),
+                     'name': self.picture(clip, name, state) if part is not None and state is not None else state}
                     for frame, state in keys]
             if len(keys) > 1 or keys[0]['name'] != name:
                 timelines[name] = {'attachment': keys}
@@ -354,12 +357,18 @@ class Animator:
         return result
 
 
-def _clip_losses(losses, skeleton, actor, clips):
+def _clip_losses(losses, animator, clips):
     values = list(clips.values())
+    actor = animator.actor
     losses.add('clip', len(values))
-    losses.add('static-component', len(skeleton.components) - len(actor['components']),
-               'These parts are not in the production character. They keep the setup pose and follow their parent bone.',
+    losses.add('static-component', len(animator.skeleton.components) - len(animator.parts),
+               'These parts keep their local setup pose, follow their ancestors and hide when a clip exits.',
                'approximated')
+    losses.add('unused-drawing', sum((name, drawing) not in animator.shown for name, part in animator.parts.items()
+                                    for drawing in part['drawings']),
+               'Only drawings shown by the exported clips are exported as production drawings.')
+    losses.add('production-anchor', sum(len(part['anchors']) for part in animator.parts.values()),
+               'Named production anchors are not exported as separate locations. Joint anchors inform bone placement.')
     losses.add('component-mask', sum(part.get('mask') is not None for part in actor['components']),
                'Raster masks are not applied, so the unmasked drawing shows. Bake the mask into the drawing first.')
     losses.add('full-frame-drawing', sum(len(clip['full_frames']) for clip in values),
@@ -431,10 +440,12 @@ def export_spine(source, destination, project=None, character=None, clips=None, 
         # Before Python 3.13, resolving a link loop raises RuntimeError.
         raise _error('PATH', 'A source or destination path cannot be used.') from exc
     losses, animations, events, production, animator = Losses(), {}, {}, None, None
-    with _decomposition(source, require_approved) as (root, manifest):
+    with _decomposition(source, require_approved) as (root, manifest, digest):
         skeleton = Skeleton(root, manifest, losses)
+        nearest = skeleton.canvas['pixel_art']
         if project is not None:
             bundle, actor, costume, chosen = _load_production(project, character, clips, costume)
+            nearest = nearest or bundle['project']['render']['resampling'] == 'nearest'
             animator = Animator(bundle, actor, costume, skeleton)
             records = []
             for key, clip in chosen.items():
@@ -445,14 +456,15 @@ def export_spine(source, destination, project=None, character=None, clips=None, 
                 events.update((event['id'], {}) for event in clip['events'])
                 records.append({'clip': key, 'animation': name, 'mode': clip['mode'],
                                 'completion': clip['completion'], 'frames': clip['duration_frames']})
-            _clip_losses(losses, skeleton, actor, chosen)
-            from production_contracts import asset_key, file_sha
+            _clip_losses(losses, animator, chosen)
+            from production_contracts import asset_key
             production = {'project': asset_key(bundle['project']),
-                          'project_sha256': file_sha(bundle['root'] / bundle['paths']['project']),
+                          'project_sha256': bundle['project_sha256'], 'fixture': bundle['project']['fixture'],
                           'character': character, 'costume': costume, 'fps': dict(animator.rate), 'clips': records}
-        from asset_contracts import sha
-        origin = {'decomposition_sha256': sha(root / 'decomposition.json'), 'artwork_sha256': manifest['source']['sha256'],
+        origin = {'decomposition_sha256': digest, 'artwork_sha256': manifest['source']['sha256'],
                   'fixture': manifest['source']['fixture'], 'semantic_status': manifest['review']['status']}
+    losses.add('nearest-filter', int(nearest),
+               'Skeleton JSON has no filter setting. Set nearest filtering where the texture atlas is packed.')
     document = validate_skeleton(skeleton.document(animations, events, animator.fps if animator else None))
     files = {'skeleton.json': _encode(document),
              **{f'images/{name}.png': payload for name, payload in skeleton.images.items()}}
@@ -463,7 +475,8 @@ def export_spine(source, destination, project=None, character=None, clips=None, 
     files['loss_report.json'] = _encode(report)
     _publish(target, files)
     return {'ok': True, 'format': FORMAT, 'bones': len(document['bones']), 'slots': len(document['slots']),
-            'images': len(skeleton.images), 'animations': list(animations), 'fixture': origin['fixture'],
+            'images': len(skeleton.images), 'animations': list(animations),
+            'fixture': origin['fixture'] or (production is not None and production['fixture']),
             'semantic_status': origin['semantic_status'], 'skeleton_sha256': records[0]['sha256'],
             'not_preserved': sorted({item['feature'] for item in report['features'] if item['disposition'] != 'preserved'}),
             'integration_verified': False}

@@ -327,16 +327,19 @@ python scripts/export_spine_json.py \
   --project ./my-production --character creature@1.0.0 --clip walk@1.0.0
 ```
 
-The character must be built from this decomposition: the same component IDs, parents, resting pivots and draw order. Otherwise the export stops and names the part. Leave out `--clip` to export every clip of the character. `--costume` picks a costume; the first one is the default.
+Each part in the production character must have a matching component ID, parent and resting joint position in the decomposition. The matching parts must also have the same draw order. Leave out `--clip` to export every clip of the character. `--costume` picks a costume; the first one is the default.
 
 - Rotations, offsets, root motion, drawing changes, visibility and event markers become keys at the clip's own frame times. Hiding a part also hides its children, as in production.
+- Decomposition-only parts keep their local setup pose. They follow their ancestors' motion and visibility and hide when a clip exits.
 - Each animation lasts exactly the clip's frame count. A `once` clip ends in its completion state: held, back at the start, or hidden.
 - The format does not store whether an animation loops. `production.clips` in the loss report lists each clip's mode and completion so that the game can set it.
 - Shot placement, camera and shot-level overrides belong to a scene, not to a clip, and are not read.
 
 ### Read the loss report
 
-`loss_report.json` follows `profiles/spine-loss-report.schema.json`. Each feature is `preserved`, `approximated` or `unsupported`, with a count and, unless preserved, a reason. Masks, full-frame artwork, inferred artwork, nearest-neighbor filtering, contact intervals and named attachment points are not exported. The command prints the affected features as `not_preserved`.
+`loss_report.json` follows `profiles/spine-loss-report.schema.json`. Each feature is `preserved`, `approximated` or `unsupported`, with a count and, unless preserved, a reason. The report lists dropped masks, full-frame artwork, inferred artwork, nearest-neighbor filtering from either input, contact intervals and named decomposition attachment points. It also counts production drawings that no exported clip shows, such as shot-only mouth shapes, and named production anchors. Joint anchors still inform the bone positions. The command prints the affected features as `not_preserved`.
+
+`source.fixture` and `production.fixture` record the input flags. The command prints `fixture: true` if either input is a fixture. The manifest hashes identify the exact bytes loaded for the export.
 
 The exporter checks its own output against `profiles/spine-skeleton.schema.json`, which describes only the subset it writes. It does not run a Spine editor or runtime, pack a texture atlas, or read binary `.skel` files. Spine is a trademark of Esoteric Software, whose own license covers the Spine editor and runtimes; this project is not affiliated with it.
 

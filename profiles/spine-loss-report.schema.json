@@ -72,6 +72,9 @@
               "type": "string",
               "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
             },
+            "fixture": {
+              "type": "boolean"
+            },
             "character": {
               "type": "string",
               "minLength": 1,
@@ -158,6 +161,7 @@
           "required": [
             "project",
             "project_sha256",
+            "fixture",
             "character",
             "costume",
             "fps",

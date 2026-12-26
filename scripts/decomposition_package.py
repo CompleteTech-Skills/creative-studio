@@ -113,6 +113,11 @@ def _validate_receipt(value):
 def _validated(root, require_approved=False):
     from character_decomposition import load_decomposition
     manifest = load_decomposition(root, verify=True)
+    validation, accepted = _package_validation(manifest, require_approved)
+    return manifest, validation, accepted
+
+
+def _package_validation(manifest, require_approved=False):
     # The verified loader recomputes deterministic validation and compares every
     # result with this report; avoid decoding all masks a second time here.
     validation = manifest['validation']
@@ -121,7 +126,7 @@ def _validated(root, require_approved=False):
     accepted = manifest.get('review', {}).get('status') == 'approved'
     if require_approved and not accepted:
         raise ValueError('decomposition requires current component approval before accepted export')
-    return manifest, validation, accepted
+    return validation, accepted
 
 
 def _receipt(root, files, manifest, validation, accepted):

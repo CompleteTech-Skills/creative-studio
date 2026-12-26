@@ -7,6 +7,7 @@ model APIs. The automatic fallback preserves unresolved foreground for editing.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -30,10 +31,19 @@ from extract_strip_frames import atomic_json
 MAX_JSON_BYTES = 64 * 1024 * 1024
 
 
-def read_json(path):
-    path = Path(path)
-    if path.stat().st_size > MAX_JSON_BYTES:
+def _read_json_bytes(path):
+    with Path(path).open('rb') as stream:
+        payload = stream.read(MAX_JSON_BYTES + 1)
+    if len(payload) > MAX_JSON_BYTES:
         raise ValueError('decomposition JSON exceeds 64 MiB resource bound')
+    return payload
+
+
+def read_json(path):
+    return _decode_json(_read_json_bytes(path))
+
+
+def _decode_json(payload):
     def unique(pairs):
         out = {}
         for key, value in pairs:
@@ -42,7 +52,7 @@ def read_json(path):
             out[key] = value
         return out
     try:
-        return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique,
+        return json.loads(payload.decode('utf-8'), object_pairs_hook=unique,
                           parse_constant=lambda value: (_ for _ in ()).throw(ValueError('nonfinite JSON number')))
     except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
         raise ValueError('invalid decomposition JSON: ' + str(exc)) from exc
@@ -545,8 +555,7 @@ def save_manifest(root, manifest, validate=True, transactional=True):
     return manifest
 
 
-def _load_checked(root, verify):
-    manifest = read_json(root / 'decomposition.json')
+def _validate_manifest(root, manifest, verify):
     validate_structure(manifest, MANIFEST_SCHEMA)
     check_slug(manifest['character']['id'])
     size = (manifest['canvas']['width'], manifest['canvas']['height'])
@@ -601,9 +610,12 @@ def _load_checked(root, verify):
     return manifest
 
 
-def load_decomposition(root, verify=True):
+def load_decomposition(root, verify=True, *, with_digest=False):
+    """Load a decomposition, optionally paired with the digest of the parsed manifest bytes."""
     root = Path(root).resolve()
-    return _load_checked(root, verify)
+    payload = _read_json_bytes(root / 'decomposition.json')
+    manifest = _validate_manifest(root, _decode_json(payload), verify)
+    return (manifest, hashlib.sha256(payload).hexdigest()) if with_digest else manifest
 
 
 def _analysis_request(root, manifest):

@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import tempfile
 import unittest
@@ -17,9 +18,12 @@ from jsonschema import Draft202012Validator
 from PIL import Image
 
 from character_decomposition import create_decomposition, load_decomposition
+from decomposition_assisted import ingest_reconstruction, request_reconstruction
 from decomposition_fixtures import FIXTURE_ORIGIN, make_fixture
+import decomposition_package
 from decomposition_package import export_decomposition
 import export_spine_json
+import production_contracts
 from production_contracts import file_sha, load_project
 from production_fixture import fixture_provenance, track, write_json
 from production_render import _character_layers, transform_point
@@ -95,17 +99,18 @@ def clips():
     ]
 
 
-def build_project(root, run, records=None, change=None, scale=1.5):
+def build_project(root, run, records=None, change=None, scale=1.5, *, fixture=True, resampling='nearest'):
     """A production character cut from the decomposition: same parts, parents, pivots and order."""
     manifest = load_decomposition(run)
     parts = {item['id']: item for item in manifest['components']}
     (root / 'art').mkdir(parents=True)
+    provenance = fixture_provenance() if fixture else {'kind': 'import', 'origin': 'Exporter test input', 'fixture': False}
 
     def picture(name, image):
         path = root / 'art' / (name + '.png')
         image.save(path)
         return {'path': 'art/' + path.name, 'sha256': file_sha(path), 'size': list(image.size),
-                'provenance': fixture_provenance()}
+                'provenance': provenance}
 
     def local(name, point):
         margin = 3 if name == 'eyes' else 0
@@ -145,17 +150,17 @@ def build_project(root, run, records=None, change=None, scale=1.5):
             anchor = [min(max(point[i], 0), size[i]) for i in (0, 1)]
             parent['anchors']['to-' + part['id']] = anchor
             part.update(parent_anchor='to-' + part['id'], offset=[point[i] - anchor[i] for i in (0, 1)])
-    cast = {'schema_version': 1, 'kind': 'cast', 'id': 'cast', 'version': '1.0.0', 'fixture': True, 'props': [],
+    cast = {'schema_version': 1, 'kind': 'cast', 'id': 'cast', 'version': '1.0.0', 'fixture': fixture, 'props': [],
             'characters': [{
                 'id': 'robot', 'version': '1.0.0', 'name': 'Robot', 'dimensions': {'width': 32, 'height': 40},
                 'relative_scale': scale, 'views': ['front'], 'components': components, 'capabilities': {},
                 'identity': {'proportions': {}, 'palette': {}, 'materials': [], 'markings': [], 'asymmetries': [],
                              'allowed_facings': ['front'], 'forbid_mirror': True},
-                'costumes': [{'id': 'default', 'differences': [], 'drawings': {}}], 'provenance': fixture_provenance()}]}
+                'costumes': [{'id': 'default', 'differences': [], 'drawings': {}}], 'provenance': provenance}]}
     records = clips() if records is None else records
-    project = {'schema_version': 1, 'kind': 'project', 'id': 'robot-project', 'version': '1.0.0', 'fixture': True,
+    project = {'schema_version': 1, 'kind': 'project', 'id': 'robot-project', 'version': '1.0.0', 'fixture': fixture,
                'render': {'width': 64, 'height': 64, 'fps': {'numerator': 24000, 'denominator': 1001}, 'color_space': 'srgb',
-                          'alpha': 'straight', 'resampling': 'nearest', 'background': '#00000000'},
+                          'alpha': 'straight', 'resampling': resampling, 'background': '#00000000'},
                'limits': {'max_frames': 100, 'max_assets': 64, 'max_source_pixels': 100000,
                           'max_work_bytes': 256 * 1024 * 1024, 'max_generation_calls': 0}}
     if change is not None:
@@ -171,23 +176,33 @@ def build_project(root, run, records=None, change=None, scale=1.5):
     return root
 
 
+def single(value):
+    return struct.unpack('<f', struct.pack('<f', value))[0]
+
+
+def just_before(value):
+    bits, = struct.unpack('<I', struct.pack('<f', value))
+    return struct.unpack('<f', struct.pack('<I', bits - 1))[0]
+
+
 def sample(timeline, time, rest):
     """Evaluate one Spine timeline: setup value without keys, stepped or linear between keys."""
     names = [name for name in timeline[0] if name not in ('time', 'curve')] if timeline else list(rest)
-    if not timeline or time < timeline[0]['time'] - 1e-9:
+    if not timeline or time < single(timeline[0]['time']):
         return rest
-    index = max(i for i, key in enumerate(timeline) if key['time'] <= time + 2e-6)
+    index = max(i for i, key in enumerate(timeline) if single(key['time']) <= time)
     key = timeline[index]
     if index + 1 == len(timeline) or key.get('curve') == 'stepped':
         return {name: key[name] for name in names}
     following = timeline[index + 1]
-    fraction = max(0, (time - key['time']) / (following['time'] - key['time']))
+    fraction = (time - single(key['time'])) / (single(following['time']) - single(key['time']))
     return {name: key[name] + (following[name] - key[name]) * fraction for name in names}
 
 
 def spine_pose(document, animation, time):
     """Return [(attachment, four Y-up corners)] in draw order, written from Spine's documented rules."""
     animation = document['animations'][animation] if animation else {'bones': {}}
+    time = single(time)
     world = {}
     for bone in document['bones']:
         timelines = animation['bones'].get(bone['name'], {})
@@ -201,7 +216,7 @@ def spine_pose(document, animation, time):
     for slot in document['slots']:
         shown = slot['attachment']
         for key in animation.get('slots', {}).get(slot['name'], {}).get('attachment', []):
-            if key['time'] <= time + 2e-6:
+            if single(key['time']) <= time:
                 shown = key['name']
         if shown is None:
             continue
@@ -268,6 +283,17 @@ class SpineCase(unittest.TestCase):
     def features(self, report):
         return {(item['feature'], item['disposition']): item['count'] for item in report['features']}
 
+    def decompose(self, *, fixture=True, pixel_art=False, parents=None):
+        art = self.shared / 'art'
+        annotation = json.loads((art / 'annotation.json').read_bytes())
+        annotation['extensions']['fixture'] = fixture
+        for item in annotation['components']:
+            item['parent_id'] = (parents or {}).get(item['id'], item['parent_id'])
+        run = self.home / 'run'
+        create_decomposition(art / 'source.png', run, annotations=annotation, origin='Exporter test input',
+                             fixture=fixture, pixel_art=pixel_art)
+        return run
+
 
 class SetupPoseTests(SpineCase):
     def test_setup_pose_rebuilds_the_character_pixel_for_pixel(self):
@@ -275,6 +301,7 @@ class SetupPoseTests(SpineCase):
         code, stdout, stderr = self.command()
         self.assertEqual((code, stderr), (0, ''))
         self.assertIs(json.loads(stdout)['integration_verified'], False)
+        self.assertEqual(list(self.home.glob('.spine-*')), [])
         document, _ = self.read()
         canvas = Image.new('RGBA', (32, 40))
         for name, corners in spine_pose(document, None, 0):
@@ -304,6 +331,7 @@ class SetupPoseTests(SpineCase):
             self.assertEqual(world[item['id']], (item['pivot'][0] - 16, 40 - item['pivot'][1]))
             self.assertEqual(parents[item['id']], item['parent_id'] or 'root')
         self.assertIsNone(report['production'])
+        self.assertNotIn('fps', document['skeleton'])
         self.assertEqual(self.features(report), {('component', 'preserved'): 11, ('nearest-filter', 'unsupported'): 1})
 
     def test_outputs_match_the_checked_in_schemas_and_their_own_hashes(self):
@@ -323,13 +351,16 @@ class SetupPoseTests(SpineCase):
 
     def test_run_package_and_zip_give_identical_bytes(self):
         outputs = []
+        expected = file_sha(self.run_dir / 'decomposition.json')
         for name in (None, 'package', 'package.zip'):
             source = self.run_dir
             if name:
                 source = self.home / name
                 export_decomposition(self.run_dir, source)
-            self.assertEqual(self.command(source=source, destination=self.home / f'out-{name}')[0], 0)
-            outputs.append(tree(self.home / f'out-{name}'))
+            out = self.home / f'out-{name}'
+            self.assertEqual(self.command(source=source, destination=out)[0], 0)
+            self.assertEqual(self.read(out)[1]['source']['decomposition_sha256'], expected)
+            outputs.append(tree(out))
         self.assertEqual(outputs[0], outputs[1])
         self.assertEqual(outputs[0], outputs[2])
 
@@ -355,6 +386,28 @@ class SetupPoseTests(SpineCase):
         self.assertTrue(all('reason' in item for item in report['features'] if item['disposition'] != 'preserved'))
         self.assertIs(report['source']['fixture'], False)
 
+    def test_inferred_artwork_is_reported_but_only_observed_artwork_is_exported(self):
+        fixture = make_fixture(self.home / 'art', 'overlap')
+        run = self.home / 'run'
+        create_decomposition(fixture.source, run, annotations=fixture.annotation, fixture=True,
+                             origin=FIXTURE_ORIGIN, mode='assisted')
+        arm = next(part for part in fixture.components if part['id'] == 'anatomical-left-arm')
+        job = request_reconstruction(run, 'torso', 'Test fully occluded pixels behind the arm.',
+                                     hidden_mask=fixture.root / arm['mask'], allow_reconstruction=True)
+        receipt = job['receipt_template']
+        receipt.update(author='Exporter test', note='Deterministic fixture artwork.',
+                       model_call={'id': None, 'model': None, 'parameters': None, 'unavailable_reason': 'Fixture only'})
+        generated = self.home / 'inferred.png'
+        Image.new('RGBA', fixture.size, '#8C54A0').save(generated)
+        path = self.home / 'receipt.json'
+        write_json(path, receipt)
+        ingest_reconstruction(run, 'torso', generated, path, allow_reconstruction=True)
+        torso = next(part for part in load_decomposition(run)['components'] if part['id'] == 'torso')
+        code, _, stderr = self.command(source=run)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(self.features(self.read()[1])[('inferred-artwork', 'unsupported')], 1)
+        self.assertEqual((self.out / 'images/torso.png').read_bytes(), (run / torso['asset']['path']).read_bytes())
+
 
 class AnimationTests(SpineCase):
     def test_every_clip_frame_matches_the_production_renderer(self):
@@ -367,6 +420,8 @@ class AnimationTests(SpineCase):
         pivot = next(item['pivot'] for item in self.manifest['components'] if item['id'] == base['id'])
         scale = actor['relative_scale']
         self.assertEqual(scale, 1.5)
+        self.assertEqual(document['skeleton']['fps'], 24000 / 1001)
+        self.assertEqual(report['production']['project_sha256'], file_sha(self.project / 'project.json'))
         images = tree(self.out / 'images')
 
         def convert(point):
@@ -376,7 +431,7 @@ class AnimationTests(SpineCase):
             length = record['duration_frames']
             animation = document['animations'][record['id']]
             times = [key['time'] for bone in animation['bones'].values() for timeline in bone.values() for key in timeline]
-            self.assertAlmostEqual(max(times), length * 1001 / 24000, places=6)
+            self.assertEqual(max(times), length * 1001 / 24000)
             instance = {'id': 'one', 'character': CHARACTER, 'viewpoint': 'front', 'facing': 'front', 'costume': 'default',
                         'position': [0, 0], 'z': 0, 'tracks': {}, 'requirements': {}, 'bindings': {},
                         'clips': [{'clip': record['id'] + '@1.0.0', 'start_frame': 0, 'end_frame': length + 3,
@@ -402,6 +457,62 @@ class AnimationTests(SpineCase):
         last, between = (spine_pose(document, 'nod', frame * 1001 / 24000) for frame in (5, 5.9))
         self.assertEqual(between, last)
 
+    def test_discrete_keys_use_authored_frame_boundaries(self):
+        code, _, stderr = self.command('--project', self.project, '--character', CHARACTER)
+        self.assertEqual(code, 0, stderr)
+        document, _ = self.read()
+
+        def attachments(animation, time):
+            return {name for name, _ in spine_pose(document, animation, time)}
+
+        for animation, frame, before, after in (
+                ('idle', 4, {'mouth', 'eyes/default'}, {'mouth/open', 'eyes/default'}),
+                ('idle', 8, {'mouth/open', 'eyes/default'}, {'mouth'}),
+                ('idle', 9, {'mouth'}, {'mouth', 'eyes/default'}),
+                ('nod', 6, {'mouth/open'}, {'mouth'}),
+                ('leave', 10, {'mouth'}, set())):
+            with self.subTest(animation=animation, frame=frame):
+                time = frame * 1001 / 24000
+                names = {'mouth', 'mouth/open', 'eyes/default'} if animation == 'idle' else {'mouth', 'mouth/open'}
+                self.assertEqual(attachments(animation, just_before(time)) & names, before)
+                seen = attachments(animation, time)
+                self.assertEqual(seen & names, after)
+                if animation == 'leave':
+                    self.assertFalse(seen)
+
+        events = document['animations']['idle']['events']
+        for frame, name in ((2, 'grab'), (6, 'step')):
+            start, end = just_before(frame * 1001 / 24000), single(frame * 1001 / 24000)
+            self.assertEqual([key['name'] for key in events if start < single(key['time']) <= end], [name])
+
+    def test_static_parts_follow_ancestor_visibility_motion_and_exit(self):
+        parents = {'status-lights': 'badge', 'anatomical-right-arm': None, 'anatomical-left-arm': 'anatomical-right-arm'}
+        run = self.decompose(parents=parents)
+        attached = {'badge', 'status-lights'}
+        detached = {'anatomical-right-arm', 'anatomical-left-arm'}
+        static = attached | detached
+        leave = clips()[2]
+        leave['tracks']['body']['torso'] = {'visible': keys('step', (0, True), (3, False), (6, True))}
+
+        def change(root, actor, records):
+            actor['components'] = [part for part in actor['components'] if part['id'] not in static]
+
+        project = build_project(self.home / 'project', run, [leave, clips()[4]], change)
+        code, _, stderr = self.command('--project', project, '--character', CHARACTER, source=run)
+        self.assertEqual(code, 0, stderr)
+        document, _ = self.read()
+        for frame, expected in ((0, static), (3, detached), (6, static), (10, set())):
+            with self.subTest(frame=frame):
+                seen = {name for name, _ in spine_pose(document, 'leave', frame * 1001 / 24000)}
+                self.assertEqual(seen & static, expected)
+        self.assertTrue(static.isdisjoint(document['animations']['leave']['bones']))
+        self.assertTrue(static.isdisjoint(document['animations']['freeze']['slots']))
+        initial = dict(spine_pose(document, 'leave', 0))
+        moved = dict(spine_pose(document, 'leave', 6 * 1001 / 24000))
+        for name in static:
+            self.assertAlmostEqual(moved[name][0][0] - initial[name][0][0], -12 / 1.5, places=5)
+            self.assertAlmostEqual(moved[name][0][1] - initial[name][0][1], -3 / 1.5, places=5)
+
     def test_losses_and_events_are_listed(self):
         def change(root, actor, records):
             by_id = {part['id']: part for part in actor['components']}
@@ -412,6 +523,7 @@ class AnimationTests(SpineCase):
             Image.new('RGBA', (32, 40)).save(full)
             records[0]['full_frames'] = [{'start_frame': 1, 'end_frame': 2, 'pivot': [0, 0], 'viewpoint': 'front',
                 'image': {'path': 'art/full.png', 'sha256': file_sha(full), 'size': [32, 40], 'provenance': fixture_provenance()}}]
+            by_id['head']['anchors']['prop-mount'] = [0, 0]
             actor['components'] = [part for part in actor['components'] if part['id'] != 'badge']
         project = build_project(self.home / 'project', self.run_dir, change=change)
         self.assertEqual(self.command('--project', project, '--character', CHARACTER)[0], 0)
@@ -421,7 +533,7 @@ class AnimationTests(SpineCase):
             ('static-component', 'approximated'): 1, ('component-mask', 'unsupported'): 1,
             ('full-frame-drawing', 'unsupported'): 1, ('actor-scale', 'approximated'): 1,
             ('loop-root-motion', 'approximated'): 1, ('playback-rules', 'unsupported'): 7, ('event', 'preserved'): 2,
-            ('event-binding', 'unsupported'): 1, ('contact', 'unsupported'): 1})
+            ('event-binding', 'unsupported'): 1, ('contact', 'unsupported'): 1, ('production-anchor', 'unsupported'): 21})
         self.assertEqual(document['events'], {'step': {}, 'grab': {}})
         self.assertEqual([(event['name'], event['string']) for event in document['animations']['idle']['events']],
                          [('grab', 'attach'), ('step', 'marker')])
@@ -429,6 +541,54 @@ class AnimationTests(SpineCase):
         self.assertEqual(report['production']['clips'][2],
                          {'clip': 'leave@1.0.0', 'animation': 'leave', 'mode': 'once', 'completion': 'exit', 'frames': 10})
         self.assertNotIn('badge', {name for item in document['animations'].values() for name in item['bones']})
+
+    def test_unused_drawings_count_only_drawings_never_shown_in_selected_clips(self):
+        def change(root, actor, records):
+            mouth = next(part for part in actor['components'] if part['id'] == 'mouth')
+            for name in ('smile', 'frown'):
+                mouth['drawings'][name] = copy.deepcopy(mouth['drawings']['open'])
+            mouth_track = records[0]['tracks']['mouth']['mouth']
+            mouth_track['drawing'] = keys('step', (0, 'default'), (4, 'open'), (8, 'smile'), (9, 'default'))
+            mouth_track['visible'] = keys('step', (0, True), (8, False), (9, True))
+
+        project = build_project(self.home / 'project', self.run_dir, clips()[:2], change)
+        options = ('--project', project, '--character', CHARACTER)
+        for selection, expected in (((), 2), (('--clip', 'walk@1.0.0'), 3)):
+            with self.subTest(selection=selection):
+                out = self.home / f'out-{expected}'
+                code, _, stderr = self.command(*options, *selection, destination=out)
+                self.assertEqual(code, 0, stderr)
+                document, report = self.read(out)
+                names = document['skins'][0]['attachments']['mouth']
+                self.assertEqual(set(names), {'mouth', 'mouth/open'} if not selection else {'mouth'})
+                self.assertEqual(self.features(report)[('unused-drawing', 'unsupported')], expected)
+
+    def test_nearest_filter_is_reported_if_either_input_requests_it(self):
+        non_pixel = self.decompose()
+        smooth = build_project(self.home / 'smooth', non_pixel, resampling='bilinear')
+        for source, project, expected in ((non_pixel, self.project, 1), (non_pixel, smooth, 0),
+                                          (self.run_dir, smooth, 1), (self.run_dir, self.project, 1)):
+            with self.subTest(source=source.name, project=project.name):
+                out = self.home / f'{source.parent.name}-{project.name}-{expected}'
+                code, _, stderr = self.command('--project', project, '--character', CHARACTER, source=source, destination=out)
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(self.features(self.read(out)[1]).get(('nearest-filter', 'unsupported'), 0), expected)
+
+    def test_fixture_labels_cover_both_inputs(self):
+        nonfixture_run = self.decompose(fixture=False)
+        nonfixture_project = build_project(self.home / 'nonfixture', nonfixture_run, fixture=False)
+        for source_flag, source in ((True, self.run_dir), (False, nonfixture_run)):
+            for project_flag, project in ((True, self.project), (False, nonfixture_project)):
+                with self.subTest(source_fixture=source_flag, project_fixture=project_flag):
+                    out = self.home / f'out-{source_flag}-{project_flag}'
+                    code, stdout, stderr = self.command('--project', project, '--character', CHARACTER,
+                                                        source=source, destination=out)
+                    self.assertEqual(code, 0, stderr)
+                    self.assertIs(json.loads(stdout)['fixture'], source_flag or project_flag)
+                    document, report = self.read(out)
+                    self.assertIs(report['source']['fixture'], source_flag)
+                    self.assertIs(report['production']['fixture'], project_flag)
+                    self.assertIn('mouth/open', document['skins'][0]['attachments']['mouth'])
 
     def test_clip_choice_and_two_versions_of_one_clip(self):
         records = [*clips()[:2], clip('idle', 3, 'hold', 'hold', {}, version='2.0.0')]
@@ -498,11 +658,20 @@ class RejectionTests(SpineCase):
             del records[0]['tracks']['mouth'], records[3]['tracks']['mouth']
 
         def move(root, actor, records):
-            part('mouth', parent='torso', parent_anchor='top')(root, actor, records)
+            # Keep the exact original mouth-to-head bone offset even with a different parent.
+            by_id = {item['id']: item for item in actor['components']}
+            head, mouth, torso = (by_id[name] for name in ('head', 'mouth', 'torso'))
+            anchor = head['anchors'][mouth['parent_anchor']]
+            offset = [anchor[i] + mouth['offset'][i] - head['pivot'][i] - torso['anchors']['top'][i] + torso['pivot'][i]
+                      for i in (0, 1)]
+            part('mouth', parent='torso', parent_anchor='top', offset=offset)(root, actor, records)
         for index, change in enumerate((reorder, rename, move)):
             with self.subTest(change.__name__):
                 project = build_project(self.home / f'other-{index}', self.run_dir, change=change)
-                self.rejects('SPINE_CHARACTER', '--project', project, '--character', CHARACTER)
+                error = self.rejects('SPINE_CHARACTER', '--project', project, '--character', CHARACTER)
+                if change is move:
+                    self.assertEqual(error['asset'], 'mouth')
+                    self.assertIn('another parent', error['message'])
 
     def test_animated_part_needs_an_approved_pivot(self):
         art = self.shared / 'art'
@@ -514,11 +683,18 @@ class RejectionTests(SpineCase):
         error = self.rejects('SPINE_PIVOT', '--project', self.project, '--character', CHARACTER, source=self.home / 'run')
         self.assertEqual(error['asset'], 'mouth')
 
-    def test_drawing_of_another_costume_or_with_a_reserved_name(self):
+    def test_drawing_of_another_viewpoint_costume_or_with_a_reserved_name(self):
         def costume(root, actor, records):
             actor['costumes'].append({'id': 'winter', 'differences': [], 'drawings': {}})
             next(item for item in actor['components'] if item['id'] == 'mouth')['drawings']['open']['costume'] = 'winter'
         self.rejects_project('SPINE_DRAWING', costume)
+
+        def viewpoint(root, actor, records):
+            actor['views'].append('side-left')
+            next(item for item in actor['components'] if item['id'] == 'mouth')['drawings']['open']['viewpoint'] = 'side-left'
+
+        other_view = build_project(self.home / 'viewpoint', self.run_dir, change=viewpoint)
+        self.rejects('SPINE_DRAWING', '--project', other_view, '--character', CHARACTER)
 
         def reserved(root, actor, records):
             drawings = next(item for item in actor['components'] if item['id'] == 'mouth')['drawings']
@@ -582,6 +758,48 @@ class RejectionTests(SpineCase):
             (project / 'project.json').write_bytes(payload)
             self.rejects('SPINE_PROJECT', '--project', project, '--character', CHARACTER)
 
+    def test_manifest_read_failures_are_sanitized(self):
+        original = Path.open
+        options = ('--project', self.project, '--character', CHARACTER)
+        for path, code in ((self.project / 'project.json', 'SPINE_PROJECT'),
+                           (self.run_dir / 'decomposition.json', 'SPINE_DECOMPOSITION')):
+            def unreadable(candidate, *args, **kwargs):
+                if candidate == path:
+                    raise PermissionError(f'cannot read {candidate}')
+                return original(candidate, *args, **kwargs)
+
+            with self.subTest(code=code), mock.patch.object(Path, 'open', unreadable):
+                self.rejects(code, *options)
+
+    def test_changed_package_manifest_cannot_pass_as_the_verified_snapshot(self):
+        package = self.home / 'package'
+        export_decomposition(self.run_dir, package)
+        original = decomposition_package.verify_package
+
+        def verify_then_change(root):
+            receipt = original(root)
+            path = root / 'decomposition.json'
+            path.write_bytes(path.read_bytes() + b'\n')
+            return receipt
+
+        with mock.patch.object(decomposition_package, 'verify_package', side_effect=verify_then_change):
+            self.rejects('SPINE_DECOMPOSITION', source=package)
+
+    def test_changed_clip_cannot_pass_as_the_verified_reference(self):
+        project = build_project(self.home / 'project', self.run_dir, clips()[:1])
+        target = project / 'clip-0.json'
+
+        def hash_then_change(path):
+            digest = file_sha(path)
+            if path == target:
+                record = json.loads(path.read_bytes())
+                record['id'] = 'revised'
+                write_json(path, record)
+            return digest
+
+        with mock.patch.object(production_contracts, 'file_sha', side_effect=hash_then_change):
+            self.rejects('SPINE_PROJECT', '--project', project, '--character', CHARACTER)
+
     def test_limits(self):
         for name, options in (('MAX_CLIP_FRAMES', ('--project', self.project, '--character', CHARACTER)),
                               ('MAX_TOTAL_BYTES', ()), ('MAX_PARTS', ())):
@@ -613,6 +831,39 @@ class RejectionTests(SpineCase):
 
 
 class ContractTests(SpineCase):
+    def test_manifest_hashes_remain_bound_to_the_loaded_bytes(self):
+        animate = export_spine_json.Animator.animation
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                run = self.home / f'run-{remove}'
+                project = self.home / f'project-{remove}'
+                shutil.copytree(self.run_dir, run)
+                shutil.copytree(self.project, project)
+                paths = run / 'decomposition.json', project / 'project.json'
+                expected = tuple(file_sha(path) for path in paths)
+
+                def animate_after_change(animator, clip):
+                    for path in paths:
+                        if remove:
+                            path.unlink()
+                        else:
+                            value = json.loads(path.read_bytes())
+                            if path.name == 'project.json':
+                                value['id'] = 'revised'
+                            else:
+                                value['revision'] += 1
+                            write_json(path, value)
+                    return animate(animator, clip)
+
+                out = self.home / f'out-{remove}'
+                with mock.patch.object(export_spine_json.Animator, 'animation', animate_after_change):
+                    code, _, stderr = self.command('--project', project, '--character', CHARACTER, '--clip', 'idle@1.0.0',
+                                                    source=run, destination=out)
+                self.assertEqual((code, stderr), (0, ''))
+                _, report = self.read(out)
+                self.assertEqual((report['source']['decomposition_sha256'], report['production']['project_sha256']), expected)
+                self.assertEqual(report['production']['project'], 'robot-project@1.0.0')
+
     def test_broken_skeletons_are_refused(self):
         self.command('--project', self.project, '--character', CHARACTER)
         document, report = self.read()
@@ -624,11 +875,17 @@ class ContractTests(SpineCase):
             yield 'second root', lambda d: d['bones'][1].pop('parent')
             yield 'repeated bone', lambda d: d['bones'].append(d['bones'][-1])
             yield 'missing attachment', lambda d: d['slots'][0].update(attachment='secret')
+            yield 'missing slot bone', lambda d: d['slots'][0].update(bone='secret')
             yield 'missing slot', lambda d: d['slots'].pop()
+            yield 'repeated attachment', lambda d: d['skins'][0]['attachments']['head'].update(
+                mouth=d['skins'][0]['attachments']['mouth']['mouth'])
             yield 'unknown bone', lambda d: d['animations']['idle']['bones'].update(secret={})
+            yield 'unknown slot', lambda d: d['animations']['idle']['slots'].update(
+                secret={'attachment': [{'time': 0, 'name': None}]})
             yield 'unknown picture', lambda d: d['animations']['idle']['slots']['mouth']['attachment'][0].update(name='secret')
             yield 'unsorted keys', lambda d: d['animations']['idle']['bones']['head']['rotate'].reverse()
             yield 'unknown event', lambda d: d['events'].pop('step')
+            yield 'unsorted events', lambda d: d['animations']['idle']['events'].reverse()
             yield 'infinite value', lambda d: d['bones'][1].update(x=math.inf)
             yield 'old hash', lambda d: d['bones'][1].update(x=99)
         for name, edit in edits():
