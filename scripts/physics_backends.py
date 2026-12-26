@@ -523,9 +523,12 @@ def _slot(slot_root=None):
                 (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino) and
                 opened.st_nlink == 1 and
                 (not hasattr(os, 'getuid') or opened.st_uid == os.getuid()) and
-                (os.name != 'posix' or opened.st_mode & 0o022 == 0) and
                 not getattr(named, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0),
                 'PHYSICS_LOCK', 'Worker lock file is unsafe.')
+        # Older versions create this persistent file according to the umask.
+        # Its directory is private, so secure the validated file in place.
+        if os.name == 'posix' and stat.S_IMODE(opened.st_mode) != 0o600:
+            os.fchmod(descriptor, 0o600)
         if os.name == 'nt':
             import msvcrt
             try:

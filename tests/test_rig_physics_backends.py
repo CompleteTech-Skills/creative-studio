@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -199,6 +200,22 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                     os.environ['HATCH_PHYSICS_SLOT_ROOT']=str(self.root/'isolated')
                     with physics._slot():
                         error_code(self,'PHYSICS_BUSY',physics._slot().__enter__)
+
+    @unittest.skipUnless(os.name == 'posix','POSIX file permissions')
+    def test_existing_main_lock_is_accepted_and_secured(self):
+        owner=str(os.getuid())
+        default=self.root/('hatch-physics-workers-'+owner)
+        explicit=self.root/'explicit-slot'
+        for root in (default,explicit):
+            root.mkdir(mode=0o700)
+            lock=root/'.slot.rig.lock'
+            lock.touch();lock.chmod(0o664)
+            with self.subTest(root=root.name), patch.object(physics.tempfile,'gettempdir',return_value=str(self.root)), patch.dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=''):
+                argument=None if root == default else root
+                with physics._slot(argument):
+                    self.assertEqual(stat.S_IMODE(lock.stat().st_mode),0o600)
+                    error_code(self,'PHYSICS_BUSY',physics._slot(argument).__enter__)
+                with physics._slot(argument):pass
 
     def test_unsafe_slot_roots_are_rejected_before_launch(self):
         private=self.root/'private';private.mkdir(mode=0o700)
