@@ -559,6 +559,18 @@ class CueTests(unittest.TestCase):
         error = self.rejects('FOLEY_LIMIT', foley.cue_sheet, load_project(self.root), scene_id='first-scene')
         self.assertEqual(used + 2, error['observed'])
 
+        # An edited take keeps the generated path but can no longer share it.
+        edited = bytearray((self.root / path).read_bytes())
+        edited[46] ^= 1  # Change one PCM sample without changing the size or rate.
+        (self.root / path).write_bytes(edited)
+        with self.edit('first-scene.json') as scene:
+            for shot in scene['shots']:
+                shot['audio'][0]['file']['sha256'] = hashlib.sha256(edited).hexdigest()
+        error = self.rejects('FOLEY_EXISTS', foley.export_cues, self.root, target, shot_id='exchange')
+        self.assertEqual(path, error['asset'])
+        self.assertFalse(target.exists())
+        self.assertEqual(edited, (self.root / path).read_bytes())
+
     def test_source_budget_includes_rewritten_scene_and_only_new_wavs(self):
         self.second_shot()
         _, sheet, folder = self.export()

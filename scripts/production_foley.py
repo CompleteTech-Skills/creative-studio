@@ -426,6 +426,13 @@ def _track(bundle, shot, events, footstep, seed, rate, *, scene_start):
 def _check_inventory(bundle, scene, result, files):
     contracts, _, _ = _production()
     inventory = bundle['inventory']
+    for track in result.values():
+        source = track['audio'][0]['file']
+        path = source['path']
+        if path in inventory:
+            _fail_unless(inventory[path]['sha256'] == source['sha256'], 'FOLEY_EXISTS',
+                         'The project already uses this foley path for different content.', asset=path,
+                         correction='Move the existing asset and update its references, or choose another seed.')
     new_paths = files.keys() - inventory.keys()
     required = len(inventory) + len(new_paths)
     max_assets = bundle['project']['limits']['max_assets']
