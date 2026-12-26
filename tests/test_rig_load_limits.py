@@ -776,24 +776,51 @@ class PartialLimitTests(unittest.TestCase):
                 else:
                     self.assertTrue(report['asset'])
 
-    def test_shared_budget_cannot_relax_bundle_admission_limits(self):
+    def test_shared_budget_uses_stricter_admission_limits(self):
         manifest = self.rig.manifest
         for loader, descriptor in ((load_geometry, manifest['geometry']),
                                    (load_weights, manifest['skins'][0])):
-            for key in ('dependency_bytes', 'memory_bytes', 'archive_files'):
-                with self.subTest(loader=loader.__name__, key=key):
-                    budget = LoadBudget(dict(DEFAULT_LIMITS))
-                    with patch('rig_load_limits.scan_bundle') as scan:
+            for limits in ({'memory_bytes': 35 * 1024**2},
+                           {'dependency_bytes': 512 * 1024**2},
+                           {'archive_files': DEFAULT_LIMITS['archive_files'] - 1},
+                           None, {'fps': 24}):
+                with self.subTest(loader=loader.__name__, limits=limits):
+                    original = dict(DEFAULT_LIMITS, memory_bytes=4 * 1024**3)
+                    budget = LoadBudget(original)
+                    loader(self.root, descriptor, limits, budget=budget)
+                    self.assertIs(budget.limits, original)
+                    self.assertEqual(original['memory_bytes'], 4 * 1024**3)
+            for key, code in (('memory_bytes', 'RIG_LIMIT_MEMORY'),
+                              ('dependency_bytes', 'RIG_LIMIT_BINARY'),
+                              ('archive_files', 'RIG_LIMIT_BINARY')):
+                for tighter in ('call', 'budget'):
+                    with self.subTest(loader=loader.__name__, key=key, tighter=tighter):
+                        original = dict(DEFAULT_LIMITS)
+                        budget = LoadBudget(original)
+                        if tighter == 'budget':
+                            original[key] = 1
+                            limits = None
+                        else:
+                            limits = {key: 1}
                         with self.assertRaises(RigError) as caught:
-                            loader(self.root, descriptor, {key: 1}, budget=budget)
-                    self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT')
-                    self.assertEqual(caught.exception.report['asset'], key)
-                    scan.assert_not_called()
-            # A budget with equal or tighter ceilings remains usable.
-            budget = LoadBudget(dict(DEFAULT_LIMITS))
-            loader(self.root, descriptor, {'fps': 24}, budget=budget)
-            budget = LoadBudget(dict(DEFAULT_LIMITS, dependency_bytes=DEFAULT_LIMITS['dependency_bytes'] - 1))
-            loader(self.root, descriptor, {'fps': 24}, budget=budget)
+                            loader(self.root, descriptor, limits, budget=budget)
+                        self.assertEqual(caught.exception.report['code'], code)
+                        self.assertIs(budget.limits, original)
+
+    def test_shared_budget_checks_existing_usage_before_scanning(self):
+        descriptor = self.rig.manifest['geometry']
+        for key, field, code in (('memory_bytes', 'memory', 'RIG_LIMIT_MEMORY'),
+                                 ('dependency_bytes', 'input_bytes', 'RIG_LIMIT_BINARY')):
+            with self.subTest(key=key):
+                original = dict(DEFAULT_LIMITS)
+                budget = LoadBudget(original)
+                setattr(budget, field, 40 * 1024**2)
+                with patch('rig_load_limits.scan_bundle') as scan:
+                    with self.assertRaises(RigError) as caught:
+                        load_geometry(self.root, descriptor, {key: 35 * 1024**2}, budget=budget)
+                self.assertEqual(caught.exception.report['code'], code)
+                self.assertIs(budget.limits, original)
+                scan.assert_not_called()
 
     def test_invalid_values_are_structured_errors(self):
         for name, reader in self.readers.items():

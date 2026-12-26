@@ -295,14 +295,22 @@ def _materialize_array(payload, shape, dtype, offset, fortran):
 def _read_bundle(path: Path, limits: dict, budget=None, kind=None, expected_hash=None, descriptor=None,
                  max_total_morph_targets=None) -> tuple[dict, dict]:
     from rig_load_limits import LoadBudget, scan_bundle, read_bundle_member
-    if budget is not None:
-        # scan_bundle uses these budget ceilings before or during admission.
-        for key in ('dependency_bytes', 'memory_bytes', 'archive_files'):
-            require(budget.limits[key] <= limits[key], 'RIG_LIMIT',
-                    'Shared load budget exceeds the requested limit.', asset=key,
-                    expected=limits[key], observed=budget.limits[key])
     budget = budget if budget is not None else LoadBudget(limits)
-    metadata, headers, snapshot = scan_bundle(path, limits, budget, expected_hash)
+    original_limits = budget.limits
+    effective = dict(original_limits)
+    for key in ('dependency_bytes', 'memory_bytes', 'archive_files'):
+        effective[key] = min(original_limits[key], limits[key])
+    try:
+        budget.limits = effective
+        require(budget.memory <= effective['memory_bytes'], 'RIG_LIMIT_MEMORY',
+                'Aggregate native load estimate exceeds the caller/manifest budget.',
+                expected=effective['memory_bytes'], observed=budget.memory)
+        require(budget.input_bytes <= effective['dependency_bytes'], 'RIG_LIMIT_BINARY',
+                'Aggregate native input files exceed the dependency byte budget.',
+                expected=effective['dependency_bytes'], observed=budget.input_bytes)
+        metadata, headers, snapshot = scan_bundle(path, limits, budget, expected_hash)
+    finally:
+        budget.limits = original_limits
     _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_morph_targets)
     arrays = {}
     try:
