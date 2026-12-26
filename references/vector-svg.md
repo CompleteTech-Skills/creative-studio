@@ -9,9 +9,9 @@ python scripts/vector_svg.py render --file hero.svg --output hero.png --width 10
 python scripts/vector_svg.py render --file hero.svg --output head.png --layer head --dpi 192
 ```
 
-Both commands print JSON. Failures print a JSON error to stderr and exit with status 2. An error
-gives the line in the SVG and never repeats a value or the local path. `render` never replaces an
-existing file.
+Both commands print JSON. Artwork, size and file errors print JSON to stderr and exit with status 2.
+Errors include the line when it is available and omit input values and local paths. `render` creates
+a new file. Input and output paths must be valid UTF-8.
 
 ## Layers
 
@@ -25,11 +25,13 @@ group in the editor first.
 | `svg_id`, `label` | The original `id` and the Inkscape layer name, or null. |
 | `visible` | False when the layer has `display: none`. The composite leaves it out. `--layer` still draws it. |
 | `matrix` | The layer's `transform` as SVG `[a, b, c, d, e, f]`, with `transform-origin` applied. |
-| `transform_origin` | An explicit `transform-origin` in `viewBox` units, or null. |
+| `transform_origin` | An explicit `transform-origin` in `viewBox` units, or null. Percentage positions use the box dimensions measured from the coordinate system origin. |
 | `shapes` | How many shapes the layer draws. |
 
 Every render covers the whole document canvas, so separately drawn layers stack without offsets.
-Repeat `--layer` to combine layers. They are painted in document order.
+Repeat `--layer` to combine layers in document order. The top-level `opacity` field from `inspect`
+gives the root opacity. It fades the result after the requested layers are combined. When root
+opacity is below 1, stacking separately rendered PNGs can give different opacity where layers overlap.
 
 ## Size
 
@@ -38,6 +40,9 @@ Without options, one SVG pixel is one output pixel. `--dpi` scales from 96 DPI. 
 `preserveAspectRatio` says. A canvas that ends inside a pixel is rounded up. An output has at most
 16,384 pixels per side and 16,777,216 in all.
 
+Inline CSS `width` and `height` on the root take precedence over its XML dimensions. Use absolute
+lengths, `auto` or `100%`. With `auto` or `100%`, the size follows the viewBox.
+
 ## What is refused
 
 - DOCTYPE and ENTITY declarations. Some older Illustrator exports have a DOCTYPE line: delete it.
@@ -45,8 +50,11 @@ Without options, one SVG pixel is one output pixel. `--dpi` scales from 96 DPI. 
 - Every reference that is not a `#name` in the same file: links, images, `data:` content, CSS
   `url()`, `@import`, `xml:base` and stylesheets.
 - Files over 16 MiB, 100,000 elements, 64 levels or 200,000 path segments, and drawings that exceed
-  a fixed work budget.
-- CSS beyond `*`, element, `.class` and `#id` selectors, and CSS that moves or resizes artwork.
+  a fixed work budget. Stylesheets have a budget of 50,000 selectors and 200,000 declaration entries.
+- CSS beyond `*`, element, `.class` and `#id` selectors. Geometry uses SVG attributes, with inline
+  root dimensions also supported.
+- Media queries on CSS stylesheets. Plain `all`, `screen` and `print` media types can be listed together.
+  A sheet applies if the list includes `all` or `screen`, or if no media type is specified.
 
 Animations are never run. The artwork is drawn in its base state.
 
@@ -55,6 +63,8 @@ Animations are never run. The artwork is drawn in its base state.
 `path`, `rect`, `circle`, `ellipse`, `line`, `polyline` and `polygon`, with all path commands and SVG
 transforms, solid fills and strokes, both fill rules, caps, joins, miter limits and nested opacity.
 Colors are hexadecimal, `rgb()`, `hsl()` or names.
+Strokes wider than a small closed shape can fill its center. Editors that leave a hole in the
+stroke may show a different result.
 
 Gradients, patterns, masks, clip paths, filters, blend modes, dashes, markers, text, images, `use`,
 `switch`, nested `svg`, `paint-order`, `vector-effect`, conditional attributes and a transform on the

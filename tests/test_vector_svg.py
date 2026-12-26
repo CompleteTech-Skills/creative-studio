@@ -93,8 +93,31 @@ class VectorSvgTests(unittest.TestCase):
 
     def test_named_layers_paint_in_document_order(self):
         body = '<g id="a"><rect width="9" height="9" fill="red"/></g><g id="b"><rect width="9" height="9" fill="blue"/></g>'
-        image = draw(body, layer_ids=['b', 'a'])
+        image = draw(body, layer_ids=iter(['b', 'a']))
         self.assertEqual(image.getpixel((4, 4)), (0, 0, 255, 255))
+
+    def test_display_keywords_ignore_case_at_every_level(self):
+        body = ('<style>.hidden{display:NoNe}</style><rect id="a" class="hidden" width="5" height="5"/>'
+                '<g id="b"><rect width="5" height="5" display="NoNe"/>'
+                '<rect x="10" width="5" height="5" fill="blue"/></g>')
+        document = parse_svg(svg(body))
+        self.assertEqual([layer.visible for layer in document.layers], [False, True])
+        self.assertEqual(rasterize(document).getbbox(), (10, 0, 15, 5))
+        self.assertEqual(rasterize(document, 'a').getbbox(), (0, 0, 5, 5))
+        hidden = parse_svg(svg(body, 'width="20" height="20" style="display:NoNe"'))
+        self.assertEqual([layer.visible for layer in hidden.layers], [False, False])
+        self.assertIsNone(rasterize(hidden).getbbox())
+        self.same(rasterize(hidden, 'b'), rasterize(document, 'b'))
+
+    def test_root_opacity_is_reported_and_applied_after_compositing(self):
+        body = '<rect id="a" width="9" height="9"/><rect id="b" width="9" height="9"/>'
+        document = parse_svg(svg(body, 'width="20" height="20" style="opacity:50%"'))
+        report = vector_svg.describe(document)
+        self.assertEqual(report['opacity'], .5)
+        self.assertEqual([layer['opacity'] for layer in report['layers']], [1, 1])
+        self.assertEqual(rasterize(document).getpixel((4, 4))[3], 128)
+        stacked = Image.alpha_composite(rasterize(document, 'a'), rasterize(document, 'b'))
+        self.assertEqual(stacked.getpixel((4, 4))[3], 192)
 
     def test_layer_names_are_unique(self):
         self.refuses('SVG_LAYER_ID', parse_svg, svg('<g id="a"/><g id="a"/>'))
@@ -105,6 +128,12 @@ class VectorSvgTests(unittest.TestCase):
 
     def test_empty_artwork_is_a_transparent_canvas(self):
         self.assertIsNone(draw('<defs><rect width="9" height="9"/></defs><title>x</title>').getbbox())
+
+    def test_skill_links_to_the_svg_workflow(self):
+        root = Path(__file__).resolve().parents[1]
+        guide = 'references/vector-svg.md'
+        self.assertIn(f']({guide})', (root / 'SKILL.md').read_text(encoding='utf-8'))
+        self.assertTrue((root / guide).is_file())
 
     # ---- hostile input
 
@@ -124,7 +153,7 @@ class VectorSvgTests(unittest.TestCase):
         for body in ('<script>alert(1)</script>', '<defs><script/></defs>', '<SCRIPT/>',
                      '<metadata><h:script xmlns:h="http://www.w3.org/1999/xhtml"/></metadata>',
                      '<foreignObject/>', '<g><foreignObject><p/></foreignObject></g>', '<rect onclick="x()"/>',
-                     '<g ONLOAD="x()"/>', '<rect><set attributeName="href" to="#a"/></rect>',
+                     '<g ONLOAD="x()"/>', '<rect onpointerenter="x()"/>', '<rect><set attributeName="href" to="#a"/></rect>',
                      '<rect><animate attributeName="xlink:href" values="#a"/></rect>',
                      '<rect><set attributeName="onclick" to="x()"/></rect>'):
             with self.subTest(body=body):
@@ -176,7 +205,8 @@ class VectorSvgTests(unittest.TestCase):
             'SVG_COLOR': ('<rect fill="nope"/>', '<rect fill="#12345"/>', '<rect fill="rgb(1,2)"/>', '<rect fill="var(--x)"/>'),
             'SVG_STYLE': ('<rect style="fill"/>', '<rect style="fill:red!important"/>', '<g style="transform:none"/>',
                           '<style>g rect{fill:red}</style>', '<style>.a{fill:red</style>', '<style>@media print{}</style>',
-                          '<style>/* open</style>', '<rect stroke="red" stroke-linecap="odd"/>', '<rect fill-rule="odd"/>'),
+                          '<style>/* open</style>', '<rect stroke="red" stroke-linecap="odd"/>', '<rect fill-rule="odd"/>',
+                          '<rect stroke="red" stroke-width="-1"/>'),
         }
         for code, bodies in cases.items():
             for body in bodies:
@@ -211,6 +241,32 @@ class VectorSvgTests(unittest.TestCase):
         self.refuses('SVG_LENGTH', parse_svg, svg('<rect width="' + '9' * size + '!"/>'))
         self.refuses('SVG_STYLE', parse_svg, svg('<style>' + '/*' * size + '</style>'))
 
+    def test_stylesheet_work_is_bounded_across_blocks_and_sheets(self):
+        with patch.dict(vector_svg.LIMITS, css_selectors=3):
+            self.assertEqual(draw('<style>g,rect{fill:red}</style><style>#a{fill:blue}</style>'
+                                  '<rect id="a" width="9" height="9"/>').getpixel((2, 2)), (0, 0, 255, 255))
+            self.refuses('SVG_LIMIT', parse_svg, svg('<style>g,rect{fill:red}</style><style>.a,#a{fill:blue}</style>'))
+        with patch.dict(vector_svg.LIMITS, css_declarations=3):
+            self.refuses('SVG_LIMIT', parse_svg, svg('<style>g{fill:blue;foo:x}rect{foo:y}</style>'
+                                                  '<style>#a{foo:z}</style>'))
+            self.refuses('SVG_LIMIT', parse_svg, svg('<rect style="fill:blue;foo:x;foo:y;foo:z"/>'))
+
+    def test_geometry_stops_at_the_remaining_segment_budget(self):
+        preceding = '<line x2="1"/>'
+        for tag, attr, accepted, excess in (
+                ('path', 'd', 'M0 0h1M1 0z', 'M0 0h1M1 0zM2 0zM3 0z'),
+                ('path', 'd', 'M0 0h1v1', 'M0 0h1v1h-1'),
+                ('path', 'd', 'M0 0h1v1', 'M0 0A1 1 0 0 1 2 0'),
+                ('polygon', 'points', '0 0 1 0 1 1', '0 0 1 0 1 1 0 1'),
+                ('polyline', 'points', '0 0 1 0 1 1', '0 0 1 0 1 1 0 1')):
+            with self.subTest(tag=tag, excess=excess), patch.dict(vector_svg.LIMITS, segments=5):
+                parse_svg(svg(preceding + f'<{tag} {attr}="{accepted}"/>'))
+                self.refuses('SVG_LIMIT', parse_svg,
+                             svg(preceding + f'<{tag} {attr}="{excess} invalid"/>'))
+        with patch.dict(vector_svg.LIMITS, segments=0):
+            parse_svg(svg('<path d="M0 0"/><polygon points="0 0"/><circle/>'))
+            self.refuses('SVG_LIMIT', parse_svg, svg('<path d="M0 0z"/>'))
+
     # ---- drawing
 
     def test_unsupported_artwork_is_refused_or_listed(self):
@@ -239,6 +295,37 @@ class VectorSvgTests(unittest.TestCase):
         self.assertEqual(parse_svg(svg('<text display="none"/><rect stroke-dasharray="4"/><g><text style="display:none"/></g>'
                                        '<path stroke="red" stroke-dasharray="0 0" marker-end="none"/>'
                                        '<defs><linearGradient id="a"/><text/></defs>')).unsupported[1:], ())
+
+    def test_conditional_attributes_are_reported_even_when_empty(self):
+        for attribute in ('requiredFeatures', 'requiredExtensions', 'systemLanguage'):
+            with self.subTest(attribute=attribute):
+                document = parse_svg(svg(f'<g id="layer"><g id="conditional" {attribute}="">'
+                                         '<rect width="9" height="9"/></g></g>'))
+                self.assertEqual([(entry.feature, entry.layer, entry.svg_id) for entry in document.unsupported],
+                                 [('conditional', 'layer', 'conditional')])
+                self.refuses('SVG_UNSUPPORTED', rasterize, document, 'layer')
+
+    def test_markers_on_basic_shapes_refuse_strict_renders(self):
+        for shape in ('<rect width="9" height="9"/>', '<circle r="5"/>', '<ellipse rx="5" ry="4"/>'):
+            with self.subTest(shape=shape):
+                document = parse_svg(svg('<style>.marked{marker-start:url(#m)}</style>'
+                                         '<g id="layer" class="marked">' + shape + '</g>'))
+                self.assertEqual([entry.feature for entry in omitted(document, 'layer')], ['marker'])
+                self.refuses('SVG_UNSUPPORTED', rasterize, document, 'layer')
+        document = parse_svg(svg('<rect width="9" height="9" marker="url(#m)" marker-start="none"/>'))
+        self.assertEqual([entry.feature for entry in omitted(document)], ['marker'])
+
+    def test_css_effect_aliases_are_reported_after_the_cascade(self):
+        for prop, feature in (('mask-image', 'mask'), ('-webkit-mask', 'mask'), ('-webkit-mask-image', 'mask'),
+                              ('-webkit-clip-path', 'clip-path'), ('-webkit-filter', 'filter')):
+            with self.subTest(prop=prop):
+                style = f'<style>.effect{{{prop}:url(#m)}}</style>'
+                body = '<rect id="a" class="effect" width="9" height="9"/>'
+                document = parse_svg(svg(style + body))
+                self.assertEqual([entry.feature for entry in omitted(document, 'a')], [feature])
+                self.refuses('SVG_UNSUPPORTED', rasterize, document, 'a')
+                cleared = body.replace('/>', f' style="{feature}:NoNe"/>')
+                self.assertEqual(parse_svg(svg(style + cleared)).unsupported, ())
 
     def test_basic_shapes_and_their_paths_agree(self):
         pairs = {
@@ -269,6 +356,14 @@ class VectorSvgTests(unittest.TestCase):
                 self.assertEqual(draw(f'<path d="M6 10A5 5 0 {flags}14 10"/>').getbbox(), box)
         # Radii that are too small grow until the arc fits.
         self.assertEqual(draw('<path d="M6 10A1 1 0 0 1 14 10"/>').getbbox(), (6, 6, 14, 10))
+        self.same(draw('<path d="M6 10A-5 -5 0 0 1 14 10"/>'), draw('<path d="M6 10A5 5 0 0 1 14 10"/>'))
+        self.same(draw('<path d="M6 10A0 5 0 0 1 14 10" stroke="red"/>'),
+                  draw('<path d="M6 10L14 10" stroke="red"/>'))
+
+    def test_omitted_and_oversized_corner_radii(self):
+        self.same(draw('<ellipse cx="10" cy="10" rx="4"/>'), draw('<circle cx="10" cy="10" r="4"/>'))
+        self.same(draw('<rect x="2" y="2" width="12" height="8" rx="9" ry="8"/>'),
+                  draw('<rect x="2" y="2" width="12" height="8" rx="6" ry="4"/>'))
 
     def test_coverage_matches_the_exact_area(self):
         def area(body, **options):
@@ -316,9 +411,17 @@ class VectorSvgTests(unittest.TestCase):
                 self.assertEqual(parse_svg(svg(f'<g transform-origin="{origin}"/>')).layers[0].node.transform_origin, point)
         self.assertIsNone(parse_svg(svg('<g/>')).layers[0].node.transform_origin)
 
+    def test_viewbox_origin_uses_the_coordinate_system_zero(self):
+        body = ('<g transform="rotate(180)" transform-origin="center">'
+                '<rect x="27" y="23" width="4" height="2"/></g>')
+        document = parse_svg(svg(body, 'viewBox="-5 -10 40 30"'))
+        self.assertEqual(document.layers[0].node.transform_origin, (20, 15))
+        self.assertEqual(rasterize(document).getbbox(), (14, 15, 18, 17))
+
     def test_colors_and_opacity(self):
         colors = {'#f00': (255, 0, 0, 255), '#00ff0080': (0, 255, 0, 128), '#00f8': (0, 0, 255, 136),
                   'rebeccapurple': (102, 51, 153, 255), 'RGB(1, 2,3)': (1, 2, 3, 255), 'rgb(100% 0% 20% / 50%)': (255, 0, 51, 128),
+                  'rgb(50%, 10%, 90%)': (128, 26, 230, 255),
                   'rgba(9,8,7,.2)': (9, 8, 7, 51), 'hsl(120, 100%, 25%)': (0, 128, 0, 255), 'transparent': (0, 0, 0, 0),
                   'currentColor': (255, 165, 0, 255), 'none': (0, 0, 0, 0)}
         for color, pixel in colors.items():
@@ -348,9 +451,43 @@ class VectorSvgTests(unittest.TestCase):
                             ('<g fill="red"><rect width="9" height="9" fill="inherit"/></g>', (255, 0, 0, 255)),
                             ('<g fill="red"><rect width="9" height="9" fill="initial"/></g>', (0, 0, 0, 255)),
                             ('<g fill="red"><rect width="9" height="9" fill=""/></g>', (255, 0, 0, 255)),
+                            ('<rect width="9" height="9" style="visibility:collapse"/>', (0, 0, 0, 0)),
                             ('<style media="print">rect{fill:red}</style><rect width="9" height="9"/>', (0, 0, 0, 255))):
             with self.subTest(body=body):
                 self.assertEqual(draw(body).getpixel((2, 2)), pixel)
+
+    def test_repeated_classes_apply_a_matching_rule_once(self):
+        class CountingRule(dict):
+            applications = 0
+
+            def items(self):
+                self.applications += 1
+                return super().items()
+
+        rule = CountingRule(fill=(1, 'red'))
+        attributes = {'class': 'a absent ' * 100}
+        element = vector_svg._Element(vector_svg.SVG_NS, 'rect', attributes, None, 1)
+        style, _ = vector_svg._style(element, vector_svg.INHERITED, {'.a': rule})
+        self.assertEqual((style['fill'], rule.applications), ('red', 1))
+
+    def test_empty_css_declarations_preserve_earlier_values(self):
+        body = '<rect width="9" height="9" fill="blue" style="fill: "/>'
+        self.assertEqual(draw(body).getpixel((2, 2)), (0, 0, 255, 255))
+        for style in ('<style>rect{fill:red;fill: }</style>', '<style>rect{fill:red}rect{fill: }</style>'):
+            self.assertEqual(draw(style + body).getpixel((2, 2)), (255, 0, 0, 255))
+        self.assertEqual(draw(body.replace('fill: ', 'fill:red;fill: ')).getpixel((2, 2)), (255, 0, 0, 255))
+
+    def test_stylesheet_types_and_media(self):
+        rect = '<rect width="9" height="9"/>'
+        for attributes, red in (('media="print, SCREEN"', 255), ('media=" all , print "', 255),
+                                ('media="print"', 0), ('type="text/plain"', 0), ('type=" TEXT/CSS "', 255),
+                                ('type=""', 255), ('type="text/plain" media="unknown"', 0)):
+            with self.subTest(attributes=attributes):
+                self.assertEqual(draw(f'<style {attributes}>rect{{fill:red}}</style>' + rect)
+                                 .getpixel((2, 2)), (red, 0, 0, 255))
+        for media in ('screen and (min-width:1px)', 'speech', 'screen,'):
+            with self.subTest(media=media):
+                self.refuses('SVG_STYLE', parse_svg, svg(f'<style media="{media}">rect{{fill:red}}</style>'))
 
     def test_stroke_caps_joins_and_miter_limit(self):
         def line(cap, d='M6 10H14'):
@@ -372,6 +509,8 @@ class VectorSvgTests(unittest.TestCase):
         self.assertEqual((corner('miter'), corner('bevel'), corner('miter', 1.4)), (255, 0, 0))
         self.assertTrue(0 < corner('round') < 255)
         self.assertEqual(corner('miter', 1.42), 255)
+        self.assertEqual((corner('miter', 0), corner('miter', .5), corner('miter', .99)), (0, 0, 0))
+        self.refuses('SVG_STYLE', corner, 'miter', -3)
 
     def test_smooth_curves_get_no_join(self):
         # The ends of a thin ellipse turn sharply, but they are curves and not corners.
@@ -402,6 +541,7 @@ class VectorSvgTests(unittest.TestCase):
 
     def test_canvas_size_units_and_aspect(self):
         for attributes, size in (('width="1in" height="2.54cm"', (96, 96)), ('width="72pt" height="25.4mm"', (96, 96)),
+                                 ('width="1pc" height="101.6Q"', (16, 96)),
                                  ('viewBox="0 0 30 20"', (30, 20)), ('viewBox="0 0 30 20" width="60"', (60, 40)),
                                  ('viewBox="0 0 30 20" width="100%" height="100%"', (30, 20)), ('width="9.2" height="3"', (10, 3))):
             with self.subTest(attributes=attributes):
@@ -419,6 +559,25 @@ class VectorSvgTests(unittest.TestCase):
         for options in ({'width': 0}, {'width': 2.5}, {'width': True}, {'dpi': 0}, {'dpi': math.nan}, {'dpi': 96, 'width': 9}):
             with self.subTest(options=options):
                 self.refuses('SVG_CANVAS', rasterize, document, **options)
+
+    def test_percentage_lengths_use_the_matching_axis_or_normalized_diagonal(self):
+        canvas = 'viewBox="0 0 80 20"'
+        self.assertEqual(draw('<rect x="25%" y="10%" width="50%" height="20%"/>', canvas).getbbox(), (20, 2, 60, 6))
+        document = parse_svg(svg('<circle cx="50%" cy="50%" r="10%" stroke="red" stroke-width="5%"/>', canvas))
+        circle = document.layers[0].node
+        diagonal = math.hypot(80, 20) / math.sqrt(2)
+        self.assertAlmostEqual(circle.subpaths[0].start[0], 40 + diagonal * .1)
+        self.assertAlmostEqual(circle.stroke.width, diagonal * .05)
+
+    def test_aspect_alignment_and_stretch_with_an_offset_viewbox(self):
+        rectangle = '<rect x="10" y="12" width="20" height="10"/>'
+        attributes = 'viewBox="10 12 20 10" preserveAspectRatio="{}"'
+        for aspect, size, box in (('xMaxYMin', (30, 30), (0, 0, 30, 15)),
+                                  ('xMinYMax', (60, 20), (0, 0, 40, 20)),
+                                  ('xMaxYMin', (60, 20), (20, 0, 60, 20)),
+                                  ('none', (30, 30), (0, 0, 30, 30))):
+            with self.subTest(aspect=aspect, size=size):
+                self.assertEqual(draw(rectangle, attributes.format(aspect), width=size[0], height=size[1]).getbbox(), box)
 
     def test_transparent_pixels_have_no_color(self):
         image = draw('<g opacity=".004"><circle cx="9" cy="9" r="7" fill="red"/><circle cx="9" cy="9" r="5" fill="red"/></g>'
@@ -466,6 +625,74 @@ class VectorSvgTests(unittest.TestCase):
             status, output, errors = self.run_main('render', '--file', source, '--output', target)
             self.assertEqual((status, output, json.loads(errors)['error']['code']), (2, '', 'SVG_OUTPUT'))
             self.assertEqual(target.read_bytes(), before)
+
+    def test_root_inline_css_sets_the_reported_canvas_and_png_size(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source, target = Path(folder) / 'art.svg', Path(folder) / 'art.png'
+            source.write_bytes(svg('<rect width="20" height="20"/>',
+                                   'viewBox="0 0 20 20" width="30" height="50" style="width:40px;height:20px"'))
+            status, output, errors = self.run_main('inspect', '--file', source)
+            self.assertEqual((status, errors), (0, ''))
+            canvas = json.loads(output)['canvas']
+            self.assertEqual((canvas['width'], canvas['height']), (40, 20))
+            status, output, errors = self.run_main('render', '--file', source, '--output', target)
+            self.assertEqual((status, errors), (0, ''))
+            report = json.loads(output)
+            self.assertEqual((report['width'], report['height']), (40, 20))
+            with Image.open(target) as image:
+                self.assertEqual((image.size, image.getbbox()), ((40, 20), (10, 0, 30, 20)))
+        for style, size in (('width:auto;height:100%', (20, 20)), ('width:initial;height:2pc', (32, 32)),
+                            ('width:;height:20px', (30, 20))):
+            with self.subTest(style=style):
+                self.assertEqual(draw('', f'viewBox="0 0 20 20" width="30" style="{style}"').size, size)
+        self.refuses('SVG_LENGTH', draw, '', 'viewBox="0 0 20 20" style="width:50vw"')
+        self.refuses('SVG_STYLE', draw, '<rect style="width:12px"/>')
+
+    def test_extreme_sizes_return_json_errors(self):
+        with tempfile.TemporaryDirectory(prefix='vector-svg-private-') as folder:
+            source, target = Path(folder) / 'art.svg', Path(folder) / 'art.png'
+            runs = [('inspect', 'viewBox="0 0 1e-300 1e6" width="1e6"', ()),
+                    ('inspect', 'viewBox="0 0 1e6 1e-300" height="1e6"', ())]
+            for side in ('--width', '--height'):
+                for value in ('9' * 400, '9' * 5000):
+                    runs.append(('render', 'viewBox="0 0 20 20"', ('--output', target, side, value)))
+            for command, attributes, arguments in runs:
+                with self.subTest(command=command, attributes=attributes, option=arguments[2:3]):
+                    source.write_bytes(svg('', attributes))
+                    status, output, errors = self.run_main(command, '--file', source, *arguments)
+                    self.assertEqual((status, output, json.loads(errors)['error']['code']), (2, '', 'SVG_CANVAS'))
+                    self.assertNotIn('vector-svg-private-', errors)
+                    self.assertNotIn('9999999', errors)
+                    self.assertFalse(target.exists())
+
+    def test_render_report_uses_the_same_layers_and_omissions_as_the_png(self):
+        body = ('<g id="back"><rect width="9" height="9" fill="red"/></g>'
+                '<g id="front"><rect width="9" height="9" fill="blue"/><text id="label"/></g>'
+                '<g id="other"><image href="#picture"/></g>')
+        with tempfile.TemporaryDirectory() as folder:
+            source, target = Path(folder) / 'art.svg', Path(folder) / 'art.png'
+            source.write_bytes(svg(body))
+            layers = ['front', 'back']
+            self.refuses('SVG_UNSUPPORTED', vector_svg.render_file, source, target, iter(layers))
+            self.assertFalse(target.exists())
+            status, output, errors = self.run_main('render', '--file', source, '--output', target,
+                                                   '--layer', 'front', '--layer', 'back', '--allow-unsupported')
+            self.assertEqual((status, errors), (0, ''))
+            report = json.loads(output)
+            self.assertEqual(report['layers'], ['back', 'front'])
+            self.assertEqual(report['omitted'], [dict(feature='text', layer='front', svg_id='label', line=1)])
+            with Image.open(target) as image:
+                self.assertEqual(image.getpixel((4, 4)), (0, 0, 255, 255))
+            target.unlink()
+            self.assertEqual(vector_svg.render_file(source, target, iter(layers), allow_unsupported=True), report)
+
+    def test_non_utf8_paths_are_refused_before_filesystem_access(self):
+        for path in (Path('invalid-\udcff.svg'), Path('invalid-\udcff') / 'valid.svg'):
+            with self.subTest(path=path):
+                with patch.object(vector_svg.os.path, 'realpath', side_effect=AssertionError('accessed input path')):
+                    self.refuses('SVG_FILE', load_svg, path)
+                with patch.object(vector_svg.Path, 'open', side_effect=AssertionError('accessed output path')):
+                    self.refuses('SVG_OUTPUT', vector_svg._write_new, path.with_suffix('.png'), b'')
 
     def test_file_errors_hide_the_local_path(self):
         with tempfile.TemporaryDirectory(prefix='vector-svg-private-') as folder:

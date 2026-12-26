@@ -30,6 +30,7 @@ SVG_NS = 'http://www.w3.org/2000/svg'
 INKSCAPE_NS = 'http://www.inkscape.org/namespaces/inkscape'
 CSS_DPI = 96.0
 LIMITS = dict(file_bytes=16 * 1024**2, elements=100_000, depth=64, segments=200_000, name_characters=1024,
+              css_selectors=50_000, css_declarations=200_000,
               coordinate=1e6, pixels=2**24, pixels_per_side=16384, buffer_pixels=2**26,
               # Work budgets for one render, so a small hostile file cannot run for hours.
               edges=4_000_000, shape_edges=1_000_000, crossings=60_000_000, painted_pixels=2**31)
@@ -48,7 +49,11 @@ INHERITED = {'color': 'black', 'fill': 'black', 'fill-opacity': '1', 'fill-rule'
              'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none'}
 OWN = {'opacity': '1', 'display': 'inline', 'clip-path': 'none', 'mask': 'none', 'filter': 'none',
        'mix-blend-mode': 'normal', 'vector-effect': 'none', 'transform-origin': '0 0', 'transform-box': 'view-box'}
-# CSS can also move or reshape an element. Only the SVG attributes of these names are read.
+# Resolve aliases into the same cascade as their unprefixed properties.
+ALIASES = {'mask-image': 'mask', '-webkit-mask': 'mask', '-webkit-mask-image': 'mask',
+           '-webkit-clip-path': 'clip-path', '-webkit-filter': 'filter'}
+ROOT_SIZE = {'width': 'auto', 'height': 'auto'}
+# Geometry is read from SVG attributes, with inline width and height also allowed on the root.
 CSS_GEOMETRY = frozenset(('transform', 'translate', 'rotate', 'scale', 'zoom', 'd', 'x', 'y', 'cx', 'cy', 'r', 'rx',
                           'ry', 'width', 'height', 'offset', 'offset-path'))
 UNITS = {'': 1.0, 'px': 1.0, 'in': 96.0, 'cm': 96 / 2.54, 'mm': 96 / 25.4, 'q': 96 / 101.6, 'pt': 4 / 3, 'pc': 16.0}
@@ -287,13 +292,15 @@ def _bounded(text, line):
     return value
 
 
-def _numbers(text, line):
+def _numbers(text, line, maximum, code, message):
     values, position = [], 0
     text = text.strip()
     while position < len(text):
         match = _number_token.match(text, position)
         if not match:
             _fail('SVG_NUMBER', 'Expected a list of numbers.', line)
+        if len(values) == maximum:
+            _fail(code, message, line)
         values.append(_bounded(match[1], line))
         position = match.end()
     return values
@@ -327,17 +334,18 @@ def _color(text, line):
     if text in ImageColor.colormap:
         return ImageColor.getrgb(text)[:3], 1.0
     match = re.fullmatch(r'(rgb|hsl)a?\(([^()]*)\)', text)
-    parts = re.split(r'[\s,/]+', match[2].strip()) if match else ()
+    parts = re.split(r'[\s,/]+', match[2].strip(), maxsplit=4) if match else ()
     if len(parts) in (3, 4):
         alpha = _fraction(parts[3], line) if len(parts) == 4 else 1.0
         if match[1] == 'rgb':
-            scales = [2.55 if part.endswith('%') else 1 for part in parts[:3]]
-            values = [_numbers(part.removesuffix('%'), line) for part in parts[:3]]
+            values = [_numbers(part.removesuffix('%'), line, 1, 'SVG_COLOR', 'Expected one RGB channel.')
+                      for part in parts[:3]]
             if all(len(value) == 1 for value in values):
-                return tuple(int(min(255, max(0, value[0] * scale)) + .5)
-                             for value, scale in zip(values, scales)), alpha
+                channels = (value[0] * 255 / 100 if part.endswith('%') else value[0]
+                            for value, part in zip(values, parts))
+                return tuple(int(min(255, max(0, channel)) + .5) for channel in channels), alpha
         elif all(part.endswith('%') for part in parts[1:3]):
-            hue = _numbers(parts[0].removesuffix('deg'), line)
+            hue = _numbers(parts[0].removesuffix('deg'), line, 1, 'SVG_COLOR', 'Expected one hue angle.')
             if len(hue) == 1:
                 saturation, light = (_fraction(part, line) for part in parts[1:3])
                 reach = saturation * min(light, 1 - light)
@@ -372,7 +380,7 @@ def _transform(text, line):
     text = text.strip()
     while position < len(text) and text != 'none':
         match = _transform_token.match(text, position)
-        values = _numbers(match[2], line) if match else ()
+        values = _numbers(match[2], line, 6, 'SVG_TRANSFORM', 'The transform has too many arguments.') if match else ()
         name, count = (match[1], len(values)) if match else (None, 0)
         if name == 'matrix' and count == 6:
             step = tuple(values)
@@ -398,23 +406,36 @@ def _transform(text, line):
 
 # ---------------------------------------------------------------- CSS
 
-def _known(name):
-    return name in INHERITED or name in OWN or name == 'marker'
+def _parts(text, separator):
+    """Split one part at a time so a budget can stop processing early."""
+    start = 0
+    while (end := text.find(separator, start)) >= 0:
+        yield text[start:end]
+        start = end + 1
+    yield text[start:]
+
+
+def _known(name, root):
+    return name in INHERITED or name in OWN or name in ALIASES or name == 'marker' or (root and name in ROOT_SIZE)
 
 
 def _declarations(text, line, root=False):
     result = {}
-    for part in text.split(';'):
+    for index, part in enumerate(_parts(text, ';'), 1):
+        if index > LIMITS['css_declarations']:
+            _fail('SVG_LIMIT', 'The artwork has too many CSS declarations.', line)
         name, colon, value = part.partition(':')
         name, value = name.strip().lower(), value.strip()
         if not part.strip():
             continue
         if not colon:
             _fail('SVG_STYLE', 'A CSS declaration has no value.', line)
-        if name in CSS_GEOMETRY and not (root and name in ('width', 'height')):
+        if not value:
+            continue
+        if name in CSS_GEOMETRY and not (root and name in ROOT_SIZE):
             _fail('SVG_STYLE', 'CSS may not move or resize artwork here.', line,
                   'Write the geometry and transform as SVG attributes.')
-        if _known(name):
+        if _known(name, root):
             if '!' in value:
                 _fail('SVG_STYLE', '!important is not supported.', line)
             _assign(result, name, value)
@@ -422,36 +443,58 @@ def _declarations(text, line, root=False):
 
 
 def _assign(properties, name, value):
-    for key in ('marker-start', 'marker-mid', 'marker-end') if name == 'marker' else (name,):
+    for key in ('marker-start', 'marker-mid', 'marker-end') if name == 'marker' else (ALIASES.get(name, name),):
         properties[key] = value
 
 
 def _rules(root):
     """Collect `*`, `tag`, `.class` and `#id` rules. Later rules of the same kind win."""
-    rules, order, pending = {}, 0, [root]
+    rules, pending = {}, [root]
+    order = selector_count = declaration_count = 0
     while pending:
         element = pending.pop()
         pending.extend(reversed(element.children))
         if element.tag != 'style' or element.namespace != SVG_NS:
             continue
-        if element.attributes.get('media', 'all').strip().lower() not in ('', 'all', 'screen'):
+        line = element.line
+        if element.attributes.get('type', '').strip().lower() not in ('', 'text/css'):
             continue
-        text = _without_comments(''.join(element.text), element.line).strip()
+        media = element.attributes.get('media', '').strip().lower()
+        if media:
+            screen = False
+            for medium in _parts(media, ','):
+                medium = medium.strip()
+                if medium not in ('all', 'screen', 'print'):
+                    _fail('SVG_STYLE', 'Only all, screen and print stylesheet media are supported.', line)
+                screen |= medium in ('all', 'screen')
+            if not screen:
+                continue
+        text = _without_comments(''.join(element.text), line).strip()
         if '@' in text:
-            _fail('SVG_STYLE', 'CSS @ rules are not supported.', element.line)
-        *blocks, rest = text.split('}')
+            _fail('SVG_STYLE', 'CSS @ rules are not supported.', line)
+        closed, _, rest = text.rpartition('}')
         if rest.strip():
-            _fail('SVG_STYLE', 'A CSS rule is not closed.', element.line)
-        for block in blocks:
+            _fail('SVG_STYLE', 'A CSS rule is not closed.', line)
+        if not text:
+            continue
+        for block in _parts(closed, '}'):
             selectors, brace, body = block.partition('{')
-            declarations = _declarations(body, element.line)
-            for selector in selectors.split(','):
+            if not brace or '{' in body:
+                _fail('SVG_STYLE', 'A CSS rule must contain one declaration block.', line)
+            declaration_count += body.count(';') + 1
+            if declaration_count > LIMITS['css_declarations']:
+                _fail('SVG_LIMIT', 'The artwork has too many CSS declarations.', line)
+            order += 1
+            declarations = {name: (order, value) for name, value in _declarations(body, line).items()}
+            for selector in _parts(selectors, ','):
                 selector = selector.strip()
-                if not brace or '{' in body or not re.fullmatch(r'\*|[.#]?[\w-]+', selector):
-                    _fail('SVG_STYLE', 'Only *, element, .class and #id selectors are supported.', element.line)
-                order += 1
+                if not re.fullmatch(r'\*|[.#]?[\w-]+', selector):
+                    _fail('SVG_STYLE', 'Only *, element, .class and #id selectors are supported.', line)
+                selector_count += 1
+                if selector_count > LIMITS['css_selectors']:
+                    _fail('SVG_LIMIT', 'The artwork has too many CSS selectors.', line)
                 target = rules.setdefault(selector, {})
-                target.update((name, (order, value)) for name, value in declarations.items())
+                target.update(declarations)
     return rules
 
 
@@ -459,13 +502,17 @@ def _style(element, parent, rules, root=False):
     """Return the inherited and the own computed properties of one element."""
     attributes = element.attributes
     found = {}
-    for name in attributes.keys() & (INHERITED.keys() | OWN.keys()):
-        found[name] = attributes[name].strip()
+    if attributes.get('marker', '').strip():
+        _assign(found, 'marker', attributes['marker'].strip())
+    for name, value in attributes.items():
+        if name != 'marker' and _known(name, root) and (value := value.strip()):
+            _assign(found, name, value)
     for selector in ('*', element.tag):
         found.update((name, value) for name, (_, value) in rules.get(selector, {}).items())
     ranked = {}
-    for name in set(attributes.get('class', '').split()):
-        for key, candidate in rules.get('.' + name, {}).items():
+    class_selectors = ('.' + match[0] for match in re.finditer(r'\S+', attributes.get('class', ''))) if rules else ()
+    for selector in {selector for selector in class_selectors if selector in rules}:
+        for key, candidate in rules[selector].items():
             ranked[key] = max(ranked.get(key, (0, '')), candidate)
     found.update((name, value) for name, (_, value) in ranked.items())
     if 'id' in attributes:
@@ -473,10 +520,10 @@ def _style(element, parent, rules, root=False):
     if 'style' in attributes:
         found.update(_declarations(_without_comments(attributes['style'], element.line), element.line, root))
     inherited, own = dict(parent), dict(OWN)
+    if root:
+        own.update(ROOT_SIZE)
     for name, value in found.items():
         keyword = value.lower()
-        if not value:
-            continue
         if name in INHERITED:
             if keyword == 'initial':
                 inherited[name] = INHERITED[name]
@@ -486,6 +533,7 @@ def _style(element, parent, rules, root=False):
             _fail('SVG_STYLE', 'This property cannot be inherited here.', element.line)
         elif keyword not in ('initial', 'unset'):
             own[name] = value
+    own['display'] = own['display'].lower()
     return inherited, own
 
 
@@ -541,7 +589,12 @@ def _endpoint_arc(start, end, rx, ry, rotation, large, sweep):
     return _arc(center, (rx, ry), rotation, first, turn, end)
 
 
-def _path(text, line):
+def _check_segments(count, remaining, line):
+    if count > remaining:
+        _fail('SVG_LIMIT', 'The artwork has too many segments.', line)
+
+
+def _path(text, line, remaining):
     """Parse path data into absolute lines and cubics."""
     position, command, subpaths = 0, None, []
     start = current = (0.0, 0.0)
@@ -569,7 +622,11 @@ def _path(text, line):
         return (current[0] + x, current[1] + y) if relative else (x, y)
 
     def finish(closed):
+        nonlocal remaining
         if segments or closed:
+            count = len(segments) + 1
+            _check_segments(count, remaining, line)
+            remaining -= count
             subpaths.append(Subpath(start, tuple(segments), closed))
 
     end = len(text.rstrip(' \t\r\n\f'))
@@ -625,17 +682,16 @@ def _path(text, line):
             last = point()
             added = _endpoint_arc(current, last, rx, ry, rotation, large, sweep)
         control = family
-        segments.extend(added)
-        if len(segments) > LIMITS['segments']:
-            _fail('SVG_LIMIT', f"The artwork exceeds {LIMITS['segments']} segments.", line)
         if added:
+            _check_segments(len(segments) + len(added) + 1, remaining, line)
+            segments.extend(added)
             current = added[-1][-1]
     if open_path:
         finish(False)
     return tuple(subpaths)
 
 
-def _basic_shape(element, size):
+def _basic_shape(element, size, remaining):
     tag, attributes, line = element.tag, element.attributes, element.line
     diagonal = math.sqrt((size[0] ** 2 + size[1] ** 2) / 2)
 
@@ -649,16 +705,19 @@ def _basic_shape(element, size):
         return value
 
     if tag == 'path':
-        return _path(attributes.get('d', ''), line)
+        return _path(attributes.get('d', ''), line, remaining)
     if tag in ('polyline', 'polygon'):
-        values = _numbers(attributes.get('points', ''), line)
+        values = _numbers(attributes.get('points', ''), line, max(2, 2 * remaining),
+                          'SVG_LIMIT', 'The artwork has too many segments.')
         if len(values) % 2:
             _fail('SVG_GEOMETRY', 'Points need an even number of coordinates.', line)
-        points = list(zip(values[::2], values[1::2]))
-        if len(points) < 2:
+        if len(values) < 4:
             return ()
-        return (Subpath(points[0], tuple((point,) for point in points[1:]), tag == 'polygon'),)
+        coordinates = iter(values)
+        points = zip(coordinates, coordinates)
+        return (Subpath(next(points), tuple((point,) for point in points), tag == 'polygon'),)
     if tag == 'line':
+        _check_segments(2, remaining, line)
         return (Subpath((length('x1', size[0]), length('y1', size[1])),
                         (((length('x2', size[0]), length('y2', size[1])),),), False),)
     if tag == 'rect':
@@ -671,7 +730,10 @@ def _basic_shape(element, size):
             return ()
         right, bottom = x + width, y + height
         if not rx or not ry:
+            _check_segments(4, remaining, line)
             return (Subpath((x, y), (((right, y),), ((right, bottom),), ((x, bottom),)), True),)
+        # The starting point plus four straight segments and two cubics per corner.
+        _check_segments(13, remaining, line)
         quarter, segments = math.pi / 2, []
         for turn, center, first, last in (
                 (-1, (right - rx, y + ry), (right - rx, y), (right, y + ry)),
@@ -689,6 +751,7 @@ def _basic_shape(element, size):
         rx, ry = (ry if rx is None else rx) or 0.0, (rx if ry is None else ry) or 0.0
     if not rx or not ry:
         return ()
+    _check_segments(9, remaining, line)  # The starting point and eight cubics.
     start = center[0] + rx, center[1]
     return (Subpath(start, tuple(_arc(center, (rx, ry), 0, 0.0, 2 * math.pi, start)), True),)
 
@@ -715,21 +778,23 @@ class _Builder:
         attributes, line = root.attributes, root.line
         view_box = attributes.get('viewBox', '').strip()
         if view_box:
-            view_box = tuple(_numbers(view_box, line))
+            view_box = tuple(_numbers(view_box, line, 4, 'SVG_CANVAS', 'viewBox needs four numbers.'))
             if len(view_box) != 4 or min(view_box[2:]) <= 0:
                 _fail('SVG_CANVAS', 'viewBox needs four numbers and a positive size.', line)
-        sizes = [attributes.get(name, 'auto').strip() for name in ('width', 'height')]
-        width, height = (None if text in ('', 'auto', '100%') else _to_pixels(text, line) for text in sizes)
+        inherited, own = _style(root, INHERITED, self.rules, True)
+        sizes = (own[name].lower() for name in ROOT_SIZE)
+        width, height = (None if text in ('auto', '100%') else _to_pixels(text, line) for text in sizes)
         if not view_box and (width is None or height is None):
             _fail('SVG_CANVAS', 'The root needs a viewBox, or a width and a height.', line)
-        if view_box and width is None:
-            width = view_box[2] if height is None else height * view_box[2] / view_box[3]
-        if view_box and height is None:
+        if width is None and height is None:
+            width, height = view_box[2:]
+        elif width is None:
+            width = height * view_box[2] / view_box[3]
+        elif height is None:
             height = width * view_box[3] / view_box[2]
-        if min(width, height) <= 0:
-            _fail('SVG_CANVAS', 'The canvas must have a positive size.', line)
+        if not all(0 < side < math.inf for side in (width, height)):
+            _fail('SVG_CANVAS', 'The canvas sides must be positive and finite.', line)
         self.size = view_box[2:] if view_box else (width, height)
-        inherited, own = _style(root, INHERITED, self.rules, True)
         self.effects(root, own)
         if attributes.get('transform', '').strip() not in ('', 'none'):
             self.omit('root-transform', root)
@@ -764,9 +829,10 @@ class _Builder:
                 self.layer += '_'
             used.add(self.layer)
             # A hidden layer is still read, so that it can be drawn by name.
-            visible = _style(element, inherited, self.rules)[1]['display'] != 'none'
+            style = _style(element, inherited, self.rules)
+            visible = style[1]['display'] != 'none'
             layers.append(Layer(self.layer, name, element.label, element.tag, shown and visible,
-                                self.node(element, inherited, True)))
+                                self.node(element, inherited, style)))
         self.layer = None
         return tuple(layers)
 
@@ -775,15 +841,15 @@ class _Builder:
                               ('mix-blend-mode', 'blend-mode')):
             if own[name].lower() != OWN[name]:
                 self.omit(feature, element)
-        if any(element.attributes.get(name) is not None for name in ('requiredExtensions', 'systemLanguage')):
+        if any(name in element.attributes for name in ('requiredFeatures', 'requiredExtensions', 'systemLanguage')):
             self.omit('conditional', element)
 
     def matrix(self, element, own):
         """Return the element's transform and its explicit transform-origin in the parent's space."""
         line, matrix = element.line, _transform(element.attributes.get('transform', ''), element.line)
-        words = own['transform-origin'].lower().replace(',', ' ').split()
         if own['transform-origin'] == OWN['transform-origin']:
             return matrix, None
+        words = own['transform-origin'].lower().replace(',', ' ').split(maxsplit=3)
         if own['transform-box'].lower() != 'view-box':
             _fail('SVG_TRANSFORM', 'Only transform-box: view-box is supported.', line)
         if not words:
@@ -800,11 +866,11 @@ class _Builder:
         x, y = (_to_pixels(keywords.get(word, word), line, size) for word, size in zip(words, self.size))
         return _multiply(_multiply((1.0, 0.0, 0.0, 1.0, x, y), matrix), (1.0, 0.0, 0.0, 1.0, -x, -y)), (x, y)
 
-    def node(self, element, parent, layer=False):
+    def node(self, element, parent, layer_style=None):
         if element.namespace != SVG_NS or not (element.tag in GROUPS or element.tag in SHAPES or element.tag in OMITTED_ELEMENTS):
             return None  # Definitions, metadata, titles, animations and unknown elements draw nothing.
-        inherited, own = _style(element, parent, self.rules)
-        if own['display'] == 'none' and not layer:
+        inherited, own = layer_style if layer_style is not None else _style(element, parent, self.rules)
+        if own['display'] == 'none' and layer_style is None:
             return None
         name, line = element.attributes.get('id'), element.line
         if element.tag in OMITTED_ELEMENTS:
@@ -819,19 +885,16 @@ class _Builder:
         if inherited['visibility'].lower() != 'visible':
             return None
         self.effects(element, own)
-        subpaths = _basic_shape(element, self.size)
+        subpaths = _basic_shape(element, self.size, LIMITS['segments'] - self.segments)
         self.segments += sum(len(subpath.segments) + 1 for subpath in subpaths)
-        if self.segments > LIMITS['segments']:
-            _fail('SVG_LIMIT', f"The artwork exceeds {LIMITS['segments']} segments.", line)
         rule = inherited['fill-rule'].lower()
         if rule not in ('nonzero', 'evenodd'):
             _fail('SVG_STYLE', 'fill-rule must be nonzero or evenodd.', line)
         fill = self.paint('fill', element, inherited)
         stroke = self.stroke(element, inherited, own)
-        if fill and stroke and inherited['paint-order'].lower().split()[0] not in ('normal', 'fill'):
+        if fill and stroke and inherited['paint-order'].lower().split(maxsplit=1)[0] not in ('normal', 'fill'):
             self.omit('paint-order', element)
-        if element.tag in ('path', 'line', 'polyline', 'polygon') and any(
-                inherited[key].lower() != 'none' for key in ('marker-start', 'marker-mid', 'marker-end')):
+        if any(inherited[key].lower() != 'none' for key in ('marker-start', 'marker-mid', 'marker-end')):
             self.omit('marker', element)
         return Shape(name, element.tag, matrix, origin, opacity, subpaths, fill, rule, stroke)
 
@@ -857,13 +920,13 @@ class _Builder:
         if not paint:
             return None
         dashes = style['stroke-dasharray'].lower()
-        if dashes != 'none' and any(_to_pixels(part, line, 1) for part in re.split(r'[\s,]+', dashes) if part):
+        if dashes != 'none' and any(_to_pixels(match[0], line, 1) for match in re.finditer(r'[^\s,]+', dashes)):
             self.omit('dash-pattern', element)
         if own['vector-effect'].lower() != 'none':
             self.omit('vector-effect', element)
         cap, join = style['stroke-linecap'].lower(), style['stroke-linejoin'].lower()
-        limit = _numbers(style['stroke-miterlimit'], line)
-        if cap not in ('butt', 'round', 'square') or join not in ('miter', 'round', 'bevel') or len(limit) != 1 or limit[0] < 1:
+        limit = _numbers(style['stroke-miterlimit'], line, 1, 'SVG_STYLE', 'Expected one stroke miter limit.')
+        if cap not in ('butt', 'round', 'square') or join not in ('miter', 'round', 'bevel') or len(limit) != 1 or limit[0] < 0:
             _fail('SVG_STYLE', 'The stroke cap, join or miter limit is not supported.', line)
         return Stroke(paint.color, paint.opacity, width, cap, join, limit[0])
 
@@ -1183,8 +1246,8 @@ class _Canvas:
 
 
 def _positive(value, label):
-    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-        _fail('SVG_CANVAS', label + ' must be a positive number.', correction='Correct the requested size.')
+    if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
+        _fail('SVG_CANVAS', label + ' must be a positive, finite number.', correction='Correct the requested size.')
     return value
 
 
@@ -1224,8 +1287,8 @@ def _viewport(document, width, height, dpi):
 def _selected(document, layer_ids):
     if layer_ids is None:
         return [layer for layer in document.layers if layer.visible]
-    layer_ids = [layer_ids] if isinstance(layer_ids, str) else list(layer_ids)
-    if not layer_ids or not set(layer_ids) <= {layer.id for layer in document.layers}:
+    layer_ids = {layer_ids} if isinstance(layer_ids, str) else set(layer_ids)
+    if not layer_ids or not layer_ids <= {layer.id for layer in document.layers}:
         _fail('SVG_LAYER_ID', 'The SVG has no top-level layer with a requested id.',
               correction='Use an id that inspect lists.')
     return [layer for layer in document.layers if layer.id in layer_ids]
@@ -1233,7 +1296,11 @@ def _selected(document, layer_ids):
 
 def omitted(document, layer_ids=None):
     """List what a render of these layers would leave out."""
-    names = {layer.id for layer in _selected(document, layer_ids)}
+    return _omitted(document, _selected(document, layer_ids))
+
+
+def _omitted(document, layers):
+    names = {layer.id for layer in layers}
     return tuple(item for item in document.unsupported if item.layer is None or item.layer in names)
 
 
@@ -1241,11 +1308,14 @@ def rasterize(document, layer_ids=None, *, width=None, height=None, dpi=None, al
     """Draw layers onto one transparent RGBA canvas of the whole document.
 
     Without `layer_ids` this is the composite of the visible layers. Every layer
-    uses the same canvas, so separately drawn layers stack without offsets. A named
-    layer is drawn even when the document hides it.
+    uses the same canvas. Root opacity fades each requested render after its layers
+    are composited. A named layer is drawn even when the document hides it.
     """
     layers = _selected(document, layer_ids)
-    missing = omitted(document, layer_ids)
+    return _rasterize(document, layers, _omitted(document, layers), width, height, dpi, allow_unsupported)
+
+
+def _rasterize(document, layers, missing, width, height, dpi, allow_unsupported):
     if missing and not allow_unsupported:
         _fail('SVG_UNSUPPORTED', 'This artwork uses features that cannot be drawn: '
               + ', '.join(sorted({item.feature for item in missing})) + '.', missing[0].line,
@@ -1269,6 +1339,7 @@ def load_svg(path):
     reason = 'Give the path of a regular file, not a folder or a symbolic link.'
     try:
         path = Path(path)
+        str(path).encode('utf-8')
         folder = Path(os.path.realpath(path.parent))
         if folder.is_dir() and not path.is_symlink():
             with open_payload(folder, path.name) as (stream, _):
@@ -1287,6 +1358,7 @@ def _write_new(path, payload):
     path = Path(path)
     created = False
     try:
+        str(path).encode('utf-8')
         with path.open('xb') as stream:
             created = True
             stream.write(payload)
@@ -1308,6 +1380,7 @@ def _shape_count(node):
 def describe(document):
     return dict(ok=True, schema_version=1, source_sha256=document.sha256,
                 canvas=dict(width=document.width, height=document.height, view_box=list(document.view_box)),
+                opacity=document.opacity,
                 layers=[dict(id=layer.id, svg_id=layer.svg_id, label=layer.label, tag=layer.tag,
                              visible=layer.visible, opacity=layer.node.opacity if layer.node else None,
                              matrix=list(layer.node.matrix) if layer.node else None,
@@ -1320,14 +1393,26 @@ def describe(document):
 
 def render_file(source, destination, layer_ids=None, *, width=None, height=None, dpi=None, allow_unsupported=False):
     document = load_svg(source)
-    image = rasterize(document, layer_ids, width=width, height=height, dpi=dpi, allow_unsupported=allow_unsupported)
+    layers = _selected(document, layer_ids)
+    missing = _omitted(document, layers)
+    image = _rasterize(document, layers, missing, width, height, dpi, allow_unsupported)
     stream = io.BytesIO()
     image.save(stream, format='PNG')
-    _write_new(destination, stream.getvalue())
+    png = stream.getvalue()
+    _write_new(destination, png)
     return dict(ok=True, schema_version=1, source_sha256=document.sha256,
-                layers=[layer.id for layer in _selected(document, layer_ids)], width=image.width, height=image.height,
-                png_sha256=hashlib.sha256(stream.getvalue()).hexdigest(),
-                omitted=_records(omitted(document, layer_ids)), visual_review='not-performed', network_calls=False)
+                layers=[layer.id for layer in layers], width=image.width, height=image.height,
+                png_sha256=hashlib.sha256(png).hexdigest(),
+                omitted=_records(missing), visual_review='not-performed', network_calls=False)
+
+
+def _requested_size(value, label, convert):
+    if value is None:
+        return None
+    try:
+        return convert(value)
+    except ValueError:
+        _fail('SVG_CANVAS', label + ' must be a number in the supported range.', correction='Correct the requested size.')
 
 
 def main(argv=None):
@@ -1339,14 +1424,15 @@ def main(argv=None):
         command.add_argument('--file', required=True, help='SVG file.')
     render.add_argument('--output', required=True, help='New PNG file. An existing file is never replaced.')
     render.add_argument('--layer', action='append', help='Top-level layer id. Repeat it to combine layers.')
-    render.add_argument('--dpi', type=float, help='Output resolution. The default of 96 draws one pixel per SVG pixel.')
-    render.add_argument('--width', type=int, help='Output width in pixels. The height follows unless it is given too.')
-    render.add_argument('--height', type=int, help='Output height in pixels.')
+    render.add_argument('--dpi', help='Output resolution. The default of 96 draws one pixel per SVG pixel.')
+    render.add_argument('--width', help='Output width in pixels. The height follows unless it is given too.')
+    render.add_argument('--height', help='Output height in pixels.')
     render.add_argument('--allow-unsupported', action='store_true', help='Draw the rest and list what was left out.')
     args = parser.parse_args(argv)
     try:
         result = describe(load_svg(args.file)) if args.command == 'inspect' else render_file(
-            args.file, args.output, args.layer, width=args.width, height=args.height, dpi=args.dpi,
+            args.file, args.output, args.layer, width=_requested_size(args.width, 'width', int),
+            height=_requested_size(args.height, 'height', int), dpi=_requested_size(args.dpi, 'dpi', float),
             allow_unsupported=args.allow_unsupported)
         print(json.dumps(result, indent=2, allow_nan=False))
         return 0
