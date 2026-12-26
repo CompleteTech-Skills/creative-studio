@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -252,6 +253,16 @@ class SubtitleTests(unittest.TestCase):
         self.assertIn('\nDoor closes\n', text['vtt'])
         self.assertNotIn('Muted.', text['vtt'])
 
+    def test_unattributed_muted_line_is_counted_only_once(self):
+        self.say(0, 0, 3)
+        self.say(0, 6, 3, None, 'Muted sound effect', gain=0)
+        default, _, default_cues = self.export()
+        included, _, included_cues = self.export(scene_id='first-scene', include_unattributed=True)
+        self.assertEqual((default['omitted_unattributed'], default['omitted_muted']), (1, 0))
+        self.assertEqual((included['omitted_unattributed'], included['omitted_muted']), (0, 1))
+        self.assertEqual(default_cues, included_cues)
+        self.assertEqual(len(included_cues), 1)
+
     def test_bad_intervals_are_refused(self):
         cue = {'start_frame': 4, 'end_frame': 8, 'lines': ['x']}
         for change in ({'end_frame': 4}, {'end_frame': 2}, {'start_frame': -1}, {'start_frame': 4.5}, {'end_frame': True}):
@@ -297,6 +308,40 @@ class SubtitleTests(unittest.TestCase):
         self.assertEqual((code, report['error']['code']), (2, 'SUBTITLES_EXISTS'))
         self.assertEqual((destination / 'subtitles.srt').read_bytes(), before)
 
+    def test_cli_usage_errors_are_path_free_json(self):
+        command = [sys.executable, str(ROOT / 'scripts' / 'production_subtitles.py')]
+        destination = self.home / 'captions'
+        base = ['--project', str(self.root), '--destination', str(destination)]
+        scene = ['--scene', 'first-scene']
+        cases = {
+            'missing target': base,
+            'conflicting targets': base + scene + ['--shot', 'exchange'],
+            'missing value': base + ['--scene'],
+            'unexpected path': base + scene + [str(self.home / 'private-argument')],
+            'missing required options': scene,
+        }
+        for case, arguments in cases.items():
+            with self.subTest(case=case):
+                result = subprocess.run(command + arguments, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertNotIn(str(self.home), result.stderr)
+                self.assertNotIn('private-argument', result.stderr)
+                report = json.loads(result.stderr)
+                self.assertIs(report['ok'], False)
+                self.assertEqual(report['error']['code'], 'SUBTITLES_USAGE')
+                self.assertIn('--help', report['error']['correction'])
+        self.assertFalse(destination.exists())
+
+    def test_cli_help_still_prints_usage_to_stdout(self):
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts' / 'production_subtitles.py'), '--help'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, '')
+        self.assertIn('usage:', result.stdout)
+        for option in ('--project', '--scene', '--shot', '--destination'):
+            self.assertIn(option, result.stdout)
+
     def test_invalid_projects_and_folders(self):
         self.say(0, 0, 3)
         blocker = self.home / 'file'
@@ -340,6 +385,34 @@ class SubtitleTests(unittest.TestCase):
                                   scene_id='first-scene')
         self.assertIn(os.strerror(errno.ENOSPC), report['message'])
         self.assertEqual(list(self.home.iterdir()), [self.root])
+
+    def test_cleanup_failure_after_publish_still_reports_success(self):
+        self.say(0, 0, 3)
+        destination = self.home / 'captions'
+        failure = PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+        with mock.patch.object(tempfile.TemporaryDirectory, '_rmtree', side_effect=failure) as cleanup:
+            code, report = self.command('--project', self.root, '--scene', 'first-scene',
+                                        '--destination', destination)
+        cleanup.assert_called_once()
+        self.assertEqual((code, report['ok']), (0, True))
+        self.assertEqual(sorted(path.name for path in destination.iterdir()), ['subtitles.srt', 'subtitles.vtt'])
+        for item in report['files']:
+            self.assertEqual(item['sha256'], file_hash(destination / item['path']))
+
+    def test_cleanup_failure_preserves_the_write_error_and_no_output(self):
+        self.say(0, 0, 3)
+        destination = self.home / 'captions'
+        write_error = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        cleanup_error = PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+        with (
+            mock.patch.object(Path, 'write_bytes', side_effect=write_error),
+            mock.patch.object(tempfile.TemporaryDirectory, '_rmtree', side_effect=cleanup_error) as cleanup,
+        ):
+            report = self.rejects('SUBTITLES_OUTPUT', subtitles.export_subtitles, self.root, destination,
+                                  scene_id='first-scene')
+        cleanup.assert_called_once()
+        self.assertIn(os.strerror(errno.ENOSPC), report['message'])
+        self.assertFalse(destination.exists())
 
     def test_an_existing_folder_that_appears_late_is_kept(self):
         self.say(0, 0, 3)

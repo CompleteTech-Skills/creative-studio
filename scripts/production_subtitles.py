@@ -8,6 +8,7 @@ dialogue and is not covered here.
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import errno
 import hashlib
 import json
@@ -155,12 +156,17 @@ def _publish(destination, files):
     try:
         parent = destination.parent.resolve()
         parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='.hatch-subtitles-', dir=parent) as temporary:
-            stage = Path(temporary) / 'subtitles'
+        temporary = tempfile.TemporaryDirectory(prefix='.hatch-subtitles-', dir=parent)
+        try:
+            stage = Path(temporary.name) / 'subtitles'
             stage.mkdir()
             for name, payload in files.items():
                 (stage / name).write_bytes(payload)
             _rename_no_replace(stage, parent / destination.name)
+        finally:
+            # The rename commits the export. Cleanup must also preserve any earlier write or rename error.
+            with suppress(OSError):
+                temporary.cleanup()
     except (OSError, ValueError, RuntimeError) as exc:  # Older Python reports a link loop as RuntimeError.
         message = _with_reason('The caption folder could not be created.', exc)
     else:
@@ -206,8 +212,15 @@ def export_subtitles(project, destination, *, scene_id=None, shot_id=None, inclu
             'caption_review_performed': False}
 
 
+class _SubtitleArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Argparse diagnostics can quote arbitrary arguments, including local paths.
+        raise RigError('SUBTITLES_USAGE', 'Invalid arguments for caption export.', stage='subtitles',
+                       correction='Run production_subtitles.py --help for usage.')
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _SubtitleArgumentParser(description=__doc__)
     parser.add_argument('--project', required=True, help='Project directory or project.json.')
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument('--scene', help='Caption a whole scene on its assembled timeline.')
@@ -215,8 +228,8 @@ def main(argv=None):
     parser.add_argument('--destination', required=True, help='New folder for subtitles.srt and subtitles.vtt.')
     parser.add_argument('--include-unattributed', action='store_true',
                         help='Also caption audio without a speaker, such as narration or sound effects.')
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         result = export_subtitles(args.project, args.destination, scene_id=args.scene, shot_id=args.shot,
                                   include_unattributed=args.include_unattributed)
     except RigError as exc:

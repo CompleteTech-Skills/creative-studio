@@ -119,10 +119,10 @@ The command validates the project like a render does, then writes `subtitles.srt
 
 - **Timing.** Cues follow the authored frames on the `audio.wav` timeline. Each boundary is rounded down to a whole millisecond so it falls after the previous frame’s onset and at or before the authored frame’s onset, without accumulated drift.
 - **Overlapping speech:** cues never overlap. Where lines do, the interval is split and both lines are shown for the shared part.
-- **Speakers:** each line starts with the character's `name`, as in `Milo: Hello.` Audio with no speaker, such as sound effects or narration, is left out and counted in `omitted_unattributed`; `--include-unattributed` adds its text without a label. Lines with zero gain cannot be heard, so they are left out and counted in `omitted_muted`.
+- **Speakers.** Each spoken line starts with the character's `name`, as in `Milo: Hello.` By default, audio with no speaker, such as sound effects or narration, is omitted and counted in `omitted_unattributed`, even at zero gain. `--include-unattributed` adds audible lines without a label. All remaining lines with zero gain are omitted and counted in `omitted_muted`. Each omitted line is counted once.
 - **Text.** Line breaks and control characters become spaces. WebVTT escapes `&`, `<` and `>`. SubRip uses `‹`, `›`, `(` and `)` in place of `<`, `>`, `{` and `}` to prevent players from reading them as styling. FFmpeg-based players may display literal `\N` and `\h` as a line break and a space, respectively.
 
-Captions repeat the authored `text`. The command does not listen to the audio, so check the wording against the recording. A scene without spoken lines is an error rather than an empty file. Implementation: [`production_subtitles.py`](../scripts/production_subtitles.py).
+Captions repeat the authored `text`. The command does not listen to the audio, so check the wording against the recording. If no lines remain after filtering, the command returns an error. Implementation: [`production_subtitles.py`](../scripts/production_subtitles.py).
 
 ## Resume, dependency reuse, and resource bounds
 
