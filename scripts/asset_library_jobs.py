@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -92,11 +93,60 @@ def _limits(changes=None):
     return result
 
 
-def _json(value, maximum=1048576):
+def _saved_limits(value):
+    if type(value) is not dict or value.keys() != DEFAULT_LIMITS.keys():
+        fail('CORRUPT', 'Saved limits must specify every resource ceiling.')
+    return _limits(value)
+
+
+def _diagnostic(exc):
+    """Bound the whole report, including non-JSON and cyclic adapter details."""
+    remaining = 64
+
+    def clean(value, depth=0):
+        nonlocal remaining
+        remaining -= 1
+        if depth > 5:
+            return None
+        if type(value) is str:
+            # Discard the entire field, including spaced or quoted path components.
+            value = value[:512]
+            if '/' in value or '\\' in value:
+                return '[redacted]'
+            return value.encode('utf-8', 'replace').decode()
+        if type(value) is dict:
+            result = {}
+            for key, child in value.items():
+                if remaining < 2:
+                    break
+                name = clean(key if type(key) is str else '[key]', depth)
+                result[name] = clean(child, depth + 1)
+            return result
+        if type(value) in (list, tuple):
+            result = []
+            for child in value:
+                if remaining <= 0:
+                    break
+                result.append(clean(child, depth + 1))
+            return result
+        if type(value) is bool or _number(value, -2**53, 2**53):
+            return value
+        return None
+
+    if isinstance(exc, RigError):
+        return clean(exc.report)
+    try:
+        message = str(exc)
+    except Exception:
+        message = 'Adapter failed.'
+    return dict(code='ASSET_JOB_ADAPTER', message=clean(message))
+
+
+def _json(value, maximum=1048576, *, max_nodes=65536):
     pending, nodes = [(value, 0)], 0
     while pending:
         node, depth = pending.pop(); nodes += 1
-        if depth > 32 or nodes > 65536:
+        if depth > 32 or nodes > max_nodes:
             fail('LIMIT', 'Job JSON exceeds its nesting or node budget.')
         if type(node) is dict:
             if len(node) > 4096 or any(type(k) is not str or len(k) > 1024 for k in node):
@@ -140,11 +190,29 @@ def _lock(root):
         raise
 
 
+@contextmanager
+def _worker_lock(root):
+    # Retry acquisition only. Never repeat a write or a failed unlock.
+    deadline = time.monotonic() + 5
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(_lock(root))
+                break
+            except RigError as exc:
+                if exc.report['code'] != 'ASSET_JOB_BUSY' or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.01)
+        yield
+
+
 @dataclass
 class JobContext:
     manager: 'JobManager'
     id: str
     deadline: float
+    started_at: str | None = None
+    attempt: int | None = None
 
     def __post_init__(self):
         _identifier(self.id)
@@ -178,8 +246,13 @@ class JobContext:
         self.check_cancelled()
         if not _number(fraction, 0, 1) or not isinstance(operation, str) or len(operation) > 256:
             fail('PROGRESS', 'Progress must be finite in [0,1] with a bounded operation label.')
-        with _lock(self.manager.root / 'journal'):
+        with _worker_lock(self.manager.root / 'journal'):
             record = self.manager._read(self.id)
+            if (not self.started_at or record['started_at'] != self.started_at
+                    or record['attempts'] != self.attempt or record['status'] not in ACTIVE):
+                fail('PROGRESS', 'Progress belongs to an inactive worker.')
+            if self.manager._cancel_path(self.id).exists():
+                fail('CANCELLED', 'Job was cancelled.')
             record['progress'] = float(fraction)
             record['operation'] = operation
             self.manager._write(record)
@@ -210,7 +283,7 @@ class JobManager:
                 saved = decode_json(config.read_bytes(), max_bytes=4096)
                 if set(saved) != {'schema_version', 'limits'} or saved['schema_version'] != 1:
                     fail('CORRUPT', 'Invalid job resource configuration contract.')
-                actual = _limits(saved['limits'])
+                actual = _saved_limits(saved['limits'])
             except (OSError, ValueError, TypeError) as exc:
                 raise RigError('ASSET_JOB_CORRUPT', 'Cannot read job resource configuration.') from exc
             if limits is not None and self.limits != actual:
@@ -258,21 +331,83 @@ class JobManager:
             valid = False
         if not valid:
             fail('CORRUPT', 'Job journal identity, parameters, state or resource contract is invalid.')
-        if _limits(record['limits']) != self.limits:
+        record['limits'] = _saved_limits(record['limits'])
+        if record['limits'] != self.limits:
             fail('CORRUPT', 'Job limits differ from the durable store configuration.')
         _json(record, self.limits['journal_bytes'])
         return record
 
-    def _write(self, record):
-        _json(record, self.limits['journal_bytes'])
-        # Match rig_errors.atomic_json exactly, before it can replace valid state.
+    def _admit(self, record, *, reserve_receipt=False):
+        limit = self.limits['journal_bytes']
+        # Each extra JSON node requires at least one byte in the indented receipt.
+        reserve = min(16384, limit // 4) if reserve_receipt else 0
+        _json(record, limit, max_nodes=65536 - reserve)
         encoded = (json.dumps(record, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
-        if len(encoded) > self.limits['journal_bytes']:
+        if len(encoded) + reserve > limit:
             fail('LIMIT', 'Persisted job JSON exceeds its byte budget.')
-        atomic_json(self._path(record['id']), record)
 
-    def _records(self):
-        """Scan under the journal lock; abandoned atomic writes are not commits."""
+    def _write(self, record):
+        if record['status'] in ACTIVE | {'queued'}:
+            # A checkpoint must leave room to start, interrupt, cancel or fail.
+            minimum = dict(record, history=[], operation='resume-requested',
+                           started_at='0' * 32, finished_at=timestamp(), status='interrupted',
+                           error=dict(code='ASSET_JOB_ADAPTER'))
+            self._admit(minimum)
+            if record['status'] in ('verified', 'publishing'):
+                self._admit(dict(minimum, error=None), reserve_receipt=True)
+
+        while True:
+            try:
+                self._admit(record)
+                break
+            except RigError as exc:
+                if exc.report['code'] != 'ASSET_JOB_LIMIT':
+                    raise
+                if record['history']:
+                    record['history'] = record['history'][len(record['history']) // 2 + 1:]
+                elif record['error']:
+                    code = record['error'].get('code')
+                    record['error'] = dict(code=code) if len(record['error']) > 1 else None
+                else:
+                    raise
+        path = self._path(record['id'])
+        # Windows readers can briefly deny replacement of an open file.
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                atomic_json(path, record)
+                return
+            except PermissionError:
+                if os.name != 'nt' or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.01)
+
+    @staticmethod
+    def _stamp(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                info.st_ctime_ns, info.st_mode, info.st_nlink)
+
+    def _snapshot(self):
+        """Speculate outside the lock. Only the second scan decides membership."""
+        known = {}
+        with os.scandir(_safe_tree(self.root / 'records')) as paths:
+            for index, entry in enumerate(paths):
+                if (len(known) >= self.limits['jobs']
+                        or index >= self.limits['jobs'] + MAX_ATOMIC_TEMPORARIES):
+                    break
+                path = Path(entry.path)
+                if path.suffix == '.json' and _IDENTIFIER.fullmatch(path.stem):
+                    try:
+                        stamp = self._stamp(path.lstat())
+                        if stamp[1]:
+                            known[path.stem] = stamp, self._read(path.stem)
+                    except (RigError, OSError):
+                        # A concurrent replace may have invalidated the read.
+                        continue
+        return known
+
+    def _records(self, known):
+        """Revalidate atomic replacements, new records and temporaries under lock."""
         result, entries, temporaries = [], 0, 0
         # Bound enumeration before materializing/sorting any directory inventory.
         with os.scandir(_safe_tree(self.root / 'records')) as paths:
@@ -280,9 +415,9 @@ class JobManager:
                 entries += 1
                 if entries > self.limits['jobs'] + MAX_ATOMIC_TEMPORARIES:
                     fail('LIMIT', 'Job store exceeds its directory entry ceiling.')
-                path = _safe_tree(entry.path)
+                path = Path(entry.path)
                 if _ATOMIC_TEMP.fullmatch(path.name):
-                    info = path.lstat()
+                    info = _safe_tree(path).lstat()
                     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                         or info.st_size > self.limits['journal_bytes']
                         or (os.name != 'nt' and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
@@ -296,7 +431,11 @@ class JobManager:
                     fail('CORRUPT', 'Unexpected file in the job record inventory.')
                 if len(result) >= self.limits['jobs']:
                     fail('LIMIT', 'Job store exceeds its record ceiling.')
-                result.append(self._read(path.stem))
+                cached = known.get(path.stem)
+                if cached and cached[0] == self._stamp(path.lstat()):
+                    result.append(cached[1])
+                else:
+                    result.append(self._read(path.stem))
         return sorted(result, key=lambda value: (value['sequence'], value['id']))
 
     def submit(self, kind: str, parameters: dict, *, resources=('io',), estimates=None,
@@ -311,19 +450,21 @@ class JobManager:
         if not isinstance(estimates, dict) or any(not isinstance(k, str) or not _number(v, 0, 2**53) for k, v in estimates.items()):
             fail('ESTIMATE', 'Resource estimates must contain finite nonnegative measurements.')
         _json(parameters, self.limits['journal_bytes'] // 4)
+        digest = object_hash(parameters)
         identifier = _identifier(key) if key is not None else uuid.uuid4().hex
+        known = self._snapshot()
         with _lock(self.root / 'journal'):
-            records = self._records()
+            records = self._records(known)
             if self._path(identifier).exists():
                 record = self._read(identifier)
-                if (record['kind'], record['parameters'], record['resources'], record['estimates']) != (kind, parameters, list(resources), estimates):
+                if (record['kind'], record['parameters_sha256'], record['resources'], record['estimates']) != (kind, digest, list(resources), estimates):
                     fail('CONFLICT', 'Idempotency key already names a different request.')
                 return deepcopy(record)
             if len(records) >= self.limits['jobs']:
                 fail('LIMIT', 'Job record budget is exhausted.')
             record = JobRecord(schema_version=1, id=identifier, kind=kind,
                 sequence=max((r['sequence'] for r in records), default=-1) + 1,
-                status='queued', parameters=deepcopy(parameters), parameters_sha256=object_hash(parameters),
+                status='queued', parameters=deepcopy(parameters), parameters_sha256=digest,
                 resources=list(resources), estimates=deepcopy(estimates), limits=deepcopy(self.limits),
                 progress=0., operation='queued', attempts=0, created_at=timestamp(), started_at=None,
                 finished_at=None, history=[], staged=None, verified=None, receipt=None, error=None)
@@ -331,11 +472,12 @@ class JobManager:
             return deepcopy(record)
 
     def list(self) -> list[JobRecord]:
+        known = self._snapshot()
         with _lock(self.root / 'journal'):
-            records = self._records()
-            queued = [r['id'] for r in records if r['status'] == 'queued']
-            # Queue position is a view, deliberately not another persisted authority.
-            return [dict(deepcopy(r), queue_position=queued.index(r['id']) + 1 if r['id'] in queued else None) for r in records]
+            records = self._records(known)
+        queued = [r for r in records if r['status'] == 'queued']
+        positions = {r['id']: i for i, r in enumerate(queued, 1)}
+        return [dict(r, queue_position=positions.get(r['id'])) for r in records]
 
     def status(self, identifier: str) -> JobRecord:
         _identifier(identifier)
@@ -346,8 +488,10 @@ class JobManager:
                     with _lock(self.root / 'journal'):
                         record = self._read(identifier)
                         if record['status'] in ACTIVE:
-                            record['status'] = 'interrupted'
-                            record['operation'] = 'worker-exited'
+                            if self._cancel_path(identifier).exists():
+                                record.update(status='cancelled', operation='cancelled', finished_at=timestamp())
+                            else:
+                                record.update(status='interrupted', operation='worker-exited')
                             self._write(record)
             except RigError as exc:
                 if exc.report['code'] != 'ASSET_JOB_BUSY':
@@ -388,11 +532,23 @@ class JobManager:
     def _inventory(self, identifier, *, hash_contents=True):
         _identifier(identifier)
         stage = _safe_tree(self.root / 'staging' / identifier)
-        if not stage.exists():
+        try:
+            stage.lstat()
+        except FileNotFoundError:
             return []
+        except OSError as exc:
+            raise RigError('ASSET_JOB_PATH', 'Cannot inspect staging root.') from exc
         limits = self._read(identifier)['limits']
         inventory, count, size = [], 0, 0
-        for base, dirs, files in os.walk(stage, followlinks=False):
+        def scan_error(exc):
+            raise RigError('ASSET_JOB_PATH', 'Cannot scan staging directory.') from exc
+
+        for base, dirs, files in os.walk(stage, followlinks=False, onerror=scan_error):
+            for name in dirs + files:
+                try:
+                    name.encode('utf-8')
+                except UnicodeError as exc:
+                    raise RigError('ASSET_JOB_PATH', 'Staging names must be UTF-8.') from exc
             for name in dirs:
                 path = _safe_tree(Path(base) / name)
                 if not path.is_dir(): fail('PATH', 'Invalid staging directory.')
@@ -412,13 +568,22 @@ class JobManager:
                 inventory.append(dict(path=path.relative_to(stage).as_posix(), bytes=info.st_size, sha256=digest.hexdigest() if hash_contents else None))
         return sorted(inventory, key=lambda r: r['path'])
 
-    def _transition(self, identifier, state, **changes):
+    def _transition(self, identifier, state, *, release=None, **changes):
         _identifier(identifier)
-        with _lock(self.root / 'journal'):
+        with _worker_lock(self.root / 'journal'):
             record = self._read(identifier)
+            if record['status'] == 'published':
+                return record
+            if self._cancel_path(identifier).exists():
+                if state not in ('failed', 'cancelled'):
+                    fail('CANCELLED', 'Job was cancelled before publication.')
+                state = 'cancelled'
+                changes['error'] = dict(code='ASSET_JOB_CANCELLED', message='Job was cancelled.')
             record.update(status=state, operation=state, **deepcopy(changes))
             record['history'] = [*record['history'], dict(status=state, at=timestamp(), attempt=record['attempts'])][-100:]
             self._write(record)
+            if release is not None:
+                release()
             return record
 
     def run(self, identifier: str, adapter: JobAdapter) -> JobRecord:
@@ -428,14 +593,19 @@ class JobManager:
         Subprocesses must independently enforce the same deadline/resource limits.
         """
         _identifier(identifier)
-        with _lock(self.root / 'leases' / identifier), ExitStack() as slots:
+        known = self._snapshot()
+        with ExitStack() as slots:
+            slots.enter_context(_lock(self.root / 'leases' / identifier))
             with _lock(self.root / 'journal'):
                 record = self._read(identifier)
                 if record['status'] == 'published': return deepcopy(record)
                 if record['status'] == 'cancelled': fail('CANCELLED', 'Explicitly resume this cancelled job before running.')
                 if record['status'] != 'queued':
                     fail('RESUME', 'Explicitly resume a failed or interrupted job before retrying.')
-                earlier = [r for r in self._records() if r['sequence'] < record['sequence'] and r['status'] == 'queued' and set(r['resources']) & set(record['resources'])]
+                pools = set(record['resources'])
+                earlier = any(r['sequence'] < record['sequence'] and r['status'] == 'queued'
+                              and pools.intersection(r['resources']) for r in self._records(known))
+                del known
                 if earlier: fail('QUEUED', 'An earlier queued job owns priority in a requested resource pool.')
                 for resource in sorted(record['resources']):
                     acquired = False
@@ -449,10 +619,15 @@ class JobManager:
                 recovery_only = record['attempts'] >= record['limits']['attempts']
                 if recovery_only and (record['staged'] is None or record['verified'] is None):
                     fail('ATTEMPTS', 'Job retry ceiling exhausted.')
-                record.update(status='running', attempts=record['attempts'] + (not recovery_only), started_at=timestamp(), finished_at=None, error=None)
+                # Probes at the ceiling share an attempt number, so bind callbacks
+                # to the precise start time as well.
+                record.update(status='running', attempts=record['attempts'] + (not recovery_only),
+                              started_at=datetime.now(timezone.utc).isoformat(timespec='microseconds'),
+                              operation='running', finished_at=None, error=None)
                 record['history'] = [*record['history'], dict(status='running', at=record['started_at'], attempt=record['attempts'])][-100:]
                 self._write(record)
-            context = JobContext(self, identifier, time.monotonic() + record['limits']['runtime_seconds'])
+            context = JobContext(self, identifier, time.monotonic() + record['limits']['runtime_seconds'],
+                                 record['started_at'], record['attempts'])
             try:
                 context.check_cancelled()
                 staged = record['staged']
@@ -479,21 +654,27 @@ class JobManager:
                     fail('RECOVERY', 'Publisher could not establish authoritative publication state.')
                 if recovery_only and recovered['status'] != 'published':
                     fail('ATTEMPTS', 'Job retry ceiling exhausted; no further publication is permitted.')
-                with _lock(self.root / 'journal'):
+                context.check_cancelled()
+                if recovered['status'] == 'published':
+                    receipt = recovered.get('receipt')
+                else:
+                    if staged['inventory'] != self._inventory(identifier):
+                        fail('CHANGED', 'Recovery changed staged output; publication is refused.')
+                    self._transition(identifier, 'publishing')
                     context.check_cancelled()
-                    current = self._read(identifier)
-                    current['status'] = 'publishing'; current['operation'] = 'publishing'
-                    self._write(current)
-                    receipt = recovered.get('receipt') if recovered['status'] == 'published' else adapter.publish(context, deepcopy(staged['data']), deepcopy(verified))
-                    if not isinstance(receipt, dict): fail('ADAPTER', 'Publisher must return its exact JSON receipt.')
-                    current.update(status='published', operation='published', receipt=receipt,
-                                   progress=1., finished_at=timestamp())
-                    current['history'] = [*current['history'], dict(status='published', at=current['finished_at'], attempt=current['attempts'])][-100:]
-                    self._write(current)
-                    return deepcopy(current)
+                    receipt = adapter.publish(context, deepcopy(staged['data']), deepcopy(verified))
+                if not isinstance(receipt, dict):
+                    fail('ADAPTER', 'Publisher must return its exact JSON receipt.')
+                return self._transition(identifier, 'published', receipt=receipt, progress=1.,
+                                        finished_at=timestamp(), release=slots.close)
             except Exception as exc:
-                error = exc.report if isinstance(exc, RigError) else dict(code='ASSET_JOB_ADAPTER', message=str(exc)[:2048])
+                error = _diagnostic(exc)
                 state = 'cancelled' if error.get('code') == 'ASSET_JOB_CANCELLED' else 'failed'
-                self._transition(identifier, state, error=error, finished_at=timestamp())
+                final = self._transition(identifier, state, error=error, finished_at=timestamp(),
+                                         release=slots.close)
+                if final['status'] == 'published':
+                    return final
+                if final['status'] == 'cancelled' and state != 'cancelled':
+                    fail('CANCELLED', 'Job was cancelled before publication.')
                 if isinstance(exc, RigError): raise
                 raise RigError('ASSET_JOB_ADAPTER', 'Trusted adapter failed; staged evidence retained.') from exc

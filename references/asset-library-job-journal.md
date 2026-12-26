@@ -52,6 +52,43 @@ a new attempt. Unknown state stays on hold; authoritative unpublished state cann
 republish at the ceiling. Exhausted unstaged work cannot resume. Verified work
 requires publication-state recovery before cancellation.
 
+## Concurrency and recovery limits
+
+Submit, list and run parse a speculative snapshot before taking the journal
+lock. They scan again under the lock and re-read new or replaced records.
+This relies on atomic replacement and stable file identity in a private local
+store. Public calls can return ASSET_JOB_BUSY immediately. On Windows the
+underlying lock maps byte-lock errors to busy, so persistent errors may also
+indicate a filesystem problem. Once running, workers retry a busy journal for
+up to five seconds per write. Failure recording has its own five-second wait.
+A longer blockage can leave active work for status to reconcile after exit.
+Windows record replacement may retry permission errors for two seconds.
+
+The worker holds its lease and pool slots across the recovery probe and
+publication. Other jobs can publish concurrently. Adapters must coordinate
+shared destinations and protect their own publication transactions. Workers
+release slots and leases after the terminal write, before unlocking the journal.
+An unlocked status read can see the write just before release. Progress belongs
+to one run, including when probing again at the attempt ceiling. Cancellation
+accepted before verification takes precedence over failure or worker exit.
+
+History is expendable. The writer drops older entries to fit the byte and node
+limits and can omit oversized diagnostics. Before committing verification and
+authorizing publication, it reserves the smaller of 16 KiB and one quarter of
+the record budget for a receipt. Adapters should bound the exact receipt at
+its indentation inside the record and follow the journal JSON shape limits
+(including maximum depth 32 from the record root). Larger receipts may fit
+but cannot be guaranteed recoverable. Existing publishers must return the
+same authoritative receipt on recovery.
+
+New stored errors retain at most 64 diagnostic nodes to depth five, with
+strings limited to 512 characters. A slash or backslash in the retained text
+redacts the entire string, including object keys, long spaced names and paths
+following `<`. This can hide harmless text and collapse keys. Bare filenames,
+encoded paths and secrets without separators can survive. The filter does
+not rewrite old records, adapter inputs, progress labels, receipts or exceptions
+returned directly to trusted callers. Keep the store private.
+
 ## Preservation and evidence
 
 Source owner: #351 / #432, frozen commit
@@ -61,7 +98,7 @@ Original test blob: `773ee7c3e6d359d4fdc29310c3d1f3a160b24267`.
 Fresh base: `e1258d26302d264c60dae017ef0617b251914540`.
 All 13 standalone source cases/assertions are retained in
 `tests/test_asset_library_job_journal.py`, with subprocess imports renamed and
-six additional regression cases (numeric limits, persisted byte admission,
+the initial six additional regression cases (numeric limits, persisted byte admission,
 atomic-write interruption, temporary recognition/bounds, and identifier safety).
 There are no new skips.
 The original 14-case suite and old branches/PRs are unchanged.
@@ -72,14 +109,11 @@ remain owned by #351/#432 for the operations increment with `OperationAdapter`;
 that implementation is absent here. This is an explicit scope split, not passed
 native-integration evidence or removed coverage for delivered adapter code.
 
-Proposed commands: `PYTHONPATH=scripts:tests python -m unittest test_asset_library_job_journal -v`
-and `python scripts/test_rig_gate.py compatibility`. The suite now contains 19 cases, including a subprocess that exits after the
-atomic temporary is written but before replacement, then exercises reopened
-listing, unrelated publication and explicit interrupted-job resume. Both commands
-are **NOT RUN** locally:
-the executor is unavailable. Evidence is source inspection/API readback until
-exact-head hosted CI reports otherwise. The filename enters existing compatibility
-discovery. Full #150 still needs executed native interruptions/recovery, CLI/API
+Run `PYTHONPATH=scripts:tests python -m unittest test_asset_library_job_journal -v`
+and `python scripts/test_rig_gate.py compatibility`. The compatibility group
+discovers the standalone suite, including process exits during atomic writes,
+cancellation and publication, overlapping workers and receipt recovery.
+Full #150 still needs executed native interruptions/recovery, CLI/API
 diagnostics, geometry/texture/depth/storage admission and original-source receipts;
 generalized native-document publication remains #149/#150, and active-job/package
 reachability/GC stays with #141. Preserve exact commands, versions, source/output

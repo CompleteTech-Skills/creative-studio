@@ -1,4 +1,7 @@
 """Standalone journal and injected adapter tests; no native workflow claims."""
+from contextlib import contextmanager
+from unittest.mock import patch
+import asset_library_jobs as jobs
 from pathlib import Path
 import json
 import os
@@ -77,6 +80,287 @@ class JobTests(unittest.TestCase):
         with self.assertRaises(RigError) as caught:
             function()
         self.assertEqual(caught.exception.report['code'], code)
+
+    def test_publisher_allows_progress_submission_and_another_worker(self):
+        manager = self.manager
+        manager.submit('import', {'text': 'a'}, key='first')
+        inner = self.adapter
+
+        class Overlap(FileAdapter):
+            def publish(self, context, staged, verified):
+                context.progress(.8, 'publishing')
+                manager.submit('import', {'text': 'b'}, key='second')
+                manager.run('second', inner)
+                return super().publish(context, staged, verified)
+
+        manager.run('first', Overlap(self.adapter.destination))
+        self.assertEqual([r['status'] for r in manager.list()], ['published'] * 2)
+
+    def test_worker_retries_progress_checkpoint_and_failure(self):
+        manager = self.manager
+        manager.submit('import', {'text': 'a'}, key='busy')
+        original = jobs.job_lock
+        pending = False
+        collisions = []
+
+        @contextmanager
+        def busy(path):
+            nonlocal pending
+            if path.name == 'journal' and pending:
+                pending = False
+                collisions.append(path)
+                raise RigError('RIG_BUSY', 'temporary')
+            with original(path):
+                yield
+
+        class Busy(FileAdapter):
+            def stage(self, context):
+                nonlocal pending
+                pending = True
+                data = super().stage(context)
+                pending = True
+                return data
+
+            def verify(self, context, staged):
+                nonlocal pending
+                pending = True
+                raise ValueError('failed verification')
+
+        with patch.object(jobs, 'job_lock', busy):
+            self.error('ASSET_JOB_ADAPTER', lambda: manager.run('busy', Busy(self.root)))
+        self.assertEqual(len(collisions), 3)
+        self.assertEqual(manager.status('busy')['status'], 'failed')
+
+    def test_worker_wait_is_bounded(self):
+        with jobs.job_lock(self.manager.root / 'journal'):
+            with patch.object(time, 'monotonic', side_effect=[0, 10]):
+                self.error('ASSET_JOB_BUSY', lambda: self.manager._transition('busy', 'failed'))
+
+    def test_revalidate_changed_fifo_and_concurrent_submission(self):
+        manager = self.manager
+        manager.submit('import', {'text': 'one'}, key='one')
+        manager.cancel('one')
+        manager.submit('import', {'text': 'two'}, key='two')
+        snapshot = manager._snapshot()
+        manager.resume('one')
+        manager.submit('import', {'text': 'three'}, key='three')
+        with patch.object(manager, '_snapshot', return_value=snapshot):
+            self.error('ASSET_JOB_QUEUED', lambda: manager.run('two', self.adapter))
+            self.assertEqual(manager.submit('import', {}, key='four')['sequence'], 3)
+            self.assertEqual([r['queue_position'] for r in manager.list()], [1, 2, 3, 4])
+
+    def test_unchanged_records_parsed_outside_lock_and_released(self):
+        import weakref
+        manager = self.manager
+        manager.submit('import', {'text': 'other'}, key='other', resources=['cpu'])
+        original = manager._read
+        seen = []
+
+        class Watched(dict):
+            pass
+
+        def read(identifier):
+            if identifier != 'other':
+                return original(identifier)
+            with jobs.job_lock(manager.root / 'journal'):
+                value = Watched(original(identifier))
+                seen.append(weakref.ref(value))
+                return value
+
+        class Observe(FileAdapter):
+            def stage(self, context):
+                if any(ref() is not None for ref in seen):
+                    raise AssertionError('worker retained unrelated jobs')
+                return super().stage(context)
+
+        with patch.object(manager, '_read', read):
+            manager.submit('import', {'text': 'own'}, key='own')
+            manager.list()
+            manager.run('own', Observe(self.adapter.destination))
+        self.assertEqual(len(seen), 3)
+
+    def test_cancel_precedes_failure_and_verification(self):
+        for when in ('stage', 'verify'):
+            manager = self.manager
+            manager.submit('import', {'text': 'a'}, key=when)
+
+            class Cancel(FileAdapter):
+                def stage(self, context):
+                    if when == 'stage':
+                        manager.cancel(context.id)
+                        raise RuntimeError('stage error')
+                    return super().stage(context)
+
+                def verify(self, context, staged):
+                    manager.cancel(context.id)
+                    return {}
+
+            self.error('ASSET_JOB_CANCELLED', lambda: manager.run(when, Cancel(self.root)))
+            result = manager.status(when)
+            self.assertEqual(result['status'], 'cancelled')
+            self.assertIsNone(result['verified'])
+            self.assertEqual(result['error']['code'], 'ASSET_JOB_CANCELLED')
+
+    def test_cancel_survives_worker_exit(self):
+        self.manager.submit('import', {}, key='exit')
+        code = """
+import os, sys
+from asset_library_jobs import JobManager
+class Exit:
+    def stage(self, context):
+        context.manager.cancel(context.id)
+        os._exit(75)
+JobManager(sys.argv[1]).run('exit', Exit())
+"""
+        child = subprocess.run([sys.executable, '-c', code, str(self.manager.root)],
+                               env=child_environment(), timeout=15)
+        self.assertEqual(child.returncode, 75)
+        self.assertEqual(self.manager.status('exit')['status'], 'cancelled')
+
+    def test_diagnostic_paths_keys_bounds_and_encoding(self):
+        for key, exc in [
+            ('plain', FileNotFoundError(2, 'missing', '/private/hidden file')),
+            ('typed', RigError('TEST', 'missing </hidden/path>',
+                               expected={'/one two three four five/hidden name': 'ok'},
+                               observed=[r'C:\hidden folder\name', r'\\hidden\share', '\udcff',
+                                         'x' * 100000, object()]))]:
+            self.manager.submit('import', {}, key=key)
+            with patch.object(self.adapter, 'stage', side_effect=exc):
+                with self.assertRaises(RigError):
+                    self.manager.run(key, self.adapter)
+            record = self.manager.status(key)
+            self.assertEqual(record['status'], 'failed')
+            saved = json.dumps(record['error'], ensure_ascii=False).encode()
+            self.assertNotIn(b'hidden', saved)
+            self.assertLess(len(saved), 2048)
+            self.assertEqual(self.manager.list()[-1]['error'], record['error'])
+
+    def test_terminal_release_and_unlock_failure(self):
+        manager = self.manager
+        manager.submit('import', {'text': 'a'}, key='done', resources=['cpu'])
+        original = jobs.job_lock
+        released = []
+
+        @contextmanager
+        def unlock(path):
+            with original(path):
+                yield
+                if path.name == 'journal' and not released and manager._read('done')['status'] == 'published':
+                    with original(manager.root / 'leases/done'), original(manager.root / 'slots/cpu-0'):
+                        released.append(True)
+                    raise OSError('unlock failed')
+
+        with patch.object(jobs, 'job_lock', unlock):
+            result = manager.run('done', self.adapter)
+        self.assertEqual(released, [True])
+        self.assertEqual(result['status'], 'published')
+        self.assertEqual(manager.status('done')['receipt']['token'], 'done')
+
+    def test_saved_config_requires_all_limits(self):
+        path = self.manager.root / 'config.json'
+        for limits in (None, {}, {'io': 1}):
+            atomic_json(path, dict(schema_version=1, limits=limits))
+            self.error('ASSET_JOB_CORRUPT', lambda: JobManager(self.manager.root))
+
+    def test_saved_record_requires_complete_normalized_limits(self):
+        record = self.manager.submit('import', {'text': 'a'}, key='limits')
+        path = self.manager.root / 'records/limits.json'
+        for limits in (None, {}, {'io': 2}):
+            atomic_json(path, dict(record, limits=limits))
+            self.error('ASSET_JOB_CORRUPT', lambda: self.manager.status('limits'))
+        record['limits']['io'] = 2.0
+        atomic_json(path, record)
+        self.assertIs(type(self.manager.status('limits')['limits']['io']), int)
+        self.assertEqual(self.manager.run('limits', self.adapter)['status'], 'published')
+
+    def test_stale_progress_after_resume_and_publication(self):
+        contexts = []
+        manager = self.manager
+        manager.submit('import', {'text': 'a'}, key='late')
+
+        class Capture(FileAdapter):
+            def stage(self, context):
+                contexts.append(context)
+                if len(contexts) == 1:
+                    raise RuntimeError('first attempt')
+                with self_test.assertRaises(RigError):
+                    contexts[0].progress(.3, 'stale')
+                return super().stage(context)
+
+        self_test = self
+        adapter = Capture(self.adapter.destination)
+        self.error('ASSET_JOB_ADAPTER', lambda: manager.run('late', adapter))
+        manager.resume('late')
+        result = manager.run('late', adapter)
+        self.error('ASSET_JOB_PROGRESS', lambda: contexts[1].progress(.1, 'late'))
+        self.assertEqual(manager.status('late'), result)
+
+    def test_scan_error_and_unencodable_names(self):
+        manager = self.manager
+        manager.submit('import', {}, key='scan')
+        stage = manager.root / 'staging/scan'
+        stage.mkdir()
+        (stage / 'blocked').mkdir()
+        original = os.scandir
+
+        def denied(path):
+            if Path(path).name == 'blocked':
+                raise PermissionError('denied')
+            return original(path)
+
+        with patch.object(os, 'scandir', denied):
+            self.error('ASSET_JOB_PATH', lambda: manager._inventory('scan'))
+        for dirs, files in [(['\udcff'], []), ([], ['\udcff'])]:
+            with patch.object(os, 'walk', return_value=[(stage, dirs, files)]):
+                self.error('ASSET_JOB_PATH', lambda: manager._inventory('scan'))
+        if os.name == 'posix':
+            with open(os.fsencode(stage) + b'/invalid-\xff', 'wb'):
+                pass
+            self.error('ASSET_JOB_PATH', lambda: manager.run('scan', self.adapter))
+            self.assertEqual(manager.status('scan')['status'], 'failed')
+
+    def test_recovery_cannot_change_verified_bytes(self):
+        class Changed(FileAdapter):
+            def recover(self, context, staged, verified):
+                (context.stage_dir / staged['path']).write_bytes(b'b')
+                return {'status': 'unpublished'}
+
+        self.manager.submit('import', {'text': 'a'}, key='edit')
+        self.error('ASSET_JOB_CHANGED', lambda: self.manager.run('edit', Changed(self.adapter.destination)))
+        self.assertFalse(self.adapter.destination.exists())
+
+    def test_key_distinguishes_json_types(self):
+        self.manager.submit('import', {'x': [True]}, key='typed')
+        self.error('ASSET_JOB_CONFLICT', lambda: self.manager.submit('import', {'x': [1]}, key='typed'))
+
+    def test_reserve_receipt_before_authorizing_publication(self):
+        manager = JobManager(self.root / 'tight', create=True, limits={'journal_bytes': 4096})
+        manager.submit('import', {'text': 'a'}, key='tight')
+        with patch.object(self.adapter, 'verify', return_value={'large': 'x' * 2050}):
+            self.error('ASSET_JOB_LIMIT', lambda: manager.run('tight', self.adapter))
+        self.assertNotIn('publish', self.adapter.calls)
+        self.assertEqual(manager.status('tight')['status'], 'failed')
+
+    def test_near_full_history_allows_repeated_recovery_at_ceiling(self):
+        manager = JobManager(self.root / 'tight', create=True,
+                             limits={'journal_bytes': 2300, 'attempts': 1})
+        manager.submit('import', {'text': 'a'}, key='tight')
+
+        class Lost(FileAdapter):
+            def publish(self, *args):
+                super().publish(*args)
+                raise RuntimeError('lost receipt')
+
+        self.error('ASSET_JOB_ADAPTER', lambda: manager.run('tight', Lost(self.adapter.destination)))
+        for _ in range(6):
+            manager.resume('tight')
+            with patch.object(self.adapter, 'recover', return_value={'status': 'unknown'}):
+                self.error('ASSET_JOB_RECOVERY', lambda: manager.run('tight', self.adapter))
+        manager.resume('tight')
+        result = manager.run('tight', self.adapter)
+        self.assertEqual(result['attempts'], 1)
+        self.assertEqual(result['receipt']['token'], 'tight')
+        self.assertEqual(self.adapter.calls, ['recover'])
 
     def test_exhausted_receipt_recovery_and_holds(self):
         manager = JobManager(self.root / 'one', limits={'attempts': 1}, create=True)
