@@ -28,6 +28,32 @@ def scaled_pose(skeleton, scales, bends=()):
 
 
 class RigIkScaleTests(unittest.TestCase):
+    def test_fabrik_translation_limit_shortens_reach_without_scale_error(self):
+        skeleton = chain_skeleton()
+        chain = dict(ik_chain(solver='fabrik'), iterations=4)
+        limit = dict(schema_version=1, id='pin', bone='b2', type='translation', minimum=0, maximum=0)
+        for scale in ([1, 1.0000001, 1], [1, 1, 2]):
+            with self.subTest(scale=scale):
+                pose = scaled_pose(skeleton, dict(b0=scale))
+                pose['bones']['b2'] = dict(translation=[0, 1.5, 0])
+                result = solve_ik(skeleton, pose, chain, [2.2, 0, 0], pole=[0, 1, 0], constraints=[limit])
+                self.assertTrue(result.reachable)
+                self.assertFalse(result.converged)
+                self.assertEqual(result.iterations, chain['iterations'])
+                self.assertGreater(result.residual_m, .19)
+                self.assertEqual(result.constraints_applied,
+                                 [dict(constraint='pin', bone='b2', type='translation')])
+
+    def test_fabrik_scale_error_uses_constrained_offset(self):
+        skeleton = chain_skeleton()
+        pose = scaled_pose(skeleton, dict(b0=[1, 2, 1]))
+        pose['bones']['b2'] = dict(translation=[0, 1.5, 0])
+        chain = dict(ik_chain(solver='fabrik'), iterations=4)
+        limit = dict(schema_version=1, id='pin', bone='b2', type='translation', minimum=0, maximum=0)
+        error = self.assert_scale_error(skeleton, pose, chain, [2.2, 0, 0], pole=[0, 1, 0], constraints=[limit])
+        self.assertEqual(error.report['asset'], 'b1')
+        self.assertAlmostEqual(error.report['expected'], 2.)
+
     def test_world_swing_recovers_endpoint_after_translation_limits(self):
         segment = 3e-5
         skeleton = skeleton_from_heads([
