@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +31,42 @@ class SkillQuality(unittest.TestCase):
         self.assertRegex(description, r"\b[Uu]se\b")
         self.assertIn("Does not install or publish implicitly", description)
 
+    def test_description_covers_supported_uses(self):
+        description = re.search(r"^description: (.+)$", FRONTMATTER, re.MULTILINE).group(1)
+        for use in ("pictograms", "stimuli", "cursors", "craft grids"):
+            with self.subTest(use=use):
+                self.assertIn(use, description)
+
+    def test_setup_guidance_covers_dependency_diagnostics(self):
+        prerequisites = section("Prerequisites")
+        self.assertIn("Python 3.10+", prerequisites)
+        self.assertIn("Python 3.11+", prerequisites)
+        self.assertIn("requirements-rig.txt", prerequisites)
+        self.assertIn("python scripts/hatch.py rig doctor", prerequisites)
+        self.assertIn("python scripts/doctor.py", section("Available Scripts"))
+        self.assertIn("No module named 'PIL'", section("Troubleshooting"))
+        result = subprocess.run([sys.executable, "-S", str(ROOT / "scripts/doctor.py")],
+                                cwd=ROOT, capture_output=True, text=True, timeout=60)
+        self.assertIn("Pillow is missing", result.stdout)
+
+    def test_only_scene_editor_may_lack_numpy(self):
+        def check(script, stderr, code=1):
+            result = subprocess.CompletedProcess([], code, stdout="", stderr=stderr)
+            with patch(__name__ + ".rows", return_value=[[f"`{script}`", ""]]), \
+                 patch(__name__ + ".subprocess.run", return_value=result):
+                SkillQuality("test_listed_scripts_run").test_listed_scripts_run()
+
+        missing_numpy = "Traceback (most recent call last):\nModuleNotFoundError: No module named 'numpy'\n"
+        check("scripts/scene3d_edit.py", missing_numpy)
+        for script, stderr in (("scripts/hatch.py", missing_numpy),
+                               ("scripts/production.py", missing_numpy),
+                               ("scripts/model3d.py", missing_numpy),
+                               ("scripts/scene3d_edit.py", "ModuleNotFoundError: No module named 'other'\n"),
+                               ("scripts/scene3d_edit.py", "ValueError: numpy\n")):
+            with self.subTest(script=script, stderr=stderr):
+                with self.assertRaises(AssertionError):
+                    check(script, stderr)
+
     def test_metadata_names_an_author_and_one_to_five_tags(self):
         metadata = re.search(r"^metadata:\n((?:  .+\n?)+)", FRONTMATTER, re.MULTILINE)
         self.assertIsNotNone(metadata)
@@ -52,7 +89,12 @@ class SkillQuality(unittest.TestCase):
                 self.assertTrue((ROOT / script).is_file())
                 result = subprocess.run([sys.executable, str(ROOT / script), "--help"], cwd=ROOT,
                                         capture_output=True, text=True, timeout=60)
-                self.assertEqual(result.returncode, 0, result.stderr)
+                # The delivery environment omits the scene editor's optional NumPy dependency.
+                missing_numpy = (script == "scripts/scene3d_edit.py" and result.returncode != 0
+                                 and result.stderr.rstrip().endswith(
+                                     "ModuleNotFoundError: No module named 'numpy'"))
+                if not missing_numpy:
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_troubleshooting_errors_exist_in_the_scripts(self):
         table = rows("Troubleshooting")

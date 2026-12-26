@@ -1,6 +1,6 @@
 ---
 name: hatch-pet
-description: Use to create, import, decompose, rig, animate and review characters, Codex pets, layered 2D casts, 3D meshes (GLB, Blender) and styled raster art. Does not install or publish implicitly.
+description: Use to create, import, decompose, rig, animate and review characters, Codex pets, 2D casts, 3D meshes, pictograms, research stimuli, cursors and craft grids. Does not install or publish implicitly.
 metadata:
   author: CompleteTech LLC
   tags: [characters, animation, sprites, 3d-rigging, image-generation]
@@ -28,7 +28,7 @@ For a cast performing in scenes, use `scripts/production.py` and the separate pr
 
 Read [the rig workflow](references/rig-workflow.md) before the first `rig` command. For a new unrigged mesh, run `rig doctor`, `templates list`, `import`, `analyze`, `auto`, `weights`, `validate` and `test-motion` in that order. Preserve an imported compatible skeleton unless replacement is explicit. Skeletal corrections invalidate dependent weights, clips and review. Bind every receipt to the current rig hash and exact evidence files, and never fabricate visual approval from successful numerical tests.
 
-Run `python scripts/hatch.py doctor` before unfamiliar workflows; `capabilities` lists bounded interfaces. Use [workflow](references/workflow.md) for lifecycle commands. Unsupported formats, policies and excessive allocations must fail clearly.
+Run `python scripts/doctor.py` before unfamiliar workflows; `capabilities` lists bounded interfaces. Use [workflow](references/workflow.md) for lifecycle commands. Unsupported formats, policies and excessive allocations must fail clearly.
 
 ## Select expanded character states
 
@@ -61,9 +61,9 @@ When authorized to delegate, one worker may own one existing generation claim or
 
 ## Prerequisites
 
-- Python 3.10+ and Pillow 10.1+. Run `python scripts/doctor.py` first; it reports what is missing.
+- Python 3.10+ and Pillow 10.1+. Run `python scripts/doctor.py` first for base dependencies; run `python scripts/hatch.py rig doctor` for 3D packages, Blender and FFmpeg.
 - The installed `$imagegen` skill for new raster artwork. The scripts themselves call no image model.
-- Optional: `requirements-rig.txt` and Blender for 3D work, FFmpeg/ffprobe for movies, Playwright for browser checks.
+- Optional: Python 3.11+ for `requirements-rig.txt` and Blender for 3D work, FFmpeg/ffprobe for movies, Playwright for browser checks.
 
 ## Available Scripts
 
@@ -75,7 +75,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 | `scripts/model3d.py` | Validate 3D models; `mesh` creates, imports and exports geometry |
 | `scripts/scene3d_edit.py` | Edit and evaluate 3D scenes |
 
-Run each from this skill's directory: `python scripts/hatch.py doctor`. If the harness has a `run_script` tool, pass it the same script path and arguments. Add `--help` for flags.
+Run each from this skill's directory: `python scripts/doctor.py`. If the harness has a `run_script` tool, pass it the same script path and arguments. Add `--help` for flags.
 
 ## Limitations
 
@@ -87,7 +87,7 @@ Run each from this skill's directory: `python scripts/hatch.py doctor`. If the h
 
 | Error | Cause | Solution |
 | --- | --- | --- |
-| `Pillow is missing` or `Pillow >=10.1 is required` | Missing or old Pillow | Install it in the interpreter that runs the scripts |
+| `Pillow is missing`, `Pillow >=10.1 is required`, or No module named 'PIL' | Missing or old Pillow | Install it in the interpreter that runs the scripts |
 | `RIG_DEPENDENCY` | 3D packages missing | Install `requirements-rig.txt` |
 | `run exists; use resume` | The run directory holds an earlier run | Run `resume`, or choose a new `--run-dir` |
 
