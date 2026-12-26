@@ -36,7 +36,7 @@ import { convertToModelMessages, stepCountIs, streamText } from "ai";
 export { CodemodeRuntime } from "agents/browser";
 
 export class MyAgent extends AIChatAgent<Env> {
-  async onChatMessage() {
+  async onChatMessage(_onFinish: unknown, options?: { abortSignal?: AbortSignal }) {
     const ai = createAI({ binding: this.env.AI });
     const browserTools = createBrowserTools({
       ctx: this.ctx,
@@ -45,6 +45,7 @@ export class MyAgent extends AIChatAgent<Env> {
     });
 
     const result = streamText({
+      abortSignal: options?.abortSignal,
       model: ai("@cf/zai-org/glm-4.7-flash"),
       messages: await convertToModelMessages(this.messages),
       tools: browserTools,

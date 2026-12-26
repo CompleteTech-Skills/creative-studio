@@ -131,6 +131,7 @@ class AgentsSdkExampleTests(unittest.TestCase):
         # Fixture bindings stand in for Workers services. Node strips types and
         # the test calls callable methods directly, without their decorators.
         source = re.sub(r"^import .*\n|^ *@callable\(.*\)\n", "", example(name, marker), flags=re.M)
+        source = source.replace('export { CodemodeRuntime } from "agents/browser";', "")
         source = source.replace("export default {", "const worker = {")
         script = 'import assert from "node:assert/strict";\n' + setup + source + assertions
         result = subprocess.run(
@@ -271,12 +272,13 @@ assert.deepEqual(logs, [["State updated:", { count: 2 }], ["State updated:", { c
     def test_code_mode_chat_uses_history_and_read_only_tools(self):
         self.run_example("codemode.md", "class MyAgent", r"""
 const env = { AI: {}, LOADER: {} };
+const signal = new AbortController().signal;
 const submitted = [{ role: "user", content: "Convert 68 Fahrenheit to Celsius." }];
 class AIChatAgent {
   env = env;
   async chat(messages) {
     this.messages = messages;
-    return this.onChatMessage();
+    return this.onChatMessage(() => {}, { abortSignal: signal });
   }
 }
 const createAI = ({ binding }) => {
@@ -291,7 +293,8 @@ const z = { object: (schema) => schema, number: () => "number" };
 const createCodeTool = ({ tools }) => ({ tools });
 const convertToModelMessages = async (messages) => messages;
 const stepCountIs = (steps) => steps;
-const streamText = ({ messages, tools, stopWhen }) => {
+const streamText = ({ messages, tools, stopWhen, abortSignal }) => {
+  assert.equal(abortSignal, signal);
   assert.deepEqual(messages, submitted);
   assert.ok(stopWhen > 1);
   assert.deepEqual(Object.keys(tools.codemode.tools).sort(), ["toCelsius", "toFahrenheit"]);
@@ -305,6 +308,26 @@ const response = await worker.fetch(new Request("https://example.invalid/agents/
 assert.equal(await response.text(), "chat stream");
 assert.equal(await tools.toCelsius.execute({ fahrenheit: 68 }), 20);
 assert.equal(await tools.toFahrenheit.execute({ celsius: 20 }), 68);
+""")
+
+    def test_browser_chat_forwards_abort_signal(self):
+        self.run_example("browse-the-web.md", "class MyAgent", r"""
+class AIChatAgent {
+  env = { AI: {}, BROWSER: {}, LOADER: {} };
+  messages = [];
+}
+const createAI = () => () => "fixture model";
+const createBrowserTools = () => ({});
+const convertToModelMessages = async (messages) => messages;
+const stepCountIs = (steps) => steps;
+const signal = new AbortController().signal;
+const streamText = ({ abortSignal }) => {
+  assert.equal(abortSignal, signal);
+  return { toUIMessageStreamResponse: () => new Response("chat stream") };
+};
+""", r"""
+const response = await new MyAgent().onChatMessage(() => {}, { abortSignal: signal });
+assert.equal(await response.text(), "chat stream");
 """)
 
     def test_push_subscriptions_remain_private_and_scoped_to_the_user(self):

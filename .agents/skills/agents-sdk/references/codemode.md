@@ -69,7 +69,7 @@ const tools = {
 };
 
 export class MyAgent extends AIChatAgent<Env> {
-  async onChatMessage() {
+  async onChatMessage(_onFinish: unknown, options?: { abortSignal?: AbortSignal }) {
     const ai = createAI({ binding: this.env.AI });
     const executor = new DynamicWorkerExecutor({
       loader: this.env.LOADER
@@ -78,6 +78,7 @@ export class MyAgent extends AIChatAgent<Env> {
     const codemode = createCodeTool({ tools, executor });
 
     const result = streamText({
+      abortSignal: options?.abortSignal,
       model: ai("@cf/zai-org/glm-4.7-flash"),
       system: "You are a helpful assistant.",
       messages: await convertToModelMessages(this.messages),
