@@ -26,7 +26,9 @@ def _scene3d_relative(name):
     for part in name.split('/'):
         if part in ('', '.', '..') or part.startswith(' ') or part.endswith((' ', '.')):
             raise ValueError('Noncanonical path component.')
-        if re.match(r'^(CON|CONIN[$]|CONOUT[$]|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$)', part, re.I):
+        # Windows ignores ASCII spaces before the first dot in device names.
+        stem = part.partition('.')[0].rstrip(' ')
+        if re.fullmatch(r'(CON|CONIN[$]|CONOUT[$]|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])', stem, re.I):
             raise ValueError('Windows device path is unsupported.')
     return name
 

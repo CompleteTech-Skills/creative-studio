@@ -183,9 +183,13 @@ class WardrobeContractTests(unittest.TestCase):
         self.rejects(dict(ITEM, extensions=payloads), 'WARDROBE_LIMIT')
 
     def test_windows_devices_are_rejected_in_every_reference(self):
+        validate_contract(edit(ITEM, 'mesh/path', 'items/NULL .glb'))
         extension = dict(namespace='studio.notes', payload=record('notes.json'))
         for value, field, path in (
                 (ITEM, 'mesh/path', 'items/COM¹.glb'),
+                (ITEM, 'mesh/path', 'items/NUL .glb'),
+                (LOADOUT, 'slots/helmet/item/manifest/path', 'items/cOm1  .json'),
+                (LOADOUT, 'rig/manifest/path', 'rigs/LPT² .dir.extra/rig.json'),
                 (LOADOUT, 'slots/helmet/item/manifest/path', 'items/lpt².json'),
                 (LOADOUT, 'rig/manifest/path', 'rigs/Com³/rig.json'),
                 (dict(ITEM, extensions=[extension]), 'extensions/0/payload/path', 'LPT¹.data/notes.json')):
