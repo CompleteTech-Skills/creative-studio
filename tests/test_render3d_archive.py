@@ -1,9 +1,15 @@
 """Real pixel/closure archive roundtrip and hostile container tests."""
+from contextlib import contextmanager
+import hashlib
 from pathlib import Path
+import stat
+import struct
 import sys,json,tempfile,unittest,zipfile
+from types import SimpleNamespace
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'scripts'),str(ROOT/'tests')]
+import render3d_archive as module
 from render3d_archive import archive_render,restore_render
 from render3d_contracts import Render3DError
 from rig_errors import atomic_json,sha256
@@ -12,6 +18,7 @@ import test_render3d_verify as fixtures
 
 class DeliveryFixture(unittest.TestCase):
     def delivery(self,root):
+        root = root.resolve()
         request,result,delivery,snapshot,backend=fixtures.ImageVerification().scene_result(root)
         from render3d_verify import verify_result
         report=verify_result(request,result,delivery,snapshot_root=snapshot,expected_backend=backend)
@@ -28,7 +35,7 @@ class DeliveryFixture(unittest.TestCase):
 class ArchiveProvenance(DeliveryFixture):
     """Exercise verification metadata and publication without optional pixel decoders."""
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.object(fixtures.ImageVerification, 'png',
             lambda _, path: path.write_bytes(b'synthetic frame')))
         self.enterContext(patch('render3d_verify._png', return_value={
@@ -72,6 +79,22 @@ class ArchiveProvenance(DeliveryFixture):
         self.assertEqual(caught.exception.report['category'], 'corrupt-output')
         self.assertFalse(self.archive.exists())
 
+    def test_archive_rechecks_engine_even_when_older_evidence_agrees_with_result(self):
+        report = json.loads(self.evidence.read_bytes())
+        self.result['backend']['engine'] = 'eevee'
+        report['backend'] = self.result['backend']
+        self.replace_evidence(report)
+        with self.assertRaisesRegex(Render3DError, 'engine differs from the requested engine'):
+            self.archive_delivery()
+        self.assertFalse(self.archive.exists())
+
+        with patch('render3d_archive.verify_delivery'):
+            self.archive_delivery()
+        destination = self.root / 'restored'
+        with self.assertRaisesRegex(Render3DError, 'engine differs from the requested engine'):
+            restore_render(self.archive, destination)
+        self.assertFalse(destination.exists())
+
     def test_rehashed_evidence_must_match_delivery(self):
         original = json.loads(self.evidence.read_bytes())
         for key, value in [('status', 'failed'), ('kind', 'other'), ('schema_version', True),
@@ -95,6 +118,199 @@ class ArchiveProvenance(DeliveryFixture):
         fresh = restore_render(self.archive, destination)
         self.assertNotEqual(fresh['verifier'], prior['verifier'])
         self.assertEqual((destination/'verification.json').read_bytes(), self.evidence.read_bytes())
+
+    def test_reparse_points_are_rejected_at_both_source_roots(self):
+        lstat = Path.lstat
+        reparse = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
+        for source in (self.delivery_root, self.snapshot):
+            with self.subTest(source=source.name), patch.object(
+                    Path, 'lstat', lambda path: reparse if path == source else lstat(path)):
+                with self.assertRaisesRegex(Render3DError, 'reparse point'):
+                    self.archive_delivery()
+            self.assertFalse(self.archive.exists())
+
+    def test_reparse_directory_is_rejected_before_scanning_its_children(self):
+        original = module._scan_directory
+        reparse = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
+        for source in (self.delivery_root, self.snapshot):
+            nested = source / 'linked'
+            nested.mkdir()
+            (nested / 'content').write_bytes(b'outside content')
+
+            @contextmanager
+            def scan(directory):
+                self.assertNotEqual(directory, nested)
+                with original(directory) as entries:
+                    yield (SimpleNamespace(name=entry.name, stat=lambda **_: reparse)
+                           if directory == source and entry.name == nested.name else entry
+                           for entry in entries)
+
+            with self.subTest(source=source.name), patch.object(module, '_scan_directory', side_effect=scan):
+                with self.assertRaisesRegex(Render3DError, 'reparse point'):
+                    self.archive_delivery()
+            self.assertFalse(self.archive.exists())
+            (nested / 'content').unlink()
+            nested.rmdir()
+
+    def test_destination_inside_either_input_tree_is_rejected_before_staging(self):
+        for source in (self.delivery_root, self.snapshot):
+            with self.subTest(source=source.name):
+                parent = source / 'new'
+                with self.assertRaisesRegex(Render3DError, 'inside either source tree'):
+                    archive_render(self.delivery_root, parent / 'film.zip', request=self.request,
+                                   snapshot_root=self.snapshot)
+                self.assertFalse(parent.exists())
+
+    def test_published_identity_survives_immediate_move_and_replacement(self):
+        rename = module._rename_no_replace
+        moved = self.root / 'consumed.zip'
+
+        def consume(source, target):
+            rename(source, target)
+            target.rename(moved)
+            target.write_bytes(b'another file')
+
+        with patch.object(module, '_rename_no_replace', side_effect=consume):
+            identity = archive_render(self.delivery_root, self.archive, request=self.request,
+                                      snapshot_root=self.snapshot)
+        self.assertEqual(identity['sha256'], sha256(moved))
+        self.assertEqual(identity['bytes'], moved.stat().st_size)
+        self.assertEqual(restore_render(moved, self.root / 'restored')['decoded_frames'], 2)
+
+    def test_restore_parses_the_same_bytes_that_passed_preflight(self):
+        self.archive_delivery()
+        preflight = module._preflight_archive
+
+        def rewrite_after_preflight(stream):
+            offset = preflight(stream)
+            with self.archive.open('r+b') as original:
+                original.seek(-22, 2)
+                original.write(b'bad!')
+            return offset
+
+        destination = self.root / 'restored'
+        with patch.object(module, '_preflight_archive', side_effect=rewrite_after_preflight):
+            report = restore_render(self.archive, destination)
+        self.assertEqual(report['decoded_frames'], 2)
+        self.assertEqual((destination / 'result.json').read_bytes(), self.result_path.read_bytes())
+
+    def test_zip64_roundtrip_with_unicode_member(self):
+        name = '\u00e9vidence.txt'
+        (self.delivery_root / name).write_bytes(b'ZIP64 fixture')
+        with patch('zipfile.ZIP64_LIMIT', 128):
+            self.archive_delivery()
+        destination = self.root / 'restored'
+        self.assertEqual(restore_render(self.archive, destination)['decoded_frames'], 2)
+        self.assertEqual((destination / name).read_bytes(), b'ZIP64 fixture')
+
+
+class ArchiveMemberAdmission(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.archive = self.root / 'data.zip'
+        self.destination = self.root / 'restored'
+        self.payload = b'payload bytes'
+        self.member = 'payload/frame'
+        self.inventory = 'inventory.json'
+        self.files = [dict(path='frame', bytes=len(self.payload),
+                           sha256=hashlib.sha256(self.payload).hexdigest())]
+
+    def make_archive(self, *, altered=None, mode=None, compression=zipfile.ZIP_STORED, extra=()):
+        index = json.dumps(dict(schema_version=1, kind='render3d-archive', files=self.files)).encode()
+        with zipfile.ZipFile(self.archive, 'w') as archive:
+            for name, data in [(self.inventory, index), (self.member, self.payload), *extra]:
+                info = zipfile.ZipInfo(name)
+                if name == altered:
+                    info.compress_type = compression
+                    if mode is not None:
+                        info.external_attr = mode
+                archive.writestr(info, data)
+
+    def patch_headers(self, name, *, central_field=None, local_field=None, name_suffix=b''):
+        with zipfile.ZipFile(self.archive) as archive:
+            central, local = archive.start_dir, archive.getinfo(name).header_offset
+            names = [info.filename for info in archive.infolist()]
+        data = self.archive.read_bytes()
+        for _ in range(names.index(name)):
+            central += 46 + sum(struct.unpack_from('<HHH', data, central + 28))
+        if name_suffix:
+            # Modify the original spelling before zipfile normalizes it.
+            self.assertEqual(len(name_suffix), 1)
+            central_field = (46 + len(name) - 1, name_suffix)
+            local_field = (30 + len(name) - 1, name_suffix)
+        with self.archive.open('r+b') as stream:
+            for offset, field in ((central, central_field), (local, local_field)):
+                if field is not None:
+                    relative, value = field
+                    stream.seek(offset + relative)
+                    stream.write(value)
+
+    def assert_rejected(self, message):
+        with patch('render3d_archive.verify_delivery') as verify:
+            with self.assertRaisesRegex(Render3DError, message):
+                restore_render(self.archive, self.destination)
+            verify.assert_not_called()
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(list(self.root.glob('.render-restore-*')), [])
+
+    def test_both_inventory_and_payload_require_regular_stored_entries(self):
+        for name in (self.inventory, self.member):
+            for mode in (stat.S_IFLNK << 16, stat.S_IFDIR << 16, 0x400):
+                with self.subTest(name=name, mode=mode):
+                    self.make_archive(altered=name, mode=mode)
+                    self.assert_rejected('member must be a regular file')
+            with self.subTest(name=name, encoding='deflated'):
+                self.make_archive(altered=name, compression=zipfile.ZIP_DEFLATED)
+                self.assert_rejected('member must be stored')
+
+    def test_both_inventory_and_payload_reject_normalized_names(self):
+        for attribute in ('inventory', 'member'):
+            with self.subTest(entry=attribute):
+                name = getattr(self, attribute)
+                setattr(self, attribute, name + 'x')
+                self.make_archive()
+                self.patch_headers(name + 'x', name_suffix=b'\x00')
+                self.assert_rejected('member name was normalized')
+                setattr(self, attribute, name)
+
+    def test_both_inventory_and_payload_require_supported_flags(self):
+        for name in (self.inventory, self.member):
+            for flag in (1, 8, 32, 64):
+                with self.subTest(name=name, flag=flag):
+                    self.make_archive()
+                    value = struct.pack('<H', flag)
+                    self.patch_headers(name, central_field=(8, value), local_field=(6, value))
+                    self.assert_rejected('unsupported ZIP flags')
+            self.make_archive()
+            self.patch_headers(name, local_field=(6, struct.pack('<H', 1)))
+            self.assert_rejected('local encoding differs')
+
+    def test_both_inventory_and_payload_require_exact_stored_sizes(self):
+        for name in (self.inventory, self.member):
+            with self.subTest(name=name):
+                self.make_archive()
+                with zipfile.ZipFile(self.archive) as archive:
+                    value = struct.pack('<I', archive.getinfo(name).file_size + 1)
+                self.patch_headers(name, central_field=(20, value), local_field=(18, value))
+                self.assert_rejected('stored and declared sizes differ')
+                self.make_archive()
+                self.patch_headers(name, local_field=(18, value))
+                self.assert_rejected('local sizes differ')
+
+    def test_member_hash_detects_same_size_change(self):
+        self.payload = b'Payload bytes'
+        self.make_archive()
+        self.assert_rejected('Archived file hash differs')
+
+    def test_duplicate_member_is_rejected(self):
+        with self.assertWarnsRegex(UserWarning, 'Duplicate name'):
+            self.make_archive(extra=[(self.member, self.payload)])
+        self.assert_rejected('duplicate entries')
+
+    def test_listed_case_alias_is_rejected(self):
+        self.files.append(dict(self.files[0], path='FRAME'))
+        self.make_archive(extra=[('payload/FRAME', self.payload)])
+        self.assert_rejected('Archive paths alias')
 
 
 @unittest.skipUnless(fixtures.DEPENDENCIES,'optional render decoders unavailable')
@@ -144,10 +360,13 @@ class Archives(DeliveryFixture):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);source=root/'source';source.mkdir()
             item=source/'file';item.write_bytes(b'original')
-            inventory=module._inventory(source)
+            source=source.resolve()
+            item=source/'file'
+            identity=module._identity(source.stat())
+            inventory=module._inventory(source,identity)
             item.unlink();os.mkfifo(item)
             with self.assertRaises(Render3DError):
-                module._copy_file(item,root/'target',inventory[0])
+                module._copy_file(source,root/'target',inventory[0],identity)
 
     @unittest.skipUnless(hasattr(__import__('os'),'mkfifo'),'FIFO support required')
     def test_restore_archive_replaced_with_fifo_rejects_without_blocking(self):
@@ -156,10 +375,10 @@ class Archives(DeliveryFixture):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);request,delivery,snapshot=self.delivery(root)
             path=root/'film.zip';archive_render(delivery,path,request=request,snapshot_root=snapshot)
-            original=module._open_archive
+            original=module._capture_archive
             def replace(name):
                 path.unlink();os.mkfifo(path);return original(name)
-            with patch('render3d_archive._open_archive',side_effect=replace):
+            with patch('render3d_archive._capture_archive',side_effect=replace):
                 with self.assertRaises(Render3DError):restore_render(path,root/'restored')
             self.assertFalse((root/'restored').exists())
 
@@ -168,9 +387,7 @@ class Archives(DeliveryFixture):
         import render3d_archive as module
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);path=root/'huge.zip'
-            with path.open('wb') as stream:
-                stream.seek(1024**3)
-                stream.write(struct.pack('<4s4H2LH',b'PK\x05\x06',0,0,65535,65535,1024**3,0,0))
+            path.write_bytes(struct.pack('<4s4H2LH',b'PK\x05\x06',0,0,1,1,1024**3,0,0))
             with patch('render3d_archive.zipfile.ZipFile',side_effect=AssertionError('must not allocate')):
                 with self.assertRaises(Render3DError):restore_render(path,root/'restored')
 

@@ -1,6 +1,8 @@
 """Real image decoding and source-bound result verification; fixtures are synthetic."""
 from copy import deepcopy
+from contextlib import contextmanager
 import hashlib
+import importlib
 import io
 import json
 from pathlib import Path
@@ -91,6 +93,29 @@ class EXREnvelopeAdmission(unittest.TestCase):
                                    'EXR header exceeds')
 
 
+    def test_channel_admission_limits_precede_native_constructor(self):
+        prefix=struct.pack('<II',20000630,2)
+        def entry(name, precision=2, sampling=1):
+            return name+b'\x00'+struct.pack('<iB3sii',precision,0,b'\x00'*3,sampling,sampling)
+        def envelope(channels):
+            return prefix+b'channels\x00chlist\x00'+struct.pack('<i',len(channels))+channels+b'\x00'
+        valid=entry(b'R')
+        cases=[(b'\x00','Malformed EXR channel list'),
+               (valid,'Unterminated EXR channel list'),
+               (valid+b'R\x00','Duplicate EXR channel name'),
+               (b'R\x00'+b'\x00'*15,'Truncated EXR channel metadata'),
+               (entry(b'R',1)+b'\x00','precision or sampling'),
+               (entry(b'R',sampling=2)+b'\x00','precision or sampling'),
+               (valid+b'\x00extra','Malformed EXR channel list'),
+               (b''.join(entry(f'C{n}'.encode()) for n in range(65))+b'\x00','channel count')]
+        for channels,message in cases:
+            with self.subTest(message=message):
+                self.reject_before_decoder(envelope(channels),message)
+        # The same bounded header fits; its declared decoded samples do not.
+        self.reject_before_decoder(envelope(b''.join(entry(f'C{n}'.encode()) for n in range(64))+b'\x00'),
+                                   'decoded channels exceed|preview arrays exceed',memory_bytes=1500)
+
+
 @unittest.skipUnless(DEPENDENCIES,'optional OpenEXR/pypng decoder packages unavailable')
 class ImageVerification(unittest.TestCase):
     def png(self,path,depth=8,alpha=True):
@@ -103,7 +128,144 @@ class ImageVerification(unittest.TestCase):
         dtype=np.float16 if depth==16 else np.float32
         data=np.array([[0,2,10],[.25,.5,1]],dtype=dtype)
         values=channels or dict(R=data,G=data,B=data,A=np.ones((2,3),dtype=dtype))
-        OpenEXR.File(header or {},values).write(str(path))
+        with OpenEXR.File(header or {},values) as fixture:
+            fixture.write(str(path))
+
+    def test_unverified_compressions_reject_actual_files_before_decoder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'new-compression.exr'
+            for name in ('HTJ2K32_COMPRESSION','HTJ2K256_COMPRESSION','LJ2K_COMPRESSION','ZSTD_COMPRESSION'):
+                self.exr(path,header={'compression':getattr(OpenEXR,name)})
+                original=path.read_bytes()
+                # Genuine codec output and trailing bytes both require refusal:
+                # native decode support alone does not verify the chunk envelope.
+                for payload in (original,original+b'unreferenced'):
+                    path.write_bytes(payload)
+                    for decode in (verify_image,decode_image):
+                        with self.subTest(compression=name,decode=decode.__name__,trailing=payload!=original):
+                            with mock.patch.object(OpenEXR,'InputFile') as constructor:
+                                with self.assertRaisesRegex(Render3DError,'compression envelope'):
+                                    decode(path,output=output('exr',32),resolution=[3,2])
+                                constructor.assert_not_called()
+
+    def test_standalone_contract_rejects_before_file_capture(self):
+        import render3d_verify
+        invalid=[(output('exr',depth),[3,2],'combined') for depth in (8,17,True,32.0)]
+        invalid += [(dict(output('exr',32),alpha='premultiplied'),[3,2],'combined'),
+                    (dict(output('exr',32),color_space='srgb'),[3,2],'combined'),
+                    (dict(output(),passes=['depth']),[3,2],'depth'),
+                    (dict(output('exr',32),passes=['combined','invented']),[3,2],'combined'),
+                    (dict(output('exr',32),passes=['combined','combined']),[3,2],'combined'),
+                    (output(),[0,2],'combined'),(output(),[3,2,1],'combined'),
+                    (output(),[True,2],'combined'),(output(),[3,16385],'combined'),
+                    (output(),[3,2],'depth'),({},[3,2],'combined')]
+        for contract,resolution,selected in invalid:
+            for decode in (verify_image,decode_image):
+                with self.subTest(output=contract,resolution=resolution,pass_name=selected,decode=decode.__name__):
+                    with mock.patch.object(render3d_verify,'_captured') as capture:
+                        with self.assertRaises(Render3DError):
+                            decode('must-not-open',output=contract,resolution=resolution,pass_name=selected)
+                        capture.assert_not_called()
+
+    def test_invalid_verification_budgets_reject_before_file_capture(self):
+        import render3d_verify
+        for option in ('max_bytes','memory_bytes'):
+            for value in (-2,-1,0,True,False,1.0,float('nan'),float('inf'),2**40+1):
+                for decode in (verify_image,decode_image):
+                    with self.subTest(option=option,value=value,decode=decode.__name__):
+                        with mock.patch.object(render3d_verify,'_captured') as capture:
+                            with self.assertRaises(Render3DError):
+                                decode('must-not-open',output=output(),resolution=[3,2],**{option:value})
+                            capture.assert_not_called()
+
+    def test_public_capture_uses_one_bounded_read_at_a_time(self):
+        from contextlib import contextmanager
+        import render3d_verify
+
+        reads = []
+        live_chunks = 0
+        image_source = render3d_verify._image_source
+        assert_released = self.assertEqual
+
+        class ObservedChunk(bytes):
+            def __new__(cls, contents):
+                nonlocal live_chunks
+                live_chunks += 1
+                return super().__new__(cls, contents)
+
+            def __del__(self):
+                nonlocal live_chunks
+                live_chunks -= 1
+
+        @contextmanager
+        def observed_source(*args, **kwargs):
+            with image_source(*args, **kwargs) as stream:
+                class ObservedReads:
+                    def read(self, size):
+                        reads.append(size)
+                        assert_released(live_chunks, 0)
+                        block = stream.read(size)
+                        return ObservedChunk(block) if block else block
+
+                yield ObservedReads()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'one-pixel.png'
+            with path.open('wb') as stream:
+                png.Writer(1, 1, greyscale=False, alpha=True).write(stream, [[31, 63, 95, 255]])
+            source = path.read_bytes()
+            budget = 32
+            self.assertGreater(len(source), budget)
+            with mock.patch.object(render3d_verify, '_image_source', observed_source):
+                report = verify_image(path, output=output(), resolution=[1, 1], memory_bytes=budget)
+            self.assertEqual(report['sha256'], hashlib.sha256(source).hexdigest())
+            self.assertGreater(len(reads), 2)
+            self.assertLessEqual(max(reads), budget)
+
+    def test_capture_preserves_scratch_storage_exhaustion(self):
+        import errno
+        import io
+        import render3d_verify
+
+        marker = 'private-scratch-location'
+        errors = (errno.ENOSPC, getattr(errno, 'EDQUOT', errno.ENOSPC))
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'intact.png'
+            self.png(path)
+            before = verify_image(path, output=output(), resolution=[3, 2])
+            for number in set(errors):
+                failure = OSError(number, marker)
+                for stage in ('create', 'write', 'seek'):
+                    with self.subTest(number=number, stage=stage):
+                        if stage == 'create':
+                            scratch = mock.patch.object(render3d_verify.tempfile, 'TemporaryFile',
+                                                        side_effect=failure)
+                        else:
+                            stream = io.BytesIO()
+                            setattr(stream, stage, mock.Mock(side_effect=failure))
+                            scratch = mock.patch.object(render3d_verify.tempfile, 'TemporaryFile',
+                                                        return_value=stream)
+                        with scratch, self.assertRaises(Render3DError) as raised:
+                            verify_image(path, output=output(), resolution=[3, 2])
+                        self.assertEqual(raised.exception.report['category'], 'storage-exhaustion')
+                        self.assertEqual(raised.exception.report['path'], 'image')
+                        self.assertNotIn(marker, str(raised.exception.report))
+            class PartialWrites(io.BytesIO):
+                def write(self, data):
+                    return super().write(data[:7])
+
+            with mock.patch.object(render3d_verify.tempfile, 'TemporaryFile', return_value=PartialWrites()):
+                self.assertEqual(verify_image(path, output=output(), resolution=[3, 2]), before)
+            self.assertEqual(verify_image(path, output=output(), resolution=[3, 2]), before)
+
+    def test_float_exr_cannot_claim_unsupported_precision(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'float.exr';self.exr(path)
+            for depth in (8,17):
+                for decode in (verify_image,decode_image):
+                    with self.subTest(depth=depth,decode=decode.__name__):
+                        with self.assertRaises(Render3DError):
+                            decode(path,output=output('exr',depth),resolution=[3,2])
 
     def test_scanline_long_names_hdr_alpha_and_precision_remain_supported(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -132,7 +294,8 @@ class ImageVerification(unittest.TestCase):
                         path=Path(temporary)/'multipart.exr'
                         parts=[OpenEXR.Part({},rgba,'valid-beauty'),
                                OpenEXR.Part({},dict(Z=invalid),'invalid-extra')]
-                        OpenEXR.File(parts).write(str(path))
+                        with OpenEXR.File(parts) as fixture_writer:
+                            fixture_writer.write(str(path))
                         with OpenEXR.File(str(path),separate_channels=True) as fixture:
                             self.assertEqual(len(fixture.parts),2)
                             self.assertEqual(set(fixture.channels(0)),set('RGBA'))
@@ -238,9 +401,10 @@ class ImageVerification(unittest.TestCase):
                 path.write_bytes(original[:33]+struct.pack('>I',len(key))+payload+
                                  struct.pack('>I',zlib.crc32(payload)&0xffffffff)+original[33:])
                 # The fixture really displays transparent pixels in a PNG decoder.
-                _,_,rows,metadata=png.Reader(filename=str(path)).asRGBA()
-                self.assertEqual(metadata['planes'],4)
-                self.assertTrue(all(sample == 0 for row in rows for sample in row[3::4]))
+                with path.open('rb') as fixture_stream:
+                    _,_,rows,metadata=png.Reader(file=fixture_stream).asRGBA()
+                    self.assertEqual(metadata['planes'],4)
+                    self.assertTrue(all(sample == 0 for row in rows for sample in row[3::4]))
                 for alpha in ('opaque','straight'):
                     for decode in (verify_image,decode_image):
                         with self.subTest(depth=depth,alpha=alpha,decode=decode.__name__):
@@ -351,6 +515,32 @@ class ImageVerification(unittest.TestCase):
             verification={'status':'not-run','verifier':None,'evidence':None})
         return request,result,destination,snapshot_root,backend
 
+    def test_result_enforces_requested_engine_device_and_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            cases=[('cpu',None,False,'cpu','eevee',False),
+                   ('cpu',None,False,'cuda','cycles',False),
+                   ('gpu-required','cuda',False,'cpu','cycles',False),
+                   ('gpu-required','cuda',False,'metal','cycles',False),
+                   ('gpu-required','cuda',False,'cuda','cycles',True),
+                   ('gpu-required',None,False,'cuda','cycles',True),
+                   ('gpu-preferred','cuda',False,'cpu','cycles',False),
+                   ('gpu-preferred','cuda',True,'cpu','cycles',True),
+                   ('gpu-preferred','cuda',True,'metal','cycles',False),
+                   ('gpu-preferred','cuda',False,'cuda','cycles',True),
+                   ('cpu',None,False,'cpu','cycles',True)]
+            for policy,device,fallback,actual,engine,accepted in cases:
+                req=deepcopy(request);res=deepcopy(result);observed=deepcopy(backend)
+                req['settings'].update(device_policy=policy,device=device,allow_cpu_fallback=fallback)
+                observed.update(device=actual,engine=engine)
+                res.update(request_sha256=object_hash(req),backend=observed)
+                with self.subTest(policy=policy,device=device,actual=actual,engine=engine,fallback=fallback):
+                    if accepted:
+                        self.assertEqual(verify_result(req,res,root,snapshot_root=snapshot,expected_backend=observed)['status'],'passed')
+                    else:
+                        with self.assertRaises(Render3DError):
+                            verify_result(req,res,root,snapshot_root=snapshot,expected_backend=observed)
+
     def test_result_full_decode_provisional_status_and_input_bindings(self):
         with tempfile.TemporaryDirectory() as temporary:
             request,result,root,snapshot,backend=self.scene_result(Path(temporary))
@@ -363,6 +553,98 @@ class ImageVerification(unittest.TestCase):
             self.assertEqual(report['images'][1]['presentation_time'],{'numerator':1,'denominator':24})
             bad=deepcopy(result);bad['status']='invented'
             with self.assertRaises(Render3DError):verify_result(request,bad,root,snapshot_root=snapshot,expected_backend=backend)
+
+    def test_result_verifier_identity_binds_loaded_verifier_and_helper(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            request, result, root, snapshot, backend = self.scene_result(folder)
+            scripts = folder / 'scripts'
+            scripts.mkdir()
+            names = ('render3d_verify.py', 'exr_consumption.py')
+            for name in names:
+                (scripts / name).write_bytes((ROOT / 'scripts' / name).read_bytes())
+
+            def source_digests():
+                return {name: hashlib.sha256((scripts / name).read_bytes()).hexdigest() for name in names}
+
+            def load_verifier(*, fresh_helper):
+                sys.modules.pop('render3d_verify', None)
+                if fresh_helper:
+                    sys.modules.pop('exr_consumption', None)
+                module = importlib.import_module('render3d_verify')
+                return module.RenderArtifactVerifier(snapshot, backend)
+
+            def identity(verifier):
+                report = verifier.verify(request, result, root)
+                self.assertEqual(report['decoded_images'], 2)
+                return report['verifier']
+
+            with mock.patch.dict(sys.modules), mock.patch.object(sys, 'path', [str(scripts), *sys.path]):
+                original_sources = source_digests()
+                resident = load_verifier(fresh_helper=True)
+                original = identity(resident)
+                self.assertEqual(original['code_sha256'], object_hash(original_sources))
+
+                with (scripts / names[1]).open('ab') as helper:
+                    helper.write(b'\n# independent fixture revision\n')
+                helper_sources = source_digests()
+                self.assertEqual(identity(resident), original)
+                self.assertEqual(identity(load_verifier(fresh_helper=False)), original)
+                helper_revision = identity(load_verifier(fresh_helper=True))
+                self.assertEqual(helper_revision['code_sha256'], object_hash(helper_sources))
+                self.assertNotEqual(helper_revision['code_sha256'], original['code_sha256'])
+
+                verifier_file = scripts / names[0]
+                updated_id = 'render3d-test-revision'
+                verifier_file.write_bytes(verifier_file.read_bytes().replace(
+                    b"'render3d-independent-pixels'", repr(updated_id).encode('ascii')))
+                self.assertEqual(identity(resident), original)
+                new_instance = load_verifier(fresh_helper=True)
+                fresh = identity(new_instance)
+                self.assertEqual(fresh['id'], updated_id)
+                self.assertEqual(fresh['code_sha256'], object_hash(source_digests()))
+                self.assertNotEqual(fresh['code_sha256'], helper_revision['code_sha256'])
+
+                # reload() keeps the old module namespace alive for existing instances.
+                with verifier_file.open('ab') as source:
+                    source.write(b'\n# in-place verifier reload\n')
+                module = importlib.reload(sys.modules['render3d_verify'])
+                with self.assertRaisesRegex(Render3DError, 'implementation changed after loading'):
+                    identity(new_instance)
+                next_instance = module.RenderArtifactVerifier(snapshot, backend)
+                self.assertEqual(identity(next_instance)['code_sha256'], object_hash(source_digests()))
+                with (scripts / names[1]).open('ab') as helper:
+                    helper.write(b'\n# in-place helper reload\n')
+                importlib.reload(sys.modules['exr_consumption'])
+                with self.assertRaisesRegex(Render3DError, 'implementation changed after loading'):
+                    identity(next_instance)
+
+    def test_import_detects_cached_bytecode_from_another_source_revision(self):
+        import os
+        import py_compile
+
+        for name, old, new in (
+                ('render3d_verify', b'render3d-independent-pixels', b'render3d-independent-sample'),
+                ('exr_consumption', b'EXR compressed payload', b'EXR compressed samples')):
+            with self.subTest(module=name), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                for module in ('render3d_verify', 'exr_consumption'):
+                    source = ROOT / 'scripts' / (module + '.py')
+                    (folder / source.name).write_bytes(source.read_bytes())
+                path = folder / (name + '.py')
+                previous = path.read_bytes()
+                self.assertIn(old, previous)
+                self.assertEqual(len(old), len(new))
+                py_compile.compile(str(path), doraise=True,
+                                   invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+                timestamp = path.stat()
+                path.write_bytes(previous.replace(old, new))
+                os.utime(path, ns=(timestamp.st_atime_ns, timestamp.st_mtime_ns))
+                with mock.patch.dict(sys.modules), mock.patch.object(sys, 'path', [str(folder), *sys.path]):
+                    for module in ('render3d_verify', 'exr_consumption'):
+                        sys.modules.pop(module, None)
+                    with self.assertRaisesRegex(Render3DError, 'source differs from the loaded code'):
+                        importlib.import_module('render3d_verify')
 
     def test_result_decodes_from_a_scoped_output_directory(self):
         from atomic_publish import pinned_directory, private_stage_supported
@@ -443,3 +725,416 @@ class ImageVerification(unittest.TestCase):
             if hasattr(os,'mkfifo'):
                 os.mkfifo(extra)
                 with self.assertRaises(Render3DError):verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+
+
+    def test_preserved_policy_probe_requires_affirmative_device_class(self):
+        # Preserve all six cases from the independent policy probe, then cover
+        # opaque selected IDs, ambiguous spellings, and explicit fallback.
+        cases=[('cpu',None,False,'cpu',True),
+               ('gpu-required',None,False,'cuda',True),
+               ('gpu-required',None,False,'cpu',False),
+               ('gpu-required',None,False,'CPU',False),
+               ('gpu-required',None,False,'unknown',False),
+               ('gpu-preferred',None,False,'unavailable',False),
+               ('gpu-preferred',None,True,'unknown',False),
+               ('gpu-preferred',None,True,'CPU',False),
+               ('gpu-required','unknown',False,'unknown',False),
+               ('gpu-required','CUDA:0',False,'CUDA:0',False),
+               ('gpu-required',None,False,'CUDA',False),
+               ('gpu-preferred',None,True,'cpu',True),
+               ('gpu-preferred','cuda',True,'cpu',True),
+               ('gpu-preferred','cuda',False,'cuda',True)]
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            for policy,selected,fallback,actual,accepted in cases:
+                req,res,observed=deepcopy(request),deepcopy(result),deepcopy(backend)
+                req['settings'].update(device_policy=policy,device=selected,allow_cpu_fallback=fallback)
+                observed['device']=actual
+                res.update(request_sha256=object_hash(req),backend=observed)
+                with self.subTest(policy=policy,selected=selected,fallback=fallback,actual=actual):
+                    if accepted:
+                        report=verify_result(req,res,root,snapshot_root=snapshot,expected_backend=observed)
+                        self.assertEqual(report['status'],'passed')
+                        self.assertEqual(report['decoded_images'],2)
+                        self.assertEqual(report['backend'],observed)
+                    else:
+                        with self.assertRaises(Render3DError) as caught:
+                            verify_result(req,res,root,snapshot_root=snapshot,expected_backend=observed)
+                        self.assertEqual(caught.exception.report['category'],'unsupported-device')
+
+    def test_real_parent_symlink_replacement_between_validation_and_capture_rejects(self):
+        import render3d_verify
+        original=render3d_verify._image_source
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            control=verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(control['decoded_images'],2)
+            replacement=root.parent/'replacement';replacement.mkdir()
+            for image in (root/'frames').iterdir():
+                (replacement/image.name).write_bytes(image.read_bytes())
+            scheduled=[]
+            @contextmanager
+            def replace_parent(path, **options):
+                replaced=False
+                if path.parent == root/'frames' and not scheduled:
+                    (root/'frames').rename(root/'held-frames')
+                    (root/'frames').symlink_to(replacement,target_is_directory=True)
+                    scheduled.append(True);replaced=True
+                try:
+                    with original(path,**options) as source:
+                        yield source
+                finally:
+                    if replaced:
+                        (root/'frames').unlink();(root/'held-frames').rename(root/'frames')
+            with mock.patch.object(render3d_verify,'_image_source',replace_parent):
+                with self.assertRaises(Render3DError) as caught:
+                    verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(scheduled,[True])
+            self.assertEqual(caught.exception.report['category'],'corrupt-output')
+            restored=verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(restored['images'],control['images'])
+
+    def test_real_parent_replacement_during_read_rejects(self):
+        import render3d_verify
+        original=render3d_verify.open_payload
+        with tempfile.TemporaryDirectory() as temporary:
+            parent=Path(temporary)/'images';parent.mkdir()
+            path=parent/'image.png';self.png(path)
+            reference=hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(verify_image(path,output=output(),resolution=[3,2])['sha256'],reference)
+            scheduled=[]
+            @contextmanager
+            def replace_parent(root,name,**options):
+                with original(root,name,**options) as opened:
+                    scheduled.append(True)
+                    parent.rename(parent.with_name('held-images'))
+                    parent.mkdir();self.png(path)
+                    yield opened
+            with mock.patch.object(render3d_verify,'open_payload',replace_parent):
+                with self.assertRaises(Render3DError) as caught:
+                    verify_image(path,output=output(),resolution=[3,2])
+            self.assertEqual(scheduled,[True])
+            self.assertEqual(caught.exception.report['category'],'corrupt-output')
+            # Replacement bytes are valid; refusal is directory/file identity.
+            self.assertEqual(verify_image(path,output=output(),resolution=[3,2])['sha256'],reference)
+
+    def test_scoped_output_retains_authority_after_ordinary_name_replacement(self):
+        from atomic_publish import pinned_directory, private_stage_supported
+        from rig_errors import directory_capability
+        if not private_stage_supported():
+            self.skipTest('Scoped output requires the Linux descriptor adapter.')
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            with pinned_directory(root) as descriptor, directory_capability(descriptor) as capability:
+                root.rename(root.with_name('held-output'))
+                root.mkdir();(root/'frames').mkdir()
+                (root/'frames/000000.png').write_bytes(b'not the scoped image')
+                report=verify_result(request,result,capability.path,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(report['decoded_images'],2)
+            self.assertEqual([image['sha256'] for image in report['images']],
+                             [image['file']['sha256'] for image in result['images']])
+
+    def test_inventory_root_replacement_is_not_accepted(self):
+        import render3d_verify
+        original=render3d_verify._image_inventory
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            scheduled=[]
+            def replace_root(path,descriptor,passes,limit):
+                scheduled.append(True)
+                root.rename(root.with_name('held-output'))
+                root.mkdir();(root/'frames').mkdir()
+                for image in root.with_name('held-output').joinpath('frames').iterdir():
+                    (root/'frames'/image.name).write_bytes(image.read_bytes())
+                return original(path,descriptor,passes,limit)
+            with mock.patch.object(render3d_verify,'_image_inventory',replace_root):
+                with self.assertRaises(Render3DError) as caught:
+                    verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(scheduled,[True])
+            self.assertEqual(caught.exception.report['category'],'corrupt-output')
+
+    def test_actual_exr_channels_and_decoded_budget_reject_before_constructor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'channels.exr'
+            for count,resolution,budget,decode in ((65,[3,2],1024**3,verify_image),
+                                                  (64,[64,32],100000,verify_image),
+                                                  (64,[64,32],600000,decode_image)):
+                values={f'C{n}':np.ones((resolution[1],resolution[0]),dtype=np.float32) for n in range(count)}
+                self.exr(path,channels=values)
+                with self.subTest(channels=count,resolution=resolution,decode=decode.__name__):
+                    with mock.patch.object(OpenEXR,'InputFile',wraps=OpenEXR.InputFile) as constructor:
+                        with self.assertRaisesRegex(Render3DError,'channel count|channels exceed|preview arrays exceed'):
+                            decode(path,output=output('exr',32),resolution=resolution,memory_bytes=budget)
+                        constructor.assert_not_called()
+
+    def test_public_capture_diagnostics_do_not_expose_caller_names(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)/'private-caller-namespace';root.mkdir()
+            image=root/'private-arbitrary-basename.png';self.png(image)
+            empty=root/'private-empty-basename.png';empty.write_bytes(b'')
+            for path,budget,category in ((image,1,'storage-exhaustion'),
+                                         (empty,65536,'corrupt-output'),
+                                         (root/'private-missing-basename.png',65536,'corrupt-output')):
+                for decode in (verify_image,decode_image):
+                    with self.subTest(case=category,decode=decode.__name__):
+                        with self.assertRaises(Render3DError) as caught:
+                            decode(path,output=output(),resolution=[3,2],max_bytes=budget)
+                        report=caught.exception.report
+                        self.assertEqual(report['category'],category)
+                        self.assertEqual(report['code'],'RENDER3D_'+category.upper().replace('-','_'))
+                        self.assertEqual(report['path'],'image')
+                        self.assertNotIn(str(root),json.dumps(report))
+                        self.assertNotIn('private-',json.dumps(report))
+
+    def test_native_and_external_owner_failures_have_fixed_public_diagnostics(self):
+        import render3d_verify
+        import render3d_snapshot
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            private=str(root/'private-native-detail.png')
+            for native in (OSError(private),ValueError(private),RuntimeError(private)):
+                with self.subTest(native=type(native).__name__):
+                    with mock.patch.object(render3d_verify,'_png',side_effect=native):
+                        with self.assertRaises(Render3DError) as caught:
+                            verify_image(root/'frames/000000.png',output=output(),resolution=[3,2])
+                    self.assertEqual(caught.exception.report['category'],'corrupt-output')
+                    self.assertEqual(caught.exception.report['path'],'image')
+                    self.assertNotIn(private,json.dumps(caught.exception.report))
+                    self.assertNotIn(private,str(caught.exception))
+                    self.assertIsNone(caught.exception.__cause__)
+                    self.assertTrue(caught.exception.__suppress_context__)
+            failures=[(render3d_verify,'_image_inventory',OSError(private),'corrupt-output',''),
+                      (render3d_snapshot,'verify_snapshot',Render3DError('stale-asset',private,path=private),'stale-asset','snapshot.json')]
+            for owner,operation,error,category,path in failures:
+                with self.subTest(operation=operation):
+                    with mock.patch.object(owner,operation,side_effect=error):
+                        with self.assertRaises(Render3DError) as caught:
+                            verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+                    self.assertEqual(caught.exception.report['category'],category)
+                    self.assertEqual(caught.exception.report['path'],path)
+                    self.assertNotIn(private,json.dumps(caught.exception.report))
+                    self.assertIsNone(caught.exception.__cause__)
+                    self.assertTrue(caught.exception.__suppress_context__)
+            invalid=deepcopy(request);invalid['id']=private
+            with self.assertRaises(Render3DError) as caught:
+                verify_result(invalid,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(caught.exception.report['category'],'invalid-input')
+            self.assertNotIn(private,json.dumps(caught.exception.report))
+            with self.assertRaises(Render3DError) as caught:
+                verify_image('must-not-open',output=dict(output(),color_space=private),resolution=[3,2])
+            self.assertEqual(caught.exception.report['category'],'invalid-input')
+            self.assertNotIn(private,json.dumps(caught.exception.report))
+
+    def test_result_aggregate_budget_exhaustion_stops_before_next_capture(self):
+        import render3d_verify
+        original=render3d_verify._image_source
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            first=result['images'][0]['file']['bytes']
+            total=sum(image['file']['bytes'] for image in result['images'])
+            for budget,expected,captures in ((1,'frames/000000.png',1),
+                                             (first,'frames/000001.png',1),
+                                             (total-1,'frames/000001.png',2)):
+                req,res=deepcopy(request),deepcopy(result)
+                req['settings']['resources']['storage_bytes']=budget
+                res['request_sha256']=object_hash(req)
+                captured=[]
+                @contextmanager
+                def observe(path,**options):
+                    if path.parent == root/'frames':captured.append(path.name)
+                    with original(path,**options) as source:
+                        yield source
+                with self.subTest(budget=budget):
+                    with mock.patch.object(render3d_verify,'_image_source',observe):
+                        with self.assertRaises(Render3DError) as caught:
+                            verify_result(req,res,root,snapshot_root=snapshot,expected_backend=backend)
+                    self.assertEqual(caught.exception.report['category'],'storage-exhaustion')
+                    self.assertEqual(caught.exception.report['path'],expected)
+                    self.assertNotIn(str(root),json.dumps(caught.exception.report))
+                    self.assertEqual(len(captured),captures)
+            request['settings']['resources']['storage_bytes']=total
+            result['request_sha256']=object_hash(request)
+            report=verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(report['status'],'passed')
+            self.assertEqual(report['output_bytes'],total)
+
+    def test_inventory_stream_stops_at_first_excess_entry_and_closes(self):
+        import render3d_verify
+        original=render3d_verify.os.scandir
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            for index in range(32):
+                (root/'frames'/f'extra-{index:03d}.png').write_bytes(b'extra')
+            visited=[];closed=[]
+            @contextmanager
+            def streaming(path):
+                with original(path) as entries:
+                    def observed():
+                        for entry in entries:
+                            visited.append(entry.name)
+                            if len(visited)>3:
+                                raise AssertionError('Inventory consumed beyond its first excess entry.')
+                            yield entry
+                    try:
+                        yield observed()
+                    finally:
+                        closed.append(True)
+            with mock.patch.object(render3d_verify.os,'scandir',streaming):
+                with self.assertRaises(Render3DError) as caught:
+                    verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(caught.exception.report['category'],'incomplete-output')
+            self.assertEqual(len(visited),3)
+            self.assertEqual(closed,[True])
+
+    def test_image_hashes_describe_capture_and_do_not_freeze_live_destination(self):
+        import render3d_verify
+        original=render3d_verify._image_inventory
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            captured=result['images'][0]['file']['sha256']
+            def change_after_capture(path,descriptor,passes,limit):
+                (root/'frames/000000.png').write_bytes(b'changed after captured verification')
+                return original(path,descriptor,passes,limit)
+            with mock.patch.object(render3d_verify,'_image_inventory',change_after_capture):
+                report=verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(report['images'][0]['sha256'],captured)
+            self.assertNotEqual(hashlib.sha256((root/'frames/000000.png').read_bytes()).hexdigest(),captured)
+
+    def test_png_declared_chunk_fits_capture_before_payload_read(self):
+        import render3d_verify
+        def chunk(kind,payload):
+            return struct.pack('>I',len(payload))+kind+payload+struct.pack('>I',zlib.crc32(kind+payload)&0xffffffff)
+        signature=b'\x89PNG\r\n\x1a\n'
+        ihdr=chunk(b'IHDR',struct.pack('>IIBBBBB',3,2,8,6,0,0,0))
+        class BoundedReads(io.BytesIO):
+            def __init__(self,payload):
+                super().__init__(payload);self.requests=[]
+            def read(self,size=-1):
+                self.requests.append(size)
+                if not 0 <= size <= 64:
+                    raise AssertionError('Parser requested data beyond this tiny captured extent.')
+                return super().read(size)
+        cases=[signature+struct.pack('>I4s',2**28,b'IHDR'),
+               signature+ihdr+struct.pack('>I4s',2**28,b'IDAT'),
+               signature+struct.pack('>I4s',13,b'IHDR')+b'\x00'*13+b'\x00'*3,
+               signature+ihdr+struct.pack('>I4s',1,b'IDAT')+b'x'+b'\x00'*3]
+        for payload in cases:
+            stream=BoundedReads(payload)
+            with self.subTest(captured_bytes=len(payload)):
+                with self.assertRaisesRegex(Render3DError,'Truncated PNG payload'):
+                    render3d_verify._png(stream,[3,2],8,2**29)
+                self.assertEqual(max(stream.requests),13 if payload.startswith(signature+ihdr) else 8)
+                self.assertNotIn(2**28,stream.requests)
+        with tempfile.TemporaryDirectory() as temporary:
+            for depth in (8,16):
+                path=Path(temporary)/f'positive-{depth}.png';self.png(path,depth)
+                report=verify_image(path,output=output(depth=depth),resolution=[3,2])
+                self.assertEqual(report['sha256'],hashlib.sha256(path.read_bytes()).hexdigest())
+                self.assertEqual(report['bit_depth'],depth)
+
+    def test_png_exact_chunk_budget_checks_separate_crc_inputs_and_bounded_idat(self):
+        import render3d_verify
+
+        def chunk(kind, data):
+            crc = zlib.crc32(data, zlib.crc32(kind))
+            return struct.pack('>I4s', len(data), kind) + data + struct.pack('>I', crc)
+
+        # A real one-pixel RGBA stream with ordinary PNG text chunks exactly
+        # as large as the admitted pixel budget, followed by a stored zlib block.
+        memory_bytes = 32
+        text = b'Comment\x00' + b'a' * 24
+        image_data = zlib.compress(bytes((0, 255, 128, 64, 255)), level=0)
+        header = struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0)
+        image = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'tEXt', text) * 2
+                 + chunk(b'IDAT', image_data) + chunk(b'IEND', b''))
+        calls = []
+        crc32 = zlib.crc32
+
+        def record_crc(data, seed=0):
+            calls.append((data, seed))
+            return crc32(data, seed)
+
+        with mock.patch.object(zlib, 'crc32', record_crc):
+            report = render3d_verify._png(io.BytesIO(image), [1, 1], 8, memory_bytes)
+        self.assertEqual(report['channels']['G']['maximum'], 128 / 255)
+        # Check the admission pass alone. pypng runs a second CRC pass while decoding.
+        admission = calls[:calls.index((b'IEND', 0))]
+        self.assertEqual(admission.count((text, crc32(b'tEXt'))), 2)
+        idat = admission[admission.index((b'IDAT', 0)) + 1:]
+        self.assertGreater(len(idat), 1)
+        self.assertEqual(b''.join(data for data, _ in idat), image_data)
+        with self.assertRaisesRegex(Render3DError, 'PNG chunk exceeds verification memory budget'):
+            render3d_verify._png(io.BytesIO(image.replace(chunk(b'tEXt', text),
+                chunk(b'tEXt', text + b'b'))), [1, 1], 8, memory_bytes)
+
+    def test_result_rejects_actual_hardlink_aliases_but_accepts_equal_copies(self):
+        import os
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            first=root/'frames/000000.png';second=root/'frames/000001.png'
+            expected=first.read_bytes()
+            self.assertEqual(second.read_bytes(),expected)
+            self.assertNotEqual(first.stat().st_ino,second.stat().st_ino)
+            control=verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(control['decoded_images'],2)
+            second.unlink();os.link(first,second)
+            self.assertEqual(first.stat().st_nlink,2)
+            with self.assertRaises(Render3DError) as caught:
+                verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(caught.exception.report['category'],'corrupt-output')
+            self.assertEqual(caught.exception.report['path'],'frames/000000.png')
+            # Standalone inspection intentionally accepts an explicitly supplied
+            # linked source; unique materialization is a result-output policy.
+            for decode in (verify_image,decode_image):
+                decoded=decode(first,output=output(),resolution=[3,2])
+                report=decoded[0] if decode is decode_image else decoded
+                self.assertEqual(report['sha256'],hashlib.sha256(expected).hexdigest())
+            second.unlink();second.write_bytes(expected)
+            restored=verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(restored['images'],control['images'])
+            external=root.parent/'external-alias.png';os.link(first,external)
+            with self.assertRaises(Render3DError) as caught:
+                verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(caught.exception.report['category'],'corrupt-output')
+            external.unlink()
+            self.assertEqual(verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)['decoded_images'],2)
+
+    def test_result_link_policy_uses_original_opened_stat(self):
+        import os
+        import render3d_verify
+        original=render3d_verify.open_payload
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            first=root/'frames/000000.png';alias=root.parent/'external-alias.png'
+            os.link(first,alias)
+            opened_counts=[]
+            @contextmanager
+            def unlink_after_open(parent,name,**options):
+                with original(parent,name,**options) as opened:
+                    if parent == root and name == 'frames/000000.png':
+                        opened_counts.append(opened[1].st_nlink)
+                        alias.unlink()
+                        self.assertEqual(first.stat().st_nlink,1)
+                    yield opened
+            with mock.patch.object(render3d_verify,'open_payload',unlink_after_open):
+                with self.assertRaisesRegex(Render3DError,'independently materialized'):
+                    verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(opened_counts,[2])
+            self.assertEqual(verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)['decoded_images'],2)
+
+    def test_final_result_inventory_refuses_a_new_external_hardlink(self):
+        import os
+        import render3d_verify
+        original=render3d_verify._image_inventory
+        with tempfile.TemporaryDirectory() as temporary:
+            request,result,root,snapshot,backend=self.scene_result(Path(temporary))
+            first=root/'frames/000000.png';alias=root.parent/'external-alias.png'
+            def link_before_inventory(path,descriptor,passes,limit):
+                os.link(first,alias)
+                return original(path,descriptor,passes,limit)
+            with mock.patch.object(render3d_verify,'_image_inventory',link_before_inventory):
+                with self.assertRaisesRegex(Render3DError,'independently materialized') as caught:
+                    verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)
+            self.assertEqual(caught.exception.report['category'],'corrupt-output')
+            alias.unlink()
+            self.assertEqual(verify_result(request,result,root,snapshot_root=snapshot,expected_backend=backend)['decoded_images'],2)
