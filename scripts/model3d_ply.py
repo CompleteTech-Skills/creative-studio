@@ -568,9 +568,10 @@ def serialize_ply(source: Geometry | Mesh, *, encoding: str = 'binary_little_end
                   limits: dict | None = None) -> bytes:
     """Encode one mesh, or a point cloud when it has no triangles.
 
-    Positions, normals and texture coordinates are doubles and read back exactly
-    (normals once they have unit length). Colors are rounded to 8 bits per channel.
-    Names are not stored.
+    Positions, normals and texture coordinates are doubles. Positions and unit
+    normals roundtrip exactly. Flipping the vertical texture coordinate on write
+    and read can introduce rounding in 1 - (1 - v). Colors are rounded to 8 bits
+    per channel. Names are not stored.
     """
     limits = _limits(limits)
     _check(encoding in ENCODINGS, 'FORMAT', 'Choose ascii or binary_little_endian.')
@@ -640,10 +641,13 @@ def write_ply(path: str | Path, source: Geometry | Mesh, *, encoding: str = 'bin
     """Publish a complete new file; an existing file is never replaced."""
     path = Path(path)
     payload = serialize_ply(source, encoding=encoding, color_encoding=color_encoding, limits=limits)
-    with tempfile.TemporaryDirectory(prefix='.model3d-ply-', dir=path.parent) as stage:
-        staged = Path(stage) / 'model.ply'
-        staged.write_bytes(payload)
-        try:
-            _rename_no_replace(staged, path)
-        except FileExistsError as exc:
-            raise RigError('MODEL3D_EXPORT_EXISTS', 'Export destination must not exist.', stage='model3d') from exc
+    try:
+        with tempfile.TemporaryDirectory(prefix='.model3d-ply-', dir=path.parent) as stage:
+            staged = Path(stage) / 'model.ply'
+            staged.write_bytes(payload)
+            try:
+                _rename_no_replace(staged, path)
+            except FileExistsError as exc:
+                raise RigError('MODEL3D_EXPORT_EXISTS', 'Export destination must not exist.', stage='model3d') from exc
+    except OSError as exc:
+        raise RigError('MODEL3D_PLY_WRITE', 'Could not write the PLY file.', stage='model3d') from exc

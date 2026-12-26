@@ -15,6 +15,7 @@ import numpy as np
 import model3d_ply
 from model3d_contracts import LIMITS
 from model3d_ply import parse_ply, read_ply, serialize_ply, with_face_colors, write_ply
+from model3d_topology import clean_mesh
 from rig_errors import RigError
 from rig_models import Geometry, Mesh, validate_geometry
 
@@ -270,6 +271,13 @@ class PolygonTests(PlyCase):
         for payload in (ascii_file(points, same), binary_file(points, same)):
             np.testing.assert_array_equal(parse_ply(payload).mesh.triangles, [[0, 1, 2], [0, 2, 3], [2, 3, 4], [2, 4, 5]])
 
+    def test_zero_area_triangles_survive_input_and_fanning(self):
+        points = [[0, 0, 0], [1, 0, 0], [2, 0, 0], [1, 1, 0]]
+        for build in (ascii_file, binary_file):
+            mesh = parse_ply(build(points, [[0, 0, 1], [0, 1, 2, 3]])).geometry().meshes[0]
+            np.testing.assert_array_equal(mesh.triangles, [[0, 0, 1], [0, 1, 2], [0, 2, 3]])
+            np.testing.assert_array_equal(clean_mesh(mesh, remove_degenerate=True).triangles, [[0, 2, 3]])
+
     def test_only_convex_loops_are_fanned(self):
         star = [[np.cos(a), np.sin(a), 0] for a in np.arange(5)*4*np.pi/5]
         twice = [[np.cos(a), np.sin(a), a/9] for a in np.arange(9)*4*np.pi/9]
@@ -278,6 +286,7 @@ class PolygonTests(PlyCase):
         bad = dict(inner_loop=inner, dart=[[0, 0, 0], [2, 0, 0], [.4, .4, 0], [0, 2, 0]],
                    dart_from_notch=[[.4, .4, 0], [0, 2, 0], [0, 0, 0], [2, 0, 0]],
                    bowtie=[[0, 0, 0], [1, 1, 0], [1, 0, 0], [0, 1, 0]], uneven_bowtie=[[0, 0, 0], [3, 3, 0], [3, 0, 0], [0, 1, 0]],
+                   crossing_fan=[[3, 3, 0], [3, 1, 0], [2, 3, 0], [3, 2, 0], [2, 1, 0]],
                    pentagram=star, wound_twice=twice, line=[[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], point=[[1, 1, 1]]*4,
                    overflow=[[3e38, 0, 0], [-3e38, 0, 0], [0, 1e-30, 0], [0, -1, 0]])
         for name, points in bad.items():
@@ -457,6 +466,21 @@ class WriteTests(PlyCase):
                     if mesh.id != 'cloud':
                         self.assertEqual(serialize_ply(model.geometry(), encoding=encoding), payload)
 
+    def test_vertical_uv_flip_rounds_only_once(self):
+        mesh = sample()
+        uv = mesh.attributes['TEXCOORD_0']
+        uv[:, 1] = [.1, .3, 1e-20, 2/3]
+        expected = uv.copy()
+        for encoding in model3d_ply.ENCODINGS:
+            with self.subTest(encoding=encoding):
+                first = parse_ply(serialize_ply(mesh, encoding=encoding)).mesh
+                actual = first.attributes['TEXCOORD_0']
+                np.testing.assert_array_equal(actual[:, 0], expected[:, 0])
+                np.testing.assert_allclose(actual[:, 1], expected[:, 1], rtol=0, atol=1e-16)
+                self.assertNotEqual(actual[0, 1], expected[0, 1])
+                second = parse_ply(serialize_ply(first, encoding=encoding)).mesh
+                np.testing.assert_array_equal(second.attributes['TEXCOORD_0'], actual)
+
     def test_every_8_bit_color_survives(self):
         steps = np.arange(256)/255
         for color_encoding in model3d_ply.COLOR_ENCODINGS:
@@ -525,6 +549,12 @@ class FileTests(PlyCase):
             self.refuse('MODEL3D_PLY_LIMIT', read_ply, path, limits=dict(file_bytes=len(before)-1))
             self.refuse('RIG_MISSING_ASSET', read_ply, Path(temporary)/'absent.ply')
             self.refuse('RIG_MISSING_ASSET', read_ply, Path(temporary)/'.')
+
+    def test_missing_output_directory_raises_rig_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/'missing'/'scan.ply'
+            self.refuse('MODEL3D_PLY_WRITE', write_ply, path, sample())
+            self.assertFalse(path.parent.exists())
 
     def test_a_file_that_appears_during_writing_is_kept(self):
         publish = model3d_ply._rename_no_replace

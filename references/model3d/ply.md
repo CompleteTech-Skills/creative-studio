@@ -61,13 +61,22 @@ face colors are listed in `model.ignored`.
 
 Faces have 3 to 256 corners. Convex quads and larger polygons are split into a
 fan from their first corner. A slightly bent polygon is judged along its average
-normal. Concave, self-crossing and zero-area polygons are refused: triangulate
-them in the source application.
+normal. For faces with four or more corners, the reader rejects concave,
+self-crossing and zero-area polygons. Triangulate these in the source application.
+
+The reader keeps zero-area triangles. A fan can also produce one when its
+first three corners lie on a straight line. If at least one nondegenerate
+triangle remains, use `model3d_topology.clean_mesh(mesh, remove_degenerate=True)`
+to remove zero-area triangles.
 
 ## What is written
 
-Positions, normals and texture coordinates are written as doubles and read back
-exactly. Colors are written per vertex as 8-bit `red green blue alpha`, so other
+Positions, normals and texture coordinates are written as doubles. Positions
+and unit normals roundtrip exactly. Flipping the vertical texture coordinate
+on write and read can round it because `1 - (1 - v)` can differ from `v`
+by about 1e-16 for values between 0 and 1.
+
+Colors are written per vertex as 8-bit `red green blue alpha`, so other
 values are rounded. Triangles use `property list uchar int vertex_indices`.
 
 The writer takes one mesh. It refuses morphs, tangents, a second set of texture
