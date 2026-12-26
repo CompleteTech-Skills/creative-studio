@@ -61,7 +61,7 @@ class DurationNative(unittest.TestCase):
                                            self.root, movie)['verified'], True)
 
     def test_all_frames_but_a_length_cut_inside_the_last_one_is_refused(self):
-        for fps, count, cut in (('24', 8, 20), ('30', 5, 16), ('24', 8, 2)):
+        for fps, count, cut in (('24', 8, 20), ('30', 5, 16), ('24', 8, 2), ('25', 5, 1)):
             with self.subTest(fps=fps, frames=count, cut_milliseconds=cut):
                 movie = self.root/('whole-%s-%d.mp4' % (fps, cut))
                 request = self.request(count, fps)

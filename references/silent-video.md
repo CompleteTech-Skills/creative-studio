@@ -114,9 +114,10 @@ display aspect, untagged SDR properties, rational FPS and actual counted frames;
 and verifies every presentation timestamp against its exact frame index.
 Timestamp tolerance is one stream timebase tick. Container duration permits two
 ticks for the independent rounding of the last timestamp and frame duration; the
-receipt records these as `timebase_tolerance`. MP4 permits one more millisecond,
-because FFmpeg stores the overall length of most MP4 files in whole milliseconds
-and its versions round that differently. The sum is capped at half a frame, so a
+receipt records these as `timebase_tolerance`. For MP4 the same two ticks also
+apply to the adjacent whole-millisecond values, because FFmpeg stores the overall
+length of most MP4 files in milliseconds and its versions round that differently.
+The reported length must also be within half a frame of the exact length, so a
 last frame shown one frame too long is refused at every frame rate.
 The order is presentation order, so H.264 B-frame decode reordering is valid.
 Absent `nb_frames` is harmless: actual counted/decoded frames are mandatory.

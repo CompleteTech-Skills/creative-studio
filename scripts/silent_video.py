@@ -606,10 +606,14 @@ def _presentation_duration_matches(duration, frame_count, fps, tick, container):
     finds a last frame that is shown too long or cut short. Rounding never
     explains half a frame, so a whole one is refused even with a coarse clock.
     """
-    rounding = 2*tick
+    exact = Fraction(frame_count, 1)/fps
+    candidates = [exact]
     if container == 'mp4':
-        rounding += MP4_LENGTH_STEP
-    return abs(duration - Fraction(frame_count, 1)/fps) <= min(rounding, 1/(2*fps))
+        steps = exact // MP4_LENGTH_STEP
+        floor = steps*MP4_LENGTH_STEP
+        candidates.extend((floor, floor if floor == exact else floor + MP4_LENGTH_STEP))
+    return (abs(duration - exact) <= 1/(2*fps)
+            and any(abs(duration - candidate) <= 2*tick for candidate in candidates))
 
 
 def _probe_integer(value, label):

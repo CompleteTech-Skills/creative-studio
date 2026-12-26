@@ -95,14 +95,23 @@ class DurationArithmetic(unittest.TestCase):
                             self.assertIs(video._presentation_duration_matches(
                                 exact + sign*offset*tick, count, fps, tick, 'webm'), expected)
 
-    def test_mp4_allows_no_more_than_two_ticks_and_one_millisecond(self):
+    def test_mp4_compares_each_adjacent_clock_value_with_two_ticks(self):
         fps, tick = Fraction(24), Fraction(1, 12288)
-        allowed = 2*tick + Fraction(1, 1000)
-        for sign in (1, -1):
+        for boundary, sign in ((Fraction(333, 1000), -1), (Fraction(334, 1000), 1)):
             for excess, expected in ((0, True), (Fraction(1, 10**6), False)):
                 with self.subTest(sign=sign, excess=excess):
                     self.assertIs(video._presentation_duration_matches(
-                        8/fps + sign*(allowed+excess), 8, fps, tick, 'mp4'), expected)
+                        boundary + sign*(2*tick+excess), 8, fps, tick, 'mp4'), expected)
+
+    def test_exact_millisecond_has_no_extra_rounding_allowance(self):
+        fps, tick = Fraction(25), Fraction(1, 12800)
+        exact = Fraction(1, 5)
+        for sign in (-1, 1):
+            for offset, expected in ((2*tick, True), (2*tick + Fraction(1, 10**6), False),
+                                     (Fraction(1, 1000), False)):
+                with self.subTest(sign=sign, offset=offset):
+                    self.assertIs(video._presentation_duration_matches(
+                        exact + sign*offset, 5, fps, tick, 'mp4'), expected)
 
     def test_coarse_clock_does_not_hide_a_whole_frame(self):
         # Another writer may count one tick per frame. Two ticks are then two frames.
@@ -164,6 +173,11 @@ class DurationInVerifier(unittest.TestCase):
                 # Receipts written before this rule compare this field exactly.
                 self.assertEqual(Fraction(*receipt['timebase_tolerance'].values()),
                                  2*mp4_tick(Fraction(fps)))
+
+    def test_exact_millisecond_cut_is_refused(self):
+        self.assertTrue(self.verify('25', 5, '0.200000')['verified'])
+        with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+            self.verify('25', 5, '0.198984')
 
     def test_one_frame_too_long_or_too_short_is_refused(self):
         for fps in ('24000/1001', '24', '30', '60', '120'):
