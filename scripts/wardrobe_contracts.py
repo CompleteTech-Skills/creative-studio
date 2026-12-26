@@ -24,6 +24,7 @@ SLOTS = ('helmet', 'chest', 'pauldron_left', 'pauldron_right', 'backpack', 'belt
 SIDED_SLOTS = tuple(slot for slot in SLOTS if slot.endswith(('_left', '_right')))
 BINDING_MODES = ('rigid_socket', 'skinned_transfer')
 PUSH_DIRECTIONS = ('lateral', 'radial', 'up', 'forward', 'back')
+UNIT_TOLERANCE = 1e-6
 # A larger override is a different fit, not a micro-offset.
 MAX_OFFSET_M = 1.
 LIMITS = {'total_bytes': MODEL3D_LIMITS['total_bytes']}
@@ -40,6 +41,7 @@ def _definitions():
     number = dict(type='number', minimum=-1e9, maximum=1e9)
     positive = dict(type='number', exclusiveMinimum=0, maximum=1e9)
     nonnegative = dict(type='number', minimum=0, maximum=1e9)
+    direction = arr(dict(type='number', minimum=-(1 + UNIT_TOLERANCE), maximum=1 + UNIT_TOLERANCE), 3, 3)
     rotation = arr(number, 4, 4)
     offset = obj(dict(translation_m=arr(dict(type='number', minimum=-MAX_OFFSET_M, maximum=MAX_OFFSET_M), 3, 3),
                       rotation=rotation))
@@ -54,7 +56,7 @@ def _definitions():
     item = document('wardrobe-item', dict(
         coordinate_system={'const': COORDINATES}, mesh=ref('file'), slot_id={'enum': list(SLOTS)},
         archetype=identifier,
-        reference_bone=obj(dict(role=identifier, span_m=positive,
+        reference_bone=obj(dict(role=identifier, direction=direction, span_m=positive,
                                 girth_m={'anyOf': [positive, {'type': 'null'}]})),
         mesh_to_bone=obj(dict(translation_m=arr(number, 3, 3), rotation=rotation)),
         binding_mode={'enum': list(BINDING_MODES)}, push_direction={'enum': list(PUSH_DIRECTIONS)},
@@ -72,7 +74,7 @@ def schemas():
     definitions = deepcopy(_definitions())
     return {kind + '.schema.json': {
         '$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': 'Hatch ' + kind + ' v1',
-        'description': 'Structural validation only; runtime checks rotations, references and repeated items.',
+        'description': 'Structural validation only; runtime checks unit vectors, rotations, references and repeated items.',
         '$defs': {'file': deepcopy(definitions['file'])}, **definitions['documents'][kind]} for kind in KINDS}
 
 
@@ -88,13 +90,16 @@ def _need(condition, code, message, **details):
 
 
 def _rotation(value, label):
-    _need(abs(math.hypot(*value['rotation']) - 1) <= 1e-6, 'ROTATION',
+    _need(abs(math.hypot(*value['rotation']) - 1) <= UNIT_TOLERANCE, 'ROTATION',
           'Rotation must be a unit XYZW quaternion.', asset=label)
 
 
 def _item(value):
     _need(PurePosixPath(value['mesh']['path']).suffix.lower() == '.glb', 'FORMAT',
           'A wearable mesh must be one GLB file.', asset=value['mesh']['path'], expected='.glb')
+    direction = value['reference_bone']['direction']
+    _need(abs(math.hypot(*direction) - 1) <= UNIT_TOLERANCE, 'DIRECTION',
+          'Reference bone direction must be a unit head-to-tail vector.', asset='reference_bone/direction')
     _rotation(value['mesh_to_bone'], 'mesh_to_bone')
     # A sign taken from x is meaningless on the midline, where copysign would silently pick +X.
     _need(value['push_direction'] != 'lateral' or value['slot_id'] in SIDED_SLOTS, 'PUSH_DIRECTION',
@@ -153,7 +158,8 @@ def check_loadout_items(loadout, items):
     """Check that each equipped item is the one the loadout names and fits its slot and rig.
 
     ``items`` maps every occupied slot to the item document read from its manifest.
-    The caller still has to compare each manifest with its declared SHA-256.
+    The caller verifies manifest bytes and checks the native rig's ID, version
+    and archetype against the loadout.
     """
     validate_contract(loadout)
     _need(loadout['kind'] == 'wardrobe-loadout', 'KIND', 'Expected a wardrobe loadout.')

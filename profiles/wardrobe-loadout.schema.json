@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Hatch wardrobe-loadout v1",
-  "description": "Structural validation only; runtime checks rotations, references and repeated items.",
+  "description": "Structural validation only; runtime checks unit vectors, rotations, references and repeated items.",
   "$defs": {
     "file": {
       "type": "object",

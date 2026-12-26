@@ -1,5 +1,6 @@
 """Wardrobe item and loadout validation, including hostile documents."""
 from copy import deepcopy
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -19,6 +20,14 @@ from wardrobe_contracts import (BINDING_MODES, KINDS, LIMITS, PUSH_DIRECTIONS, S
 # The guide's examples are the fixtures, so they cannot drift from the contract.
 GUIDE = (ROOT / 'references/wardrobe-contracts.md').read_text(encoding='utf-8')
 ITEM, LOADOUT = map(json.loads, re.findall(r'```json\n(.*?)```', GUIDE, re.S))
+
+
+def guide_example(name):
+    example = next(block for block in re.findall(r'```python\n(.*?)```', GUIDE, re.S)
+                   if f'def {name}(' in block)
+    namespace = {}
+    exec(compile(example, 'references/wardrobe-contracts.md', 'exec'), namespace)
+    return namespace[name]
 
 
 def edit(value, path, new):
@@ -123,6 +132,17 @@ class WardrobeContractTests(unittest.TestCase):
             validate_contract(edit(value, parent + '/rotation', [0, math.sin(.3), 0, math.cos(.3)]))
             validate_contract(edit(value, parent + '/translation_m', [limit, -limit, 0]))
 
+    def test_reference_bone_direction_is_a_finite_unit_vector(self):
+        path = 'reference_bone/direction'
+        for bad in (None, [0, 1], [0, 1, 0, 0], [0, '1', 0], [0, True, 0], [10 ** 400, 0, 0]):
+            self.rejects(edit(ITEM, path, bad), 'WARDROBE_SCHEMA')
+        for bad in ([0, 0, 0], [0, .999, 0], [.8, -.8, 0]):
+            self.rejects(edit(ITEM, path, bad), 'WARDROBE_DIRECTION')
+        for bad in (math.nan, math.inf, -math.inf):
+            self.rejects(edit(ITEM, path, [bad, 1, 0]), 'RIG_NONFINITE')
+        for direction in ([.6, -.8, 0], [0, -1 - 2**-52, 0]):
+            validate_contract(edit(ITEM, path, direction))
+
     def test_only_a_sided_slot_can_be_pushed_sideways(self):
         self.assertEqual(SIDED_SLOTS, ('pauldron_left', 'pauldron_right', 'hand_left', 'hand_right'))
         for slot in SLOTS:
@@ -179,6 +199,12 @@ class WardrobeContractTests(unittest.TestCase):
             path.write_text('[' * 100_000, encoding='utf-8')
             self.rejects(path, 'RIG_JSON', read_contract)
 
+    def test_read_contract_validates_a_well_formed_json_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'loadout.json'
+            path.write_text(json.dumps(dict(LOADOUT, schema_version=2)), encoding='utf-8')
+            self.rejects(path, 'WARDROBE_SCHEMA', read_contract)
+
     def test_items_must_fit_the_loadout_that_names_them(self):
         items = {'helmet': ITEM}
         self.assertIs(check_loadout_items(LOADOUT, items), LOADOUT)
@@ -191,6 +217,46 @@ class WardrobeContractTests(unittest.TestCase):
                           ({'helmet': dict(ITEM, fit_padding_m=-1)}, 'WARDROBE_SCHEMA')):
             self.rejects(bad, code, lambda value: check_loadout_items(LOADOUT, value))
         self.rejects(ITEM, 'WARDROBE_KIND', lambda value: check_loadout_items(value, {}))
+        self.rejects(dict(LOADOUT, schema_version=2), 'WARDROBE_SCHEMA',
+                     lambda value: check_loadout_items(value, items))
+
+    def test_guide_uses_project_root_and_checks_native_rig(self):
+        read_manifests = guide_example('read_loadout_manifests')
+        rig = json.loads((ROOT / 'examples/rig-3d/humanoid/rig.json').read_text(encoding='utf-8'))
+        loadout = deepcopy(LOADOUT)
+        for field in ('id', 'version', 'archetype'):
+            loadout['rig'][field] = rig[field]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / 'project'
+
+            def write_manifest(reference, manifest):
+                payload = json.dumps(manifest).encode('utf-8')
+                path = root / reference['path']
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(payload)
+                reference.update(bytes=len(payload), sha256=sha256(payload).hexdigest())
+
+            rig_manifest = loadout['rig']['manifest']
+            item_manifest = loadout['slots']['helmet']['item']['manifest']
+            write_manifest(rig_manifest, rig)
+            write_manifest(item_manifest, ITEM)
+            loadout_path = 'outfits/daily/loadout.json'
+
+            def read(value):
+                write_manifest({'path': loadout_path}, value)
+                return read_manifests(root, loadout_path)
+
+            self.assertEqual(read(loadout), (loadout, rig, {'helmet': ITEM}))
+            for field, bad in (('id', 'another-rig'), ('version', '9.0.0'), ('archetype', 'quadruped')):
+                with self.subTest(field=field):
+                    # The manifest still matches the pinned hash after changing its identity.
+                    write_manifest(rig_manifest, dict(rig, **{field: bad}))
+                    self.rejects(loadout, 'WARDROBE_MISMATCH', read)
+            write_manifest(rig_manifest, rig)
+            for prefix in ('rig/manifest/', 'slots/helmet/item/manifest/'):
+                self.rejects(edit(loadout, prefix + 'bytes', 1), 'WARDROBE_BYTES', read)
+                self.rejects(edit(loadout, prefix + 'sha256', 'f' * 64), 'WARDROBE_HASH', read)
 
     def test_generated_schemas_are_registered_valid_and_independent(self):
         from jsonschema import Draft202012Validator
@@ -206,7 +272,7 @@ class WardrobeContractTests(unittest.TestCase):
                 self.assertTrue(schemas()[name]['properties'])
 
     def test_guide_describes_the_installed_rig_conventions(self):
-        from rig_math import bone_matrix
+        from rig_math import unit
         from rig_templates import load_rig_template
         # The guide's reason for never reading a sign from a name: left is not one side of X.
         sides = {name: next(bone['head'][0] for bone in load_rig_template(template)['bones'] if bone['role'] == name)
@@ -215,11 +281,49 @@ class WardrobeContractTests(unittest.TestCase):
         self.assertGreater(sides['jaw.left'], 0)
         head = next(bone for bone in load_rig_template('humanoid')['bones']
                     if bone['role'] == ITEM['reference_bone']['role'])
-        matrix = bone_matrix(head['head'], head['tail'], head.get('roll', 0))
-        self.assertEqual(matrix[:3, 3].tolist(), [float(x) for x in head['head']])
         axis = [b - a for a, b in zip(head['head'], head['tail'])]
-        for actual, expected in zip(matrix[:3, 1], axis):
-            self.assertAlmostEqual(actual, expected / math.hypot(*axis))
+        self.assertEqual(unit(axis).tolist(), ITEM['reference_bone']['direction'])
+
+    def test_guide_alignment_preserves_the_outer_side_of_a_downward_leg(self):
+        import numpy as np
+        from rig_math import unit
+        from rig_templates import load_rig_template
+
+        alignment = guide_example('rest_alignment')
+        leg = next(bone for bone in load_rig_template('quadruped')['bones']
+                   if bone['role'] == 'upper-leg.front.left')
+        head = np.asarray(leg['head'])
+        reference = unit(np.subtract(leg['tail'], head))
+        item = dict(ITEM, archetype='quadruped', slot_id='pauldron_left', push_direction='lateral',
+                    reference_bone=dict(ITEM['reference_bone'], role=leg['role'], direction=reference.tolist()))
+        direction = validate_contract(item)['reference_bone']['direction']
+        outward = np.array([-1, 0, 0])
+        for target in (reference, np.array([0., -1., 0.]), reference * [1, 1, -1]):
+            with self.subTest(target=target):
+                rotation = alignment(direction, head, head + target)
+                np.testing.assert_allclose(rotation @ reference, target, rtol=0, atol=1e-12)
+                lean = math.acos(np.clip(reference @ target, -1, 1))
+                self.assertGreaterEqual(outward @ rotation @ outward, math.cos(lean) - 1e-12)
+
+    def test_guide_alignment_rejects_degenerate_and_nearly_opposite_targets(self):
+        alignment = guide_example('rest_alignment')
+        reference = [0, 1, 0]
+        head = [0, 0, 0]
+        target = [math.sin(math.radians(179)), math.cos(math.radians(179)), 0]
+        for actual, expected in zip(alignment(reference, head, target) @ reference, target):
+            self.assertAlmostEqual(actual, expected)
+        for angle in (179.1, 180):
+            theta = math.radians(angle)
+            self.rejects([math.sin(theta), math.cos(theta), 0], 'WARDROBE_ALIGNMENT',
+                         lambda tail: alignment(reference, head, tail))
+        self.rejects(head, 'RIG_ZERO_VECTOR', lambda tail: alignment(reference, head, tail))
+
+    def test_guide_lateral_push_reports_midline_with_a_tolerance(self):
+        lateral_sign = guide_example('lateral_sign')
+        for head_x in (0, -1e-17, 1e-17, -1e-6, 1e-6):
+            self.rejects(head_x, 'WARDROBE_PUSH_DIRECTION', lateral_sign)
+        self.assertEqual(lateral_sign(-1.01e-6), -1)
+        self.assertEqual(lateral_sign(1.01e-6), 1)
 
     def test_importing_the_contracts_loads_no_optional_package(self):
         code = ('import sys; sys.path.insert(0, sys.argv[1]); import wardrobe_contracts; wardrobe_contracts.schemas();'

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Hatch wardrobe-item v1",
-  "description": "Structural validation only; runtime checks rotations, references and repeated items.",
+  "description": "Structural validation only; runtime checks unit vectors, rotations, references and repeated items.",
   "$defs": {
     "file": {
       "type": "object",
@@ -89,6 +89,16 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
         },
+        "direction": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1.000001,
+            "maximum": 1.000001
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
         "span_m": {
           "type": "number",
           "exclusiveMinimum": 0,
@@ -109,6 +119,7 @@
       },
       "required": [
         "role",
+        "direction",
         "span_m",
         "girth_m"
       ]
