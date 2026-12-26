@@ -66,7 +66,11 @@ encodings, and the file's `TITLE` repeats them.
 | `identity` | any | same as input | none |
 | `srgb_to_acescg_matrix` | `linear-srgb` | linear ACEScg | sRGB (D65) to AP1 (D60) matrix, Bradford adaptation |
 | `aces_filmic_tonemap` | `log2-srgb` | `srgb` | Stephen Hill's fit of the ACES RRT and sRGB ODT, no extra exposure |
-| `agx_punchy_curve` | `log2-srgb` | `srgb` | The AgX fit used by Filament and three.js, with the punchy look (power 1.35, saturation 1.4) |
+| `agx_punchy_curve` | `log2-srgb` | `srgb` | The three.js AgX fit with the original AgX config's punchy look (CDL power 1.35, then saturation 1.4) |
+
+Filament's punchy look uses a different curve and computes luma before applying
+the power. At 18% scene-linear gray it gives about 0.344. This formula gives
+about 0.389.
 
 `domain_max` extends the first two to linear values above 1. The tone maps take
 log input because an evenly spaced linear table spends almost no samples on

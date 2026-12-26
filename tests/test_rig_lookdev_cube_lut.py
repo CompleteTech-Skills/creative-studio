@@ -50,6 +50,25 @@ class CubeTests(unittest.TestCase):
         return cube.CubeLUT(np.random.default_rng(7).uniform(-2, 9, (size, size, size, 3)), **domain)
 
 
+class DocumentationTests(unittest.TestCase):
+    def test_agx_curve_credits_three_js_and_explains_filament_difference(self):
+        module = Path(cube.__file__)
+        guide = module.parents[1] / 'references' / 'lookdev-cube-lut.md'
+        guide_text = guide.read_text(encoding='utf-8')
+        row = next(line for line in guide_text.splitlines() if line.startswith('| `agx_punchy_curve` |'))
+        comment = next(line for line in module.read_text(encoding='utf-8').splitlines()
+                       if line.startswith('# AgX matrices and curve fit'))
+        for attribution in (row, comment):
+            with self.subTest(attribution=attribution):
+                self.assertIn('three.js', attribution)
+                self.assertNotIn('Filament', attribution)
+        self.assertRegex(guide_text, r"Filament's punchy look[^.]*different curve[^.]*luma before[^.]*power")
+
+    def test_apply_cube_help_names_the_generated_tone_maps_input_encoding(self):
+        self.assertIn("lut_encoding='log2-srgb'", cube.apply_cube.__doc__)
+        self.assertIn('GENERATORS', cube.apply_cube.__doc__)
+
+
 class ParserTests(CubeTests):
     def test_red_varies_fastest_and_defaults_are_the_unit_domain(self):
         lut = cube.parse_cube(text())

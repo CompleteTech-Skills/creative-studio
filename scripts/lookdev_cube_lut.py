@@ -46,7 +46,7 @@ SRGB_TO_ACESCG = ((0.6130974024, 0.3395231462, 0.0473794514),
 # Stephen Hill's fit of the ACES RRT and sRGB ODT.
 _ACES_IN = ((0.59719, 0.35458, 0.04823), (0.07600, 0.90834, 0.01566), (0.02840, 0.13383, 0.83777))
 _ACES_OUT = ((1.60475, -0.53108, -0.07367), (-0.10208, 1.10813, -0.00605), (-0.00327, -0.07276, 1.07602))
-# AgX matrices and curve fit as used by Filament and three.js, in linear Rec.2020.
+# AgX matrices and curve fit as used by three.js, in linear Rec.2020.
 _SRGB_TO_REC2020 = ((0.6274, 0.3293, 0.0433), (0.0691, 0.9195, 0.0113), (0.0164, 0.0880, 0.8956))
 _REC2020_TO_SRGB = ((1.6605, -0.5876, -0.0728), (-0.1246, 1.1329, -0.0083), (-0.0182, -0.1006, 1.1187))
 _AGX_IN = ((0.856627153315983, 0.0951212405381588, 0.0482516061458583),
@@ -227,6 +227,10 @@ def apply_cube(lut, pixels, *, pixel_encoding='linear-srgb', lut_encoding=None):
     outside the LUT domain is clamped to it, and negative sRGB codes count as
     black when they are decoded. The result holds the table's own output
     encoding: nothing is converted back.
+
+    For the generated tone maps, use ``lut_encoding='log2-srgb'`` with linear
+    or sRGB pixels.
+    ``GENERATORS`` lists each kind's input and output encodings.
     """
     np = _np()
     require(isinstance(lut, CubeLUT), 'CUBE_INPUT', 'Expected a CubeLUT.')
