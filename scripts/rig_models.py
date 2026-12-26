@@ -16,6 +16,7 @@ import numpy as np
 from rig_contracts import COORDINATES, DEFAULT_LIMITS, merge_limits, valid_import_scale, validate_contract
 from rig_errors import (atomic_bytes, decode_json, finite_json, object_hash, require,
                         safe_path, sha256, normalize_root)
+from rig_load_limits import bundle_admission
 
 
 @dataclass
@@ -296,21 +297,7 @@ def _read_bundle(path: Path, limits: dict, budget=None, kind=None, expected_hash
                  max_total_morph_targets=None) -> tuple[dict, dict]:
     from rig_load_limits import LoadBudget, scan_bundle, read_bundle_member
     budget = budget if budget is not None else LoadBudget(limits)
-    original_limits = budget.limits
-    effective = dict(original_limits)
-    for key in ('dependency_bytes', 'memory_bytes', 'archive_files'):
-        effective[key] = min(original_limits[key], limits[key])
-    try:
-        budget.limits = effective
-        require(budget.memory <= effective['memory_bytes'], 'RIG_LIMIT_MEMORY',
-                'Aggregate native load estimate exceeds the caller/manifest budget.',
-                expected=effective['memory_bytes'], observed=budget.memory)
-        require(budget.input_bytes <= effective['dependency_bytes'], 'RIG_LIMIT_BINARY',
-                'Aggregate native input files exceed the dependency byte budget.',
-                expected=effective['dependency_bytes'], observed=budget.input_bytes)
-        metadata, headers, snapshot = scan_bundle(path, limits, budget, expected_hash)
-    finally:
-        budget.limits = original_limits
+    metadata, headers, snapshot = scan_bundle(path, limits, budget, expected_hash)
     _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_morph_targets)
     arrays = {}
     try:
@@ -367,25 +354,26 @@ def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
 def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max_total_morph_targets=None) -> Geometry:
     limits = merge_limits(limits)
     path = safe_path(root, descriptor['data']['path'], exists=True)
-    meta, arrays = _read_bundle(path, limits, budget, 'geometry', descriptor['data']['sha256'], descriptor,
-                                max_total_morph_targets)
-    require(meta.get('schema_version') == 1, 'RIG_BINARY_VERSION', 'Unsupported geometry data version.')
-    meshes = [Mesh(m['id'], arrays[m['positions']], arrays[m['triangles']], m['material'],
-                   {k: arrays[v] for k, v in m['attributes'].items()},
-                   {k: {s: arrays[v] for s, v in fields.items()} for k, fields in m['morphs'].items()},
-                   m['name'], m['region'], m['source_node'], m.get('morph_defaults', {})) for m in meta['meshes']]
-    # Distinct image metadata can legally share one native byte vector. Retain
-    # one immutable byte copy per data key, not an unbudgeted copy per reference.
-    encoded_images = {}
-    for image in meta['images']:
-        if image['data'] not in encoded_images:
-            encoded_images[image['data']] = arrays[image['data']].tobytes()
-    images = [TextureImage(i['name'], i['mime_type'], encoded_images[i['data']]) for i in meta['images']]
-    value = Geometry(meshes, meta['materials'], images, meta['textures'], meta['samplers'], meta['extensions_used'])
-    validate_geometry(value, limits)
-    require(value.vertex_count == descriptor['vertices'] and value.triangle_count == descriptor['triangles']
-            and [m.id for m in meshes] == descriptor['meshes'], 'RIG_GEOMETRY', 'Geometry inventory mismatch.')
-    return value
+    with bundle_admission(limits, budget) as admission:
+        meta, arrays = _read_bundle(path, limits, admission, 'geometry', descriptor['data']['sha256'], descriptor,
+                                    max_total_morph_targets)
+        require(meta.get('schema_version') == 1, 'RIG_BINARY_VERSION', 'Unsupported geometry data version.')
+        meshes = [Mesh(m['id'], arrays[m['positions']], arrays[m['triangles']], m['material'],
+                       {k: arrays[v] for k, v in m['attributes'].items()},
+                       {k: {s: arrays[v] for s, v in fields.items()} for k, fields in m['morphs'].items()},
+                       m['name'], m['region'], m['source_node'], m.get('morph_defaults', {})) for m in meta['meshes']]
+        # Distinct image metadata can legally share one native byte vector. Retain
+        # one immutable byte copy per data key, not an unbudgeted copy per reference.
+        encoded_images = {}
+        for image in meta['images']:
+            if image['data'] not in encoded_images:
+                encoded_images[image['data']] = arrays[image['data']].tobytes()
+        images = [TextureImage(i['name'], i['mime_type'], encoded_images[i['data']]) for i in meta['images']]
+        value = Geometry(meshes, meta['materials'], images, meta['textures'], meta['samplers'], meta['extensions_used'])
+        validate_geometry(value, limits)
+        require(value.vertex_count == descriptor['vertices'] and value.triangle_count == descriptor['triangles']
+                and [m.id for m in meshes] == descriptor['meshes'], 'RIG_GEOMETRY', 'Geometry inventory mismatch.')
+        return value
 
 
 def save_weights(root: Path, weights: SkinWeights, version='1.0.0') -> dict:
@@ -400,13 +388,15 @@ def save_weights(root: Path, weights: SkinWeights, version='1.0.0') -> dict:
 def load_weights(root: Path, descriptor: dict, limits=None, *, budget=None) -> SkinWeights:
     limits = merge_limits(limits)
     path = safe_path(root, descriptor['data']['path'], exists=True)
-    meta, arrays = _read_bundle(path, limits, budget, 'skin', descriptor['data']['sha256'], descriptor)
-    require(meta == dict(schema_version=1, mesh=descriptor['mesh'], joints=descriptor['joints']),
-            'RIG_SKIN', 'Skin metadata differs from the rig.')
-    require(set(arrays) == {'indices', 'weights', 'inverse_bind', 'locked'}, 'RIG_SKIN', 'Skin arrays are incomplete.')
-    require(arrays['locked'].tolist() == descriptor['locked_vertices'], 'RIG_SKIN', 'Manual weight lock inventory differs.')
-    return SkinWeights(meta['mesh'], meta['joints'], arrays['indices'], arrays['weights'], arrays['inverse_bind'],
-                       arrays['locked'], descriptor['method'], descriptor['fallback_reason'])
+    with bundle_admission(limits, budget) as admission:
+        meta, arrays = _read_bundle(path, limits, admission, 'skin', descriptor['data']['sha256'], descriptor)
+        require(meta == dict(schema_version=1, mesh=descriptor['mesh'], joints=descriptor['joints']),
+                'RIG_SKIN', 'Skin metadata differs from the rig.')
+        require(set(arrays) == {'indices', 'weights', 'inverse_bind', 'locked'}, 'RIG_SKIN', 'Skin arrays are incomplete.')
+        require(arrays['locked'].tolist() == descriptor['locked_vertices'], 'RIG_SKIN',
+                'Manual weight lock inventory differs.')
+        return SkinWeights(meta['mesh'], meta['joints'], arrays['indices'], arrays['weights'], arrays['inverse_bind'],
+                           arrays['locked'], descriptor['method'], descriptor['fallback_reason'])
 
 
 def rig_signature(manifest: dict) -> str:

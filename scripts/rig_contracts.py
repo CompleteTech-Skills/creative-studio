@@ -18,8 +18,10 @@ DEFAULT_LIMITS = dict(source_bytes=256*1024**2, dependency_bytes=1024**3, vertic
 def merge_limits(limits: dict | None = None) -> dict:
     """Return DEFAULT_LIMITS with validated partial overrides, leaving the input unchanged."""
     result = dict(DEFAULT_LIMITS)
-    require(limits is None or isinstance(limits, dict), 'RIG_LIMIT', 'Limits must be an object.')
-    for key, value in (limits or {}).items():
+    if limits is None:
+        return result
+    require(isinstance(limits, dict), 'RIG_LIMIT', 'Limits must be an object.')
+    for key, value in limits.items():
         if key not in result:
             try:
                 label = str(key)

@@ -732,6 +732,23 @@ class PartialLimitTests(unittest.TestCase):
                 with self.subTest(reader=name, limits=limits):
                     reader(limits)
 
+    def test_false_valued_dictionaries_still_enforce_and_validate_overrides(self):
+        class FalseDict(dict):
+            def __bool__(self):
+                return False
+
+        for name, key, code in (
+                ('validate_skeleton', 'bones', 'RIG_LIMIT_BONES'),
+                ('validate_geometry', 'vertices', 'RIG_LIMIT_VERTICES'),
+                ('load_geometry', 'vertices', 'RIG_LIMIT_VERTICES'),
+                ('load_weights', 'vertices', 'RIG_LIMIT_INFLUENCES')):
+            reader = self.readers[name]
+            with self.subTest(reader=name, key=key):
+                self.assert_code(code, reader, FalseDict({key: 1}))
+            with self.subTest(reader=name, key='invented_limit'):
+                report = self.assert_code('RIG_LIMIT', reader, FalseDict(invented_limit=1))
+                self.assertEqual(report['asset'], 'invented_limit')
+
     def test_whole_number_floats_are_accepted(self):
         for name, reader in self.readers.items():
             with self.subTest(reader=name):
@@ -821,6 +838,52 @@ class PartialLimitTests(unittest.TestCase):
                 self.assertEqual(caught.exception.report['code'], code)
                 self.assertIs(budget.limits, original)
                 scan.assert_not_called()
+
+    def test_shared_budget_can_load_another_bundle_after_aggregate_rejection(self):
+        manifest = self.rig.manifest
+        first, second = manifest['skins'][:2]
+        geometry = manifest['geometry']
+        first_size, second_size, geometry_size = (
+            (self.root / descriptor['data']['path']).stat().st_size
+            for descriptor in (first, second, geometry))
+        original = dict(DEFAULT_LIMITS, dependency_bytes=first_size + geometry_size)
+        budget = LoadBudget(original)
+        load_weights(self.root, first, budget=budget)
+
+        per_call_cap = original['dependency_bytes'] - 1
+        with self.assertRaises(RigError) as caught:
+            load_geometry(self.root, geometry, {'dependency_bytes': per_call_cap}, budget=budget)
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_BINARY')
+        self.assertEqual(caught.exception.report['observed'], first_size + geometry_size)
+        self.assertIs(budget.limits, original)
+
+        self.assertEqual(load_weights(self.root, second, budget=budget).mesh, second['mesh'])
+        self.assertEqual(budget.input_bytes, first_size + second_size)
+        self.assertEqual(len(budget.files), 2)
+
+    def test_late_bundle_rejections_preserve_shared_usage_and_inventory(self):
+        manifest = self.rig.manifest
+        first = manifest['skins'][0]
+        geometry = manifest['geometry']
+        original = dict(DEFAULT_LIMITS)
+        budget = LoadBudget(original)
+        load_weights(self.root, first, budget=budget)
+        usage = budget.report()
+        files = dict(budget.files)
+        geometry_size = (self.root / geometry['data']['path']).stat().st_size
+        for loader, descriptor, limits, code in (
+                (load_geometry, geometry, {'archive_files': 1}, 'RIG_LIMIT_BINARY'),
+                (load_geometry, geometry, {'memory_bytes': budget.memory + geometry_size}, 'RIG_LIMIT_MEMORY'),
+                (load_geometry, geometry, {'vertices': 1}, 'RIG_LIMIT_VERTICES'),
+                (load_geometry, dict(geometry, vertices=1), None, 'RIG_GEOMETRY'),
+                (load_weights, dict(first, mesh='wrong-mesh'), None, 'RIG_SKIN')):
+            with self.subTest(loader=loader.__name__, limits=limits, code=code):
+                with self.assertRaises(RigError) as caught:
+                    loader(self.root, descriptor, limits, budget=budget)
+                self.assertEqual(caught.exception.report['code'], code)
+                self.assertEqual(budget.report(), usage)
+                self.assertEqual(budget.files, files)
+                self.assertIs(budget.limits, original)
 
     def test_invalid_values_are_structured_errors(self):
         for name, reader in self.readers.items():

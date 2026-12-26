@@ -5,12 +5,16 @@ No source document is rewritten to apply runtime policy.
 """
 from __future__ import annotations
 
+from collections import ChainMap
+from contextlib import contextmanager
+from copy import copy
 import io
 import hashlib
 import math
 from pathlib import Path
 import struct
 import binascii
+from threading import Lock
 import zipfile
 
 import numpy as np
@@ -48,6 +52,7 @@ class LoadBudget:
     """Conservative aggregate estimate; charge before materializing each input."""
     def __init__(self, limits: dict):
         self.limits = limits
+        self._bundle_lock = Lock()
         self.memory = 0
         self.files = {}
         self.input_bytes = 0
@@ -121,6 +126,38 @@ class LoadBudget:
                     texture_rgba_bytes=self.texture_rgba_bytes, json_bytes=self.json_bytes,
                     scope='loading only; not process RSS, evaluation or rendering')
 
+
+@contextmanager
+def bundle_admission(limits: dict, budget: LoadBudget | None = None):
+    """Charge a shared budget only when the bundle has been loaded successfully."""
+    if budget is None:
+        yield LoadBudget(limits)
+        return
+
+    # Serialize bundle loads that share this budget so each sees prior charges.
+    with budget._bundle_lock:
+        effective = dict(budget.limits)
+        for key in ('dependency_bytes', 'memory_bytes', 'archive_files'):
+            effective[key] = min(effective[key], limits[key])
+        require(budget.memory <= effective['memory_bytes'], 'RIG_LIMIT_MEMORY',
+                'Aggregate native load estimate exceeds the caller/manifest budget.',
+                expected=effective['memory_bytes'], observed=budget.memory)
+        require(budget.input_bytes <= effective['dependency_bytes'], 'RIG_LIMIT_BINARY',
+                'Aggregate native input files exceed the dependency byte budget.',
+                expected=effective['dependency_bytes'], observed=budget.input_bytes)
+
+        provisional = copy(budget)
+        provisional.limits = effective
+        # Look up already admitted paths without copying the growing inventory.
+        new_files = {}
+        provisional.files = ChainMap(new_files, budget.files)
+        yield provisional
+        budget.files.update(new_files)
+        budget.input_bytes = provisional.input_bytes
+        budget.memory = provisional.memory
+        budget.json_bytes = provisional.json_bytes
+        budget.array_bytes = provisional.array_bytes
+        budget.texture_rgba_bytes = provisional.texture_rgba_bytes
 
 
 def _zip_directory(payload: bytes, budget: LoadBudget):
