@@ -86,9 +86,10 @@ code tells the two sides apart:
   unreadable, unsafe or changed while it was read. `asset` is its file name.
 - `DIRECTOR_BUDGET_STORAGE`: a ledger file, its retained evidence or the native
   owner association is missing, unreadable or unsafe, or could not be saved.
-  `asset` is the ledger-relative name, such as `evidence/<sha256>`, when one
-  file is at fault. Existing ledgers are never replaced: `create` reports
-  `File exists` with this code.
+  For a read failure tied to one file, `asset` is the revision or owner
+  association basename, or the ledger-relative evidence path such as
+  `evidence/<sha256>`. If the ledger already exists, `create` reports the
+  system's reason with this code and preserves the existing ledger.
 
 The message keeps the system's own reason, such as a full disk, and never holds
 a local path or the server of a network share. A failed cleanup of a staging

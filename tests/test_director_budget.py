@@ -381,6 +381,17 @@ class PathFreeFailureTests(unittest.TestCase):
         """The error a host raises, with the full path in its text."""
         return OSError(number, os.strerror(number), str(path or self.private / 'usage.json'))
 
+    def missing_reason(self, path):
+        with self.assertRaises(FileNotFoundError) as caught:
+            path.lstat()
+        return self.native_reason(caught.exception)
+
+    @staticmethod
+    def native_reason(error):
+        if hasattr(error, 'winerror'):
+            return ctypes.FormatError(error.winerror).strip()
+        return os.strerror(error.errno)
+
     def assert_path_free(self, code, operation, *, asset=None, reason=None):
         try:
             operation()
@@ -404,8 +415,9 @@ class PathFreeFailureTests(unittest.TestCase):
     def test_unreadable_source_evidence_names_only_the_file(self):
         def retain(path):
             return lambda: self.ledger.retain_evidence(path)
-        self.assert_path_free('SOURCE', retain(self.private / 'absent.json'), asset='absent.json', reason=errno.ENOENT)
-        self.assert_path_free('SOURCE', retain(self.private / 'absent' / 'usage.json'), asset='usage.json', reason=errno.ENOENT)
+        for path in (self.private / 'absent.json', self.private / 'absent' / 'usage.json'):
+            with self.subTest(asset=path.name):
+                self.assert_path_free('SOURCE', retain(path), asset=path.name, reason=self.missing_reason(path))
         (self.private / 'folder').mkdir()
         self.assert_path_free('SOURCE', retain(self.private / 'folder'), asset='folder')
         (self.private / 'empty.json').touch()
@@ -536,12 +548,50 @@ class PathFreeFailureTests(unittest.TestCase):
         kept = self.evidence.read_bytes()
         self.evidence.unlink()
         for operation in (self.ledger.snapshot, lambda: self.ledger.reserve(**self.reserve)):
-            self.assert_path_free('STORAGE', operation, asset=self.proof['path'], reason=errno.ENOENT)
+            self.assert_path_free('STORAGE', operation, asset=self.proof['path'], reason=self.missing_reason(self.evidence))
         self.evidence.mkdir()
         self.assert_path_free('STORAGE', self.ledger.snapshot, asset=self.proof['path'])
         self.evidence.rmdir()
         self.evidence.write_bytes(kept)
         self.assertEqual(self.ledger.snapshot()['state']['revision'], 1)
+
+    def test_snapshot_rejects_a_directory_at_a_revision_path(self):
+        entry = next(self.root.glob('*.json'))
+        entry.unlink()
+        entry.mkdir()
+        self.assert_path_free('STORAGE', self.ledger.snapshot, asset=entry.name, reason='regular file')
+
+    def test_snapshot_names_a_revision_removed_after_listing(self):
+        entry = next(self.root.glob('*.json'))
+        entries = list(self.root.iterdir())
+        absent = self.private / entry.name
+        reason = self.missing_reason(absent)
+
+        def remove_before_scan(path):
+            self.assertEqual(path, self.root)
+            entry.unlink()
+            return iter(entries)
+
+        with patch.object(Path, 'iterdir', remove_before_scan):
+            self.assert_path_free('STORAGE', self.ledger.snapshot, asset=entry.name, reason=reason)
+
+    def test_budget_file_metadata_failures_keep_the_asset(self):
+        entry = next(self.root.glob('*.json'))
+        owner = self.private / director_budget.NATIVE_OWNER_FILE
+        stat_path = Path.stat
+        for path, asset, operation in (
+                (entry, entry.name, self.ledger.snapshot),
+                (self.evidence, self.proof['path'], lambda: self.ledger.retain_evidence(self.source)),
+                (owner, owner.name, lambda: director_budget._read_native_owner(owner)),
+                (owner, owner.name,
+                 lambda: director_budget._native_owner_binding(self.private, self.root, 'genesis', create=True))):
+            def denied(target, *args, **kwargs):
+                if target == path:
+                    raise self.host(errno.EACCES, path)
+                return stat_path(target, *args, **kwargs)
+
+            with self.subTest(asset=asset, operation=operation), patch.object(Path, 'stat', denied):
+                self.assert_path_free('STORAGE', operation, asset=asset, reason=errno.EACCES)
 
     def test_an_unreadable_owner_association_is_typed(self):
         name = director_budget.NATIVE_OWNER_FILE
@@ -549,10 +599,9 @@ class PathFreeFailureTests(unittest.TestCase):
             director_budget.reject_legacy_budget_rollback(self.private, {'run_id': 'run'})
         (self.private / name).mkdir()
         self.assert_path_free('STORAGE', reject, asset=name)
-        self.assert_path_free('STORAGE', lambda: director_budget._read_native_owner(self.private / 'absent' / name),
-                              asset=name, reason=errno.ENOENT)
-        with patch.object(Path, 'is_symlink', side_effect=self.host(errno.EACCES)):
-            self.assert_path_free('STORAGE', reject, reason=errno.EACCES)
+        missing = self.private / 'absent' / name
+        self.assert_path_free('STORAGE', lambda: director_budget._read_native_owner(missing),
+                              asset=name, reason=self.missing_reason(missing))
 
     def test_a_full_disk_keeps_its_reason_even_when_cleanup_fails(self):
         other = self.private / 'other.json'
@@ -574,5 +623,9 @@ class PathFreeFailureTests(unittest.TestCase):
 
     def test_an_existing_ledger_is_never_replaced(self):
         before = self.ledger.snapshot()
-        self.assert_path_free('STORAGE', lambda: BudgetLedger.create(self.root, quantities()), reason=errno.EEXIST)
+        with tempfile.TemporaryDirectory(dir=self.private) as staging:
+            with self.assertRaises(FileExistsError) as caught:
+                director_budget._rename_no_replace(Path(staging), self.root)
+        self.assert_path_free('STORAGE', lambda: BudgetLedger.create(self.root, quantities()),
+                              reason=self.native_reason(caught.exception))
         self.assertEqual(self.ledger.snapshot(), before)

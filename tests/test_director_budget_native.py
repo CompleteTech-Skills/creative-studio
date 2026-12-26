@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import director_budget
 import hatch
 import production_workflow as workflow
 from director_budget import BudgetLedger, NativeBudget, bind_native_budget, METRICS, NATIVE_OWNER_FILE, _native_owner_binding
@@ -655,6 +656,27 @@ class NativeBudgetTests(unittest.TestCase):
         error = json.loads(shown.getvalue())['error']
         self.assertIn(NATIVE_OWNER_FILE, error)
         self.assertNotIn(str(self.owner), error)
+
+    def test_status_validates_restored_owner_without_writing(self):
+        owner_file = self.owner / NATIVE_OWNER_FILE
+        saved = owner_file.read_bytes()
+        owner_file.unlink()
+        read_owner = director_budget._read_native_owner
+
+        def restore_before_read(path):
+            self.assertEqual(path, owner_file)
+            if not path.exists():
+                path.write_bytes(saved)
+            return read_owner(path)
+
+        with hatch.ownership(self.root), \
+                patch.object(director_budget, '_read_native_owner', side_effect=restore_before_read), \
+                patch.object(hatch, 'atomic', wraps=hatch.atomic) as write:
+            status = hatch.status(self.root, hatch.manifest(self.root))
+        self.assertIn('budget', status)
+        if any(call.args[0] == owner_file for call in write.call_args_list):
+            raise AssertionError('Status wrote the owner association')
+        self.assertEqual(owner_file.read_bytes(), saved)
 
     def test_owner_write_keeps_full_disk_error_when_cleanup_fails(self):
         (self.owner / NATIVE_OWNER_FILE).unlink()

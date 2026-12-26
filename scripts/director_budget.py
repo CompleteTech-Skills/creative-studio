@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 
 from atomic_publish import _rename_no_replace
@@ -82,12 +83,8 @@ def _host_errors(message):
     return decorate
 
 
-def _read(path, name, code='STORAGE', label='budget file'):
-    """Read bounded bytes; a failure gives its reason and only ``name``."""
-    try:
-        return _read_source_bytes(path, MAX_BYTES)
-    except (OSError, TypeError, ValueError) as exc:  # RigError is a ValueError.
-        reason = _host_reason(exc)
+def _raise_read_error(name, reason, code='STORAGE', label='budget file'):
+    """Raise a file diagnostic without inheriting a caller's active exception."""
     try:
         raise RigError('DIRECTOR_BUDGET_' + code, f'Cannot read {label}{" " + repr(name) if name else ""}: {reason}',
                        stage='budget', asset=name)
@@ -96,14 +93,24 @@ def _read(path, name, code='STORAGE', label='budget file'):
         raise
 
 
-def _reject_file_link(path, name):
-    if path.is_symlink():
-        try:
-            raise RigError('DIRECTOR_BUDGET_STORAGE', f'Cannot read budget file {name!r}: file cannot be a link.',
-                           stage='budget', asset=name)
-        except RigError as error:
-            error.__context__ = None
-            raise
+def _read(path, name, code='STORAGE', label='budget file'):
+    """Read bounded bytes; a failure gives its reason and only ``name``."""
+    try:
+        return _read_source_bytes(path, MAX_BYTES)
+    except (OSError, TypeError, ValueError) as exc:  # RigError is a ValueError.
+        reason = _host_reason(exc)
+    _raise_read_error(name, reason, code, label)
+
+
+def _file_stat(path, name, *, missing_ok=False):
+    """Inspect one named budget file without following a link."""
+    try:
+        return path.lstat()
+    except OSError as exc:
+        if missing_ok and isinstance(exc, FileNotFoundError):
+            return None
+        reason = _host_reason(exc)
+    _raise_read_error(name, reason)
 
 
 def _source_name(source):
@@ -268,7 +275,8 @@ class BudgetLedger:
         root = self.root / 'evidence'
         _need(root.is_dir() and not root.is_symlink(), 'PATH', 'Unsafe evidence storage.')
         destination = root / digest
-        if not destination.exists():
+        proof = {'path': 'evidence/' + digest, 'sha256': digest}
+        if _file_stat(destination, proof['path'], missing_ok=True) is None:
             fd, name = tempfile.mkstemp(prefix='.staged-', dir=root)
             temporary = Path(name)
             try:
@@ -277,7 +285,6 @@ class BudgetLedger:
                 try: _rename_no_replace(temporary, destination)
                 except FileExistsError: pass
             finally: _discard(temporary)
-        proof = {'path': 'evidence/' + digest, 'sha256': digest}
         _verify_evidence(self.root, [proof])
         return proof
 
@@ -318,9 +325,13 @@ class BudgetLedger:
                 continue
             match = re.fullmatch(r'([0-9]{8})-([0-9a-f]{64})\.json', path.name)
             _need(match is not None, 'CORRUPT', 'Unexpected ledger entry.')
-            _reject_file_link(path, path.name)
-            _need(path.is_file(), 'CORRUPT', 'Unexpected ledger entry.')
-            _need(path.stat().st_size <= MAX_BYTES, 'LIMIT', 'Ledger snapshot exceeds byte bound.')
+            info = _file_stat(path, path.name)
+            if (stat.S_ISLNK(info.st_mode) or
+                    getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                _raise_read_error(path.name, 'File cannot be a link or reparse point.')
+            if not stat.S_ISREG(info.st_mode):
+                _raise_read_error(path.name, 'Expected a regular file.')
+            _need(info.st_size <= MAX_BYTES, 'LIMIT', 'Ledger snapshot exceeds byte bound.')
             state = _validate_state(decode_json(_read(path, path.name)))
             digest = object_hash(state)
             _need(digest == match[2] and state['revision'] == int(match[1]), 'CORRUPT', 'Ledger snapshot hash/sequence changed.')
@@ -525,10 +536,8 @@ def _native_enrollment(root, data, *, recovery=False):
     return dict(run_id=data['run_id'], run_location_sha256=object_hash(str(Path(root).resolve())),
                 request_sha256=request_hash)
 
-@_host_errors('Cannot use the native owner association')
 def _read_native_owner(path):
     """Read a bounded owner association and its monotonic enrollment identities."""
-    _reject_file_link(path, NATIVE_OWNER_FILE)
     value = decode_json(_read(path, NATIVE_OWNER_FILE))
     fields = {'schema_version', 'kind', 'owner_location_sha256', 'ledger_path', 'genesis', 'enrollments'}
     _need(isinstance(value, dict) and set(value) == fields and
@@ -558,17 +567,14 @@ def _native_owner_binding(owner, ledger_root, genesis, *, create=False, enrollme
     import hatch
     expected = _native_owner_identity(owner, ledger_root, genesis)
     path = owner / NATIVE_OWNER_FILE
-    _reject_file_link(path, NATIVE_OWNER_FILE)
-    exists = path.exists()
-    if exists or not create:
+    if create and _file_stat(path, NATIVE_OWNER_FILE, missing_ok=True) is None:
+        _need(enrollment is not None, 'BINDING', 'Native owner ledger association is missing.')
+        enrollments = []
+    else:
         stored = _read_native_owner(path)
         _need({key: stored[key] for key in expected} == expected,
               'BINDING', 'Native owner already belongs to a different ledger or location.')
         enrollments = stored['enrollments']
-    else:
-        _need(create and enrollment is not None, 'BINDING', 'Native owner ledger association is missing.')
-        enrollments = []
-    changed = not exists
     if enrollment is not None:
         matches = [entry for entry in enrollments if entry['run_id'] == enrollment['run_id']
                    or entry['run_location_sha256'] == enrollment['run_location_sha256']]
@@ -578,9 +584,7 @@ def _native_owner_binding(owner, ledger_root, genesis, *, create=False, enrollme
             _need(create, 'BINDING', 'Native accounting enrollment is missing from its owner.')
             _need(len(enrollments) < MAX_RESERVATIONS, 'BINDING', 'Native enrollment inventory is full.')
             enrollments = enrollments + [deepcopy(enrollment)]
-            changed = True
-    if changed:
-        hatch.atomic(path, dict(expected, enrollments=enrollments))
+            hatch.atomic(path, dict(expected, enrollments=enrollments))
     return expected
 
 
