@@ -70,6 +70,9 @@ OPTIONAL_NATIVE_KRITA = (
 WINDOWS_NO_FIFO = (
     'test_style_catalog.CatalogIntegrityTests.'
     'test_loader_rejects_named_pipes_without_blocking')
+WINDOWS_JOB_DESCENDANT_CLEANUP = (
+    'test_director_worker_tree.DirectorWorkerTreeTests.'
+    'test_success_stops_live_descendant_and_preserves_unrelated_process')
 
 
 def default_workers():
@@ -276,6 +279,8 @@ def run_tests(destination, *, scope='2d', workers=None, directory=TESTS,
     allowed = {OPTIONAL_NATIVE_KRITA}
     if os.name == 'nt' and not hasattr(os, 'mkfifo'):
         allowed.add(WINDOWS_NO_FIFO)
+    if os.name != 'nt':
+        allowed.add(WINDOWS_JOB_DESCENDANT_CLEANUP)
     unexpected = [item for item in skipped if item['test'] not in allowed]
     return {'ok': summary['ok'] and not unexpected, 'scope': scope,
             'run': summary['run'], 'failures': len(summary['failures']),
