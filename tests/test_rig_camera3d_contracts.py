@@ -454,6 +454,7 @@ class MissingJsonschemaContextTests(unittest.TestCase):
                         module=types.ModuleType(name);sys.modules[name]=module
                         with without_jsonschema():
                             with self.assertRaises(ImportError):import jsonschema
+                        self.assertIs(sys.modules.get(name),module)
                         raise RuntimeError('exit')
                 self.assertIs(sys.modules.get(name),module)
                 self.assertIs(sys.modules.get('jsonschema',missing),initial)
