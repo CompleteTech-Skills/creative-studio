@@ -674,7 +674,7 @@ def _inspection_receipt(root, root_identity, geometry, skeleton, weights, hierar
     # Variant references serve as evidence pointers.
     if variants:
         _references(source, variants)
-        _read_closure(root, root_identity, variants, caps)
+        _read_closure(root, root_identity, variants, caps, saved_rig=saved)
     result = dict(schema_version='1.0.0', kind='continuity-asset-inspection',
         source=deepcopy(source), dependencies=refs, coordinates=coordinates, owners=owners,
         software=dict(python=platform.python_version(),numpy=importlib.metadata.version('numpy'),
@@ -712,7 +712,7 @@ def _inspection_receipt(root, root_identity, geometry, skeleton, weights, hierar
         result['limitations'].append(
             'Saved animation channels are inventoried. Target validity and playback are unverified.')
     receipt = dict(inspection=result, sha256=digest(result))
-    _read_closure(root, root_identity, variants, caps)
+    _read_closure(root, root_identity, variants, caps, saved_rig=saved)
     return receipt
 
 
@@ -754,9 +754,9 @@ def _finish_comparison(root, root_identity, result, receipts):
         inspection = receipt['inspection']
         admission = inspection['native_load_admission']
         caps = admission.get('closure_limits', admission['limits'])
-        _read_closure(root, root_identity, inspection['dependencies'], caps,
-                      saved_rig=inspection['source']['kind'] == 'hatch-3d-rig')
-        _read_closure(root, root_identity, inspection['variant_references'], caps)
+        saved_rig = inspection['source']['kind'] == 'hatch-3d-rig'
+        _read_closure(root, root_identity, inspection['dependencies'], caps, saved_rig=saved_rig)
+        _read_closure(root, root_identity, inspection['variant_references'], caps, saved_rig=saved_rig)
     return result
 
 

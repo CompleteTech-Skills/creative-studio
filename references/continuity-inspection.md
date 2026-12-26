@@ -53,6 +53,8 @@ The inspector bounds the total size of the saved-rig pins by its dependency
 byte and memory budgets during capture, before returning an inspection, and
 before returning a comparison. The native loader combines the request and
 manifest limits and applies `source_bytes` to the original model.
+Saved-rig variant references are checked as a separate group under the
+inspector's dependency byte and memory budgets, including on rechecks.
 The native preflight checks the consumed inventory and reserves capacity for
 geometry analysis and receipt projection before the loader materializes arrays.
 The receipt reports the combined estimate in `native_analysis_admission`. The

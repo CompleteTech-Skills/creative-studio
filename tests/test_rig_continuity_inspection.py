@@ -232,9 +232,14 @@ class ContinuityInspectionTests(unittest.TestCase):
         original = rig.root / rig.manifest['source']['path']
         original_limit = original.stat().st_size
         self.assertGreater((rig.root / 'rig.json').stat().st_size, original_limit)
+        alternative = fixture(self.root, name='alternative')
+        variant = self.native_request(alternative.root)['source']
+        self.assertGreater((self.root / variant['path']).stat().st_size, original_limit)
 
         def assert_admitted(request):
+            request = dict(request, variants=[variant])
             direct = inspect_asset(self.root, **request)
+            self.assertEqual(direct['inspection']['variant_references'], [variant])
             comparison = compare_assets(self.root, request, request)
             self.assertEqual(comparison['left'], direct)
             self.assertEqual(comparison['right'], direct)
