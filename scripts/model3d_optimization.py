@@ -17,7 +17,7 @@ import numpy as np
 from atomic_publish import _rename_no_replace
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
-from rig_models import Geometry, validate_geometry, save_geometry
+from rig_models import Geometry, validate_geometry, save_geometry, load_geometry
 from model3d_topology import topology_report, clean_mesh, orient_mesh, _limits
 from model3d_optimization_remesh import vertex_cluster_remesh
 
@@ -217,6 +217,11 @@ def export_lods(result,destination,*,format='glb',source_snapshot=None):
             original=source_snapshot if i==0 else None
             export_mesh(original.model.geometry if original else g,stage/f'lod{i}',format=format,source_snapshot=original,limits=limits)
         descriptor=save_geometry(stage,result.levels[0],limits=limits)
+        # save_geometry only validates the in-memory geometry. Reload the staged bundle with the
+        # recorded limits, as a later reader would, so archive_bytes/archive_files are enforced too.
+        stored=load_geometry(stage,descriptor,limits)
+        require([mesh_hash(m) for m in stored.meshes]==[mesh_hash(m) for m in result.levels[0].meshes]
+                and stored.materials==result.levels[0].materials,'MODEL3D_LOD_CHANGED','Staged native source differs from measured source.')
         (stage/'source.json').write_text(json.dumps(descriptor,sort_keys=True,indent=2)+'\n')
         (stage/'lods.json').write_bytes(result.receipt)
         _rename_no_replace(stage,destination)

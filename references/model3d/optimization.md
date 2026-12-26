@@ -59,8 +59,11 @@ canonical geometry; unsupported numerical ranges fail with a structured code.
 
 `export_lods` checks the report against the immutable receipt captured at
 generation and verifies retained mesh and material hashes. It applies the
-recorded native limits to every GLB/glTF/OBJ export and to native source
-storage, then publishes the assets and receipt in a new directory exclusively.
+recorded native limits to every GLB/glTF/OBJ export. The staged native source
+is reloaded with the same limits (including `archive_bytes` and `archive_files`)
+and its mesh hashes are compared before anything is published, so a source
+bundle that the receipt's own limits cannot load is rejected. It then publishes
+the assets and receipt in a new directory exclusively.
 CLI imports retain immutable copies of the original files with LOD0.
 Existing destinations are preserved.
 `invalidated_derivatives` checks each dependency against the current mesh hash.

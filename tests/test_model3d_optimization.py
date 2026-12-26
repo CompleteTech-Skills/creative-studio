@@ -161,6 +161,24 @@ class OptimizationTests(unittest.TestCase):
             source.meshes[0].triangles[0]=source.meshes[0].triangles[0,::-1]
             self.assertEqual(invalidated_derivatives(self.geometry,source,deps),['preview'])
 
+    def test_export_rejects_native_source_that_recorded_archive_limits_cannot_load(self):
+        for limit,value in (('archive_bytes',1),('archive_files',2)):
+            with self.subTest(limit=limit),tempfile.TemporaryDirectory() as temp:
+                result=self.generate(limits={limit:value})
+                self.assertEqual(result.report['policy']['native_limits'][limit],value)
+                with self.assertRaises(RigError) as error:
+                    export_lods(result,Path(temp)/'lods')
+                self.assertIn(error.exception.report['code'],('RIG_LIMIT_BINARY','RIG_BINARY'))
+                self.assertEqual(list(Path(temp).iterdir()),[])
+    def test_export_publishes_source_that_loads_under_recorded_archive_limits(self):
+        from rig_models import load_geometry
+        limits={'archive_bytes':1024**2,'archive_files':20}
+        result=self.generate(limits=limits)
+        with tempfile.TemporaryDirectory() as temp:
+            root=export_lods(result,Path(temp)/'lods')
+            source=load_geometry(root,json.loads((root/'source.json').read_text()),result.report['policy']['native_limits'])
+            self.assertEqual([mesh_hash(m) for m in source.meshes],[mesh_hash(m) for m in result.levels[0].meshes])
+
     def test_export_rejects_edited_policy_and_measurements(self):
         result=self.generate(budgets={'triangles':500})
         comparison=result.report['levels'][0]['parts'][0]['comparison']
