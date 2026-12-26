@@ -231,6 +231,29 @@ class GeometryTests(unittest.TestCase):
                                             for a,b in zip(face, face[1:]+face[:1]))
                             self.assertTrue(all(n == edges[b,a] == 1 for (a,b),n in edges.items()))
 
+    def test_hole_free_caps_preserve_exact_orientation(self):
+        step = 2.0**-44
+        points = [[-43*step,-132*step],[0,9000],[3000,9000],[1000,3000]]
+        ring = [tuple(map(Fraction, p)) for p in points]
+        expected = sum(z*u - x*v for (x,z),(u,v) in zip(ring, ring[1:]+ring[:1]))
+        # Cancellation reverses the rounded turn at the reflex corner.
+        # Rotate to try clipping the triangle containing that corner first, too.
+        for start in (0, 2):
+            for kind in ('polygon', 'extrude'):
+                with self.subTest(kind=kind, start=start):
+                    mesh = primitive(kind, points=points[start:]+points[:start])
+                    vertices = [tuple(map(Fraction, p)) for p in mesh.vertices]
+                    caps = [(0,1)] if kind == 'polygon' else [(0,-1), (1,1)]
+                    for height, sign in caps:
+                        areas = []
+                        for face in mesh.triangles:
+                            (ax,ay,az), (bx,by,bz), (cx,cy,cz) = (vertices[i] for i in face)
+                            if ay == by == cy == height:
+                                areas.append(sign*((bz-az)*(cx-ax) - (bx-ax)*(cz-az)))
+                        self.assertEqual(len(areas), 2)
+                        self.assertTrue(all(area > 0 for area in areas))
+                        self.assertEqual(sum(areas), expected)
+
     def test_profile_area_floors_use_exact_values_near_cutoff(self):
         from scene3d_geometry import _signed_area2
 
@@ -253,7 +276,7 @@ class GeometryTests(unittest.TestCase):
                             primitive(kind, points=points)
 
     def test_cap_triangle_floor_uses_exact_area_when_clipping_holes(self):
-        from scene3d_geometry import _oriented_area2, _usable_cap_triangle
+        from scene3d_geometry import _usable_cap_triangle
 
         step = 2.0**-35
         grid, span = 1180591620, 2076
@@ -261,7 +284,7 @@ class GeometryTests(unittest.TestCase):
         b = [grid*step, grid*step]
         c = [(grid+span)*step, (grid+span+1)*step]
         # Rounded area is above 1e-12, but exact area is grid*step**2.
-        self.assertFalse(_usable_cap_triangle(a,b,c,_oriented_area2,1e-12))
+        self.assertFalse(_usable_cap_triangle(a,b,c,1e-12))
 
     def test_polygon_profile_limits_fail_at_corner_cap_and_wall_validation(self):
         points = [[0,0],[1,0],[1,1],[0,1]]

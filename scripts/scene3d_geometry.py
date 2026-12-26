@@ -372,7 +372,6 @@ def _triangulate_profile(points, holes):
             indices.reverse()
         boundaries.append(indices)
     boundary = _bridge_holes(vertices, boundaries)
-    area2 = _oriented_area2 if holes else _turn
     min_ear_area2 = 1e-12 if holes else _POLYGON_EPS
     edge_tolerance = 0 if holes else _POLYGON_EPS
     # Preserve the first triangulation whenever it meets the mesh area floor.
@@ -386,36 +385,36 @@ def _triangulate_profile(points, holes):
     else:
         tolerances = (edge_tolerance,)
     for diagonal_tolerance in tolerances:
-        faces, remaining = _clip_ears(vertices, boundary, area2, min_ear_area2,
+        faces, remaining = _clip_ears(vertices, boundary, min_ear_area2,
                                       edge_tolerance, diagonal_tolerance)
         if len(remaining) == 3:
             a, b, c = (vertices[i] for i in remaining)
-            if _usable_cap_triangle(a,b,c,area2,1e-12):
+            if _usable_cap_triangle(a,b,c,1e-12):
                 faces.append(remaining)
                 return vertices, faces, boundaries
     require(len(remaining) == 3, 'Polygon cannot be triangulated without degeneracy.')
     require(False, 'Polygon cap has a degenerate final triangle.')
 
 
-def _usable_cap_triangle(a, b, c, area2, minimum):
+def _usable_cap_triangle(a, b, c, minimum):
     # The emitted XZ normal uses ordinary float arithmetic, even when exact
     # orientation distinguishes a turn lost to cancellation in that normal.
     return (_turn(a,b,c) > minimum
-            and (area2 is _turn or area2(a,b,c,minimum=minimum) > minimum))
+            and _oriented_area2(a,b,c,minimum=minimum) > minimum)
 
 
-def _clip_ears(vertices, boundary, area2, min_ear_area2, edge_tolerance, diagonal_tolerance):
+def _clip_ears(vertices, boundary, min_ear_area2, edge_tolerance, diagonal_tolerance):
     indices = boundary.copy()
     faces = []
     while len(indices) > 3:
         for k,b in enumerate(indices):
             a, c = indices[k-1], indices[(k+1)%len(indices)]
             pa, pb, pc = vertices[a], vertices[b], vertices[c]
-            if not _usable_cap_triangle(pa,pb,pc,area2,min_ear_area2):
+            if not _usable_cap_triangle(pa,pb,pc,min_ear_area2):
                 continue
-            if any(area2(pa,pb,vertices[q]) >= -edge_tolerance
-                   and area2(pb,pc,vertices[q]) >= -edge_tolerance
-                   and area2(pc,pa,vertices[q]) >= -diagonal_tolerance
+            if any(_oriented_area2(pa,pb,vertices[q],minimum=edge_tolerance) >= -edge_tolerance
+                   and _oriented_area2(pb,pc,vertices[q],minimum=edge_tolerance) >= -edge_tolerance
+                   and _oriented_area2(pc,pa,vertices[q],minimum=diagonal_tolerance) >= -diagonal_tolerance
                    for q in indices if q not in (a,b,c)):
                 continue
             faces.append([a,b,c])
