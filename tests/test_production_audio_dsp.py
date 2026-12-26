@@ -1,0 +1,395 @@
+"""Loudness measurement and opt-in mastering of generated PCM; nobody listens to these files."""
+from array import array
+import contextlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import wave
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import production_audio_dsp as dsp
+from production_fixture import refresh_project_hashes
+from production_render import canonical, file_hash, mix_audio, render_scene, render_shot, validate_render
+from rig_errors import RigError
+from test_production_render import fixture_project
+
+FPS = {'numerator': 12, 'denominator': 1}
+RATE = 8000
+
+
+def write_wav(path, values, rate=RATE, channels=1):
+    with wave.open(str(path), 'wb') as target:
+        target.setnchannels(channels)
+        target.setsampwidth(2)
+        target.setframerate(rate)
+        target.writeframes(array('h', values).tobytes())
+    return Path(path)
+
+
+def read_wav(path):
+    with wave.open(str(path), 'rb') as source:
+        return source.getparams(), array('h', source.readframes(source.getnframes()))
+
+
+def tone(frequency, amplitude, seconds, rate=RATE, phase=0.0):
+    return [round(amplitude * math.sin(2 * math.pi * frequency * index / rate + phase))
+            for index in range(int(seconds * rate))]
+
+
+def triangle(frequency, amplitude, count):
+    """Integer arithmetic only, so these bytes are the same on every platform."""
+    phases = ((index * frequency) % RATE for index in range(count))
+    return [amplitude * (4 * min(phase, RATE - phase) - RATE) // RATE for phase in phases]
+
+
+def hits(seconds, starts, amplitude, decay):
+    """Decaying two-tone bursts: high peaks, low average level."""
+    result = [0] * int(seconds * RATE)
+    for start in starts:
+        first = int(start * RATE)
+        for index in range(min(RATE // 2, len(result) - first)):
+            value = math.sin(index * 1.3) + .7 * math.sin(index * .31)
+            result[first + index] = round(amplitude * math.exp(-index / decay) * value / 1.7)
+    return result
+
+
+class AudioDspTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='hatch-audio-')
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+
+    def levels(self, values, rate=RATE, channels=1):
+        return dsp.measure_wav(write_wav(self.home / 'levels.wav', values, rate, channels))['levels']
+
+    def tracks(self):
+        result = []
+        for index, (frequency, gain) in enumerate(((200, 1), (310, .75), (470, 1.5))):
+            path = write_wav(self.home / f'{index}.wav', triangle(frequency, 20000, RATE))
+            result.append({'id': str(index), 'file': {'path': path.name, 'sha256': file_hash(path)},
+                           'start_frame': index, 'duration_frames': 11 - index, 'gain': gain})
+        return result
+
+    def mix(self, name, tracks=None, **options):
+        return mix_audio(self.home, self.tracks() if tracks is None else tracks, self.home / name, 12, FPS,
+                         sample_rate=RATE, **options)
+
+    def failure(self, *arguments):
+        """Run the command; a failure is one JSON error that repeats no local path."""
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = dsp.main([str(value) for value in arguments])
+        self.assertEqual((2, ''), (status, output.getvalue()))
+        self.assertNotIn(self.home.name, errors.getvalue())
+        report = json.loads(errors.getvalue())
+        self.assertIs(report['ok'], False)
+        return report['error']['code']
+
+    # Measurement
+
+    def test_k_weighting_matches_the_published_48_khz_coefficients(self):
+        shelf, high_pass = dsp.k_weighting(48000)
+        for expected, actual in zip((1.53512485958697, -2.69169618940638, 1.19839281085285,
+                                     -1.69065929318241, .73248077421585, -1.99004745483398,
+                                     .99007225036621), shelf + high_pass):
+            self.assertAlmostEqual(expected, actual, places=7)
+
+    def test_reference_tone_has_the_standard_loudness_at_every_rate(self):
+        for rate in (8000, 11025, 44100, 48000):
+            values = tone(997, 32767, 1, rate)
+            measured = self.levels(values, rate)
+            self.assertAlmostEqual(-3.01, measured['lufs_approx'], delta=.05)
+            self.assertAlmostEqual(-3.01, measured['rms_dbfs'], delta=.01)
+            self.assertAlmostEqual(0, measured['peak_dbfs'], delta=.05)
+        stereo = self.levels([value for value in values for _ in range(2)], rate, 2)
+        self.assertAlmostEqual(0, stereo['lufs_approx'], delta=.05)
+        self.assertAlmostEqual(-3.01, stereo['rms_dbfs'], delta=.01)
+
+    def test_true_peak_finds_the_level_between_samples(self):
+        # A quarter-rate tone sampled at 45 degrees never touches its own peak.
+        values = [round(value * min(1, index / 400, (RATE - index) / 400))
+                  for index, value in enumerate(tone(RATE / 4, 30000, 1, phase=math.pi / 4))]
+        measured = self.levels(values)
+        self.assertAlmostEqual(-3.78, measured['peak_dbfs'], delta=.02)
+        self.assertAlmostEqual(-.77, measured['true_peak_dbtp'], delta=.02)
+
+    def test_silence_around_a_sound_is_gated_out(self):
+        sound = tone(440, 8000, 3)
+        padded = self.levels([0] * 3 * RATE + sound + [0] * 3 * RATE)
+        self.assertAlmostEqual(self.levels(sound)['lufs_approx'], padded['lufs_approx'], delta=.7)
+        # The quiet part is above the absolute gate and only the relative gate removes it.
+        quiet = self.levels(sound + tone(440, 80, 6))
+        self.assertAlmostEqual(self.levels(sound)['lufs_approx'], quiet['lufs_approx'], delta=.7)
+
+    def test_a_clip_shorter_than_one_gating_block_is_still_measured(self):
+        long, short = tone(500, 8000, 2), tone(500, 8000, .1)
+        self.assertAlmostEqual(self.levels(long)['lufs_approx'], self.levels(short)['lufs_approx'], delta=.1)
+
+    def test_silence_and_an_empty_file_have_no_level(self):
+        for values in ([0] * RATE, []):
+            self.assertEqual({None}, set(self.levels(values).values()))
+
+    # Mixing
+
+    def test_the_default_mix_is_byte_identical_and_never_mastered(self):
+        # Recorded from the mixer before mastering existed.
+        for options in ({}, {'mastering': None}):
+            result = self.mix('plain.wav', **options)
+            self.assertEqual('329f3a8467351944bb7889458a414f0976be1471981fc79127af0bedc8f7034e', result['sha256'])
+            self.assertEqual('257d07c746ecfd15bf65a459fdc3479c3ce65474f9513fef0f719d0e2eec7d04',
+                             result['mix_sha256'])
+            self.assertEqual(1902, result['clipped_samples'])
+            self.assertNotIn('mastering', result)
+
+    def test_an_overdriven_mix_is_limited_without_clipping(self):
+        plain = self.mix('plain.wav')
+        settings = dsp.mastering_settings(target_lufs=-16.0, ceiling_dbfs=-1.0)
+        result = self.mix('mastered.wav', mastering=settings)
+        before, after = result['mastering']['before'], result['mastering']['after']
+        self.assertGreater(before['peak_dbfs'], 3)
+        self.assertEqual((0, plain['clipped_samples']),
+                         (result['clipped_samples'], result['mastering']['unmastered_clipped_samples']))
+        self.assertLessEqual(after['true_peak_dbtp'], -1.0)
+        self.assertAlmostEqual(-16, after['lufs_approx'], delta=1)
+        self.assertEqual(read_wav(self.home / 'plain.wav')[0], read_wav(self.home / 'mastered.wav')[0])
+        self.assertEqual(after, dsp.measure_wav(self.home / 'mastered.wav')['levels'])
+        self.assertNotEqual(plain['mix_sha256'], result['mix_sha256'])
+        self.assertEqual(result, self.mix('mastered.wav', mastering=settings))
+
+    def test_a_ceiling_alone_leaves_quieter_samples_untouched(self):
+        plain = self.mix('plain.wav', self.tracks()[:1])
+        quiet = self.mix('limited.wav', self.tracks()[:1], mastering={'ceiling_dbfs': -1.0})
+        self.assertEqual(plain['sha256'], quiet['sha256'])
+        self.assertEqual((0, 0), (quiet['mastering']['gain_db'], quiet['mastering']['max_reduction_db']))
+        loud = self.mix('limited.wav', mastering={'ceiling_dbfs': -6.0})['mastering']
+        self.assertEqual((0, False), (loud['gain_db'], loud['normalized']))
+        self.assertLessEqual(loud['after']['true_peak_dbtp'], -6)
+        self.assertGreater(loud['after']['true_peak_dbtp'], -6.5)
+
+    def test_a_silent_mix_stays_silent(self):
+        result = self.mix('silent.wav', [], mastering={'target_lufs': -16.0})
+        self.assertEqual((False, 0), (result['mastering']['normalized'], result['mastering']['gain_db']))
+        self.assertFalse(any(read_wav(self.home / 'silent.wav')[1]))
+
+    def test_invalid_settings_fail_before_anything_is_written(self):
+        for code, settings in (('AUDIO_TARGET', {'target_lufs': math.nan}), ('AUDIO_TARGET', {'target_lufs': -4.9}),
+                               ('AUDIO_TARGET', {'target_lufs': True}), ('AUDIO_TARGET', {'target_lufs': '-16'}),
+                               ('AUDIO_CEILING', {'ceiling_dbfs': .1}), ('AUDIO_CEILING', {'ceiling_dbfs': -math.inf})):
+            with self.subTest(settings=settings), self.assertRaises(RigError) as caught:
+                self.mix('unwritten/mix.wav', mastering=settings)
+            self.assertEqual(code, caught.exception.report['code'])
+            self.assertFalse((self.home / 'unwritten').exists())
+        self.assertIsNone(dsp.mastering_settings())
+
+    # Limiting
+
+    def test_a_short_clip_with_high_peaks_reaches_its_target(self):
+        # The case a fixed three-second loudness window misses by almost 10 LU.
+        source = write_wav(self.home / 'steps.wav', hits(2.5, (.2, .9, 1.5, 2.1), 30000, 400))
+        before = dsp.measure_wav(source)['levels']
+        self.assertGreater(before['peak_dbfs'] - before['rms_dbfs'], 15)
+        result = dsp.master_wav(source, self.home / 'mastered.wav', target_lufs=-14.0)
+        self.assertAlmostEqual(-14, result['mastering']['after']['lufs_approx'], delta=1)
+        self.assertLessEqual(result['mastering']['after']['true_peak_dbtp'], -1)
+        self.assertGreater(result['mastering']['max_reduction_db'], 3)
+        self.assertEqual(int(2.5 * RATE), result['sample_count'])
+
+    def test_peaks_between_samples_are_limited_too(self):
+        source = write_wav(self.home / 'between.wav', tone(RATE / 4, 32000, 1, phase=math.pi / 4))
+        result = dsp.master_wav(source, self.home / 'limited.wav', ceiling_dbfs=-2.0)
+        # Every sample is already below -3 dBFS, so a sample-only limiter would do nothing.
+        self.assertLess(result['mastering']['before']['peak_dbfs'], -3)
+        self.assertGreater(result['mastering']['max_reduction_db'], 1)
+        self.assertLessEqual(result['mastering']['after']['true_peak_dbtp'], -2)
+
+    def test_loud_first_and_last_samples_stay_below_the_ceiling(self):
+        for channels in (1, 2):
+            for values in ([32767] * 5, [-32768] * 64, [32767] + [0] * 500 + [-32768] * 3 + [32767]):
+                source = write_wav(self.home / f'edge-{channels}-{len(values)}.wav',
+                                   [value for value in values for _ in range(channels)], channels=channels)
+                result = dsp.master_wav(source, self.home / f'out-{channels}-{len(values)}.wav', ceiling_dbfs=-3.0)
+                self.assertLessEqual(result['mastering']['after']['true_peak_dbtp'], -3)
+                self.assertEqual(len(values), result['sample_count'])
+
+    def test_stereo_channels_share_one_gain(self):
+        left, right = tone(300, 32000, 1), tone(300, 8000, 1)
+        source = write_wav(self.home / 'stereo.wav', [value for pair in zip(left, right) for value in pair],
+                           channels=2)
+        dsp.master_wav(source, self.home / 'limited.wav', ceiling_dbfs=-9.0)
+        values = read_wav(self.home / 'limited.wav')[1]
+        for loud, soft in zip(values[::2], values[1::2]):
+            self.assertAlmostEqual(loud / 4, soft, delta=1)
+
+    def test_gain_is_already_low_enough_when_a_peak_arrives(self):
+        values = hits(1, (.1, .4, .41, .8), 32000, 300)
+        signal = dsp.Signal(lambda first, length: array('h', values[first:first + length]).tobytes(),
+                            'h', 1, RATE, len(values))
+        peaks = dsp.Peaks(signal)
+        edges = dsp._envelope(peaks, 2.0, -6.0)
+        limit = dsp.FULL_SCALE * 10 ** (-6 / 20)
+        self.assertLess(min(edges), dsp.UNITY)
+        for block in range(peaks.blocks):
+            self.assertLessEqual(peaks.exact(block) * 2 * max(edges[block:block + 2]) / dsp.UNITY, limit)
+
+    def test_the_written_file_is_checked_and_a_missed_ceiling_is_corrected(self):
+        source = write_wav(self.home / 'loud.wav', tone(440, 32000, .5))
+        too_little = lambda level, ceiling: max(0, level - ceiling - .5)
+        with patch.object(dsp, '_reduction', too_little):
+            result = dsp.master_wav(source, self.home / 'limited.wav', ceiling_dbfs=-6.0)
+        self.assertGreater(result['mastering']['passes'], 1)
+        self.assertLessEqual(result['mastering']['after']['true_peak_dbtp'], -6)
+
+    def test_an_unreachable_target_publishes_nothing(self):
+        click = [0] * RATE
+        click[3000] = 20000
+        source, output = write_wav(self.home / 'click.wav', click), self.home / 'new' / 'mastered.wav'
+        self.assertEqual('AUDIO_TARGET_UNREACHABLE', self.failure(
+            'master', '--input', source, '--destination', output, '--target-lufs', '-16.0'))
+        self.assertEqual([], list(output.parent.iterdir()))
+
+    # Command and files
+
+    def test_command_reports_levels_and_never_replaces_a_file(self):
+        source, output = write_wav(self.home / 'in.wav', tone(440, 3000, 1)), self.home / 'out.wav'
+        original, stdout = source.read_bytes(), io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(0, dsp.main(['master', '--input', str(source), '--destination', str(output),
+                                          '--target-lufs', '-16.0', '--ceiling-dbfs', '-1.0']))
+        report = json.loads(stdout.getvalue())
+        self.assertEqual((True, False, file_hash(output)), (report['ok'], report['listened'], report['sha256']))
+        self.assertNotIn(self.home.name, stdout.getvalue())
+        published = output.read_bytes()
+        for destination in (output, source):
+            self.assertEqual('AUDIO_DESTINATION', self.failure(
+                'master', '--input', source, '--destination', destination, '--target-lufs', '-20'))
+        self.assertEqual((original, published), (source.read_bytes(), output.read_bytes()))
+        self.assertEqual({'in.wav', 'out.wav'}, {path.name for path in self.home.iterdir()})
+        self.assertEqual('AUDIO_SETTINGS', self.failure('master', '--input', source, '--destination',
+                                                        self.home / 'other.wav'))
+        blocked = self.home / 'in.wav' / 'below-a-file.wav'
+        self.assertEqual('AUDIO_OUTPUT', self.failure('master', '--input', source, '--destination', blocked,
+                                                      '--ceiling-dbfs', '-1'))
+
+    def test_damaged_and_unsupported_inputs_use_project_errors(self):
+        good = write_wav(self.home / 'good.wav', tone(440, 9000, 1)).read_bytes()
+
+        def header(offset, layout, value):
+            return good[:offset] + struct.pack(layout, value) + good[offset + struct.calcsize(layout):]
+        cases = {'empty': (b'', 'AUDIO_FORMAT'), 'text': (b'not audio' * 9, 'AUDIO_FORMAT'),
+                 'no-samples-chunk': (good[:36], 'AUDIO_FORMAT'), 'short-header': (good[:20], 'AUDIO_FORMAT'),
+                 'float-format': (header(20, '<H', 3), 'AUDIO_FORMAT'),
+                 'no-channels': (header(22, '<H', 0), 'AUDIO_FORMAT'),
+                 'three-channels': (header(22, '<H', 3), 'AUDIO_FORMAT'),
+                 'no-rate': (header(24, '<I', 0), 'AUDIO_FORMAT'),
+                 'high-rate': (header(24, '<I', 4000000000), 'AUDIO_FORMAT'),
+                 'eight-bit': (header(34, '<H', 8), 'AUDIO_FORMAT'),
+                 'cut-samples': (good[:-501], 'AUDIO_TRUNCATED'),
+                 'false-length': (header(40, '<I', 0xfffffff0), 'AUDIO_TRUNCATED')}
+        for name, (payload, code) in cases.items():
+            path = self.home / (name + '.wav')
+            path.write_bytes(payload)
+            with self.subTest(name=name):
+                self.assertEqual(code, self.failure('measure', '--input', path))
+        self.assertEqual('AUDIO_INPUT', self.failure('measure', '--input', self.home / 'absent.wav'))
+        self.assertEqual('AUDIO_INPUT', self.failure('measure', '--input', self.home))
+        self.assertEqual('AUDIO_INPUT', self.failure('measure', '--input', 'a\0b.wav'))
+
+    if os.name == 'posix':
+        def test_links_are_refused_without_a_raw_error(self):
+            write_wav(self.home / 'real.wav', tone(440, 9000, 1))
+            (self.home / 'link.wav').symlink_to(self.home / 'real.wav')
+            (self.home / 'loop').symlink_to(self.home / 'loop')
+            for path in (self.home / 'link.wav', self.home / 'loop', self.home / 'loop' / 'a.wav'):
+                self.assertEqual('AUDIO_INPUT', self.failure('measure', '--input', path))
+            self.assertEqual('AUDIO_OUTPUT', self.failure(
+                'master', '--input', self.home / 'real.wav', '--destination', self.home / 'loop' / 'a.wav',
+                '--ceiling-dbfs', '-1'))
+
+    def test_command_needs_neither_pillow_nor_numpy(self):
+        source = write_wav(self.home / 'in.wav', tone(440, 3000, 1))
+        program = ('import sys; sys.modules["PIL"] = sys.modules["numpy"] = None; sys.path.insert(0, sys.argv.pop(1));'
+                   'import production_audio_dsp; raise SystemExit(production_audio_dsp.main())')
+        result = subprocess.run([sys.executable, '-c', program, str(Path(dsp.__file__).parent), 'master',
+                                 '--input', str(source), '--destination', str(self.home / 'out.wav'),
+                                 '--target-lufs', '-16.0'], capture_output=True, text=True)
+        self.assertEqual((0, ''), (result.returncode, result.stderr))
+        self.assertTrue(json.loads(result.stdout)['mastering']['normalized'])
+
+
+class ProductionMasteringTests(unittest.TestCase):
+    """The render path: opt-in, resumable, and scene-wide rather than per shot."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='hatch-audio-render-')
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        self.project = self.home / 'project'
+        fixture_project(self.project)
+        cue = write_wav(self.project / 'cue.wav', triangle(300, 30000, RATE))
+        path = self.project / 'scene-one.json'
+        scene = json.loads(path.read_text('utf-8'))
+        origin = {'kind': 'fixture', 'fixture': True, 'origin': 'Generated test cue'}
+        scene['shots'][0]['audio'] = [
+            {'id': name, 'file': {'path': 'cue.wav', 'sha256': file_hash(cue)}, 'start_frame': start,
+             'duration_frames': 6 - start, 'speaker': None, 'text': 'Test cue', 'mouth_cues': [], 'gain': 1,
+             'provenance': origin} for name, start in (('one', 0), ('two', 1))]
+        path.write_bytes(canonical(scene) + b'\n')
+        refresh_project_hashes(self.project)
+
+    def command(self, *arguments):
+        import production
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = production.main(['render', '--project', str(self.project), *arguments])
+        return status, errors.getvalue()
+
+    def manifest(self, folder):
+        return json.loads((folder / 'render-manifest.json').read_text('utf-8'))
+
+    def test_scene_render_is_mastered_only_on_request(self):
+        plain, mastered = self.home / 'plain', self.home / 'mastered'
+        self.assertEqual(0, self.command('--scene', 'scene-one', '--destination', str(plain))[0])
+        self.assertEqual(0, self.command('--scene', 'scene-one', '--destination', str(mastered),
+                                         '--target-lufs', '-16.0', '--ceiling-dbfs', '-1.0')[0])
+        before, after = self.manifest(plain), self.manifest(mastered)
+        self.assertNotIn('mastering', before['audio'])
+        self.assertGreater(before['audio']['clipped_samples'], 0)
+        self.assertEqual(0, after['audio']['clipped_samples'])
+        self.assertAlmostEqual(-16, after['audio']['mastering']['after']['lufs_approx'], delta=1)
+        self.assertEqual(before['audio']['sample_count'], after['audio']['sample_count'])
+        self.assertEqual(before['frames'], after['frames'])
+        self.assertTrue(validate_render(mastered)['ok'])
+        # The shot checkpoints are inputs to the scene and stay unmastered.
+        self.assertEqual(*(file_hash(folder / 'shots/first/audio.wav') for folder in (plain, mastered)))
+        # Rendering again without the options gives back the plain mix and reuses every frame.
+        repeated = render_scene(self.project / 'project.json', 'scene-one', mastered)
+        self.assertEqual({'rendered_frames': 0, 'reused_frames': 6}, repeated['operation'])
+        self.assertEqual(before['audio'], repeated['audio'])
+
+    def test_an_unreachable_shot_target_keeps_the_rendered_frames(self):
+        output = self.home / 'shot'
+        status, errors = self.command('--shot', 'first', '--destination', str(output), '--target-lufs', '99')
+        self.assertEqual(2, status)
+        self.assertIn('loudness target must be a number', errors)
+        self.assertFalse(output.exists())
+        status, errors = self.command('--shot', 'first', '--destination', str(output),
+                                      '--target-lufs', '-5', '--ceiling-dbfs', '-20')
+        self.assertEqual(2, status)
+        self.assertIn('cannot reach the loudness target', errors)
+        self.assertNotIn(self.home.name, errors)
+        self.assertEqual('partial', self.manifest(output)['status'])
+        result = render_shot(self.project / 'project.json', 'first', output, mastering={'target_lufs': -16.0})
+        self.assertEqual(6, result['operation']['reused_frames'])
+        self.assertTrue(result['audio']['mastering']['normalized'])
+
+
+if __name__ == '__main__':
+    unittest.main()

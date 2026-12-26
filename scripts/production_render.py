@@ -428,8 +428,10 @@ def _lock_output(path):
 
 
 def render_shot(bundle, shot_id, output_dir, *, resume=True, max_frames=None,
-                track_layers=True, progress=None):
+                track_layers=True, progress=None, mastering=None):
     """Render incrementally; all reused frames/layers are hash verified.
+
+    ``mastering`` is an opt-in result of production_audio_dsp.mastering_settings.
 
     The returned operation counters are ephemeral. Persisted manifests depend
     only on inputs and implementation identity, not cache hits or elapsed time.
@@ -460,7 +462,7 @@ def render_shot(bundle, shot_id, output_dir, *, resume=True, max_frames=None,
     with _lock_output(safe_path(output_dir, ".render.lock")):
         check_owner()
         return _render_shot_locked(bundle, shot_id, output_dir, settings, cache_bytes, estimate,
-                                   resume, max_frames, track_layers, progress)
+                                   resume, max_frames, track_layers, progress, mastering)
 
 
 def _frame_manifest_estimate(bundle, shot):
@@ -471,7 +473,7 @@ def _frame_manifest_estimate(bundle, shot):
 
 
 def _render_shot_locked(bundle, shot_id, output_dir, settings, cache_bytes, estimate,
-                        resume, max_frames, track_layers, progress):
+                        resume, max_frames, track_layers, progress, mastering):
     shot = bundle["shots"][shot_id]
     duration = shot["duration_frames"]
     metadata_estimate = _frame_manifest_estimate(bundle, shot)
@@ -592,7 +594,7 @@ def _render_shot_locked(bundle, shot_id, output_dir, settings, cache_bytes, esti
             audio = shot.get("audio", [])
             rate = _wave_info(bundle["root"], audio[0]["file"])[2]["sample_rate"] if audio else 48000
             manifest["audio"] = mix_audio(bundle["root"], audio, output_dir/"audio.wav", duration,
-                                           settings["fps"], sample_rate=rate)
+                                           settings["fps"], sample_rate=rate, mastering=mastering)
             manifest["status"] = "complete"
             atomic_json(manifest_path, manifest)
             write_preview(output_dir, manifest)
@@ -717,8 +719,12 @@ def _check_scene_destination(output_dir, project_id, scene_id):
     return manifest_path.is_file()
 
 
-def render_scene(bundle, scene_id, output_dir, *, resume=True, track_layers=True, progress=None):
-    """Render shot caches and assemble exact cuts with bounded immutable links."""
+def render_scene(bundle, scene_id, output_dir, *, resume=True, track_layers=True, progress=None,
+                 mastering=None):
+    """Render shot caches and assemble exact cuts with bounded immutable links.
+
+    Opt-in ``mastering`` applies to the assembled scene mix, not to each shot's own WAV.
+    """
     bundle = _bundle(bundle)
     scene = next((x for x in bundle["scenes"] if x["id"] == scene_id), None)
     if scene is None:
@@ -750,11 +756,11 @@ def render_scene(bundle, scene_id, output_dir, *, resume=True, track_layers=True
     with _lock_output(safe_path(output_dir, ".scene.lock")):
         has_checkpoint = _check_scene_destination(output_dir, bundle["project"]["id"], scene_id)
         return _render_scene_locked(bundle, scene, output_dir, settings, count, resources, has_checkpoint,
-                                    resume, track_layers, progress)
+                                    resume, track_layers, progress, mastering)
 
 
 def _render_scene_locked(bundle, scene, output_dir, settings, count, resources, has_checkpoint,
-                         resume, track_layers, progress):
+                         resume, track_layers, progress, mastering):
     manifest = {"schema_version": 1, "kind": "scene-render", "renderer": renderer_identity(),
                 "project_id": bundle["project"]["id"], "scene_id": scene["id"],
                 "fixture": bundle["project"]["fixture"], "status": "partial",
@@ -802,7 +808,7 @@ def _render_scene_locked(bundle, scene, output_dir, settings, count, resources, 
         del rendered
     rate = _wave_info(bundle["root"], mixed_tracks[0]["file"])[2]["sample_rate"] if mixed_tracks else 48000
     manifest["audio"] = mix_audio(bundle["root"], mixed_tracks, output_dir/"audio.wav", count,
-                                   settings["fps"], sample_rate=rate)
+                                   settings["fps"], sample_rate=rate, mastering=mastering)
     manifest["status"] = "complete"
     atomic_json(output_dir/"render-manifest.json", manifest)
     write_preview(output_dir, manifest)
@@ -899,13 +905,17 @@ def contact_sheet(output_dir, destination=None, *, frame_indices=None, columns=4
             "fixture": manifest["fixture"], "visual_review": "not-performed"}
 
 
-def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channels=2):
+def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channels=2, *, mastering=None):
     """Mix signed 16-bit WAV in 4096-sample blocks with integer frame offsets.
 
     Every input already has the requested sample rate. No hidden resampling or
     alignment is attempted. Positive rational gain is rounded to nearest integer;
     clipping is counted. Silence is explicitly padded to the exact shot duration.
+    With ``mastering`` settings, the unclipped sum is normalized and limited instead.
     """
+    if mastering is not None:
+        from production_audio_dsp import master, mastering_settings, raw_signal
+        mastering = mastering_settings(**mastering)
     if type(frame_count) is not int or not 1 <= frame_count <= MAX_RENDER_FRAMES:
         raise ValueError("audio frame count exceeds positive render bounds")
     if type(sample_rate) is not int or not 8000 <= sample_rate <= 192000 or channels not in (1, 2):
@@ -946,11 +956,14 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
     with ExitStack() as stack:
         for entry in prepared:
             entry["stream"] = stack.enter_context(wave.open(str(entry["path"]), "rb"))
-        destination = stack.enter_context(wave.open(str(temporary), "wb"))
-        destination.setnchannels(channels)
-        destination.setsampwidth(2)
-        destination.setframerate(sample_rate)
-        destination.setnframes(count)
+        if mastering is None:
+            destination = stack.enter_context(wave.open(str(temporary), "wb"))
+            destination.setnchannels(channels)
+            destination.setsampwidth(2)
+            destination.setframerate(sample_rate)
+            destination.setnframes(count)
+        else:
+            bus = stack.enter_context(tempfile.TemporaryFile(dir=output.parent))
         for begin in range(0, count, MAX_AUDIO_BLOCK):
             length = min(MAX_AUDIO_BLOCK, count-begin)
             accum = [0] * (length*channels)
@@ -976,6 +989,10 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
                         else:
                             value = values[index*source_channels+(channel if source_channels > 1 else 0)]
                         accum[(first-begin+index)*channels+channel] += round(value*gain)
+            if mastering is not None:
+                clipped += sum(value < -32768 or value > 32767 for value in accum)
+                bus.write(array.array("i", accum).tobytes())
+                continue
             result = array.array("h")
             for value in accum:
                 if value < -32768 or value > 32767:
@@ -984,19 +1001,28 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
             if sys.byteorder != "little":
                 result.byteswap()
             destination.writeframesraw(result.tobytes())
+        if mastering is not None:
+            mastered = master(raw_signal(bus, "i", channels, sample_rate, count), temporary, mastering)
     temporary.replace(output)
     sources = [{"id": e["id"], "path": e["relative_path"], "sha256": e["sha256"],
                 "start_sample": e["start_sample"], "end_sample": e["end_sample"],
                 "source_sample": e["source_sample"],
                 "gain": {"numerator": e["gain"].numerator, "denominator": e["gain"].denominator},
                 **e["info"]} for e in prepared]
-    return {"path": output.name, "sha256": file_hash(output), "sample_rate": sample_rate,
-            "channels": channels, "sample_width": 2, "sample_count": count,
-            "fps": fps, "frame_count": frame_count, "sources": sources,
-            "clipped_samples": clipped,
-            "timing": "sample at frame = nearest integer(frame × rate × fps denominator / fps numerator)",
-            "mix_sha256": object_hash({"sources": sources, "frame_count": frame_count,
-                                        "fps": fps, "sample_rate": sample_rate, "channels": channels})}
+    identity = {"sources": sources, "frame_count": frame_count,
+                "fps": fps, "sample_rate": sample_rate, "channels": channels}
+    result = {"path": output.name, "sha256": file_hash(output), "sample_rate": sample_rate,
+              "channels": channels, "sample_width": 2, "sample_count": count,
+              "fps": fps, "frame_count": frame_count, "sources": sources,
+              "clipped_samples": clipped,
+              "timing": "sample at frame = nearest integer(frame × rate × fps denominator / fps numerator)"}
+    if mastering is not None:
+        # The limiter clips nothing; keep how many samples the plain mix would have clipped.
+        result["clipped_samples"] = 0
+        result["mastering"] = {**mastered, "unmastered_clipped_samples": clipped}
+        identity["mastering"] = mastering
+    result["mix_sha256"] = object_hash(identity)
+    return result
 
 
 def audio_fixture(output, duration_frames=24, fps=None, sample_rate=48000, frequency=440):

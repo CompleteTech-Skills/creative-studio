@@ -7,6 +7,7 @@ The reference renderer turns a validated production project into indexed RGBA PN
 - [Render a shot or scene](#render-a-shot-or-scene)
 - [Coordinate, layer, and color contract](#coordinate-layer-and-color-contract)
 - [Exact timing, audio, and optional movies](#exact-timing-audio-and-optional-movies)
+- [Loudness and peak limiting](#loudness-and-peak-limiting)
 - [Resume, dependency reuse, and resource bounds](#resume-dependency-reuse-and-resource-bounds)
 - [Review actual output locally](#review-actual-output-locally)
 - [Portable editor handoff](#portable-editor-handoff)
@@ -101,6 +102,32 @@ PYTHONPATH=scripts python -c \
 ```
 
 Movie creation runs the available FFmpeg with one encoder thread, explicit H.264/AAC settings, and the manifest's rational frame rate. ffprobe then verifies the actual decoded frame count, frame rate, and audio duration. AAC duration is allowed one 1,024-sample packet of codec tolerance; exact PCM timing remains in the WAV. The receipt records the source manifest, resulting file hash, tools, and observed measurements. Identical PNG/WAV inputs and renderer identity are deterministic; encoded movie bytes are not promised identical across different FFmpeg builds.
+
+## Loudness and peak limiting
+
+A render never changes the level of its mix unless you ask. Add either option to `render` to master the final mix:
+
+```bash
+python scripts/production.py render \
+  --project examples/production-pilot/project.json \
+  --scene seed-exchange \
+  --destination work/seed-exchange --target-lufs -16.0 --ceiling-dbfs -1.0
+```
+
+`--target-lufs` (-40 to -5) applies one gain to the whole mix. `--ceiling-dbfs` (-20 to 0, default -1 when only a target is given) limits its peaks, and works alone. The limiter receives the sum before it is clipped to 16 bits, so overlapping tracks are turned down instead of cut off. It has a 3 dB soft knee, starts about 5 ms before a peak, recovers over about 32 ms and gives both channels the same gain. Peaks are measured at four times the sample rate, because the wave between two samples can be higher than either.
+
+The written file is measured again before it is accepted. It must be within 1 LU of the target and at or below the ceiling. A few loud hits in near silence may not reach the target under the ceiling; the render then stops, keeps its frames and asks for a lower target or a higher ceiling. A silent mix stays silent. Gain is limited to 40 dB.
+
+`audio.mastering` in the manifest records the settings, gain, largest reduction, levels before and after, and how many samples the plain mix would have clipped. For a scene, only the assembled mix is mastered; the WAVs of its shots are not. Render again without the options to get the plain mix back.
+
+The same tools work on any 16-bit PCM WAV and need only Python:
+
+```bash
+python scripts/production_audio_dsp.py measure --input work/seed-exchange/audio.wav
+python scripts/production_audio_dsp.py master --input voice.wav --destination voice-mastered.wav --target-lufs -16.0
+```
+
+`lufs_approx` follows the K-weighting and gating of ITU-R BS.1770-4. It counts a mono file as one channel, so the same sound in stereo reads 3 LU louder. A clip under 0.4 seconds is shorter than one gating block and is measured as if it repeated. These are measurements; nobody has listened to the result.
 
 ## Resume, dependency reuse, and resource bounds
 

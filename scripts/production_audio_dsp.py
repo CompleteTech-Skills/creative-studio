@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Measure 16-bit PCM loudness and, on request, normalize and limit a mix.
+
+Standard library only, so the ordinary 2D environment is enough. Nothing here
+runs in a production render unless mastering is explicitly requested. Levels are
+measurements of samples, never a claim that anyone listened to the result.
+"""
+from __future__ import annotations
+
+import argparse
+from array import array
+import io
+import json
+import math
+from operator import mul
+import os
+from pathlib import Path
+import sys
+import tempfile
+import wave
+
+from rig_errors import RigError, open_payload, require, sha256
+
+VERSION = '1.0.0'
+FULL_SCALE = 32768
+# The same WAV bounds as production_render, which cannot be imported without Pillow.
+MAX_BYTES = 512 * 1024 * 1024
+MIN_RATE, MAX_RATE = 8000, 192000
+
+TARGET_RANGE = (-40.0, -5.0)
+CEILING_RANGE = (-20.0, 0.0)
+DEFAULT_CEILING_DBFS = -1.0
+# Raising quieter material further would mostly raise its 16-bit rounding noise.
+MAX_GAIN_DB = 40.0
+TOLERANCE_LU = 1.0
+AIM_LU = 0.1
+MAX_PASSES = 12
+
+KNEE_DB = 3.0
+ATTACK_BLOCKS = 10       # 5 ms at about 2,000 control blocks per second
+RELEASE_SHIFT = 6        # exponential release over 2**6 blocks, about 32 ms
+UNITY = 1 << 30          # limiter gains are integers, so smoothing cannot drift
+
+HALF_TAPS = 12
+
+
+def _need(condition, code, message, **details):
+    require(condition, code, message, stage='production-audio', **details)
+
+
+def _decibels(ratio):
+    return 20 * math.log10(ratio) if ratio > 0 else None
+
+
+def _rounded(value):
+    return None if value is None else round(value, 3) + 0.0
+
+
+def _interpolators():
+    """Hann-windowed sinc taps for the three points between neighbouring samples."""
+    result = []
+    for phase in (.25, .5, .75):
+        offsets = [index - phase for index in range(1 - HALF_TAPS, HALF_TAPS + 1)]
+        taps = [math.sin(math.pi * x) / (math.pi * x) * (.5 + .5 * math.cos(math.pi * x / HALF_TAPS))
+                for x in offsets]
+        total = math.fsum(taps)
+        result.append([tap / total for tap in taps])
+    return result
+
+
+INTERPOLATORS = _interpolators()
+# No interpolated value can exceed the neighbouring sample peak by more than this.
+OVERSHOOT = max(math.fsum(map(abs, taps)) for taps in INTERPOLATORS)
+
+
+def k_weighting(rate):
+    """ITU-R BS.1770 shelf and high-pass sections, redesigned for this rate."""
+    k = math.tan(math.pi * 1681.974450955533 / rate)
+    q, high = 0.7071752369554196, 10 ** (3.999843853973347 / 20)
+    band = high ** 0.4996667741545416
+    scale = 1 + k / q + k * k
+    shelf = ((high + band * k / q + k * k) / scale, 2 * (k * k - high) / scale,
+             (high - band * k / q + k * k) / scale, 2 * (k * k - 1) / scale, (1 - k / q + k * k) / scale)
+    k = math.tan(math.pi * 38.13547087602444 / rate)
+    q = 0.5003270373238773
+    scale = 1 + k / q + k * k
+    return shelf, (2 * (k * k - 1) / scale, (1 - k / q + k * k) / scale)
+
+
+class Signal:
+    """Random access to interleaved integer PCM, with silence outside its range."""
+
+    def __init__(self, fetch, typecode, channels, rate, count):
+        self.fetch, self.typecode = fetch, typecode
+        self.channels, self.rate, self.count = channels, rate, count
+
+    def read(self, first, length):
+        start, stop = max(0, first), min(first + length, self.count)
+        size = array(self.typecode).itemsize * self.channels
+        if start >= stop:
+            return array(self.typecode, bytes(size * length))
+        payload = self.fetch(start, stop - start)
+        _need(len(payload) == (stop - start) * size, 'AUDIO_TRUNCATED',
+              'The audio ends before its declared sample count.')
+        values = array(self.typecode, payload)
+        if stop - start != length:
+            values = (array(self.typecode, bytes(size * (start - first))) + values
+                      + array(self.typecode, bytes(size * (first + length - stop))))
+        return values
+
+
+def raw_signal(stream, typecode, channels, rate, count):
+    """Read native-endian samples from a seekable binary file."""
+    size = array(typecode).itemsize * channels
+
+    def fetch(first, length):
+        stream.seek(first * size)
+        return stream.read(length * size)
+    return Signal(fetch, typecode, channels, rate, count)
+
+
+def _wave_signal(source):
+    def fetch(first, length):
+        source.setpos(first)
+        return source.readframes(length)
+    return Signal(fetch, 'h', source.getnchannels(), source.getframerate(), source.getnframes())
+
+
+def _loudness(signal):
+    """Integrated loudness over the gated 400 ms blocks of ITU-R BS.1770-4.
+
+    The gate needs one whole block, so a shorter clip is measured as if it
+    repeated for four seconds. Returns None when every block is below -70 LUFS.
+    """
+    rate, channels, count = signal.rate, signal.channels, signal.count
+    if not count:
+        return None
+    if count * 5 < rate * 2:
+        repeats = -(-4 * rate // count)
+        whole = io.BytesIO(signal.read(0, count).tobytes() * repeats)
+        count *= repeats
+        signal = raw_signal(whole, signal.typecode, channels, rate, count)
+    (b0, b1, b2, a1, a2), (c1, c2) = k_weighting(rate)
+    states = [(0.0, 0.0, 0.0, 0.0)] * channels
+    energies, lengths, start, hop = [], [], 0, 1
+    while (stop := (hop * rate + 5) // 10) <= count:
+        values, energy = signal.read(start, stop - start), 0.0
+        for channel in range(channels):
+            s1, s2, t1, t2 = states[channel]
+            for x in values[channel::channels]:
+                y = b0 * x + s1
+                s1 = b1 * x - a1 * y + s2
+                s2 = b2 * x - a2 * y
+                z = y + t1
+                t1 = t2 - 2 * y - c1 * z
+                t2 = y - c2 * z
+                energy += z * z
+            states[channel] = s1, s2, t1, t2
+        energies.append(energy / FULL_SCALE ** 2)
+        lengths.append(stop - start)
+        start, hop = stop, hop + 1
+    blocks = [sum(energies[i:i + 4]) / sum(lengths[i:i + 4]) for i in range(len(energies) - 3)]
+
+    def gated(limit):
+        kept = [power for power in blocks if power > 0 and _lufs(power) > limit]
+        return math.fsum(kept) / len(kept) if kept else None
+    power = gated(-70.0)
+    if power is None:
+        return None
+    return _lufs(gated(_lufs(power) - 10))
+
+
+def _lufs(power):
+    return -0.691 + 10 * math.log10(power)
+
+
+class Peaks:
+    """Linked true peaks per control block, computed only where they can matter."""
+
+    def __init__(self, signal):
+        self.signal = signal
+        self.size = max(1, signal.rate // 2000)
+        self.blocks = -(-signal.count // self.size)
+        channels, span = signal.channels, self.size * signal.channels
+        loudest, self.square_sum = array('q'), 0
+        for first in range(0, self.blocks, 256):
+            length = min(256 * self.size, signal.count - first * self.size)
+            values = signal.read(first * self.size, length)
+            self.square_sum += sum(map(mul, values, values))
+            for start in range(0, length * channels, span):
+                part = values[start:start + span]
+                loudest.append(max(max(part), -min(part)))
+        self.sample_peak = max(loudest, default=0)
+        reach = -(-HALF_TAPS // self.size)
+        self.bounds = array('d', (max(loudest[max(0, i - reach):i + reach + 1]) * OVERSHOOT
+                                  for i in range(self.blocks)))
+        self.known = array('d', [-1.0]) * self.blocks
+
+    def exact(self, block):
+        """Largest value at 4x oversampling from the sample before to the one after."""
+        if self.known[block] < 0:
+            channels, peak = self.signal.channels, 0
+            values = self.signal.read(block * self.size - HALF_TAPS, self.size + 2 * HALF_TAPS)
+            for channel in range(channels):
+                track = values[channel::channels]
+                for index in range(self.size + 1):
+                    window = track[index:index + 2 * HALF_TAPS]
+                    peak = max(peak, abs(window[HALF_TAPS - 1]), abs(window[HALF_TAPS]),
+                               *[abs(sum(map(mul, window, taps))) for taps in INTERPOLATORS])
+            self.known[block] = peak
+        return self.known[block]
+
+    def highest(self):
+        best = 0.0
+        for block in sorted(range(self.blocks), key=self.bounds.__getitem__, reverse=True):
+            if self.bounds[block] <= best:
+                break
+            best = max(best, self.exact(block))
+        return best
+
+
+def _measure(signal, peaks=None):
+    peaks = peaks or Peaks(signal)
+    samples = signal.count * signal.channels
+    return {'peak_dbfs': _decibels(peaks.sample_peak / FULL_SCALE),
+            'true_peak_dbtp': _decibels(peaks.highest() / FULL_SCALE),
+            'rms_dbfs': _decibels(math.sqrt(peaks.square_sum / samples) / FULL_SCALE) if samples else None,
+            'lufs_approx': _loudness(signal)}
+
+
+def _public(measurement):
+    return {key: _rounded(value) for key, value in measurement.items()}
+
+
+def measure(signal):
+    """Return rounded levels; a level that silence leaves undefined is None."""
+    return _public(_measure(signal))
+
+
+def _reduction(level_db, ceiling_db):
+    """Soft-knee limiting that never lets the level pass the ceiling."""
+    over = level_db - ceiling_db
+    if 2 * over <= -KNEE_DB:
+        return 0.0
+    return over if 2 * over >= KNEE_DB else (over + KNEE_DB / 2) ** 2 / (2 * KNEE_DB)
+
+
+def _envelope(peaks, gain, ceiling_db):
+    """Integer gains at control-block edges, each low enough for both neighbours."""
+    start = FULL_SCALE * 10 ** ((ceiling_db - KNEE_DB / 2) / 20)
+    wanted = [UNITY] * (peaks.blocks + 2)
+    for block, bound in enumerate(peaks.bounds):
+        if bound * gain > start and (level := peaks.exact(block) * gain) > start:
+            wanted[block + 1] = int(UNITY * 10 ** (-_reduction(_decibels(level / FULL_SCALE), ceiling_db) / 20))
+    edges, held = [], UNITY
+    for before, after in zip(wanted, wanted[1:]):
+        held += (UNITY - held) >> RELEASE_SHIFT
+        if UNITY - held < UNITY >> 14:
+            held = UNITY
+        held = min(held, before, after)
+        edges.append(held)
+    # Look ahead for the lowest gain, then average: a ramp that arrives in time.
+    lowest = [min(edges[max(0, i):i + ATTACK_BLOCKS + 1]) for i in range(-ATTACK_BLOCKS, peaks.blocks + 1)]
+    return array('q', (sum(lowest[i:i + ATTACK_BLOCKS + 1]) // (ATTACK_BLOCKS + 1)
+                       for i in range(peaks.blocks + 1)))
+
+
+def _write(signal, path, gain, edges, size):
+    """Write the scaled samples as an ordinary 16-bit WAV of the same shape."""
+    channels = signal.channels
+    with open(path, 'wb') as stream, wave.open(stream, 'wb') as target:
+        target.setnchannels(channels)
+        target.setsampwidth(2)
+        target.setframerate(signal.rate)
+        target.setnframes(signal.count)
+        for first in range(0, len(edges) - 1, 256):
+            values = signal.read(first * size, min(256 * size, signal.count - first * size))
+            result = array('h')
+            for block in range(first, min(first + 256, len(edges) - 1)):
+                start = (block - first) * size * channels
+                part = values[start:start + size * channels]
+                here, step = edges[block], edges[block + 1] - edges[block]
+                if step:
+                    result.extend(round(value * gain * (here + step * (index // channels) / size) / UNITY)
+                                  for index, value in enumerate(part))
+                else:
+                    level = gain * here / UNITY
+                    result.extend(round(value * level) for value in part)
+            target.writeframesraw(result.tobytes())
+
+
+def mastering_settings(target_lufs=None, ceiling_dbfs=None):
+    """Validate the opt-in values; None means mastering was not requested."""
+    if target_lufs is None and ceiling_dbfs is None:
+        return None
+
+    def number(value, limits, code, name):
+        _need(type(value) in (int, float) and limits[0] <= value <= limits[1], code,
+              f'{name} must be a number from {limits[0]:g} to {limits[1]:g}.')
+        return float(value)
+    return {'target_lufs': None if target_lufs is None else
+            number(target_lufs, TARGET_RANGE, 'AUDIO_TARGET', 'The loudness target'),
+            'ceiling_dbfs': number(DEFAULT_CEILING_DBFS if ceiling_dbfs is None else ceiling_dbfs,
+                                   CEILING_RANGE, 'AUDIO_CEILING', 'The peak ceiling')}
+
+
+def master(signal, path, settings):
+    """Normalize and limit into a WAV at path, then check the written samples.
+
+    The source may hold wider integers than 16 bits, such as an unclipped mix.
+    Each pass measures the file it wrote: limiting lowers loudness and rounding
+    moves peaks, so only a file inside both limits is ever accepted.
+    """
+    target, ceiling = settings['target_lufs'], settings['ceiling_dbfs']
+    peaks = Peaks(signal)
+    before = _measure(signal, peaks)
+    if before['lufs_approx'] is None:
+        target = None
+    gain_db = 0.0 if target is None else target - before['lufs_approx']
+    # Start a little lower: other meters interpolate peaks slightly differently.
+    margin, tried = .1, None
+    for passes in range(1, MAX_PASSES + 1):
+        gain_db = round(min(gain_db, MAX_GAIN_DB), 2)
+        gain = 10 ** (gain_db / 20)
+        edges = _envelope(peaks, gain, ceiling - margin)
+        _write(signal, path, gain, edges, peaks.size)
+        with open(path, 'rb') as stream, wave.open(stream, 'rb') as written:
+            after = _measure(_wave_signal(written))
+        level, loudness = after['true_peak_dbtp'], after['lufs_approx']
+        safe = level is None or level <= ceiling
+        error = 0.0 if target is None else math.inf if loudness is None else target - loudness
+        if safe and (abs(error) <= AIM_LU or passes == MAX_PASSES or gain_db == MAX_GAIN_DB and error > 0):
+            break
+        if not safe:
+            margin += level - ceiling + .01
+        if math.isfinite(error) and abs(error) > AIM_LU:
+            # Limiting gives back part of each gain step, so extrapolate from the last one.
+            slope = 1.0
+            if tried is not None and gain_db != tried[0]:
+                slope = (loudness - tried[1]) / (gain_db - tried[0])
+                if safe and error > 0 and slope < .05:
+                    break  # more gain only drives the limiter harder
+            tried = gain_db, loudness
+            gain_db += error / min(1.0, max(.2, slope))
+    _need(safe, 'AUDIO_CEILING_UNREACHABLE', 'The limiter could not hold the requested peak ceiling.',
+          expected=ceiling, observed=_rounded(level))
+    _need(abs(error) <= TOLERANCE_LU, 'AUDIO_TARGET_UNREACHABLE',
+          'The mix cannot reach the loudness target below the peak ceiling; '
+          'choose a lower target or a higher ceiling.', expected=target, observed=_rounded(loudness))
+    return {'version': VERSION, 'processor_sha256': sha256(__file__),
+            **settings, 'normalized': target is not None, 'gain_db': gain_db,
+            'max_reduction_db': _rounded(-_decibels(min(edges) / UNITY)), 'passes': passes,
+            'before': _public(before), 'after': _public(after)}
+
+
+def _with_wave(path, use):
+    """Open one local WAV without following links and pass its signal to use()."""
+    path = Path(path)
+    name = path.name
+    failure = 'The input is missing, linked, not a regular file or cannot be read.'
+    try:
+        root = path.parent.resolve()
+        with open_payload(root, name) as (stream, info):
+            _need(info.st_size <= MAX_BYTES, 'AUDIO_LIMIT', 'The input exceeds the WAV size limit.',
+                  expected=MAX_BYTES, observed=info.st_size)
+            try:
+                with wave.open(stream, 'rb') as source:
+                    _need(source.getsampwidth() == 2 and source.getnchannels() in (1, 2), 'AUDIO_FORMAT',
+                          'The input must be uncompressed signed 16-bit mono or stereo PCM.')
+                    _need(MIN_RATE <= source.getframerate() <= MAX_RATE, 'AUDIO_FORMAT',
+                          f'The sample rate must be from {MIN_RATE} to {MAX_RATE} Hz.')
+                    return use(_wave_signal(source))
+            except (wave.Error, EOFError):
+                problem = 'AUDIO_FORMAT', 'The input is not a complete PCM WAV file.'
+            raise RigError(*problem, stage='production-audio')
+    except RigError as exc:
+        if exc.report['code'].startswith('AUDIO_'):
+            raise
+    except (OSError, RuntimeError, ValueError):
+        pass
+    # Raised outside the handlers, so no local path survives in the error's context.
+    raise RigError('AUDIO_INPUT', failure, stage='production-audio')
+
+
+def _shape(signal):
+    return {'channels': signal.channels, 'sample_rate': signal.rate, 'sample_width': 2,
+            'sample_count': signal.count}
+
+
+def measure_wav(path):
+    """Read-only levels of one 16-bit PCM WAV."""
+    return _with_wave(path, lambda signal: {'ok': True, 'version': VERSION, **_shape(signal),
+                                            'levels': measure(signal), 'listened': False})
+
+
+def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
+    """Write a mastered copy to a new file; the input is never changed."""
+    from atomic_publish import _rename_no_replace
+    settings = mastering_settings(target_lufs, ceiling_dbfs)
+    _need(settings is not None, 'AUDIO_SETTINGS', 'Give a loudness target, a peak ceiling or both.')
+    destination = Path(destination)
+
+    def use(signal):
+        try:
+            _need(not os.path.lexists(destination), 'AUDIO_DESTINATION',
+                  'The destination already exists; choose a new path.')
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.audio-', dir=destination.parent) as folder:
+                stage = Path(folder) / 'mastered.wav'
+                receipt = master(signal, stage, settings)
+                digest = sha256(stage)
+                _rename_no_replace(stage, destination)
+            return {'ok': True, **_shape(signal), 'sha256': digest, 'mastering': receipt, 'listened': False}
+        except (OSError, RuntimeError):
+            pass
+        raise RigError('AUDIO_OUTPUT', 'The mastered file could not be written; nothing was published.',
+                       stage='production-audio', correction='Choose a new path on a writable local disk.')
+    return _with_wave(path, use)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    levels = commands.add_parser('measure', help='Report the levels of a 16-bit PCM WAV.')
+    levels.add_argument('--input', required=True)
+    copy = commands.add_parser('master', help='Write a normalized and/or limited copy to a new file.')
+    copy.add_argument('--input', required=True)
+    copy.add_argument('--destination', required=True, help='New WAV file; an existing one is never replaced.')
+    add_mastering_arguments(copy)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == 'measure':
+            result = measure_wav(args.input)
+        else:
+            result = master_wav(args.input, args.destination, target_lufs=args.target_lufs,
+                                ceiling_dbfs=args.ceiling_dbfs)
+    except RigError as exc:
+        print(json.dumps({'ok': False, 'error': exc.report}, indent=2, allow_nan=False), file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0
+
+
+def add_mastering_arguments(parser):
+    parser.add_argument('--target-lufs', type=float,
+                        help='Normalize to this integrated loudness, for example -16.0.')
+    parser.add_argument('--ceiling-dbfs', type=float,
+                        help='Limit 4x-oversampled peaks to this level '
+                             f'(default {DEFAULT_CEILING_DBFS} when a target is given).')
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
