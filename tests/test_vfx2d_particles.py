@@ -304,22 +304,75 @@ class HostileInputTests(unittest.TestCase):
             self.assertEqual(os.listdir(target), [])
             self.assert_empty_wrapper(target.parent)
 
-    def test_an_existing_parent_replaced_during_rendering_is_refused(self):
+    def test_output_ancestor_is_pinned_during_rendering(self):
+        for suffix in ((), ('effects',), ('effects', 'dust')):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                ancestor = root / 'work'
+                ancestor.mkdir()
+                moved = root / 'original-work'
+                target = ancestor.joinpath(*suffix, 'landing')
+
+                def draw(*args, **options):
+                    if os.name == 'nt':
+                        with self.assertRaises(OSError):
+                            ancestor.rename(moved)
+                    else:
+                        ancestor.rename(moved)
+                        ancestor.mkdir()
+                    return render_strip(*args, **options)
+
+                with mock.patch.object(vfx2d_particles, 'render_strip', draw):
+                    if os.name == 'nt':
+                        write_strip(target, 'dust_puff', cell=(64, 64))
+                        self.assertFalse(moved.exists())
+                        self.assertEqual(sorted(path.name for path in target.iterdir()), ['strip.json', 'strip.png'])
+                    else:
+                        with self.assertRaises(OSError):
+                            write_strip(target, 'dust_puff', cell=(64, 64))
+                        self.assertEqual(list(ancestor.iterdir()), [])
+                        self.assertEqual(list(moved.iterdir()), [])
+
+    @unittest.skipUnless(os.name == 'posix', 'requires directory symlinks without special permissions')
+    def test_a_missing_parent_that_becomes_a_symlink_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
-            parent = root / 'parent'
-            parent.mkdir()
-            moved = root / 'original-parent'
+            foreign = root / 'elsewhere'
+            foreign.mkdir()
+            parent = root / 'effects'
 
             def draw(*args, **options):
-                parent.rename(moved)
-                parent.mkdir()
+                parent.symlink_to(foreign, target_is_directory=True)
                 return render_strip(*args, **options)
 
             with mock.patch.object(vfx2d_particles, 'render_strip', draw), self.assertRaises(OSError):
-                write_strip(parent / 'landing', 'dust_puff', cell=(64, 64))
-            self.assertEqual(list(parent.iterdir()), [])
-            self.assertEqual(list(moved.iterdir()), [])
+                write_strip(parent / 'dust' / 'landing', 'dust_puff', cell=(64, 64))
+            self.assertTrue(parent.is_symlink())
+            self.assertEqual(list(foreign.iterdir()), [])
+
+    @unittest.skipUnless(os.name == 'posix', 'Windows prevents moves of pinned directories')
+    def test_missing_parents_are_created_inside_the_pinned_ancestor(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            ancestor = root / 'work'
+            ancestor.mkdir()
+            moved = root / 'original-work'
+            target = ancestor / 'effects' / 'dust' / 'landing'
+            mkdir = os.mkdir
+
+            def move_before_create(path, *args, **kwargs):
+                if Path(path).name == 'effects':
+                    ancestor.rename(moved)
+                    mkdir(ancestor)
+                return mkdir(path, *args, **kwargs)
+
+            with mock.patch.object(os, 'mkdir', move_before_create), mock.patch.object(
+                    os, 'supports_dir_fd', os.supports_dir_fd | {move_before_create}):
+                record = write_strip(target, 'dust_puff', cell=(64, 64))
+            self.assertEqual(list(ancestor.iterdir()), [])
+            output = moved / target.relative_to(ancestor)
+            self.assertEqual(sorted(path.name for path in output.iterdir()), ['strip.json', 'strip.png'])
+            self.assertEqual(json.loads((output / 'strip.json').read_bytes()), record)
 
     def test_publication_stays_with_the_pinned_parent_and_stage(self):
         for move_parent in (True, False):

@@ -11,7 +11,7 @@ python scripts/vfx2d_particles.py --effect dust_puff --seed 7 --cell 64x64 --fra
   --output work/landing-dust
 ```
 
-This writes `strip.png`, one row of frames from left to right, and `strip.json`, which records the settings, the anchor, the Pillow version in `pillow` and the image hashes. The command publishes both files together into a new output folder. It uses protected staging on Linux, macOS and local Windows drives. On Linux and macOS, if the opened output parent moves during the write, the strip is published inside that same parent. An empty `.vfx2d-*` staging folder can remain beside the output after publication or a write error. The command prints the same record. Errors go to stderr as JSON with exit code 1, or as a usage message with exit code 2.
+This writes `strip.png`, one row of frames from left to right, and `strip.json`, which records the settings, the anchor, the Pillow version in `pillow` and the image hashes. The command publishes both files together into a new output folder. On Linux, macOS and local Windows drives, it pins the nearest existing output ancestor before rendering and creates missing folders inside that directory. On Linux and macOS, it checks that the ancestor still occupies its original path after rendering. If the opened output parent moves during the write on those systems, the strip is published inside that same parent. An empty `.vfx2d-*` staging folder can remain beside the output after publication or a write error. The command prints the same record. Errors go to stderr as JSON with exit code 1, or as a usage message with exit code 2.
 
 | Effect | Looks like | Anchor |
 | --- | --- | --- |
