@@ -365,26 +365,30 @@ def render_sequence(paths, destination, options=OnionSkinOptions(), *, arc=None,
 def render_profile_states(frames_root, profile, destination):
     """Render every state of an extracted run with center-of-mass arcs.
 
-    A state whose files cannot be used is reported as skipped, so this optional
-    aid never hides or replaces the inspection's own errors.
+    Unusable states are skipped. If staging or publishing fails, return an
+    error without preview paths so callers can still write their main output.
     """
     from profile_spec import indexed_frames
     states = {}
-    with _published(new_destination(destination, frames_root)) as stage:
-        for state in profile['states']:
-            name = state['id']
-            options = OnionSkinOptions(loop=state.get('playback', {}).get('mode', 'loop') == 'loop')
-            folder = stage / name
-            folder.mkdir()
-            try:
-                report = _render(indexed_frames(frames_root, name, state['frames']), folder, options, 'center', None)
-            except ValueError as exc:
-                shutil.rmtree(folder)
-                states[name] = {'skipped': str(exc)}
-                continue
-            states[name] = {'report': f'{name}/{REPORT_NAME}', 'warnings': report['warnings'],
-                            'previews': [f'{name}/{frame["preview"]}' for frame in report['frames']]}
-    return states
+    try:
+        destination = new_destination(destination, frames_root)
+        with _published(destination) as stage:
+            for state in profile['states']:
+                name = state['id']
+                options = OnionSkinOptions(loop=state.get('playback', {}).get('mode', 'loop') == 'loop')
+                folder = stage / name
+                folder.mkdir()
+                try:
+                    report = _render(indexed_frames(frames_root, name, state['frames']), folder, options, 'center', None)
+                except ValueError as exc:
+                    shutil.rmtree(folder)
+                    states[name] = {'skipped': str(exc)}
+                    continue
+                states[name] = {'report': f'{name}/{REPORT_NAME}', 'warnings': report['warnings'],
+                                'previews': [f'{name}/{frame["preview"]}' for frame in report['frames']]}
+    except OSError as exc:
+        return {'folder': None, 'states': {}, 'error': exc.strerror or type(exc).__name__}
+    return {'folder': destination.name, 'states': states}
 
 
 def _hex_color(value):

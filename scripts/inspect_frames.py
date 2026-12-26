@@ -321,12 +321,6 @@ def main():
     from profile_spec import load_profile
     args.profile_data = load_profile(args.profile or (root.parent / 'profile.json' if (root.parent / 'profile.json').exists() else None))
     json_out = Path(args.json_out).resolve()
-    if args.onion_skin:
-        from puppet2d_onionskin import new_destination, render_profile_states
-        try:
-            previews = new_destination(json_out.with_name(json_out.stem + '-onion-skin'), root)
-        except ValueError as exc:
-            parser.error(str(exc))
     try:
         manifest, initial = load_manifest(root), []
         extra = set(manifest) - {state['id'] for state in args.profile_data['states']}
@@ -341,7 +335,12 @@ def main():
     warnings += consistency['warnings']
     result = {'schema_version': EXTRACTION_SCHEMA, 'ok': not errors, 'frames_root': str(root), 'errors': errors, 'warnings': warnings, 'rows': rows, 'consistency_metrics': consistency, 'visual_review_required': True}
     if args.onion_skin:
-        result['onion_skin'] = {'folder': previews.name, 'states': render_profile_states(root, args.profile_data, previews)}
+        from puppet2d_onionskin import render_profile_states
+        previews = json_out.with_name(json_out.stem + '-onion-skin')
+        try:
+            result['onion_skin'] = render_profile_states(root, args.profile_data, previews)
+        except ValueError as exc:
+            parser.error(str(exc))
     atomic_json(json_out, result)
     print(json.dumps({key: value for key, value in result.items() if key not in ('rows', 'onion_skin')}, indent=2))
     raise SystemExit(0 if result['ok'] else 1)

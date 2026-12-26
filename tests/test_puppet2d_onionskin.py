@@ -1,5 +1,6 @@
 """Onion-skin and motion-arc previews on synthetic frames; no artwork judgment."""
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -352,6 +353,44 @@ class InspectionToggleTests(Workspace):
         self.assertIn('previews', result['onion_skin']['states']['rest'])
         self.assertFalse((self.home / 'review-onion-skin/jump').exists())
 
+    def test_inspection_report_survives_preview_rename_failure(self):
+        for expected_code in (0, 1):
+            with self.subTest(expected_code=expected_code):
+                if expected_code:
+                    (self.root / 'frames/jump/02.png').unlink()
+                code, plain = self.inspect('plain.json')
+                self.assertEqual(code, expected_code)
+                destination = self.home / 'review-onion-skin'
+                error = OSError(errno.EINVAL, 'Invalid argument', str(destination))
+                with mock.patch('atomic_publish._rename_no_replace', side_effect=error) as rename:
+                    code, result = self.inspect('review.json', '--onion-skin')
+                rename.assert_called_once()
+                self.assertEqual(code, expected_code)
+                self.assertEqual(result.pop('onion_skin'), {'folder': None, 'states': {}, 'error': 'Invalid argument'})
+                self.assertEqual(result, plain)
+                self.assertFalse(destination.exists())
+                self.assertEqual(list(self.home.glob('.onion-skin-*')), [])
+
+    def test_inspection_report_survives_partial_preview_write_on_full_disk(self):
+        _, plain = self.inspect('plain.json')
+        save = Image.Image.save
+
+        def save_until_full(image, path, *args, **kwargs):
+            if Path(path).name == '01.png':
+                self.assertTrue(Path(path).with_name('00.png').is_file())
+                Path(path).write_bytes(b'partial')
+                raise OSError(errno.ENOSPC, 'No space left on device', str(path))
+            return save(image, path, *args, **kwargs)
+
+        with mock.patch.object(Image.Image, 'save', autospec=True, side_effect=save_until_full) as write:
+            code, result = self.inspect('review.json', '--onion-skin')
+        self.assertEqual(write.call_count, 2)
+        self.assertEqual(code, 0)
+        self.assertEqual(result.pop('onion_skin'), {'folder': None, 'states': {}, 'error': 'No space left on device'})
+        self.assertEqual(result, plain)
+        self.assertFalse((self.home / 'review-onion-skin').exists())
+        self.assertEqual(list(self.home.glob('.onion-skin-*')), [])
+
     def test_existing_preview_folder_stops_before_the_report_changes(self):
         self.inspect('review.json', '--onion-skin')
         report = (self.home / 'review.json').read_bytes()
@@ -378,11 +417,33 @@ class InspectionToggleTests(Workspace):
             self.assertEqual((self.home / 'desk' / name).read_bytes(), (self.home / 'plain' / name).read_bytes(), name)
         self.assertEqual(hatch.artifact_hashes(self.root), artifacts)
 
+    def test_review_desk_survives_preview_rename_failure(self):
+        plain = build_review(self.root, self.data, self.home / 'plain')
+        destination = self.home / 'desk'
+        error = OSError(f'Cannot publish {destination / "onion-skin"}')
+        with mock.patch('atomic_publish._rename_no_replace', side_effect=error) as rename:
+            result = build_review(self.root, self.data, destination, onion_skin=True)
+        rename.assert_called_once()
+
+        def review_data(review):
+            html = Path(review['review_ui']).read_text(encoding='utf-8')
+            return json.loads(html.split('const data=', 1)[1].split(', template=data.template;', 1)[0])
+
+        payload = review_data(result)
+        self.assertEqual(payload.pop('onion_skin'), {'folder': None, 'states': {}, 'error': 'OSError'})
+        self.assertEqual(payload, review_data(plain))
+        for name in ('review-template.json', 'animation.json', 'export-receipt.json'):
+            self.assertEqual((destination / name).read_bytes(), (self.home / 'plain' / name).read_bytes(), name)
+        self.assertFalse((destination / 'onion-skin').exists())
+        self.assertEqual(list(destination.glob('.onion-skin-*')), [])
+
     @unittest.skipUnless(importlib.util.find_spec('playwright'), 'Playwright is optional')
     def test_review_desk_slider_steps_through_previews(self):
         from browser_runtime import launch_chromium
         from playwright.sync_api import sync_playwright
         build_review(self.root, self.data, self.home / 'desk', onion_skin=True)
+        with mock.patch('atomic_publish._rename_no_replace', side_effect=OSError(errno.EINVAL, 'Invalid argument')):
+            build_review(self.root, self.data, self.home / 'desk-without-previews', onion_skin=True)
         with sync_playwright() as runtime:
             browser = launch_chromium(runtime)
             try:
@@ -397,6 +458,12 @@ class InspectionToggleTests(Workspace):
                 self.assertEqual(image.get_attribute('src'), 'onion-skin/rest/01.png')
                 image.evaluate('image => image.decode()')
                 self.assertEqual(image.evaluate('image => [image.naturalWidth, image.naturalHeight]'), [96, 96])
+
+                page.goto((self.home / 'desk-without-previews/review.html').as_uri())
+                notice = page.get_by_role('status').filter(has_text='Onion-skin previews could not be saved.')
+                self.assertEqual(notice.inner_text(), 'Onion-skin previews could not be saved. Invalid argument')
+                self.assertTrue(page.get_by_role('button', name='Download bound review JSON').is_visible())
+                self.assertEqual(page.locator('fieldset .onion-skin').count(), 0)
                 self.assertEqual(errors, [])
             finally:
                 browser.close()

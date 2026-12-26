@@ -68,7 +68,7 @@ Two existing steps offer the same previews for every state, wrapping only states
 - `inspect_frames.py --onion-skin` writes a new `<json-out name>-onion-skin` folder beside its report.
 - `hatch.py review-ui --onion-skin` adds a frame slider with the previews to each state in the review desk.
 
-Both are off by default. The previews stay outside reviewed artifacts, exports and packages, and never alter `spritesheet.webp`.
+Both are off by default. The previews stay outside reviewed artifacts, exports and packages, and never alter `spritesheet.webp`. If preview storage fails, the inspection report and review desk still record their results. The inspection report records the reason in `onion_skin.error` with a null `onion_skin.folder`, and the review desk shows the reason above its form.
 
 ## Review desk and receipts
 
