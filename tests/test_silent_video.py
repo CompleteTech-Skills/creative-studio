@@ -72,7 +72,7 @@ class SilentContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'encoded container mismatch'):
                     video._check_container_header(artifact, container)
 
-    def test_mp4_identity_requires_a_version_brand_and_matching_major_type(self):
+    def test_nonfragmented_mp4_requires_a_version_brand_and_matching_major_type(self):
         cases = (
             (b'isom', (b'iso2', b'avc1', b'mp41'), True),
             (b'mp42', (b'avc1',), True),
@@ -89,6 +89,28 @@ class SilentContracts(unittest.TestCase):
                 size = 16 + 4 * len(brands)
                 header = struct.pack('>I', size) + b'ftyp' + major + b'\0'*4 + b''.join(brands)
                 self.assertIs(video._mp4_header_matches(header), expected)
+
+    def test_mp4_without_version_brand_requires_iso_brands_and_fragment_layout(self):
+        movie, fragment, media = (mp4_box(kind) for kind in (b'moov', b'moof', b'mdat'))
+        complete = movie + fragment + media
+        iso_brands = b'iso5iso6'
+        cases = (
+            ('iso-major', b'iso5', iso_brands, complete, True),
+            ('avc-major', b'avc1', iso_brands, complete, True),
+            ('no-movie', b'iso5', iso_brands, fragment + media, False),
+            ('no-fragment', b'iso5', iso_brands, movie + media, False),
+            ('no-fragment-data', b'iso5', iso_brands, movie + fragment, False),
+            ('media-before-fragment', b'iso5', iso_brands, movie + media + fragment, False),
+            ('fragment-before-movie', b'iso5', iso_brands, fragment + movie + media, False),
+            ('avc-without-iso', b'avc1', b'avc1', complete, False),
+            ('quicktime', b'qt  ', iso_brands, complete, False),
+            ('3gp', b'3gp6', iso_brands, complete, False),
+            ('3g2', b'3g2b', iso_brands, complete, False),
+        )
+        for label, major, compatible, layout, expected in cases:
+            with self.subTest(case=label):
+                ftyp = mp4_box(b'ftyp', major + b'\0' * 4 + compatible)
+                self.assertIs(video._mp4_header_matches(ftyp + layout), expected)
 
     def test_simulated_verifier_accepts_avc_major_with_mp41_compatibility(self):
         artifact = self.root / 'avc-major.mp4'
@@ -198,6 +220,19 @@ class SilentContracts(unittest.TestCase):
         self.assertFalse(video._mp4_header_matches(full + mp4_box(b'prft')))
         self.assertFalse(video._mp4_header_matches(full + mp4_box(b'free')))
         self.assertFalse(video._mp4_header_matches(mp4_box(b'prft') + SIMULATED_MP4_FTYP))
+
+    def test_mp4_dash_segment_types_have_an_independent_fragment_allowance(self):
+        init = SIMULATED_MP4_FTYP + mp4_box(b'moov')
+        styp = mp4_box(b'styp', b'msdh' + b'\0' * 4 + b'msdhmsix', extended=True)
+        segment = styp + mp4_box(b'sidx') + mp4_box(b'moof') + mp4_box(b'mdat')
+        padding = mp4_box(b'free') * (video.MAX_CONTAINER_BOXES - 2)
+        self.assertTrue(video._mp4_header_matches(init + segment * video.MAX_CONTAINER_BOXES))
+        full = init + padding + segment * video.MAX_FRAMES
+        self.assertTrue(video._mp4_header_matches(full))
+        self.assertFalse(video._mp4_header_matches(full + styp))
+        self.assertFalse(video._mp4_header_matches(full + mp4_box(b'free')))
+        self.assertFalse(video._mp4_header_matches(segment))
+        self.assertFalse(video._mp4_header_matches(styp + init))
 
     def _simulated_verification_records(self):
         # Portable contract fixtures: these records do not establish real media

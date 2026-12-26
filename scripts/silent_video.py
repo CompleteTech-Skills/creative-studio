@@ -664,8 +664,14 @@ def _mp4_file_matches(stream, file_size):
     offset = 0
     read_bytes = 0
     boxes = 0
-    fragment_boxes = {b'sidx': 0, b'prft': 0, b'moof': 0, b'mdat': 0}
+    fragment_boxes = {b'styp': 0, b'sidx': 0, b'prft': 0, b'moof': 0, b'mdat': 0}
     found_type = False
+    explicit_mp4 = False
+    # An ISO or AVC declaration without an MP4 version brand needs a movie
+    # box followed by a fragment with media. Native verification checks the
+    # contents of those boxes.
+    fragment_layout = (b'moov', b'moof', b'mdat')
+    layout_position = 0
 
     def read_at(position, length, *, metadata=True):
         nonlocal read_bytes
@@ -687,8 +693,8 @@ def _mp4_file_matches(stream, file_size):
             return False
         size = int.from_bytes(header[:4], 'big')
         kind = header[4:8]
-        # Each frame can have a moof/mdat pair, a DASH sidx index, and a prft
-        # producer timestamp. Only their headers use the per-type allowance.
+        # Each frame can have a moof/mdat pair, a DASH styp and sidx, and a
+        # prft producer timestamp. Only their headers use the per-type allowance.
         fragment = (found_type and kind in fragment_boxes and
                     (kind != b'mdat' or fragment_boxes[b'moof'] > 0))
         if fragment:
@@ -725,15 +731,19 @@ def _mp4_file_matches(stream, file_size):
             major = type_data[:4]
             compatible = {type_data[index:index + 4] for index in range(8, len(type_data), 4)}
             mp4_versions = {b'mp41', b'mp42'}
-            # ISO base and AVC major brands need explicit MP4 compatibility.
-            iso_base = major == b'isom' or (major[:3] == b'iso' and major[3] in b'23456789')
-            if not (major in mp4_versions or ((iso_base or major == b'avc1') and bool(compatible & mp4_versions))):
+            iso_bases = {b'isom', b'iso2', b'iso3', b'iso4', b'iso5', b'iso6', b'iso7', b'iso8', b'iso9'}
+            iso_major = major in iso_bases
+            explicit_mp4 = major in mp4_versions or (
+                (iso_major or major == b'avc1') and bool(compatible & mp4_versions))
+            if not (explicit_mp4 or iso_major or (major == b'avc1' and compatible & iso_bases)):
                 return False
             found_type = True
         elif not found_type and kind not in (b'free', b'skip', b'wide'):
             return False
+        elif layout_position < len(fragment_layout) and kind == fragment_layout[layout_position]:
+            layout_position += 1
         offset = end
-    return found_type
+    return found_type and (explicit_mp4 or layout_position == len(fragment_layout))
 
 
 def _check_container_header(path, container):

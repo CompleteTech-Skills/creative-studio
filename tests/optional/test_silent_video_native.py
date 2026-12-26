@@ -98,25 +98,36 @@ class SilentMedia(core.SilentContracts):
         self.assert_receipt(video.verify_export(output, request, root=self.root), output)
         self.independent_decode(output)
 
-    def test_actual_avc_major_mp4_passes_independent_silent_verifier(self):
+    def test_actual_fragmented_mp4_without_version_brand_passes_silent_verifier(self):
         source = video.build_source(self.root, self.paths[:1], fps=self.source['fps'], origin='synthetic')
         request = video.make_request(source)
-        output = self.root / 'avc-major.mp4'
-        self.ffmpeg('-framerate', '24', '-i', self.root / '%06d.png', '-frames:v', '1',
-                    '-an', '-vf', 'setsar=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
-                    '-movflags', '+default_base_moof+frag_keyframe+empty_moov', '-brand', 'avc1', output)
-        probe = self.independent_probe(output)
-        tags = probe['format']['tags']
-        self.assertEqual(tags['major_brand'], 'avc1')
-        self.assertIn('iso6', tags['compatible_brands'])
-        self.assertIn('mp41', tags['compatible_brands'])
-        self.assertEqual([(s['codec_type'], s['codec_name'], s['nb_read_frames']) for s in probe['streams']],
-                         [('video', 'h264', '1')])
-        self.independent_decode(output)
-        receipt = video.verify_export(output, request, root=self.root)
-        self.assert_receipt(receipt, output)
-        self.assertEqual(receipt['frame_count'], 1)
-        self.assertEqual(receipt['decode']['exit_status'], 0)
+        for major in ('iso5', 'avc1'):
+            with self.subTest(major=major):
+                output = self.root / (major + '.mp4')
+                self.ffmpeg('-framerate', '24', '-i', self.root / '%06d.png', '-frames:v', '1',
+                            '-an', '-vf', 'setsar=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                            '-movflags', '+dash+frag_every_frame+skip_trailer', '-brand', major, output)
+                # Older FFmpeg adds mp41. Fragment and index offsets are relative,
+                # and skip_trailer omits the absolute random-access offsets.
+                data = output.read_bytes()
+                size, kind = struct.unpack_from('>I4s', data)
+                self.assertEqual(kind, b'ftyp')
+                brands = [data[i:i + 4] for i in range(16, size, 4)
+                          if data[i:i + 4] not in (b'mp41', b'mp42')]
+                output.write_bytes(core.mp4_box(b'ftyp', data[8:16] + b''.join(brands)) + data[size:])
+                probe = self.independent_probe(output)
+                tags = probe['format']['tags']
+                self.assertEqual(tags['major_brand'], major)
+                self.assertIn('iso6', tags['compatible_brands'])
+                self.assertNotIn('mp41', tags['compatible_brands'])
+                self.assertNotIn('mp42', tags['compatible_brands'])
+                self.assertEqual([(s['codec_type'], s['codec_name'], s['nb_read_frames']) for s in probe['streams']],
+                                 [('video', 'h264', '1')])
+                self.independent_decode(output)
+                receipt = video.verify_export(output, request, root=self.root)
+                self.assert_receipt(receipt, output)
+                self.assertEqual(receipt['frame_count'], 1)
+                self.assertEqual(receipt['decode']['exit_status'], 0)
 
     def test_actual_fragmented_mp4_with_large_leading_free_passes_public_verifier(self):
         source = video.build_source(self.root, self.paths[:1], fps=self.source['fps'], origin='synthetic')
@@ -208,13 +219,29 @@ class SilentMedia(core.SilentContracts):
         output, request = self.make_native_fragmented_mp4(2048, 'empty_moov+default_base_moof+frag_every_frame')
         self.assert_receipt(video.verify_export(output, request, root=self.root), output)
 
-    def test_native_dash_mp4_with_per_frame_indexes_exceeding_base_box_budget(self):
-        # FFmpeg writes one sidx box ahead of every fragment for DASH.
+    def test_native_dash_mp4_with_per_segment_types_and_indexes_exceeding_base_box_budget(self):
         count = video.MAX_CONTAINER_BOXES
-        output, request = self.make_native_fragmented_mp4(count, '+dash+frag_every_frame')
+        output, request = self.make_native_fragmented_mp4(count, '+dash+frag_every_frame+skip_trailer')
+        # Each FFmpeg index starts a segment. Insert the segment type before the
+        # index to preserve both the index-relative and fragment-relative offsets.
+        styp = core.mp4_box(b'styp', b'msdh' + b'\0' * 4 + b'msdhmsix')
+        data = output.read_bytes()
+        segments = bytearray()
+        offset = 0
+        while offset < len(data):
+            size, kind = struct.unpack_from('>I4s', data, offset)
+            self.assertGreaterEqual(size, 8)
+            if kind == b'sidx':
+                segments.extend(styp)
+            segments.extend(data[offset:offset + size])
+            offset += size
+        output.write_bytes(segments)
         kinds = self.mp4_top_level_kinds(output)
-        self.assertEqual([kinds.count(kind) for kind in (b'sidx', b'moof', b'mdat')], [count] * 3)
-        self.assert_receipt(video.verify_export(output, request, root=self.root), output)
+        self.assertEqual([kinds.count(kind) for kind in (b'styp', b'sidx', b'moof', b'mdat')], [count] * 4)
+        self.independent_decode(output)
+        receipt = video.verify_export(output, request, root=self.root)
+        self.assert_receipt(receipt, output)
+        self.assertEqual(receipt['frame_count'], count)
 
     def test_native_mp4_with_per_frame_producer_reference_times_exceeding_base_box_budget(self):
         count = video.MAX_CONTAINER_BOXES

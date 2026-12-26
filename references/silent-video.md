@@ -105,22 +105,26 @@ families and protocols to local files. The verifier also checks the private
 snapshot's file type. WebM reads at most the first 64 KiB and requires the EBML
 document type `webm`. MP4 walks all top-level box extents on one open snapshot
 descriptor. The metadata budget is 4096 boxes and 64 KiB of headers and
-file-type data. After MP4 identification, a separate allowance covers one
-`moof`/`mdat` pair, one DASH `sidx` index, and one `prft` producer reference time
-per supported frame, including 64-bit box extents. Each box type has its own limit.
-After MP4 identification, a rejected file may require one eight-byte lookahead
-to classify the next box. The walk seeks past padding and media payloads. Extents must fit the captured file;
-extended sizes and a final size-zero box extending to EOF retain their defined
-meaning. Partial headers, invalid extents, exhausted budgets and repeated
-`ftyp` declarations fail. Exactly one `ftyp` is required, with a major brand of `mp41` or
-`mp42`. An `isom`, `iso2` through `iso9`, or `avc1` major brand also qualifies
-when the compatible brands include `mp41` or `mp42`. An `avc1` compatibility
-entry alone is insufficient. QuickTime, 3GP and 3G2 major brands are rejected
-even if they list MP4 compatibility. This distinguishes containers that ffprobe
-reports under the same demuxer family. An edit list disguised as a supported
-media file is refused before following its referenced inputs. Failure
-transcripts exclude unrelated metadata and
-replace command-owned paths, including a path cut at a UTF-8 capture boundary.
+file-type data. After `ftyp`, separate allowances cover one `moof`/`mdat`
+pair, one DASH `styp` segment type, one `sidx` index, and one `prft` producer
+reference time per supported frame, including 64-bit box extents. Each box type
+has its own limit. After `ftyp`, a rejected file may require one eight-byte
+lookahead to classify the next box. The walk seeks past padding and media
+payloads. Extents must fit the captured file. Extended sizes and a final
+size-zero box extending to EOF retain their defined meaning. Partial headers,
+invalid extents, exhausted budgets and repeated
+`ftyp` declarations fail. The single `ftyp` can declare `mp41` or `mp42` as
+its major brand, or list either as a compatible brand with an `isom`, `iso2`
+through `iso9`, or `avc1` major brand. Without `mp41` or `mp42`, a file can
+qualify with an ISO base major brand from that list, or with an `avc1` major
+brand and an ISO base compatible brand from that list. This requires a `moov`
+followed by `moof` and `mdat` in that order. A standalone DASH media segment
+lacks the required `ftyp`. QuickTime, 3GP and 3G2 major brands are rejected
+even if they list MP4 compatibility. This distinguishes declared file types
+that ffprobe reports under the same demuxer family. An edit list disguised as a
+supported media file is refused before following its referenced inputs. Failure
+transcripts exclude unrelated metadata and replace command-owned paths,
+including a path cut at a UTF-8 capture boundary.
 Their matching spellings also cover POSIX filesystem bytes that decode to
 replacement characters in a native tool's transcript.
 
@@ -132,7 +136,9 @@ positive regression constructs a one-frame H.264 fragmented MP4 with a
 and exercises actual strict decode plus Python and CLI verification. A separate
 native control verifies a final `mdat` whose size is zero (extends to EOF).
 The native suite also verifies an FFmpeg export with 4096 per-frame `prft` boxes
-through the CLI and revalidates the resulting receipt.
+through the CLI and revalidates the resulting receipt. It verifies fragmented
+H.264 files without an explicit MP4 version brand and a 4096-segment DASH file
+with a `styp` and `sidx` per segment.
 
 It requires exactly one video and zero audio/subtitle/data/attachment streams;
 checks the explicit codec, container, pixel format, resolution, square samples,
