@@ -200,16 +200,24 @@ MAX_ICC_BYTES = 1024**2
 
 
 @lru_cache(maxsize=8)
-def _srgb_transform(profile):
+def _srgb_transforms(profile):
     """Keep transforms that preserve the reference grid for reuse across frames."""
     levels = range(0, 256, 15)
-    colors = Image.new('RGB', (len(levels)**2, len(levels)))
-    colors.putdata([(r, g, b) for r in levels for g in levels for b in levels])
     try:
-        transform = ImageCms.buildTransform(
-            ImageCms.ImageCmsProfile(io.BytesIO(profile)), ImageCms.createProfile('sRGB'),
-            'RGB', 'RGB', renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC)
-        return transform if _colors_match(colors, transform) else None
+        source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        srgb = ImageCms.createProfile('sRGB')
+        relative = ImageCms.Intent.RELATIVE_COLORIMETRIC
+        declared = ImageCms.Intent(ImageCms.getDefaultIntent(source))
+        intents = (relative,) if declared == relative else (relative, declared)
+        transforms = []
+        with Image.new('RGB', (len(levels)**2, len(levels))) as colors:
+            colors.putdata([(r, g, b) for r in levels for g in levels for b in levels])
+            for intent in intents:
+                transform = ImageCms.buildTransform(source, srgb, 'RGB', 'RGB', renderingIntent=intent)
+                if not _colors_match(colors, transform):
+                    return None
+                transforms.append(transform)
+        return tuple(transforms)
     except (ImageCms.PyCMSError, ImportError, OSError, TypeError, ValueError):
         return None
 
@@ -220,26 +228,17 @@ def _colors_match(colors, transform):
             return all(high <= 2 for _, high in difference.getextrema())
 
 
-def _icc_chunk_is_srgb(data, start, end, image):
+def _icc_chunk_transforms(data, start, end):
     end = min(end, len(data))
     separator = data.find(b'\0', start, end)
     if separator < 0 or separator + 1 >= end or data[separator + 1] != 0:
-        return False
+        return None
     inflate = zlib.decompressobj()
     try:
         profile = inflate.decompress(memoryview(data)[separator + 2:end], MAX_ICC_BYTES)
     except zlib.error:
-        return False
-    transform = _srgb_transform(profile) if inflate.eof else None
-    if transform is None:
-        return False
-    if image is not None:
-        # Even a profile that preserves the grid can change colors between probes.
-        for top in range(0, image.height, 64):
-            with image.crop((0, top, image.width, min(top + 64, image.height))) as rows:
-                if not _colors_match(rows, transform):
-                    return False
-    return True
+        return None
+    return _srgb_transforms(profile) if inflate.eof else None
 
 
 def _chunk_is_srgb(kind, value):
@@ -267,31 +266,40 @@ def _png_chunks(data):
         offset = end
 
 
-def _check_png_color(data, index, image=None):
-    has_icc = False
+def _color_error(index, kind):
+    return ValueError(f'source frame color is not sRGB at index {index} '
+                      f'(PNG {kind.decode()} chunk); convert it to sRGB first')
+
+
+def _check_png_color(data, index):
+    icc_bounds = None
     view = memoryview(data)
     for kind, offset, end in _png_chunks(data):
         if kind == b'iCCP':
-            has_icc = True
-            accepted = _icc_chunk_is_srgb(data, offset + 8, end - 4, image)
-        elif image is None and kind in COLOR_CHUNKS:
-            accepted = _chunk_is_srgb(kind, view[offset + 8:end - 4])
-        else:
-            continue
-        if not accepted:
-            raise ValueError('source frame color is not sRGB at index '+str(index)+
-                             ' (PNG '+kind.decode()+' chunk); convert it to sRGB first')
-    return has_icc
+            if icc_bounds is not None:
+                raise ValueError(f'source frame at index {index} has a duplicate PNG iCCP chunk')
+            icc_bounds = (offset + 8, end - 4)
+        elif kind in COLOR_CHUNKS and not _chunk_is_srgb(kind, view[offset + 8:end - 4]):
+            raise _color_error(index, kind)
+    if icc_bounds is None:
+        return ()
+    transforms = _icc_chunk_transforms(data, *icc_bounds)
+    if transforms is None:
+        raise _color_error(index, b'iCCP')
+    return transforms
 
 
 def _source_image(data, index, expected=None):
     # Check metadata before Pillow can refuse an oversized ICC profile without
-    # naming the chunk. After decoding, check every ICC profile on the raster.
-    has_icc = _check_png_color(data, index)
+    # naming the chunk. A profile can still change colors between grid probes.
+    transforms = _check_png_color(data, index)
     image = _image(data, expected)
-    if has_icc:
+    if transforms:
         try:
-            _check_png_color(data, index, image)
+            for top in range(0, image.height, 64):
+                with image.crop((0, top, image.width, min(top + 64, image.height))) as rows:
+                    if not all(_colors_match(rows, transform) for transform in transforms):
+                        raise _color_error(index, b'iCCP')
         except ValueError:
             image.close()
             raise

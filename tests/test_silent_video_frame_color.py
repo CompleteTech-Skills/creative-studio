@@ -69,19 +69,40 @@ def icc_profile(red, green, blue, curve):
     tags = {b'rXYZ': b'XYZ \0\0\0\0' + fixed(*red), b'gXYZ': b'XYZ \0\0\0\0' + fixed(*green),
             b'bXYZ': b'XYZ \0\0\0\0' + fixed(*blue), b'rTRC': tone, b'gTRC': tone, b'bTRC': tone,
             b'wtpt': b'XYZ \0\0\0\0' + fixed(.9505, 1, 1.0891)}
-    white = fixed(.9642, 1, .8249)
+    return icc_display_profile(tags)
+
+
+def icc_display_profile(tags, intent=ImageCms.Intent.PERCEPTUAL):
     table, body, start = b'', b'', 132 + 12 * len(tags)
     for name, value in tags.items():
         table += name + struct.pack('>II', start + len(body), len(value))
-        body += value
+        body += value + bytes(-len(value) % 4)
+    white = struct.pack('>3i', *(round(value * 65536) for value in (.9642, 1, .8249)))
     header = (struct.pack('>I', start + len(body)) + bytes(4) + bytes((2, 16, 0, 0)) + b'mntrRGB XYZ ' +
-              bytes(12) + b'acsp' + bytes(28) + white + bytes(48))
+              bytes(12) + b'acsp' + bytes(24) + numbers(intent) + white + bytes(48))
     return header + struct.pack('>I', len(tags)) + table + body
 
 
 SRGB_COLORANTS = ((.43607, .22249, .01392), (.38515, .71687, .09708), (.14307, .06061, .7141))
 P3_COLORANTS = ((.51512, .2412, -.00105), (.29198, .69225, .04189), (.1571, .06657, .78407))
 SRGB_CURVE = (2.4, 1/1.055, .055/1.055, 1/12.92, .04045)
+
+
+def srgb_sample(code):
+    value = code / 255
+    linear = value / 12.92 if value <= .04045 else ((value + .055) / 1.055)**2.4
+    return round(linear * 65535)
+
+
+def srgb_lookup(codes):
+    """ICC lut16Type with sRGB input curves and a D50 XYZ color cube."""
+    matrix = tuple(65536 if i % 4 == 0 else 0 for i in range(9))
+    inputs = struct.pack('>256H', *(srgb_sample(code) for code in codes)) * 3
+    cube = b''.join(struct.pack('>3H', *(round(32768 * sum(c * v for c, v in zip(corner, axis)))
+                                       for axis in zip(*SRGB_COLORANTS)))
+                    for corner in product((0, 1), repeat=3))
+    outputs = struct.pack('>2H', 0, 65535) * 3
+    return b'mft2\0\0\0\0\3\3\2\0' + numbers(*matrix) + struct.pack('>2H', 256, 2) + inputs + cube + outputs
 
 
 def iccp(profile, name=b'any name'):
@@ -117,6 +138,17 @@ class FrameColor(unittest.TestCase):
         for item, data in zip(inventory, copies):
             self.assertEqual((item['bytes'], item['sha256']), (len(data), hashlib.sha256(data).hexdigest()))
         return copies
+
+    def assert_rejected_on_read(self, names, request, message):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for label, read in (
+                    ('admission', lambda: video.build_source(self.root, names, FPS)),
+                    ('verification', lambda: video._snapshot(request, self.root, None)),
+                    ('staging', lambda: video._snapshot(request, self.root, directory))):
+                with self.subTest(path=label), self.assertRaisesRegex(ValueError, message):
+                    read()
+            self.assertFalse((directory / ('%06d.png' % request['source']['frames'][-1]['index'])).exists())
 
     def test_production_render_reaches_the_encoder_without_its_color_chunk(self):
         bundle = fixture_project(self.root / 'project')
@@ -242,11 +274,6 @@ class FrameColor(unittest.TestCase):
                             video.build_source(self.root, self.write(frames), FPS)
 
     def test_icc_curve_between_grid_colors_is_checked_on_frame_pixels(self):
-        def srgb_sample(code):
-            value = code / 255
-            linear = value / 12.92 if value <= .04045 else ((value + .055) / 1.055)**2.4
-            return round(linear * 65535)
-
         samples = [srgb_sample(121 if 122 <= code <= 127 else code) for code in range(256)]
         curve = b'curv\0\0\0\0' + numbers(len(samples)) + struct.pack('>256H', *samples)
         profile = icc_profile(*SRGB_COLORANTS, curve)
@@ -282,6 +309,64 @@ class FrameColor(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     video._snapshot(request, self.root, directory)
                 self.assertEqual(list(directory.iterdir()), [])
+
+    def test_icc_declared_intent_is_checked_on_the_grid_and_frame_pixels(self):
+        relative = ImageCms.Intent.RELATIVE_COLORIMETRIC
+        identity = srgb_lookup(range(256))
+        probes = Image.new('RGB', (18**2, 18))
+        probes.putdata(list(product(range(0, 256, 15), repeat=3)))
+        pixels = Image.new('RGB', (16, 8), (127, 127, 127))
+        white = b'XYZ \0\0\0\0' + numbers(63190, 65536, 54061)
+        original = plain(pixels)
+        names = self.write([original])
+        source = video.build_source(self.root, names, FPS)
+
+        def error(profile, colors, intent):
+            transform = ImageCms.buildTransform(profile, ImageCms.createProfile('sRGB'), 'RGB', 'RGB',
+                                                renderingIntent=intent)
+            with ImageCms.applyTransform(colors, transform) as converted:
+                return max(high for _, high in ImageChops.difference(colors, converted).getextrema())
+
+        for intent, tag in ((ImageCms.Intent.PERCEPTUAL, b'A2B0'), (ImageCms.Intent.SATURATION, b'A2B2')):
+            for comparison, low, high, changed in (('grid', 143, 158, probes), ('pixels', 122, 127, pixels)):
+                with self.subTest(intent=intent.name, comparison=comparison):
+                    tags = {b'wtpt': white, b'A2B0': identity, b'A2B1': identity, b'A2B2': identity}
+                    tags[tag] = srgb_lookup(low - 1 if low <= code <= high else code for code in range(256))
+                    profile = icc_display_profile(tags, intent)
+                    parsed = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+                    self.assertEqual(ImageCms.getDefaultIntent(parsed), intent)
+                    for colors in (probes, pixels):
+                        self.assertLessEqual(error(parsed, colors, relative), 2)
+                        if colors is changed:
+                            self.assertGreater(error(parsed, colors, intent), 2)
+                        else:
+                            self.assertLessEqual(error(parsed, colors, intent), 2)
+
+                    # Only the relative table should be used when it is also the declared intent.
+                    self.write([tagged(original, iccp(icc_display_profile(tags, relative)))])
+                    video.build_source(self.root, names, FPS)
+                    for after_pixels in (False, True):
+                        with self.subTest(after_pixels=after_pixels):
+                            frame = tagged(original, iccp(profile), after_pixels=after_pixels)
+                            self.write([frame])
+                            source['frames'][0].update(sha256=hashlib.sha256(frame).hexdigest(), bytes=len(frame))
+                            self.assert_rejected_on_read(names, video.make_request(source),
+                                                         r'not sRGB at index 0 \(PNG iCCP chunk\)')
+
+    def test_duplicate_icc_chunks_are_refused_before_decoding(self):
+        color = iccp(icc_profile(*SRGB_COLORANTS, SRGB_CURVE))
+        names = self.write([self.plain[0], tagged(self.plain[1], color)])
+        source = video.build_source(self.root, names, FPS)
+        for first_after, second_after in ((False, False), (False, True), (True, True)):
+            with self.subTest(first_after=first_after, second_after=second_after):
+                frame = tagged(self.plain[1], color, after_pixels=first_after)
+                frame = tagged(frame, color, after_pixels=second_after)
+                (self.root / names[1]).write_bytes(frame)
+                source['frames'][1].update(sha256=hashlib.sha256(frame).hexdigest(), bytes=len(frame))
+                # Let the first frame decode normally and confirm the reader never decodes the duplicate.
+                with patch.object(video, '_image', wraps=video._image) as decode:
+                    self.assert_rejected_on_read(names, video.make_request(source), r'index 1.*duplicate PNG iCCP chunk')
+                self.assertTrue(all(call.args[0] != frame for call in decode.call_args_list))
 
     def test_a_profile_is_unpacked_with_care(self):
         profile = icc_profile(*SRGB_COLORANTS, SRGB_CURVE)
