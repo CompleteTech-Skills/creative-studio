@@ -138,9 +138,10 @@ than the world schema.
   because the solver leaves that depth alone. Exact contact passes. The depth is exact
   for spheres and boxes at any rotation. Kinematic bodies count at their starting pose
   only, and two bodies that are both static or kinematic are not compared.
-  Before baking, Blender also checks its stored single-precision transforms and
-  collision mesh bounds; rounding at large offsets can turn an admitted pose into
-  an excessive overlap and cause the bake to be refused.
+  Before baking, Blender also checks the stored starting poses and single-precision
+  collision dimensions. Those dimensions come from the mesh bounds, and the
+  colliders are centered on the object origins. Rounding at large offsets can
+  turn an admitted pose into an excessive overlap and cause the bake to be refused.
   Admission allows a small floating-point rounding allowance at the pair's geometric
   scale. Poses from a settled run are not a resting start: a tall DIRECT stack may
   be refused on restart. To continue the motion, use a longer original run.
@@ -224,8 +225,9 @@ contains that exact geometry. Internal receipt/request/report object shapes and
 their backend/module observations must agree. Schema-valid integral JSON lengths
 are canonicalized before file I/O; malformed records return structured failures.
 Older caches whose starting overlaps exceed the current limit fail verification,
-frame and time inspection, and export. DIRECT-to-Blender replay also verifies the
-source cache first, so it cannot replay an affected cache.
+frame and time inspection, and export. Blender cache reads apply the same native
+overlap check to the retained starting sample and verified mesh data. DIRECT-to-Blender
+replay also verifies the source cache first, so it cannot replay an affected cache.
 Receipts are unsigned local evidence,
 not cryptographic reviewer identity or a fresh solver execution. A consumer must
 not reinterpret a supplied cache's receipt as human/production-art approval.

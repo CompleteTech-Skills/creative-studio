@@ -330,7 +330,9 @@ class InitialOverlapTests(unittest.TestCase):
         return physics._admit_world(world,world['solver']['backend'])
 
     def refuse(self,world):
-        return error_code(self,'PHYSICS_INITIAL_OVERLAP',lambda:self.admit(world))
+        error = error_code(self,'PHYSICS_INITIAL_OVERLAP',lambda:self.admit(world))
+        self.assertEqual(error.report['category'], 'invalid-input')
+        return error
 
     def test_reported_overlaps_are_refused_and_contact_is_admitted_on_both_backends(self):
         for backend in ('blender','pybullet'):
@@ -359,7 +361,8 @@ class InitialOverlapTests(unittest.TestCase):
         substeps=self.world(self.CUBE,[0,.4995,0]);self.admit(substeps)
         substeps['solver']['substeps']=10;self.refuse(substeps)
         # A coarse step must not hide a small body, or a thin floor, inside the other.
-        for shape,floor in [(dict(type='sphere',radius=.001),[10,.2,10]),(self.CUBE,[10,.002,10])]:
+        for shape,floor in [(dict(type='sphere',radius=.001),[10,.2,10]),
+                            (self.CUBE,[.002,.2,10]),(self.CUBE,[10,.002,10]),(self.CUBE,[10,.2,.002])]:
             rest=shape.get('radius',.5)
             self.admit(self.world(shape,[0,rest-.00019,0],rate=24,floor=floor))
             self.refuse(self.world(shape,[0,rest-.00021,0],rate=24,floor=floor))
@@ -401,17 +404,37 @@ class InitialOverlapTests(unittest.TestCase):
         other['transform']['translation'][2] -= 1e-7
         self.refuse(world)
 
+    def test_nearly_parallel_long_edges_with_a_common_rotation(self):
+        shape = dict(type='box', size=[1000,.1,.1])
+        world = self.world(shape, [0,0,0], backend='pybullet', rate=240,
+                           rotation=[.2,.3,.4,.8426149773176358])
+        world['solver']['substeps'] = 1000
+        world['fps'] = dict(numerator=240, denominator=1)
+        world['frame_range']['end'] = 2
+        first, second = world['bodies']
+        second['colliders'][0]['shape'] = deepcopy(shape)
+        second['transform'] = dict(translation=[.011147620050978512,.050295038152260316,.13170364917471114],
+                                   rotation=[.19999999996499823,.30000000022492673,.4000000003649339,.8426149770726233])
+        # Independent high-precision vertex projections give a 1.020 µm depth.
+        self.assertAlmostEqual(overlap(first, second), 1.020e-6, delta=2e-9)
+        self.assertAlmostEqual(overlap(second, first), 1.020e-6, delta=2e-9)
+        self.admit(world)
+        second['transform']['translation'] = [value*.999999 for value in second['transform']['translation']]
+        self.refuse(world)
+
     def test_declared_contact_tolerance_is_allowed_on_top(self):
         world=self.world(self.CUBE,[0,.45,0],backend='pybullet');self.refuse(world)
         world['solver']['stability']=dict(contact_penetration_tolerance=.05);self.admit(world)
-        world['bodies'][0]['transform']['translation'][1]=.448;self.refuse(world)
+        world['bodies'][0]['transform']['translation'][1]=.4495;self.admit(world)
+        world['bodies'][0]['transform']['translation'][1]=.448
+        self.assertIn('at most 0.0510417 m is allowed', str(self.refuse(world)))
 
     def test_only_pairs_that_can_push_a_dynamic_body_are_compared(self):
         world=self.world(self.CUBE,[0,3,0]);floor=world['bodies'][1]
         wall=deepcopy(floor);wall['id']='wall';wall['colliders'][0]['id']='wall-collider'
         world['bodies'].append(wall);self.admit(world)
         other=deepcopy(world['bodies'][0]);other['id']='other';other['colliders'][0]['id']='other-collider'
-        other['transform']['translation']=[.9,3,0];world['bodies'].insert(1,other)
+        other['transform']['translation']=[.9,3,0];world['bodies'].insert(2,other)
         self.assertIn('Bodies ball and other',str(self.refuse(world)))
         sunk=self.world(self.CUBE,[0,.4,0]);sunk['bodies'].reverse()
         self.assertIn('Bodies floor and ball',str(self.refuse(sunk)))
@@ -579,37 +602,6 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
             self.assertNotEqual(result.world_sha256,self.result.world_sha256)
         finally:self.backend.cleanup(prepared)
 
-    def test_blender_rejects_overlap_created_by_native_position_rounding(self):
-        if self.backend.backend_id != 'blender':
-            self.skipTest('Blender native precision regression')
-        world, payloads = build_inputs(backend='blender', dynamic_shape='box')
-        world['solver']['fixed_step'] = dict(numerator=1, denominator=2400)
-        world['frame_range']['end'] = 2
-        world['bodies'][0]['transform']['translation'] = [0,8193.00045,0]
-        world['bodies'][1]['transform']['translation'] = [0,8192.40050,0]
-        self.backend.validate_scene(world)
-        scene_path = world['scene']['path']
-        scene = json.loads(payloads[scene_path])
-        for node in scene['nodes']:
-            node['transform']['translation'] = next(body['transform']['translation'] for body in world['bodies'] if body['id'] == node['id'])
-        payloads[scene_path] = physics.canonical(scene)
-        scene_hash = hashlib.sha256(payloads[scene_path]).hexdigest()
-        world['scene']['sha256'] = scene_hash
-        project = json.loads(payloads['project.json'])
-        from scene3d_contracts import all_refs
-        for reference in all_refs(project):
-            if reference['path'] == scene_path:
-                reference['sha256'] = scene_hash
-        payloads['project.json'] = physics.canonical(project)
-        prepared = self.backend.prepare(world, payloads)
-        try:
-            error = error_code(self, 'PHYSICS_INITIAL_OVERLAP', lambda: self.backend.simulate(prepared))
-            self.assertIn('ball and floor', str(error))
-            self.assertIn('in Blender', str(error))
-            self.assertFalse((prepared.root/'scene.blend').exists())
-        finally:
-            self.backend.cleanup(prepared)
-
     def test_native_bake_consumption_is_distinct_from_solver_restart(self):
         if self.backend.backend_id=='blender':
             control=physics.parse((self.prepared.root/'native-consumption.json').read_bytes())
@@ -770,6 +762,72 @@ class PyBulletPhysicsLifecycleTests(BlenderPhysicsLifecycleTests):
             raise unittest.SkipTest('Optional PyBullet interpreter not configured; no readiness claimed.')
         cls.backend_class=lambda:physics.PyBulletBackend(path)
         super().setUpClass()
+
+
+@unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Explicit real physics backend test gate is not enabled.')
+class BlenderInitialOverlapTests(unittest.TestCase):
+    def prepare_box(self, *, fps, rate, height, floor=-.1, y_bounds=None):
+        from scene3d_contracts import all_refs
+
+        world, payloads = build_inputs(backend='blender', dynamic_shape='box')
+        world['fps'] = dict(numerator=fps, denominator=1)
+        world['solver']['fixed_step'] = dict(numerator=1, denominator=rate)
+        world['frame_range']['end'] = 2
+        documents = {name: json.loads(data) for name,data in payloads.items() if name.endswith('.json')}
+        scene_path = world['scene']['path']
+        for node, body, y in zip(documents[scene_path]['nodes'], world['bodies'], (height, floor)):
+            node['transform']['translation'] = body['transform']['translation'] = [0,y,0]
+        if y_bounds is not None:
+            lines = []
+            for line in payloads['ball.obj'].decode().splitlines():
+                if line.startswith('v '):
+                    _, x, y, z = line.split()
+                    line = f'v {x} {y_bounds[int(float(y) > 0)]:.17g} {z}'
+                lines.append(line)
+            payloads['ball.obj'] = ('\n'.join(lines)+'\n').encode()
+            asset = documents['ball-asset.json']
+            asset['bounds']['minimum'][1], asset['bounds']['maximum'][1] = y_bounds
+            asset['resources']['bytes'] = len(payloads['ball.obj'])
+            world['assets'][0]['sha256'] = physics.digest(payloads['ball.obj'])
+        for name in ('ball-asset.json', 'floor-asset.json', scene_path, 'project.json'):
+            document = documents[name]
+            for ref in all_refs(document):
+                ref['sha256'] = physics.digest(payloads[ref['path']])
+            payloads[name] = physics.canonical(document)
+        world['scene']['sha256'] = physics.digest(payloads[scene_path])
+        self.backend = physics.BlenderBackend()
+        self.backend.validate_scene(world)
+        prepared = self.backend.prepare(world, payloads)
+        self.addCleanup(self.backend.cleanup, prepared)
+        return prepared
+
+    def assert_refused_before_save(self, prepared, depth, allowed):
+        error = error_code(self, 'PHYSICS_INITIAL_OVERLAP', lambda: self.backend.simulate(prepared))
+        self.assertIn(f'ball and floor start {depth} m inside each other in Blender', str(error))
+        self.assertIn(f'at most {allowed} m is allowed', str(error))
+        self.assertFalse((prepared.root/'scene.blend').exists())
+
+    def test_blender_rejects_overlap_created_by_native_position_rounding(self):
+        prepared = self.prepare_box(fps=24, rate=2400, height=8193.00045, floor=8192.40050)
+        self.assert_refused_before_save(prepared, '0.000390626', '0.000104167')
+
+    def test_blender_rejects_overlap_from_a_longer_asymmetric_box(self):
+        prepared = self.prepare_box(fps=240, rate=240000, height=.5, y_bounds=(-.5, .5+2**-18))
+        self.assert_refused_before_save(prepared, '1.90735e-06', '1.04167e-06')
+
+    def test_blender_admits_contact_with_shifted_mesh_bounds(self):
+        prepared = self.prepare_box(fps=240, rate=240000, height=.5, y_bounds=(-.5-2**-18, .5-2**-18))
+        result = self.backend.simulate(prepared)
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)/'cache'
+            self.backend.bake(result, cache)
+            self.assertEqual(self.backend.inspect(cache, 0)['bodies'][0]['translation'][1], .5)
+
+    def test_blender_rounds_the_bounds_difference_to_native_precision(self):
+        unit = 2**-25
+        prepared = self.prepare_box(fps=240, rate=240000, height=.5-33*unit,
+                                    y_bounds=(-.5+unit, .5+4*unit))
+        self.assert_refused_before_save(prepared, '1.04308e-06', '1.04167e-06')
 
 
 if __name__=='__main__':unittest.main()

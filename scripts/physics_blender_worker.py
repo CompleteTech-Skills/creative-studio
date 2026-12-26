@@ -136,26 +136,37 @@ def consumption_control(root, job):
         consumption_demonstrated=cache_error <= 1e-5 and distance > .01)
 
 
+def sample_bodies(bodies, *, initial):
+    graph = bpy.context.evaluated_depsgraph_get()
+    states = []
+    for body in bodies:
+        obj = bpy.data.objects.get(body['id'])
+        if obj is None:
+            raise ValueError('A physical object disappeared during simulation.')
+        native_matrix = obj.evaluated_get(graph).matrix_world
+        matrix = BASIS.transposed() @ native_matrix @ BASIS
+        translation, rotation, scale = matrix.decompose()
+        if initial:
+            # Bullet takes the object origin and extracts its quaternion in
+            # native coordinates. Rotate the vector part back to Y-up exactly.
+            q = native_matrix.to_quaternion()
+            rotation = [q.x, q.z, -q.y, q.w]
+        else:
+            rotation = [rotation.x, rotation.y, rotation.z, rotation.w]
+        if not all(math.isfinite(v) for v in (*translation, *rotation, *scale)) or max(map(abs, translation)) > 1_000_000:
+            raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY','Nonfinite or excessive physical state.')
+        if any(abs(s - 1.) > 1e-5 for s in scale):
+            raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY','Unexpected body scale after native evaluation.')
+        states.append(dict(id=body['id'], translation=list(translation), rotation=rotation))
+    return states
+
+
 def samples(scene, bodies, frames):
     global LAST_VALID_FRAME
     result = []
     for frame in frames:
         scene.frame_set(frame + 1)
-        graph = bpy.context.evaluated_depsgraph_get()
-        states = []
-        for body in bodies:
-            obj = bpy.data.objects.get(body['id'])
-            if obj is None:
-                raise ValueError('A physical object disappeared during simulation.')
-            matrix = BASIS.transposed() @ obj.evaluated_get(graph).matrix_world @ BASIS
-            translation, rotation, scale = matrix.decompose()
-            values = [*translation, rotation.x, rotation.y, rotation.z, rotation.w, *scale]
-            if not all(math.isfinite(v) for v in values) or max(abs(v) for v in translation) > 1_000_000:
-                raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY','Nonfinite or excessive physical state.')
-            if any(abs(s - 1.) > 1e-5 for s in scale):
-                raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY','Unexpected body scale after native evaluation.')
-            states.append(dict(id=body['id'], translation=list(translation),
-                               rotation=[rotation.x, rotation.y, rotation.z, rotation.w]))
+        states = sample_bodies(bodies, initial=frame == 0)
         result.append(dict(frame=frame, bodies=states))
         LAST_VALID_FRAME=frame
     return result
@@ -216,43 +227,6 @@ def preview(root,scene,bodies, replay_framing=None):
     return dict(path='preview.png',sha256=hashlib.sha256((root/'preview.png').read_bytes()).hexdigest(),
                 engine='Cycles',device='CPU',width=128,height=128,samples=4,
                 scope='neutral solver diagnostic only',visual_review='not-performed')
-
-
-def check_native_overlap(world):
-    """Check the float-backed transforms and mesh bounds used by Blender's shapes."""
-    from itertools import combinations
-    native = []
-    for body in world['bodies']:
-        obj = bpy.data.objects[body['id']]
-        # Bounding-box coordinates and object transform are the inputs to the
-        # native box/sphere collision shapes, in Blender's coordinate system.
-        bounds = [list(vertex) for vertex in obj.bound_box]
-        low = [min(v[i] for v in bounds) for i in range(3)]
-        high = [max(v[i] for v in bounds) for i in range(3)]
-        center = obj.matrix_world @ Vector([(a+b)/2 for a,b in zip(low,high)])
-        q = obj.matrix_world.to_quaternion()
-        size = [b-a for a,b in zip(low,high)]
-        shape = body['colliders'][0]['shape']
-        actual = dict(type='box', size=size) if shape['type'] == 'box' else dict(type='sphere', radius=max(size)/2)
-        native.append(dict(id=body['id'], mode=body['mode'],
-            transform=dict(translation=list(center), rotation=[q.x,q.y,q.z,q.w]),
-            colliders=[dict(shape=actual)]))
-    step = world['solver']['fixed_step']['numerator'] / world['solver']['fixed_step']['denominator'] / world['solver']['substeps']
-    def thickness(body):
-        shape = body['colliders'][0]['shape']
-        return 2*shape['radius'] if shape['type'] == 'sphere' else min(shape['size'])
-    for (first, a), (second, b) in combinations(zip(world['bodies'], native), 2):
-        if 'dynamic' not in (first['mode'], second['mode']):
-            continue
-        allowed = min(.25*step, .1*min(thickness(first), thickness(second)))
-        depth = overlap(a, b)
-        scale = max(allowed, *(abs(x-y) for x,y in zip(a['transform']['translation'],b['transform']['translation'])),
-                    *(dimension for item in (a,b) for dimension in
-                      (item['colliders'][0]['shape'].get('size') or [2*item['colliders'][0]['shape']['radius']])))
-        if depth > allowed + 64*math.ulp(scale):
-            raise NativeFailure('PHYSICS_INITIAL_OVERLAP',
-                'Bodies %s and %s start %.6g m inside each other in Blender; at most %.6g m is allowed at this solver step. Move them apart.' %
-                (first['id'], second['id'], depth, allowed))
 
 
 def create(root, job):
@@ -343,7 +317,10 @@ def create(root, job):
     cache.frame_end = scene.frame_end
     scene.frame_set(1)
     bpy.context.view_layer.update()
-    check_native_overlap(world)
+    starting_poses = sample_bodies(world['bodies'], initial=True)
+    failure = blender_initial_overlap(world, starting_poses, job['meshes'])
+    if failure is not None:
+        raise NativeFailure('PHYSICS_INITIAL_OVERLAP', failure)
     bpy.ops.wm.save_as_mainfile(filepath=str(root / 'scene.blend'))
     with bpy.context.temp_override(scene=scene, point_cache=cache):
         outcome = bpy.ops.ptcache.bake(bake=True)

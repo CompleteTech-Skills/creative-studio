@@ -4,8 +4,16 @@ This module never imports or runs a solver. Native Scene3D owns authored tracks;
 rigid-body motion is an explicit animation authority, never a dynamic trajectory.
 """
 from copy import deepcopy
-import math
 from fractions import Fraction
+from itertools import combinations
+import math
+from struct import Struct
+
+
+_FLOAT32 = Struct('=f')
+# Blender's Bullet pushes by about a fifth of the overlap per step.
+MAX_OVERLAP_SPEED = .25
+MAX_OVERLAP_SHARE = .1
 
 
 def volume(shape):
@@ -46,39 +54,132 @@ def overlap(first, second):
     offset = [b-a for a,b in zip(first['transform']['translation'], second['transform']['translation'])]
     shapes = [body['colliders'][0]['shape'] for body in (first,second)]
     axes = [[] if shape['type'] == 'sphere' else _axes(body['transform']['rotation']) for body,shape in zip((first,second),shapes)]
+    if not any(axes):
+        return sum(shape['radius'] for shape in shapes) - math.hypot(*offset)
     directions = [*axes[0], *axes[1]]
-    if not directions:
-        directions = [offset]
-    elif all(axes):
-        directions += [[a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]] for a in axes[0] for b in axes[1]]
-    else:
+    if not all(axes):
         # The sphere may touch an edge or corner: add the way to the box's nearest point.
         box = 0 if axes[0] else 1
         excess = []
         for axis,size in zip(axes[box], shapes[box]['size']):
-            along = sum(a*b for a,b in zip(axis, offset))
+            along = _dot(axis, offset)
             excess.append(math.copysign(max(0., abs(along)-size/2), along))
         directions.append([sum(axis[i]*x for axis,x in zip(axes[box], excess)) for i in range(3)])
-    depths = []
+    half_sizes = [[size/2 for size in shape['size']] if own else [shape['radius']]
+                  for own, shape in zip(axes, shapes)]
+    depth = math.inf
     for direction in directions:
         length = math.hypot(*direction)
-        if length == 0:
-            continue  # Parallel edges, or a center inside the box; the faces decide.
-        direction = [component / length for component in direction]
-        reach = sum(shape['radius'] if not own else
-                    sum(abs(sum(a*b for a,b in zip(axis, direction)))*size/2 for axis,size in zip(own, shape['size']))
-                    for own,shape in zip(axes, shapes))
-        depths.append(reach-abs(sum(a*b for a,b in zip(direction, offset))))
-    # Only spheres that share a center have no direction left.
-    return min(depths, default=sum(shape.get('radius', 0) for shape in shapes))
+        if length:
+            depth = min(depth, _projected_depth([v/length for v in direction], axes, half_sizes, offset))
+    if all(axes):
+        depth = min(depth, _edge_depth(first, second, axes, half_sizes, offset))
+    return depth
+
+
+def _dot(left, right):
+    return sum(a*b for a,b in zip(left, right))
+
+
+def _cross(a, b):
+    return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]
+
+
+def _projected_depth(direction, axes, half_sizes, offset):
+    reach = sum(sum(abs(_dot(axis, direction))*half for axis,half in zip(own, sizes))
+                if own else sizes[0] for own,sizes in zip(axes, half_sizes))
+    return reach - abs(_dot(direction, offset))
+
+
+def _edge_depth(first, second, axes, half_sizes, offset):
+    rotations = [body['transform']['rotation'] for body in (first, second)]
+    if rotations[0] == rotations[1] or all(a == -b for a,b in zip(*rotations)):
+        return math.inf  # For identical box bases the face axes suffice.
+    depth = math.inf
+    exact_axes = None
+    for i, a in enumerate(axes[0]):
+        for j, b in enumerate(axes[1]):
+            direction = _cross(a, b)
+            length = math.hypot(*direction)
+            # Keep the normalization factor below eight on the float path.
+            if length >= .125:
+                candidate = _projected_depth([v/length for v in direction], axes, half_sizes, offset)
+            else:
+                # Cancellation in a short cross product is amplified by
+                # normalization. Keep the rotation matrices, cross product
+                # and projections exact until the final conversion to meters.
+                if exact_axes is None:
+                    exact_axes = [_axes(list(map(Fraction, q))) for q in rotations]
+                    exact_sizes = [list(map(Fraction, sizes)) for sizes in half_sizes]
+                    exact_offset = [Fraction(y)-Fraction(x) for x,y in zip(
+                        first['transform']['translation'], second['transform']['translation'])]
+                edge = _cross(exact_axes[0][i], exact_axes[1][j])
+                scale = max(map(abs, edge))
+                if not scale:
+                    continue  # The edges are exactly parallel.
+                direction = [v/scale for v in edge]
+                candidate = _projected_depth(direction, exact_axes, exact_sizes, exact_offset)/math.hypot(*direction)
+            depth = min(depth, candidate)
+    return depth
 
 
 def _axes(rotation):
-    norm = math.hypot(*rotation)
-    x,y,z,w = (value/norm for value in rotation)
-    return [[1-2*(y*y+z*z), 2*(x*y+z*w), 2*(x*z-y*w)],
-            [2*(x*y-z*w), 1-2*(x*x+z*z), 2*(y*z+x*w)],
-            [2*(x*z+y*w), 2*(y*z-x*w), 1-2*(x*x+y*y)]]
+    x,y,z,w = rotation
+    factor = 2 / (x*x + y*y + z*z + w*w)
+    return [[1-factor*(y*y+z*z), factor*(x*y+z*w), factor*(x*z-y*w)],
+            [factor*(x*y-z*w), 1-factor*(x*x+z*z), factor*(y*z+x*w)],
+            [factor*(x*z+y*w), factor*(y*z-x*w), 1-factor*(x*x+y*y)]]
+
+
+def _dimensions(body):
+    shape = body['colliders'][0]['shape']
+    return shape['size'] if shape['type'] == 'box' else [2*shape['radius']]
+
+
+def initial_overlap_message(world, *, blender_bodies=None):
+    """Describe the first disallowed initial overlap, if any."""
+    solver = world['solver']
+    step = float(Fraction(solver['fixed_step']['numerator'], solver['fixed_step']['denominator']) / solver['substeps'])
+    slop = solver.get('stability', {}).get('contact_penetration_tolerance', 0)
+    declared = world['bodies']
+    bodies = declared if blender_bodies is None else blender_bodies
+    thickness = {body['id']: min(_dimensions(body)) for body in declared}
+    # Joint and collision-mask controls are refused by world admission.
+    for first, second in combinations(bodies, 2):
+        if 'dynamic' not in (first['mode'], second['mode']):
+            continue
+        allowed = slop + min(step*MAX_OVERLAP_SPEED,
+                             min(thickness[first['id']], thickness[second['id']])*MAX_OVERLAP_SHARE)
+        depth = overlap(first, second)
+        # Allow a few rounding errors at the pair's geometric scale. The
+        # allowance must not grow with the absolute position in the world.
+        scale = max(allowed, *_dimensions(first), *_dimensions(second),
+                    *(abs(a-b) for a,b in zip(first['transform']['translation'], second['transform']['translation'])))
+        if depth > allowed + 64*math.ulp(scale):
+            where = ' in Blender' if blender_bodies is not None else ''
+            return ('Bodies %s and %s start %.6g m inside each other%s; at most %.6g m is allowed at this solver step. Move them apart.' %
+                    (first['id'], second['id'], depth, where, allowed))
+    return None
+
+
+def _float32(value):
+    return _FLOAT32.unpack(_FLOAT32.pack(value))[0]
+
+
+def blender_initial_overlap(world, poses, meshes):
+    """Check Blender's origin-centered shapes using the first native poses."""
+    native = []
+    for body, pose in zip(world['bodies'], poses):
+        # Mesh coordinates and bounds differences are single precision in
+        # Blender. Its change of basis is just a signed permutation, so the
+        # dimensions can be reconstructed in the retained pose's Y-up basis.
+        size = [_float32(_float32(max(axis)) - _float32(min(axis)))
+                for axis in zip(*meshes[body['id']]['vertices'])]
+        shape = body['colliders'][0]['shape']
+        actual = dict(type='box', size=size) if shape['type'] == 'box' else dict(type='sphere', radius=max(size)/2)
+        native.append(dict(id=body['id'], mode=body['mode'], transform=pose,
+                           colliders=[dict(shape=actual)]))
+    return initial_overlap_message(world, blender_bodies=native)
 
 
 def sleep_settings(body):
