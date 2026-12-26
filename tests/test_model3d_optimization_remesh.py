@@ -44,6 +44,34 @@ class Remesh(unittest.TestCase):
         np.testing.assert_array_equal(result.mesh.positions[:4],positions[:4])
         self.assertEqual(result.report['protected_boundary_vertices'],4)
         self.assertEqual(len(result.mesh.triangles),4)
+    def test_subcell_handle_cannot_disappear_from_closed_shell(self):
+        # Square tube with a hole through its center, all in one unit cell.
+        corners=np.array([[-1,-1],[1,-1],[1,1],[-1,1]])
+        positions=[]
+        for radius,z in [(.3,2.4),(.3,2.6),(.1,2.6),(.1,2.4),(2.5,1)]:
+            positions.extend([[x,y,z] for x,y in .5+radius*corners])
+        positions.append([.5,.5,0])
+        faces=[]
+        def quad(a,b,c,d):
+            faces.extend([[a,b,c],[a,c,d]])
+        for ring in range(4):
+            for i in range(4):
+                if ring==3 and i==0:
+                    continue  # Leave one bottom quad open for the attachment.
+                a,b=4*ring,4*((ring+1)%4)
+                j=(i+1)%4
+                quad(a+i,a+j,b+j,b+i)
+        rim=[0,1,13,12]
+        for i in range(4):
+            j=(i+1)%4
+            quad(16+i,16+j,rim[j],rim[i])
+            faces.append([16+j,16+i,20])
+        mesh=Mesh('handle',np.array(positions),np.array(faces))
+        fine=vertex_cluster_remesh(mesh,cell_size=.01,source_version='v')
+        self.assertEqual(fine.report['protected_boundary_vertices'],0)
+        with self.assertRaisesRegex(RigError,'Euler'):
+            vertex_cluster_remesh(mesh,cell_size=1,source_version='v')
+
     def test_rejects_attribute_and_morph_loss(self):
         for attribute in ['NORMAL','TEXCOORD_0','TANGENT']:
             mesh=self.sphere();mesh.attributes={attribute:np.zeros((len(mesh.positions),3))}

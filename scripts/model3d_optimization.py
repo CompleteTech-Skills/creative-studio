@@ -27,7 +27,9 @@ def mesh_hash(mesh):
     h=hashlib.sha256()
     h.update(json.dumps([mesh.id,mesh.name,mesh.region,mesh.material,mesh.source_node,
                          mesh.morph_defaults],sort_keys=True,allow_nan=False).encode())
-    arrays=[('positions',mesh.positions),('triangles',mesh.triangles)]
+    # Match the on-disk representation used by rig_models.save_geometry.
+    arrays=[('positions',np.asarray(mesh.positions,dtype='<f8')),
+            ('triangles',np.asarray(mesh.triangles,dtype='<u4'))]
     arrays += [('attribute:'+k,v) for k,v in sorted(mesh.attributes.items())]
     arrays += [('morph:'+n+':'+k,v) for n,t in sorted(mesh.morphs.items()) for k,v in sorted(t.items())]
     for key,a in arrays:
@@ -131,6 +133,11 @@ def compare_meshes(source,target,*,samples=DEFAULT_SAMPLES,resolution=64,pair_bu
 class LODResult:
     levels: tuple[Geometry,...]
     report: dict
+    receipt: bytes
+
+
+def _receipt(report):
+    return (json.dumps(report,sort_keys=True,indent=2,allow_nan=False)+'\n').encode()
 
 
 def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,max_distance=.1,min_silhouette_iou=.85,
@@ -180,30 +187,38 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
         require(result.vertex_count<=budgets.get('vertices',limits['vertices']) and result.triangle_count<=budgets.get('triangles',limits['triangles']),'MODEL3D_LOD_BUDGET','LOD exceeds hard asset budget.')
         require(result.triangle_count<levels[-1].triangle_count,'MODEL3D_LOD_REDUCTION','Each requested LOD must actually reduce triangle count; choose different explicit cells.')
         levels.append(result);reports.append(dict(level=len(levels)-1,cell_size=size,vertices=result.vertex_count,triangles=result.triangle_count,parts=parts))
-    return LODResult(tuple(levels),dict(schema_version=1,kind='hatch-model3d-lods',source_version=source_version,source_meshes={m.id:mesh_hash(m) for m in geometry.meshes},policy=dict(samples=samples,pair_budget=pair_budget,max_distance_m=float(max_distance),min_silhouette_iou=float(min_silhouette_iou),regenerate_normals=regenerate_normals,budgets=dict(budgets),per_part=copy.deepcopy(per_part),protected_vertices={k:list(v) for k,v in protected_vertices.items()},native_limits=dict(limits)),materials_sha256=hashlib.sha256(json.dumps(geometry.materials,sort_keys=True,allow_nan=False).encode()).hexdigest(),levels=reports,source_preserved=True,limitations=['Smooth position-only remeshing; no texture/UV/hard-edge/morph simplification.','Self-intersection measurements unavailable; source orientation/manifold/boundary gates execute.','Registry publication and nonmesh dependency invalidation remain with owning lifecycle service.']))
+    report=dict(schema_version=1,kind='hatch-model3d-lods',source_version=source_version,source_meshes={m.id:mesh_hash(m) for m in geometry.meshes},policy=dict(samples=samples,pair_budget=pair_budget,max_distance_m=float(max_distance),min_silhouette_iou=float(min_silhouette_iou),regenerate_normals=regenerate_normals,budgets=dict(budgets),per_part=copy.deepcopy(per_part),protected_vertices={k:list(v) for k,v in protected_vertices.items()},native_limits=dict(limits)),materials_sha256=hashlib.sha256(json.dumps(geometry.materials,sort_keys=True,allow_nan=False).encode()).hexdigest(),levels=reports,source_preserved=True,limitations=['Smooth position-only remeshing; no texture/UV/hard-edge/morph simplification.','Self-intersection measurements unavailable; source orientation/manifold/boundary gates execute.','Registry publication and nonmesh dependency invalidation remain with owning lifecycle service.'])
+    return LODResult(tuple(levels),report,_receipt(report))
 
 
 def export_lods(result,destination,*,format='glb',source_snapshot=None):
     """Exclusively publish all actual LOD exports, sourceLOD0 and reports together."""
     from model3d_interchange import export_mesh
     require(isinstance(result,LODResult),'MODEL3D_LOD_INPUT','Expected generated LOD result.')
-    require(len(result.levels)==len(result.report['levels'])+1 and result.report['source_meshes']=={m.id:mesh_hash(m) for m in result.levels[0].meshes},'MODEL3D_LOD_CHANGED','Source LOD changed after measurement.')
-    for level,record in zip(result.levels[1:],result.report['levels']):
+    try:
+        unchanged=_receipt(result.report)==result.receipt
+    except (TypeError,ValueError,OverflowError,RecursionError):
+        unchanged=False
+    require(unchanged,'MODEL3D_LOD_CHANGED','LOD report changed after measurement.')
+    report=json.loads(result.receipt)
+    limits=report['policy']['native_limits']
+    require(len(result.levels)==len(report['levels'])+1 and report['source_meshes']=={m.id:mesh_hash(m) for m in result.levels[0].meshes},'MODEL3D_LOD_CHANGED','Source LOD changed after measurement.')
+    for level,record in zip(result.levels[1:],report['levels']):
         require({p['mesh']:p['sha256'] for p in record['parts']}=={m.id:mesh_hash(m) for m in level.meshes},'MODEL3D_LOD_CHANGED','Measured LOD changed before export.')
     for level in result.levels:
-        require(hashlib.sha256(json.dumps(level.materials,sort_keys=True,allow_nan=False).encode()).hexdigest()==result.report['materials_sha256'],'MODEL3D_LOD_CHANGED','Measured materials changed before export.')
+        require(hashlib.sha256(json.dumps(level.materials,sort_keys=True,allow_nan=False).encode()).hexdigest()==report['materials_sha256'],'MODEL3D_LOD_CHANGED','Measured materials changed before export.')
     destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix='.model3d-lod-',dir=destination.parent))
     try:
         if source_snapshot is not None:
-            require(result.report['source_meshes']=={m.id:mesh_hash(m) for m in source_snapshot.model.geometry.meshes}
+            require(report['source_meshes']=={m.id:mesh_hash(m) for m in source_snapshot.model.geometry.meshes}
                     and source_snapshot.model.geometry.materials==result.levels[0].materials,'MODEL3D_LOD_CHANGED','Original snapshot differs from measured source.')
         for i,g in enumerate(result.levels):
             original=source_snapshot if i==0 else None
-            export_mesh(original.model.geometry if original else g,stage/f'lod{i}',format=format,source_snapshot=original)
-        descriptor=save_geometry(stage,result.levels[0])
+            export_mesh(original.model.geometry if original else g,stage/f'lod{i}',format=format,source_snapshot=original,limits=limits)
+        descriptor=save_geometry(stage,result.levels[0],limits=limits)
         (stage/'source.json').write_text(json.dumps(descriptor,sort_keys=True,indent=2)+'\n')
-        (stage/'lods.json').write_text(json.dumps(result.report,sort_keys=True,indent=2,allow_nan=False)+'\n')
+        (stage/'lods.json').write_bytes(result.receipt)
         _rename_no_replace(stage,destination)
     finally:
         if stage.exists():shutil.rmtree(stage)

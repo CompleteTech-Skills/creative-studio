@@ -112,6 +112,48 @@ class OptimizationTests(unittest.TestCase):
             before=(root/'lods.json').read_bytes()
             with self.assertRaises(Exception):export_lods(result,root)
             self.assertEqual((root/'lods.json').read_bytes(),before)
+    def test_retained_native_source_keeps_preview_current(self):
+        from unittest.mock import patch
+        from rig_models import load_geometry,save_geometry
+        self.mesh.positions=self.mesh.positions.astype(np.float32)
+        result=self.generate(limits={'source_bytes':100000})
+        with tempfile.TemporaryDirectory() as temp:
+            with patch('model3d_optimization.save_geometry',wraps=save_geometry) as save:
+                root=export_lods(result,Path(temp)/'lods')
+            self.assertEqual(save.call_args.kwargs['limits'],result.report['policy']['native_limits'])
+            self.assertEqual((root/'lods.json').read_bytes(),result.receipt)
+            source=load_geometry(root,json.loads((root/'source.json').read_text()))
+            deps={'preview':json.loads((root/'lods.json').read_text())['source_meshes']}
+            self.assertEqual(invalidated_derivatives(self.geometry,source,deps),[])
+            source.meshes[0].triangles[0]=source.meshes[0].triangles[0,::-1]
+            self.assertEqual(invalidated_derivatives(self.geometry,source,deps),['preview'])
+
+    def test_export_rejects_edited_policy_and_measurements(self):
+        result=self.generate(budgets={'triangles':500})
+        comparison=result.report['levels'][0]['parts'][0]['comparison']
+        for record,key,value in [(result.report['policy']['budgets'],'triangles',100),
+                                 (comparison,'sampled_surface_distance_max',0.)]:
+            with self.subTest(key=key),tempfile.TemporaryDirectory() as temp:
+                original=record[key]
+                record[key]=value
+                with self.assertRaises(RigError) as error:
+                    export_lods(result,Path(temp)/'lods')
+                self.assertEqual(error.exception.report['code'],'MODEL3D_LOD_CHANGED')
+                self.assertEqual(list(Path(temp).iterdir()),[])
+                record[key]=original
+
+    def test_combined_glb_respects_source_limit_before_publication(self):
+        for i in range(3):
+            part=copy.deepcopy(self.mesh)
+            part.id=f'part{i}'
+            self.geometry.meshes.append(part)
+        result=self.generate(limits={'source_bytes':30000},samples=8)
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(RigError) as error:
+                export_lods(result,Path(temp)/'lods')
+            self.assertEqual(error.exception.report['code'],'RIG_LIMIT_SOURCE')
+            self.assertEqual(list(Path(temp).iterdir()),[])
+
     def test_pinned_feature_vertices_stay_exact_and_measured_export_rejects_tamper(self):
         from model3d_optimization_remesh import vertex_cluster_remesh
         m=copy.deepcopy(self.mesh);m.attributes={}

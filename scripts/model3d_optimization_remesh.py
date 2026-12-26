@@ -161,6 +161,14 @@ def vertex_cluster_remesh(mesh: Mesh, *, cell_size, source_version, limits=None,
     require({tuple(map(int,e)) for e in boundary}==expected,'MODEL3D_REMESH_TOPOLOGY','Grid would change intentional open boundaries.')
     output=copy.deepcopy(mesh);output.positions=positions;output.triangles=triangles
     require(len(connected_components(output))==len(components),'MODEL3D_REMESH_TOPOLOGY','Grid would change disconnected component count.')
+    # For a triangulated manifold, 2*Euler = 2V - F - boundary edge count.
+    # Boundary edges are unchanged and clusters never span source components.
+    output_ids=np.empty(len(positions),dtype=np.int64)
+    output_ids[mapping]=component_id
+    def euler_terms(ids,faces):
+        return 2*np.bincount(ids)-np.bincount(ids[faces[:,0]],minlength=len(components))
+    require(np.array_equal(euler_terms(component_id,f),euler_terms(output_ids,triangles)),
+            'MODEL3D_REMESH_TOPOLOGY','Grid would change a component Euler characteristic.')
     # Recomputed smooth normals are explicit output derivatives, not source normals.
     output.attributes={'NORMAL':_normals(output)}
     source=dict(id=mesh.id,name=mesh.name,region=mesh.region,source_node=mesh.source_node,material=mesh.material,

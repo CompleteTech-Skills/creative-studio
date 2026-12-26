@@ -38,9 +38,10 @@ exactly; impossible combinations reject rather than move protected geometry.
 Hard edges and facial semantics are not inferred from an unannotated mesh.
 
 The remesher checks consistent manifold edges, vertex links, duplicate/degenerate
-faces, component count and surviving-face orientation. `repair_mesh` delegates
-explicit selected cleanup/orientation flags to the existing native copy-based
-topology operations. Hole filling remains the explicitly selected native
+faces, component count, Euler characteristic per component and surviving-face
+orientation. `repair_mesh` delegates the selected cleanup and orientation
+flags to the existing native copy-based topology operations. Hole filling
+remains the explicitly selected native
 `fill_planar_hole` workflow. Robust self-intersection detection is unavailable.
 
 Quality reports retain the selected distance/silhouette thresholds, normal
@@ -52,14 +53,18 @@ bounded; these measurements are not a continuous Hausdorff bound, all-view
 silhouette guarantee or artistic approval. Metric inputs require nonflat stable
 canonical geometry; unsupported numerical ranges fail with a structured code.
 
-`export_lods` verifies retained mesh/material hashes, exports actual GLB/glTF/OBJ
-assets through the native verified exporter, retains native source geometry and
-publishes a new directory exclusively. CLI imports capture immutable original
-files and store those originals with LOD0. Existing destinations are preserved.
+`export_lods` checks the report against the immutable receipt captured at
+generation and verifies retained mesh and material hashes. It applies the
+recorded native limits to every GLB/glTF/OBJ export and to native source
+storage, then publishes the assets and receipt in a new directory exclusively.
+CLI imports retain immutable copies of the original files with LOD0.
+Existing destinations are preserved.
 `invalidated_derivatives` checks each dependency against the current mesh hash.
 It returns IDs with missing or mismatched meshes and keeps rebuilt previews
-valid. The caller retains ownership of material/source dependency
-invalidation, revisions, registry publication, archives and review decisions.
+valid across native reloads by hashing positions as little-endian float64 and
+indices as little-endian uint32. The caller handles material and source
+dependency invalidation, revisions, registry publication, archives and review
+decisions.
 
 Run the standalone additive command (central `model3d.py` integration is separate):
 
