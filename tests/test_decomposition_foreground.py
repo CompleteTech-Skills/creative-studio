@@ -6,17 +6,24 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from PIL import Image, ImageDraw, PngImagePlugin
+import zlib
+from PIL import Image, ImageCms, ImageDraw, ImageFont, PngImagePlugin
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import decomposition_foreground as fg
 from asset_contracts import sha
 from character_decomposition import load_decomposition, rebuild_from_annotation, save_manifest
 from decomposition_package import export_decomposition, import_decomposition
+
+
+def png_chunk(kind, data):
+    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+
 
 def requires_foreground_publication(test):
     @functools.wraps(test)
@@ -79,7 +86,8 @@ class ForegroundContracts(unittest.TestCase):
                     overlay = Image.alpha_composite(overlay, Image.composite(tint, Image.new('RGBA', mask.size), mask))
                     draw = ImageDraw.Draw(overlay)
                     draw.rectangle(candidate['bbox'], outline=(255, 0, 255, 255), width=2)
-                    draw.text(candidate['bbox'][:2], candidate['id'] + ': ' + candidate['category'], fill=(255, 0, 255, 255))
+                    draw.text(candidate['bbox'][:2], candidate['id'] + ': ' + candidate['category'],
+                              fill=(255, 0, 255, 255), font=ImageFont.load_default_imagefont())
         overlay.save(self.root / 'overlay.png')
         self.receipt['overlay'] = fg._asset(self.root, 'overlay.png')
 
@@ -117,6 +125,7 @@ class ForegroundContracts(unittest.TestCase):
         # Distinct hidden RGB must not change any model input. Alpha controls
         # cover nearly transparent, fractional, nearly opaque and opaque pixels.
         controls = [(20, 60, 100, alpha) for alpha in (1, 127, 128, 254, 255)]
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
         source_bytes = []
         for index, hidden in enumerate(((0, 0, 0), (255, 0, 255), (25, 190, 77))):
             with self.subTest(hidden=hidden):
@@ -126,7 +135,7 @@ class ForegroundContracts(unittest.TestCase):
                 source = stage / 'source/original.png'
                 rgba = Image.new('RGBA', (1 + len(controls), 1))
                 rgba.putdata([(*hidden, 0), *controls])
-                rgba.save(source)
+                rgba.save(source, icc_profile=profile)
                 before = source.read_bytes()
                 source_bytes.append(before)
                 fg.atomic_json(stage / 'input.json', {'asset': fg._asset(stage, 'source/original.png')})
@@ -146,6 +155,8 @@ class ForegroundContracts(unittest.TestCase):
                 self.assertEqual(normalized, tuple(value / 255 for pixel in expected for value in pixel))
                 self.assertEqual(source.read_bytes(), before)
                 with Image.open(source) as retained, Image.open(stage / 'overlay.png') as overlay:
+                    self.assertEqual(retained.info['icc_profile'], profile)
+                    self.assertNotIn('icc_profile', overlay.info)
                     self.assertEqual(retained.tobytes(), rgba.tobytes())
                     self.assertEqual(overlay.tobytes(), rgba.tobytes())
                 self.assertEqual(fg.read_json(stage / 'output.json')['candidates'], [])
@@ -197,6 +208,51 @@ class ForegroundContracts(unittest.TestCase):
             self.save()
             with self.subTest(renderer=renderer), self.assertRaisesRegex(ValueError, 'overlay disagrees'):
                 fg.load(self.root)
+
+    def install_historical_overlay(self, style):
+        size = (168, 38)
+        source = self.root / 'source/original.png'
+        Image.new('RGBA', size, (24, 60, 90, 77)).save(source)
+        self.receipt['source'].update(width=size[0], height=size[1], asset=fg._asset(self.root, 'source/original.png'))
+        masks = []
+        for candidate, (box, category) in zip(self.receipt['candidates'],
+                [((1, 2, 98, 24), 'traffic light'), ((31, 8, 151, 36), 'fire hydrant')]):
+            mask = Image.new('L', size)
+            mask.paste(255, box)
+            relative = candidate['mask']['path']
+            mask.save(self.root / relative)
+            candidate.update(mask=fg._asset(self.root, relative), bbox=list(box),
+                             category=category, pixels=fg.count(mask))
+            masks.append(mask)
+        fg.intersect(*masks).save(self.root / 'masks/overlap.png')
+        self.receipt['overlap'] = fg._asset(self.root, 'masks/overlap.png')
+        fixture = Path(__file__).parent / 'fixtures' / 'foreground-pre-v2' / f'{style}.png'
+        (self.root / 'overlay.png').write_bytes(fixture.read_bytes())
+        self.receipt['overlay'] = fg._asset(self.root, 'overlay.png')
+        self.receipt.pop('overlay_renderer', None)
+        self.save()
+
+    def test_retained_legacy_overlays_read_with_both_font_configurations(self):
+        for style in ('aileron', 'bitmap'):
+            self.install_historical_overlay(style)
+            for default in (ImageFont.load_default, ImageFont.load_default_imagefont):
+                with self.subTest(style=style, default=default.__name__), \
+                     patch.object(ImageFont, 'load_default', side_effect=default):
+                    self.assertEqual(fg.load(self.root), self.receipt)
+            self.receipt['candidates'][0]['category'] = 'person'
+            self.save()
+            with self.assertRaisesRegex(ValueError, 'overlay disagrees'):
+                fg.load(self.root)
+
+    @requires_foreground_publication
+    def test_selection_and_transport_read_retained_aileron_without_default_font(self):
+        self.install_historical_overlay('aileron')
+        home = Path(self.temp.name)
+        with patch.object(ImageFont, 'load_default', side_effect=ImageFont.load_default_imagefont):
+            selected = fg.select(self.root, ['candidate-1'], home / 'selected')
+            export_decomposition(home / 'selected', home / 'selected.zip')
+            import_decomposition(home / 'selected.zip', home / 'restored')
+            self.assertEqual(load_decomposition(home / 'restored')['character'], selected['character'])
 
     @requires_foreground_publication
     def test_source_only_historical_identity_requires_unique_selection(self):
@@ -478,6 +534,48 @@ class ForegroundContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'display metadata'):
                     fg._verified_image(path, sha(path), png_only=True)
 
+    def test_overlay_refuses_16_bit_samples_with_identical_decoded_pixels(self):
+        path = self.root / 'overlay.png'
+        with Image.open(path) as image:
+            expected = image.tobytes()
+            width, height = image.size
+        rows = []
+        stride = 4 * width
+        for start in range(0, len(expected), stride):
+            row = expected[start:start + stride]
+            rows.append(b'\0' + b''.join(bytes((high_byte, 123)) for high_byte in row))
+        path.write_bytes(b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', struct.pack('>2I5B', width, height, 16, 6, 0, 0, 0))
+                         + png_chunk(b'IDAT', zlib.compress(b''.join(rows))) + png_chunk(b'IEND', b''))
+        with Image.open(path) as decoded:
+            self.assertEqual(decoded.tobytes(), expected)
+        self.receipt['overlay'] = fg._asset(self.root, 'overlay.png')
+        self.save()
+        with self.assertRaisesRegex(ValueError, '8-bit RGBA'):
+            fg.load(self.root)
+
+    def test_overlay_refuses_display_metadata_with_identical_decoded_pixels(self):
+        path = self.root / 'overlay.png'
+        original = path.read_bytes()
+        with Image.open(path) as image:
+            overlay = image.copy()
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+        overlay.save(path, icc_profile=profile)
+        tagged = {
+            'ICC profile': path.read_bytes(),
+            'gamma': original[:33] + png_chunk(b'gAMA', struct.pack('>I', 100000)) + original[33:],
+            'pixel aspect ratio after IDAT': (original[:-12] + png_chunk(b'pHYs', struct.pack('>IIB', 2, 1, 0))
+                                              + original[-12:]),
+        }
+        for case, png in tagged.items():
+            with self.subTest(case=case):
+                path.write_bytes(png)
+                with Image.open(path) as decoded:
+                    self.assertEqual(decoded.tobytes(), overlay.tobytes())
+                self.receipt['overlay'] = fg._asset(self.root, 'overlay.png')
+                self.save()
+                with self.assertRaisesRegex(ValueError, 'display metadata'):
+                    fg.load(self.root)
+
     def test_current_runtime_counts_are_bound_and_historical_threads_remain_readable(self):
         self.assertEqual(fg.load(self.root)['parameters']['threads'],2)
         self.receipt['parameters']['threads']=1
@@ -528,34 +626,36 @@ class ForegroundContracts(unittest.TestCase):
         self.assertEqual(foreign.read_text(), 'untouched')
         self.assertEqual(list(moved.iterdir()), [])
 
-    @requires_foreground_publication
-    def test_propose_publishes_valid_receipt_with_backend_provenance(self):
+    def proposal_worker(self, command, **kwargs):
+        stage = Path(command[3])
+        self.assertIn(int(command[6]), kwargs['pass_fds'])
+        self.assertEqual(float(command[5]), .81)
+        kwargs['stdout'].write(b'synthetic worker diagnostic\n')
+        (stage / 'progress.txt').write_text('synthetic scratch note')
+        for relative in ('masks/candidate-1.png', 'masks/candidate-2.png',
+                         'masks/overlap.png', 'overlay.png'):
+            (stage / relative).write_bytes((self.root / relative).read_bytes())
+        output = {key: self.receipt[key] for key in ('candidates', 'overlap', 'overlay')}
+        output['runtime'] = {'torch_threads': 1, 'torch_interop_threads': 1}
+        fg.atomic_json(stage / 'output.json', output)
+        return fg.subprocess.CompletedProcess(command, 0)
+
+    def propose_synthetically(self, destination):
         versions = {'torch': '2.10.0+cpu', 'torchvision': '0.25.0+cpu'}
-        destination = Path(self.temp.name) / 'published'
-        source = self.root / 'source/original.png'
-
-        def worker(command, **kwargs):
-            stage = Path(command[3])
-            self.assertIn(int(command[6]), kwargs['pass_fds'])
-            self.assertEqual(float(command[5]), .81)
-            kwargs['stdout'].write(b'synthetic worker diagnostic\n')
-            (stage / 'progress.txt').write_text('synthetic scratch note')
-            for relative in ('masks/candidate-1.png', 'masks/candidate-2.png',
-                             'masks/overlap.png', 'overlay.png'):
-                (stage / relative).write_bytes((self.root / relative).read_bytes())
-            output = {key: self.receipt[key] for key in ('candidates', 'overlap', 'overlay')}
-            output['runtime'] = {'torch_threads': 1, 'torch_interop_threads': 1}
-            fg.atomic_json(stage / 'output.json', output)
-            return fg.subprocess.CompletedProcess(command, 0)
-
         with patch.object(fg, 'capabilities', return_value={'available': True, 'versions': versions}), \
              patch.object(fg, '_weight', return_value=Path('unused')), \
-             patch.object(fg.subprocess, 'run', side_effect=worker):
-            receipt = fg.propose(source, destination, weights='unused', enabled=True,
-                                 origin='Synthetic source', fixture=True, score_threshold=.81)
+             patch.object(fg.subprocess, 'run', side_effect=self.proposal_worker):
+            return fg.propose(self.root / 'source/original.png', destination, weights='unused', enabled=True,
+                              origin='Synthetic source', fixture=True, score_threshold=.81)
 
+    @requires_foreground_publication
+    def test_propose_publishes_valid_receipt_with_backend_provenance(self):
+        destination = Path(self.temp.name) / 'published'
+        source = self.root / 'source/original.png'
+        receipt = self.propose_synthetically(destination)
         self.assertEqual(fg.load(destination), receipt)
-        self.assertEqual({name: receipt['backend'][name] for name in versions}, versions)
+        self.assertEqual(receipt['backend']['torch'], '2.10.0+cpu')
+        self.assertEqual(receipt['backend']['torchvision'], '0.25.0+cpu')
         self.assertEqual(receipt['backend']['weights_sha256'], fg.MODEL_SHA256)
         self.assertEqual(receipt['source']['origin'], 'Synthetic source')
         self.assertTrue(receipt['source']['fixture'])
@@ -570,6 +670,57 @@ class ForegroundContracts(unittest.TestCase):
         self.assertTrue(all(not list(wrapper.iterdir()) for wrapper in destination.parent.glob('.foreground-*')))
         self.assertEqual(len(receipt['candidates']), 2)
         self.assertEqual(receipt['review_status'], 'pending')
+
+    def assert_destination_parent_replacement(self, publish, load):
+        home = Path(self.temp.name)
+        capture_snapshot = fg._capture_snapshot
+        rename_no_replace = fg._rename_no_replace
+
+        for before_rename in (True, False):
+            with self.subTest(before_rename=before_rename):
+                parent = home / f'parent-{before_rename}'
+                moved = home / f'moved-{before_rename}'
+                parent.mkdir()
+                destination = parent / 'output'
+
+                def move_parent():
+                    parent.rename(moved)
+                    parent.mkdir()
+                    (parent / 'foreign').write_text('untouched')
+
+                def capture(*args):
+                    result = capture_snapshot(*args)
+                    move_parent()
+                    return result
+
+                def rename(*args, **kwargs):
+                    # The pre-rename check has finished, and the FD still names the moved parent.
+                    move_parent()
+                    rename_no_replace(*args, **kwargs)
+
+                if before_rename:
+                    patch_point = patch.object(fg, '_capture_snapshot', side_effect=capture)
+                    message = 'parent changed before publication'
+                else:
+                    patch_point = patch.object(fg, '_rename_no_replace', side_effect=rename)
+                    message = 'was published, but the requested destination moved'
+                with patch_point, self.assertRaisesRegex(ValueError, message):
+                    publish(destination)
+                self.assertFalse(destination.exists())
+                self.assertEqual((parent / 'foreign').read_text(), 'untouched')
+                if before_rename:
+                    self.assertFalse((moved / destination.name).exists())
+                else:
+                    self.assertTrue(load(moved / destination.name))
+
+    @requires_foreground_publication
+    def test_proposal_reports_replaced_destination_parent(self):
+        self.assert_destination_parent_replacement(self.propose_synthetically, fg.load)
+
+    @requires_foreground_publication
+    def test_selection_reports_replaced_destination_parent(self):
+        self.assert_destination_parent_replacement(
+            lambda destination: fg.select(self.root, ['candidate-1'], destination), load_decomposition)
 
     @requires_foreground_publication
     def test_selection_namespace_replacement_preserves_foreign_tree(self):

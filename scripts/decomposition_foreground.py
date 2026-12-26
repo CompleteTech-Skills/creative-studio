@@ -5,6 +5,7 @@ no import, doctor or inference operation downloads code or weights.
 """
 from __future__ import annotations
 import argparse
+from functools import lru_cache
 import hashlib
 import io
 import importlib.metadata
@@ -12,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import time
@@ -43,6 +45,7 @@ RECEIPT_NAME = 'foreground-proposals.json'
 RETAINED_DIRECTORY = 'foreground-analysis'
 RETAINED_RECEIPT = f'{RETAINED_DIRECTORY}/{RECEIPT_NAME}'
 OVERLAY_RENDERER = 'mask-box-label-v2'
+LEGACY_AILERON = 'legacy-aileron'
 SELECTION_IDENTITY = 'source-mask-selected-ids-v1'
 OVERLAP_NOTE = 'Selected pixels shared with another candidate; not owned by this selection.'
 
@@ -72,7 +75,26 @@ def _safe_sha(path, maximum=MAX_SOURCE_BYTES):
     return hashlib.sha256(_record_bytes(path, maximum)).hexdigest()
 
 
-def _verified_image(path, expected_hash=None, *, png_only=False):
+def _check_overlay_png(data):
+    # Pillow decodes 16-bit RGBA as 8-bit RGBA. Check the original IHDR.
+    if (len(data) < 33 or data[:8] != b'\x89PNG\r\n\x1a\n' or
+            data[8:16] != b'\x00\x00\x00\x0dIHDR' or data[24:26] != b'\x08\x06'):
+        raise ValueError('foreground overlay must be encoded as 8-bit RGBA PNG')
+    # The worker emits only these chunks. This excludes color profiles, gamma,
+    # orientation, and presentation extensions even after the image data.
+    offset = 33
+    while offset + 12 <= len(data):
+        length, kind = struct.unpack_from('>I4s', data, offset)
+        offset += length + 12
+        if kind == b'IDAT':
+            continue
+        if kind == b'IEND' and length == 0 and offset == len(data):
+            return
+        raise ValueError('foreground overlay contains display metadata or noncanonical PNG chunks')
+    raise ValueError('foreground overlay has an invalid PNG chunk layout')
+
+
+def _verified_image(path, expected_hash=None, *, png_only=False, overlay=False):
     """Hash and decode the same bounded admitted bytes, never reopening a path."""
     path = Path(path)
     if path.suffix.lower() not in IMAGE_SUFFIXES:
@@ -80,6 +102,8 @@ def _verified_image(path, expected_hash=None, *, png_only=False):
     data = _record_bytes(path, MAX_SOURCE_BYTES)
     if expected_hash is not None and hashlib.sha256(data).hexdigest() != expected_hash:
         raise ValueError('proposal artifact hash mismatch: ' + str(path))
+    if overlay:
+        _check_overlay_png(data)
     try:
         with Image.open(io.BytesIO(data)) as image:
             if image.format not in ('PNG', 'WEBP', 'JPEG') or getattr(image, 'n_frames', 1) != 1:
@@ -171,6 +195,32 @@ def load(root):
     return _validate_receipt(root, receipt_bytes)
 
 
+@lru_cache(maxsize=1)
+def _aileron_glyphs():
+    # Pillow 13's Aileron Regular at size 10 uses BASIC layout, with integer
+    # advances and no kerning for printable ASCII. Retain its coverage samples
+    # so replay works without FreeType or the reader's built-in Aileron font.
+    with Image.open(Path(__file__).with_name('foreground-aileron-10.png')) as atlas:
+        advances = tuple(map(int, atlas.info['advances'].split()))
+        glyphs = []
+        for index, advance in enumerate(advances):
+            x, y = (index % 16) * 16, (index // 16) * 13
+            glyphs.append((atlas.crop((x, y, x + 16, y + 13)), advance))
+    return glyphs
+
+
+def _draw_aileron_label(draw, position, label, ink):
+    glyphs = _aileron_glyphs()
+    letters = [glyphs[ord(char) - 32] for char in label]
+    coverage = Image.new('L', (sum(advance for _, advance in letters) + 16, 13))
+    x = 0
+    for glyph, advance in letters:
+        # Compositing coverage first also reproduces overlapping antialiased glyphs.
+        coverage.paste(255, (x, 0, x + 16, 13), glyph)
+        x += advance
+    draw.bitmap((position[0] - 2, position[1]), coverage, fill=ink)
+
+
 def _draw_candidate(overlay, mask, candidate, renderer):
     """Composite one admitted instance in receipt order over the source pixels."""
     box = mask.getbbox()
@@ -182,12 +232,15 @@ def _draw_candidate(overlay, mask, candidate, renderer):
     ink = (255, 0, 255, 255)
     tint = Image.new('RGBA', mask.size, (255, 0, 255, 80))
     overlay = Image.alpha_composite(overlay, Image.composite(tint, Image.new('RGBA', mask.size), mask))
-    if renderer is None:
+    if renderer in (None, LEGACY_AILERON):
         # The original worker passed exclusive bounds directly to Pillow and
         # rendered its default font on the full canvas. Replay those exact pixels.
         draw = ImageDraw.Draw(overlay)
         draw.rectangle(box, outline=ink, width=2)
-        draw.text(box[:2], label, fill=ink)
+        if renderer == LEGACY_AILERON:
+            _draw_aileron_label(draw, box[:2], label, ink)
+        else:
+            draw.text(box[:2], label, fill=ink, font=ImageFont.load_default_imagefont())
     else:
         # Keep the inclusive outline and its label inside the half-open source box.
         region = overlay.crop(box)
@@ -220,8 +273,12 @@ def _validate_receipt(root, receipt_bytes):
     image = _verified_image(source_path, source['asset']['sha256'])
     if image.size != size:
         raise ValueError('source size mismatch')
-    expected_overlay = image.convert('RGBA')
-    support = binary(expected_overlay.getchannel('A'))
+    rgba = image.convert('RGBA')
+    renderer = receipt.get('overlay_renderer')
+    expected_overlays = {renderer: rgba}
+    if renderer is None:
+        expected_overlays[LEGACY_AILERON] = rgba
+    support = binary(rgba.getchannel('A'))
     occupied = Image.new('L', size); overlaps = Image.new('L', size)
     for candidate in receipt['candidates']:
         if candidate['confidence'] < receipt['parameters']['score_threshold']:
@@ -232,14 +289,16 @@ def _validate_receipt(root, receipt_bytes):
         if candidate['pixels'] != count(mask) or candidate['bbox'] != list(mask.getbbox() or []):
             raise ValueError('candidate geometry disagrees with mask')
         overlaps = union(overlaps, intersect(occupied, mask)); occupied = union(occupied, mask)
-        expected_overlay = _draw_candidate(expected_overlay, mask, candidate, receipt.get('overlay_renderer'))
+        for style, preview in expected_overlays.items():
+            expected_overlays[style] = _draw_candidate(preview, mask, candidate, style)
     overlap = _mask(root, receipt['overlap'], size)
     if overlap.tobytes() != overlaps.tobytes():
         raise ValueError('overlap mask disagrees with independent candidate masks')
-    overlay = _verified_image(safe_path(root, receipt['overlay']['path']), receipt['overlay']['sha256'], png_only=True)
+    overlay = _verified_image(safe_path(root, receipt['overlay']['path']), receipt['overlay']['sha256'], overlay=True)
     if overlay.size != size:
         raise ValueError('overlay size mismatch')
-    if overlay.mode != 'RGBA' or overlay.tobytes() != expected_overlay.tobytes():
+    actual_pixels = overlay.tobytes()
+    if overlay.mode != 'RGBA' or not any(actual_pixels == preview.tobytes() for preview in expected_overlays.values()):
         raise ValueError('foreground overlay disagrees with source and candidate masks')
     return receipt
 
@@ -295,13 +354,35 @@ def _worker(stage, weights, threshold):
         overlay = _draw_candidate(overlay, mask, candidates[-1], OVERLAY_RENDERER)
     # The derived overlay is displayed in admitted source-pixel coordinates.
     # Its encoded presentation must agree with those coordinates and alpha.
-    overlay.info.pop('transparency', None)
-    overlay.info.pop('exif', None)
+    overlay.info.clear()
     overlaps.save(stage / 'masks/overlap.png')
     overlay.save(stage / 'overlay.png')
     atomic_json(stage / 'output.json', {'candidates': candidates, 'overlap': _asset(stage, 'masks/overlap.png'),
                                         'overlay': _asset(stage, 'overlay.png'),
                                         'runtime': {'torch_threads': torch.get_num_threads(), 'torch_interop_threads': torch.get_num_interop_threads()}})
+
+
+def _publish_run(stage_fd, name, parent_fd, destination):
+    payload = os.stat(name, dir_fd=stage_fd, follow_symlinks=False)
+
+    def check_namespace(*, published):
+        with pinned_directory(destination.parent) as current:
+            if not os.path.samestat(os.fstat(current), os.fstat(parent_fd)):
+                raise ValueError('foreground destination parent changed')
+            if published and not os.path.samestat(
+                    os.stat(destination.name, dir_fd=current, follow_symlinks=False), payload):
+                raise ValueError('foreground destination entry changed')
+
+    try:
+        check_namespace(published=False)
+    except (OSError, ValueError) as exc:
+        raise ValueError('foreground destination parent changed before publication') from exc
+    _rename_no_replace(name, destination.name, source_dir_fd=stage_fd, destination_dir_fd=parent_fd)
+    try:
+        check_namespace(published=True)
+    except (OSError, ValueError) as exc:
+        # The rename committed. Cleanup must never remove output outside the stage.
+        raise ValueError('foreground output was published, but the requested destination moved') from exc
 
 
 def propose(source, destination, *, weights, enabled=False, origin, fixture=False,
@@ -362,7 +443,7 @@ def propose(source, destination, *, weights, enabled=False, origin, fixture=Fals
             public = capability.path / 'proposal'
             public.mkdir()
             published, _ = _capture_snapshot(stage, public)
-            _rename_no_replace('proposal', destination.name, source_dir_fd=stage_fd, destination_dir_fd=parent_fd)
+            _publish_run(stage_fd, 'proposal', parent_fd, destination)
             return published
     except subprocess.TimeoutExpired as exc:
         raise ValueError('foreground runtime limit reached; manual selection remains available') from exc
@@ -542,7 +623,7 @@ def select(root, identifiers, destination, *, name=None):
         save_manifest(run, result, transactional=False)
         package._inventory(run)
         result = load_decomposition(run)
-        _rename_no_replace('run', destination.name, source_dir_fd=stage_fd, destination_dir_fd=parent_fd)
+        _publish_run(stage_fd, 'run', parent_fd, destination)
         return result
 
 

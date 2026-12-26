@@ -58,8 +58,6 @@ jobs:
           path: |
             foreground-evidence/astronaut-test/proposals/
             foreground-evidence/astronaut-test/selected/
-            foreground-evidence/two-people-test/proposals/
-            foreground-evidence/two-people-test/person-0/
-            foreground-evidence/two-people-test/person-1/
+            foreground-evidence/penn-fudan-measurements.json
           if-no-files-found: error
           retention-days: 30

@@ -83,7 +83,11 @@ Loading recomputes every preview pixel from the admitted source and candidate
 masks in receipt order. Current receipts declare `mask-box-label-v2`. It tints
 each instance and clips its outline and bitmap label to the mask's half-open
 bounding box. A receipt without the marker must match the historical worker's
-full-canvas default-font labels and inclusive Pillow outlines.
+full-canvas labels and inclusive Pillow outlines. The reader accepts exact replay
+with either of the historical fonts, Aileron Regular or Pillow's bitmap fallback,
+independently of the reader's default font and FreeType support. The preview is
+an 8-bit RGBA PNG without embedded profiles, orientation or other display
+metadata. The retained source keeps its original bytes and color metadata.
 Candidate masks can overlap: no detection silently steals pixels from another.
 Explicitly selecting several IDs unions their masks into one imported character;
 select each separately into separate new runs for multiple characters. The union
@@ -123,8 +127,9 @@ also captures worker input with a synthetic mock model to check hidden-RGB
 invariance and partial/opaque-alpha controls. These are not real neural execution
 or model-quality evidence. Optional real-model tests in `tests/optional/` run through their dedicated CI
 job, keeping optional dependencies outside the strict core delivery suite. They
-use the retained NASA
-astronaut photograph and explicitly provided Penn-Fudan photographs. Dataset
+verify the pinned digests of the retained
+[NASA astronaut photograph](../examples/decomposition/analysis/README.md) and the
+external Penn-Fudan photograph and ground truth. Dataset
 masks are used only after inference to measure output quality, never as inputs.
 Even accurate foreground segmentation is insufficient to close automatic
 anatomy, broad character diversity, or complete semantic-decomposition issues.
@@ -139,8 +144,14 @@ exclusive descriptor-relative rename. On hosts without the required Linux
 procfs/descriptor support, these operations fail closed. The destination parent
 must already exist and contain no symbolic-link path components. Cleanup removes only
 contents of the pinned staging directory; its empty outer wrapper is retained
-for owned maintenance, including after failure. Selection does not approve the
+for owned maintenance, including after failure. If the destination parent moves
+before the rename, publication stops. If it moves during the rename, the result
+stays in the original directory and the operation reports the relocation.
+Selection does not approve the
 proposals or turn foreground masks into semantic anatomy.
 Publication copies only the receipt and its declared source, masks and preview
 into the new proposal directory. Worker inputs, raw output and diagnostics
-stay in private staging until cleanup. CI archives the published example runs.
+stay in private staging until cleanup. CI archives the public-domain astronaut
+runs and a JSON file of Penn-Fudan hashes and measurements. The external
+Penn-Fudan photograph, ground truth and image-bearing outputs stay out of the
+public artifact pending documented redistribution terms.
