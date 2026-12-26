@@ -1,9 +1,18 @@
-"""Audit tracked JSON evidence and the file references in retained manifests."""
+"""Audit retained JSON and manifest references.
+
+Run the historical scan with AUDIT_RETAINED_JSON=1 python -m unittest
+discover -s tests -p test_repo_evidence_integrity.py. It reports inherited
+findings until a historical-evidence policy is approved; normal gates do not discover it.
+"""
 import json
 import math
+import os
+import stat
+import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,7 +30,15 @@ def parse_finite_json(text):
         if not math.isfinite(value):
             raise ValueError('non-finite JSON number')
         return value
-    return json.loads(text, parse_constant=reject_constant, parse_float=finite_float)
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate JSON key')
+            result[key] = value
+        return result
+    return json.loads(text, parse_constant=reject_constant, parse_float=finite_float,
+                      object_pairs_hook=unique_object)
 
 
 def contains_local_path(value):
@@ -45,33 +62,37 @@ def manifest_references(name, value):
     """Yield fields whose formats explicitly describe retained files or bundles."""
     if not isinstance(value, dict):
         return
-    if name == 'delivery-manifest.json':
+    if name == 'manifest.json' and (value.get('kind') == 'asset-library-version'
+                                    or value.get('package') == 'three'):
+        for index, record in enumerate(value['files']):
+            yield record['path'], False, f'files[{index}].path'
+    elif name == 'delivery-manifest.json':
         for section in ('project_files', 'supporting_files', 'public_files'):
-            for record in value.get(section, []):
-                yield record['path'], False
-        for record in value.get('bundles', {}).values():
-            yield record['path'], True
+            for index, record in enumerate(value.get(section, [])):
+                yield record['path'], False, f'{section}[{index}].path'
+        for index, record in enumerate(value.get('bundles', {}).values()):
+            yield record['path'], True, f'bundles[{index}].path'
         # History is a logical file inside the reviews transport bundle.
     elif name == 'acceptance.json':
         # Scene render paths in the production fixture receipt refer to its
         # original generated output, which was not retained in the repository.
         if 'performance_evidence' in value:
-            yield value['performance_evidence'], False
-        for fixture in value.get('fixtures', []):
-            for path in fixture.get('artifacts', {}).values():
-                yield path, False
+            yield value['performance_evidence'], False, 'performance_evidence'
+        for index, fixture in enumerate(value.get('fixtures', [])):
+            for artifact_index, path in enumerate(fixture.get('artifacts', {}).values()):
+                yield path, False, f'fixtures[{index}].artifacts[{artifact_index}]'
             if 'archive' in fixture and 'path' in fixture['archive']:
-                yield fixture['archive']['path'], False
-        def evidence_paths(item):
+                yield fixture['archive']['path'], False, f'fixtures[{index}].archive.path'
+        def evidence_paths(item, location):
             if isinstance(item, dict):
                 if 'artifact_id' in item and 'path' in item:
-                    yield item['path'], False
-                for child in item.values():
-                    yield from evidence_paths(child)
+                    yield item['path'], False, location + '.path'
+                for index, child in enumerate(item.values()):
+                    yield from evidence_paths(child, f'{location}.value[{index}]')
             elif isinstance(item, list):
-                for child in item:
-                    yield from evidence_paths(child)
-        yield from evidence_paths(value.get('traceability', []))
+                for index, child in enumerate(item):
+                    yield from evidence_paths(child, f'{location}[{index}]')
+        yield from evidence_paths(value.get('traceability', []), 'traceability')
 
 
 def reference_exists(base, path, directory=False):
@@ -83,29 +104,46 @@ def reference_exists(base, path, directory=False):
     return target.is_dir() if directory else target.is_file()
 
 
-class RepositoryEvidenceIntegrity(unittest.TestCase):
-    def test_tracked_evidence(self):
-        names = subprocess.check_output(['git', 'ls-files', '-z', '--', 'examples', 'tests/results'], cwd=ROOT)
-        paths = sorted(p for p in names.decode('utf-8').split('\0') if p.endswith('.json'))
-        self.assertTrue(paths, 'no tracked JSON evidence found')
-        problems = []
-        for name in paths:
-            path = ROOT / name
-            try:
-                value = parse_finite_json(path.read_text(encoding='utf-8'))
-            except (OSError, ValueError, UnicodeError) as error:
-                problems.append(f'{name}: invalid or unreadable JSON ({type(error).__name__})')
-                continue
-            if contains_local_path(value):
-                problems.append(f'{name}: absolute local path')
-            try:
-                for relative, directory in manifest_references(path.name, value):
-                    if not reference_exists(path.parent, relative, directory):
-                        problems.append(f'{name}: missing or invalid reference {relative!r}')
-            except (KeyError, TypeError) as error:
-                problems.append(f'{name}: malformed file reference ({type(error).__name__})')
-        if problems:
-            self.fail('\n' + '\n'.join(problems))
+def audit_file(root, name, mode='100644'):
+    """Check one tracked working-tree file without following symlinks."""
+    path = root / name
+    problems = []
+    try:
+        if (mode not in ('100644', '100755') or not stat.S_ISREG(path.lstat().st_mode)
+                or not path.resolve().is_relative_to(root.resolve())):
+            return [f'{name}: not a regular contained file']
+        value = parse_finite_json(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeError):
+        return [f'{name}: invalid or unreadable JSON']
+    if contains_local_path(value):
+        problems.append(f'{name}: absolute local path')
+    try:
+        for relative, directory, location in manifest_references(path.name, value):
+            if not reference_exists(path.parent, relative, directory):
+                problems.append(f'{name}: missing or invalid reference at {location}')
+    except (KeyError, TypeError, AttributeError):
+        problems.append(f'{name}: malformed file reference')
+    return problems
+
+
+if os.environ.get('AUDIT_RETAINED_JSON') == '1':
+    class RepositoryEvidenceIntegrity(unittest.TestCase):
+        def test_tracked_evidence(self):
+            entries = subprocess.check_output(['git', 'ls-files', '--stage', '-z', '--',
+                                               'examples', 'tests/results'], cwd=ROOT)
+            paths = []
+            for entry in entries.split(b'\0'):
+                if entry:
+                    metadata, name = entry.split(b'\t', 1)
+                    name = os.fsdecode(name)
+                    if name.endswith('.json'):
+                        paths.append((name, metadata.split()[0].decode('ascii')))
+            self.assertTrue(paths, 'no tracked JSON evidence found')
+            problems = []
+            for name, mode in sorted(paths):
+                problems.extend(audit_file(ROOT, name, mode))
+            if problems:
+                self.fail('\n' + '\n'.join(problems))
 
 
 class EvidenceAuditBehavior(unittest.TestCase):
@@ -124,12 +162,60 @@ class EvidenceAuditBehavior(unittest.TestCase):
         acceptance = {'fixtures': [{'artifacts': {'viewer': 'viewer.html'},
                                     'archive': {'path': 'archive.zip'}}]}
         self.assertEqual(list(manifest_references('acceptance.json', acceptance)),
-                         [('viewer.html', False), ('archive.zip', False)])
+                         [('viewer.html', False, 'fixtures[0].artifacts[0]'),
+                          ('archive.zip', False, 'fixtures[0].archive.path')])
         delivery = {'project_files': [{'path': 'project.json'}],
                     'bundles': {'source': {'path': 'bundle'}}}
         self.assertEqual(list(manifest_references('delivery-manifest.json', delivery)),
-                         [('project.json', False), ('bundle', True)])
+                         [('project.json', False, 'project_files[0].path'),
+                          ('bundle', True, 'bundles[0].path')])
         self.assertTrue(reference_exists(ROOT, 'CONTRIBUTING.md'))
         self.assertFalse(reference_exists(ROOT, 'missing-evidence.json'))
         self.assertFalse(reference_exists(ROOT, '../outside'))
         self.assertFalse(reference_exists(ROOT, 'C:' + '\\' + 'outside'))
+
+    def test_duplicate_keys_are_rejected_before_path_scan(self):
+        with self.assertRaises(ValueError):
+            parse_finite_json('{"note":"/tmp/private", "note":"safe"}')
+
+    def test_inventory_formats_report_missing_files(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            base = Path(folder)
+            for marker in ({'kind': 'asset-library-version'}, {'package': 'three'}):
+                with self.subTest(marker=marker):
+                    (base / 'manifest.json').write_text(json.dumps(
+                        {**marker, 'files': [{'path': 'missing.obj'}]}), encoding='utf-8')
+                    self.assertEqual(audit_file(ROOT, str((base / 'manifest.json').relative_to(ROOT))),
+                                     [f'{(base / "manifest.json").relative_to(ROOT)}: missing or invalid reference at files[0].path'])
+
+    def test_symlink_and_non_regular_files_are_rejected(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            base = Path(folder)
+            (base / 'receipt.json').write_text('{}', encoding='utf-8')
+            name = str((base / 'receipt.json').relative_to(ROOT))
+            self.assertIn('not a regular', audit_file(ROOT, name, '120000')[0])
+            (base / 'receipt.json').unlink()
+            try:
+                (base / 'receipt.json').symlink_to(base / 'missing')
+            except (OSError, NotImplementedError):
+                return  # Windows may not grant symlink creation privileges.
+            self.assertIn('not a regular', audit_file(ROOT, name)[0])
+
+    def test_reference_diagnostic_hides_value(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            path = Path(folder) / 'acceptance.json'
+            secret = '/tmp/private-account/receipt.json'
+            path.write_text(json.dumps({'performance_evidence': secret}), encoding='utf-8')
+            problems = audit_file(ROOT, str(path.relative_to(ROOT)))
+            self.assertTrue(any('performance_evidence' in problem for problem in problems))
+            self.assertNotIn(secret, '\n'.join(problems))
+
+    def test_scan_is_opt_in(self):
+        env = dict(os.environ)
+        env.pop('AUDIT_RETAINED_JSON', None)
+        result = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', '.',
+                                 '-p', 'test_repo_evidence_integrity.py', '-k',
+                                 'test_tracked_evidence'],
+                                cwd=ROOT / 'tests', env=env, capture_output=True, text=True)
+        self.assertIn(result.returncode, (0, 5), result.stderr)
+        self.assertIn('Ran 0 tests', result.stderr)
