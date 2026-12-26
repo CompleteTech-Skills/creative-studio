@@ -5,7 +5,11 @@ the immutable procedural assets from `director_assets.build_assets` into a
 bounded five-second performance. The source directory is copied through bounded
 regular-file reads, and original GLB hashes remain bound to their identities.
 The two native rig writer-lock files are coordination state and are omitted
-from the immutable asset copy. Every copied payload uses the shared reader's
+from the immutable asset copy. The builder checks the recorded payload
+inventory (excluding those locks) and matches each native source digest to its
+actor GLB. The original files stay under `assets/`. Animation is saved and
+bound from separate `rig-aster/` and `rig-moss/` working copies.
+Every copied payload uses the shared reader's
 64 MiB per-file bound; the complete snapshot remains limited to 256 MiB.
 The destination must be new; successful publication uses the shared exclusive
 rename primitive.
@@ -21,7 +25,7 @@ The key stays at its initial tabletop transform through frame71, then follows
 Aster's native `hand.right` world transform from frame72 onward. Ownership is
 explicitly absent before pickup and assigned to Aster afterward. No ownership
 handoff between characters is claimed. The key transform is sampled from the
-actual rig, not inferred from dialogue or metadata.
+actual rig and converted to root-local tracks for Scene3D playback.
 
 The canonical Scene3D base hierarchy supplies actor placement, two perspective
 cameras and two lights. Native rig evaluation supplies skeletal animation and
@@ -41,7 +45,10 @@ GLB and checks its clip inventory against the staged native rig. It reproduces
 the GLB in the original clip order using the native exporter and compares the
 file hashes. This fixture requires the exact native export, including its rig
 identity, source digest, geometry, skinning and animation channels. Regenerate
-the GLB from the saved rig after editing either asset.
+the GLB from the saved working rig after editing. The binder checks timing
+and compares each shot pose with the full clip at every frame boundary,
+including both sides of the cut. Pickup and subsequent key motion must match
+the bound discovery hand.
 
 The fixed Blender worker imports actual animated GLBs, preserves native
 armatures and actions, adds the real laboratory and prop meshes, authors the

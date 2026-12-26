@@ -5,13 +5,16 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
+from rig_errors import sha256
+from scene3d_evaluate import evaluate_scene
 
 import numpy as np
 
 from director_scene_binding import bind_scene_project
 from rig_demo import create_demo
 from rig_animation import clip_from_poses,evaluate_animation
-from rig_skeleton import neutral_pose,evaluate_fk
+from rig_skeleton import neutral_pose,evaluate_fk,rotate_bone
 from rig_gltf import export_gltf, export_geometry
 from rig_jobs import save_rig
 from rig_models import load_rig
@@ -24,8 +27,8 @@ ROOT=Path(__file__).resolve().parents[1]
 def fixture(root):
     (root/'assets').mkdir()
     for actor in ('aster','moss'):
-        create_demo(root/'assets'/('rig-'+actor),'humanoid',identifier=actor,fps=4,animate=False)
-        rig=load_rig(root/'assets'/('rig-'+actor))
+        create_demo(root/('rig-'+actor),'humanoid',identifier=actor,fps=4,animate=False)
+        rig=load_rig(root/('rig-'+actor))
         for suffix,duration in [('investigation',5),('establish',2.5),('discovery',2.5)]:
             pose=neutral_pose(rig.skeleton)
             clip=clip_from_poses(rig,actor+'-'+suffix,[0.,duration],[pose,pose],fps=24)
@@ -42,7 +45,7 @@ def fixture(root):
     close=deepcopy(camera);close.update(id='investigation',name='investigation')
     scene.update(nodes=[node('root'),node('aster',parent='root'),node('moss',parent='root'),wide,close],cameras=['wide','investigation'])
     (root/'scene.json').write_text(json.dumps(scene))
-    rig=load_rig(root/'assets/rig-aster')
+    rig=load_rig(root/'rig-aster')
     matrix=evaluate_fk(rig.skeleton,evaluate_animation(rig,'aster-investigation',3.,contacts=False,constraints=False)['pose'])['hand.right'].tolist()
     return [dict(frame=i,matrix=matrix) for i in range(121)]
 
@@ -77,7 +80,7 @@ class SceneBindingTests(unittest.TestCase):
 
     def test_rejects_missing_source_clip_and_keeps_destination_absent(self):
         source=self.root/'missing';shutil.copytree(self.source,source)
-        rig=load_rig(source/'assets/rig-aster');del rig.clips['aster-discovery'];save_rig(rig)
+        rig=load_rig(source/'rig-aster');del rig.clips['aster-discovery'];save_rig(rig)
         target=self.root/'no-publication'
         with self.assertRaisesRegex(ValueError,'shot clips'):
             bind_scene_project(source,target,self.frames)
@@ -97,7 +100,7 @@ class SceneBindingTests(unittest.TestCase):
         shutil.copytree(self.source, source)
         for change in ('source', 'geometry', 'motion'):
             with self.subTest(change=change):
-                rig = load_rig(source / 'assets/rig-aster')
+                rig = load_rig(source / 'rig-aster')
                 if change == 'source':
                     rig.manifest['source']['sha256'] = '0' * 64
                 elif change == 'geometry':
@@ -127,3 +130,49 @@ class SceneBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'native hand.right'):
             bind_scene_project(self.source,target,frames)
         self.assertFalse(target.exists())
+
+    def test_saved_segments_must_match_full_clip_even_with_matching_export(self):
+        for actor, shot, change in [('aster', 'discovery', 'pose'), ('moss', 'establish', 'pose'),
+                                    ('aster', 'establish', 'timing'), ('moss', 'discovery', 'timing')]:
+            with self.subTest(actor=actor, shot=shot):
+                source = self.root / (actor + '-' + shot)
+                shutil.copytree(self.source, source)
+                rig = load_rig(source / ('rig-' + actor))
+                clip = rig.clips[actor + '-' + shot]
+                if change == 'timing':
+                    clip['duration'] += .5
+                else:
+                    rest = neutral_pose(rig.skeleton)
+                    moved = rotate_bone(rig.skeleton, rest, 'upper-arm.right', [.6, 0., 0., .8])
+                    rig.clips[clip['id']] = clip_from_poses(
+                        rig, clip['id'], [0., 1.5, 2.5], [rest, moved, rest], fps=24)
+                save_rig(rig)
+                export_gltf(rig, source / (actor + '-animated.glb'))
+                target = self.root / ('rejected-' + actor + '-' + shot)
+                with self.assertRaisesRegex(ValueError, change):
+                    bind_scene_project(source, target, self.frames)
+                self.assertFalse(target.exists())
+
+    def test_translated_root_and_captured_scene_receipt(self):
+        source = self.root / 'translated'
+        shutil.copytree(self.source, source)
+        original = source / 'scene.json'
+        scene = json.loads(original.read_bytes())
+        scene['nodes'][0]['transform']['translation'][0] = 1.
+        original.write_text(json.dumps(scene))
+        frames = [dict(frame=i, matrix=deepcopy(entry['matrix'])) for i, entry in enumerate(self.frames)]
+        for entry in frames:
+            entry['matrix'][0][3] += 1.
+
+        def replace_input(stage):
+            original.write_bytes(b'{}')
+            return load_project(stage)
+
+        target = self.root / 'translated-project'
+        with patch('director_scene_binding.load_project', side_effect=replace_input):
+            report = bind_scene_project(source, target, frames)
+        self.assertEqual(report['source_scene_sha256'], sha256(target / 'source-scene.json'))
+        for shot, local in [('establish', 0), ('discovery', 12), ('discovery', 36)]:
+            result = evaluate_scene(target, 'scene.json', shot, local)
+            np.testing.assert_allclose(result['nodes']['access-key']['world_matrix'],
+                                       frames[0]['matrix'], atol=1e-7)

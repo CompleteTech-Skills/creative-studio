@@ -1,6 +1,7 @@
 """Native scene/rig adapter for the bounded Director two-robot performance."""
 from __future__ import annotations
 from copy import deepcopy
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -14,11 +15,11 @@ from camera3d_math import look_at, blender_camera_transform
 from rig_animation import clip_from_poses, evaluate_animation
 from rig_blender import find_blender
 from rig_contracts import COORDINATES
-from rig_errors import atomic_json, require, sha256, object_hash
+from rig_errors import atomic_json, require, sha256, decode_json
 from rig_gltf import export_gltf
 from rig_ik import solve_ik
 from rig_jobs import save_rig
-from rig_math import axis_angle, compose, transform_points
+from rig_math import axis_angle, transform_points
 from rig_models import load_rig
 from rig_skeleton import neutral_pose, rotate_bone, evaluate_fk
 from rig_skinning import evaluate_deformation
@@ -26,7 +27,9 @@ from scene3d_example import node
 from scene3d_math import evaluate_transforms, to_blender
 from scene3d_contracts import validate_document
 
-ACTORS = {'aster': [-.5, 0., -1.65], 'moss': [1.2, 0., -.3]}
+ACTORS = {'aster': [-.5, 0., -1.38], 'moss': [1.2, 0., -.3]}
+SNAPSHOT_BYTES = 256 * 1024**2
+LOCKS = {'.rig-aster.rig.lock', '.rig-moss.rig.lock'}
 SAMPLES = [0, 36, 72, 96, 119]
 
 
@@ -42,7 +45,7 @@ def author_clip(rig, actor):
             amount = min(1., max(0., (time-1.0)/2.0))
             lift = min(1., max(0., (time-3.0)/1.5))
             rest = evaluate_fk(rig.skeleton)['hand.right'][:3,3]
-            target = rest*(1-amount) + np.array([.30, 1.10+.25*lift, .35-.15*lift])*amount
+            target = rest*(1-amount) + np.array([.30, 1.10+.25*lift, .37-.17*lift])*amount
             solved = solve_ik(rig.skeleton, pose, chains['arm.right'], target)
             require(solved.residual_m < .01, 'DIRECTOR_CONTACT', 'Authored reach exceeds one-centimeter residual.', observed=solved.residual_m)
             pose = solved.pose
@@ -111,26 +114,50 @@ def _copy_assets(source, destination):
     from asset_library import read_source_bytes
     from asset_library_contracts import MAX_FILE_BYTES
     require(source.is_dir() and not source.is_symlink(), 'DIRECTOR_SOURCE', 'Asset source must be a regular directory.')
-    files=[];total=0
+    files=[]
     for path in source.rglob('*'):
         require(not path.is_symlink(), 'DIRECTOR_SOURCE', 'Asset source cannot contain symlinks.')
         require(path.is_dir() or path.is_file(), 'DIRECTOR_SOURCE', 'Asset source contains a special file.')
         if path.is_file():
             # Native job locks are process coordination files, not rig payloads.
-            if path.parent == source and path.name in {'.rig-aster.rig.lock', '.rig-moss.rig.lock'}:
+            if path.parent == source and path.name in LOCKS:
                 continue
-            total+=path.stat().st_size;files.append(path)
-            require(len(files)<=4096 and total<=256*1024**2, 'DIRECTOR_LIMIT', 'Asset snapshot exceeds bounds.')
+            files.append(path)
+            require(len(files)<=4096, 'DIRECTOR_LIMIT', 'Asset snapshot exceeds bounds.')
     destination.mkdir()
-    for path in files:
-        target=destination/path.relative_to(source);target.parent.mkdir(parents=True,exist_ok=True)
-        target.write_bytes(read_source_bytes(path, MAX_FILE_BYTES))
-    # The four source identities are pinned independently from derived animation.
-    report=json.loads((destination/'assets.json').read_text())
+    remaining = SNAPSHOT_BYTES
+    inventory = []
+    for path in sorted(files):
+        relative = path.relative_to(source)
+        target = destination/relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = read_source_bytes(path, min(MAX_FILE_BYTES, remaining))
+        remaining -= len(payload)
+        target.write_bytes(payload)
+        if relative.parts[0] != 'library' and relative.as_posix() != 'assets.json':
+            inventory.append(dict(path=relative.as_posix(), bytes=len(payload),
+                                  sha256=hashlib.sha256(payload).hexdigest()))
+    report = decode_json((destination/'assets.json').read_bytes())
+    expected = [item for item in report['inventory'] if item['path'] not in LOCKS]
+    require(inventory == expected, 'DIRECTOR_SOURCE', 'Asset inventory differs from the captured payloads.')
     for name in ['aster','moss','laboratory','access-key']:
         record=report['assets'][name]
         require(record['source'] == name+'.glb', 'DIRECTOR_SOURCE', 'Unexpected original source path.')
         require(sha256(destination/record['source'])==record['identity']['source_sha256'], 'DIRECTOR_SOURCE', 'Original source hash changed.')
+
+    return report
+
+
+def _working_rigs(stage, report):
+    rigs = {}
+    for actor in ACTORS:
+        directory = 'rig-' + actor
+        rig = load_rig(shutil.copytree(stage/'assets'/directory, stage/directory))
+        require(rig.manifest['id'] == actor and
+                rig.manifest['source']['sha256'] == report['assets'][actor]['identity']['source_sha256'],
+                'DIRECTOR_SOURCE', 'Native rig source differs from the original actor GLB.')
+        rigs[actor] = rig
+    return rigs
 
 
 def build_performance(asset_root,destination,*,blender=None):
@@ -139,8 +166,8 @@ def build_performance(asset_root,destination,*,blender=None):
     require(destination.parent.is_dir() and all(not p.is_symlink() for p in destination.parents),'DIRECTOR_PATH','Unsafe destination parent.')
     stage=Path(tempfile.mkdtemp(prefix='.director-performance-',dir=destination.parent))
     try:
-        _copy_assets(asset_root, stage/'assets')
-        rigs={name:load_rig(stage/'assets'/('rig-'+name)) for name in ACTORS}
+        assets = _copy_assets(asset_root, stage/'assets')
+        rigs = _working_rigs(stage, assets)
         scene=scene_document();atomic_json(stage/'scene.json',scene)
         for actor,rig in rigs.items():
             author_clip(rig,actor);save_rig(rig,operation='director-laboratory-animation')
@@ -207,7 +234,7 @@ def build_performance(asset_root,destination,*,blender=None):
                     expected=np.asarray(native['actors'][actor]['vertices'][mesh])
                     maximum=max(maximum,float(np.linalg.norm(np.asarray(points)-expected,axis=1).max()))
         require(maximum<.01,'DIRECTOR_BLENDER_MATCH','Blender deformation differs from native evaluation.',observed=maximum)
-        report=dict(schema_version=1,fixture=True,production_approved=False,source_assets_sha256=sha256(asset_root/'assets.json'),
+        report=dict(schema_version=1,fixture=True,production_approved=False,source_assets_sha256=sha256(stage/'assets/assets.json'),
             scene_sha256=sha256(stage/'scene.json'),scene_project=binding,native_sha256=sha256(stage/'laboratory.blend'),samples=SAMPLES,visibility=visibility,
             max_vertex_error_m=maximum,reopened=reopened,created=created,frames=120,fps=24,review_status='unreviewed')
         atomic_json(stage/'performance.json',report)

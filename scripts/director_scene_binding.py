@@ -1,6 +1,6 @@
 """Bind a Director performance to canonical Scene3D documents and exact files.
 
-This adapter does not evaluate motion or render. Native rig clips and Scene3D
+Native rig clips and Scene3D
 tracks remain their owners' formats. The new directory is published only after
 complete Scene3D closure and native geometry/rig validation.
 """
@@ -23,7 +23,7 @@ from rig_errors import decode_json, require, sha256
 from rig_gltf import export_gltf
 from rig_import import load_character_model
 from rig_math import decompose
-from rig_animation import evaluate_animation
+from rig_animation import evaluate_animation, validate_animation
 from rig_skeleton import evaluate_fk
 from scene3d_math import evaluate_transforms
 from rig_models import load_rig
@@ -68,7 +68,7 @@ def _write(root, path, value):
 
 
 def _copy_native(source, root, actor, budget):
-    original = source/'assets'/('rig-'+actor)
+    original = source/('rig-'+actor)
     _check(original.is_dir() and not original.is_symlink(), 'Native rig directory is missing or linked.')
     paths=[]
     for path in sorted(original.rglob('*')):
@@ -106,6 +106,31 @@ def _verify_animated_glb(path, rig):
            'Animated GLB differs from the native rig export.')
 
 
+def _verify_segments(actor, rig):
+    full = rig.clips[actor+'-investigation']
+    _check(full['duration'] == 5 and full['fps'] == 24, 'Invalid full clip timing.')
+    validate_animation(rig, full)
+    hands = {}
+    for shot, start in [('establish', 0), ('discovery', 60)]:
+        segment = rig.clips[actor+'-'+shot]
+        _check(segment['duration'] == 2.5 and segment['fps'] == 24, 'Invalid shot clip timing.')
+        validate_animation(rig, segment)
+        for local in range(61):
+            frame = start + local
+            canonical = evaluate_animation(rig, full, frame/24, contacts=False, constraints=False,
+                                           _validated=True)['pose']
+            # Match Scene3D playback, including native constraints and contacts.
+            bound = evaluate_animation(rig, segment, local/24, _validated=True)['pose']
+            expected = evaluate_fk(rig.skeleton, canonical)
+            actual = evaluate_fk(rig.skeleton, bound)
+            _check(bound['morphs'] == canonical['morphs'] and
+                   np.allclose(list(actual.values()), list(expected.values()), atol=1e-7, rtol=0),
+                   f'{actor} {shot} pose differs from full clip at frame {frame}.')
+            if actor == 'aster' and frame >= 72:
+                hands[frame] = actual['hand.right']
+    return hands
+
+
 def _asset(root, identifier, content_path, source_path, geometry, *, skeleton=None, animations=(), dependencies=()):
     points=np.concatenate([mesh.positions for mesh in geometry.meshes])
     bounds=dict(minimum=points.min(axis=0).tolist(),maximum=points.max(axis=0).tolist())
@@ -134,11 +159,11 @@ def bind_scene_project(performance_root, destination, key_frames):
     _check(isinstance(key_frames,list) and len(key_frames)==121 and
            all(isinstance(entry,dict) and set(entry)=={'frame','matrix'} and type(entry['frame']) is int and entry['frame']==i
                for i,entry in enumerate(key_frames)), 'Supply exactly ordered frame boundaries 0..120.')
-    poses=[]
+    matrices=[]
     for entry in key_frames:
         matrix=np.asarray(entry['matrix'],dtype=float)
         _check(matrix.shape==(4,4) and np.isfinite(matrix).all(), 'Invalid key transform.')
-        poses.append(decompose(matrix))
+        matrices.append(matrix)
     stage=Path(tempfile.mkdtemp(prefix='.director-scene-bind-',dir=destination.parent))
     try:
         budget=[MAX_BYTES,0]
@@ -160,12 +185,18 @@ def bind_scene_project(performance_root, destination, key_frames):
             geometry=load_character_model(stage/content).geometry
             reference,bound=_asset(stage,identifier,content,content,geometry)
             assets.append(reference);bounds[identifier]=bound
-        actor_world=np.asarray(evaluate_transforms(scene)['aster']['world_matrix'])
+        transforms = evaluate_transforms(scene)
+        actor_world = np.asarray(transforms['aster']['world_matrix'])
+        root_inverse = np.linalg.inv(transforms['root']['world_matrix'])
         _check('hand.right' in {bone['id'] for bone in rigs['aster'].skeleton['bones']}, 'Aster lacks native hand.right attachment.')
-        for frame, supplied in enumerate(key_frames):
-            sampled=evaluate_animation(rigs['aster'],'aster-investigation',max(72,frame)/24,contacts=False,constraints=False)
-            expected=actor_world@evaluate_fk(rigs['aster'].skeleton,sampled['pose'])['hand.right']
-            _check(np.allclose(expected,np.asarray(supplied['matrix']),atol=1e-7,rtol=0), 'Key motion differs from the native hand.right attachment.')
+        hands = _verify_segments('aster', rigs['aster'])
+        _verify_segments('moss', rigs['moss'])
+        poses = []
+        for frame, matrix in enumerate(matrices):
+            expected = actor_world @ hands[max(72, frame)]
+            _check(np.allclose(expected, matrix, atol=1e-7, rtol=0),
+                   'Key motion differs from the native hand.right attachment.')
+            poses.append(decompose(root_inverse @ matrix))
         key_refs={}
         for shot,start in [('establish',0),('discovery',60)]:
             tracks=[]
@@ -214,7 +245,7 @@ def bind_scene_project(performance_root, destination, key_frames):
         _write(stage,'project.json',project)
         bundle=load_project(stage)
         report=dict(status=bundle['status'],files=len(bundle['inventory']),bytes=bundle['bytes'],
-                    project_sha256=sha256(stage/'project.json'),source_scene_sha256=sha256(source/'scene.json'),
+                    project_sha256=sha256(stage/'project.json'),source_scene_sha256=sha256(stage/'source-scene.json'),
                     production_approved=False)
         _rename_no_replace(stage,destination)
         return report

@@ -1,12 +1,16 @@
 """Actual native skinned geometry and pure timeline checks for Director #29."""
-from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
 import unittest
+import shutil
+from unittest.mock import patch
+from asset_library import read_source_bytes
+from rig_demo import create_demo
+from rig_errors import sha256
 import numpy as np
-from director_assets import build_assets
-from director_scene import author_clip, scene_document, evaluate_frame, validate_visibility, _copy_assets
+from director_assets import build_assets, LAB_PARTS, _bundle_inventory
+from director_scene import author_clip, scene_document, evaluate_frame, validate_visibility, _copy_assets, build_performance
 from rig_animation import evaluate_animation
 from rig_models import load_rig
 
@@ -62,3 +66,71 @@ class DirectorSceneTests(unittest.TestCase):
                   if p.is_file() and p.name not in {'.rig-aster.rig.lock','.rig-moss.rig.lock'}}
         actual={p.relative_to(destination):p.read_bytes() for p in destination.rglob('*') if p.is_file()}
         self.assertEqual(actual,expected)
+
+    def test_hips_clear_bench_and_pickup_is_over_tabletop(self):
+        _, center, size, _ = next(part for part in LAB_PARTS if part[0] == 'workbench-top')
+        low, high = np.array(center) - np.array(size)/2, np.array(center) + np.array(size)/2
+        for frame in (0, 60, 72, 96, 120):
+            sample = evaluate_frame(self.rigs, self.scene, frame)
+            hips = np.asarray(sample['actors']['aster']['vertices']['hips'])
+            self.assertGreater(hips[:, 2].min(), high[2])
+            if frame == 72:
+                key = np.asarray(sample['key_matrix'])[:3, 3]
+                self.assertTrue(np.all(low[[0, 2]] < key[[0, 2]]))
+                self.assertTrue(np.all(key[[0, 2]] < high[[0, 2]]))
+                self.assertLess(abs(key[1] - 1.10), .01)
+
+    def test_replaced_rig_rejected_even_with_updated_inventory(self):
+        source = self.root / 'replaced'
+        shutil.copytree(self.root / 'assets', source)
+        shutil.rmtree(source / 'rig-aster')
+        create_demo(source / 'rig-aster', 'humanoid', identifier='aster', animate=False)
+        with self.assertRaisesRegex(ValueError, 'inventory'):
+            build_performance(source, self.root / 'bad-inventory')
+        report = json.loads((source / 'assets.json').read_bytes())
+        report['inventory'] = [item for item in _bundle_inventory(source)
+                               if item['path'] != 'assets.json' and not item['path'].startswith('library/')]
+        (source / 'assets.json').write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, 'original actor GLB'):
+            build_performance(source, self.root / 'bad-source')
+
+    def test_growth_after_enumeration_spends_actual_budget(self):
+        source = self.root / 'growth'
+        source.mkdir()
+        for name in ('a', 'b'):
+            (source / name).write_bytes(b'x')
+        limits = []
+
+        def grow(path, limit):
+            limits.append(limit)
+            path.write_bytes(b'123456')
+            return read_source_bytes(path, limit)
+
+        with patch('director_scene.SNAPSHOT_BYTES', 10), patch('asset_library.read_source_bytes', grow):
+            with self.assertRaisesRegex(ValueError, 'bounded regular file'):
+                _copy_assets(source, self.root / 'bounded')
+        self.assertEqual(limits, [10, 4])
+
+    @unittest.skipUnless(shutil.which('blender'), 'Requires Blender for create and reopen')
+    def test_build_preserves_inventory_and_captured_receipt(self):
+        source = self.root / 'live'
+        shutil.copytree(self.root / 'assets', source)
+        target = self.root / 'performance'
+
+        def capture(original, destination):
+            report = _copy_assets(original, destination)
+            (original / 'assets.json').write_bytes(b'{}')
+            return report
+
+        with patch('director_scene._copy_assets', capture):
+            report = build_performance(source, target)
+        snapshot = target / 'assets'
+        self.assertEqual(report['source_assets_sha256'], sha256(snapshot / 'assets.json'))
+        inventory = json.loads((snapshot / 'assets.json').read_bytes())['inventory']
+        for item in inventory:
+            if item['path'] not in {'.rig-aster.rig.lock', '.rig-moss.rig.lock'}:
+                path = snapshot / item['path']
+                self.assertEqual(path.stat().st_size, item['bytes'])
+                self.assertEqual(sha256(path), item['sha256'])
+        for actor in self.rigs:
+            self.assertIn(actor+'-discovery', load_rig(target / ('rig-'+actor)).clips)
