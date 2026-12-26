@@ -4,7 +4,9 @@ import io
 from pathlib import Path
 import sys
 import tempfile
+import traceback
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import numpy as np
@@ -339,5 +341,26 @@ class TextureTests(unittest.TestCase):
                 self.assertEqual(caught.exception.report['code'],'TEXTURE_PATH')
             self.assertEqual(sorted(x.name for x in (root/'real').iterdir()),['nested'])
             self.assertEqual(list((root/'real'/'nested').iterdir()),[])
+
+    def test_null_byte_in_destination_name_is_refused_before_staging(self):
+        # Runs on every platform: the name is refused before the platform check.
+        data=png(np.zeros((2,2,3),np.uint8))
+        for occupied in (None,'file','folder'):
+            for convert in (str,Path):
+                with self.subTest(occupied=occupied,convert=convert),tempfile.TemporaryDirectory() as temporary:
+                    root=Path(temporary).resolve();shortened=root/'out'
+                    if occupied=='file':shortened.write_bytes(b'keep')
+                    elif occupied=='folder':shortened.mkdir();(shortened/'keep').write_bytes(b'keep')
+                    before={path.relative_to(root):path.read_bytes() if path.is_file() else None for path in root.rglob('*')}
+                    with mock.patch.object(t.os,'mkdir',wraps=t.os.mkdir) as staging,self.assertRaises(RigError) as caught:
+                        t.publish_texture(data,convert(str(shortened)+'\0tail'),role='base-color',encoding='srgb',
+                                          attribution='fixture',license_id='CC0')
+                    staging.assert_not_called()
+                    self.assertEqual(caught.exception.report['code'],'TEXTURE_PATH')
+                    self.assertEqual(str(caught.exception),'Destination name must not contain a null byte.')
+                    self.assertIsNone(caught.exception.__cause__);self.assertIsNone(caught.exception.__context__)
+                    self.assertNotIn(root.name,''.join(traceback.format_exception(caught.exception)))
+                    after={path.relative_to(root):path.read_bytes() if path.is_file() else None for path in root.rglob('*')}
+                    self.assertEqual(after,before)
 
 if __name__=='__main__':unittest.main()

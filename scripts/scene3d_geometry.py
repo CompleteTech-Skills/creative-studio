@@ -162,7 +162,7 @@ def primitive(kind, **p):
             steps=count(p.get('steps',8),'steps',1,128)
             return combine([(box(w,h*(i+1)/steps,d/steps),[0,h*(i+1)/steps/2,-d/2+d*(i+.5)/steps]) for i in range(steps)])
         return Mesh([[-w/2,0,-d/2],[w/2,0,-d/2],[-w/2,0,d/2],[w/2,0,d/2],[-w/2,h,d/2],[w/2,h,d/2]],
-                    [[0,2,3],[0,3,1],[0,1,5],[0,5,4],[0,4,2],[1,3,5],[2,4,5],[2,5,3]]).validate()
+                    [[0,3,2],[0,1,3],[0,5,1],[0,4,5],[0,2,4],[1,5,3],[2,5,4],[2,3,5]]).validate()
     if kind=='pipe':
         inner=positive(p.get('inner_radius',r*.75),'inner_radius'); require(inner<r,'Pipe interior must be smaller than exterior.')
         # Closed profile gives actual hollow pipe, including annular end faces.
