@@ -2,7 +2,9 @@
 import copy
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone, timedelta
+import errno
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -604,9 +606,9 @@ class CapabilityTest(unittest.TestCase):
                     probe.run(alias / 'indirect' / 'probe-output')
                 self.assertFalse((source / 'indirect').exists())
 
-    def run_standalone_probe(self, destination):
+    def run_standalone_probe(self, destination, *extra_args):
         command = [sys.executable, str(REPO / 'tests/continuity_capability_probe.py'),
-                   '--destination', str(destination)]
+                   '--destination', str(destination), *extra_args]
         try:
             return subprocess.run(command, cwd=self.root, capture_output=True,
                                   text=True, timeout=120, check=False)
@@ -624,6 +626,49 @@ class CapabilityTest(unittest.TestCase):
         self.assertTrue(completed.stderr == 'Continuity capability probe failed.\n',
                         'Probe stderr differs from the fixed failure diagnostic')
         self.assertFalse((destination / 'report.json').exists())
+
+    def test_standalone_probe_argument_error_omits_paths(self):
+        destination = self.root / 'probe-output'
+        unexpected_path = (self.root / 'synthetic-absolute-path').resolve()
+        completed = self.run_standalone_probe(destination, '--destinaton', str(unexpected_path))
+
+        self.assertEqual(completed.returncode, 2)
+        self.assertTrue(completed.stdout == '', 'Probe printed stdout on argument error')
+        self.assertTrue(completed.stderr == 'Continuity capability probe failed.\n',
+                        'Probe stderr differs from the fixed failure diagnostic')
+        self.assertFalse(destination.exists())
+
+    def test_standalone_probe_partial_receipt_write_leaves_no_report(self):
+        import continuity_capability_probe as probe
+
+        destination = self.root / 'probe-output'
+        receipt_encoded = False
+        real_open = io.open
+
+        # Arm the fault only for the receipt write, whether it uses a path or a file descriptor.
+        def encode(value):
+            nonlocal receipt_encoded
+            payload = canonical_bytes(value)
+            receipt_encoded = value['kind'] == 'continuity-capability-probe-receipt'
+            return payload
+
+        def open_with_failed_write(file, mode='r', *args, **kwargs):
+            stream = real_open(file, mode, *args, **kwargs)
+            if receipt_encoded and mode == 'wb':
+                with stream:
+                    stream.write(b'{')
+                raise OSError(errno.ENOSPC, 'Simulated receipt write failure')
+            return stream
+
+        with patch.object(probe, 'canonical_bytes', side_effect=encode), patch.object(
+            io, 'open', side_effect=open_with_failed_write
+        ):
+            with self.assertRaises(OSError) as failure:
+                probe.run(destination)
+
+        self.assertEqual(failure.exception.errno, errno.ENOSPC)
+        self.assertFalse((destination / 'report.json').exists())
+        self.assertFalse(any(destination.glob('.report.json-*.tmp')), 'Probe left a temporary receipt')
 
     def test_standalone_probe_summary_omits_destination(self):
         destination = 'probe-output'

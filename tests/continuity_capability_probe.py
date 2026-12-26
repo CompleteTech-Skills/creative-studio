@@ -22,7 +22,10 @@ sys.path.insert(0,str(ROOT/'scripts'))
 from continuity_capabilities import Admission, MATRIX, Policy, discover
 from continuity_capability_owners import RigOwner, ImageMastersOwner, pointer
 from continuity_contracts import VERSION, canonical_bytes
+from rig_errors import atomic_bytes
 
+
+FAILURE_DIAGNOSTIC = 'Continuity capability probe failed.\n'
 
 EXPECTED_OUTCOMES = {
     'geometry-inspection': 'partial',
@@ -126,17 +129,23 @@ def run(destination):
             'No Blender/physics/evaluated-scene/GUI/LLM or video encoder execution.',
             'CPU image is an engineering reference, not PBR or human aesthetic acceptance.',
             'Missing native owners and incomplete fields remain explicitly unsatisfied.'])
-    (destination/'report.json').write_bytes(canonical_bytes(receipt))
+    receipt_bytes = canonical_bytes(receipt)
+    atomic_bytes(destination / 'report.json', receipt_bytes)
     print(json.dumps(dict(outcomes=rows,source_files_unchanged=len(before),
-                         visual_approval=False,report_sha256=hashlib.sha256((destination/'report.json').read_bytes()).hexdigest()),indent=2))
+                         visual_approval=False,report_sha256=hashlib.sha256(receipt_bytes).hexdigest()),indent=2))
     return receipt
 
 
+class ProbeArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, FAILURE_DIAGNOSTIC)
+
+
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=ProbeArgumentParser(description=__doc__)
     parser.add_argument('--destination',type=Path,required=True)
     args=parser.parse_args()
     try:
         run(args.destination)
     except Exception:
-        parser.exit(1, 'Continuity capability probe failed.\n')
+        parser.exit(1, FAILURE_DIAGNOSTIC)
