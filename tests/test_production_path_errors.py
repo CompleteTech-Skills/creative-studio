@@ -413,6 +413,58 @@ class ProductionPathErrorTests(unittest.TestCase):
         self.assertEqual(message, "file cannot be read: " + os.strerror(errno.ENOSPC)
                          + "; then " + os.strerror(errno.EACCES))
 
+    def test_cleanup_failure_preserves_parser_errors_and_safe_causes(self):
+        source = self.private/"wrapper.ora"
+        fdopen = os.fdopen
+        failure = self.host_error(errno.EIO)
+
+        class FailingClose(io.BufferedReader):
+            def close(self):
+                if not self.closed:
+                    super().close()
+                    raise failure(source)
+
+        def failing_close(descriptor, mode):
+            return FailingClose(fdopen(descriptor, mode, buffering=0))
+
+        for operation, location, expected, data in (
+                (adapter.validate_handoff, self.private, json.JSONDecodeError, b"{"),
+                (adapter.validate_handoff, self.private, UnicodeDecodeError, b"\xff"),
+                (adapter.read_openraster, source, ValueError, b"not a ZIP")):
+            target = location/"handoff.json" if location == self.private else location
+            target.write_bytes(data)
+            with self.subTest(error=expected.__name__), patch.object(os, "fdopen", failing_close):
+                try:
+                    raise self.host_error(errno.EACCES)(self.private)
+                except PermissionError:
+                    with self.assertRaises(expected) as raised:
+                        operation(location)
+                error = raised.exception
+                self.assertIn(os.strerror(errno.EIO), str(error))
+                self.assertNotIn(os.strerror(errno.EACCES), str(error))
+                self.assertIsNone(error.__context__)
+                if expected is json.JSONDecodeError:
+                    self.assertEqual((error.doc, error.pos), ("{", 1))
+                    self.assertIsNone(error.__cause__)
+                elif expected is UnicodeDecodeError:
+                    self.assertEqual((error.object, error.start), (data, 0))
+                    self.assertIsNone(error.__cause__)
+                else:
+                    self.assertIn("invalid OpenRaster ZIP wrapper", str(error))
+                    self.assertIsInstance(error.__cause__, zipfile.BadZipFile)
+                    self.assertIsNone(error.__cause__.__context__)
+                    self.assertIsNone(error.__cause__.__cause__)
+
+    def test_path_provider_errors_without_errno_hide_filenames(self):
+        for name in ("private-marker.ora", "C:private-marker.ora"):
+            class Location:
+                def __fspath__(self):
+                    raise OSError("cannot open " + name)
+
+            for operation, location in self.entrypoints(Location()):
+                with self.subTest(reader=operation.__name__, name=name):
+                    self.assert_path_free(lambda: operation(location), "OSError")
+
     def test_network_share_names_are_not_shown(self):
         # The last part of a share can be its server, so no part of it may appear.
         share = "\\\\private-marker\\private-marker"
@@ -476,6 +528,14 @@ class ProductionPathErrorTests(unittest.TestCase):
         self.assertNotIn("private-marker", errors.getvalue())
         self.assertNotIn(self.home.name, errors.getvalue())
         return json.loads(errors.getvalue())["error"]
+
+    def test_unreadable_dependency_does_not_blame_project_manifest(self):
+        project = self.copy("project")
+        cast = json.loads((project/"project.json").read_bytes())["cast"]["path"]
+        with self.failing_file_open(Path(cast).name, self.host_error(errno.EACCES)):
+            message = self.assert_path_free(lambda: workflow.generation_status(project), os.strerror(errno.EACCES))
+            self.assertEqual(self.cli_error(project), message)
+            self.assertNotIn("project.json", message)
 
     def test_generation_status_command_reports_no_local_path(self):
         self.assertEqual(self.cli_error(self.private),

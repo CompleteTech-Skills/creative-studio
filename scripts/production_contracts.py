@@ -17,7 +17,7 @@ from pathlib import Path
 from PIL import Image
 
 from asset_contracts import MAX_SOURCE_PIXELS, MAX_WORK_BYTES
-from production_render import open_regular_file
+from production_render import open_regular_file, path_free_errors
 from rig_errors import open_payload_at, owned_directory_fd
 
 SCHEMA_VERSION = 1
@@ -822,7 +822,10 @@ def load_project(path, verify_hashes=True, *, allow_missing_assets=False, manife
         raise ValueError('allow_missing_assets requires diagnostic verify_hashes=False')
     path = Path(path)
     manifest_label = path.name if manifest_only else None
-    path = path.resolve()
+    if manifest_only:
+        path = path_free_errors(manifest_label + ' cannot be read')(path.resolve)()
+    else:
+        path = path.resolve()
     if not manifest_only and path.is_dir():
         path /= 'project.json'
     return _load_project(path.parent, path.name, verify_hashes, allow_missing_assets,
@@ -893,7 +896,10 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
             yield stream
 
     project_path = root / name if root is not None else name
-    project = validate_structure(read_manifest(project_path, expected_project_sha256, label=manifest_label), 'project')
+    read_project = read_manifest
+    if manifest_label is not None:
+        read_project = path_free_errors(manifest_label + ' cannot be read')(read_manifest)
+    project = validate_structure(read_project(project_path, expected_project_sha256, label=manifest_label), 'project')
     inventory, stale, missing, expected_hashes = {}, [], [], {}
     limits = project['limits']
 

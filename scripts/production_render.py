@@ -63,8 +63,36 @@ def _host_reason(exc):
         return os.strerror(errno.ELOOP)
     if type(exc.errno) is int:
         return os.strerror(exc.errno)
-    text = str(exc)
-    return type(exc).__name__ if not text or "/" in text or "\\" in text else text
+    return type(exc).__name__
+
+
+def _validation_with_reason(error, reasons, links):
+    """Keep validation details, including parser causes unrelated to host failures."""
+    if isinstance(error, RigError):
+        detail = str(error).removesuffix(".") + ": " + reasons
+        error.args = (detail,)
+        error.report["message"] = detail
+    elif isinstance(error, (UnicodeDecodeError, UnicodeEncodeError, UnicodeTranslateError)):
+        error.reason += ": " + reasons
+    else:
+        error.args = (str(error) + ": " + reasons,)
+
+    # A wrapper around a host error may repeat its private filename. Only
+    # preserve causes when the host failure happened later, during cleanup.
+    causes = links[links.index(error) + 1:]
+    error.__context__ = None
+    if any(_host_failure(cause) for cause in causes):
+        error.__cause__ = None
+    else:
+        # Even a safe parser cause can carry the caller's active exception.
+        link = error
+        for cause in causes:
+            if link.__cause__ is not cause:
+                break
+            cause.__context__ = None
+            link = cause
+        link.__cause__ = None
+    return error
 
 
 class NonRegularFileError(ValueError):
@@ -86,7 +114,7 @@ def path_free_errors(message):
                 return function(*args, **kwargs)
             except (ValueError, OSError, RuntimeError) as exc:
                 links, link = [], exc
-                while link is not None and link is not outer:
+                while link is not None and link is not outer and link not in links:
                     links.append(link)
                     link = link.__cause__ or link.__context__
                 reasons = "; then ".join(dict.fromkeys(
@@ -97,19 +125,10 @@ def path_free_errors(message):
                     raise
                 validation = next((link for link in links
                                    if isinstance(link, ValueError) and not _host_failure(link)), None)
-                report = str(validation) if validation is not None else message
-                if isinstance(validation, RigError):
-                    detail = report.removesuffix(".") + ": " + reasons
-                    validation.args = (detail,)
-                    validation.report["message"] = detail
-                    replacement = validation
-                elif validation is exc:
-                    if type(exc) is ValueError:
-                        exc.args = (report + ": " + reasons,)
-                    replacement = exc
+                if validation is None:
+                    replacement = ValueError(message + ": " + reasons)
                 else:
-                    replacement = ValueError(report + ": " + reasons)
-                replacement.__cause__ = replacement.__context__ = None
+                    replacement = _validation_with_reason(validation, reasons, links)
                 if replacement is exc:
                     raise
             try:

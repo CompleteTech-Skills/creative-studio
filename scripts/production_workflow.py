@@ -616,13 +616,19 @@ def _generation_report(bundle, state, runs):
 
 
 @path_free_errors('project.json cannot be read')
+def _check_project_manifest(manifest):
+    with open_regular_file(manifest, 'project.json'):
+        pass
+
+
+@path_free_errors('production project cannot be read')
 def _generation_bundle(root, project):
     from production_contracts import load_project
     manifest = root / 'project.json'
     if project is None:
         return load_project(manifest, verify_hashes=False, allow_missing_assets=True, manifest_only=True)
-    with open_regular_file(manifest, 'project.json'):
-        return _bundle(root, project)
+    _check_project_manifest(manifest)
+    return _bundle(root, project)
 
 
 @path_free_errors('production generation status cannot be read')
