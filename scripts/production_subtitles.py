@@ -8,6 +8,7 @@ dialogue and is not covered here.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -31,10 +32,26 @@ def _production():
     try:
         import production_contracts
         import production_render
-    except ImportError as exc:
-        raise RigError('SUBTITLES_DEPENDENCY', 'Reading a production project needs Pillow.', stage='subtitles',
-                       correction='Install the packages in requirements-test.txt and retry.') from exc
-    return production_contracts, production_render
+    except ImportError:
+        pass
+    else:
+        return production_contracts, production_render
+    raise RigError('SUBTITLES_DEPENDENCY', 'Reading a production project needs Pillow.', stage='subtitles',
+                   correction='Install the packages in requirements-test.txt and retry.')
+
+
+def _with_reason(message, error):
+    """Use a system error reason without including exception text or filenames."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, OSError) and error.errno in errno.errorcode:
+            return f'{message} {os.strerror(error.errno)}.'
+        if isinstance(error, RuntimeError) and str(error).startswith('Symlink loop from '):
+            # Older pathlib versions use RuntimeError for link loops.
+            return f'{message} Symbolic link loop.'
+        error = error.__cause__
+    return message
 
 
 def _plain(text, asset):
@@ -45,7 +62,7 @@ def _plain(text, asset):
     # Keep other spaces: a no-break or ideographic space is part of the authored line.
     spaced = ''.join(' ' if kinds[item] in ('Cc', 'Zl', 'Zp') else item for item in text)
     result = re.sub(' {2,}', ' ', spaced).strip(' ')
-    require(any(kinds[item][0] not in 'CZ' for item in result), 'SUBTITLES_TEXT',
+    require(any(unicodedata.category(item)[0] not in 'CZ' for item in result), 'SUBTITLES_TEXT',
             'A dialogue line or speaker name has no visible text.', asset=asset, stage='subtitles')
     return result
 
@@ -100,17 +117,19 @@ def dialogue_cues(bundle, *, scene_id=None, shot_id=None, include_unattributed=F
 
 
 def _blocks(cues, fps, separator, escape):
-    """Yield (timing line, text) with each frame boundary at its nearest millisecond."""
+    """Yield (timing line, text) with frame boundaries rounded down to whole milliseconds."""
     _, render = _production()
     try:
         fps = render.fps_fraction(fps)
-    except ValueError as exc:
-        raise RigError('SUBTITLES_FPS', 'Captions need the rational frame rate of the project.',
-                       stage='subtitles') from exc
+    except ValueError:
+        fps = None
+    require(fps is not None, 'SUBTITLES_FPS', 'Captions need the rational frame rate of the project.',
+            stage='subtitles')
 
     def stamp(frame):
-        # The rounding that places audio samples, so captions and sound agree.
-        seconds, milliseconds = divmod(render.sample_at_frame(frame, 1000, fps), 1000)
+        # The cue boundary has to take effect by the frame onset.
+        whole_ms = frame * 1000 * fps.denominator // fps.numerator
+        seconds, milliseconds = divmod(whole_ms, 1000)
         return f'{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}{separator}{milliseconds:03d}'
 
     previous = 0
@@ -143,8 +162,11 @@ def _publish(destination, files):
                 (stage / name).write_bytes(payload)
             _rename_no_replace(stage, parent / destination.name)
     except (OSError, ValueError, RuntimeError) as exc:  # Older Python reports a link loop as RuntimeError.
-        raise RigError('SUBTITLES_OUTPUT', 'The caption folder could not be created.', stage='subtitles',
-                       correction='Choose a new folder in a writable location.') from exc
+        message = _with_reason('The caption folder could not be created.', exc)
+    else:
+        return
+    raise RigError('SUBTITLES_OUTPUT', message, stage='subtitles',
+                   correction='Choose a new folder in a writable location.')
 
 
 def export_subtitles(project, destination, *, scene_id=None, shot_id=None, include_unattributed=False):
@@ -156,11 +178,15 @@ def export_subtitles(project, destination, *, scene_id=None, shot_id=None, inclu
     require(not os.path.lexists(destination), 'SUBTITLES_EXISTS', 'The destination already exists.', stage='subtitles',
             correction='Choose a new folder; existing captions are never replaced.')
     contracts, _ = _production()
+    project_error = None
     try:
         bundle = contracts.load_project(project)
     except Exception as exc:  # A damaged image can raise almost anything from its decoder.
-        raise RigError('SUBTITLES_PROJECT', 'The project could not be read or is not valid.', stage='subtitles',
-                       correction='Run production.py validate on the project to see what is wrong.') from exc
+        message = _with_reason('The project could not be read or is not valid.', exc)
+        project_error = RigError('SUBTITLES_PROJECT', message, stage='subtitles',
+                                 correction='Run production.py validate on the project to see what is wrong.')
+    if project_error is not None:
+        raise project_error
     result = dialogue_cues(bundle, scene_id=scene_id, shot_id=shot_id, include_unattributed=include_unattributed)
     cues = result.pop('cues')
     # An empty caption file would look like finished captions.

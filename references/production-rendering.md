@@ -117,10 +117,10 @@ python scripts/production_subtitles.py \
 
 The command validates the project like a render does, then writes `subtitles.srt` and `subtitles.vtt` into a new folder. It never replaces existing files. `--shot exchange` captions one shot from its own frame 0. Success prints JSON with the cue count and file hashes; a failure prints a JSON error and exits with status 2.
 
-- **Timing:** each cue starts and ends on its authored frame, on the same timeline as `audio.wav`. A frame boundary maps to its nearest millisecond with ties rounded up, without accumulated drift.
+- **Timing.** Cues follow the authored frames on the `audio.wav` timeline. Each boundary is rounded down to a whole millisecond so it falls after the previous frame’s onset and at or before the authored frame’s onset, without accumulated drift.
 - **Overlapping speech:** cues never overlap. Where lines do, the interval is split and both lines are shown for the shared part.
 - **Speakers:** each line starts with the character's `name`, as in `Milo: Hello.` Audio with no speaker, such as sound effects or narration, is left out and counted in `omitted_unattributed`; `--include-unattributed` adds its text without a label. Lines with zero gain cannot be heard, so they are left out and counted in `omitted_muted`.
-- **Text:** line breaks and control characters become spaces. WebVTT escapes `&`, `<` and `>`. SubRip has no escape syntax, so `<`, `>`, `{` and `}` become `‹`, `›`, `(` and `)`; otherwise a player could read them as styling.
+- **Text.** Line breaks and control characters become spaces. WebVTT escapes `&`, `<` and `>`. SubRip uses `‹`, `›`, `(` and `)` in place of `<`, `>`, `{` and `}` to prevent players from reading them as styling. FFmpeg-based players may display literal `\N` and `\h` as a line break and a space, respectively.
 
 Captions repeat the authored `text`. The command does not listen to the audio, so check the wording against the recording. A scene without spoken lines is an error rather than an empty file. Implementation: [`production_subtitles.py`](../scripts/production_subtitles.py).
 

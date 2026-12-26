@@ -1,6 +1,7 @@
 """Caption timing, text escaping and publication on synthetic 2D projects."""
 import contextlib
 import copy
+import errno
 from fractions import Fraction
 import html
 import io
@@ -98,28 +99,44 @@ class SubtitleTests(unittest.TestCase):
     def rejects(self, code, call, *args, **kwargs):
         with self.assertRaises(RigError) as caught:
             call(*args, **kwargs)
-        self.assertEqual(caught.exception.report['code'], code)
-        self.assertNotIn(str(self.home), json.dumps(caught.exception.report))
-        return caught.exception.report
+        error = caught.exception
+        self.assertEqual(error.report['code'], code)
+        self.assertNotIn(json.dumps(str(self.home))[1:-1], json.dumps(error.report))
+        pending = [error]
+        seen = set()
+        while pending:
+            linked = pending.pop()
+            if linked is None or linked in seen:
+                continue
+            seen.add(linked)
+            self.assertNotIn(str(self.home), str(linked))
+            self.assertNotIn('secret-field', str(linked))
+            pending.extend((linked.__cause__, linked.__context__))
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        return error.report
 
     def command(self, *args):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = subtitles.main([str(item) for item in args])
-        self.assertNotIn(str(self.home), out.getvalue() + err.getvalue())
+        self.assertNotIn(json.dumps(str(self.home))[1:-1], out.getvalue() + err.getvalue())
         return code, json.loads(out.getvalue() or err.getvalue())
 
     def test_exact_files_follow_the_scene_cut(self):
         self.rename('a', 'Milo')
         self.rename('b', 'Luma')
-        self.say(0, 6, 6, 'a', 'Ready?')  # Ends exactly on the cut.
+        scene = self.read('first-scene.json')
+        scene['shots'][0]['duration_frames'] = 14
+        self.write('first-scene.json', scene)
+        self.say(0, 8, 6, 'a', 'Ready?')  # Ends on the cut at 1166 2/3 ms.
         self.say(1, 0, 7, 'b', 'Ready.')
         result, text, _ = self.export()
-        self.assertEqual(text['srt'], '1\n00:00:00,500 --> 00:00:01,000\nMilo: Ready?\n\n'
-                                      '2\n00:00:01,000 --> 00:00:01,583\nLuma: Ready.\n')
-        self.assertEqual(text['vtt'], 'WEBVTT\n\n00:00:00.500 --> 00:00:01.000\nMilo: Ready?\n\n'
-                                      '00:00:01.000 --> 00:00:01.583\nLuma: Ready.\n')
-        self.assertEqual((result['frame_count'], result['dialogue_lines'], result['fps']), (24, 2, FPS))
+        self.assertEqual(text['srt'], '1\n00:00:00,666 --> 00:00:01,166\nMilo: Ready?\n\n'
+                                      '2\n00:00:01,166 --> 00:00:01,750\nLuma: Ready.\n')
+        self.assertEqual(text['vtt'], 'WEBVTT\n\n00:00:00.666 --> 00:00:01.166\nMilo: Ready?\n\n'
+                                      '00:00:01.166 --> 00:00:01.750\nLuma: Ready.\n')
+        self.assertEqual((result['frame_count'], result['dialogue_lines'], result['fps']), (26, 2, FPS))
         self.assertEqual(self.export()[0]['files'], result['files'])
 
     def test_cues_match_the_rendered_dialogue_timeline(self):
@@ -139,6 +156,14 @@ class SubtitleTests(unittest.TestCase):
         self.assertEqual([cue[:2] for cue in cues], [(500, 750)])
         self.assertEqual((result['scene_id'], result['shot_id'], result['frame_count']), ('first-scene', 'answer', 12))
 
+    def test_export_requires_exactly_one_target(self):
+        self.say(0, 0, 3)
+        destination = self.home / 'out'
+        for target in ({}, {'scene_id': 'first-scene', 'shot_id': 'exchange'}):
+            with self.subTest(target=target):
+                self.rejects('SUBTITLES_TARGET', subtitles.export_subtitles, self.root, destination, **target)
+                self.assertFalse(destination.exists())
+
     def test_overlapping_lines_are_split_and_kept_for_their_whole_interval(self):
         self.rename('a', 'Milo')
         self.rename('b', 'Luma')
@@ -154,7 +179,21 @@ class SubtitleTests(unittest.TestCase):
         for kind, write in (('srt', subtitles.format_srt), ('vtt', subtitles.format_vtt)):
             for cue, (start, end, _) in zip(cues, parse(write(cues, fps), kind), strict=True):
                 for frame, shown in ((cue['start_frame'], start), (cue['end_frame'], end)):
-                    self.assertLessEqual(abs(Fraction(frame * 1001000, 30000) - shown), Fraction(1, 2))
+                    self.assertTrue(0 <= Fraction(frame * 1001000, 30000) - shown < 1)
+
+    def test_boundaries_take_effect_on_the_authored_frame(self):
+        cues = [{'start_frame': frame, 'end_frame': frame + 1, 'lines': ['x']} for frame in range(240)]
+        for numerator, denominator in ((1, 1), (12, 1), (30000, 1001), (60, 1), (120, 1)):
+            fps = {'numerator': numerator, 'denominator': denominator}
+            frame_ms = Fraction(1000 * denominator, numerator)
+            for kind, write in (('srt', subtitles.format_srt), ('vtt', subtitles.format_vtt)):
+                with self.subTest(fps=fps, kind=kind):
+                    for cue, (start, end, _) in zip(cues, parse(write(cues, fps), kind), strict=True):
+                        frame = cue['start_frame']
+                        self.assertLess((frame - 1) * frame_ms, start)
+                        self.assertLessEqual(start, frame * frame_ms)
+                        self.assertLess(frame * frame_ms, end)
+                        self.assertLessEqual(end, (frame + 1) * frame_ms)
 
     def test_long_scenes_show_hours(self):
         cue = {'start_frame': 3599, 'end_frame': 18000, 'lines': ['x']}
@@ -173,24 +212,43 @@ class SubtitleTests(unittest.TestCase):
         self.assertNotRegex(payload[0], '[<>]|&(?!amp;|lt;|gt;)')
         self.assertEqual(cues[0][2], [plain.translate(str.maketrans('<>{}', '\u2039\u203a()'))])
 
+    def test_text_and_names_can_start_with_invisible_characters_and_a_line_break(self):
+        self.rename('a', '\u200b\nMilo')
+        self.rename('b', '\ufeff\u2028Luma')
+        self.say(0, 0, 3, 'a', '\u00a0\nReady?')
+        self.say(0, 3, 3, 'b', '\u3000\r\nReady.')
+        _, text, cues = self.export()
+        expected = [['\u200b Milo: \u00a0 Ready?'], ['\ufeff Luma: \u3000 Ready.']]
+        self.assertEqual([lines for _, _, lines in cues], expected)
+        self.assertEqual([lines for _, _, lines in parse(text['vtt'], 'vtt')], expected)
+
     def test_text_that_cannot_be_shown_is_refused(self):
-        for text, code in (('bad \ud800', 'SUBTITLES_TEXT'), (' \n\t\u200b', 'SUBTITLES_TEXT')):
-            with self.subTest(text=ascii(text)):
-                bundle = load_project(self.root)
-                bundle['shots']['exchange']['audio'] = [{'id': 'line', 'speaker': 'a', 'text': text, 'gain': 1,
-                                                         'start_frame': 0, 'duration_frames': 1}]
-                self.rejects(code, subtitles.dialogue_cues, bundle, scene_id='first-scene')
-        self.say(0, 0, 6, 'a', 'bad \ud800')
+        self.say(0, 0, 6)
+        for text in ('bad \ud800', ' \n\t\u200b', '\u00a0\n\ufeff'):
+            for field in ('dialogue', 'speaker'):
+                with self.subTest(text=ascii(text), field=field):
+                    bundle = load_project(self.root)
+                    if field == 'dialogue':
+                        bundle['shots']['exchange']['audio'][0]['text'] = text
+                    else:
+                        bundle['characters']['a@1.0.0']['name'] = text
+                    self.rejects('SUBTITLES_TEXT', subtitles.dialogue_cues, bundle, scene_id='first-scene')
+        self.rename('a', '\u00a0\n\ufeff')
+        self.rejects('SUBTITLES_TEXT', self.export)
+        self.rename('a', 'Milo')
+        self.say(0, 6, 3, 'a', 'bad \ud800')
         self.rejects('SUBTITLES_TEXT', self.export)
 
     def test_sound_without_a_speaker_and_silent_lines(self):
-        self.say(0, 0, 3, 'a', 'Hello.')
-        self.say(0, 3, 3, None, 'Door closes')
-        self.say(0, 6, 3, 'a', 'Muted.', gain=0)
+        self.say(0, 0, 3, 'a', 'Hello.', gain=0.25)
+        self.say(0, 6, 3, None, 'Door closes')
+        self.say(0, 9, 3, 'a', 'Muted.', gain=0)
         result, text, cues = self.export()
         self.assertEqual((len(cues), result['omitted_unattributed'], result['omitted_muted']), (1, 1, 1))
+        self.assertIn('Hello.', cues[0][2][0])
         result, text, cues = self.export(scene_id='first-scene', include_unattributed=True)
         self.assertEqual((len(cues), result['omitted_unattributed']), (2, 0))
+        self.assertEqual([cue[:2] for cue in cues], [(0, 250), (500, 750)])
         self.assertIn('\nDoor closes\n', text['vtt'])
         self.assertNotIn('Muted.', text['vtt'])
 
@@ -248,7 +306,8 @@ class SubtitleTests(unittest.TestCase):
         self.rejects('SUBTITLES_OUTPUT', subtitles.export_subtitles, self.root, self.home / 'bad\0name',
                      scene_id='first-scene')
         missing = self.home / 'missing'
-        self.rejects('SUBTITLES_PROJECT', subtitles.export_subtitles, missing, self.home / 'out', scene_id='x')
+        report = self.rejects('SUBTITLES_PROJECT', subtitles.export_subtitles, missing, self.home / 'out', scene_id='x')
+        self.assertIn(os.strerror(errno.ENOENT), report['message'])
         image = next((self.root / 'art').glob('*.png'))
         original = image.read_bytes()
         image.write_bytes(original[:40])
@@ -264,6 +323,24 @@ class SubtitleTests(unittest.TestCase):
         self.assertNotIn('secret-field', json.dumps(report))
         self.assertFalse((self.home / 'out').exists())
 
+    def test_nested_project_io_error_uses_the_system_reason(self):
+        failure = ValueError('secret-field')
+        failure.__cause__ = PermissionError(errno.EACCES, str(self.root), str(self.root))
+        with mock.patch('production_contracts.load_project', side_effect=failure):
+            report = self.rejects('SUBTITLES_PROJECT', subtitles.export_subtitles, self.root, self.home / 'out',
+                                  scene_id='first-scene')
+        self.assertIn(os.strerror(errno.EACCES), report['message'])
+
+    def test_write_failure_uses_the_system_reason_and_cleans_up(self):
+        self.say(0, 0, 3)
+        destination = self.home / 'out'
+        failure = OSError(errno.ENOSPC, str(self.home), str(destination))
+        with mock.patch.object(Path, 'write_bytes', side_effect=failure):
+            report = self.rejects('SUBTITLES_OUTPUT', subtitles.export_subtitles, self.root, destination,
+                                  scene_id='first-scene')
+        self.assertIn(os.strerror(errno.ENOSPC), report['message'])
+        self.assertEqual(list(self.home.iterdir()), [self.root])
+
     def test_an_existing_folder_that_appears_late_is_kept(self):
         self.say(0, 0, 3)
         destination = self.home / 'captions'
@@ -276,6 +353,8 @@ class SubtitleTests(unittest.TestCase):
     def test_missing_pillow_is_a_clear_error(self):
         blocked = {'PIL': None, 'production_contracts': None, 'production_render': None}
         with mock.patch.dict(sys.modules, blocked):
+            self.rejects('SUBTITLES_DEPENDENCY', subtitles.export_subtitles, self.root, self.home / 'out',
+                         scene_id='x')
             code, report = self.command('--project', self.root, '--scene', 'x', '--destination', self.home / 'out')
         self.assertEqual((code, report['error']['code']), (2, 'SUBTITLES_DEPENDENCY'))
 
