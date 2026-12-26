@@ -74,6 +74,13 @@ Identical bytes share a blob while distinct manifests retain their own provenanc
 The registry is the library authority, not a competing native rig or production
 version authority. There is no separate search index in this slice.
 
+Use local folders for the library, jobs folder and search index. SQLite requires
+file locks that some network drives do not preserve. Windows device namespace
+paths such as `\\?\` are rejected before creating a library. Share paths use
+an empty-authority SQLite URI, but opening a real Windows share has not been
+verified here. Search and managed index jobs are not part of this slice; their
+owners must integrate the shared URI helper and verify existing shared indexes.
+
 - `read_source_bytes(path, limit=64_MiB)` exposes the bounded no-follow source
   reader for integrations; limits must be positive finite integers no larger than 64 MiB. Mathematically
   whole JSON numbers such as `43.0` are accepted; booleans are rejected.

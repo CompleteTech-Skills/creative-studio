@@ -11,7 +11,8 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
+import shutil
 import sqlite3
 import stat
 import sys
@@ -171,6 +172,16 @@ def file_record(source: _SourcePath, path: str, role: str = 'source',
                      bytes=len(payload), format=fmt, mime_type=mime, required=required)
 
 
+def sqlite_file_uri(path: PurePath) -> str:
+    """Return an absolute SQLite file URI without an authority for shares."""
+    if isinstance(path, PureWindowsPath) and path.anchor.startswith(('\\\\?\\', '\\\\.\\')):
+        _fail('PATH', 'Windows device namespace paths are not supported for SQLite.')
+    uri = path.as_uri()
+    if isinstance(path, PureWindowsPath) and path.drive.startswith('\\\\'):
+        return 'file:////' + uri[len('file://'):]
+    return uri
+
+
 class AssetLibrary:
     """Canonical v1 registry; exact references never silently select latest.
 
@@ -181,8 +192,21 @@ class AssetLibrary:
     """
     def __init__(self, root: _SourcePath, *, create: bool = False) -> None:
         self.root = Path(root).absolute()
+        sqlite_file_uri(self.root)  # Reject device paths before creating anything.
         if create:
             self.root.mkdir(mode=0o700, parents=False, exist_ok=False)
+        info = self.root.lstat()
+        identity = (info.st_dev, info.st_ino)
+        try:
+            self._initialize(create)
+        except RigError as exc:
+            if create and exc.report['code'] == 'LIBRARY_STORAGE':
+                current = self.root.lstat()
+                if (current.st_dev, current.st_ino) == identity and stat.S_ISDIR(current.st_mode):
+                    shutil.rmtree(self.root)
+            raise
+
+    def _initialize(self, create: bool) -> None:
         info = self.root.lstat()
         if not stat.S_ISDIR(info.st_mode) or self.root.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('ROOT', 'Library root must be an owned private directory.')
@@ -231,8 +255,11 @@ class AssetLibrary:
         if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('DATABASE', 'Library database must remain private to its owner.')
         # mode=rw prevents accidental recreation of a removed library database.
-        uri = self.database.as_uri() + '?mode=rw'
-        db = sqlite3.connect(uri, uri=True, timeout=5)
+        uri = sqlite_file_uri(self.database) + '?mode=rw'
+        try:
+            db = sqlite3.connect(uri, uri=True, timeout=5)
+        except sqlite3.Error:
+            raise RigError('LIBRARY_STORAGE', 'Cannot open the library database.') from None
         try:
             db.execute('PRAGMA trusted_schema=OFF')
             db.execute('PRAGMA foreign_keys=ON')
@@ -240,8 +267,8 @@ class AssetLibrary:
             db.execute('PRAGMA journal_mode=DELETE')
             db.execute('PRAGMA synchronous=FULL')
             with db: yield db
-        except sqlite3.DatabaseError as exc:
-            raise RigError('LIBRARY_STORAGE', 'Library database operation failed: ' + str(exc)) from exc
+        except sqlite3.DatabaseError:
+            raise RigError('LIBRARY_STORAGE', 'Library database operation failed.') from None
         finally:
             db.close()
 
