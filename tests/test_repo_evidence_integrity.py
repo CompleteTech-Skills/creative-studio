@@ -95,16 +95,50 @@ def manifest_references(name, value):
         yield from evidence_paths(value.get('traceability', []), 'traceability')
 
 
-def reference_exists(base, path, directory=False):
+def tracked_files(root):
+    entries = subprocess.check_output(['git', 'ls-files', '--stage', '-z'], cwd=root)
+    result = {}
+    for entry in entries.split(b'\0'):
+        if entry:
+            metadata, name = entry.split(b'\t', 1)
+            mode, _, stage = metadata.split()
+            if stage == b'0':
+                result[os.fsdecode(name)] = mode.decode('ascii')
+    return result
+
+
+def reference_exists(base, path, directory=False, *, root=ROOT, tracked=None):
     if not isinstance(path, str) or not path or PurePosixPath(path).is_absolute() or PureWindowsPath(path).drive or PureWindowsPath(path).is_absolute() or '\\' in path:
         return False
-    target = (base / path).resolve()
-    if not target.is_relative_to(ROOT.resolve()):
+    root = root.resolve()
+    target = Path(os.path.abspath(base.resolve() / path))
+    if target.resolve() != target or not target.is_relative_to(root):
         return False
-    return target.is_dir() if directory else target.is_file()
+    if tracked is None:
+        tracked = tracked_files(root)
+    if directory:
+        if not target.is_dir() or not reference_exists(target, 'sources-index.json', root=root, tracked=tracked):
+            return False
+        try:
+            index = parse_finite_json((target / 'sources-index.json').read_text(encoding='utf-8'))
+            parts = [part['path'] for part in index['parts']]
+            referenced = [part for record in index['files'] for part in record['parts']]
+            if not isinstance(index['files'], list) or not isinstance(index['parts'], list):
+                return False
+            if any(not isinstance(part, str) or '..' in PurePosixPath(part).parts
+                   for part in parts + referenced):
+                return False
+            if not set(referenced).issubset(set(parts)):
+                return False
+            return all(reference_exists(target, part, root=root, tracked=tracked)
+                       for part in parts)
+        except (OSError, ValueError, UnicodeError, KeyError, TypeError, AttributeError):
+            return False
+    name = target.relative_to(root).as_posix()
+    return tracked.get(name) in ('100644', '100755') and target.is_file()
 
 
-def audit_file(root, name, mode='100644'):
+def audit_file(root, name, mode='100644', tracked=None):
     """Check one tracked working-tree file without following symlinks."""
     path = root / name
     problems = []
@@ -119,7 +153,7 @@ def audit_file(root, name, mode='100644'):
         problems.append(f'{name}: absolute local path')
     try:
         for relative, directory, location in manifest_references(path.name, value):
-            if not reference_exists(path.parent, relative, directory):
+            if not reference_exists(path.parent, relative, directory, root=root, tracked=tracked):
                 problems.append(f'{name}: missing or invalid reference at {location}')
     except (KeyError, TypeError, AttributeError):
         problems.append(f'{name}: malformed file reference')
@@ -140,8 +174,9 @@ if os.environ.get('AUDIT_RETAINED_JSON') == '1':
                         paths.append((name, metadata.split()[0].decode('ascii')))
             self.assertTrue(paths, 'no tracked JSON evidence found')
             problems = []
+            tracked = tracked_files(ROOT)
             for name, mode in sorted(paths):
-                problems.extend(audit_file(ROOT, name, mode))
+                problems.extend(audit_file(ROOT, name, mode, tracked))
             if problems:
                 self.fail('\n' + '\n'.join(problems))
 
@@ -209,6 +244,42 @@ class EvidenceAuditBehavior(unittest.TestCase):
             problems = audit_file(ROOT, str(path.relative_to(ROOT)))
             self.assertTrue(any('performance_evidence' in problem for problem in problems))
             self.assertNotIn(secret, '\n'.join(problems))
+
+    def test_references_require_tracked_files_and_bundle_parts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'repo'
+            root.mkdir()
+            def git(*args):
+                subprocess.run(['git', *args], cwd=root, check=True,
+                               capture_output=True)
+            git('init')
+            (root / 'mesh.obj').write_text('mesh', encoding='utf-8')
+            (root / 'bundle' / 'parts').mkdir(parents=True)
+            (root / 'bundle' / 'parts' / 'one.bin').write_text('part', encoding='utf-8')
+            index = {'files': [{'parts': ['parts/one.bin']}],
+                     'parts': [{'path': 'parts/one.bin'}]}
+            (root / 'bundle' / 'sources-index.json').write_text(json.dumps(index), encoding='utf-8')
+            self.assertFalse(reference_exists(root, 'mesh.obj', root=root))
+            self.assertFalse(reference_exists(root, 'bundle', True, root=root))
+            (root / 'manifest.json').write_text(json.dumps(
+                {'kind': 'asset-library-version', 'files': [{'path': 'mesh.obj'}]}), encoding='utf-8')
+            self.assertTrue(audit_file(root, 'manifest.json'))
+            git('add', 'mesh.obj', 'bundle/sources-index.json')
+            self.assertFalse(audit_file(root, 'manifest.json'))
+            self.assertTrue(reference_exists(root, 'mesh.obj', root=root))
+            self.assertFalse(reference_exists(root, 'bundle', True, root=root))
+            git('add', 'bundle/parts/one.bin')
+            self.assertTrue(reference_exists(root, 'bundle', True, root=root))
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                'commit', '-m', 'fixture')
+            clone = Path(folder) / 'clone'
+            subprocess.run(['git', 'clone', '--quiet', str(root), str(clone)],
+                           check=True, capture_output=True)
+            self.assertTrue(reference_exists(clone, 'mesh.obj', root=clone))
+            self.assertTrue(reference_exists(clone, 'bundle', True, root=clone))
+            git('rm', '--cached', 'mesh.obj', 'bundle/parts/one.bin')
+            self.assertFalse(reference_exists(root, 'mesh.obj', root=root))
+            self.assertFalse(reference_exists(root, 'bundle', True, root=root))
 
     def test_scan_is_opt_in(self):
         env = dict(os.environ)
