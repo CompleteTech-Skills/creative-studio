@@ -12,6 +12,7 @@ from copy import deepcopy
 import errno
 import hashlib
 import os
+import re
 from pathlib import Path
 import stat
 import sys
@@ -33,6 +34,16 @@ def version_patch(version):
     return f'{major}.{minor}.{patch+1}'
 
 
+def _version_key(version):
+    require(type(version) is str and re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version) is not None,
+            'Version must be a numeric major.minor.patch.')
+    return tuple(map(int, version.split('.')))
+
+
+def _next_version(references, identifier):
+    return version_patch(max((r['version'] for r in references if r['id'] == identifier), key=_version_key))
+
+
 def _file_reference(document, payload, path):
     return dict(kind=document['kind'], id=document['id'], version=document['version'],
                 path=path, sha256=hashlib.sha256(payload).hexdigest())
@@ -52,14 +63,13 @@ def _reachable(project, documents):
 
 
 def _leave_out_replaced(project, documents, replaced):
-    """Drop replaced manifests and the project history chain; return every path still needed.
+    """Drop unneeded replaced manifests; return every path still needed.
 
     A scene and its shots refer to each other, so ``replaced`` goes as a whole or,
     when anything that stays refers to one of them, stays as a whole.
     """
-    # Only the entries this module wrote itself: the name repeats the digest.
-    project['provenance']['inputs'] = [
-        r for r in project['provenance']['inputs'] if r['path'] != 'history/project-'+r['sha256']+'.json']
+    # A filename and digest cannot prove who authored a provenance input.
+    # Preserve these inputs, including history from older snapshots.
     lists = ('scenes', 'shots', 'dependency_lock')
     without = {**project, **{field: [r for r in project[field] if r['path'] not in replaced] for field in lists}}
     needed = _reachable(without, documents)
@@ -251,7 +261,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
 
     ``keep_replaced=False`` is for callers that keep the source themselves. It leaves
     out the scene and shot versions this edit replaces, unless something else in the
-    project refers to them, and the previous project manifests. The new scene and
+    project refers to them. Existing provenance inputs remain. The new scene and
     project then name the SHA256 of their source in ``provenance.tool``.
     """
     require(type(keep_replaced) is bool, 'Keeping replaced versions must be true or false.')
@@ -371,7 +381,13 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
         replacement = graph.document()
         require(replacement['id'] == original['id'] and replacement['version'] == original['version'],
                 'Edited working document must retain its original identity/version until snapshot promotion.')
-        replacement['version'] = scene_version or version_patch(original['version'])
+        scene_versions = [d for d in documents.values()
+                          if d['kind'] == 'scene3d-scene' and d['id'] == original['id']]
+        highest = max((d['version'] for d in scene_versions), key=_version_key)
+        if scene_version is not None and not keep_replaced:
+            require(_version_key(scene_version) > _version_key(highest),
+                    'Compact scene version must exceed every registered version of the scene.', 'SCENE3D_IMMUTABLE')
+        replacement['version'] = scene_version or version_patch(highest)
         require(replacement['version'] != original['version'], 'Edited scene needs a new immutable version.',
                 'SCENE3D_IMMUTABLE')
         replacement['provenance']['origin'] = 'derived'
@@ -404,7 +420,8 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
             if old_shot['scene']['path'] != scene_path:
                 continue
             shot = deepcopy(old_shot)
-            shot['version'] = version_patch(shot['version'])
+            shot['version'] = _next_version(
+                (d for d in documents.values() if d['kind'] == 'scene3d-shot'), shot['id'])
             shot['scene'] = deepcopy(active_scene)
             project['shots'].append(add_document(shot))
             replaced.add(reference['path'])
@@ -422,9 +439,11 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
     else:
         project['provenance']['tool'] += ' from sha256:'+original_project_sha256
     project['dependency_lock'].extend(additions)
+    left_out = {}
     if not keep_replaced:
-        for path in removable - _leave_out_replaced(project, documents, replaced):
-            del files[path]
+        for path in sorted(removable - _leave_out_replaced(project, documents, replaced)):
+            payload = files.pop(path)
+            left_out[path] = dict(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
     # Lock any exact references added by expanded prefabs or imported assets.
     locked = {(r['kind'], r['id'], r['version']): r for r in project['dependency_lock']}
     for document in [project, *documents.values()]:
@@ -443,7 +462,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
             'Snapshot exceeds project file/byte budgets.', 'SCENE3D_SNAPSHOT_LIMIT')
     def snapshot_receipt():
         return dict(destination=str(destination), project_sha256=hashlib.sha256(files['project.json']).hexdigest(),
-                    project_version=project['version'], active_scene=active_scene,
+                    project_version=project['version'], active_scene=active_scene, left_out=left_out,
                     inventory={path: dict(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
                                for path, payload in sorted(files.items())},
                     status='complete-byte-and-contract-verified', production_approved=False)

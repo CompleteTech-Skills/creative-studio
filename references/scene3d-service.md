@@ -145,16 +145,28 @@ project's own `budgets` refuse the save. Such a caller passes
 `keep_replaced=False` and keeps its earlier snapshots itself:
 
 - The scene version that this edit replaces and the shots bound to it are left
-  out, together with the `history/project-<sha256>.json` files that earlier
-  snapshots recorded. The source directory is never changed.
-- If anything else in the project refers to one of the replaced versions, such as
+  out when no declared references still need them. Existing provenance inputs,
+  including history from earlier snapshots, stay: their names alone do not prove
+  who created them. Compact saves add no new project history file.
+- If any declared reference elsewhere in the project names one of the replaced versions, such as
   a render manifest that pins a shot, that scene and its shots all stay.
-- Every other scene, shot, prefab, asset, linked 2D file and supplied payload is
-  copied byte for byte. Older versions of the same scene that are registered in
+- A payload referenced only by omitted manifests can also be left out. Retention
+  follows declared Scene3D references; paths mentioned in opaque receipts do not
+  keep files. The returned `left_out` maps every omitted path to its `bytes` and
+  `sha256`. Other scenes, shots, prefabs, assets, linked 2D files and supplied
+  payloads are copied byte for byte. Older versions of the same scene that are registered in
   the project also stay, because they can't be told from versions kept on purpose.
 - `provenance.tool` of the new scene and project ends in `from sha256:<digest>`,
-  the exact scene and project manifest they came from. Those bytes are only in
-  the earlier snapshot, so don't delete it if you need that version.
+  the exact scene and project manifest they came from. An omitted manifest is
+  available in the earlier snapshot, so keep it if you need that version.
+
+Automatic scene and shot versions advance above all registered versions of each
+identity, including when editing an older scene. In compact mode, an explicit
+scene version must exceed every registered version of that scene.
+
+The source is read without changes for Scene3D-only projects. For linked 2D
+projects, the native archiver may create an ownership lock beside the linked
+project directory inside the source tree, so that location must be writable.
 
 Publication uses the shared exclusive native rename. A racing file, symlink or
 empty directory remains intact. Unsupported exclusive filesystems fail closed.

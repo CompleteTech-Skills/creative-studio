@@ -324,8 +324,9 @@ class ReplacedVersionSnapshots(unittest.TestCase):
         first, saved = self.edit(folder, 'compact-1', scene=scene)
         self.assertEqual(self.files(folder), source)
         after = self.files(first)
-        self.assertEqual({p for p in after if p.startswith('history/')}, {lookalike})
-        self.assertEqual(set(older) - set(after), {p for p in older if p.startswith('history/')} | {
+        self.assertEqual({p for p in after if p.startswith('history/')},
+                         {p for p in source if p.startswith('history/')})
+        self.assertEqual(set(older) - set(after), {
             'versions/example-scene/1.0.3.json', 'versions/example-shot/1.0.3.json'})
         _, again = self.edit(first, 'compact-2', scene=saved['active_scene']['path'])
         self.assertEqual(len(again['inventory']), len(saved['inventory']))
@@ -383,6 +384,7 @@ class ReplacedVersionSnapshots(unittest.TestCase):
             self.source, self.root/'hybrid', graph, scene_path='example-scene.json', keep_replaced=False,
             expected_project_sha256=bundle['inventory']['project.json']['sha256'])
         self.assertNotIn('example-scene.json', saved['inventory'])
+        self.assertTrue((self.source/'.legacy.hatch.lock').is_file())
         self.assertEqual(self.files(self.root/'hybrid/legacy'), self.files(self.source/'legacy'))
 
     def test_project_budgets_still_apply_to_what_is_published(self):
@@ -413,12 +415,105 @@ class ReplacedVersionSnapshots(unittest.TestCase):
         self.edit(self.source, 'saved')
         self.assertEqual(self.files(self.source), before)
 
-    def test_unedited_snapshot_can_leave_out_the_project_history(self):
+    def test_unedited_snapshot_preserves_ambiguous_project_history(self):
         folder, _ = self.edit(self.source, 'older', default=True)
         saved = scene3d_snapshot.snapshot_project(folder, self.root/'plain', keep_replaced=False)
         self.assertIsNone(saved['active_scene'])
-        self.assertEqual(set(load_project(folder)['inventory']) - set(saved['inventory']),
-                         {p for p in self.files(folder) if p.startswith('history/')})
+        self.assertEqual(set(load_project(folder)['inventory']), set(saved['inventory']))
+        self.assertEqual(saved['left_out'], {})
+
+    def test_older_pinned_scene_and_shot_get_versions_above_latest(self):
+        folder, scene = self.source, 'example-scene.json'
+        for n in range(1, 4):
+            folder, saved = self.edit(folder, f'number-{n}', scene=scene)
+            scene = saved['active_scene']['path']
+        for default in (False, True):
+            result, saved = self.edit(folder, f'old-{default}', default=default)
+            self.assertEqual(saved['active_scene']['version'], '1.0.4')
+            project = load_project(result)['project']
+            self.assertIn(('example-shot', '1.0.4'), [(r['id'], r['version']) for r in project['shots']])
+
+    def test_numbering_considers_scenes_only_in_dependency_lock(self):
+        bundle = load_project(self.source)
+        scene = dict(deepcopy(bundle['documents']['example-scene.json']), version='2.0.0')
+        path = 'locked-scene.json'
+        payload = canonical_bytes(scene)
+        (self.source/path).write_bytes(payload)
+        project = bundle['project']
+        project['dependency_lock'].append(scene3d_snapshot._file_reference(scene, payload, path))
+        self.rewrite(project)
+        _, saved = self.edit(self.source, 'locked-new')
+        self.assertEqual(saved['active_scene']['version'], '2.0.1')
+
+    def test_compact_rejects_reuse_of_omitted_version(self):
+        folder, scene = self.source, 'example-scene.json'
+        for n in range(1, 4):
+            folder, saved = self.edit(folder, f'reuse-{n}', scene=scene)
+            scene = saved['active_scene']['path']
+        with self.assertRaises(RigError) as caught:
+            self.edit(folder, 'rejected', scene=scene, scene_version='1.0.2')
+        self.assertEqual(caught.exception.report['code'], 'SCENE3D_IMMUTABLE')
+        self.assertFalse((self.root/'rejected').exists())
+
+    def test_authored_digest_named_history_is_preserved(self):
+        payload = b'authored evidence'
+        digest = hashlib.sha256(payload).hexdigest()
+        path = f'history/project-{digest}.json'
+        (self.source/'history').mkdir()
+        (self.source/path).write_bytes(payload)
+        project = load_project(self.source)['project']
+        project['provenance']['inputs'].append(dict(path=path, sha256=digest))
+        self.rewrite(project)
+        saved = scene3d_snapshot.snapshot_project(self.source, self.root/'evidence', keep_replaced=False)
+        self.assertEqual((self.root/'evidence'/path).read_bytes(), payload)
+        self.assertNotIn(path, saved['left_out'])
+
+    def test_receipt_reports_payload_reachable_only_from_replaced_scene(self):
+        self.remove_render()
+        bundle = load_project(self.source)
+        payload = b'only in old scene'
+        path = 'old-recipe.txt'
+        (self.source/path).write_bytes(payload)
+        scene = deepcopy(bundle['documents']['example-scene.json'])
+        scene['recipes'] = [dict(path=path, sha256=hashlib.sha256(payload).hexdigest())]
+        (self.source/'example-scene.json').write_bytes(canonical_bytes(scene))
+        scene_ref = scene3d_snapshot._file_reference(scene, canonical_bytes(scene), 'example-scene.json')
+        shot = dict(deepcopy(bundle['documents']['example-shot.json']), scene=scene_ref)
+        (self.source/'example-shot.json').write_bytes(canonical_bytes(shot))
+        shot_ref = scene3d_snapshot._file_reference(shot, canonical_bytes(shot), 'example-shot.json')
+        project = bundle['project']
+        refs = {r['path']: r for r in (scene_ref, shot_ref)}
+        for field in ('scenes', 'shots', 'dependency_lock'):
+            project[field] = [refs.get(r['path'], r) for r in project[field]]
+        receipt_text = b'old-recipe.txt is mentioned here'
+        (self.source/'receipt.txt').write_bytes(receipt_text)
+        project['validation'].append(dict(path='receipt.txt', sha256=hashlib.sha256(receipt_text).hexdigest()))
+        self.rewrite(project)
+        before = self.files(self.source)
+        bundle = load_project(self.source)
+        graph = SceneGraph.from_bundle(bundle, 'example-scene.json', source_root=self.source)
+        edited = graph.document()
+        edited['recipes'] = []
+        graph.replace_document(edited, expected_revision=graph.revision)
+        saved = scene3d_snapshot.snapshot_project(
+            self.source, self.root/'pruned', graph, scene_path='example-scene.json', keep_replaced=False,
+            expected_project_sha256=bundle['inventory']['project.json']['sha256'])
+        omitted = set(before) - set(saved['inventory'])
+        self.assertEqual(omitted, {'example-scene.json', 'example-shot.json', path})
+        self.assertEqual(saved['left_out'], {p: dict(bytes=len(before[p]), sha256=hashlib.sha256(before[p]).hexdigest())
+                                             for p in omitted})
+        self.assertEqual((self.root/'pruned/receipt.txt').read_bytes(), receipt_text)
+
+    def test_derived_render_and_registered_animations_stay(self):
+        bundle = load_project(self.source)
+        animations = deepcopy(bundle['project']['animations'])
+        render = dict(deepcopy(bundle['documents']['example-render.json']), id='new-render')
+        folder, saved = self.edit(self.source, 'render-added', derived_documents={'render/new.json': render})
+        project = load_project(folder)['project']
+        self.assertEqual(project['animations'], animations)
+        self.assertEqual((folder/'render/new.json').read_bytes(), canonical_bytes(render))
+        self.assertIn('render/new.json', saved['inventory'])
+        self.assertIn('render/new.json', [r['path'] for r in project['dependency_lock']])
 
     def test_choice_must_be_a_boolean(self):
         for invalid in (None, 0, 1, 'no'):
