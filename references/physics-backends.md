@@ -227,13 +227,17 @@ sample file or cache is written.
   that time. Starting below or beside a slab, rolling off its edge, falling through
   a gap, or sinking in briefly and coming back out all pass.
 - **Energy gain:** in a world with gravity and no force, joint or kinematic body, a group
-  of bodies that can touch each other gained more than 3% of the energy it had
-  released, beyond one solver step of travel. A group authored overlapping, which
-  the solver pushes apart from the first frame, is left out.
+  of bodies that can touch each other gained more than 3% of the energy gravity
+  could have released, with an allowance for one solver step of travel. The
+  budget includes drops that can occur between samples. If any member starts
+  with its authored collider overlapping another collider, the group is exempt
+  because the solver can add energy when it pushes the bodies apart.
 
-Most measured drops with `restitution` 1 gained that much, at 24 to 480 solver
-steps per second; none did at .9 or below. To fix a refused world, raise
-`substeps`, make the slab thicker or lower the restitution.
+For a crossing, use a smaller solver step by raising `substeps`, or make the
+slab thicker. For an energy-gain refusal, lower `restitution`. Bullet multiplies
+the two contact materials' restitution values. Even with both values at 0.9,
+a drop can gain enough energy to be refused. Finer steps can suppress the
+bounce entirely ([#1033](https://github.com/CompleteTech-Skills/creative-studio/issues/1033)).
 
 The check sees output samples, not solver steps. It can miss a crossing close to a
 slab's edge or at a low frame rate, where going around was possible, and energy

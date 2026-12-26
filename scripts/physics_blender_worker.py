@@ -164,20 +164,22 @@ def samples(scene, bodies, frames):
 
 
 def to_local(rotation, vector):
-    """Rotate a canonical vector by the inverse of an XYZW unit quaternion."""
+    """Rotate a canonical vector by the inverse of an XYZW quaternion."""
     x, y, z, w = rotation
     a, b, c = vector
-    # t = 2 * (-q.xyz x v); v' = v + w*t + (-q.xyz x t)
-    t = (2*(z*b-y*c), 2*(x*c-z*a), 2*(y*a-x*b))
+    # Authored quaternions may carry rounding. t = 2 * (-q.xyz x v) / |q|².
+    scale = 2/(x*x+y*y+z*z+w*w)
+    t = (scale*(z*b-y*c), scale*(x*c-z*a), scale*(y*a-x*b))
     return (a+w*t[0]+z*t[1]-y*t[2], b+w*t[1]+x*t[2]-z*t[0], c+w*t[2]+y*t[0]-x*t[1])
 
 
 def slab_faces(start, end, half):
-    """The (axis, side) by which a segment enters and leaves a centered box.
+    """The (axis, side) faces by which a segment enters and leaves a centered box.
 
-    None means a miss. A face is None when that end of the segment is inside.
+    None means the segment never reaches the interior. An empty face list
+    means that end of the segment is strictly inside.
     """
-    low, high, entry, leave = 0., 1., None, None
+    low, high, entry, leave = 0., 1., [], []
     for axis in range(3):
         delta = end[axis]-start[axis]
         if delta == 0.:
@@ -188,10 +190,26 @@ def slab_faces(start, end, half):
         first = (side*half[axis]-start[axis])/delta
         last = (-side*half[axis]-start[axis])/delta
         if first > low:
-            low, entry = first, (axis, side)
+            low, entry = first, []
         if last < high:
-            high, leave = last, (axis, -side)
+            high, leave = last, []
+        if first == low:
+            entry.append((axis, side))
+        if last == high:
+            leave.append((axis, -side))
     return (entry, leave) if low < high else None
+
+
+def slab_detour(start, end, half, inner, axis):
+    """Lower bound for travel around an edge between opposite faces."""
+    around = math.inf
+    for other in {0, 1, 2}-{axis}:
+        along = end[3-axis-other]-start[3-axis-other]
+        for edge in (half[other]+inner, -half[other]-inner):
+            path = (math.hypot(start[other]-edge, start[axis]) +
+                    math.hypot(end[other]-edge, end[axis]))
+            around = min(around, math.hypot(path, along))
+    return around
 
 
 def trajectory_motion(world, tracks):
@@ -242,27 +260,81 @@ def static_box_crossing(world, tracks, travel):
                 if faces is None:
                     entered = None
                     continue
-                direct = faces[0] is not None
-                entered = faces[0] if direct else entered
-                if entered is None or faces[1] is None:
+                entry, leave = faces
+                entered = entry or entered
+                if not entered or not leave:
                     continue
-                axis, side = entered
+                opposite = [axis for axis, side in entered if (axis, -side) in leave]
                 entered = None
-                if faces[1] != (axis, -side):
+                if not opposite:
                     continue
-                if direct:
-                    around = math.inf
-                    for other in {0, 1, 2}-{axis}:
-                        along = end[3-axis-other]-start[3-axis-other]
-                        for edge in (half[other]+inner, -half[other]-inner):
-                            path = (math.hypot(start[other]-edge, start[axis]) +
-                                    math.hypot(end[other]-edge, end[axis]))
-                            around = min(around, math.hypot(path, along))
-                    if around <= travel[body['id']][k]:
-                        continue
-                found = (k, 'Dynamic body '+body['id']+' passed through static box '+slab['id'])
+                if entry and all(slab_detour(start, end, half, inner, axis) <= travel[body['id']][k]
+                                 for axis in opposite):
+                    continue
+                found = (k, 'Dynamic body '+body['id']+' passed through static box '+slab['id'],
+                         'use a smaller solver step or thicker geometry')
                 break
     return found
+
+
+def dot(a, b):
+    return sum(x*y for x, y in zip(a, b))
+
+
+def cross(a, b):
+    x, y, z = a
+    u, v, w = b
+    return (y*w-z*v, z*u-x*w, x*v-y*u)
+
+
+def authored_collider(body):
+    """Centered, unscaled primitives are the only colliders admitted here."""
+    transform = body['transform']
+    shape = body['colliders'][0]['shape']
+    if shape['type'] == 'sphere':
+        return transform['translation'], (shape['radius'],), ()
+    x, y, z, w = transform['rotation']
+    axes = tuple(to_local((-x, -y, -z, w), axis) for axis in ((1,0,0), (0,1,0), (0,0,1)))
+    return transform['translation'], tuple(size/2 for size in shape['size']), axes
+
+
+def colliders_overlap(left, right):
+    """Positive penetration at the authored pose, in canonical coordinates."""
+    origin_a, half_a, axes_a = left
+    origin_b, half_b, axes_b = right
+    offset = tuple(b-a for a, b in zip(origin_a, origin_b))
+    # Tolerate roundoff in projections of touching rotated shapes.
+    epsilon = 1e-12*max(1., *half_a, *half_b)
+    if not axes_a and not axes_b:
+        return math.hypot(*offset) < half_a[0]+half_b[0]-epsilon
+    if not axes_a or not axes_b:
+        radius, box_half, axes = (half_b[0], half_a, axes_a) if axes_a else (half_a[0], half_b, axes_b)
+        gap = math.hypot(*(max(0., abs(dot(offset, axis))-half) for axis, half in zip(axes, box_half)))
+        return gap < radius-epsilon
+    # The face normals and the cross products of the edges are all the
+    # separating axes for two oriented boxes. Parallel edges add no axis.
+    axes = axes_a+axes_b+tuple(cross(a, b) for a in axes_a for b in axes_b)
+    for axis in axes:
+        length = math.hypot(*axis)
+        if length <= 1e-12:
+            continue
+        extent_a = sum(half*abs(dot(axis, edge)) for half, edge in zip(half_a, axes_a))
+        extent_b = sum(half*abs(dot(axis, edge)) for half, edge in zip(half_b, axes_b))
+        if abs(dot(offset, axis)) >= extent_a+extent_b-epsilon*length:
+            return False
+    return True
+
+
+def authored_overlaps(bodies):
+    colliders = [authored_collider(body) for body in bodies]
+    overlapping = set()
+    for index, left in enumerate(bodies):
+        for other in range(index+1, len(bodies)):
+            right = bodies[other]
+            dynamic = [body['id'] for body in (left, right) if body['mode'] == 'dynamic']
+            if dynamic and colliders_overlap(colliders[index], colliders[other]):
+                overlapping.update(dynamic)
+    return overlapping
 
 
 def energy_gain(world, tracks, dt, travel):
@@ -293,32 +365,42 @@ def energy_gain(world, tracks, dt, travel):
                 group = {name: new if value == old else value for name, value in group.items()}
     solver = world['solver']
     step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
+    overlapping = authored_overlaps(world['bodies'])
+    half_gravity_interval = pull*dt/2
+    speed_scale = math.sqrt(1+ENERGY_GAIN_LIMIT)
+    speed_offset = half_gravity_interval*speed_scale
     found = None
     for name in sorted(set(group.values())):
         members = [body for body in bodies if group[body['id']] == name]
+        if any(body['id'] in overlapping for body in members):
+            continue
         mass = sum(body['mass']['kilograms'] for body in members)
         weights = [(tracks[body['id']], body['mass']['kilograms']/mass) for body in members]
         # Native poses are single precision; a chord carries two such errors.
         rounding = 2.**-22*max(1., max(abs(v) for track, _ in weights for point in track for v in point))
         potential = [-sum(share*sum(g*(a-b) for g, a, b in zip(gravity, track[k], track[0]))
                           for track, share in weights) for k in range(count)]
-        released = 0.
+        step_allowance = pull*step+rounding/dt
+        potential_rounding = pull*rounding
+        speed_padding = step_allowance/speed_scale+math.sqrt(2*potential_rounding)
+        sampled_release = 0.
         for k in range(count-1):
             kinetic = sum(share*math.dist(track[k], track[k+1])**2 for track, share in weights)/(2*dt*dt)
-            energy = kinetic+(potential[k]+potential[k+1])/2-(pull*dt)**2/24
-            if k == 0 and (energy > pull*rounding or any(
-                    sum(g*(b-a) for g, a, b in zip(gravity, track[0], track[1])) < -pull*rounding
-                    for track, _ in weights)):
-                # A body at rest cannot start by rising: this group was authored
-                # overlapping and is being pushed apart, so it has no budget.
-                break
-            released = max(released, -potential[k+1], kinetic)
-            speed = math.sqrt(2*released)
-            tolerance = ENERGY_GAIN_LIMIT*released+pull*(speed*step+rounding)+speed*rounding/dt
+            energy = max(potential[k+1], kinetic+(potential[k]+potential[k+1])/2-(pull*dt)**2/24)
+            sampled_release = max(sampled_release, -potential[k+1])
+            # If the trajectory stays within budget, its center-of-mass speed
+            # is at most speed_scale*sqrt(2*release) + speed_padding, obtained
+            # by adding the gain and solver allowances to the released energy.
+            # The deepest drop is within half an interval of a sampled pose.
+            # Solve release <= sampled_release + g*dt/2 * speed_bound for
+            # sqrt(2*release) to allow for a drop hidden between samples.
+            speed = speed_offset+math.sqrt(speed_offset**2+2*(sampled_release+half_gravity_interval*speed_padding))
+            released = speed**2/2
+            tolerance = ENERGY_GAIN_LIMIT*released+step_allowance*speed+potential_rounding
             if energy > tolerance:
                 if found is None or k < found[0]:
                     found = (k, 'Bodies '+', '.join(body['id'] for body in members)+' gained at least '
-                             '%.3g%% energy in a world with gravity only' % (100*energy/released))
+                             '%.3g J/kg in a world with gravity only' % energy, 'lower the restitution')
                 break
     return found
 
@@ -334,10 +416,10 @@ def check_trajectories(world, states):
     faults = [fault for fault in (static_box_crossing(world, tracks, travel),
                                   energy_gain(world, tracks, dt, travel)) if fault is not None]
     if faults:
-        frame, message = min(faults, key=lambda fault: fault[0])
+        frame, message, advice = min(faults, key=lambda fault: fault[0])
         LAST_VALID_FRAME = frame
         raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY', message[:1024]+' between frames '+str(frame)+
-                            ' and '+str(frame+1)+'; use a smaller solver step, thicker geometry or lower restitution.')
+                            ' and '+str(frame+1)+'; '+advice+'.')
 
 
 def preview(root,scene,bodies, replay_framing=None):

@@ -137,8 +137,9 @@ class RigidContractTests(unittest.TestCase):
 def worker_trajectory_checks():
     """Load only the pure trajectory checks; importing the worker needs bpy."""
     source=(Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text(encoding='utf-8')
-    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','to_local','slab_faces','trajectory_motion',
-           'static_box_crossing','energy_gain','check_trajectories'}
+    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','to_local','slab_faces','slab_detour','trajectory_motion',
+           'static_box_crossing','dot','cross','authored_collider','colliders_overlap','authored_overlaps',
+           'energy_gain','check_trajectories'}
     body=[node for node in ast.parse(source).body if getattr(node,'name',None) in names or
           isinstance(node,ast.Assign) and node.targets[0].id in names]
     namespace={'math':math}
@@ -165,10 +166,10 @@ class TrajectoryCheckTests(unittest.TestCase):
         return dict(id=identifier,mode=mode,transform=dict(translation=list(translation),rotation=list(rotation)),
             mass=dict(kilograms=mass if mode=='dynamic' else 0),colliders=[dict(shape=shape)])
 
-    def check(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240):
+    def check(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240,substeps=1):
         """Return the failure and its last valid frame, or None when accepted."""
         world=dict(bodies=bodies,gravity=list(gravity),forces=list(forces),joints=list(joints),fps=dict(numerator=fps,denominator=1),
-            solver=dict(fixed_step=dict(numerator=1,denominator=step),substeps=1))
+            solver=dict(fixed_step=dict(numerator=1,denominator=step),substeps=substeps))
         count=len(next(iter(paths.values())))
         states=[dict(frame=k,bodies=[dict(id=b['id'],translation=list(paths[b['id']][k]) if b['id'] in paths else b['transform']['translation'],
             rotation=b['transform']['rotation']) for b in bodies]) for k in range(count)]
@@ -201,6 +202,34 @@ class TrajectoryCheckTests(unittest.TestCase):
             self.assertIn('ball passed through static box floor',message)
             self.assertEqual(frame,last)
 
+    def test_samples_on_slab_faces_keep_the_crossing(self):
+        for heights,last,gravity in [([.875,.375,0,-.125,-.3],3,0),
+                                     ([.875,.75,.375,-.25,-1.125],2,-1),
+                                     ([.875,.375,0,-.25,-1.125],2,0),
+                                     ([.875,0,0,-.125,-.25],3,0)]:
+            with self.subTest(heights=heights):
+                fault=self.drop(heights,shape=.001,slab=(4,.25,4),fps=2,gravity=(0,gravity,0))
+                self.assertIsNotNone(fault)
+                message,frame=fault
+                self.assertIn('passed through',message)
+                self.assertEqual(frame,last)
+        # The entry at the top edge belongs to both the top and the side.
+        path=[(2.25,.25,0),(2,0,0),(1.75,-.125,0),(1.5,-.25,0)]
+        ball=self.body('ball','dynamic',.001,path[0])
+        slab=self.body('floor','static',(4,.25,4),(0,-.125,0))
+        message,frame=self.check([ball,slab],dict(ball=path),gravity=(0,0,0))
+        self.assertIn('passed through',message)
+        self.assertEqual(frame,2)
+
+    def test_tangent_to_slab_face_or_edge_is_accepted(self):
+        slab=self.body('slab','static',(4,.25,4),(0,-.125,0))
+        for path in [[(2,y,0) for y in (.75,0,-.125,-.25,-.75)],
+                     [(2.25,-.25,0),(2,0,0),(1.75,.25,0)],
+                     [(0,.375,0),(0,0,0),(0,.375,0)]]:
+            with self.subTest(path=path):
+                ball=self.body('ball','dynamic',.001,path[0])
+                self.assertIsNone(self.check([ball,slab],dict(ball=path),gravity=(0,0,0)))
+
     def test_crossing_is_found_in_any_direction_and_over_several_samples(self):
         tilt=(math.sin(math.radians(20)),0,0,math.cos(math.radians(20)))
         normal=(0,math.cos(math.radians(40)),math.sin(math.radians(40)))
@@ -217,12 +246,29 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertIn('passed through',self.check(bodies,dict(ball=path),gravity=(0,0,0))[0])
         # A quarter turn about y takes local z to x; a half turn about x+y swaps them.
         half=math.sqrt(.5)
-        for rotation,local in [((0,half,0,half),(-3,2,1)),((half,half,0,0),(2,1,-3))]:
+        for rotation,local in [((0,half,0,half),(-3,2,1)),((half,half,0,0),(2,1,-3)),
+                               ((0,half*1.000004,0,half*1.000004),(-3,2,1))]:
             for value,expected in zip(self.worker['to_local'](rotation,(1,2,3)),local):self.assertAlmostEqual(value,expected)
         # A force does not excuse a crossing, here sideways through a wall.
         bodies=[self.body('ball','dynamic',.1,(-1,0,0)),self.body('wall','static',(.1,4,4),(0,0,0))]
         push=dict(vector=[1,0,0],strength=5)
         self.assertIn('passed through',self.check(bodies,dict(ball=[(x,0,0) for x in (-1,-.6,-.2,.2,.6)]),forces=[push])[0])
+
+    def test_force_can_make_travel_around_the_edge_possible(self):
+        path=[(0,y,0) for y in (.5,.3,-.3,-.5)]
+        ball=self.body('ball','dynamic',.1,path[0])
+        slab=self.body('slab','static',(1,.2,1),(0,0,0))
+        options=dict(fps=2,gravity=(0,0,0))
+        self.assertIn('passed through',self.check([ball,slab],dict(ball=path),**options)[0])
+        self.assertIsNone(self.check([ball,slab],dict(ball=path),forces=[dict(vector=[1,0,0],strength=5)],**options))
+
+    def test_dynamic_and_kinematic_boxes_are_not_static_slabs(self):
+        path=[(0,y,0) for y in (.75,.375,-.375,-.75)]
+        ball=self.body('ball','dynamic',.001,path[0])
+        for mode in ('dynamic','kinematic'):
+            with self.subTest(mode=mode):
+                slab=self.body('slab',mode,(4,.25,4),(0,0,0))
+                self.assertIsNone(self.check([ball,slab],dict(ball=path),gravity=(0,0,0)))
 
     def test_paths_beside_below_and_around_a_slab_are_accepted(self):
         fall=[2-9.81*(k/24)**2/2 for k in range(24)]
@@ -232,7 +278,8 @@ class TrajectoryCheckTests(unittest.TestCase):
         bodies=[self.body('ball','dynamic',.25,(0,2,0)),*(self.body(name,'static',(2,.2,4),(x,-.1,0)) for name,x in [('left',-1.3),('right',1.3)])]
         self.assertIsNone(self.check(bodies,dict(ball=[(0,y,0) for y in fall])))
         # Rolls off the edge. At 2 fps the straight line between two samples
-        # cuts through the slab although the ball went around its corner.
+        # cuts through the slab although the pushed ball went around its corner.
+        push=dict(vector=[1,0,0],strength=.1)
         for fps in (2,4,24):
             path=[]
             for k in range(3*fps):
@@ -240,7 +287,7 @@ class TrajectoryCheckTests(unittest.TestCase):
                 path.append((.8+k/fps,.25,0) if t<=0 else (2+t,.25-9.81*t*t/2,0))
             with self.subTest(fps=fps):
                 bodies=[self.body('ball','dynamic',.25,path[0]),self.body('table','static',(4,.05,4),(0,-.025,0))]
-                self.assertIsNone(self.check(bodies,dict(ball=path)))
+                self.assertIsNone(self.check(bodies,dict(ball=path),fps=fps,forces=[push]))
         bodies=[self.body('ball','dynamic',.25,(1.9,.25,0)),self.body('table','static',(4,.05,4),(0,-.025,0))]
         around=dict(ball=[(1.9,.25,0),(1.9,.25,0),(2.1,-4,0),(2.3,-14,0)])
         self.assertIsNotNone(self.worker['slab_faces']((1.9,.275,0),(2.1,-3.975,0),(2,.025,2)))
@@ -263,10 +310,16 @@ class TrajectoryCheckTests(unittest.TestCase):
     def test_recorded_bounce_above_the_drop_is_refused_and_lossy_bounce_accepted(self):
         self.assertAlmostEqual(max(self.BOUNCE_1),2.10299)
         message,frame=self.drop(self.BOUNCE_1)
-        self.assertIn('ball gained at least 5.9',message)
+        self.assertIn('ball gained at least',message)
         self.assertEqual(frame,15)
         self.assertIsNone(self.drop(self.BOUNCE_9))
         self.assertIsNone(self.drop([.25]*25))
+
+    def test_crossing_and_gain_have_distinct_recovery_advice(self):
+        crossing,_=self.drop(self.TUNNEL_240,shape=.001,slab=(4,.002,4))
+        self.assertTrue(crossing.endswith('use a smaller solver step or thicker geometry.'))
+        gain,_=self.drop(self.BOUNCE_1)
+        self.assertTrue(gain.endswith('lower the restitution.'))
 
     def test_energy_limit_accepts_exact_elastic_bounces_at_every_rate(self):
         for fps in (1,3,24,60,240):
@@ -278,11 +331,27 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertIsNone(self.drop(self.elastic(2,.25,24,60,1.02),step=2400))
         self.assertIsNotNone(self.drop(self.elastic(2,.25,24,60,1.05),step=2400))
         self.assertIsNone(self.drop(self.elastic(2,.25,24,60,1.05),step=60))
+        self.assertIsNotNone(self.drop(self.elastic(2,.25,24,60,1.05),step=60,substeps=40))
         # A sideways launch at the old height is a gain too: speed counts.
         heights=self.elastic(2,.25,24,30,.9)
         path=[(max(0,k-15)*.25,y,0) for k,y in enumerate(heights)]
         bodies=[self.body('ball','dynamic',.25,path[0]),self.body('floor','static',(40,.2,40),(0,-.1,0))]
         self.assertIn('gained',self.check(bodies,dict(ball=path))[0])
+
+    def test_energy_check_accounts_for_drop_hidden_between_samples(self):
+        self.assertIsNone(self.drop(self.elastic(4.9543,.25,24,60,1.0299),step=24000))
+        failure,frame=self.drop(self.elastic(4.9543,.25,24,60,1.04),step=24000)
+        self.assertIn('gained at least',failure)
+        self.assertEqual(frame,24)
+
+    def test_first_interval_can_hide_a_bounce_without_authored_overlap(self):
+        heights=self.elastic(2,.25,1,6,1.2)
+        self.assertGreater(heights[1],heights[0])
+        fault=self.drop(heights,fps=1,step=1000)
+        self.assertIsNotNone(fault)
+        failure,frame=fault
+        self.assertIn('gained at least',failure)
+        self.assertEqual(frame,3)
 
     def test_energy_check_leaves_driven_and_overlapping_worlds_alone(self):
         push=dict(vector=[0,1,0],strength=1)
@@ -293,6 +362,40 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertIsNone(self.check([ball,floor],dict(ball=[(0,y,0) for y in self.BOUNCE_1])))
         # Authored 5 cm inside the floor: pushed out from the first interval on.
         self.assertIsNone(self.drop([.2,.215,.226,.234,.24,.244,.247,.249,.25,.25]))
+        # Initial motion is downward even though the authored sphere overlaps a wall.
+        ball=self.body('ball','dynamic',.25,(0,2,0))
+        wall=self.body('wall','static',(.2,10,10),(.3,0,0))
+        path=[(0,y,0) for y in self.BOUNCE_1]
+        self.assertIsNone(self.check([ball,wall],dict(ball=path)))
+
+    def test_authored_overlap_uses_primitive_surfaces_and_box_rotation(self):
+        overlaps=self.worker['authored_overlaps']
+        origin=self.body('ball','dynamic',.25,(0,0,0))
+        for mode in ('static','dynamic'):
+            for x in (.49,.5,.51):
+                with self.subTest(mode=mode,x=x):
+                    other=self.body('other',mode,.25,(x,0,0))
+                    expected=({'ball','other'} if mode=='dynamic' else {'ball'}) if x<.5 else set()
+                    self.assertEqual(overlaps([origin,other]),expected)
+        quarter_turn=(0,0,math.sin(math.pi/8),math.cos(math.pi/8))
+        beam=self.body('beam','dynamic',(4,.2,.2),(0,0,0),rotation=quarter_turn)
+        for shape in (.25,(.5,.25,.25)):
+            for point,expected in [((1,1,0),{'beam'}),((1,0,0),set())]:
+                with self.subTest(shape=shape,point=point):
+                    other=self.body('other','static',shape,point)
+                    self.assertEqual(overlaps([beam,other]),expected)
+                    self.assertEqual(overlaps([other,beam]),expected)
+
+    def test_skew_boxes_can_have_separation_only_on_an_edge_cross_product(self):
+        # The long axes are X and (Y+Z), with separation along (Z-Y).
+        # The second box is rolled 45 degrees so none of its faces separates them.
+        half=math.sqrt(.5)
+        rotation=(.5,0,half,.5)
+        beam=self.body('beam','dynamic',(4,.2,.2),(0,0,0))
+        for gap,expected in [(.20,{'beam'}),(.35,set())]:
+            with self.subTest(gap=gap):
+                skew=self.body('skew','static',(4,.2,.2),(0,-gap*half,gap*half),rotation=rotation)
+                self.assertEqual(self.worker['authored_overlaps']([beam,skew]),expected)
 
     def test_energy_is_counted_per_group_of_bodies_that_can_touch(self):
         floor=self.body('floor','static',(40,.2,40),(0,-.1,0));count=len(self.BOUNCE_1)
@@ -305,6 +408,17 @@ class TrajectoryCheckTests(unittest.TestCase):
         # A crate landing on the ball's side can hand it that energy.
         bodies[1]=self.body('crate','dynamic',(1,1,1),(1,5,0),mass=100)
         self.assertIsNone(self.check(bodies,dict(ball=ball,crate=[(1,y,0) for y in heavy])))
+
+    def test_energy_groups_merge_transitively(self):
+        ball=[(0,y,0) for y in self.BOUNCE_1]
+        crate=[(2,max(5-9.81*(k/24)**2/2,.5),0) for k in range(len(ball))]
+        bridge=[(1,max(3-9.81*(k/24)**2/2,.5),0) for k in range(len(ball))]
+        bodies=[self.body('ball','dynamic',.25,ball[0]),self.body('crate','dynamic',(1,1,1),crate[0],mass=100),
+                self.body('bridge','dynamic',(1,1,1),bridge[0]),self.body('floor','static',(10,.2,10),(0,-.1,0))]
+        # Each neighbor can contact the bridge. The ball and crate stay apart.
+        paths=dict(ball=ball,crate=crate,bridge=bridge)
+        self.assertIn('ball gained',self.check(bodies[:2]+bodies[3:],paths)[0])
+        self.assertIsNone(self.check(bodies,paths))
 
 
 @unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Explicit actual solver gate required')
