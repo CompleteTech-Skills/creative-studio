@@ -478,10 +478,45 @@ class InspectionToggleTests(Workspace):
                 self.assertEqual(hatch.tree_hashes(delivery), original)
         self.assertEqual(hatch.verify_package(package), receipt)
 
+    def test_unrelated_video_receipt_allows_validate_and_review_ui(self):
+        receipt = {'schema_version': 1, 'kind': 'silent-video-verification',
+                   'verified': True, 'path': 'clip.webm'}
+        hatch.atomic(self.home / 'receipt.json', receipt)
+        desk = self.home / 'desk'
+        for command, flags in [('validate', []), ('review-ui', ['--destination', str(desk)])]:
+            result = subprocess.run([sys.executable, hatch.__file__, command, '--run-dir', str(self.root), *flags],
+                                    capture_output=True, text=True, encoding='utf-8')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('onion_skin', hatch.read(self.root / 'qa/review.json'))
+        self.assertTrue((desk / 'review.html').is_file())
+        self.assertFalse((desk / 'onion-skin').exists())
+        self.assertEqual(hatch.read(self.home / 'receipt.json'), receipt)
+
+    def test_unrelated_receipts_allow_preview_output(self):
+        for name, fields in [('receipt.json', {'schema_version': 2, 'run_id': 'other', 'artifacts': {}}),
+                             ('export-receipt.json', {'schema_version': 1, 'profile_sha256': '0' * 64})]:
+            marker = self.home / name
+            for content in ('', '{}', '[]', json.dumps(dict(fields, files={'clip.webm': '0' * 64}))):
+                with self.subTest(name=name, content=content):
+                    marker.write_text(content, encoding='utf-8')
+                    onion.new_destination(self.home / 'preview', self.root / 'frames')
+            marker.unlink()
+
+    def test_oversized_receipt_checks_for_delivery_files(self):
+        marker = self.home / 'export-receipt.json'
+        marker.write_text('unrelated', encoding='utf-8')
+        with mock.patch.object(onion, 'MAX_RECEIPT_BYTES', 4):
+            onion.check_output(self.home / 'preview')
+            for name in ('profile.json', 'animation.json'):
+                (self.home / name).touch()
+            with self.assertRaisesRegex(ValueError, 'outside'):
+                onion.check_output(self.home / 'preview')
+
     def test_package_receipt_alone_protects_resolved_destinations(self):
         package = self.home / 'package'
-        package.mkdir()
-        (package / 'receipt.json').write_text('{}', encoding='utf-8')
+        record_fixture_review(self.root, self.data)
+        hatch.package(self.root, self.data, package)
+        (package / 'export-receipt.json').unlink()
         output = self.home / 'unused/../package/extra'
         with self.assertRaisesRegex(ValueError, 'outside'):
             onion.new_destination(output, self.root / 'frames')

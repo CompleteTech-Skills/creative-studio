@@ -31,6 +31,7 @@ MAX_GHOSTS = 16
 MAX_FRAME_PIXELS = 4096 * 2160
 MAX_FRAME_BYTES = 64 * 1024 * 1024
 MAX_WORK_BYTES = 512 * 1024 * 1024
+MAX_RECEIPT_BYTES = 16 * 1024 * 1024
 MAX_POINTS_BYTES = 4 * 1024 * 1024
 MAX_COORDINATE = 65536
 REPORT_NAME = 'onion-skin.json'
@@ -367,6 +368,30 @@ def _render(paths, folder, options, arc, points, only=None):
     return report
 
 
+def _hatch_receipt(path):
+    """Identify a delivery by its manifest without requiring intact payload files."""
+    try:
+        if not path.is_file():
+            return False
+        data = _read_bounded_input(path, MAX_RECEIPT_BYTES, 'cannot safely read receipt')
+    except (OSError, ValueError):
+        # Large deliveries can exceed the read limit. Both kinds ship these files.
+        return all((path.parent / name).is_file() for name in ('profile.json', 'animation.json'))
+    try:
+        receipt = json.loads(data.decode('utf-8'))
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(receipt, dict) or not isinstance(receipt.get('files'), dict):
+        return False
+    files = receipt['files']
+    if path.name == 'receipt.json':
+        return (receipt.get('schema_version') == 2 and isinstance(receipt.get('run_id'), str)
+                and isinstance(receipt.get('artifacts'), dict)
+                and {'export-receipt.json', 'visual-review.json'} <= files.keys())
+    return (receipt.get('schema_version') == 1 and isinstance(receipt.get('profile_sha256'), str)
+            and {'profile.json', 'animation.json'} <= files.keys())
+
+
 def check_output(path, *, onion_skin=True, fresh_desk=None):
     """Check resolved destinations before creating any files or directories."""
     path = Path(path).resolve()
@@ -375,8 +400,8 @@ def check_output(path, *, onion_skin=True, fresh_desk=None):
             raise ValueError('choose a destination outside the Hatch run for onion-skin output')
         # A new review desk writes its own export receipt before adding previews.
         own_export = directory == fresh_desk and path == directory / 'onion-skin'
-        if ((directory / 'receipt.json').is_file() or
-                (not own_export and (directory / 'export-receipt.json').is_file())):
+        if (_hatch_receipt(directory / 'receipt.json') or
+                (not own_export and _hatch_receipt(directory / 'export-receipt.json'))):
             raise ValueError('choose a destination outside the Hatch package or export')
     return path
 
