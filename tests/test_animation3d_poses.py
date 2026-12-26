@@ -66,6 +66,14 @@ class PoseCase(unittest.TestCase):
         self.pose = neutral_pose(self.rig.skeleton)
 
 
+class GuideTests(unittest.TestCase):
+    def test_skill_links_directly_to_pose_guide(self):
+        root = EXAMPLES.parents[1]
+        guide = 'references/3d-animation-poses.md'
+        self.assertIn(f']({guide})', (root/'SKILL.md').read_text(encoding='utf-8'))
+        self.assertTrue((root/guide).is_file())
+
+
 class EditingTests(PoseCase):
     def test_an_edit_replaces_the_given_channels_and_keeps_the_rest(self):
         first = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}}, morphs={'strip': {'blink': 1}})
@@ -352,6 +360,58 @@ class TransitionTests(PoseCase):
         report = self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, held, target)
         self.assertEqual((report['asset'], report['observed']), ('b0', ['x', 'y']))
 
+    def test_combined_limits_on_a_moving_joint_cover_the_whole_clip(self):
+        for other, rotations in (
+                (dict(type='locked', axes=[1]), [[3.2e-7, 3.2e-7, z, .8] for z in (-.6, .6)]),
+                (dict(type='ball', swing=math.pi-7.5e-7), [[3.2e-7, 0, .8, w] for w in (.6, -.6)])):
+            self.rig.manifest['controllers']['constraints'] = [
+                dict(schema_version=1, id='second', bone='b0', **other),
+                dict(schema_version=1, id='first', bone='b0', type='locked', axes=[0]),
+            ]
+            first, last = (edit_pose(self.rig, self.pose, bones={'b0': {
+                'rotation': (q/np.linalg.norm(q)).tolist(),
+            }}) for q in rotations)
+            for samples in (2, 3):
+                with self.subTest(other=other, samples=samples):
+                    poses = transition_samples(self.rig, first, last, samples=samples)
+                    clip = clip_from_poses(self.rig, 'moving', np.linspace(0, 1, samples).tolist(), poses)
+                    for time in (0., .5, 1.):
+                        raw = evaluate_animation(self.rig, clip, time, constraints=False)['pose']
+                        played = evaluate_animation(self.rig, clip, time)['pose']
+                        change = qangle(raw['bones']['b0']['rotation'], played['bones']['b0']['rotation'])
+                        (self.assertGreater if time == .5 else self.assertLess)(change, 1e-6)
+                    report = self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig,
+                                          first, last, samples=samples)
+                    self.assertEqual((report['asset'], report['observed']), ('b0', ['first', 'second']))
+
+    def test_overlapping_locks_count_each_axis_once_at_an_off_center_peak(self):
+        self.rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id=name, bone='b0', type='locked', axes=axes)
+            for name, axes in (('x', [0]), ('again', [0]), ('y', [1]))
+        ]
+        for component in (3.5e-7, 3.6e-7):
+            peak = np.array([component, component, 0., math.sqrt(1-2*component**2)])
+            tangent = np.array([0., 0., 1., 0.])
+            first, last = (edit_pose(self.rig, self.pose, bones={'b0': {
+                'rotation': (peak*math.cos(phase) + tangent*math.sin(phase)).tolist(),
+            }}) for phase in (-.23, .68))
+            # Both endpoints and the middle key fit even for the larger peak.
+            if component == 3.5e-7:
+                pose_transition(self.rig, first, last, samples=3)
+            else:
+                self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, last, samples=3)
+
+    def test_locks_can_share_a_track_with_inactive_swing_and_twist_limits(self):
+        self.rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='lock', bone='b0', type='locked', axes=[0]),
+            dict(schema_version=1, id='swing', bone='b0', type='swing-twist',
+                 axis=[0, 0, 1], minimum=-1., maximum=1., swing=.1),
+        ]
+        first, last = (edit_pose(self.rig, self.pose, bones={'b0': {
+            'rotation': [4e-7, 0., math.sin(t), math.cos(t)],
+        }}) for t in (-.4, .4))
+        pose_transition(self.rig, first, last)
+
     def test_swing_and_twist_peaks_at_different_times_can_pass(self):
         self.limit(bone='b0', type='swing-twist', minimum=-.5, maximum=.4999992, swing=.4999992)
         first, second = (edit_pose(self.rig, self.pose, bones={'b0': {
@@ -416,6 +476,14 @@ class TransitionTests(PoseCase):
                     self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, second)
                 else:
                     pose_transition(self.rig, first, second)
+
+    def test_ball_limit_distinguishes_a_near_half_turn_from_a_crossing(self):
+        self.limit(bone='b0', type='ball', swing=math.pi-1.005e-6)
+        near, before, after = (edit_pose(self.rig, self.pose, bones={'b0': {
+            'rotation': [math.sqrt(1-w*w), 0., 0., w],
+        }}) for w in (5e-9, .1, -.1))
+        pose_transition(self.rig, before, near)
+        self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, before, after)
 
     def test_a_two_key_clip_checks_the_actual_arc_at_a_half_turn_tie(self):
         self.limit(bone='b0', type='ball', swing=2.4)

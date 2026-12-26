@@ -385,18 +385,122 @@ def _swing_twist_within_limit(start, tangent, end, length, limit):
     return True
 
 
+def _ball_peak(start, end):
+    # Along a shortest arc the absolute scalar component is smallest
+    # at an endpoint or a zero crossing. Using the scalar sign preserves
+    # a half turn even when the vector norm rounds just below one.
+    if start[3]*end[3] <= 0:
+        return math.pi
+    return max(qangle(start), qangle(end))
+
+
+def _lock_error(forbidden):
+    # Removing components in rotation-vector space differs from dropping
+    # them in quaternion space by at most pi times their squared length.
+    return 2*math.asin(min(1., forbidden)) + math.pi*forbidden**2
+
+
 def _rotation_within_limit(start, tangent, end, length, limit):
     kind = limit['type']
     if kind == 'ball':
-        swing = 2*math.asin(min(1., _max_projection(start[:3], tangent[:3], length)))
-        return swing-limit.get('swing', math.pi) <= LIMIT_TOLERANCE
+        return _swing_error(_ball_peak(start, end), limit.get('swing', math.pi)) <= LIMIT_TOLERANCE
     if kind == 'locked':
         axes = sorted(set(limit.get('axes', [0, 1, 2])))
-        forbidden = min(1., _max_projection(start[axes], tangent[axes], length))
-        # Removing components in rotation-vector space differs from dropping
-        # them in quaternion space by at most pi times their squared length.
-        return 2*math.asin(forbidden) + math.pi*forbidden**2 <= LIMIT_TOLERANCE
+        return _lock_error(_max_projection(start[axes], tangent[axes], length)) <= LIMIT_TOLERANCE
     return _swing_twist_within_limit(start, tangent, end, length, limit)
+
+
+def _rotation_arc(first, last, rest):
+    start, end = quaternion(first), quaternion(last)
+    if np.dot(start, end) < 0.:
+        end = -end
+    difference = end - start
+    tangent = difference - start*np.dot(start, difference)
+    sine = math.hypot(*tangent)
+    length = math.atan2(sine, np.dot(start, end))
+    inverse = qinverse(rest)
+    tangent = tangent/sine if sine else tangent
+    return qmul(inverse, start), qmul(inverse, tangent), qmul(inverse, end), length
+
+
+def _rotation_groups(limits):
+    # Successive locks zero coordinates of the same rotation vector.
+    # Translation clamps commute with them and cannot affect rotation.
+    groups = []
+    for limit in limits:
+        if limit['type'] == 'locked':
+            axes = set(limit.get('axes', [0, 1, 2]))
+            if groups and groups[-1]['type'] == 'locked':
+                groups[-1]['axes'].update(axes)
+                continue
+            limit = dict(limit, axes=axes)
+        groups.append(limit)
+    return groups
+
+
+def _correction_bound(start, tangent, end, length, limit, prior):
+    """Bound the next correction for any input within prior radians of this arc."""
+    kind = limit['type']
+    if kind == 'locked':
+        axes = sorted(limit['axes'])
+        # A rotation error of r moves a unit quaternion by at most r/2.
+        forbidden = _max_projection(start[axes], tangent[axes], length) + prior/2
+        # A subsequent native lock can also discard a residual rotation
+        # vector whose quaternion projection is at most 1e-9.
+        return math.hypot(_lock_error(forbidden), 2e-9)
+
+    cap = 0. if kind == 'hinge' else limit.get('swing', math.pi)
+    if kind == 'ball':
+        return _swing_error(min(math.pi, _ball_peak(start, end)+prior), cap)
+
+    axis = unit(limit.get('axis', [0, 1, 0]))
+    # Swing is distance to the subgroup of rotations about the twist axis.
+    # Measure both projections to retain precision at zero and half a turn.
+    cross = [q[:3] - axis*(q[:3] @ axis) for q in (start, tangent)]
+    projected = [np.array([q[:3] @ axis, q[3]]) for q in (start, tangent)]
+    trough = (_projection_peak(*projected) + math.pi/2) % math.pi
+    phases = (0., trough, length) if 0 < trough < length else (0., length)
+    radius = min(math.hypot(*_arc_point(*projected, phase)) for phase in phases)
+    swing = min(math.pi, 2*math.atan2(_max_projection(*cross, length), radius) + prior)
+    if radius <= EPS + prior/2:
+        swing = math.pi  # playback may use the identity twist fallback
+    if limit['minimum'] <= -math.pi and limit['maximum'] >= math.pi:
+        return _swing_error(swing, cap)
+
+    # On a single signed branch the twist is monotone. Bound the change
+    # of its projected argument by the tangent to a disk of radius prior/2.
+    if start[3]*end[3] <= 0 or min(abs(start[3]), abs(end[3])) <= EPS + prior/2:
+        low, high = -math.pi, math.pi
+    else:
+        low, high = sorted(2*math.atan((q[:3] @ axis)/q[3]) for q in (start, end))
+        margin = 2*math.asin(min(1., prior/(2*radius)))
+        low, high = max(-math.pi, low-margin), min(math.pi, high+margin)
+    return _swing_error(swing, cap) + _twist_error(low, high, limit)
+
+
+def _check_combined_rotations(rig, clip, limits):
+    by_bone = {}
+    for limit in constraint_order(rig.skeleton, limits):
+        by_bone.setdefault(limit['bone'], []).append(limit)
+    rests = {bone['id']: bone['rest']['rotation'] for bone in rig.skeleton['bones']}
+    for track in clip['tracks']:
+        name = track['target']
+        local = by_bone.get(name, [])
+        if track['path'] != 'rotation' or len(local) < 2:
+            continue
+        groups = _rotation_groups(local)
+        for first, last in zip(track['values'], track['values'][1:]):
+            arc = _rotation_arc(first, last, rests[name])
+            if arc[-1] <= QUATERNION_ROUNDOFF:
+                continue
+            # Carry each correction forward in playback order. Independent
+            # maxima alone do not bound a clamp applied to a changed input.
+            error = 0.
+            for group in groups:
+                error += _correction_bound(*arc, group, error)
+                require(error <= LIMIT_TOLERANCE, 'ANIMATION_POSE_LIMIT',
+                        'Combined joint limits may exceed the playback tolerance.', asset=name,
+                        observed=[limit['id'] for limit in local])
 
 
 def _check_transition_limits(rig, source, target, locked):
@@ -410,13 +514,8 @@ def _check_transition_limits(rig, source, target, locked):
         rest = rests[name]
         first = {**rest, **source['bones'].get(name, {})}
         last = target['bones'][name]
-        start, end = (quaternion(values['rotation']) for values in (first, last))
-        if np.dot(start, end) < 0.:
-            end = -end
-        difference = end - start
-        tangent = difference - start*np.dot(start, difference)
-        sine = math.hypot(*tangent)
-        if sine <= QUATERNION_ROUNDOFF and np.array_equal(first['translation'], last['translation']):
+        arc = _rotation_arc(first['rotation'], last['rotation'], rest['rotation'])
+        if arc[-1] <= QUATERNION_ROUNDOFF and np.array_equal(first['translation'], last['translation']):
             # A joint held still keeps the same rest exemption as a stored pose.
             continue
 
@@ -428,11 +527,7 @@ def _check_transition_limits(rig, source, target, locked):
         else:
             # SLERP and the small-angle normalized lerp traverse the same
             # unit-quaternion arc. Its phase need not equal the blend weight.
-            length = math.atan2(sine, np.dot(start, end))
-            inverse = qinverse(rest['rotation'])
-            tangent = tangent/sine if sine else tangent
-            within_limit = _rotation_within_limit(qmul(inverse, start), qmul(inverse, tangent),
-                                                  qmul(inverse, end), length, limit)
+            within_limit = _rotation_within_limit(*arc, limit)
         require(within_limit, 'ANIMATION_POSE_LIMIT',
                 'Pose exceeds a joint limit of the rig.', asset=name, observed=[limit['id']])
 
@@ -473,6 +568,11 @@ def pose_transition(rig: RigAsset, source: dict, target: dict, *, identifier='po
         for time in (times[0], times[-1]):
             posed = evaluate_animation(rig, clip, time, constraints=False, _validated=True)['pose']
             _check_limits(rig, posed, allow_rest=False)
+    # Each ordered translation clamp is monotone and 1-Lipschitz per
+    # component, so endpoint checks already bound the net translation error.
+    rotations = [c for c in constraints if c['type'] in LIMIT_TYPES and c['type'] != 'translation']
+    if len(rotations) > 1:
+        _check_combined_rotations(rig, clip, rotations)
     if samples == 2:
         # At a half turn between the keys, normalizing or making their signs
         # continuous can select the other semicircle. Check the authored keys.
