@@ -29,10 +29,10 @@ MAX_CAPTION_CHARACTERS = 4 * 1024 * 1024
 _SRT_TEXT = str.maketrans({'<': '\u2039', '>': '\u203a', '{': '(', '}': ')'})
 _VTT_TEXT = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
 
-# Unicode Default_Ignorable_Code_Point entries outside categories C and Z.
-# Keep them in the output so they can modify a visible character.
-_IGNORABLE = re.compile(r'[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u3164'
-                        r'\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]')
+# Unicode Default_Ignorable_Code_Point entries outside categories C and Z, plus the blank Braille cell.
+# Preserve them in the output alongside visible text.
+_NONVISIBLE = re.compile(r'[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164'
+                         r'\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]')
 
 
 def _production():
@@ -69,7 +69,7 @@ def _plain(text, asset):
     # Keep other spaces: a no-break or ideographic space is part of the authored line.
     spaced = ''.join(' ' if kinds[item] in ('Cc', 'Zl', 'Zp') else item for item in text)
     result = re.sub(' {2,}', ' ', spaced).strip(' ')
-    require(any(unicodedata.category(item)[0] not in 'CZ' and not _IGNORABLE.fullmatch(item) for item in result),
+    require(any(unicodedata.category(item)[0] not in 'CZ' and not _NONVISIBLE.fullmatch(item) for item in result),
             'SUBTITLES_TEXT', 'A dialogue line or speaker name has no visible text.', asset=asset, stage='subtitles')
     return result
 
@@ -160,8 +160,9 @@ def format_vtt(cues, fps):
 def _publish(destination, files):
     """Write both files or neither, and never replace anything."""
     try:
-        parent = destination.parent.resolve()
-        parent.mkdir(parents=True, exist_ok=True)
+        # Non-strict resolution can erase an invalid file/.. component.
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        parent = destination.parent.resolve(strict=True)
         temporary = tempfile.TemporaryDirectory(prefix='.hatch-subtitles-', dir=parent)
         try:
             stage = Path(temporary.name) / 'subtitles'

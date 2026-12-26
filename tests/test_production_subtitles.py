@@ -258,6 +258,19 @@ class SubtitleTests(unittest.TestCase):
         for kind, payload in text.items():
             self.assertEqual(parse(payload, kind)[0][2], ['Milo\ufe0f: \u2764\ufe0f'])
 
+    def test_blank_braille_needs_a_visible_character(self):
+        self.say(0, 0, 3, None, '\u2800')
+        with self.subTest(field='dialogue'):
+            self.rejects('SUBTITLES_TEXT', self.export, scene_id='first-scene', include_unattributed=True)
+        self.say(0, 3, 3, 'a', '\u2800\u2801')
+        self.rename('a', '\u2800')
+        with self.subTest(field='speaker'):
+            self.rejects('SUBTITLES_TEXT', self.export)
+        self.rename('a', 'Milo')
+        _, text, _ = self.export()
+        for kind, payload in text.items():
+            self.assertEqual(parse(payload, kind)[0][2], ['Milo: \u2800\u2801'])
+
     def test_sound_without_a_speaker_and_silent_lines(self):
         self.say(0, 0, 3, 'a', 'Hello.', gain=0.25)
         self.say(0, 6, 3, None, 'Door closes')
@@ -489,7 +502,15 @@ class SubtitleTests(unittest.TestCase):
             code, report = self.command('--project', self.root, '--scene', 'x', '--destination', self.home / 'out')
         self.assertEqual((code, report['error']['code']), (2, 'SUBTITLES_DEPENDENCY'))
 
-    if os.name == 'posix':  # Creating links needs a privilege on Windows.
+    if os.name == 'posix':  # Windows normalizes .. before lookup and can require privileges for links.
+        def test_parent_traversal_through_a_regular_file_is_refused(self):
+            self.say(0, 0, 3)
+            blocker = self.home / 'file'
+            blocker.touch()
+            self.rejects('SUBTITLES_OUTPUT', subtitles.export_subtitles, self.root,
+                         blocker / '..' / 'captions', scene_id='first-scene')
+            self.assertFalse((self.home / 'captions').exists())
+
         def test_a_folder_link_to_itself_is_refused(self):
             self.say(0, 0, 3)
             loop = self.home / 'loop'
