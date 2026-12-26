@@ -15,7 +15,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
-from typing import Iterator, Literal, NoReturn, Protocol, TypeVar, cast
+from typing import BinaryIO, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
 
 from asset_library_types import (AssetAnnotations, AssetFile, AssetFormat, AssetRef, AssetVersion,
                                  SceneAssetReference)
@@ -66,6 +66,19 @@ def _bounded_integer(value: int | float, minimum: int, maximum: int, *,
     return int(value)
 
 
+@contextmanager
+def _owned_stream(fd: int) -> Iterator[BinaryIO]:
+    """Read ``fd`` as a stream and always close it.
+
+    ``os.fdopen`` leaves the descriptor open when it refuses it, as for a folder.
+    """
+    try:
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
+
+
 def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
                        *, allow_empty: bool = False) -> bytes:
     """Reject symlink/reparse components, bound allocation, detect changed files."""
@@ -94,7 +107,7 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
             os.close(parent_fd)
     else:
         fd = os.open(path, flags)
-    with os.fdopen(fd, 'rb') as stream:
+    with _owned_stream(fd) as stream:
         if sys.platform == 'win32':
             # Check the kernel handle's normalized final location before any
             # bytes are read. This catches a raced junction/ancestor redirect.
