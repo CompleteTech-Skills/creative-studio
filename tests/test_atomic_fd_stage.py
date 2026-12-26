@@ -1,7 +1,7 @@
 """Descriptor-only POSIX staging; Windows explicitly tests unsupported policy."""
 import errno
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import sys
 import tempfile
@@ -64,15 +64,21 @@ class DescriptorStageTests(unittest.TestCase):
                 with atomic.pinned_directory_fd(root / '..' / root.name): self.fail('traversal admitted')
             self.assertEqual(list(target.iterdir()), [])
 
-    @unittest.skipUnless(os.name == 'posix', 'requires POSIX path spelling')
     def test_macos_system_path_checks_only_known_top_level_aliases(self):
         targets = {'/var': 'private/var', '/tmp': '/private/tmp', '/etc': '/elsewhere/etc'}
+        cases = (
+            ('/var/folders/link', '/private/var/folders/link'),
+            ('/tmp', '/private/tmp'),
+            ('/etc/file', '/etc/file'),
+            ('/other/var/file', '/other/var/file'),
+            ('var/folders/link', 'var/folders/link'),
+        )
         with mock.patch.object(atomic.sys, 'platform', 'darwin'), \
+                mock.patch.object(atomic, 'Path', PurePosixPath), \
                 mock.patch.object(atomic.os, 'readlink', side_effect=targets.__getitem__) as readlink:
-            self.assertEqual(atomic.macos_system_path(Path('/var/folders/link')), Path('/private/var/folders/link'))
-            self.assertEqual(atomic.macos_system_path(Path('/tmp')), Path('/private/tmp'))
-            self.assertEqual(atomic.macos_system_path(Path('/etc/file')), Path('/etc/file'))
-            self.assertEqual(atomic.macos_system_path(Path('/other/var/file')), Path('/other/var/file'))
+            for source, expected in cases:
+                with self.subTest(source=source):
+                    self.assertEqual(atomic.macos_system_path(PurePosixPath(source)), PurePosixPath(expected))
             self.assertEqual(readlink.call_args_list, [mock.call('/var'), mock.call('/tmp'), mock.call('/etc')])
 
     def test_actual_fd_stage_closes_and_keeps_only_empty_wrapper(self):
