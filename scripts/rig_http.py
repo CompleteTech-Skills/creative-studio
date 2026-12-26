@@ -42,7 +42,7 @@ class RigHandler(BaseHTTPRequestHandler):
         super().setup();self.connection.settimeout(10)
     def log_message(self,*args):pass
     def _respond(self,code,payload):
-        encoded=json.dumps(payload,allow_nan=False).encode();self.send_response(code)
+        encoded=json.dumps(payload,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode('utf-8');self.send_response(code)
         self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(encoded)))
         self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(encoded)
     def _body(self, limit=4*1024*1024):
@@ -71,23 +71,26 @@ class RigHandler(BaseHTTPRequestHandler):
         allowed={f'http://127.0.0.1:{self.server.server_port}',f'http://localhost:{self.server.server_port}'}
         if origin and origin not in allowed:self._respond(403,dict(ok=False,error=dict(code='RIG_API_ORIGIN',message='Cross-origin API calls are refused.')));return
         if not self.server.budget.acquire(blocking=False):self._respond(429,dict(ok=False,error=dict(code='RIG_API_BUSY',message='Worker budget is occupied; retry later.')));return
+        route=None
         try:
-            result=self._dispatch();self._respond(200,result)
+            route=urlsplit(self.path)
+            result=self._dispatch(route);self._respond(200,result)
         except RigError as exc:
             self.close_connection=True
             code=404 if exc.report['code']=='RIG_API_NOT_FOUND' else 409 if 'STALE' in exc.report['code'] or 'LOCK' in exc.report['code'] else 400
             self._respond(code,dict(ok=False,error=exc.report))
         except Exception as exc:
             self.close_connection=True
-            if urlsplit(self.path).path.strip('/').split('/') in (['v1','continuity','capabilities'], ['v1','continuity','admit']):
+            if route is not None and route.path.strip('/').split('/') in (['v1','continuity','capabilities'], ['v1','continuity','admit']):
                 self._respond(500,dict(ok=False,error=RigError('RIG_API_HOST','Continuity service failed.').report))
             elif isinstance(exc,(OSError,ValueError,KeyError,TypeError)):
                 self._respond(400,dict(ok=False,error=RigError('RIG_API_INPUT',str(exc)).report))
             else:
                 self._respond(500,dict(ok=False,error=RigError('RIG_API_HOST','Service failed.').report))
         finally:self.server.budget.release()
-    def _dispatch(self):
-        route=urlsplit(self.path);require(not route.query,'RIG_API_ROUTE','Queries are not accepted on these JSON endpoints.')
+    def _dispatch(self,route=None):
+        if route is None:route=urlsplit(self.path)
+        require(not route.query,'RIG_API_ROUTE','Queries are not accepted on these JSON endpoints.')
         parts=route.path.strip('/').split('/');require(len(parts)>=2 and parts[0]=='v1','RIG_API_NOT_FOUND','Unknown endpoint.')
         if (self.command, parts) in (('GET', ['v1', 'continuity', 'capabilities']),
                                      ('POST', ['v1', 'continuity', 'admit'])):

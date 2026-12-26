@@ -24,7 +24,7 @@ import time
 
 from continuity_contracts import (ID, SHA, SEMVER, TEXT, PATH, STAMP, VERSION,
     arr, obj, enum, nullable, ref, integer, canonical_bytes, digest,
-    portable_path, verify_references, _read_regular_bytes, MAX_DEPENDENCY_BYTES)
+    portable_path, verify_references, _read_regular_bytes, _reference_path, MAX_DEPENDENCY_BYTES)
 from rig_errors import RigError, decode_json
 
 OUTCOMES = ('executed', 'supported_fallback', 'partial', 'blocked_missing_capability',
@@ -339,12 +339,7 @@ class ReferencePass:
         self.hash_passes=0
 
     def _fingerprint(self, pointer):
-        path=self.root/portable_path(pointer['path'])
-        current=self.root
-        for part in pointer['path'].split('/'):
-            current/=part
-            if current.is_symlink():
-                raise ValueError('CONTINUITY_CAPABILITY_PATH: reference symlink is forbidden')
+        path=_reference_path(self.root, pointer['path'])
         value=path.stat(follow_symlinks=False)
         return (value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_ctime_ns)
 

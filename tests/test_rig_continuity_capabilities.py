@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 import hashlib
 import http.client
 import json
+import os
 import socket
 from pathlib import Path
 import shutil
@@ -16,9 +17,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
-from continuity_capabilities import Admission, CapabilityRefusal, Policy, MATRIX, schemas, validate, discover
+from continuity_capabilities import Admission, CapabilityRefusal, Policy, ReferencePass, MATRIX, schemas, validate, discover
 from continuity_capability_owners import RigOwner, ImageMastersOwner, pointer
-from continuity_contracts import VERSION, canonical_bytes, digest
+from continuity_contracts import VERSION, canonical_bytes, digest, verify_references
 from rig_errors import RigError
 from rig_http import RigServer, RigHandler
 
@@ -105,6 +106,95 @@ class CapabilityTest(unittest.TestCase):
                 connection.close()
                 server.shutdown()
                 thread.join(timeout=2)
+
+    def test_malformed_absolute_target_returns_json_400(self):
+        with RigServer(self.root, self.root) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            thread.start()
+            try:
+                with socket.create_connection(('127.0.0.1', server.server_port), timeout=10) as sock:
+                    sock.sendall((f'GET http://[invalid/v1/continuity/admit HTTP/1.0\r\n'
+                                  f'Authorization: Bearer {server.token}\r\n\r\n').encode())
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    self.assertEqual(response.status, 400)
+                    self.assertEqual(json.loads(response.read())['error']['code'], 'RIG_API_INPUT')
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+
+    def test_http_admission_uses_measured_utf8_report_bytes(self):
+        owner, request = self.bound('geometry-inspection')
+        request['checks'] = [dict(copy.deepcopy(request['checks'][0]), id=f'check-{i}') for i in range(4)]
+        execute = owner.execute
+        def large_result(check):
+            result = execute(check)
+            result['measurements']['unicode'] = 'é' * (350 * 1024)
+            return result
+        with patch.object(owner, 'execute', side_effect=large_result), RigServer(
+                self.root, self.root, continuity=self.engine(owner)) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            thread.start()
+            try:
+                connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=30)
+                connection.request('POST', '/v1/continuity/admit', json.dumps(request),
+                    {'Authorization': 'Bearer ' + server.token, 'Content-Type': 'application/json'})
+                response = connection.getresponse()
+                data = response.read()
+                result = json.loads(data)
+                self.assertEqual(response.status, 200, result)
+                self.assertEqual(result['outcome'], 'partial')
+                self.assertTrue(all(c['measurements']['unicode'] == 'é' * (350 * 1024) for c in result['checks']))
+                self.assertEqual(data, canonical_bytes(result))
+                self.assertEqual(int(response.getheader('Content-Length')), len(data))
+                self.assertLess(len(data), 4 * 1024 * 1024)
+                self.assertTrue(all(len(canonical_bytes(c)) < 1024 * 1024 for c in result['checks']))
+                connection.close()
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+
+    def test_reference_reparse_components_refused_including_cached_checks(self):
+        folder = self.root / 'folder'
+        folder.mkdir()
+        item = folder / 'item.json'
+        item.write_text('{}')
+        ref = pointer(self.root, item)
+        cached = ReferencePass(self.root)
+        cached.verify([ref])
+        original = Path.lstat
+        def reparse(path):
+            info = original(path)
+            if path == folder:
+                return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400)
+            return info
+        with patch.object(Path, 'lstat', reparse):
+            with self.assertRaisesRegex(ValueError, 'reparse'):
+                verify_references(self.root, {'refs': [ref]})
+            with self.assertRaisesRegex(CapabilityRefusal, 'CONTINUITY_PATH'):
+                cached.verify([ref])
+
+    @unittest.skipUnless(os.name == 'nt', 'native Windows junction required')
+    def test_native_junction_refused_for_references_and_cached_checks(self):
+        with tempfile.TemporaryDirectory() as outside:
+            folder = self.root / 'folder'
+            folder.mkdir()
+            item = folder / 'item.json'
+            item.write_text('{}')
+            ref = pointer(self.root, item)
+            cached = ReferencePass(self.root)
+            cached.verify([ref])
+            shutil.copy2(item, Path(outside) / item.name)
+            item.unlink()
+            folder.rmdir()
+            subprocess.run(['cmd', '/c', 'mklink', '/J', str(folder), outside], check=True, capture_output=True)
+            try:
+                with self.assertRaisesRegex(ValueError, 'reparse'):
+                    verify_references(self.root, {'refs': [ref]})
+                with self.assertRaisesRegex(CapabilityRefusal, 'CONTINUITY_PATH'):
+                    cached.verify([ref])
+            finally:
+                folder.rmdir()
 
     def test_schema_stops_at_first_error_but_evidence_errors_take_priority(self):
         import jsonschema
