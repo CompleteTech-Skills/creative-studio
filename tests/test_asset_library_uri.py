@@ -119,6 +119,49 @@ class AssetLibraryUriTests(unittest.TestCase):
                     AssetLibrary(root, create=True)
             self.assertFalse(root.exists())
 
+    def test_third_connection_failure_never_exposes_ready_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'library'
+            connect = sqlite3.connect
+            calls = 0
+
+            def fail_third(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 3:
+                    with self.assertRaises(RigError) as opener:
+                        AssetLibrary(root)
+                    self.assertEqual(opener.exception.report['code'], 'LIBRARY_ROOT')
+                    raise sqlite3.OperationalError('private share')
+                return connect(*args, **kwargs)
+
+            with patch('asset_library.sqlite3.connect', side_effect=fail_third):
+                with self.assertRaises(RigError) as failure:
+                    AssetLibrary(root, create=True)
+            self.assertEqual(calls, 3)
+            self.assertEqual(failure.exception.report['code'], 'LIBRARY_DATABASE')
+            self.assertEqual(list(root.parent.iterdir()), [])
+
+    def test_racing_creator_keeps_committed_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'library'
+            initialize = AssetLibrary._initialize
+            events = []
+
+            def race(library, create):
+                initialize(library, create)
+                with patch.object(AssetLibrary, '_initialize', initialize):
+                    winner = AssetLibrary(root, create=True)
+                    events.append(winner.append_event('race', expected_revision=0, document={'ok': True}))
+
+            with patch.object(AssetLibrary, '_initialize', race):
+                with self.assertRaises(RigError) as failure:
+                    AssetLibrary(root, create=True)
+            self.assertEqual(failure.exception.report['code'], 'LIBRARY_ROOT')
+            self.assertEqual(len(events), 1)
+            self.assertEqual(AssetLibrary(root).events('race'), events)
+            self.assertEqual(list(root.parent.iterdir()), [root])
+
     def test_cleanup_failure_preserves_redacted_database_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / 'library'
@@ -126,7 +169,11 @@ class AssetLibraryUriTests(unittest.TestCase):
                  patch('asset_library.shutil.rmtree', side_effect=PermissionError('private cleanup')) as cleanup:
                 with self.assertRaises(RigError) as failure:
                     AssetLibrary(root, create=True)
-            cleanup.assert_called_once_with(root)
+            cleanup.assert_called_once()
+            stage = cleanup.call_args.args[0]
+            self.assertEqual(stage.parent, root.parent)
+            self.assertNotEqual(stage, root)
+            self.assertFalse(root.exists())
             self.assertEqual(failure.exception.report['code'], 'LIBRARY_DATABASE')
             self.assertNotIn('private', str(failure.exception.report))
 

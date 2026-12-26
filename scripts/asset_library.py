@@ -17,6 +17,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+import tempfile
 from typing import BinaryIO, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
 
 from asset_library_types import (AssetAnnotations, AssetFile, AssetFormat, AssetRef, AssetVersion,
@@ -253,33 +254,56 @@ class AssetLibrary:
     """
     def __init__(self, root: _SourcePath, *, create: bool = False) -> None:
         try:
-            self.root = Path(root).absolute()
-            sqlite_file_uri(self.root)  # Reject device paths before mkdir.
+            destination = Path(root).absolute()
+            sqlite_file_uri(destination)  # Reject device paths before mkdir.
             if create:
-                self.root.mkdir(mode=0o700, parents=False, exist_ok=False)
+                if destination.exists() or destination.is_symlink():
+                    _fail('ROOT', 'Library creation requires a new directory.')
+                self.root = Path(tempfile.mkdtemp(prefix='.library-', dir=destination.parent))
+            else:
+                self.root = destination
         except RigError:
             raise
         except (OSError, ValueError) as exc:
             _os_fail('ROOT', 'Library root could not be ' + ('created' if create else 'located'), exc)
+
+        self._root_identity = self._private_root_identity()
+        if not create:
+            self._initialize(False)
+            return
+
+        # READY precedes the durability transaction. Keep both private until
+        # the final connection has committed and closed.
+        from atomic_publish import _rename_no_replace
+        stage = self.root
+        try:
+            self._initialize(True)
+            if self._private_root_identity() != self._root_identity:
+                _fail('ROOT', 'Library directory was replaced.')
+            try:
+                _rename_no_replace(stage, destination)
+            except (OSError, ValueError) as exc:
+                _os_fail('ROOT', 'Library root could not be published', exc)
+        except BaseException:
+            try:
+                if self._private_root_identity() == self._root_identity:
+                    shutil.rmtree(stage)
+            except (RigError, OSError):
+                # Preserve the original error if the stage vanished or cleanup failed.
+                pass
+            raise
+
+        self.root = destination
+        self.database = destination / 'library.sqlite3'
+        self.storage.root = destination / 'records'
+
+    def _private_root_identity(self) -> tuple[int, int]:
         info = _lstat(self.root, 'ROOT', 'Library root is missing or unreadable')
         if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('ROOT', 'Library root must be an owned private directory.')
         if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('ROOT', 'Library root must be owned by this user with mode 0700.')
-        self._root_identity = (info.st_dev, info.st_ino)
-        try:
-            self._initialize(create)
-        except RigError as exc:
-            if create and exc.report['code'] in ('LIBRARY_DATABASE', 'LIBRARY_STORAGE'):
-                try:
-                    current = self.root.lstat()
-                    if ((current.st_dev, current.st_ino) == self._root_identity and
-                            stat.S_ISDIR(current.st_mode) and not getattr(current, 'st_file_attributes', 0) & 0x400):
-                        shutil.rmtree(self.root)
-                except OSError:
-                    # Cleanup must not mask the original error or expose a host path.
-                    pass
-            raise
+        return info.st_dev, info.st_ino
 
     def _initialize(self, create: bool) -> None:
         self.database = self.root / 'library.sqlite3'
@@ -663,7 +687,6 @@ class AssetLibrary:
         Existing database files are never replaced by this operation. Use
         recover() to rebuild query rows in an existing usable SQLite database.
         """
-        import tempfile
         from atomic_publish import _rename_no_replace
         from asset_library_storage import Storage, _sync_directory
         root = Path(root).absolute()
@@ -789,7 +812,6 @@ class AssetLibrary:
     @_typed_io('Library backup could not be completed')
     def backup(self, destination):
         """Publish a complete portable private library at a new destination."""
-        import tempfile
         from atomic_publish import _rename_no_replace
         from asset_library_storage import Storage, _sync_directory
         stage = None
