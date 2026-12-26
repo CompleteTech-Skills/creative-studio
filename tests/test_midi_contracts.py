@@ -339,6 +339,20 @@ class ContractTests(unittest.TestCase):
         validate_contract(sequence(track('a', *notes[:-1]), length_ticks=100_000))
         self.rejects(sequence(track('a', *notes), length_ticks=100_000), 'MIDI_LIMIT', '/')
 
+    def test_consumer_limits_in_the_guide(self):
+        section = GUIDE.read_text(encoding='utf-8').split('## What a consumer must still check')[1]
+        self.assertNotRegex(section, r'50,?000 notes')
+        for phrase in ('50000 total events', '192000 Hz', 'float32', 'int16', 'RIFF/WAVE'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, section)
+        riff_limit = 2 ** 32 - 1
+        int16_bytes = 3600 * 192000 * 2 * 2
+        float32_bytes = 3600 * 192000 * 2 * 4
+        self.assertLess(int16_bytes, riff_limit)
+        self.assertGreater(float32_bytes, riff_limit)
+        self.assertIn(str(int16_bytes), section)
+        self.assertIn(str(float32_bytes), section)
+
     def test_the_first_entries_are_at_tick_zero(self):
         for changes, name in ((dict(tempo_events=tempo((1, 120))), 'tempo_events'),
                               (dict(time_signatures=meter((480, 4, 4))), 'time_signatures')):
@@ -840,6 +854,90 @@ class CommandTests(unittest.TestCase):
                 payload = json.dumps(sound).replace('0.175', '0.17499999999999999')
                 value = self.project(song, payload.encode(), sample_rate=44100)
                 self.assertEqual(self.passes(value)['samples'], 4 * 44100 + 7717)
+
+    def test_raw_decimal_bounds(self):
+        # Sequence tempo bounds (4 to 1000), tested on both sides for root and linked records.
+        base_song = json.dumps(sequence())
+        for token, expected_bound in (('3.9999999999999999', dict(minimum=4)),
+                                      ('4.0000000000000000', None),
+                                      ('4.0000000000000001', None),
+                                      ('999.99999999999999', None),
+                                      ('1000.00000000000000', None),
+                                      ('1000.00000000000001', dict(maximum=1000))):
+            payload = base_song.replace('"bpm": 120', f'"bpm": {token}').encode()
+            with self.subTest(field='bpm', token=token):
+                if expected_bound is None:
+                    self.passes(payload)
+                    self.passes(self.project(song=payload))
+                else:
+                    error = self.fails(payload, 'MIDI_SCHEMA', '/tempo_events/0/bpm')
+                    self.assertEqual(error['expected'], expected_bound)
+                    linked = self.fails(self.project(song=payload), 'MIDI_SCHEMA', '/sequence#/tempo_events/0/bpm')
+                    self.assertEqual(linked['expected'], expected_bound)
+
+        # Patch release bounds (0.001 to 10), tested on both sides for root and linked records.
+        base_patch = json.dumps(patch())
+        for token, expected_bound in (('0.00099999999999999999', dict(minimum=.001)),
+                                      ('0.00100000000000000000', None),
+                                      ('0.00100000000000000001', None),
+                                      ('9.9999999999999999', None),
+                                      ('10.0000000000000000', None),
+                                      ('10.0000000000000001', dict(maximum=10))):
+            payload = base_patch.replace('"release_s": 0.2', f'"release_s": {token}').encode()
+            with self.subTest(field='release_s', token=token):
+                if expected_bound is None:
+                    self.passes(payload)
+                    self.passes(self.project(instrument=payload))
+                else:
+                    error = self.fails(payload, 'MIDI_SCHEMA', '/envelope/release_s')
+                    self.assertEqual(error['expected'], expected_bound)
+                    linked = self.fails(self.project(instrument=payload), 'MIDI_SCHEMA',
+                                        '/parts/0/patch#/envelope/release_s')
+                    self.assertEqual(linked['expected'], expected_bound)
+
+        # Nullable arrangement peak_dbfs bounds (-60 to 0), including subnormal-underflow above 0.
+        base_mix = json.dumps(self.project(peak_dbfs=-1))
+        for token, expected_bound in (('-60.000000000000001', dict(minimum=-60)),
+                                      ('-60.000000000000000', None),
+                                      ('0.00000000000000000', None),
+                                      ('1e-400', dict(maximum=0))):
+            payload = base_mix.replace('"peak_dbfs": -1', f'"peak_dbfs": {token}').encode()
+            with self.subTest(field='peak_dbfs', token=token):
+                if expected_bound is None:
+                    self.passes(payload)
+                else:
+                    error = self.fails(payload, 'MIDI_SCHEMA', '/peak_dbfs')
+                    self.assertEqual(error['expected'], expected_bound)
+
+        # Zero minimum, exclusiveMinimum, and extreme JSON exponents.
+        for token, valid in (('-1e-400', False), ('-1e-999999999999999999999', False),
+                             ('-0.0', True), ('0e999999999999999999999', True)):
+            payload = base_patch.replace('"sustain_level": 0.5', f'"sustain_level": {token}').encode()
+            with self.subTest(field='sustain_level', token=token):
+                self.passes(payload) if valid else self.fails(payload, 'MIDI_SCHEMA', '/envelope/sustain_level')
+        for token, valid in (('0.0', False), ('0e999999999999999999999', False), ('1e-400', True),
+                             ('1.00000000000000001', False)):
+            payload = base_patch.replace('"level": 0.5', f'"level": {token}').encode()
+            with self.subTest(field='level', token=token):
+                self.passes(payload) if valid else self.fails(payload, 'MIDI_SCHEMA', '/additive/partials/1/level')
+
+        # Exact decimal semantic checks: drum tone must not rise, additive ratios strictly increase.
+        kit_base = json.dumps(edit(patch('drum_kit'), 'drum_kit/drums/0/tone/start_hz', 100))
+        drum_song = sequence(track('lead', note(pitch=36)))
+        for token, valid in (('99.999999999999999', True), ('100.000000000000000', True),
+                             ('100.000000000000001', False)):
+            payload = kit_base.replace('"end_hz": 50', f'"end_hz": {token}').encode()
+            with self.subTest(field='end_hz', token=token):
+                if valid:
+                    self.passes(payload)
+                    self.passes(self.project(song=drum_song, instrument=payload))
+                else:
+                    self.fails(payload, 'MIDI_DRUM', '/drum_kit/drums/0/tone/end_hz')
+                    self.fails(self.project(song=drum_song, instrument=payload), 'MIDI_DRUM',
+                               '/parts/0/patch#/drum_kit/drums/0/tone/end_hz')
+        self.passes(base_patch.replace('"ratio": 2', '"ratio": 1.00000000000000001').encode())
+        self.fails(base_patch.replace('"ratio": 1', '"ratio": 1.00000000000000001').replace('"ratio": 2', '"ratio": 1').encode(),
+                   'MIDI_ORDER', '/additive/partials/1/ratio')
 
     def test_linked_records_are_checked(self):
         report = self.passes(self.project())

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from copy import deepcopy
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from functools import lru_cache
 import math
 
@@ -221,6 +221,25 @@ def _decimal_token(value):
     return value.token if isinstance(value, MidiFloat) else str(value)
 
 
+def _decimal(value):
+    """Return an exact Decimal for comparing numbers, preserving MidiFloat JSON tokens."""
+    if isinstance(value, MidiFloat):
+        token = value.token
+    elif type(value) is int:
+        return Decimal(value)
+    else:
+        token = str(value)
+    try:
+        return Decimal(token)
+    except InvalidOperation:
+        # Finite JSON floats only overflow Decimal's exponent on extreme exponents:
+        # all-zero mantissas are exact 0; non-zero mantissas underflow toward +-0.
+        mantissa = token.lower().split('e', 1)[0]
+        if not any(ch in '123456789' for ch in mantissa):
+            return Decimal(0)
+        return Decimal('-1e-1000') if token.startswith('-') else Decimal('1e-1000')
+
+
 def tempo_microseconds(bpm):
     """Return the whole microseconds in a quarter note that a tempo stands for; a half rounds up."""
     token = _decimal_token(bpm)
@@ -387,9 +406,10 @@ def _sequence(value):
         _notes(track['notes'], length, f'/tracks/{index}/notes')
         for name in ('controls', 'programs'):
             _ordered(track[name], length, f'/tracks/{index}/{name}', False)
-    seconds = Clock(value).seconds(length)
-    _check(seconds <= LIMITS['seconds'], 'DURATION', 'The sequence is too long.', '/length_ticks',
-           expected=dict(maximum_s=LIMITS['seconds']), observed=dict(seconds=seconds))
+    clock = Clock(value)
+    seconds = clock.seconds(length)
+    _check(clock._units(length) <= LIMITS['seconds'] * clock._second, 'DURATION', 'The sequence is too long.',
+           '/length_ticks', expected=dict(maximum_s=LIMITS['seconds']), observed=dict(seconds=seconds))
 
 
 def _patch(value):
@@ -405,7 +425,8 @@ def _patch(value):
     if engine == ADDITIVE:
         ratios = [item['ratio'] for item in value[ADDITIVE]['partials']]
         for index, (before, after) in enumerate(zip(ratios, ratios[1:]), 1):
-            _check(before < after, 'ORDER', 'Partials must be in the order of ratio, each ratio once.',
+            _check(_decimal(before) < _decimal(after), 'ORDER',
+                   'Partials must be in the order of ratio, each ratio once.',
                    f'/{ADDITIVE}/partials/{index}/ratio', expected=dict(above=before), observed=after)
     if engine == DRUMS:
         drums = value[DRUMS]['drums']
@@ -414,9 +435,10 @@ def _patch(value):
             tone, place = item['tone'], f'/{DRUMS}/drums/{index}/tone'
             _check((tone is None) == (item['sound'] == 'hihat'), 'DRUM',
                    'A kick and a snare need a tone; a hihat has none, so it must be null.', place)
-            _check(tone is None or tone['end_hz'] <= tone['start_hz'], 'DRUM', 'The tone of a drum cannot rise.',
-                   place + '/end_hz', **({} if tone is None else dict(expected=dict(maximum=tone['start_hz']),
-                                                                      observed=tone['end_hz'])))
+            _check(tone is None or _decimal(tone['end_hz']) <= _decimal(tone['start_hz']), 'DRUM',
+                   'The tone of a drum cannot rise.', place + '/end_hz',
+                   **({} if tone is None else dict(expected=dict(maximum=tone['start_hz']),
+                                                   observed=tone['end_hz'])))
 
 
 def _arrangement(value):
@@ -478,7 +500,7 @@ def check_arrangement(arrangement, sequence, patches):
 
 def _schema_check(value, kind):
     try:
-        from jsonschema import Draft202012Validator, validators
+        from jsonschema import Draft202012Validator, ValidationError, validators
     except ImportError as exc:
         raise RigError('MIDI_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
                        stage=STAGE) from exc
@@ -486,7 +508,27 @@ def _schema_check(value, kind):
     strict = Draft202012Validator.TYPE_CHECKER.redefine_many(dict(
         integer=lambda checker, item: type(item) is int,
         number=lambda checker, item: isinstance(item, (int, float)) and not isinstance(item, bool)))
-    validator = validators.extend(Draft202012Validator, type_checker=strict)(schemas()[kind + '.schema.json'])
+
+    def bound(failed):
+        def check(validator, limit, instance, schema):
+            if not validator.is_type(instance, 'number'):
+                return
+            if type(instance) is int and type(limit) is int:
+                out_of_bounds = failed(instance, limit)
+            else:
+                out_of_bounds = failed(_decimal(instance), Decimal(str(limit)))
+            if out_of_bounds:
+                yield ValidationError('This number is outside its allowed range.')
+        return check
+
+    exact_bounds = dict(
+        minimum=bound(lambda item, limit: item < limit),
+        maximum=bound(lambda item, limit: item > limit),
+        exclusiveMinimum=bound(lambda item, limit: item <= limit),
+        exclusiveMaximum=bound(lambda item, limit: item >= limit),
+    )
+    validator = validators.extend(Draft202012Validator, validators=exact_bounds, type_checker=strict)(
+        schemas()[kind + '.schema.json'])
     try:
         error = next(validator.iter_errors(value), None)
     except ValueError as exc:

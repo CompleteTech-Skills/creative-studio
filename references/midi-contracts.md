@@ -329,7 +329,8 @@ a note, drum tone or cutoff at or above half the sample rate.
 ## What a consumer must still check
 
 A valid record is a consistent request. It does not show that a sound was made or how it sounds.
-Validation does not limit the work either: an hour at 192000 Hz with 50000 notes is valid and does not
-fit into a WAV file, so each consumer has to set its own limits. Settings without a field, such as the
-noise in a snare, the method against aliases or the oversampling of the filter, are choices of the
-consumer, which should report them.
+Validation does not limit the work either: an hour at 192000 Hz with 50000 total events is valid,
+and in stereo `float32` its 5529600000 data bytes exceed the classic RIFF/WAVE size limit (while
+stereo `int16` at 2764800000 data bytes fits), so each consumer has to set its own limits. Settings
+without a field, such as the noise in a snare, the method against aliases or the oversampling of the
+filter, are choices of the consumer, which should report them.
