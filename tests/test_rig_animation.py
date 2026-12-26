@@ -74,6 +74,27 @@ class RigAnimationTests(unittest.TestCase):
         profile['source_rig']='wrong'
         with self.assertRaises(RigError):retarget_animation(self.rig,target,'bend',profile=profile)
 
+    def test_retarget_bakes_tiny_terminal_scale_but_checks_needed_parent(self):
+        source=self.rig;target=fixture(self.temp.name,name='tiny-target')
+        target.manifest['controllers']['constraints']=[]
+        clip=deepcopy(source.clips['neutral'])
+        clip['tracks']=[dict(schema_version=1,target='b2',path='scale',interpolation='LINEAR',
+                             times=[0.,1.],values=[[.1]*3,[.1]*3])]
+        target.skeleton['bones'][2]['rest']['scale']=[5e-10]*3
+        profile=build_retarget_profile(source,target)
+        baked=retarget_animation(source,target,clip,profile=profile)['clip']
+        self.assertFalse(any(t['target']=='b2' and t['path']=='scale' for t in baked['tracks']))
+        self.assertEqual(evaluate_animation(target,baked,.5)['pose']['bones'].get('b2', {}).get('scale',
+                         target.skeleton['bones'][2]['rest']['scale']),[5e-10]*3)
+
+        target.skeleton['bones'][2]['rest']['scale']=[1.]*3
+        target.skeleton['bones'][1]['rest']['scale']=[5e-10]*3
+        clip['tracks'][0]['target']='b1'
+        profile=build_retarget_profile(source,target)
+        with self.assertRaises(RigError) as caught:
+            retarget_animation(source,target,clip,profile=profile)
+        self.assertEqual(caught.exception.report['code'],'RIG_SINGULAR_TRANSFORM')
+
     def test_identity_retarget_preserves_authored_contact_orientation(self):
         source=self.rig;target=fixture(self.temp.name,name='contact-target')
         desired=axis_angle([0,1,0],.6).tolist()

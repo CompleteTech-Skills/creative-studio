@@ -7,7 +7,7 @@ from rig_animation import clip_from_poses, evaluate_animation, validate_animatio
 from rig_constraints import apply_constraints
 from rig_contracts import validate_contract
 from rig_errors import require
-from rig_math import decompose, qinverse, qmul, quaternion
+from rig_math import EPS, decompose, qinverse, qmul, quaternion
 from rig_skeleton import bone_world, evaluate_fk, hierarchy_order, neutral_pose
 
 
@@ -54,7 +54,9 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
     source_world = evaluate_fk(source.skeleton, pose);result = neutral_pose(target.skeleton, pose['id']+'-retargeted')
     # Parents come first and are final once visited, so one pass places every joint.
     target_world, target_rotation = {}, {}
-    for name in hierarchy_order(target.skeleton):
+    order = hierarchy_order(target.skeleton)
+    last_mapped = next(name for name in reversed(order) if name in reverse)
+    for name in order:
         bone = dst_bones[name]
         if name not in reverse:
             target_world[name] = bone_world(bone, result['bones'].get(name, {}), target_world.get(bone['parent']))
@@ -73,7 +75,12 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
             values['translation'] = (np.asarray(bone['rest']['translation'])+delta*scale).tolist()
         if 'scale' in incoming:
             values['scale'] = (np.asarray(bone['rest']['scale'])*np.asarray(incoming['scale'])/src_bones[original]['rest']['scale']).tolist()
-        target_world[name] = bone_world(bone, values, target_world.get(parent))
+        placement = values
+        if name == last_mapped and 'scale' in values and np.all(np.isfinite(values['scale'])) and np.any(np.asarray(values['scale']) <= EPS):
+            # No later mapped joint reads this transform. Bake or constraints may
+            # still discard or validate the assigned scale, respectively.
+            placement = dict(values, scale=bone['rest']['scale'])
+        target_world[name] = bone_world(bone, placement, target_world.get(parent))
     assigned_morphs = set()
     for source_mesh, weights in pose.get('morphs', {}).items():
         for name, amount in weights.items():
