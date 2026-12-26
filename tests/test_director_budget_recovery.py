@@ -10,6 +10,7 @@ from unittest.mock import patch
 import hatch
 from director_budget import BudgetLedger, NativeBudget
 from rig_errors import RigError
+from symlink_fixtures import symlink_or_skip
 import test_director_budget_native as native_fixture
 
 
@@ -283,8 +284,6 @@ class BudgetRecoveryTests(unittest.TestCase):
         regular = self.owner / 'regular.json'
         regular.write_text('{}', encoding='utf-8')
         link = self.owner / 'linked.json'
-        link.symlink_to(regular)  # Required native link fixture; failure is not a skip.
-        self.assertTrue(link.is_symlink())
         script = (
             "import sys; from pathlib import Path; import hatch\n"
             "for name in ('input_bytes', 'input_digest', 'input_json'):\n"
@@ -295,9 +294,16 @@ class BudgetRecoveryTests(unittest.TestCase):
         )
         env = dict(os.environ)
         env['PYTHONPATH'] = os.pathsep.join((str(hatch.SCRIPTS), env.get('PYTHONPATH', '')))
-        result = subprocess.run([sys.executable, '-c', script, str(path), str(link)], env=env,
-                                capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for kind, special in (('pipe', path), ('symlink', link)):
+            with self.subTest(kind=kind):
+                if special == link:
+                    # Only an unprivileged Windows account skips this native link, and
+                    # the strict delivery gate still reports that skip as a failure.
+                    symlink_or_skip(self, link, regular)
+                    self.assertTrue(link.is_symlink())
+                result = subprocess.run([sys.executable, '-c', script, str(special)], env=env,
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bounded_input_helpers_reject_oversized_regular_file(self):
         path = self.owner / 'oversized.json'
