@@ -104,6 +104,32 @@ class RigInterchangeTests(unittest.TestCase):
         self.assertLess(tracemalloc.get_traced_memory()[1],1024*1024)
         self.assertFalse(parent.exists())
         builder.write(parent/'large.glb');self.assertEqual(len(read_gltf(parent/'large.glb').buffers[0]),MAX_JSON_BYTES)
+    def test_gltf_refusal_advice_matches_glb_reader_size_limits(self):
+        # Exercise padding in both chunks and JSON escaping without huge fixtures.
+        for binary_length in range(49,53):
+            for name_length in range(4):
+                builder=GltfBuilder();builder.view(bytes(binary_length))
+                builder.json['asset']['generator']='é"'+('x'*name_length)
+                glb=Path(self.temp.name)/'advice.glb';builder.write(glb)
+                raw=glb.read_bytes();json_size=struct.unpack_from('<I',raw,12)[0];file_size=len(raw)
+                for json_limit,source_limit,accepted in ((json_size,file_size,True),
+                        (json_size-1,file_size,False),(json_size,file_size-1,False)):
+                    with self.subTest(binary=binary_length,name=name_length,json_limit=json_limit,source_limit=source_limit):
+                        with patch('rig_gltf.MAX_JSON_BYTES',json_limit), patch('rig_errors.MAX_JSON_BYTES',json_limit), \
+                             patch.dict(DEFAULT_LIMITS,source_bytes=source_limit):
+                            if accepted:
+                                read_gltf(glb)
+                            else:
+                                with self.assertRaises(RigError):read_gltf(glb)
+                            with self.assertRaises(RigError) as caught:builder.write(glb.with_suffix('.gltf'))
+                            report=caught.exception.report
+                            self.assertEqual(report['code'],'RIG_LIMIT_JSON')
+                            for field in ('message','correction'):
+                                if accepted:self.assertIn('.glb',report[field])
+                                else:
+                                    self.assertNotIn('.glb',report[field])
+                                    self.assertIn('split',report[field])
+                                    self.assertIn('image',report[field])
     def test_sparse_accessor_and_interleaved_stride(self):
         builder=GltfBuilder();view=builder.view(np.array([[1,2,3,99],[4,5,6,99]],dtype='<f4').tobytes());builder.json['bufferViews'][view]['byteStride']=16
         builder.json['accessors']=[dict(bufferView=view,componentType=5126,count=2,type='VEC3')]
