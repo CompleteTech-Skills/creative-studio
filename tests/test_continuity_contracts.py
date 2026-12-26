@@ -352,6 +352,12 @@ class RegistryTests(unittest.TestCase):
         self.registry.promote(f'draft{version}',expected_sha256=checksum,review=review,select=select)
         return revision,checksum
 
+    def test_record_limit_rejects_unknown_sql_identifiers(self):
+        for table in ('history', 'identities WHERE 1=0', 'identities; DROP TABLE identities'):
+            with self.subTest(table=table), self.assertRaises(ValueError):
+                self.registry._limit(table)
+        self.assertEqual(self.registry.identity(self.identity['identity_id'])['document'], self.identity)
+
     def test_repeated_pins_verify_each_revision_once_per_operation(self):
         revision, checksum = self.promote()
         pin = dict(identity_id='robot', revision_id='robot-r1', semantic_version='1.0.0', sha256=checksum)
@@ -917,3 +923,6 @@ with tempfile.TemporaryDirectory() as temp:
     def test_limit_rejects_unknown_table_names(self):
         with self.assertRaisesRegex(ValueError, 'unknown registry table'):
             self.registry._limit('identities; DROP TABLE identities')
+        with self.assertRaisesRegex(ValueError, 'unknown registry table'):
+            self.registry._limit([])
+        self.registry._limit('contents')

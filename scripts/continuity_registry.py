@@ -139,10 +139,9 @@ class IdentityRegistry:
     }
 
     def _limit(self, table):
-        query = self._LIMIT_QUERIES.get(table)
-        if query is None:
+        if not isinstance(table, str) or table not in self._LIMIT_QUERIES:
             raise ValueError(f'CONTINUITY_LIMIT: unknown registry table {table!r}')
-        if self.db.execute(query).fetchone()[0] >= MAX_RECORDS:
+        if self.db.execute(self._LIMIT_QUERIES[table]).fetchone()[0] >= MAX_RECORDS:
             raise ValueError('CONTINUITY_LIMIT: too many registry records')
 
     def create_identity(self, document):
