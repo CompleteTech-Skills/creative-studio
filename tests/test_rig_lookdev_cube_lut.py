@@ -51,6 +51,11 @@ class CubeTests(unittest.TestCase):
 
 
 class DocumentationTests(unittest.TestCase):
+    def test_guide_qualifies_diagonal_lookup_by_normalized_coordinates(self):
+        guide = Path(cube.__file__).parents[1] / 'references' / 'lookdev-cube-lut.md'
+        self.assertRegex(guide.read_text(encoding='utf-8'),
+                         r'Equal normalized RGB\s+coordinates[^.]+diagonal')
+
     def test_agx_curve_credits_three_js_and_explains_filament_difference(self):
         module = Path(cube.__file__)
         guide = module.parents[1] / 'references' / 'lookdev-cube-lut.md'
@@ -158,8 +163,33 @@ class ParserTests(CubeTests):
                 cube.parse_cube(data[:length])
 
     def test_errors_name_the_line(self):
-        error = self.rejects('CUBE_ROW', cube.parse_cube, text(rows=[*ROWS[:4], 'oops', *ROWS[4:]]))
-        self.assertIn('Line 6', str(error))
+        size = 'LUT_3D_SIZE 2'
+        cases = (
+            ('CUBE_ROW', text(rows=[*ROWS[:4], 'oops', *ROWS[4:]]), 6, ()),
+            ('CUBE_TRUNCATED', text(rows=[*ROWS[:-1], '# end']), 9, ()),
+            ('CUBE_TRUNCATED', text(ending='\r\n')[:-2], 9, ()),
+            ('CUBE_SIZE', text(header=(), rows=['# comment', '']), 2, ()),
+            ('CUBE_DOMAIN', text((size, 'DOMAIN_MIN 0 2 0', '# gap', 'DOMAIN_MAX 1 1 1')),
+             4, ('DOMAIN_MIN (line 2)', 'DOMAIN_MAX (line 4)')),
+            ('CUBE_DOMAIN', text((size, 'DOMAIN_MAX 1 1 1', 'DOMAIN_MIN 0 2 0')),
+             3, ('DOMAIN_MAX (line 2)', 'DOMAIN_MIN (line 3)')),
+            ('CUBE_DOMAIN', text((size, 'DOMAIN_MIN 1 1 1')), 2, ('DOMAIN_MIN (line 2)',)),
+            ('CUBE_DOMAIN', text((size, 'DOMAIN_MAX 0 1 1')), 2, ('DOMAIN_MAX (line 2)',)),
+            ('CUBE_DOMAIN', text((size, 'LUT_3D_INPUT_RANGE 1 0')), 2, ('LUT_3D_INPUT_RANGE (line 2)',)),
+            ('CUBE_DOMAIN', text((size, 'DOMAIN_MAX 1 1 1', 'LUT_3D_INPUT_RANGE 0 1')),
+             3, ('DOMAIN_MAX (line 2)', 'LUT_3D_INPUT_RANGE (line 3)')),
+            ('CUBE_DOMAIN', text((size, 'LUT_3D_INPUT_RANGE 0 1', 'DOMAIN_MIN 0 0 0', 'DOMAIN_MAX 1 1 1')),
+             4, ('LUT_3D_INPUT_RANGE (line 2)', 'DOMAIN_MIN (line 3)', 'DOMAIN_MAX (line 4)')),
+        )
+        for code, data, line, headers in cases:
+            with self.subTest(code=code, data=data):
+                error = self.rejects(code, cube.parse_cube, data)
+                self.assertTrue(str(error).startswith(f'Line {line}:'), str(error))
+                self.assertEqual(error.report['asset'], f'line {line}')
+                for header in headers:
+                    self.assertIn(header, str(error))
+        short = self.rejects('CUBE_TRUNCATED', cube.parse_cube, text(rows=ROWS[:-1]))
+        self.assertEqual((short.report['expected'], short.report['observed']), (8, 7))
 
     def test_rejects_domains_that_do_not_increase(self):
         for low, high in (('0 0 0', '1 0 1'), ('0 2 0', '1 1 1'), ('0 0 1', '1 1 1'), ('1 1 1', '0 0 0')):
@@ -239,6 +269,12 @@ class LookupTests(CubeTests):
         gray = np.repeat(np.linspace(0, 1, 333)[:, None], 3, axis=1)
         np.testing.assert_allclose(cube.apply_cube(cube.CubeLUT(table), gray), gray, atol=1e-12)
 
+    def test_gray_can_use_off_diagonal_vertices_with_uneven_domains(self):
+        table = np.ones((2, 2, 2, 3))
+        table[0, 0, 0] = table[1, 1, 1] = 0
+        lut = cube.CubeLUT(table, domain_max=(1, 2, 4))
+        np.testing.assert_array_equal(cube.apply_cube(lut, np.array([0.5, 0.5, 0.5])), [0.375] * 3)
+
     def test_alpha_is_copied_and_input_is_untouched(self):
         lut = self.random_lut()
         pixels = np.random.default_rng(4).random((300, 260, 4)).astype(np.float32)
@@ -268,6 +304,18 @@ class LookupTests(CubeTests):
         self.assertEqual(log[0, 0], 0)
         self.assertAlmostEqual(log[0, 2], 12.47393 / 16.499999, places=6)
         np.testing.assert_allclose(apply(log, pixel_encoding='log2-srgb', lut_encoding='linear-srgb'), linear, atol=1e-8)
+
+    def test_wide_srgb_domain_receives_converted_hdr_values(self):
+        low = (-200_000, 0, 0)
+        high = (200_000, 1_000_000_000, 200_000)
+        table = cube.parse_cube(text()).table * (np.array(high) - low) + low
+        lut = cube.CubeLUT(table, domain_min=low, domain_max=high)
+        pixels = np.array([[1e12, 1e21, 1e12], [-1e4, np.finfo(np.float64).max, 1e15]])
+        expected = [[1.055 * value ** (1 / 2.4) - 0.055 for value in pixels[0]],
+                    [-129_200, high[1], high[2]]]
+        with np.errstate(over='raise', invalid='raise'):
+            result = cube.apply_cube(lut, pixels, lut_encoding='srgb')
+        np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-9)
 
     def test_extreme_finite_pixels_clamp_without_overflow(self):
         lut = cube.generate_cube('identity', size=17)

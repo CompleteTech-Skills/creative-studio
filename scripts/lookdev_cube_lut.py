@@ -70,6 +70,10 @@ def _domain(value, name):
     return tuple(float(v) + 0.0 for v in value)
 
 
+def _domain_increases(low, high):
+    return all(a < b for a, b in zip(low, high))
+
+
 @dataclass(frozen=True, eq=False)
 class CubeLUT:
     """One validated lattice. ``table[b, g, r]`` is an RGB triple, as in the file."""
@@ -83,7 +87,7 @@ class CubeLUT:
         require(isinstance(self.title, str) and _TITLE.fullmatch(self.title) is not None, 'CUBE_TITLE',
                 'TITLE must be at most 200 printable ASCII characters without a double quote.')
         low, high = _domain(self.domain_min, 'DOMAIN_MIN'), _domain(self.domain_max, 'DOMAIN_MAX')
-        require(all(a < b for a, b in zip(low, high)), 'CUBE_DOMAIN',
+        require(_domain_increases(low, high), 'CUBE_DOMAIN',
                 'DOMAIN_MIN must be below DOMAIN_MAX in every channel.', observed=[list(low), list(high)])
         require(isinstance(self.table, np.ndarray) and self.table.dtype.kind in 'fiu', 'CUBE_TABLE',
                 'The table must be a real numeric NumPy array.')
@@ -105,22 +109,30 @@ class CubeLUT:
 
 
 def parse_cube(data):
-    """Parse the bytes of a 3D ``.cube`` file, or raise RigError naming the line."""
+    """Parse a 3D ``.cube`` file. RigError names the line after type and byte-size checks."""
     require(isinstance(data, bytes), 'CUBE_INPUT', 'Expected the bytes of a .cube file.')
     require(0 < len(data) <= MAX_CUBE_BYTES, 'CUBE_LIMIT', f'A .cube file must hold 1 to {MAX_CUBE_BYTES} bytes.')
-    require(data.endswith(b'\n'), 'CUBE_TRUNCATED',
-            'The last line has no line ending, so its final number may be cut short.')
-    fields, values, expected, number = {}, [], None, 0
+    fields, field_lines, values, expected, number = {}, {}, [], None, 0
 
-    def check(condition, code, message):
+    def check(condition, code, message, *, line=None, **details):
         if not condition:
-            raise RigError(code, f'Line {number}: {message}', asset=f'line {number}')
+            line = number if line is None else line
+            raise RigError(code, f'Line {line}: {message}', asset=f'line {line}', **details)
+
+    if not data.endswith(b'\n'):
+        check(False, 'CUBE_TRUNCATED', 'the last line has no line ending, so its final number may be cut short.',
+              line=data.count(b'\n') + 1)
 
     def numbers(match):
         result = [float(token) for token in match.groups()]
         check(all(abs(value) <= MAX_VALUE for value in result), 'CUBE_VALUE',
               'numbers must be finite and within +/-1e9.')
         return result
+
+    def domain_error(message, names, **details):
+        headers = ', '.join(f'{name} (line {field_lines[name]})' for name in names)
+        check(False, 'CUBE_DOMAIN', f'{message} Check {headers}.',
+              line=max(field_lines[name] for name in names), **details)
 
     for number, raw in enumerate(io.BytesIO(data), 1):
         check(number <= MAX_LINES, 'CUBE_LIMIT', f'a file holds at most {MAX_LINES} lines.')
@@ -159,17 +171,26 @@ def parse_cube(data):
             match = (_PAIR if name == 'LUT_3D_INPUT_RANGE' else _TRIPLE).fullmatch(text)
             check(match is not None, 'CUBE_DOMAIN', name + ' has the wrong number of plain decimal numbers.')
             fields[name] = numbers(match)
+            field_lines[name] = number
 
-    require(expected is not None, 'CUBE_SIZE', 'LUT_3D_SIZE is missing.')
-    require(len(values) == expected, 'CUBE_TRUNCATED', 'The table has fewer rows than LUT_3D_SIZE needs.',
-            expected=expected // 3, observed=len(values) // 3)
-    if 'LUT_3D_INPUT_RANGE' in fields:
-        require('DOMAIN_MIN' not in fields and 'DOMAIN_MAX' not in fields, 'CUBE_DOMAIN',
-                'LUT_3D_INPUT_RANGE cannot be combined with DOMAIN_MIN or DOMAIN_MAX.')
-        fields['DOMAIN_MIN'], fields['DOMAIN_MAX'] = ([value] * 3 for value in fields['LUT_3D_INPUT_RANGE'])
+    check(expected is not None, 'CUBE_SIZE', 'end of file reached without LUT_3D_SIZE.')
+    check(len(values) == expected, 'CUBE_TRUNCATED', 'end of file reached before all table rows were read.',
+          expected=expected // 3, observed=len(values) // 3)
+    range_name = 'LUT_3D_INPUT_RANGE'
+    domain_headers = [name for name in ('DOMAIN_MIN', 'DOMAIN_MAX') if name in field_lines]
+    if range_name in fields:
+        if domain_headers:
+            domain_error('LUT_3D_INPUT_RANGE cannot be combined with DOMAIN_MIN or DOMAIN_MAX.',
+                         (range_name, *domain_headers))
+        low, high = ([value] * 3 for value in fields[range_name])
+        domain_headers = [range_name]
+    else:
+        low, high = fields.get('DOMAIN_MIN', (0.0,) * 3), fields.get('DOMAIN_MAX', (1.0,) * 3)
+    if not _domain_increases(low, high):
+        domain_error('The domain minimum must be below its maximum in every channel.', domain_headers,
+                     observed=[list(low), list(high)])
     size = fields['LUT_3D_SIZE']
-    return CubeLUT(_np().array(values).reshape(size, size, size, 3),
-                   fields.get('DOMAIN_MIN', (0.0, 0.0, 0.0)), fields.get('DOMAIN_MAX', (1.0, 1.0, 1.0)),
+    return CubeLUT(_np().array(values).reshape(size, size, size, 3), low, high,
                    fields.get('TITLE', ''))
 
 
@@ -224,8 +245,8 @@ def apply_cube(lut, pixels, *, pixel_encoding='linear-srgb', lut_encoding=None):
     ``pixels`` is a finite float32 or float64 array ending in 3 (RGB) or 4
     (RGB plus straight alpha, which is copied). ``lut_encoding`` names the
     encoding the table is indexed by; None means the same as the pixels. Input
-    outside the LUT domain is clamped to it, and negative sRGB codes count as
-    black when they are decoded. The result holds the table's own output
+    is clamped to the LUT domain after any encoding conversion. Negative sRGB
+    codes count as black when decoded. The result holds the table's own output
     encoding: nothing is converted back.
 
     For the generated tone maps, use ``lut_encoding='log2-srgb'`` with linear
@@ -246,13 +267,19 @@ def apply_cube(lut, pixels, *, pixel_encoding='linear-srgb', lut_encoding=None):
     for start in range(0, len(flat), 65536):
         block = flat[start:start + 65536]
         require(bool(np.isfinite(block).all()), 'CUBE_PIXELS', 'Pixels must be finite.')
-        # No domain reaches past MAX_VALUE, so this only keeps the conversions from overflowing.
-        rgb = np.clip(block[:, :3].astype(np.float64), -MAX_VALUE, MAX_VALUE)
+        rgb = block[:, :3].astype(np.float64)
         if pixel_encoding != lut_encoding:
-            if pixel_encoding != 'linear-srgb':
-                rgb = srgb_to_linear(np.maximum(rgb, 0)) if pixel_encoding == 'srgb' else log2_to_linear(rgb)
-            if lut_encoding != 'linear-srgb':
-                rgb = linear_to_srgb(rgb) if lut_encoding == 'srgb' else linear_to_log2(rgb)
+            if pixel_encoding == 'srgb':
+                # Bound the power in the decoder beyond all linear LUT domains and the log shaper.
+                rgb = srgb_to_linear(np.clip(rgb, 0, linear_to_srgb(2 * MAX_VALUE)))
+            elif pixel_encoding == 'log2-srgb':
+                rgb = log2_to_linear(rgb)
+            if lut_encoding == 'srgb':
+                # The encoder evaluates its linear branch for every value. These bounds
+                # prevent overflow and encode beyond both ends of every supported sRGB domain.
+                rgb = linear_to_srgb(np.clip(rgb, -MAX_VALUE, srgb_to_linear(2 * MAX_VALUE)))
+            elif lut_encoding == 'log2-srgb':
+                rgb = linear_to_log2(rgb)
         block[:, :3] = _tetrahedral(lut, rgb)
     return result
 

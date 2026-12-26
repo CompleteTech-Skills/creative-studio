@@ -16,7 +16,10 @@ look = parse_cube(Path('punchy.cube').read_bytes())
 display = apply_cube(look, scene_linear_rgb, pixel_encoding='linear-srgb', lut_encoding='log2-srgb')
 ```
 
-Failures raise `RigError` with a `CUBE_*` code. Parser messages name the line.
+Failures raise `RigError` with a `CUBE_*` code. Parser messages give a 1-based
+line number except for input type and total byte-size errors. Missing rows or a
+missing size point to the last line. Conflicting or invalid domains name the
+relevant headers and their lines.
 
 ## Accepted files
 
@@ -28,7 +31,8 @@ Failures raise `RigError` with a `CUBE_*` code. Parser messages name the line.
 - Values may be negative or above 1. They must be finite and within ±1e9.
 - Printable ASCII with LF or CRLF line endings, `#` comment lines and blank lines.
   Every line, the last one included, needs a line ending: without it a number cut
-  short by a partial copy would look valid.
+  short by a partial copy would look valid. A shortened table is rejected.
+  Removing optional trailing comment or blank lines can still leave a valid file.
 
 The parser refuses 1D and combined 1D/3D files, unknown or repeated keywords,
 missing or extra rows, `nan`, `inf`, and any domain whose minimum is not below its
@@ -41,14 +45,16 @@ source file are not kept.
 
 ## Applying a LUT
 
-`apply_cube` splits each lattice cell into six tetrahedra, so gray input reads only
-the table's gray diagonal. It takes float32 or float64 RGB, or RGBA with straight
-alpha, which is copied. Input outside the domain is clamped to it.
+`apply_cube` splits each lattice cell into six tetrahedra. Equal normalized RGB
+coordinates use only the table's diagonal. Gray pixels have equal normalized
+coordinates when the channels share a domain. With different channel domains,
+gray can sample off-diagonal vertices. The function takes float32 or float64 RGB,
+or RGBA with straight alpha, which is copied.
 
 A `.cube` file does not record color encodings, so the caller states them:
 `pixel_encoding` for the image and `lut_encoding` for the table's input. If they
-differ, the pixels are converted first. The result is in the table's own output
-encoding.
+differ, the pixels are converted first. The lookup clamps the converted
+coordinates to the LUT's domain. The result is in the table's own output encoding.
 
 | Encoding | Meaning |
 | --- | --- |
