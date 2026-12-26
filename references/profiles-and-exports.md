@@ -77,8 +77,8 @@ python scripts/export_assets.py export-aseprite --run-dir <local-work-dir>/run -
 - Every frame keeps its integer `duration` in milliseconds. TexturePacker has no duration field of its own, so its readers may ignore this one.
 - Frames are whole cells: never trimmed or rotated. Unused cells are not listed.
 - An Aseprite tag for a `once` state has `repeat: "1"`. A `hold` state's tag and animation contain only its held frame. The other frames stay addressable.
-- Set looping in the game. Phaser's `createFromAseprite` ignores the tag's `repeat` and plays each animation once by default. Set `repeat: -1` for loops.
-  PixiJS's `AnimatedSprite` loops by default. Set `loop = false` for a `once` state and pass each exported `duration` as the frame's `time` in milliseconds.
+- Set looping in the game. Phaser's `createFromAseprite` ignores the tag's `repeat`. The animations it creates play once by default. Set `repeat: -1` for loops.
+  PixiJS's `AnimatedSprite` loops by default. Set `loop = false` for a `once` state and supply frames as `{ texture, time }` objects with the exported `duration` as `time` in milliseconds.
 - Slice pivots are rounded to whole pixels from the cell's top-left corner. A key with zero-size bounds marks where a state without a pivot begins. The TexturePacker values keep the exact profile fractions.
 - The command lists playback settings omitted from the metadata in `not_exported`. The `events` entry covers event mappings and rules. The `playback` entry covers profile-wide settings (`initial`, `cancel_state`, `queue_limit` and `max_consecutive_interruptions`).
   The `completion`, `interruptible` and `reduced_motion_frame` entries name state settings. The `texturepacker-once` entry means the TexturePacker animation has no one-shot marker.
