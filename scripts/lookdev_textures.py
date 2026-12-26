@@ -389,7 +389,7 @@ def encode_png(pixels, *, encoding="data", limits=Limits()):
     require(np.isfinite(pixels).all() and (pixels >= 0).all() and (pixels <= 1).all(),
             "TEXTURE_PIXELS", "PNG export requires explicit [0,1] display/data values; HDR clipping is not implicit.")
     require(encoding in ("srgb", "linear-srgb", "data"), "TEXTURE_ENCODING", "Invalid encoding.")
-    converted = pixels.copy()
+    converted = pixels.astype(np.float32) if np.issubdtype(pixels.dtype, np.integer) else pixels.copy()
     if encoding == "srgb": converted[:, :, :3] = linear_to_srgb(converted[:, :, :3])
     output = io.BytesIO()
     Image.fromarray(np.rint(converted * 255).astype(np.uint8)).save(output, format="PNG", compress_level=9)
