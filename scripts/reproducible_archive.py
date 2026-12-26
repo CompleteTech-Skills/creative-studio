@@ -63,7 +63,7 @@ class _Names:
     def __init__(self, max_files):
         self.max_files, self.files, self.seen = max_files, 0, {}
 
-    def add(self, name):
+    def add(self, name, *, source_name=None):
         self.files += 1
         require(self.files <= self.max_files, 'ARCHIVE_LIMIT', 'Archive has too many files.',
                 stage=STAGE, expected=self.max_files)
@@ -76,13 +76,15 @@ class _Names:
             valid = False
         require(valid, 'ARCHIVE_PATH', 'Names must be portable NFC relative paths without traversal.',
                 asset=name, stage=STAGE)
+        source_parts = source_name.split('/') if source_name not in (None, name) else parts
         for depth in range(1, len(parts) + 1):
             path = '/'.join(parts[:depth])
-            entry = (path, depth == len(parts))
+            source_path = path if source_parts is parts else '/'.join(source_parts[:depth])
+            entry = (source_path, depth == len(parts))
             known = self.seen.setdefault(unicodedata.normalize('NFC', path.casefold()), entry)
-            # A shared parent folder is the only entry that may repeat.
+            # Only the same parent folder on disk may repeat.
             require(known is entry or (known == entry and not entry[1]), 'ARCHIVE_COLLISION',
-                    'Names collide on a case-insensitive filesystem.', asset=name, stage=STAGE)
+                    'Names collide after Unicode normalization or case folding.', asset=name, stage=STAGE)
         require(len(self.seen) <= 2 * self.max_files, 'ARCHIVE_LIMIT', 'Archive has too many folders.', stage=STAGE)
 
 
@@ -138,7 +140,7 @@ def _scan(root, max_files):
                         asset=relative, stage=STAGE)
                 # Some filesystems return decomposed names for the same file.
                 name = unicodedata.normalize('NFC', relative)
-                names.add(name)
+                names.add(name, source_name=relative)
                 found.append((name, relative))
             empty += entry is None and bool(folder)
     require(bool(found), 'ARCHIVE_EMPTY', 'The folder has no files to archive.', stage=STAGE)
@@ -213,6 +215,8 @@ def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, ma
                 for name, relative in found:
                     # open_payload rejects a file that was swapped or changed meanwhile.
                     with open_payload(root, relative) as (stream, info):
+                        require(info.st_nlink <= 1, 'ARCHIVE_LINK', 'Hard links cannot be archived.',
+                                asset=relative, stage=STAGE)
                         total += info.st_size
                         require(total <= max_bytes, 'ARCHIVE_LIMIT', 'Files exceed the byte limit.',
                                 asset=name, stage=STAGE, expected=max_bytes)
@@ -281,6 +285,12 @@ def _zip_members(stream, max_files, _):
             # zipfile rewrites separators and cuts names at NUL; judge the stored name.
             with archive.open(info) as source:
                 yield info.orig_filename, bool(mode & stat.S_IXUSR), size, source
+                if info.compress_type == zipfile.ZIP_DEFLATED:
+                    # ZipExtFile treats input exhaustion as EOF even for an unfinished stream.
+                    inflater = source._decompressor
+                    require(inflater.eof and not inflater.unused_data and source._compress_left == 0,
+                            'ARCHIVE_INVALID', 'DEFLATE stream does not match its compressed size.',
+                            asset=info.orig_filename, stage=STAGE)
 
 
 class _TarStream:
@@ -289,6 +299,8 @@ class _TarStream:
     def __init__(self, stream, limit):
         self.stream, self.limit = stream, limit
         self.last_block = b''
+        self.local_header_bytes = 0
+        self.global_header_bytes = 0
 
     def tell(self):
         return self.stream.tell()
@@ -306,13 +318,41 @@ class _TarStream:
         while position > self.tell() and self.read(min(CHUNK, position - self.tell())):
             pass
 
+    def charge_header(self, size, *, global_header):
+        # Global PAX records can remain in memory after their member is read.
+        if global_header:
+            self.global_header_bytes += size
+        else:
+            self.local_header_bytes += size
+        require(self.local_header_bytes + self.global_header_bytes <= CHUNK + tarfile.BLOCKSIZE,
+                'ARCHIVE_INVALID', 'Unsupported TAR extended header size.', stage=STAGE)
+
+
+class _TarInfo(tarfile.TarInfo):
+    """Apply the extended metadata policy before tarfile reads or expands it."""
+
+    def _proc_member(self, archive):
+        if self.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
+                         tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+            require(self.size >= 0, 'ARCHIVE_INVALID', 'Malformed TAR extended header size.', stage=STAGE)
+            archive.fileobj.charge_header(tarfile.BLOCKSIZE + self._block(self.size),
+                                          global_header=self.type == tarfile.XGLTYPE)
+        return super()._proc_member(archive)
+
+    # These are tarfile's extent parsers for old GNU and each PAX sparse format.
+    def _reject_sparse(self, *_):
+        raise RigError('ARCHIVE_TYPE', 'Sparse TAR members cannot be extracted.', asset=self.name, stage=STAGE)
+
+    _proc_sparse = _proc_gnusparse_00 = _proc_gnusparse_01 = _proc_gnusparse_10 = _reject_sparse
+
 
 def _tar_members(stream, max_files, max_bytes):
     with gzip.GzipFile(fileobj=stream, mode='rb') as expanded:
         bounded = _TarStream(expanded, _container_limit(max_files, max_bytes))
-        with tarfile.TarFile(fileobj=bounded, mode='r', encoding='utf-8') as archive:
+        with tarfile.TarFile(fileobj=bounded, mode='r', encoding='utf-8', tarinfo=_TarInfo) as archive:
             while (info := archive.next()) is not None:
                 archive.members.clear()
+                bounded.local_header_bytes = 0
                 require(info.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not info.issparse() and info.size >= 0,
                         'ARCHIVE_TYPE', 'Only plain regular files can be extracted.', asset=info.name, stage=STAGE)
                 with archive.extractfile(info) as source:

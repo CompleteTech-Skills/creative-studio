@@ -173,12 +173,39 @@ class ReproducibleArchiveTests(unittest.TestCase):
             self.refuses('ARCHIVE_EPOCH', archives.pack, source, self.root / 'o.zip', source_date_epoch=value)
 
     def test_decomposed_names_are_stored_composed(self):
-        composed = self.tree('composed', {'caf\u00e9.txt': b'x'})
-        decomposed = self.tree('decomposed', {unicodedata.normalize('NFD', 'caf\u00e9.txt'): b'x'})
+        files = {'caf\u00e9/caf\u00e9.txt': b'x', 'caf\u00e9/other.txt': b'y'}
+        composed = self.tree('composed', files)
+        decomposed = self.tree('decomposed', {unicodedata.normalize('NFD', name): data for name, data in files.items()})
         for suffix in FORMATS:
             results = [archives.pack(source, self.root / (source.name + suffix)) for source in (composed, decomposed)]
             self.assertEqual(results[0]['sha256'], results[1]['sha256'])
-            self.assertEqual(results[1]['files'][0]['path'], 'caf\u00e9.txt')
+            self.assertEqual([entry['path'] for entry in results[1]['files']], sorted(files))
+
+    def test_distinct_source_parents_that_normalize_to_the_same_name_are_refused(self):
+        composed = 'caf\u00e9'
+        decomposed = unicodedata.normalize('NFD', composed)
+        source = self.tree('source', {f'nested/{composed}/one.txt': b'x', f'nested/{decomposed}/two.txt': b'y'})
+        if (source / 'nested' / composed).samefile(source / 'nested' / decomposed):
+            self.skipTest('Filesystem aliases canonically equivalent directory names')
+        for suffix in FORMATS:
+            with self.subTest(suffix=suffix):
+                self.refuses('ARCHIVE_COLLISION', archives.pack, source, self.root / ('out' + suffix))
+
+    def test_hard_linked_source_files_are_refused(self):
+        def link(target, name):
+            try:
+                os.link(target, name)
+            except OSError as exc:
+                self.skipTest(f'Filesystem cannot create hard links: {exc}')
+
+        internal = self.tree('internal', {'original.txt': b'x'})
+        link(internal / 'original.txt', internal / 'copy.txt')
+        external = self.tree('external', {'ok.txt': b'y'})
+        link(self.write(b'z', 'outside.txt'), external / 'linked.txt')
+        for source in (internal, external):
+            for suffix in FORMATS:
+                with self.subTest(source=source.name, suffix=suffix):
+                    self.refuses('ARCHIVE_LINK', archives.pack, source, self.root / (source.name + suffix))
 
     def test_links_are_refused(self):
         outside = self.tree('outside', {'secret.txt': b'secret'})
@@ -458,6 +485,27 @@ class ReproducibleArchiveTests(unittest.TestCase):
                     struct.pack_into('<L', payload, directory + 24, declared)
                     self.refuses_archive('ARCHIVE_INVALID', bytes(payload), destination=f'out-{method}-{declared}')
 
+    def test_zip_deflate_must_finish_within_its_declared_compressed_size(self):
+        for size in (0, 10, archives.CHUNK):
+            data = b'x' * size
+            original = zip_bytes([('a.txt', data)], compression=zipfile.ZIP_DEFLATED)
+            directory = original.index(b'PK\x01\x02')
+            start = 30 + len('a.txt')
+            encoder = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+            unfinished = encoder.compress(data) + encoder.flush(zlib.Z_SYNC_FLUSH)
+            finished = original[start:directory]
+            cases = [('unfinished', unfinished), ('trailing bytes', finished + b'extra')]
+            if not size:
+                cases.append(('missing stream', b''))
+            for label, compressed in cases:
+                with self.subTest(size=size, label=label):
+                    payload = bytearray(original[:start] + compressed + original[directory:])
+                    new_directory = start + len(compressed)
+                    struct.pack_into('<L', payload, 18, len(compressed))
+                    struct.pack_into('<L', payload, new_directory + 20, len(compressed))
+                    struct.pack_into('<L', payload, len(payload) - 6, new_directory)
+                    self.refuses_archive('ARCHIVE_INVALID', payload, destination=f'out-{size}-{label}')
+
     def test_tar_requires_a_full_zero_end_block_after_the_last_member(self):
         first = gzip.decompress(tar_bytes([('ok.txt', b'ok')]))[:1024]
         for size in (0, 4096):
@@ -487,6 +535,35 @@ class ReproducibleArchiveTests(unittest.TestCase):
                 with self.assertRaises(RigError):
                     archives.extract(self.write(gzip.compress(bytes(header) + bytes(1024))), self.root / 'out')
                 self.assertFalse((self.root / 'out').exists())
+
+    def test_sparse_tar_members_are_refused_before_parsing_extent_maps(self):
+        cases = (
+            ('_proc_sparse', {'type': tarfile.GNUTYPE_SPARSE}),
+            ('_proc_gnusparse_00', {'pax_headers': {'GNU.sparse.size': '1'}}),
+            ('_proc_gnusparse_01', {'pax_headers': {'GNU.sparse.map': '0,1'}}),
+            ('_proc_gnusparse_10', {'pax_headers': {'GNU.sparse.major': '1', 'GNU.sparse.minor': '0'}}),
+        )
+        for parser, attributes in cases:
+            with self.subTest(parser=parser):
+                payload = tar_bytes([('ok.txt', b'ok'), ('sparse.txt', b'1', attributes)])
+                with mock.patch.object(tarfile.TarInfo, parser, side_effect=AssertionError('parsed sparse extents')):
+                    self.refuses_archive('ARCHIVE_TYPE', payload)
+
+    def test_tar_extended_metadata_limit_covers_chains_and_persistent_global_headers(self):
+        fields = {'comment': 'x' * (archives.CHUNK // 2)}
+        info = tarfile.TarInfo('second.txt')
+        info.pax_headers = fields
+        local_header = info.tobuf()[:-tarfile.BLOCKSIZE]
+        global_header = tarfile.TarInfo.create_pax_global_header(fields)
+        first = gzip.decompress(tar_bytes([('first.txt', b'1')]))[:2 * tarfile.BLOCKSIZE]
+        second = gzip.decompress(tar_bytes([('second.txt', b'2' * (2 * archives.CHUNK))]))
+        valid = gzip.compress(local_header + first + local_header + second)
+        result = archives.extract(self.write(valid), self.root / 'valid')
+        self.assertEqual([entry['path'] for entry in result['files']], ['first.txt', 'second.txt'])
+        for label, tar in (('chained', first + local_header + local_header + second),
+                           ('persistent', global_header + first + global_header + second)):
+            with self.subTest(label=label):
+                self.refuses_archive('ARCHIVE_INVALID', gzip.compress(tar), destination=f'out-{label}')
 
     # Command line
 
