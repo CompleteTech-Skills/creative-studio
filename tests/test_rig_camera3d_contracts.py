@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
@@ -373,6 +374,192 @@ class CameraContractTests(unittest.TestCase):
         contracts.validate(legacy)
         for kind in ('project','scene','shot'):
             self.assertEqual(json.loads((ROOT/'profiles'/('production-'+kind+'.schema.json')).read_text()),schemas()[kind])
+
+
+def without_jsonschema():
+    """Make import jsonschema fail, as it does in Blender's bundled Python."""
+    return mock.patch.dict(sys.modules,{'jsonschema':None})
+
+
+def structural_variants():
+    """Fixtures plus the alternatives they leave out, so every declared branch is reached."""
+    values=[(kind,value) for kind,value in fixtures().items()]
+    def add(kind,edit):
+        value=fixtures()[kind];edit(value);values.append((kind,value))
+    scene=dict(id='scene',version='1.0.0',kind='scene3d-scene',path='scene.json',sha256='a'*64)
+    ortho=dict(type='orthographic',orthographic_height_m=2,shift_x=0,shift_y=0,near_clip_m=.1,far_clip_m=10)
+    add('optics',lambda d:d.update(projection=ortho))
+    add('camera',lambda d:d.update(parent=dict(scene=scene,node='car'),constraints=[pointer('constraint')],animation=pointer('animation')))
+    add('camera',lambda d:d['metadata']['provenance'].update(inputs=[scene]))
+    add('target',lambda d:d.update(attachment='Hand:R',space='bone'))
+    add('path',lambda d:d.update(target=pointer('target'),orientation='target'))
+    add('animation',lambda d:d.update(path=None,terminal_pose=None,timeline=dict(scene,kind='animation_clip_3d')))
+    add('rig',lambda d:d['nodes'].append(dict(deepcopy(d['nodes'][0]),id='child',parent='root',camera=None)))
+    add('preset',lambda d:d.update(overrides=dict(optics=pointer('optics'),transform=fixtures()['camera']['transform'])))
+    add('binding',lambda d:d.update(rig=pointer('rig'),animation=pointer('animation'),targets=[pointer('target')],constraints=[pointer('constraint')]))
+    add('shot',lambda d:d.update(shot=dict(render_mode='2d',legacy_shot=dict(scene,kind='hatch-production-shot'),
+        duration_frames=24,fps=dict(numerator=24,denominator=1),transition=pointer('transition'),start_frame=0)))
+    add('storyboard',lambda d:d.update(source=scene))
+    add('evaluated',lambda d:d.update(projection=ortho,dependencies=[scene]))
+    return values
+
+
+def edited_copies(value,replacements):
+    """Every single-position edit: replace, remove, add an unknown field, grow or shrink a list."""
+    def positions(item,path=()):
+        yield path,item
+        children=item.items() if isinstance(item,dict) else enumerate(item) if isinstance(item,list) else ()
+        for key,child in children:yield from positions(child,(*path,key))
+    def edited(path,action):
+        result=[deepcopy(value)];parent,key=result,0
+        for step in path:parent,key=parent[key],step
+        action(parent,key)
+        return result[0]
+    def assign(new):
+        def action(parent,key):parent[key]=deepcopy(new)
+        return action
+    def unknown(parent,key):parent[key]['unknown']=1
+    def remove(parent,key):del parent[key]
+    def grow(parent,key):parent[key].append(deepcopy(parent[key][-1]) if parent[key] else 0)
+    for path,item in positions(value):
+        for new in replacements:yield path,edited(path,assign(new))
+        if isinstance(item,dict):yield path,edited(path,unknown)
+        if isinstance(item,list):yield path,edited(path,grow)
+        if path:yield path,edited(path,remove)
+
+
+class CameraValidationWithoutJsonschemaTests(unittest.TestCase):
+    HOSTILE=(None,True,0,1,1.0,.5,10**400,'','a','a\n','../x',[],[0,0,0],{},'x'*5000)
+
+    def outcome(self,value,kind):
+        try:contracts.validate(value,kind)
+        except ValueError:return 'refused'
+        return 'accepted'
+
+    def both(self,value,kind):
+        installed=self.outcome(value,kind)
+        with without_jsonschema():return installed,self.outcome(value,kind)
+
+    def test_every_fixture_is_admitted_and_matches_the_installed_validator(self):
+        with without_jsonschema():
+            with self.assertRaises(ImportError):import jsonschema
+        for kind,value in structural_variants():
+            with self.subTest(kind=kind):self.assertEqual(self.both(value,kind),('accepted','accepted'))
+
+    def test_structural_decision_matches_jsonschema_for_every_single_edit(self):
+        # Compare below the shared semantic checks, which could hide a difference.
+        decisions={True:0,False:0}
+        for kind,value in structural_variants():
+            reference=contracts._validator(kind);root,names=contracts._builtin_schema(kind)
+            if kind!='camera' and 'metadata' in value:
+                value=dict(value,metadata={})  # one shared definition, swept with the camera
+            for path,edited in edited_copies(value,self.HOSTILE):
+                expected=reference.is_valid(edited)
+                observed=contracts._problem(edited,root,names,kind) is None
+                if expected!=observed:self.fail(f'{kind} {path}: jsonschema says {expected}, built-in {observed}')
+                decisions[expected]+=1
+        self.assertGreater(decisions[True],300);self.assertGreater(decisions[False],4000)
+
+    def test_declared_limits_match_jsonschema_on_and_around_each_boundary(self):
+        import jsonschema
+        found={}
+        def collect(schema):
+            if set(schema)&{'type','const','enum'}:found[json.dumps(schema,sort_keys=True)]=schema
+            children=[*schema.get('properties',{}).values(),*(schema[k] for k in ('items',) if k in schema)]
+            for child in sum((schema.get(k,[]) for k in ('allOf','anyOf','oneOf')),children):collect(child)
+        for schema in contracts.definitions().values():collect(schema)
+        leaves=[s for text,s in found.items() if s.get('type')!='object' and '$ref' not in text]
+        self.assertGreater(len(leaves),30)
+        for schema in leaves:
+            values=[None,True,False,0,1,-1,1.0,'',[]]
+            for word in ('minimum','maximum','exclusiveMinimum'):
+                if word in schema:
+                    limit=schema[word];step=max(abs(limit)*1e-9,1e-9)
+                    values+=[limit,float(limit),limit-1,limit+1,limit-step,limit+step]
+            values+=['x'*(schema[word]+more) for word in ('minLength','maxLength') if word in schema for more in (-1,0,1) if schema[word]+more>=0]
+            values+=[*schema.get('enum',()),schema.get('const')]
+            if schema.get('type')=='array' and schema['maxItems']<=4:
+                for item in (1,0,.5,True,2):values+=[[item]*size for size in range(6)]
+            reference=jsonschema.Draft202012Validator(schema)
+            for value in values:
+                self.assertEqual(contracts._problem(value,schema,{},'value') is None,reference.is_valid(value),
+                                 (schema,str(value)[:40]))
+
+    def test_hostile_documents_are_refused_either_way(self):
+        def nest(depth):
+            value=0
+            for _ in range(depth):value=[value]
+            return value
+        cases=[('optics',lambda d:d['projection'].update(focal_length_mm=float('nan'))),
+               ('optics',lambda d:d['projection'].update(focal_length_mm=float('inf'))),
+               ('optics',lambda d:d['projection'].update(focal_length_mm=True)),
+               ('optics',lambda d:d['projection'].update(focal_length_mm=0)),
+               ('optics',lambda d:d['projection'].update(near_clip_m=100)),
+               ('optics',lambda d:d['depth_of_field'].update(aperture_blades=33)),
+               ('render',lambda d:d.update(width=1.5)),
+               ('render',lambda d:d.update(schema_version=True)),
+               ('render',lambda d:d.update(max_pixels=10**5000)),
+               ('render',lambda d:d.update(max_pixels=86399)),
+               ('render',lambda d:d.pop('overscan')),
+               ('path',lambda d:d.update(fps=dict(numerator=2000,denominator=1))),
+               ('camera',lambda d:d.update(unknown=nest(40))),
+               ('camera',lambda d:d.update(unknown=nest(5000))),
+               ('camera',lambda d:d['transform'].update(translation=(0,0,0))),
+               ('camera',lambda d:d['transform'].update(rotation=[0,0,0,.5])),
+               ('camera',lambda d:d['optics'].update(path='e\u0301.json')),
+               ('camera',lambda d:d['optics'].update(kind='camera3d-render')),
+               ('rig',lambda d:d['nodes'][0].update(parent='missing')),
+               ('rig',lambda d:d.update(nodes=[])),
+               ('rig',lambda d:d.update(metadata={1:2}))]
+        for index,(kind,edit) in enumerate(cases):
+            value=fixtures()[kind];edit(value)
+            with self.subTest(index=index,kind=kind):self.assertEqual(self.both(value,kind),('refused','refused'))
+        for value in ([],None,True,'camera',{'kind':[]}):
+            self.assertEqual(self.both(value,'camera'),('refused','refused'))
+        huge=fixtures()['camera'];huge['metadata']['description']='x'*contracts.MAX_BYTES
+        with without_jsonschema(),self.assertRaisesRegex(ValueError,'8 MiB'):contracts.validate(huge)
+
+    def test_errors_never_repeat_input_names_or_values(self):
+        for edit in (lambda d:d.update(private_name='private_value'),
+                     lambda d:d['transform'].update(private_name=1),
+                     lambda d:d.update(id='Private_Value'),
+                     lambda d:d.update(parent=dict(private_name=1)),
+                     lambda d:d['optics'].update(path='/private_dir/x')):
+            value=fixtures()['camera'];edit(value)
+            with without_jsonschema(),self.assertRaisesRegex(ValueError,'camera3d schema: camera') as caught:
+                contracts.validate(value)
+            self.assertNotIn('private',str(caught.exception).lower())
+            self.assertIsNone(caught.exception.__cause__);self.assertIsNone(caught.exception.__context__)
+
+    def test_schema_features_the_builtin_check_lacks_stop_validation(self):
+        original=contracts.schemas()
+        def patched(edit):
+            changed=deepcopy(original);edit(changed['camera3d-optics.schema.json']['$defs'])
+            return mock.patch.object(contracts,'schemas',lambda:changed)
+        self.addCleanup(contracts._builtin_schema.cache_clear)
+        for keyword,edit in (('multipleOf',lambda d:d['dof']['properties']['f_stop'].update(multipleOf=2)),
+                             # The perspective fixture never reaches the orthographic branch.
+                             ('format',lambda d:d['projection']['oneOf'][1]['properties']['shift_x'].update(format='x')),
+                             ('type',lambda d:d['dof'].update(type=['object','null'])),
+                             ('additionalProperties',lambda d:d['dof'].update(additionalProperties={})),
+                             ('const',lambda d:d['optics']['properties']['kind'].update(const=['x'])),
+                             ('ref',lambda d:d['optics']['properties'].update(projection={'$ref':'other.json'})),
+                             ('object schemas',lambda d:d['optics']['properties'].update(projection=True))):
+            contracts._builtin_schema.cache_clear()
+            with self.subTest(keyword=keyword),patched(edit),without_jsonschema():
+                with self.assertRaisesRegex(ValueError,'built-in validation.*'+keyword):
+                    contracts.validate(fixtures()['optics'])
+
+    def test_blender_adapter_plans_a_camera(self):
+        from camera3d_blender import camera_world,optical_plan
+        values=fixtures()
+        with without_jsonschema():
+            plan=optical_plan(values['optics'],values['render'])
+            world=camera_world(values['camera'],rig=values['rig'])
+            values['optics']['projection']['focal_length_mm']=0
+            with self.assertRaises(ValueError):optical_plan(values['optics'],values['render'])
+        self.assertEqual((plan['type'],plan['lens'],plan['sensor_width']),('PERSP',50,36))
+        self.assertEqual(world.shape,(4,4))
 
 
 class CameraMathTests(unittest.TestCase):
