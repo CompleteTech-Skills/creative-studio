@@ -8,6 +8,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -119,14 +120,27 @@ class NamedBlenderPartTests(unittest.TestCase):
                 self.assertEqual(caught.exception.report['code'], 'MODEL3D_EXPORT_PATH')
         self.assertEqual(blocker.read_bytes(), b'kept')
 
+    def test_nul_in_destination_is_rejected_before_staging(self):
+        for destination in (self.dest.with_name('result\0suffix'),
+                            self.dest.parent / 'parent\0suffix' / self.dest.name):
+            with self.subTest(destination=destination), \
+                    mock.patch('model3d_blender.tempfile.TemporaryDirectory',
+                               side_effect=AssertionError('NUL path reached staging')) as stage:
+                with self.assertRaises(RigError) as caught:
+                    roundtrip_named_part(self.geometry, destination, **self.args)
+                self.assertEqual(caught.exception.report['code'], 'MODEL3D_EXPORT_PATH')
+                stage.assert_not_called()
+            self.assertEqual(list(self.dest.parent.iterdir()), [])
+
     def test_publication_failures_are_structured_and_leave_no_stage(self):
         import model3d_blender
-        from unittest import mock
 
         def fake_run(job, *, executable=None, timeout=None):
-            for key in ('output', 'export'):
-                if key in job:
-                    Path(job[key]).write_bytes(key.encode())
+            if 'output' in job:
+                Path(job['output']).write_bytes(b'blend placeholder')
+            if 'export' in job:
+                export = Path(job['export'])
+                shutil.copyfile(export.with_name('source.glb'), export)
             return {'blender_version': '4.5.3'}
 
         def racing_writer(stage, destination):
@@ -165,6 +179,34 @@ class NamedBlenderPartTests(unittest.TestCase):
                                          **{**self.args, 'offset_m': [offset, 0, 0]})
                 self.assertFalse(self.dest.exists())
 
+    def test_float32_scene_extent_is_checked_for_source_and_edit(self):
+        above = np.float32(1e-7)
+        below = np.nextafter(above, np.float32(0))
+        points = np.array([[0, 0, 0], [0, 1e-8, 0], [0, 0, 1e-8]])
+        faces = np.array([[0, 1, 2]])
+        for span, stage in ((below, 'source'), (above, 'edited')):
+            with self.subTest(stage=stage), mock.patch('model3d_blender._run',
+                                                       side_effect=AssertionError('Blender started')) as run:
+                self.geometry.meshes = [Mesh('body', points, faces),
+                                        Mesh('fin', points + [span, 0, 0], faces)]
+                with self.assertRaisesRegex(RigError, f'{stage} scene.*1e-0?7 meters') as caught:
+                    roundtrip_named_part(self.geometry, self.dest,
+                                         **{**self.args, 'offset_m': [-float(span), 0, 0]})
+                self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_PROFILE')
+                run.assert_not_called()
+                self.assertFalse(self.dest.exists())
+        with self.assertRaisesRegex(RigError, 'Install Blender'):
+            roundtrip_named_part(self.geometry, self.dest, executable=self.dest.parent / 'absent',
+                                 **{**self.args, 'offset_m': [float(above), 0, 0]})
+
+    def assert_fixture_exports(self, fixture):
+        for filename in ('source.glb', 'reopened-source.glb', 'edited.glb'):
+            with self.subTest(filename=filename, fixture=fixture):
+                path = self.dest / filename
+                asset = read_gltf(path).json['asset']
+                self.assertIs(asset.get('extras', {}).get('hatchSource', {}).get('fixture'), fixture)
+                self.assertIs(load_character_model(path).report['fixture'], fixture)
+
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
     def test_native_shared_material_and_mesh_coordinates_survive_both_reopens(self):
         original = fixture_geometry()
@@ -176,6 +218,7 @@ class NamedBlenderPartTests(unittest.TestCase):
         self.assertEqual(len(set(report['files'].values())), 5)
         for filename, digest in report['files'].items():
             self.assertEqual(sha256(self.dest/filename), digest)
+        self.assert_fixture_exports(True)
         for mesh in self.geometry.meshes:
             np.testing.assert_array_equal(mesh.positions, original.by_id()[mesh.id].positions)
         self.assertEqual(self.geometry.materials, original.materials)
@@ -198,9 +241,20 @@ class NamedBlenderPartTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
     def test_native_unshared_material_keeps_its_name(self):
         self.geometry.meshes = self.geometry.meshes[1:]
-        result = roundtrip_named_part(self.geometry, self.dest, **self.args)
+        result = roundtrip_named_part(self.geometry, self.dest, **{**self.args, 'fixture': False})
         self.assertFalse(result['edit']['copy_material'])
         self.assertEqual(result['edit']['material_name'], 'Clay')
+        self.assert_fixture_exports(False)
+
+        def mark_rig_fixture(document, binary):
+            document['asset'].setdefault('extras', {}).setdefault('hatchRig', {})['fixture'] = True
+
+        changed = self.dest.parent / 'changed.glb'
+        mutate_glb(self.dest / 'edited.glb', changed, mark_rig_fixture)
+        self.assertIs(load_character_model(changed).report['fixture'], True)
+        with self.assertRaisesRegex(RigError, 'fixture provenance'):
+            _verify(changed, self.geometry, 'fin', np.array(self.args['offset_m']),
+                    self.args['base_color'], 'Clay', False)
 
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
     def test_native_output_material_and_fixture_negative_controls(self):
@@ -236,9 +290,48 @@ class NamedBlenderPartTests(unittest.TestCase):
                         with self.assertRaisesRegex(RigError, 'material'):
                             _verify(changed, self.geometry, edited_part, delta,
                                     self.args['base_color'], 'edited.fin', True)
+
+                with self.subTest(export=filename, part=part, mutation='COLOR_0'):
+                    def add_black_vertex_colors(document, binary):
+                        _, primitive = material_for_part(document, part)
+                        count = document['accessors'][primitive['attributes']['POSITION']]['count']
+                        binary.extend(b'\0' * (-len(binary) % 4))
+                        size = count * 12
+                        view = len(document['bufferViews'])
+                        document['bufferViews'].append(dict(buffer=0, byteOffset=len(binary),
+                                                            byteLength=size, target=34962))
+                        binary.extend(bytes(size))
+                        primitive['attributes']['COLOR_0'] = len(document['accessors'])
+                        document['accessors'].append(dict(bufferView=view, componentType=5126,
+                                                          count=count, type='VEC3'))
+
+                    mutate_glb(source, changed, add_black_vertex_colors)
+                    imported = load_character_model(changed)
+                    colors = imported.geometry.by_id()[part].attributes['COLOR_0']
+                    np.testing.assert_array_equal(colors, np.tile([0., 0., 0., 1.], (len(colors), 1)))
+                    with self.assertRaisesRegex(RigError, 'vertex colors'):
+                        _verify(changed, self.geometry, edited_part, delta,
+                                self.args['base_color'], 'edited.fin', True)
+
+            for marker in (None, 1, False):
+                with self.subTest(export=filename, asset_fixture=marker):
+                    def change_asset_fixture(document, binary):
+                        provenance = document['asset'].setdefault('extras', {}).setdefault('hatchSource', {})
+                        if marker is not None:
+                            provenance['fixture'] = marker
+                        else:
+                            provenance.pop('fixture', None)
+
+                    mutate_glb(source, changed, change_asset_fixture)
+                    self.assertIs(load_character_model(changed).report['fixture'], marker == 1)
+                    with self.assertRaisesRegex(RigError, 'fixture provenance'):
+                        _verify(changed, self.geometry, edited_part, delta,
+                                self.args['base_color'], 'edited.fin', True)
+
             for number, fixture in ((0, False), (1, True)):
                 with self.subTest(export=filename, fixture=number):
                     def mutate(document, binary):
+                        document['asset']['extras']['hatchSource']['fixture'] = fixture
                         for node in document['nodes']:
                             node['extras']['hatchFixture'] = number
                     mutate_glb(source, changed, mutate)

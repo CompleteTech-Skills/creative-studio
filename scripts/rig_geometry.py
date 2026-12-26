@@ -5,6 +5,8 @@ import numpy as np
 from rig_errors import require
 from rig_models import Geometry, Mesh, validate_geometry
 
+MIN_SCENE_EXTENT_M = 1e-7
+
 
 def vertex_normals(positions: np.ndarray, triangles: np.ndarray) -> np.ndarray:
     face = np.cross(positions[triangles[:, 1]] - positions[triangles[:, 0]],
@@ -47,7 +49,7 @@ def analyze_geometry(geometry: Geometry, limits=None) -> dict:
     bounds = np.array([[m.positions.min(axis=0), m.positions.max(axis=0)] for m in geometry.meshes])
     lower, upper = bounds[:, 0].min(axis=0), bounds[:, 1].max(axis=0)
     extent = upper-lower
-    require(np.max(extent) > 1e-7, 'RIG_ZERO_GEOMETRY', 'Geometry has no measurable extent.')
+    require(np.max(extent) > MIN_SCENE_EXTENT_M, 'RIG_ZERO_GEOMETRY', 'Geometry has no measurable extent.')
     reports, total_area, center = [], 0., np.zeros(3)
     for mesh in geometry.meshes:
         v, t = mesh.positions, mesh.triangles

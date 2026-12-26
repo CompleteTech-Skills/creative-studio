@@ -10,7 +10,8 @@ import numpy as np
 from atomic_publish import _rename_no_replace
 from rig_blender import _run
 from rig_errors import RigError, atomic_json, require, sha256
-from rig_gltf import export_geometry, read_gltf
+from rig_geometry import MIN_SCENE_EXTENT_M
+from rig_gltf import GltfBuilder, export_geometry, read_gltf
 from rig_import import load_character_model
 from rig_models import Geometry, validate_geometry
 
@@ -44,6 +45,13 @@ def _preserves_winding(before, after, triangles):
                for a, b in zip(_oriented_areas(before, triangles), _oriented_areas(after, triangles)))
 
 
+def _require_scene_extent(positions, stage):
+    # Measure the float32 interchange coordinates in float64, like the reader.
+    points = np.concatenate(tuple(positions), dtype=np.float64)
+    require(np.ptp(points, axis=0).max() > MIN_SCENE_EXTENT_M, 'MODEL3D_BLENDER_PROFILE',
+            f'The {stage} scene must span more than {MIN_SCENE_EXTENT_M:g} meters on at least one axis.')
+
+
 def _profile(geometry, part, delta, color):
     require(isinstance(geometry, Geometry) and 1 <= len(geometry.meshes) <= 64
             and 1 <= len(geometry.materials) <= len(geometry.meshes)
@@ -56,6 +64,7 @@ def _profile(geometry, part, delta, color):
     require(not (geometry.textures or geometry.images or geometry.samplers or geometry.extensions_used)
             and {m.material for m in geometry.meshes} == set(range(len(geometry.materials))),
             'MODEL3D_BLENDER_PROFILE', 'Only used, untextured material slots are supported.')
+    source_positions = {}
     for mesh in geometry.meshes:
         require(not (mesh.attributes or mesh.morphs or mesh.morph_defaults)
                 and isinstance(mesh.region, str) and len(mesh.region) <= 128
@@ -67,6 +76,8 @@ def _profile(geometry, part, delta, color):
                 'This geometry-only profile requires distinct vertex positions within each part.')
         require(_preserves_winding(mesh.positions, points, mesh.triangles), 'MODEL3D_BLENDER_PROFILE',
                 'Float32 conversion must preserve face winding and nonzero area.', asset=mesh.id)
+        source_positions[mesh.id] = points
+    _require_scene_extent(source_positions.values(), 'source')
     for mat in geometry.materials:
         pbr = mat.get('pbrMetallicRoughness', {})
         require(not set(mat) - {'name', 'pbrMetallicRoughness'}
@@ -76,7 +87,7 @@ def _profile(geometry, part, delta, color):
     require(isinstance(part, str) and part in geometry.by_id(), 'MODEL3D_BLENDER_PART', 'Unknown target mesh ID.')
     target = geometry.by_id()[part]
     old = geometry.materials[target.material]
-    positions = np.asarray(target.positions, dtype=np.float32)
+    positions = source_positions[part]
     moved = positions + delta
     require(np.any(positions != moved) and len(np.unique(moved, axis=0)) == len(positions)
             and color[3] == 1 and not np.allclose(color, old.get('pbrMetallicRoughness', {}).get('baseColorFactor', [1]*4),
@@ -84,6 +95,8 @@ def _profile(geometry, part, delta, color):
             'MODEL3D_BLENDER_EDIT', 'Edit must move the mesh, preserve distinct positions and change its opaque color.')
     require(_preserves_winding(positions, moved, target.triangles), 'MODEL3D_BLENDER_EDIT',
             'The float32 edit must preserve face winding and nonzero area.', asset=part)
+    _require_scene_extent((moved if mesh_id == part else points for mesh_id, points in source_positions.items()),
+                          'edited')
     shared = sum(m.material == target.material for m in geometry.meshes) > 1
     material_name = old['name']
     if shared:
@@ -102,15 +115,35 @@ def _faces(positions, indices):
     return sorted(faces)
 
 
+def _record_fixture(path, fixture):
+    # Blender writes the object extras. Asset-level provenance is the host's
+    # import contract, so add it to the native export before hashing the file.
+    document = read_gltf(path)
+    require(len(document.buffers) == 1 and 'uri' not in document.json['buffers'][0],
+            'MODEL3D_BLENDER_VERIFY', 'Expected a Blender GLB with one embedded buffer.')
+    builder = GltfBuilder()
+    builder.json = document.json
+    builder.binary.extend(document.buffers[0])
+    builder.json['asset'].setdefault('extras', {}).setdefault('hatchSource', {})['fixture'] = fixture
+    builder.write(path)
+
+
 def _verify(path, geometry, part, delta, color, material_name, fixture):
     document = read_gltf(path).json
+    extras = document['asset'].get('extras', {})
+    provenance = extras.get('hatchSource') if isinstance(extras, dict) else None
+    require(isinstance(provenance, dict) and provenance.get('fixture') is fixture,
+            'MODEL3D_BLENDER_VERIFY', 'Exported asset fixture provenance changed.')
     nodes = document['nodes']
     by_id = geometry.by_id()
     require(len(nodes) == len(by_id) and {n.get('name') for n in nodes} == set(by_id)
             and all('mesh' in n and type(n.get('extras', {}).get('hatchFixture')) is bool
                     and n['extras']['hatchFixture'] == fixture for n in nodes),
             'MODEL3D_BLENDER_VERIFY', 'Exported node identity or fixture provenance changed.')
-    decoded = load_character_model(path).geometry
+    imported = load_character_model(path)
+    require(imported.report['fixture'] is fixture, 'MODEL3D_BLENDER_VERIFY',
+            'The independent reader found different fixture provenance.')
+    decoded = imported.geometry
     require(set(decoded.by_id()) == set(by_id), 'MODEL3D_BLENDER_VERIFY', 'Reopened mesh IDs changed.')
     for actual in decoded.meshes:
         source = by_id[actual.id]
@@ -124,13 +157,15 @@ def _verify(path, geometry, part, delta, color, material_name, fixture):
         old = geometry.materials[source.material]
         expected = old.get('pbrMetallicRoughness', {})
         # Follow the raw primitive binding: factor/name equality alone does not
-        # establish appearance when textures, sidedness or shader extensions
-        # are present. The importer supplies geometry, not this profile check.
+        # establish appearance when vertex colors, textures, sidedness or
+        # shader extensions are present.
         primitives = document['meshes'][nodes[actual.source_node]['mesh']]['primitives']
         materials = document.get('materials', [])
         index = primitives[0].get('material') if len(primitives) == 1 else None
         require(type(index) is int and 0 <= index < len(materials),
                 'MODEL3D_BLENDER_VERIFY', 'Exported part material binding changed.', asset=source.id)
+        require('COLOR_0' not in primitives[0]['attributes'], 'MODEL3D_BLENDER_VERIFY',
+                'Exported part uses vertex colors outside the supported material profile.', asset=source.id)
         actual_mat = materials[index]
         pbr = actual_mat.get('pbrMetallicRoughness', {})
         require(not set(actual_mat) - {'name', 'pbrMetallicRoughness', 'alphaMode', 'alphaCutoff',
@@ -160,7 +195,10 @@ def roundtrip_named_part(geometry, destination, *, part, offset_m, base_color, f
     delta = _vector(offset_m, 3, -10000, 10000)
     color = _vector(base_color, 4, 0, 1)
     shared, material_name = _profile(geometry, part, delta, color)
-    destination = Path(destination).absolute()
+    destination = Path(destination)
+    require('\0' not in str(destination), 'MODEL3D_EXPORT_PATH',
+            'Named-part export destination cannot contain a NUL byte.')
+    destination = destination.absolute()
     try:
         destination = destination.parent.resolve(strict=True) / destination.name
         require(not destination.exists() and not destination.is_symlink(), 'MODEL3D_EXPORT_EXISTS',
@@ -191,6 +229,8 @@ def roundtrip_named_part(geometry, destination, *, part, offset_m, base_color, f
             for key in ('output', 'export'):
                 if key in job:
                     artifact = Path(job[key])
+                    if key == 'export':
+                        _record_fixture(artifact, fixture)
                     hashes[artifact.name] = sha256(artifact)
         require(len(set(versions)) == 1, 'MODEL3D_BLENDER_VERIFY', 'Blender version changed during the roundtrip.')
         _verify(before, geometry, None, delta, color, material_name, fixture)

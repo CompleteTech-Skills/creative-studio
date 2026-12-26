@@ -12,7 +12,8 @@ Use a new destination inside a trusted, existing directory on a filesystem
 supporting exclusive rename. Under WSL, use the Linux filesystem for the
 destination. Blender receives only the generated source GLB and the two
 projects it writes under the private working directory.
-A missing, non-directory or unwritable parent stops with `MODEL3D_EXPORT_PATH`.
+A missing, non-directory or unwritable parent, or a NUL byte anywhere in the
+destination path, stops with `MODEL3D_EXPORT_PATH`.
 A destination that appears before publication stops with
 `MODEL3D_EXPORT_EXISTS`, and a filesystem that cannot publish without
 replacement stops with `MODEL3D_EXPORT_PUBLISH`. Nothing is published in any
@@ -30,9 +31,10 @@ receipt = roundtrip_named_part(
 )
 ```
 
-Set `fixture` from the geometry's actual provenance. The source GLB carries
-that classification in its asset extras. Each Blender object and both
-reopened exports carry it as the `hatchFixture` custom property.
+Set `fixture` from the geometry's actual provenance. All three GLBs carry the
+boolean in `asset.extras.hatchSource.fixture` for the rig reader and AssetLibrary
+intake. The Blender objects and reopened GLB nodes also carry it as the
+`hatchFixture` custom property.
 
 | Artifact | How it is produced and checked |
 | --- | --- |
@@ -41,7 +43,7 @@ reopened exports carry it as the `hatchFixture` custom property.
 | `reopened-source.glb` | A fresh Blender process opens the first project and exports the pre-edit state. |
 | `edited.blend` | The same process changes the named mesh vertices and shader base color, then saves to a new project. |
 | `edited.glb` | A third Blender process opens the edited project and exports its scene. |
-| `receipt.json` | The host independently decodes both reopened GLBs and verifies all parts, coordinates, oriented faces, exact boolean fixture markers and the supported material profile bound to each raw GLB primitive, including names, RGBAs, roughness and metallic factors. It records input and output SHA-256 values and the effective edit. |
+| `receipt.json` | The host independently decodes both reopened GLBs and verifies all parts, coordinates, oriented faces, asset and node fixture markers, the reader's fixture classification, and the supported material profile bound to each raw GLB primitive. It records SHA-256 values for the five final artifacts and the effective edit. |
 
 The geometry profile supports at most 64 named triangle parts, 16,384 vertices
 and 32,768 triangles in total. It accepts static positions within 10,000 meters,
@@ -51,14 +53,15 @@ All material slots must be used. They support opaque, untextured base color,
 metallic and roughness factors. The shared-material copy uses the available
 name `edited.<part ID>`. Source-authored normals, UVs, textures, morphs, skins,
 animation, scene hierarchies, optimization and review have other owners.
-The geometry check uses the float32 interchange positions. Admission rejects
-faces that collapse or reverse during conversion or the translated edit.
+The geometry check uses the float32 interchange positions. Both the source and
+edited scene must span more than 1e-7 meters on at least one axis. Admission
+rejects faces that collapse or reverse during conversion or the translated edit.
 Verification permits exporter vertex renumbering and normal splits while
 checking every oriented triangle and its owning part. The color and scalar
 material tolerance is 1e-6.
-The raw output material check rejects textures, double-sided rendering,
-non-opaque alpha modes, emission and shader extensions, even when the name
-and numeric factors still match. Explicit default opaque/single-sided/zero
+The raw output material check rejects vertex colors, textures, double-sided
+rendering, non-opaque alpha modes, emission and shader extensions, even when
+the name and numeric factors still match. Explicit default opaque/single-sided/zero
 emission values and inert extras are accepted. This verifies the bounded
 material profile; it does not establish full renderer or arbitrary material
 interoperability.
@@ -71,14 +74,13 @@ PYTHONPATH=tests:scripts HATCH_RIG_BLENDER_TEST=1 HATCH_BLENDER=/path/to/blender
   python -m unittest -v test_model3d_blender
 ```
 
-The native tests exercise both shared and private materials. The controls
-reject a missing target, invalid edit vectors, unsupported attributes, an
-unchanged edit and an existing destination. They also exercise missing-runtime
-cleanup and challenge the verifier with pre-edit geometry, reversed winding
-and an incorrect sibling material. Additional synthetic mutations of actual
-native outputs challenge both parts in both exports with five texture slots,
-sidedness, alpha mode, emission, unlit and unknown extensions, plus JSON 0/1
-fixture markers. The independent reader admits every mutated control before
-the named-part verifier rejects it. These checks cover the named-part authoring
-slice. Full #48 integration and #49's provider, multiformat export validation
+The native tests exercise both shared and private materials and both fixture
+classifications. The controls reject a missing target, invalid edit vectors,
+unsupported attributes, an
+unchanged edit, insufficient scene extent, an existing destination and NUL
+bytes in publication paths. They exercise missing-runtime cleanup and challenge
+the verifier with pre-edit geometry, reversed winding and an incorrect sibling
+material. Mutations of both native exports test vertex colors, textures,
+sidedness, alpha mode, emission, shader extensions and asset and node fixture
+markers. Full #48 integration and #49's provider, multiformat export validation
 and interactive review requirements remain open.
