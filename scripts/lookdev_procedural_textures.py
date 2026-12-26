@@ -504,6 +504,7 @@ def write_set(destination, maps, records):
         with tempfile.TemporaryDirectory(prefix='.textures-', dir=destination.parent) as temporary:
             stage = Path(temporary) / 'set'
             stage.mkdir()
+            shared_folder = None
             for name, kind in MAPS.items():
                 png, record = maps[name].png, records[name]
                 try:
@@ -515,7 +516,11 @@ def write_set(destination, maps, records):
                 _check(_recipe_digest(record.get('description', '')) == digest
                        and record['provenance']['source_hashes'] == [digest], 'RECORD',
                        'Record does not match the recipe used to make the maps.', name)
-                _check(image_format == 'PNG' and record['file']['path'].split('/')[-1] == name + '.png'
+                folder, _, filename = record['file']['path'].rpartition('/')
+                if shared_folder is None:
+                    shared_folder = folder
+                _check(folder == shared_folder, 'RECORD', 'All maps must share one record folder.', name)
+                _check(image_format == 'PNG' and filename == name + '.png'
                        and (record['role'], record['encoding'], record['channels']) == kind
                        and record['bit_depth'] == 8, 'RECORD', 'Record does not match the map.', name)
                 (stage / (name + '.png')).write_bytes(png)

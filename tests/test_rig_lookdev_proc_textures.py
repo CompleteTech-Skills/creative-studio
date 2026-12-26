@@ -560,6 +560,19 @@ class CommandTests(unittest.TestCase):
                     proc.write_set(self.root / label, maps, dict(records, ao=changed))
                 self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_write_rejects_mixed_record_folders_without_publishing(self):
+        spec, maps = small('wood_grain')
+        for folder, other, key in (('textures/oak', 'textures/ash', 'ao'),
+                                   ('', 'textures/oak', 'base_color'),
+                                   ('textures/oak', '', 'height')):
+            with self.subTest(folder=folder, other=other, key=key):
+                records = proc.texture_records(spec, maps, 'oak', folder=folder, created_at=TIME)
+                records[key] = proc.texture_records(spec, maps, 'oak', folder=other, created_at=TIME)[key]
+                with self.assertRaises(RigError) as caught:
+                    proc.write_set(self.root / key, maps, records)
+                self.assertEqual(caught.exception.report['code'], 'PROC_TEXTURE_RECORD')
+                self.assertEqual(list(self.root.iterdir()), [])
+
     def test_write_checks_records_against_the_pngs(self):
         spec, maps = small('grid_tile')
         records = proc.texture_records(spec, maps, 'tiles', folder='textures/tiles')
