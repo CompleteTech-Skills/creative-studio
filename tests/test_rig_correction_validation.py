@@ -103,3 +103,61 @@ class RigCorrectionValidationTests(unittest.TestCase):
         self.assertFalse(updated.weights)
         self.assertFalse(updated.clips)
         self.assertEqual(load_rig(updated.root).manifest, updated.manifest)
+
+    def test_rename_carries_only_anatomy_records_when_old_id_is_reused(self):
+        from rig_jobs import save_rig
+        evidence = dict(source='geometry-fit', reference='Synthetic fit', confidence=.5)
+        records = [dict(element='b1', code='RIG_ANATOMY_UNCERTAIN', message='First', evidence=evidence, resolution='pending'),
+                   dict(element='b2', code='RIG_ANATOMY_UNCERTAIN', message='Other bone', evidence=evidence, resolution='pending'),
+                   dict(element='b1', code='OTHER', message='Other code', evidence=evidence, resolution='corrected'),
+                   dict(element='b1', code='RIG_ANATOMY_UNCERTAIN', message='Second', evidence=evidence, resolution='pending')]
+        self.rig.manifest['uncertainties'] = deepcopy(records)
+        save_rig(self.rig, operation='test-uncertainty')
+        edits = [dict(operation='bone-update', target='b1', value={'id': 'elbow'}),
+                 dict(operation='bone-add', target='b1', value=dict(role='extra', parent='b0', head=[1, 0, 0], tail=[2, 0, 0], deform=False))]
+        updated, _ = apply_rig_corrections(self.rig, self.correction(edits))
+        expected = deepcopy(records)
+        for index in (0, 3):
+            expected[index].update(element='elbow', resolution='corrected')
+        self.assertEqual(load_rig(updated.root).manifest['uncertainties'], expected)
+        self.rig = load_rig(updated.root)
+        updated, _ = apply_rig_corrections(self.rig, self.correction(
+            [dict(operation='bone-update', target='elbow', value={'head': [.2, 1, 0]})]))
+        self.assertEqual(load_rig(updated.root).manifest['uncertainties'], expected)
+
+    def test_renamed_bone_does_not_block_review_gate(self):
+        from rig_animation import clip_from_poses
+        from rig_errors import atomic_json
+        from rig_jobs import save_rig
+        from rig_math import axis_angle
+        from rig_review import apply_review
+        from rig_skeleton import neutral_pose, rotate_bone
+        from rig_skinning import generate_skin_weights
+        from rig_validation import REVIEW_DIMENSIONS, validate_rig
+
+        evidence = dict(source='geometry-fit', reference='Synthetic fit', confidence=.5)
+        self.rig.manifest['uncertainties'] = [dict(element='b1', code='RIG_ANATOMY_UNCERTAIN',
+            message='Inspect', evidence=evidence, resolution='pending')]
+        save_rig(self.rig, operation='test-uncertainty')
+        self.rig, _ = apply_rig_corrections(self.rig, self.correction(
+            [dict(operation='bone-update', target='b1', value={'id':'elbow'})]))
+        self.rig = load_rig(self.rig.root)
+        self.rig, _ = apply_rig_corrections(self.rig, self.correction(
+            [dict(operation='bone-update', target='elbow', value={'head':[0, 1, 0]})]))
+        self.rig.weights = generate_skin_weights(self.rig.geometry, self.rig.skeleton)
+        neutral = neutral_pose(self.rig.skeleton)
+        bent = rotate_bone(self.rig.skeleton, neutral, 'elbow', axis_angle([0, 0, 1], .8))
+        self.rig.clips['bend'] = clip_from_poses(self.rig, 'bend', [0., .5, 1.],
+                                                 [neutral, bent, neutral], fps=12, loop=True)
+        save_rig(self.rig, operation='test-rebind')
+        rig = load_rig(self.rig.root)
+        report = validate_rig(rig, require_animation=True)
+        self.assertTrue(report['ok'], report)
+        self.assertFalse(any(u['resolution']=='pending' for u in rig.manifest['uncertainties']))
+        atomic_json(rig.root/'validation/test-evidence.json', {'fixture':True})
+        receipt = dict(schema_version=1, kind='hatch-3d-rig-review', rig_id=rig.manifest['id'],
+            rig_version=rig.manifest['version'], expected_sha256=rig_signature(rig.manifest),
+            author='test fixture', reviewer_kind='human', created_at=timestamp(), fixture=True,
+            evidence=[dict(path='validation/test-evidence.json', sha256=sha256(rig.root/'validation/test-evidence.json'))],
+            dimensions={k:dict(verdict='approved', note='Synthetic gate test only') for k in REVIEW_DIMENSIONS})
+        self.assertEqual(apply_review(rig, receipt)['status'], 'approved')

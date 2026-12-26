@@ -4,6 +4,11 @@
 > superseded by the 20 October recovery and verified delivery recorded in
 > [DELIVERY_STATUS.md](../DELIVERY_STATUS.md). The original results and limits
 > below remain unchanged; they are not a current-head validation run.
+>
+> Evidence availability, noted 24 December 2026: the superseded 298-test and 287-test logs
+> and the consolidated forward-task report were retained locally and are
+> not in this repository. Their paths are shown as text, not links. The hashes and
+> results recorded for them are unchanged.
 
 Evidence date: **19 October 2026 (UTC)**. The final local regression run completed with **299 tests: 298 passed, one skipped, no failures and no errors**. The supplied Milo/Luma pilot has current, explicitly scoped assistant review receipts. The implementation, its automated checks, production review, editor adapter, independent skill exercise and Git publication have separate evidence and limits.
 
@@ -28,8 +33,8 @@ Evidence date: **19 October 2026 (UTC)**. The final local regression run complet
 | --- | --- | --- |
 | [Fresh baseline](../tests/results/production-baseline-123.log) | 123 passed; no skips; 140.326 seconds | Current-environment baseline before the production extension; historical baseline notes do not replace this run. |
 | [Final complete regression](../tests/results/production-complete-regression.log) | 299 run; 298 passed; one skipped; zero failures/errors; 160.239 seconds | The complete current suite after binary transport attributes and the actual Git checkout portability regression. |
-| [Preserved 298-test checkpoint](../tests/results/production-complete-regression-superseded-298.log) | 298 run; 297 passed; one skipped; 149.929 seconds | The earlier complete run after the preparation-helper collision fix and its eleven tests, preserved byte-for-byte. |
-| [Preserved 287-test checkpoint](../tests/results/production-complete-regression-superseded-287.log) | 287 run; 286 passed; one skipped; 150.052 seconds | The earlier complete run after Milo's rear-reference annotation, also retained unchanged. |
+| Preserved 298-test checkpoint (`tests/results/production-complete-regression-superseded-298.log`) | 298 run; 297 passed; one skipped; 149.929 seconds | The earlier complete run after the preparation-helper collision fix and its eleven tests, preserved byte-for-byte. |
+| Preserved 287-test checkpoint (`tests/results/production-complete-regression-superseded-287.log`) | 287 run; 286 passed; one skipped; 150.052 seconds | The earlier complete run after Milo's rear-reference annotation, also retained unchanged. |
 | Real browser tests within the final run | 11 passed | One exported-player test, six extended playback tests and four production-preview tests. These are subsets of the 299 tests. |
 | Retained production-pilot tests within that final run | 13 passed | Actual retained non-fixture source reconstruction, acting/geometry, provenance, original speech, reuse and deterministic raster checks. These are also a subset of the final total. |
 | New production-art preparation tests within that final run | 11 passed | Existing destinations and sibling-input collisions, symlinks, exclusive creation, owned-file cleanup and successful local preparation for both characters without generation. |
@@ -78,7 +83,7 @@ Focused development logs and superseded runs remain useful history. They should 
 
 The installed `quick_validate.py` passed using the Hatch runtime Python. That environment lacked PyYAML, so this single invocation used the already installed primary-runtime **PyYAML 6.0.3** through an explicit `PYTHONPATH`. No package installation or skill change was needed. The [validator log](../tests/results/production-skill-validation.log) records the exact invocation, dependency resolution and unchanged validator/skill hashes. This basic metadata check alone does not validate every workflow or artistic result.
 
-A separate minimal-context forward task followed the installed skill to construct a new model-free two-character demonstration, inspect scoped evidence, export editor assets, archive it and restore it to a fresh directory. The [consolidated forward-task report](../tests/results/production-skill-forward.json) preserves the saved acceptance, performance, restoration and review results, with SHA-256 references to their original records. Consolidating those records did not create any new review decision.
+A separate minimal-context forward task followed the installed skill to construct a new model-free two-character demonstration, inspect scoped evidence, export editor assets, archive it and restore it to a fresh directory. The consolidated forward-task report (`tests/results/production-skill-forward.json`) preserves the saved acceptance, performance, restoration and review results, with SHA-256 references to their original records. Consolidating those records did not create any new review decision.
 
 | Forward-task result | Evidence |
 | --- | --- |
