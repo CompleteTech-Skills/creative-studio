@@ -270,6 +270,12 @@
           },
           "minItems": 1,
           "maxItems": 256
+        },
+        "side_convention": {
+          "enum": [
+            "character",
+            "viewer"
+          ]
         }
       },
       "required": [
@@ -957,6 +963,12 @@
           },
           "minItems": 2,
           "maxItems": 2
+        },
+        "side_convention": {
+          "enum": [
+            "character",
+            "viewer"
+          ]
         }
       },
       "required": [
@@ -3713,6 +3725,12 @@
                   },
                   "minItems": 1,
                   "maxItems": 256
+                },
+                "side_convention": {
+                  "enum": [
+                    "character",
+                    "viewer"
+                  ]
                 }
               },
               "required": [

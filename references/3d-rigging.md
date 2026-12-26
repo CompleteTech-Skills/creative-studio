@@ -28,7 +28,8 @@ The offline review renderer vendors Three.js 0.180.0, with its MIT license and f
 
 | Property | Native convention |
 | --- | --- |
-| Handedness and axes | Right-handed; +X right, +Y up, +Z forward |
+| Handedness and axes | Right-handed; +X right for the viewer, +Y up, +Z forward |
+| Left and right in names | The character's own sides: `.left` and `Left` are +X on a character that faces +Z; see [Whose left](#whose-left) |
 | Units | Meters; import scale is explicit and retained |
 | Rotation | Radians; unit quaternions ordered X, Y, Z, W |
 | Transform composition | Column vectors; local TRS; `world = parent_world × local` |
@@ -38,6 +39,32 @@ The offline review renderer vendors Three.js 0.180.0, with its MIT license and f
 | Pose values | Absolute local TRS overrides; omitted properties use rest values |
 | Pose `rig_version` | The skeleton version, so weight-only revisions do not invalidate poses |
 | Blender conversion | `(x, y, z)` becomes `(x, -z, y)`; a proper +90° X rotation |
+
+### Whose left
+
+`.left`, `Left` and `_L` name the character's own left, as in glTF 2.0, VRM 1.0, ARKit, Mixamo and Blender. A character faces +Z with +Y up, so its own left is **+X**. A viewer in front of it sees that side on the right of the picture, which is why the axis table calls +X right.
+
+For example, fit the `humanoid` template to a character that faces +Z. `eye.left` lands near x = +0.1 and `eye.right` near x = -0.1. On an imported face, ARKit's `eyeBlinkLeft` closes the eye at x = +0.1, the one that `eye.left` turns.
+
+The first template versions (1.0.0) named the viewer's left, -X. Files say which meaning they use:
+
+| File | Record | Without the record |
+| --- | --- | --- |
+| Template, skeleton in `rig.json` | `"side_convention": "character"` | The viewer's left, as in version 1.0.0 |
+| Exported GLB/glTF | `side_convention` beside the role in each sided joint's `hatchBone` | The viewer's left, for joints that carry a `hatchBone` role |
+| Pose, clip, retarget profile | The skeleton version they bind: 2.0.0 or later | Version 1.x |
+| Landmark file | Optional `side_convention` | Checked against the template |
+
+Existing rigs, clips, archives and exports keep their bytes, hashes and motion. Nothing is renamed when they are opened. The exact first templates stay in `rig-templates/v1/`; `auto --template rig-templates/v1/humanoid.json` fits one. Where the two meanings meet, the tools match sides or stop with `RIG_SIDES`, `RIG_CLIP_VERSION` or `RIG_POSE_VERSION`:
+
+- **Clips and poses** for a 1.x skeleton are refused on a new one. `retarget` moves a clip and keeps it on the same side of the body: `hand.left` of the older rig drives `hand.right` of the new one. Contacts, event targets and side-named shapes follow. A rig whose joints contradict its record needs a profile with an explicit joint mapping.
+- **Replacing the skeleton** of an older rig with a current template starts skeleton version 2.0.0 and keeps eyelid and expression bindings on their side.
+- **Landmarks and named mesh parts** that put `.left` on the wrong side of a current template are refused. For a landmark file made for version 1.0.0, add `"side_convention": "viewer"` and the names are swapped as it is read.
+- **Skin regions** that tie a part to the same limb on the other side are refused.
+- **A template that extends another** must mean the same left. To update your own template, move `.left` joints to +X and add the record, or extend a copy of `rig-templates/v1`.
+- **The first `.left` or `.right` role given to an imported rig** uses the character's own sides and records it.
+
+`validate` reports a `side-names` warning when a side-named shape moves the opposite side from the joint of that name. `facial-controls` lists the shapes under `side_names`, and `inspect` shows the record. Arguments such as `--chain arm.left`, `side` and `wing_side` select joints by the names in the rig at hand. The jaws of the `robotic` gripper are named along its reach (+X), so its template is unchanged.
 
 Immutable example fixtures and retained validation evidence preserve their authoritative Git bytes across checkouts, including with `core.autocrlf=true`. Source-bound test programs and the existing frozen playback/catalog compatibility files use LF on every platform, as existing script sources already do. This Git attribute policy prevents line-ending conversion from invalidating retained hashes; it does not rewrite original blobs or change historical test/review claims.
 
@@ -88,7 +115,7 @@ OBJ import handles groups, materials, per-corner attributes, negative indices an
 
 Blender input uses a trusted fixed worker with `--background --factory-startup --disable-autoexec`. Make linked libraries local and pack external images before portable import. The original `.blend` remains the source; decoded geometry is derived data. A manifest never supplies executable Python.
 
-Templates are versioned JSON under `rig-templates/`: humanoid, quadruped, winged-creature, robotic and custom. The winged fixture has six legs, a tail and two articulated wings. Templates compose through validated inheritance; duplicate IDs/roles and inheritance cycles fail. Inheritance is bounded to 32 levels and 256 document visits, and the combined result must satisfy the same array limits as a standalone template (including 256 bones). Dictionary inputs to `generate_skeleton` receive the same strict contract validation as template files; preserving an existing skeleton validates it before returning it. The custom template provides a root for explicitly authored anatomy, not a guessed complete animal.
+Templates are versioned JSON under `rig-templates/`, with the first versions kept in `rig-templates/v1/`: humanoid, quadruped, winged-creature, robotic and custom. The winged fixture has six legs, a tail and two articulated wings. Templates compose through validated inheritance; duplicate IDs/roles and inheritance cycles fail. Inheritance is bounded to 32 levels and 256 document visits, and the combined result must satisfy the same array limits as a standalone template (including 256 bones). Dictionary inputs to `generate_skeleton` receive the same strict contract validation as template files; preserving an existing skeleton validates it before returning it. The custom template provides a root for explicitly authored anatomy, not a guessed complete animal.
 
 Automatic fitting prioritizes an existing rig, approved source-bound 3D landmarks, labelled mesh region centerlines, then measured bounds. Geometry analysis reports connectivity, bounds, surface area, PCA axes, symmetry evidence and uncertainty. Bounds/PCA do not establish species or anatomical correctness. Uncertain placement remains `needs-correction` until resolved.
 
@@ -136,7 +163,7 @@ Structural validation checks every declared IK chain, even when no clip or conta
 
 ```bash
 python scripts/rig.py pose --run-dir output/character --clip wave --time 0.75 --destination output/wave-pose.json
-python scripts/rig.py solve-ik --run-dir output/character --chain arm.right --target 0.35 1.25 0.45 --destination output/reach.json
+python scripts/rig.py solve-ik --run-dir output/character --chain arm.right --target -0.35 1.25 0.45 --destination output/reach.json
 ```
 
 The programmatic facial layer mixes authored morph/bone expressions with explicit intensities and incompatibilities, resets to neutral, and aims existing eye joints with vergence and optional head follow. Finger controls articulate existing segmented finger bones. Tail and wing controls use bounded deterministic parameters; secondary tail motion uses an explicit seed. Missing anatomy raises an unavailable-capability error.
@@ -158,7 +185,7 @@ python scripts/rig.py retarget --source output/source-character --run-dir output
 python scripts/rig.py render --run-dir output/target-character --clip walk-retargeted --time 0.7 --destination output/retarget.png
 ```
 
-Retarget profiles bind source/target identities and skeleton versions. Semantic roles map bones; calibrated rest orientations and measured proportions adapt motion. Root scale and limb/local translation adaptations are explicit. Compatible contact chains are re-solved on the target; missing roles are omissions only when partial retargeting was explicitly selected. Cross-archetype retargeting is not automatically considered valid. Inspect deformation and semantic suitability after numerical checks.
+Retarget profiles bind source/target identities and skeleton versions. Semantic roles map bones, matched by side of the body when the rigs [name sides differently](#whose-left); calibrated rest orientations and measured proportions adapt motion. Root scale and limb/local translation adaptations are explicit. Compatible contact chains are re-solved on the target; missing roles are omissions only when partial retargeting was explicitly selected. Cross-archetype retargeting is not automatically considered valid. Inspect deformation and semantic suitability after numerical checks.
 
 ## Catalog and optional 2D bridge
 

@@ -39,7 +39,7 @@ def mutate(root,operation,parameters=None):
                     value = edit['value']
                     require(isinstance(value, dict) and 'template' in value, 'RIG_API_TEMPLATE',
                             'Template corrections require an exact installed template ID.')
-                    require(set(value) <= {'template', 'landmarks'}, 'RIG_TEMPLATE_EDIT',
+                    require(set(value) <= {'template', 'landmarks', 'side_convention'}, 'RIG_TEMPLATE_EDIT',
                             'Specify a template and optional landmarks.')
                     identifiers.append(value['template'])
         else:
@@ -56,19 +56,21 @@ def mutate(root,operation,parameters=None):
             from rig_contracts import validate_contract
             if rig.manifest['skeleton'] and not parameters.get('replace',False):
                 return dict(preserved_existing_rig=True,bones=len(rig.skeleton['bones']))
-            landmarks=parameters.get('landmarks')
+            landmarks=parameters.get('landmarks');landmark_sides=None
             if 'landmarks' in parameters:
-                require(isinstance(landmarks,dict) and set(landmarks)=={'source_sha256','landmarks'} and landmarks['source_sha256']==rig.manifest['source']['sha256']
+                require(isinstance(landmarks,dict) and {'source_sha256','landmarks'}<=set(landmarks)<={'source_sha256','landmarks','side_convention'} and landmarks['source_sha256']==rig.manifest['source']['sha256']
                         and isinstance(landmarks['landmarks'],dict),
                         'RIG_LANDMARK_SOURCE','Landmarks must be bound to the exact source model hash.')
-                landmarks=landmarks['landmarks']
+                landmark_sides=landmarks.get('side_convention');landmarks=landmarks['landmarks']
             template=parameters.get('template','humanoid')
             if resolve_template is not None:template=resolve_template(template)
-            fitted=generate_skeleton(rig.geometry,template,landmarks=landmarks,character_id=rig.manifest['id'])
+            fitted=generate_skeleton(rig.geometry,template,landmarks=landmarks,character_id=rig.manifest['id'],landmark_sides=landmark_sides)
             old=rig.manifest['skeleton']
             if old:fitted['skeleton']['version']=next_version(old['version'])
             for key in ('skeleton','controllers','attachments','uncertainties'):rig.manifest[key]=fitted[key]
             rig.manifest['archetype']=fitted['template_id'];rig.weights={};rig.clips={};rig.manifest['state_mapping']={}
+            from rig_sides import new_sides_version,swap_facial_sides
+            new_sides_version(rig.skeleton,old);swap_facial_sides(rig.manifest['facial'],old,rig.skeleton)
             rig.manifest['facial']['eyes']=[b['id'] for b in rig.skeleton['bones'] if b['role'].startswith('eye.')]
             if 'eyelids' in rig.manifest['facial']:
                 eyes=set(rig.manifest['facial']['eyes'])

@@ -9,6 +9,7 @@ from rig_errors import require
 from rig_geometry import mesh_edges, vertex_normals
 from rig_math import transform_points
 from rig_models import Geometry, Mesh, RigAsset, SkinWeights, validate_geometry
+from rig_sides import check_region_side
 from rig_skeleton import evaluate_fk, validate_skeleton
 
 
@@ -54,6 +55,7 @@ def generate_skin_weights(geometry: Geometry, skeleton: dict, *, method='auto',
         if allowed is None and mesh.region in joint_ids:allowed = [mesh.region]
         require(allowed is None or (bool(allowed) and set(allowed) <= set(joint_ids)),
                 'RIG_WEIGHT_REGION', 'A semantic skin region references missing deform bones.', asset=mesh.id)
+        if allowed is not None:check_region_side(mesh, allowed, skeleton, _distances)
         indices = [i for i, b in enumerate(all_bones) if allowed is None or b['id'] in allowed]
         bones = [all_bones[i] for i in indices]
         count = limits['influences']

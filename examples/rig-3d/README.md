@@ -11,6 +11,8 @@ These procedural characters exercise actual geometry, skinning, skeletal control
 | Taller humanoid | Proportion-aware walk retarget | [Pose sheet](humanoid-retarget/preview/pose-sheet.png), [GLB](humanoid-retarget/exports/character.glb), [retarget report](humanoid-retarget/validation/retarget.json), [archive](packages/humanoid-retarget.zip) |
 | Smaller quadruped | Proportion-aware walk retarget | [Pose sheet](quadruped-retarget/preview/pose-sheet.png), [GLB](quadruped-retarget/exports/character.glb), [retarget report](quadruped-retarget/validation/retarget.json), [archive](packages/quadruped-retarget.zip) |
 
+These rigs were made with the first templates, whose `.left` is the viewer's left (-X), and they keep that meaning. New rigs use the character's own left; see [Whose left](../../references/3d-rigging.md#whose-left).
+
 Each directory contains `source/`, `rig.json`, `identity.json`, `job.json`, `geometry/`, immutable `rig/` revisions and weights, `animations/`, `exports/`, `validation/` and `preview/`. Source GLBs and source-bound landmark/region annotations are retained exactly. The humanoid includes a real locked manual weight correction. All four principal fixtures include a self-contained `review-ui/`; serve one folder over localhost:
 
 ```bash
