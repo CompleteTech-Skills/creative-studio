@@ -1,0 +1,37 @@
+name: SkillEvaluator Tier 1 (advisory)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/skillevaluator.yml
+      - scripts/skillevaluator_ci.py
+permissions:
+  contents: read
+jobs:
+  skillevaluator:
+    name: SkillEvaluator Tier 1 (advisory)
+    runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: hatch-pet
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.12'
+      - name: Install pinned SkillEvaluator
+        run: python -m pip install 'skillevaluator==1.5.0'
+      - name: Run advisory scans
+        working-directory: hatch-pet
+        run: python scripts/skillevaluator_ci.py
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: skillevaluator-tier1-${{ github.sha }}
+          path: ${{ runner.temp }}/skillevaluator-reports/
+          if-no-files-found: error
+          retention-days: 30
