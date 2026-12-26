@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "kind": "active-ragdoll-config",
+  "id": "humanoid-shoulder-hit",
+  "version": "1.0.0",
+  "substeps": 32,
+  "gravity": [
+    0,
+    0,
+    0
+  ],
+  "bones": [
+    {
+      "bone": "spine",
+      "kp": 500,
+      "kd": 50,
+      "max_torque_nm": 300,
+      "alpha": 1,
+      "mass_kg": 14,
+      "radius_m": 0.13
+    },
+    {
+      "bone": "chest",
+      "kp": 500,
+      "kd": 50,
+      "max_torque_nm": 300,
+      "alpha": 1,
+      "mass_kg": 16,
+      "radius_m": 0.15
+    },
+    {
+      "bone": "neck",
+      "kp": 60,
+      "kd": 5,
+      "max_torque_nm": 60,
+      "alpha": 1,
+      "mass_kg": 1.5,
+      "radius_m": 0.06
+    },
+    {
+      "bone": "head",
+      "kp": 60,
+      "kd": 5,
+      "max_torque_nm": 60,
+      "alpha": 1,
+      "mass_kg": 4.5,
+      "radius_m": 0.1
+    },
+    {
+      "bone": "clavicle.left",
+      "kp": 400,
+      "kd": 30,
+      "max_torque_nm": 200,
+      "alpha": 1,
+      "mass_kg": 1.5,
+      "radius_m": 0.05
+    },
+    {
+      "bone": "upper-arm.left",
+      "kp": 40,
+      "kd": 4,
+      "max_torque_nm": 60,
+      "alpha": 1,
+      "mass_kg": 2.2,
+      "radius_m": 0.05
+    },
+    {
+      "bone": "forearm.left",
+      "kp": 15,
+      "kd": 1.2,
+      "max_torque_nm": 40,
+      "alpha": 1,
+      "mass_kg": 1.4,
+      "radius_m": 0.04
+    },
+    {
+      "bone": "hand.left",
+      "kp": 4,
+      "kd": 0.25,
+      "max_torque_nm": 10,
+      "alpha": 1,
+      "mass_kg": 0.5,
+      "radius_m": 0.04
+    },
+    {
+      "bone": "clavicle.right",
+      "kp": 400,
+      "kd": 30,
+      "max_torque_nm": 200,
+      "alpha": 1,
+      "mass_kg": 1.5,
+      "radius_m": 0.05
+    },
+    {
+      "bone": "upper-arm.right",
+      "kp": 40,
+      "kd": 4,
+      "max_torque_nm": 60,
+      "alpha": 1,
+      "mass_kg": 2.2,
+      "radius_m": 0.05
+    },
+    {
+      "bone": "forearm.right",
+      "kp": 15,
+      "kd": 1.2,
+      "max_torque_nm": 40,
+      "alpha": 1,
+      "mass_kg": 1.4,
+      "radius_m": 0.04
+    },
+    {
+      "bone": "hand.right",
+      "kp": 4,
+      "kd": 0.25,
+      "max_torque_nm": 10,
+      "alpha": 1,
+      "mass_kg": 0.5,
+      "radius_m": 0.04
+    }
+  ],
+  "impulses": [
+    {
+      "id": "shoulder",
+      "bone": "upper-arm.left",
+      "time_s": 0.4,
+      "impulse_n_s": [
+        0,
+        0,
+        -30
+      ],
+      "along": 0.1
+    }
+  ]
+}
