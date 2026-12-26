@@ -151,7 +151,8 @@ project's own `budgets` refuse the save. Such a caller passes
 - If any declared reference elsewhere in the project names one of the replaced versions, such as
   a render manifest that pins a shot, that scene and its shots all stay.
 - A payload referenced only by omitted manifests can also be left out. Retention
-  follows declared Scene3D references; paths mentioned in opaque receipts do not
+  follows declared Scene3D references, including those inside typed manifests
+  supplied as exact payload bytes. Paths mentioned in opaque receipts do not
   keep files. The returned `left_out` maps every omitted path to its `bytes` and
   `sha256`. Other scenes, shots, prefabs, assets, linked 2D files and supplied
   payloads are copied byte for byte. Older versions of the same scene that are registered in
@@ -161,9 +162,12 @@ project's own `budgets` refuse the save. Such a caller passes
   available in the earlier snapshot, so keep it if you need that version.
 
 Automatic scene and shot versions advance above all registered versions of each
-identity, including when editing an older scene, and skip occupied output paths.
-In compact mode, an explicit scene version and any supplied derived scene or shot
-version must exceed every registered version of the same kind and ID.
+identity, including when editing an older scene, and skip portable file and
+directory collisions. A version too long for the usual filename keeps its
+version number and uses a shorter filename. In compact mode, an explicit scene
+version and any new scene or shot supplied as a derived document or reached
+through a typed payload reference must exceed every source version of the same
+kind and ID.
 
 The source is read without changes for Scene3D-only projects. For linked 2D
 projects, the native archiver may create an ownership lock beside the linked

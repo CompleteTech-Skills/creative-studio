@@ -11,6 +11,7 @@ from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import errno
 import hashlib
+from itertools import count
 import os
 import re
 from pathlib import Path
@@ -23,9 +24,9 @@ from asset_library import read_source_bytes
 from atomic_publish import (_rename_no_replace, pinned_directory, pinned_directory_fd, private_stage,
                             private_stage_fd, private_stage_fd_supported, private_stage_supported,
                             windows_private_stage, windows_private_stage_supported)
-from rig_errors import RigError, timestamp, decode_json, directory_capability, open_payload, open_payload_at
-from scene3d_contracts import (all_refs, canonical_bytes, load_project, load_project_at,
-                               portable_path, validate_document)
+from rig_errors import RigError, timestamp, directory_capability, open_payload, open_payload_at
+from scene3d_contracts import (MANIFEST_KINDS, all_refs, canonical_bytes, decode_manifest,
+                               load_project, load_project_at, portable_path, validate_document)
 from scene3d_graph import require
 
 
@@ -44,10 +45,35 @@ def _version_key(version):
 
 
 def _next_version(references, identifier, files):
+    """Select an automatic version and an available portable manifest path."""
     version = version_patch(max((r['version'] for r in references if r['id'] == identifier), key=_version_key))
-    while f'versions/{identifier}/{version}.json' in files:
+    # Snapshot paths are already NFC, as required by the loader.
+    occupied = {path.casefold() for path in files}
+    directories = {}
+    for path in sorted(files):
+        parent = path.rpartition('/')[0]
+        while parent and parent.casefold() not in directories:
+            directories[parent.casefold()] = parent
+            parent = parent.rpartition('/')[0]
+    for index in count():
+        root = 'versions' if index == 0 else f'versions-{index}'
+        parent = f'{root}/{identifier}'
+        if root not in occupied and parent not in occupied:
+            parent = directories.get(parent, f'{directories.get(root, root)}/{identifier}')
+            break
+    occupied.update(directories)
+    # The usual filename is ASCII, so characters and bytes count the same.
+    while len(version) + len('.json') <= 255:
+        path = f'{parent}/{version}.json'
+        if path.casefold() not in occupied:
+            return version, path
         version = version_patch(version)
-    return version
+    stem = 'version-' + hashlib.sha256(version.encode('ascii')).hexdigest()
+    for index in count():
+        filename = stem if index == 0 else f'{stem}-{index}'
+        path = f'{parent}/{filename}.json'
+        if path.casefold() not in occupied:
+            return version, path
 
 
 @contextmanager
@@ -64,6 +90,31 @@ def _writing_snapshot():
 def _file_reference(document, payload, path):
     return dict(kind=document['kind'], id=document['id'], version=document['version'],
                 path=path, sha256=hashlib.sha256(payload).hexdigest())
+
+
+def _prepare_document(document):
+    if isinstance(document, bytes):
+        require(document, 'Manifest bytes cannot be empty.')
+        return decode_manifest(document), document
+    return document, canonical_bytes(document)
+
+
+def _load_payload_documents(roots, documents, files, check_version):
+    """Follow typed references into candidate bytes before building the lock."""
+    pending = list(roots)
+    while pending:
+        for reference in all_refs(pending.pop()):
+            path = reference['path']
+            if reference.get('kind') not in MANIFEST_KINDS or path in documents:
+                continue
+            require(path in files, 'Missing regular dependency: ' + path)
+            require(path.endswith('.json'), 'Scene3D manifests must use .json filenames.')
+            payload = files[path]
+            require(hashlib.sha256(payload).hexdigest() == reference['sha256'], 'Dependency hash mismatch: ' + path)
+            document = decode_manifest(payload, expected=reference)
+            check_version(document)
+            documents[path] = document
+            pending.append(document)
 
 
 def _reachable(project, documents):
@@ -352,12 +403,18 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
     active_scene = None
     additions = []
     replaced = set()
-    def add_document(document, path=None):
-        if isinstance(document, bytes):
-            require(0 < len(document) <= 16*1024*1024, 'Manifest bytes exceed the document bound.')
-            payload = document
-            document = validate_document(decode_json(payload))
-        else:
+
+    def check_supplied_version(document):
+        if keep_replaced or document['kind'] not in ('scene3d-scene', 'scene3d-shot'):
+            return
+        versions = [d['version'] for d in bundle['documents'].values()
+                    if d['kind'] == document['kind'] and d['id'] == document['id']]
+        if versions:
+            require(_version_key(document['version']) > max(map(_version_key, versions)),
+                    'Compact supplied version must exceed every registered version.', 'SCENE3D_IMMUTABLE')
+
+    def add_document(document, path=None, *, payload=None):
+        if payload is None:
             payload = canonical_bytes(document)
         path = path or 'versions/'+document['id']+'/'+document['version']+'.json'
         portable_path(path)
@@ -382,24 +439,16 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
         require(path not in files or files[path] == payload, 'Additional payload conflicts with original bytes.',
                 'SCENE3D_IMMUTABLE')
         files[path] = payload
-    combined_derived = graph.derived_documents() if graph is not None else {}
-    for path, document in (derived_documents or {}).items():
-        if path in combined_derived:
-            prior = combined_derived[path]
-            prior_payload = prior if isinstance(prior, bytes) else canonical_bytes(prior)
-            payload = document if isinstance(document, bytes) else canonical_bytes(document)
-            require(prior_payload == payload, 'Conflicting derived document.')
-        combined_derived[path] = document
-    for path, document in combined_derived.items():
-        if not keep_replaced:
-            candidate = validate_document(decode_json(document)) if isinstance(document, bytes) else document
-            if candidate['kind'] in ('scene3d-scene', 'scene3d-shot'):
-                versions = [d['version'] for d in bundle['documents'].values()
-                            if d['kind'] == candidate['kind'] and d['id'] == candidate['id']]
-                if versions:
-                    require(_version_key(candidate['version']) > max(map(_version_key, versions)),
-                            'Compact derived version must exceed every registered version.', 'SCENE3D_IMMUTABLE')
-        add_document(document, path)
+    graph_derived = graph.derived_documents() if graph is not None else {}
+    combined_derived = {path: _prepare_document(document) for path, document in graph_derived.items()}
+    for path, supplied in (derived_documents or {}).items():
+        document, payload = _prepare_document(supplied)
+        require(path not in combined_derived or combined_derived[path][1] == payload, 'Conflicting derived document.')
+        combined_derived[path] = document, payload
+    for path, (document, payload) in combined_derived.items():
+        check_supplied_version(document)
+        add_document(document, path, payload=payload)
+    _load_payload_documents((documents[r['path']] for r in additions), documents, files, check_supplied_version)
     if graph is not None:
         require(scene_path in bundle['documents'] and bundle['documents'][scene_path]['kind'] == 'scene3d-scene',
                 'Select the exact original scene for this edit.')
@@ -407,14 +456,17 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
         replacement = graph.document()
         require(replacement['id'] == original['id'] and replacement['version'] == original['version'],
                 'Edited working document must retain its original identity/version until snapshot promotion.')
+        _load_payload_documents([replacement], documents, files, check_supplied_version)
         scene_versions = [d for d in documents.values()
                           if d['kind'] == 'scene3d-scene' and d['id'] == original['id']]
         if scene_version is not None and not keep_replaced:
             highest = max((d['version'] for d in scene_versions), key=_version_key)
             require(_version_key(scene_version) > _version_key(highest),
                     'Compact scene version must exceed every registered version of the scene.', 'SCENE3D_IMMUTABLE')
-        replacement['version'] = (scene_version if scene_version is not None else
-                                  _next_version(scene_versions, original['id'], files))
+        if scene_version is None:
+            replacement['version'], replacement_path = _next_version(scene_versions, original['id'], files)
+        else:
+            replacement['version'], replacement_path = scene_version, None
         require(replacement['version'] != original['version'], 'Edited scene needs a new immutable version.',
                 'SCENE3D_IMMUTABLE')
         replacement['provenance']['origin'] = 'derived'
@@ -438,7 +490,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
         else:
             replacement['provenance']['tool'] += ' from sha256:'+original_sha256
         replaced.add(scene_path)
-        active_scene = add_document(replacement)
+        active_scene = add_document(replacement, replacement_path)
         project['scenes'].append(active_scene)
         # Existing shots remain valid against the retained old scene; new exact
         # shot versions bind the edited scene without overwriting their originals.
@@ -447,10 +499,10 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
             if old_shot['scene']['path'] != scene_path:
                 continue
             shot = deepcopy(old_shot)
-            shot['version'] = _next_version(
+            shot['version'], shot_path = _next_version(
                 (d for d in documents.values() if d['kind'] == 'scene3d-shot'), shot['id'], files)
             shot['scene'] = deepcopy(active_scene)
-            project['shots'].append(add_document(shot))
+            project['shots'].append(add_document(shot, shot_path))
             replaced.add(reference['path'])
     original_project = files['project.json']
     original_project_sha256 = hashlib.sha256(original_project).hexdigest()

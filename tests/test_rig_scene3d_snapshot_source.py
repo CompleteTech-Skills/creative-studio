@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from rig_errors import RigError
 from scene3d_example import build_example
-from scene3d_contracts import canonical_bytes, load_project
+from scene3d_contracts import MAX_DOCUMENT_BYTES, canonical_bytes, load_project
 from scene3d_graph import SceneGraph
 import scene3d_snapshot
 
@@ -463,7 +463,46 @@ class ReplacedVersionSnapshots(unittest.TestCase):
             project = load_project(folder)['project']
             self.assertIn(('take', '2.0.2'), [(r['id'], r['version']) for r in project['shots']])
 
-    def test_large_versions_and_unpublishable_automatic_path(self):
+    def test_automatic_paths_skip_portable_file_and_directory_collisions(self):
+        bundle = load_project(self.source)
+        newer = dict(deepcopy(bundle['documents']['example-scene.json']), version='1.0.3', shots=[])
+        self.rewrite(bundle['project'], [newer])
+        for label, path in (
+            ('alias', 'Versions/example-scene/1.0.4.json'),
+            ('directory', 'versions/example-scene/1.0.4.json/kept.txt'),
+            ('shot-alias', 'Versions/example-shot/1.0.1.json'),
+            ('shot-directory', 'versions/example-shot/1.0.1.json/kept.txt'),
+            ('parent-file', 'versions/example-scene'),
+        ):
+            with self.subTest(collision=label):
+                project = load_project(self.source)['project']
+                retained = deepcopy(project['validation'])
+                target = self.source/path
+                payload = b'{}'
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(payload)
+                project['validation'].append(dict(path=path, sha256=hashlib.sha256(payload).hexdigest()))
+                self.rewrite(project)
+                try:
+                    for default in (False, True):
+                        with self.subTest(default=default):
+                            folder, saved = self.edit(self.source, f'{label}-{default}', default=default)
+                            self.assertEqual((folder/path).read_bytes(), payload)
+                            expected_scene = '1.0.5' if label in ('alias', 'directory') else '1.0.4'
+                            expected_shot = '1.0.2' if label.startswith('shot-') else '1.0.1'
+                            self.assertEqual(saved['active_scene']['version'], expected_scene)
+                            shots = load_project(folder)['project']['shots']
+                            self.assertIn(expected_shot, [r['version'] for r in shots])
+                finally:
+                    target.unlink()
+                    project['validation'] = retained
+                    self.rewrite(project)
+                    for parent in target.parents:
+                        if parent == self.source:
+                            break
+                        parent.rmdir()
+
+    def test_large_versions_support_explicit_and_automatic_paths(self):
         bundle = load_project(self.source)
         scene = dict(deepcopy(bundle['documents']['example-scene.json']), version='9'*4301+'.0.0')
         payload = canonical_bytes(scene)
@@ -472,24 +511,33 @@ class ReplacedVersionSnapshots(unittest.TestCase):
         self.rewrite(bundle['project'])
         _, saved = self.edit(self.source, 'explicit', default=True, scene_version='1.0.1')
         self.assertEqual(saved['active_scene']['version'], '1.0.1')
-        with self.assertRaises(RigError):
-            self.edit(self.source, 'automatic', default=True)
-        self.assertFalse((self.root/'automatic').exists())
+        folder, saved = self.edit(self.source, 'automatic', default=True)
+        self.assertEqual(saved['active_scene']['version'], '9'*4301+'.0.1')
+        self.assertIn(saved['active_scene']['path'], load_project(folder)['documents'])
         self.assertGreater(scene3d_snapshot._version_key('9'*4301+'.0.0'),
                            scene3d_snapshot._version_key('1.999.999'))
         self.assertEqual(scene3d_snapshot.version_patch('1.0.'+'9'*4301), '1.0.1'+'0'*4301)
 
-    def test_long_generated_component_reports_structured_error(self):
+    def test_long_generated_component_reopens_with_a_collision_checked_path(self):
         bundle = load_project(self.source)
         scene = dict(deepcopy(bundle['documents']['example-scene.json']), version='9'*300+'.0.0')
         payload = canonical_bytes(scene)
         (self.source/'locked.json').write_bytes(payload)
         bundle['project']['dependency_lock'].append(scene3d_snapshot._file_reference(scene, payload, 'locked.json'))
         self.rewrite(bundle['project'])
-        with self.assertRaises(RigError) as caught:
-            self.edit(self.source, 'too-long', default=True)
-        self.assertEqual(caught.exception.report['code'], 'SCENE3D_DESTINATION')
-        self.assertFalse((self.root/'too-long').exists())
+        _, saved = self.edit(self.source, 'bounded', default=True)
+        path = saved['active_scene']['path']
+        target = self.source/path
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'{}')
+        bundle['project']['validation'].append(dict(path=path, sha256=hashlib.sha256(b'{}').hexdigest()))
+        self.rewrite(bundle['project'])
+        folder, saved = self.edit(self.source, 'bounded-collision', default=True)
+        active = saved['active_scene']
+        self.assertEqual(active['version'], '9'*300+'.0.1')
+        self.assertNotEqual(active['path'].casefold(), path.casefold())
+        self.assertEqual(load_project(folder)['documents'][active['path']]['version'], active['version'])
+        self.assertEqual((folder/path).read_bytes(), b'{}')
 
     def test_compact_rejects_reuse_of_omitted_version(self):
         folder, scene = self.source, 'example-scene.json'
@@ -514,6 +562,36 @@ class ReplacedVersionSnapshots(unittest.TestCase):
                     self.edit(folder, name, scene=scene, derived_documents={f'{name}.json': value})
                 self.assertEqual(caught.exception.report['code'], 'SCENE3D_IMMUTABLE')
                 self.assertFalse((self.root/name).exists())
+            payload = canonical_bytes(derived)
+            payload_path = f'payload-{kind}.json'
+            graph = SceneGraph.from_bundle(bundle, scene, source_root=folder)
+            edited = graph.document()
+            edited['dependencies'].append(scene3d_snapshot._file_reference(derived, payload, payload_path))
+            graph.replace_document(edited, expected_revision=graph.revision)
+            target = self.root/f'payload-{kind}'
+            with self.subTest(kind=kind, route='typed payload'):
+                with self.assertRaises(RigError) as caught:
+                    scene3d_snapshot.snapshot_project(
+                        folder, target, graph, scene_path=scene, keep_replaced=False,
+                        expected_project_sha256=bundle['inventory']['project.json']['sha256'],
+                        extra_payloads={payload_path: payload})
+                self.assertEqual(caught.exception.report['code'], 'SCENE3D_IMMUTABLE')
+                self.assertFalse(target.exists())
+
+    def test_derived_documents_are_bounded_and_validated_before_version_checks(self):
+        for value, message in (({}, 'Unknown scene3d document kind'),
+                               (b' '* (MAX_DOCUMENT_BYTES + 1), '16 MiB')):
+            for keep_replaced in (False, True):
+                with self.subTest(message=message, keep_replaced=keep_replaced):
+                    with self.assertRaisesRegex(RigError, message):
+                        scene3d_snapshot.snapshot_project(
+                            self.source, self.root/'invalid', keep_replaced=keep_replaced,
+                            derived_documents={'derived.json': value})
+                    self.assertFalse((self.root/'invalid').exists())
+        prefab = dict(deepcopy(load_project(self.source)['documents']['example-prefab.json']), version='1.0.1')
+        payload = b' \n' + canonical_bytes(prefab)
+        folder, _ = self.edit(self.source, 'derived-bytes', derived_documents={'derived.json': payload})
+        self.assertEqual((folder/'derived.json').read_bytes(), payload)
 
     def test_authored_digest_named_history_is_preserved(self):
         payload = b'authored evidence'
@@ -563,6 +641,29 @@ class ReplacedVersionSnapshots(unittest.TestCase):
         self.assertEqual(saved['left_out'], {p: dict(bytes=len(before[p]), sha256=hashlib.sha256(before[p]).hexdigest())
                                              for p in omitted})
         self.assertEqual((self.root/'pruned/receipt.txt').read_bytes(), receipt_text)
+
+        # The recipe becomes an input of a typed manifest reached via another
+        # supplied manifest. A file-only reference to it also precedes discovery.
+        prefab = deepcopy(bundle['documents']['example-prefab.json'])
+        nested = dict(deepcopy(prefab), id='nested-prefab')
+        nested['provenance']['inputs'].append(scene['recipes'][0])
+        nested_path = 'nested-prefab.json'
+        nested_bytes = b' \n' + canonical_bytes(nested)
+        prefab['id'] = 'supplied-prefab'
+        prefab['dependencies'].append(scene3d_snapshot._file_reference(nested, nested_bytes, nested_path))
+        prefab_path = 'supplied-prefab.json'
+        prefab_bytes = canonical_bytes(prefab)
+        edited['recipes'] = [dict(path=nested_path, sha256=hashlib.sha256(nested_bytes).hexdigest())]
+        edited['dependencies'].append(scene3d_snapshot._file_reference(prefab, prefab_bytes, prefab_path))
+        graph.replace_document(edited, expected_revision=graph.revision)
+        saved = scene3d_snapshot.snapshot_project(
+            self.source, self.root/'retained', graph, scene_path='example-scene.json', keep_replaced=False,
+            expected_project_sha256=bundle['inventory']['project.json']['sha256'],
+            extra_payloads={prefab_path: prefab_bytes, nested_path: nested_bytes})
+        result = load_project(self.root/'retained')
+        self.assertEqual(set(saved['left_out']), {'example-scene.json', 'example-shot.json'})
+        self.assertEqual(result['inventory'][path], dict(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest()))
+        self.assertEqual((self.root/'retained'/nested_path).read_bytes(), nested_bytes)
 
     def test_derived_render_and_registered_animations_stay(self):
         bundle = load_project(self.source)
