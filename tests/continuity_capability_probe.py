@@ -121,7 +121,7 @@ def run(destination):
             'CPU image is an engineering reference, not PBR or human aesthetic acceptance.',
             'Missing native owners and incomplete fields remain explicitly unsatisfied.'])
     (destination/'report.json').write_bytes(canonical_bytes(receipt))
-    print(json.dumps(dict(destination=str(destination),outcomes=rows,source_files_unchanged=len(before),
+    print(json.dumps(dict(outcomes=rows,source_files_unchanged=len(before),
                          visual_approval=False,report_sha256=hashlib.sha256((destination/'report.json').read_bytes()).hexdigest()),indent=2))
     return receipt
 

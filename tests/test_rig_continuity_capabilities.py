@@ -581,6 +581,18 @@ class CapabilityTest(unittest.TestCase):
                 probe.run(destination)
         self.assertFalse((destination / 'report.json').exists())
 
+    def test_standalone_probe_summary_omits_destination(self):
+        destination = 'probe-output'
+        command = [sys.executable, str(REPO / 'tests/continuity_capability_probe.py'),
+                   '--destination', destination]
+        completed = subprocess.run(command, cwd=self.root, capture_output=True,
+                                   text=True, timeout=120, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        summary = json.loads(completed.stdout)
+        self.assertFalse(destination in completed.stdout, 'Probe summary exposes its destination')
+        receipt = (self.root / destination / 'report.json').read_bytes()
+        self.assertEqual(summary['report_sha256'], hashlib.sha256(receipt).hexdigest())
+
     def policy_owner(self, capability, *, malformed=None, execute=None, expiry=None):
         # This explicitly synthetic in-process adapter tests policy invariants,
         # not real production backend or artistic acceptance. Real native adapter
