@@ -118,3 +118,83 @@ class UnsupportedRenameTests(unittest.TestCase):
                 with self.assertRaises(OSError) as caught:
                     atomic._rename_no_replace(source, root / 'new')
             self.assertEqual(caught.exception.errno, errno.ENOSPC)
+
+    def test_windows_path_and_handle_rename_errors(self):
+        import atomic_windows as windows
+        for code in (50, 5, 87, 183):
+            for by_handle in (False, True):
+                with self.subTest(code=code, by_handle=by_handle):
+                    native = OSError(errno.EINVAL, 'native error')
+                    native.winerror = code
+                    with mock.patch.object(atomic.os, 'name', 'nt'), \
+                         mock.patch.object(atomic.os, 'rename', side_effect=native), \
+                         mock.patch.object(windows, '_api') as api, \
+                         mock.patch.object(ctypes, 'get_last_error', create=True, return_value=code), \
+                         mock.patch.object(ctypes, 'WinError', create=True, return_value=native):
+                        api.return_value.SetFileInformationByHandle.return_value = False
+                        with self.assertRaises(OSError) as caught:
+                            if by_handle:
+                                windows._rename_handle(1, 'destination')
+                            else:
+                                atomic._rename_no_replace('source', 'destination')
+                    if code == 50:
+                        self.assertEqual(caught.exception.errno, errno.ENOTSUP)
+                        self.assertIn('another drive', str(caught.exception))
+                        self.assertEqual(caught.exception.filename, 'destination')
+                    elif by_handle and code == 183:
+                        self.assertIsInstance(caught.exception, FileExistsError)
+                    else:
+                        self.assertIs(caught.exception, native)
+
+    def test_search_only_ancestor_for_sibling_and_nested_directories(self):
+        if os.name == 'nt':
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            ancestor = Path(tmp)
+            parent = ancestor / 'parent'
+            source = parent / 'source'
+            nested = source / 'nested'
+            nested.mkdir(parents=True)
+            parent_fd = os.open(parent, os.O_RDONLY)
+            nested_fd = os.open(nested, os.O_RDONLY)
+            operation = FailedOperation(errno.EINVAL)
+            library = mock.Mock(renameat2=operation, renamex_np=operation, renameatx_np=operation)
+            try:
+                ancestor.chmod(0o100)
+                for relative in (False, True):
+                    for directory, fd, expected in ((parent, parent_fd, errno.ENOTSUP),
+                                                    (nested, nested_fd, errno.EINVAL)):
+                        with self.subTest(relative=relative, directory=directory), \
+                             mock.patch.object(ctypes, 'CDLL', return_value=library):
+                            with self.assertRaises(OSError) as caught:
+                                if relative:
+                                    atomic.rename_no_replace_at(parent_fd, 'source', fd, 'target')
+                                else:
+                                    atomic._rename_no_replace(source, directory / 'target')
+                            self.assertEqual(caught.exception.errno, expected)
+                            self.assertEqual('another drive' in str(caught.exception), expected == errno.ENOTSUP)
+            finally:
+                ancestor.chmod(0o700)
+                os.close(nested_fd)
+                os.close(parent_fd)
+
+    def test_stat_only_ancestry_follows_aliases_without_search_flags(self):
+        if os.name == 'nt':
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            child = source / 'child'
+            child.mkdir(parents=True)
+            alias = root / 'alias'
+            alias.symlink_to(child, target_is_directory=True)
+            fd = os.open(alias, os.O_RDONLY)
+            try:
+                with mock.patch.object(os, 'O_PATH', None, create=True), \
+                     mock.patch.object(os, 'O_SEARCH', None, create=True), \
+                     mock.patch.object(os, 'open', side_effect=PermissionError):
+                    self.assertTrue(atomic._destination_inside_source(source, alias / 'target', None, None))
+                    self.assertTrue(atomic._destination_inside_source(source, 'target', None, fd))
+                    self.assertFalse(atomic._destination_inside_source(source, root / 'target', None, None))
+            finally:
+                os.close(fd)

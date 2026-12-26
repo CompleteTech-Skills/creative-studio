@@ -11,6 +11,12 @@ _UNSUPPORTED_MESSAGE = ("This drive can't publish without the risk of replacing 
                         "choose a folder on another drive.")
 
 
+def _windows_rename_error(error, destination):
+    if getattr(error, 'winerror', None) == 50:  # ERROR_NOT_SUPPORTED
+        return OSError(errno.ENOTSUP, _UNSUPPORTED_MESSAGE, str(destination))
+    return error
+
+
 def _destination_inside_source(stage, destination, source_dir_fd, destination_dir_fd):
     """Check actual parent ancestry, including aliases and pinned directories.
 
@@ -20,14 +26,29 @@ def _destination_inside_source(stage, destination, source_dir_fd, destination_di
         source = os.stat(stage, dir_fd=source_dir_fd, follow_symlinks=False)
         if not stat.S_ISDIR(source.st_mode):
             return False
+        directory = ('.' if destination_dir_fd is not None else
+                     os.path.dirname(os.fsdecode(destination)) or '.')
+        search = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', None))
+        if search is None:
+            # stat needs only search permission. Keep '..' components so the
+            # kernel follows actual ancestry even through directory aliases.
+            current = os.stat(directory, dir_fd=destination_dir_fd)
+            while not os.path.samestat(current, source):
+                directory = os.path.join(directory, '..')
+                above = os.stat(directory, dir_fd=destination_dir_fd)
+                if os.path.samestat(current, above):
+                    return False
+                current = above
+            return True
+        flags = search | os.O_DIRECTORY
         parent = (os.dup(destination_dir_fd) if destination_dir_fd is not None
-                  else os.open(os.path.dirname(os.fspath(destination)) or '.', os.O_RDONLY | os.O_DIRECTORY))
+                  else os.open(directory, flags))
         try:
             while True:
                 current = os.fstat(parent)
                 if (current.st_dev, current.st_ino) == (source.st_dev, source.st_ino):
                     return True
-                upper = os.open('..', os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)
+                upper = os.open('..', flags, dir_fd=parent)
                 try:
                     above = os.fstat(upper)
                 except OSError:
@@ -68,7 +89,10 @@ def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_di
     if os.name == 'nt':
         if relative:
             raise OSError(errno.ENOTSUP, 'descriptor-relative publication is unavailable on Windows')
-        os.rename(stage, destination)
+        try:
+            os.rename(stage, destination)
+        except OSError as error:
+            raise _windows_rename_error(error, destination)
         return
     library = ctypes.CDLL(None, use_errno=True)
     old, new = os.fsencode(stage), os.fsencode(destination)
