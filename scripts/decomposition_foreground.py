@@ -31,6 +31,7 @@ from decomposition_analysis import (
     MAX_RESPONSE_BYTES, _parse_record_json, _record_bytes, _record_json as read_json,
 )
 from decomposition_masks import MAX_TOTAL_RUNS, binary, count, intersect, mask_to_runs, union
+from decomposition_review import check_foreground_review_size
 from decomposition_spec import (ASSET, BOOLEAN, CONFIDENCE, HASH, TEXT, array,
                                 obj, safe_path, validate_structure)
 from extract_strip_frames import atomic_json
@@ -637,6 +638,7 @@ def select(root, identifiers, destination, *, name=None):
         canonical = read_run_json(annotation_path)
         canonical['extensions']['foreground_analysis'] = record
         atomic_json(annotation_path, canonical)
+        check_foreground_review_size(annotation_path, canonical)
         result['annotation']['sha256'] = _safe_sha(annotation_path)
         result['extensions']['foreground_analysis'] = record
         save_manifest(run, result, transactional=False)

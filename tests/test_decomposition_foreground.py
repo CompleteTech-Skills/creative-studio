@@ -16,6 +16,7 @@ import zlib
 from PIL import Image, ImageCms, ImageDraw, ImageFont, PngImagePlugin
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import decomposition_foreground as fg
+import decomposition_review as review
 from asset_contracts import sha
 from character_decomposition import load_decomposition, rebuild_from_annotation, save_manifest
 from decomposition_package import export_decomposition, import_decomposition
@@ -413,6 +414,55 @@ class ForegroundContracts(unittest.TestCase):
         self.assertEqual(ambiguous['runs'], [[y, 3, 5] for y in range(6)])
         self.assertEqual(ambiguous['overlap_mask']['sha256'],
                          sha(destination / ambiguous['overlap_mask']['path']))
+
+    @requires_foreground_publication
+    def test_fragmented_overlap_review_round_trip_and_publication_limits(self):
+        # Scale down both the stripe fixture and the review budget for CI.
+        home = Path(self.temp.name)
+        size = (80, 40)
+        Image.new('RGBA', size, 'white').save(self.root / 'source/original.png')
+        self.receipt['source'].update(width=size[0], height=size[1],
+            asset=fg._asset(self.root, 'source/original.png'))
+        masks = []
+        for candidate, stripe in zip(self.receipt['candidates'], ('11111100', '11001100')):
+            mask = Image.frombytes('L', size, bytes(int(bit) * 255 for bit in stripe) * 400)
+            relative = candidate['mask']['path']
+            mask.save(self.root / relative)
+            candidate.update(mask=fg._asset(self.root, relative), bbox=list(mask.getbbox()),
+                             pixels=fg.count(mask))
+            masks.append(mask)
+        fg.intersect(*masks).save(self.root / 'masks/overlap.png')
+        self.receipt['overlap'] = fg._asset(self.root, 'masks/overlap.png')
+        self.refresh_overlay()
+        self.save()
+
+        run = home / 'selected'
+        manifest = fg.select(self.root, ['candidate-1'], run)
+        annotation_size = (run / manifest['annotation']['path']).stat().st_size
+        desk = review.build_review(run, home / 'desk')
+        receipt = json.loads(Path(desk['receipt_template']).read_text(encoding='utf-8'))
+        annotation = receipt['annotation']
+        overlap = annotation['extensions']['foreground_analysis']['ambiguous_overlap']
+        self.assertEqual(len(overlap['runs']), 800)
+        receipt.update(author=annotation['author'], note=annotation['note'])
+        download = home / 'download.json'
+        download.write_bytes(json.dumps(receipt, indent=2, ensure_ascii=False).encode())
+        download_size = download.stat().st_size
+        self.assertGreater(download_size, annotation_size)
+        self.assertTrue(review.apply_review(run, download)['reviewed'])
+
+        before = sha(run / 'decomposition.json')
+        with patch.object(review, 'MAX_RECEIPT_BYTES', annotation_size):
+            with self.assertRaisesRegex(ValueError, 'review.*32 MiB'):
+                rebuild_from_annotation(run, annotation)
+        self.assertEqual(sha(run / 'decomposition.json'), before)
+
+        for kind, limit in [('annotation', annotation_size - 1), ('download', download_size - 1)]:
+            destination = home / kind
+            with self.subTest(kind=kind), patch.object(review, 'MAX_RECEIPT_BYTES', limit):
+                with self.assertRaisesRegex(ValueError, 'review.*32 MiB'):
+                    fg.select(self.root, ['candidate-1'], destination)
+                self.assertFalse(destination.exists())
 
     @requires_foreground_publication
     def test_selected_lineage_survives_package_round_trip_and_manual_correction(self):
@@ -817,12 +867,33 @@ class ForegroundContracts(unittest.TestCase):
         with self.assertRaises(ValueError):fg.select(self.root,['candidate-1'],destination)
         self.assertEqual((destination/'retained').read_text(),'keep')
 
-    def test_tampered_or_symlink_source_is_rejected(self):
-        path=self.root/'source/original.png';backup=self.root/'backup.png';path.rename(backup);path.symlink_to(backup)
-        with self.assertRaises(ValueError):fg.load(self.root)
-        path.unlink();backup.rename(path)
-        path.write_bytes(path.read_bytes()+b'change')
-        with self.assertRaises(ValueError):fg.load(self.root)
+    def test_changed_source_is_rejected(self):
+        path = self.root / 'source/original.png'
+        path.write_bytes(path.read_bytes() + b'change')
+        with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+            fg.load(self.root)
+
+    def test_source_flagged_as_symlink_is_rejected(self):
+        path = self.root.resolve() / 'source/original.png'
+        is_symlink = Path.is_symlink
+        with patch.object(Path, 'is_symlink', lambda current: current == path or is_symlink(current)):
+            with self.assertRaisesRegex(ValueError, 'symbolic links'):
+                fg.load(self.root)
+
+    def test_real_symlink_source_is_rejected(self):
+        path = self.root / 'source/original.png'
+        backup = self.root / 'backup.png'
+        path.rename(backup)
+        try:
+            path.symlink_to(backup)
+        except (PermissionError, NotImplementedError) as exc:
+            self.skipTest(str(exc))
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != 1314:
+                raise
+            self.skipTest(str(exc))
+        with self.assertRaisesRegex(ValueError, 'symbolic links'):
+            fg.load(self.root)
 
     def test_admitted_image_hash_and_decode_share_the_same_bytes(self):
         path = self.root/'source/original.png'

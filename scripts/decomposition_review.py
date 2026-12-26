@@ -22,10 +22,14 @@ MAX_RECEIPT_BYTES = 32 * 1024 * 1024
 REVIEW_KIND = 'character-decomposition-review'
 
 
+def _check_size(size):
+    if size > MAX_RECEIPT_BYTES:
+        raise ValueError('decomposition review JSON exceeds the 32 MiB bound')
+
+
 def _read(path):
     path = Path(path)
-    if path.stat().st_size > MAX_RECEIPT_BYTES:
-        raise ValueError('decomposition review JSON exceeds the 32 MiB bound')
+    _check_size(path.stat().st_size)
 
     def unique(items):
         value = {}
@@ -100,15 +104,27 @@ def _snapshot(root, manifest, author, note):
     return revision
 
 
+def _template(source_hash, manifest_hash, annotation):
+    return {'schema_version': 1, 'kind': REVIEW_KIND,
+            'source_sha256': source_hash, 'base_manifest_sha256': manifest_hash,
+            'author': '', 'note': '', 'annotation': annotation, 'reviews': []}
+
+
 def review_template(root):
     root = Path(root).resolve()
     manifest = _core().load_decomposition(root)
-    return {'schema_version': 1, 'kind': REVIEW_KIND,
-            'source_sha256': manifest['source']['sha256'],
-            'base_manifest_sha256': sha(root / 'decomposition.json'),
-            'author': '', 'note': '',
-            'annotation': _read(resolve_ref(root, manifest['annotation']['path'])),
-            'reviews': []}
+    return _template(manifest['source']['sha256'], sha(root / 'decomposition.json'),
+                     _read(resolve_ref(root, manifest['annotation']['path'])))
+
+
+def check_foreground_review_size(path, annotation):
+    """Check staged annotations and the desk's two-space indented download."""
+    _check_size(path.stat().st_size)
+    # The manifest digest has fixed width. Include the author and rationale
+    # twice, as the desk does when downloading an unchanged annotation.
+    receipt = _template(annotation['source_sha256'], '0' * 64, annotation)
+    receipt.update(author=annotation['author'], note=annotation['note'])
+    _check_size(len(json.dumps(receipt, indent=2, ensure_ascii=False).encode('utf-8')))
 
 
 def _validate_envelope(root, value, manifest):

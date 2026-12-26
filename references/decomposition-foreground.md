@@ -112,6 +112,9 @@ can be verified for historical previews when exactly one set of candidates
 produces the retained selection. If several sets give the same pixels, inspect
 the preserved proposal and explicitly run `select` on `foreground-analysis/`
 into a new directory. The original run stays available for inspection.
+Selection and subsequent corrections must fit the review desk’s 32 MiB limit
+for both the saved annotation and the formatted review download. Fragmented
+overlaps can exceed this limit even within the individual mask run counts.
 The run has source-bound unassigned foreground,
 zero-error recomposition of selected pixels, and pending semantic review.
 The run's `analysis.semantic_model_called` remains false because this stage does

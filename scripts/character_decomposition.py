@@ -631,7 +631,11 @@ def _build(root, source, source_info, annotation, foreground_mask, foreground_in
     components, diagnostics = _extract(root, source, annotation, foreground_mask, previous, corrected)
     annotation['foreground_mask'] = {'runs': mask_to_runs(foreground_mask,
         MAX_TOTAL_RUNS - sum(len(c['mask']['runs']) for c in annotation['components']))}
-    atomic_json(root / 'annotations/current.json', annotation)
+    annotation_path = root / 'annotations/current.json'
+    atomic_json(annotation_path, annotation)
+    if 'foreground_analysis' in annotation['extensions']:
+        from decomposition_review import check_foreground_review_size
+        check_foreground_review_size(annotation_path, annotation)
     foreground_asset = _save_image(root, 'foreground.png', foreground)
     foreground_asset.update(mask=_content_image(root, 'masks', 'foreground', foreground_mask), **foreground_info)
     candidates = character_candidates(foreground)
