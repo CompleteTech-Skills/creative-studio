@@ -77,8 +77,12 @@ def _definitions():
         return described(obj(dict(path=PATH, sha256=SHA, bytes=integer(1, LIMITS['record_bytes']))), meaning)
 
     def document(kind, fields):
+        conventions = {'const': CONVENTIONS[kind]}
+        if kind == SEQUENCE:
+            # Numeric equality in const alone accepts 60.0 and decimals rounded to 60.
+            conventions['properties'] = {'middle_c': {'type': 'integer'}}
         fields = dict(schema_version={'type': 'integer', 'const': 1}, kind={'const': kind}, id=ID, version=SEMVER,
-                      conventions={'const': CONVENTIONS[kind]}, **fields)
+                      conventions=conventions, **fields)
         # The Model3D extension list: later work can attach payloads without a new version.
         extensions = arr(obj(dict(namespace=ID, payload=file)), 0, LIMITS['extensions'])
         return obj(dict(fields, extensions=extensions), fields)

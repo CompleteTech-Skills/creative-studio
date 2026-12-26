@@ -28,6 +28,11 @@
         "channels": "0-to-15",
         "programs": "0-to-127",
         "note_end": "first-tick-after-the-note"
+      },
+      "properties": {
+        "middle_c": {
+          "type": "integer"
+        }
       }
     },
     "ppqn": {

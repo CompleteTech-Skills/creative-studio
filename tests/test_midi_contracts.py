@@ -195,6 +195,9 @@ class ContractTests(unittest.TestCase):
                     with self.subTest(record=record, name=name, new=new):
                         self.rejects(edit(record(), 'conventions/' + name, new), 'MIDI_SCHEMA', '/conventions')
 
+    def test_middle_c_requires_an_integer(self):
+        self.rejects(edit(sequence(), 'conventions/middle_c', 60.0), 'MIDI_SCHEMA', '/conventions/middle_c')
+
     def test_rejected_values_are_not_repeated(self):
         for value in full():
             for prefix, target in objects(value):
@@ -840,6 +843,13 @@ class CommandTests(unittest.TestCase):
         value['parts'][0]['channel'] = 10
         error = self.fails(value, 'MIDI_CHANNEL', '/parts/0/channel')
         self.assertEqual(error['expected'], [9])
+
+    def test_raw_decimal_middle_c(self):
+        for token in ('60.0', '6e1', '59.9999999999999999999', '60.0000000000000000001'):
+            payload = json.dumps(sequence()).replace('"middle_c": 60', f'"middle_c": {token}').encode()
+            with self.subTest(token=token):
+                self.fails(payload, 'MIDI_SCHEMA', '/conventions/middle_c')
+                self.fails(self.project(song=payload), 'MIDI_SCHEMA', '/sequence#/conventions/middle_c')
 
     def test_raw_decimal_tempo(self):
         payload = json.dumps(sequence()).replace('"bpm": 120', '"bpm": 999.99166673611053')
