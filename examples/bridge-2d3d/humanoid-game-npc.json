@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "kind": "bridge-3d-to-2d-spec",
+  "id": "humanoid-game-npc",
+  "version": "1.0.0",
+  "source": {
+    "kind": "rig",
+    "path": "examples/rig-3d/humanoid",
+    "sha256": "64ce161905c700b026d3def05a1fabf6cc80d32cefbfdebcd05ed85c8dd40151"
+  },
+  "profile": {
+    "id": "game-npc-v1",
+    "path": "examples/game-npc.json",
+    "sha256": "5af238bf6f1f51c20c0180e6e55bc3244bd45cf248f29707e79525efc63337cc"
+  },
+  "states": {
+    "rest": {
+      "clip": "neutral",
+      "view": {
+        "azimuth_deg": 0,
+        "elevation_deg": 0
+      },
+      "root_motion": "in-place"
+    },
+    "walk": {
+      "clip": "walk",
+      "view": {
+        "azimuth_deg": 270,
+        "elevation_deg": 0
+      },
+      "root_motion": "in-place"
+    },
+    "interact": {
+      "clip": "wave",
+      "view": {
+        "azimuth_deg": 0,
+        "elevation_deg": 0
+      },
+      "root_motion": "in-place"
+    }
+  },
+  "framing": {
+    "margin_px": 6,
+    "review": {
+      "status": "approved",
+      "framing_sha256": "48df1086ff40c7fb3d860c813d4a94658547a839b571780e47dff08cff16bd26",
+      "reviewer": "Bridge contract tests",
+      "reviewer_kind": "synthetic-test",
+      "note": "Engineering fixture: numbers checked by tests, no artwork reviewed."
+    }
+  },
+  "output": {
+    "supersample": 2,
+    "resampling": "lanczos"
+  },
+  "provenance": "3d-rendered"
+}
