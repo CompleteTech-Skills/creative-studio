@@ -300,6 +300,21 @@ class CreaseNormals(unittest.TestCase):
         expected = np.tile(np.array([0, -1, -2]) / np.sqrt(5), (2, 1))
         np.testing.assert_allclose(result.attributes['NORMAL'][:2], expected, atol=1e-12)
 
+    def test_nearly_cancelling_hinge_checks_the_direction_of_a_nonzero_sum(self):
+        step, rise = 2.**-24, 2.**-42
+        positions = np.array([[0., 0, 0], [3, 2, 1], [3, 2 + step, 1], [3, 2 - step, 1 + rise]])
+        triangles = np.array([[0, 1, 2], [0, 1, 3]])
+        # The sum clears the old zero-vector guard. Its direction is set by
+        # the tiny residual, exactly rise * (2, -3, 0).
+        expected = np.broadcast_to(np.array([2, -3, 0]) / np.sqrt(13), (2, 3))
+        for order in (triangles, triangles[::-1]):
+            with self.subTest(first_face=order[0, 2]):
+                source = Mesh('hinge', positions, order)
+                result = split_normals_by_angle(source, 180)
+                self.assertShaded(result, source)
+                np.testing.assert_array_equal(result.triangles, order)
+                np.testing.assert_allclose(result.attributes['NORMAL'][:2], expected, rtol=0, atol=1e-12)
+
     def test_exactly_cancelling_fan_fails_even_when_rounded_sum_is_nonzero(self):
         height = 2.**-60
         positions = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, height, 0], [1, 1, 0], [1, height, 0]])
@@ -370,11 +385,29 @@ class CreaseNormals(unittest.TestCase):
         self.assertFalse(set(shared[0]) & set(shared[1]))
 
     def test_coplanar_faces_meeting_at_one_vertex_keep_it_shared(self):
-        source = Mesh('bowtie', np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]]),
-                      np.array([[0, 1, 2], [0, 3, 4]]))
-        result = split_normals_by_angle(source)
-        self.assertShaded(result, source)
-        np.testing.assert_array_equal(result.triangles, source.triangles)
+        xy = np.array([[0., 0], [1, 0], [0, 1], [-2, -1], [1, -3]])
+        for tilt in ([0, 0], [3, 5]):
+            with self.subTest(tilt=tilt):
+                source = Mesh('bowtie', np.column_stack((xy, xy @ tilt)), np.array([[0, 1, 2], [0, 3, 4]]))
+                result = split_normals_by_angle(source)
+                self.assertShaded(result, source)
+                np.testing.assert_array_equal(result.triangles, source.triangles)
+
+    def test_distinct_near_coplanar_fans_meeting_at_one_vertex_stay_split(self):
+        triangles = np.array([[0, 1, 2], [0, 3, 4]])
+        for tilt in (4e-7, 2.**-50):
+            positions = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, -1, 0], [1, 0, -tilt]])
+            flat = np.array([0., 0, 1])
+            tilted = np.array([tilt, 0, 1]) / np.hypot(tilt, 1)
+            for order in ([0, 1], [1, 0]):
+                with self.subTest(tilt=tilt, order=order):
+                    source = Mesh('bowtie', positions, triangles[order])
+                    result = split_normals_by_angle(source)
+                    self.assertShaded(result, source)
+                    shared_corners = result.triangles[:, 0]
+                    self.assertNotEqual(shared_corners[0], shared_corners[1])
+                    np.testing.assert_allclose(result.attributes['NORMAL'][shared_corners],
+                                               np.array([flat, tilted])[order], rtol=1e-15, atol=0)
 
     def test_source_is_unchanged_and_result_is_repeatable(self):
         source = primitive('cylinder').mesh
@@ -525,6 +558,35 @@ class CreaseExport(unittest.TestCase):
             encoded = load_character_model(destination / 'model.glb').geometry.meshes[0]
             np.testing.assert_array_equal(encoded.triangles, source.triangles)
             np.testing.assert_array_equal(encoded.attributes['NORMAL'], [[0, 0, 1], [0, 0, -1], [0, 1, 0]])
+
+    def test_high_material_slot_survives_crease_export_and_cli_import(self):
+        slot = 4096
+        material = dict(name='last', pbrMetallicRoughness=dict(baseColorFactor=[.25, .5, .75, 1]))
+        source = Mesh('triangle', np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]]),
+                      np.array([[0, 1, 2]]), material=slot)
+        geometry = Geometry([source], [{} for _ in range(slot)] + [material])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            export_mesh(geometry, root / 'plain')
+            for path in ('export', 'import'):
+                with self.subTest(path=path):
+                    destination = root / path
+                    if path == 'export':
+                        manifest = export_mesh(geometry, destination, crease_angle_deg=30)
+                    else:
+                        code, report = self.invoke(['import', '--file', str(root / 'plain' / 'model.glb'),
+                                                    '--destination', str(destination), '--crease-angle-deg', '30'])
+                        self.assertEqual(code, 0, report)
+                        self.assertEqual(report['topology'][0]['vertices'], 3)
+                        manifest = report['export']
+                    self.assertEqual(manifest['exported_material_slots'], [dict(slot=slot, name='last')])
+                    encoded = load_character_model(destination / 'model.glb').geometry
+                    self.assertEqual(encoded.meshes[0].material, slot)
+                    self.assertEqual(encoded.materials[slot], material)
+                    np.testing.assert_array_equal(encoded.meshes[0].attributes['NORMAL'], [[0, 0, 1]] * 3)
+        with self.assertRaises(RigError) as error:
+            split_geometry_normals(Geometry([source], geometry.materials[:-1]))
+        self.assertEqual(error.exception.report['code'], 'RIG_MATERIAL')
 
     def test_manifest_angle_round_trips_at_the_crease_boundary(self):
         source = dihedral(30.00012)

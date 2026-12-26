@@ -71,9 +71,10 @@ def _check(mesh, limits=None, *, vertices=None, triangles=None):
     extra = sum(a.nbytes for a in mesh.attributes.values())
     extra += sum(a.nbytes for target in mesh.morphs.values() for a in target.values())
     _check_working_set(nv, nt, extra, limits)
-    require(isinstance(mesh.material, int) and not isinstance(mesh.material, bool)
-            and 0 <= mesh.material < 4096, 'MODEL3D_TOPOLOGY', 'Invalid material slot.')
-    validate_geometry(Geometry([mesh], [{} for _ in range(mesh.material + 1)]), limits)
+    require(type(mesh.material) is int and mesh.material >= 0, 'MODEL3D_TOPOLOGY', 'Invalid material slot.')
+    # Mesh-only checks have no material table. Validate the arrays with one
+    # placeholder slot and leave reference validation to the owning geometry.
+    validate_geometry(Geometry([replace(mesh, material=0)], [{}]), limits)
     return limits
 
 
@@ -266,7 +267,7 @@ def _unit_vertex_normals(normals):
     return normals / length[:, None]
 
 
-def _crease_vertex_normals(mesh, groups, vertices, cross, logs, error, measurable):
+def _crease_vertex_normals(mesh, groups, vertices, cross, logs, error, measurable, contact_groups):
     faces = np.flatnonzero(measurable)
     normals = _vertex_normal_sums(groups, vertices, cross[faces], logs[faces])
     count = np.bincount(groups.ravel(), minlength=vertices)
@@ -278,7 +279,13 @@ def _crease_vertex_normals(mesh, groups, vertices, cross, logs, error, measurabl
     # range and for up to one floating-point addition per incident corner.
     eps = np.finfo(np.float64).eps
     bound = count * (relative_error + 1e-10 + 2 * count * eps)
-    uncertain = (count > 1) & (np.max(np.abs(normals), axis=1) <= bound)
+    # A nonzero residual can still have an inaccurate direction. Use the
+    # largest component as a lower bound on the length. Twice the relative
+    # vector error bounds the angular error, with a target of 1e-8 radians.
+    uncertain = bound > 5e-9 * np.max(np.abs(normals), axis=1)
+    # Compare vertex-only contacts using directions from exact area sums so
+    # independent scaling and accumulation cannot make equal fans disagree.
+    uncertain[contact_groups] = True
     rows, columns = np.nonzero(uncertain[groups])
     selected = groups[rows, columns]
     # Keep just one exact sum at a time, even when many fans cancel.
@@ -644,14 +651,22 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
     normals = {}
     if corners:
         roots, group = np.unique([_root(parent, c) for c in corners], return_inverse=True)
-        smoothed = _crease_vertex_normals(mesh, group.reshape(-1, 3), len(roots), cross, logs, error, measurable)
+        corner_vertices = mesh.triangles.ravel()[measurable_corners]
+        first_group = np.full(len(mesh.positions), len(roots), dtype=np.intp)
+        last_group = np.full(len(mesh.positions), -1, dtype=np.intp)
+        np.minimum.at(first_group, corner_vertices, group)
+        np.maximum.at(last_group, corner_vertices, group)
+        contacts = (first_group != last_group)[corner_vertices]
+        smoothed = _crease_vertex_normals(mesh, group.reshape(-1, 3), len(roots), cross, logs, error,
+                                         measurable, group[contacts])
         normals = dict(zip(roots.tolist(), smoothed))
-    # Regions meeting only at this vertex need no split when their normals agree.
-    agreeing = {}
-    for corner in corners:
-        root = _root(parent, corner)
-        key = (source[corner], *(np.round(normals[root], 6) + 0.).tolist())
-        _join(parent, agreeing.setdefault(key, root), root)
+        # Regions meeting only at this vertex need no split when their normals agree.
+        agreeing = {}
+        for i in np.flatnonzero(contacts).tolist():
+            corner = corners[i]
+            root = _root(parent, corner)
+            key = (source[corner], *normals[root])
+            _join(parent, agreeing.setdefault(key, root), root)
 
     arrays = [values for name, values in sorted(mesh.attributes.items()) if name != 'NORMAL']
     arrays += [target['POSITION'] for _, target in sorted(mesh.morphs.items())]
