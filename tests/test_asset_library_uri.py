@@ -1,8 +1,10 @@
 """SQLite URI and failure behavior independent of the host OS."""
 import os
+from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +13,28 @@ from rig_errors import RigError
 
 
 class AssetLibraryUriTests(unittest.TestCase):
+    def test_library_tests_accept_a_symlinked_temp_directory(self):
+        temporary_directory = tempfile.TemporaryDirectory
+        with tempfile.TemporaryDirectory() as outer:
+            outer = Path(outer).resolve()
+            link = outer / 'temp-link'
+            try:
+                link.symlink_to(outer, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f'directory symlinks unavailable: {exc}')
+
+            @contextmanager
+            def linked_temp_directory():
+                with temporary_directory(dir=outer) as actual:
+                    yield str(link / Path(actual).name)
+
+            with patch(__name__ + '.tempfile', SimpleNamespace(TemporaryDirectory=linked_temp_directory)):
+                for name in ('test_reopened_library_keeps_reader_descriptor_cleanup',
+                             'test_special_characters_open_and_reopen_locally',
+                             'test_open_failure_is_typed_redacted_and_creation_is_removed'):
+                    with self.subTest(test=name):
+                        getattr(self, name)()
+
     def test_guide_preserves_share_and_search_prerequisites(self):
         guide = (Path(__file__).resolve().parents[1] /
                  'references' / 'asset-library-foundation.md').read_text(encoding='utf-8')
@@ -19,10 +43,10 @@ class AssetLibraryUriTests(unittest.TestCase):
 
     def test_reopened_library_keeps_reader_descriptor_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'library # percent%'
+            root = Path(tmp).resolve() / 'library # percent%'
             AssetLibrary(root, create=True)
             AssetLibrary(root)
-            source = Path(tmp) / 'source'
+            source = Path(tmp).resolve() / 'source'
             source.write_bytes(b'payload')
             descriptors = []
 
@@ -54,7 +78,7 @@ class AssetLibraryUriTests(unittest.TestCase):
 
     def test_special_characters_open_and_reopen_locally(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'space # percent%'
+            root = Path(tmp).resolve() / 'space # percent%'
             if __import__('os').name != 'nt':
                 root = root.with_name(root.name + '?')
             AssetLibrary(root, create=True)
@@ -62,7 +86,7 @@ class AssetLibraryUriTests(unittest.TestCase):
 
     def test_open_failure_is_typed_redacted_and_creation_is_removed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'library'
+            root = Path(tmp).resolve() / 'library'
             with patch('asset_library.sqlite3.connect', side_effect=sqlite3.OperationalError('server share')):
                 with self.assertRaises(RigError) as failure:
                     AssetLibrary(root, create=True)
@@ -79,7 +103,7 @@ class AssetLibraryUriTests(unittest.TestCase):
 
     def test_later_connection_failure_also_cleans_new_library(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'library'
+            root = Path(tmp).resolve() / 'library'
             connect = sqlite3.connect
             calls = 0
 
