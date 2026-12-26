@@ -146,7 +146,7 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
             with self.subTest(backend=backend.backend_id):
                 world=self.drop(.001,.002,2,mass=.001);world['solver']['backend']=backend.backend_id
                 error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(world))
-                self.assertIn('at least 10 substeps',str(error))
+                self.assertIn('Use 10 substeps',str(error))
                 world['solver']['substeps']=10
                 backend.validate_scene(world)
         coarse=self.drop(.001,.002,2,mass=.001);coarse['solver']['fixed_step']=dict(numerator=1,denominator=24)
@@ -167,7 +167,7 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         sideways['bodies'][0]['transform']['translation']=[2,0,0]
         sideways['bodies'][1]['transform']=dict(translation=[-.001,0,0],rotation=[0,0,2**-.5,2**-.5])
         error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(sideways))
-        self.assertIn('at least 10 substeps',str(error))
+        self.assertIn('Use 10 substeps',str(error))
         # Two thin dynamic bodies are checked against each other, not only floors.
         pair=self.drop(.001,1,2);template=pair['bodies'][0]
         pair['bodies'].insert(1,self.body('plate',template,dict(type='box',size=[1,.002,1]),[0,.001,0],1))
@@ -187,6 +187,103 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         heavy_gravity=self.drop(.05,.1,.25);heavy_gravity['solver']['fixed_step']=dict(numerator=1,denominator=120)
         heavy_gravity['gravity']=[0,-250,0]
         error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(heavy_gravity))
+
+    def test_opposing_forces_and_common_freefall(self):
+        world=self.drop(.01,.01,0); world['solver']['backend']='pybullet'
+        ball=world['bodies'][0]
+        world['bodies']=[ball,self.body('other',ball,dict(type='sphere',radius=.01),[3.2,0,0],1)]
+        world['frame_range']['end']=49
+        physics.PyBulletBackend('/missing').validate_scene(world)
+        world['bodies'][0]['linear_velocity']=[.1,0,0]
+        physics.PyBulletBackend('/missing').validate_scene(world)
+        world['bodies'][0]['linear_velocity']=[0,0,0]
+        world['gravity']=[0,0,0]
+        def force(name, body, vector):
+            return dict(id=name,type='force',bodies=[body],vector=vector,point=[0,0,0],application='center',
+                frame_range=dict(start=0,end=24),strength=5,seed=0,categories=['rigid-body'])
+        world['forces']=[force('left','ball',[1,0,0]),force('right','other',[-1,0,0])]
+        error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:physics.PyBulletBackend('/missing').validate_scene(world))
+
+    def test_force_excursion_and_delayed_impulse(self):
+        backend=physics.PyBulletBackend('/missing')
+        world=self.drop(.01,.01,.01);world['solver']['backend']='pybullet'
+        force=dict(id='push',type='force',bodies=['ball'],vector=[0,1,0],point=[0,0,0],application='center',
+                   frame_range=dict(start=0,end=2),strength=100,seed=0,categories=['rigid-body'])
+        world['forces']=[force]
+        error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(world))
+        world=self.drop(.01,.01,.5);world['solver']['backend']='pybullet'
+        world['forces']=[{**force,'type':'impulse','vector':[0,-1,0],'strength':2,'frame_range':dict(start=7,end=8)}]
+        error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(world))
+
+    def test_recommendation_covers_every_pair_and_clock(self):
+        world=self.drop(.001,.002,2,mass=.001)
+        floor=world['bodies'][1]
+        world['bodies'].append(self.body('thin',floor,dict(type='box',size=[10,.001,10]),[0,-.0005,0],0))
+        error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(world))
+        import re
+        count=int(re.search(r'Use (\d+) substeps',str(error)).group(1))
+        self.assertGreater(count,10)
+        world['solver']['substeps']=count
+        self.backend.validate_scene(world)
+        world=self.drop(.001,.001,200,mass=.001);world['frame_range']['end']=600
+        error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(world))
+        self.assertIn('no legal substep count',str(error))
+        self.assertNotIn('Use 131 substeps',str(error))
+
+    def test_force_duration_mass_speed_cap_and_kinematic_collider(self):
+        world=self.drop(.01,.01,.01,mass=2);world['solver']['backend']='pybullet'
+        world['gravity']=[0,0,0]
+        world['bodies'][1]['mode']='kinematic'
+        world['forces']=[dict(id='push',type='force',bodies=['ball'],vector=[0,1,0],point=[0,0,0],application='center',
+            frame_range=dict(start=0,end=2),strength=100,seed=0,categories=['rigid-body'])]
+        _,pairs=physics._step_travel_pairs(world,'pybullet')
+        self.assertEqual(pairs[0][1]['mode'],'kinematic')
+        self.assertAlmostEqual(pairs[0][2],50*(2/24+1/240))
+        world['forces']=[];world['gravity']=[0,-1000,0]
+        world['bodies'][0]['transform']['translation'][1]=100
+        world['solver']['stability']={'max_linear_velocity':3}
+        self.assertEqual(physics._step_travel_pairs(world,'pybullet')[1][0][2],3)
+        self.assertGreater(physics._step_travel_pairs(world,'blender')[1][0][2],50)
+
+    def test_recommendation_respects_impulse_alignment_and_budget(self):
+        import re
+        backend=physics.PyBulletBackend('/missing')
+        world=self.drop(.01,.01,2);world['solver']['backend']='pybullet'
+        world['solver']['fixed_step']=dict(numerator=1,denominator=100)
+        world['solver']['substeps']=6
+        world['forces']=[dict(id='tap',type='impulse',bodies=['ball'],vector=[0,1,0],point=[0,0,0],application='center',
+            frame_range=dict(start=1,end=2),strength=1,seed=0,categories=['rigid-body'])]
+        # Start from a legal aligned clock that still needs a finer step.
+        world['solver']['fixed_step']=dict(numerator=1,denominator=4)
+        error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(world))
+        count=int(re.search(r'Use (\d+) substeps',str(error)).group(1))
+        world['solver']['substeps']=count
+        backend.estimate_resources(world)
+        self.assertEqual((physics.Fraction(1,1)/physics._ratio(world['fps']) /
+                          (physics._ratio(world['solver']['fixed_step'])/count)).denominator,1)
+        world['solver']['substeps']=6
+        limited=deepcopy(world);limited['budgets']['steps']=54
+        error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(limited))
+        self.assertIn('no legal substep count',str(error))
+        world['budgets']['memory_bytes']=512*1024**2
+        error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(world))
+        self.assertIn('no legal substep count',str(error))
+
+    def test_cache_admission_retains_old_world_policy(self):
+        for world in (self.stack(1,40),self.drop(.001,.001,2,mass=.001)):
+            with self.subTest(world=world['bodies'][0]['id']):
+                with self.assertRaises(physics.BackendError):
+                    physics._admit_world(world,'blender')
+                physics._admit_world(world,'blender',simulation_limits=False)
+                world['solver']['adapter_version']='wrong'
+                with self.assertRaises(physics.BackendError):
+                    physics._admit_world(world,'blender',simulation_limits=False)
+
+    def test_rebound_and_cache_policy_are_documented(self):
+        guide=(Path(__file__).resolve().parents[1]/'references'/'physics-backends.md').read_text()
+        self.assertIn('rebound and fall off',guide)
+        self.assertIn('verification, inspection, seeking or export',guide)
+        self.assertIn('rebound and fall off',str(self.backend.probe().limitations))
 
     def test_turned_box_half_extent_matches_its_corners(self):
         rotation=[.1,.2,.3,.86**.5];x,y,z,w=rotation;size=[1,.2,3];direction=[.3,-2,.7]
@@ -446,6 +543,29 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
             if file['path']==name:file.update(bytes=len(data),sha256=hashlib.sha256(data).hexdigest())
         manifest['usage']['output_bytes']=sum(file['bytes'] for file in manifest['files'])
         (cache/'cache.json').write_bytes(physics.canonical(manifest))
+
+    def test_old_coarse_cache_remains_readable_and_checked(self):
+        # Emulate the previous admission policy while producing a real cache.
+        world=deepcopy(self.world)
+        world['solver']['fixed_step']=dict(numerator=1,denominator=24)
+        world['gravity']=[0,-100,0]
+        world['frame_range']['end']=11
+        error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(world))
+        with patch.object(physics,'_admit_step_travel'):
+            prepared=self.backend.prepare(world,self.payloads)
+            try:
+                result=self.backend.simulate(prepared,verify_consumption=self.backend.backend_id=='blender')
+                cache=self.path/'old-cache'
+                self.backend.bake(result,cache)
+            finally:
+                self.backend.cleanup(prepared)
+        self.backend.verify(cache)
+        self.backend.inspect(cache,0)
+        physics.inspect_time(cache,physics.Fraction(0,1))
+        self.backend.export_animation(cache,self.path/'export')
+        with (cache/'states.json').open('ab') as stream:
+            stream.write(b' ')
+        error_code(self,'PHYSICS_CACHE_CORRUPT',lambda:self.backend.verify(cache))
 
     def test_valid_integral_float_manifest_lengths_are_normalized_before_io(self):
         cache=self.copy_cache()

@@ -118,15 +118,21 @@ than the world schema.
   Unsupported requests are rejected instead of discarded.
 - Dynamic masses may differ by at most20:1 across the world; more fails with
   `PHYSICS_MASS_UNSUPPORTED`. The bound does not make every impact inside it exact:
-  in Blender a0.5m box dropped2m or more could still sink through a0.2m box at
-  ratios as low as6:1, and smaller steps did not prevent it.
+  in Blender a0.5m box dropped2m or more could rebound and fall off a0.2m box at
+  ratios as low as6:1 even with zero restitution; smaller steps did not prevent it.
 - One solver step may carry a body across at most2/3 of the combined thickness of
   it and any collider it could meet; otherwise admission fails with
-  `PHYSICS_TIME_UNSUPPORTED` and names a sufficient `substeps`. Bullet tests contact
+  `PHYSICS_TIME_UNSUPPORTED`. When a legal setting suffices, the message names
+  a `substeps` value; source resource estimates can impose further limits. Bullet tests contact
   once per step, so faster travel can skip a thin collider. Speed is bounded from
   gravity, drop, initial velocity, forces and impulses. Kinematic motion, spin and
   speed passed on by collisions are not predicted. In measured drops nothing passed
   through at or below1/2; between1/2 and2/3 about one drop in six still did.
+  Requested angular velocity is also excluded; PyBullet does not check for missed
+  contacts after the run.
+- The new simulation limits do not block verification, inspection, seeking or export
+  of existing caches. Existing provenance, integrity and sample checks still apply;
+  a successful cache read does not mean its world meets the new simulation limits.
 - One collider per body with identity local transform, no sensor, group1 and
   mask`0xffffffff`. Both declared friction coefficients must agree and be<=1;
   Blender's single coefficient is not misrepresented as separate static/dynamic

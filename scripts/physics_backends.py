@@ -589,56 +589,102 @@ def _half_extent(body, direction):
     return sum(abs(sum(a*d for a, d in zip(axis, direction)))*size/2 for axis, size in zip(axes, shape['size']))
 
 
-def _admit_step_travel(world, backend):
-    """Refuse a solver step that can carry a body past another between contact checks.
-
-    A body's speed is bounded by the time its accelerations act and by the energy
-    they can give it on the way to a fixed collider at that collider's initial pose.
-    Kinematic motion, spin and speed passed on by collisions are not predicted here.
-    """
+def _step_travel_pairs(world, backend):
+    """Conservative linear travel bounds; spin and collision transfer are excluded."""
     step = float(_ratio(world['solver']['fixed_step']) / world['solver']['substeps'])
     fps = float(_ratio(world['fps']))
     duration = (world['frame_range']['end']-1)/fps + step
+    gravity = world['gravity']
+    gravity_size = math.hypot(*gravity)
     ceiling = world['solver'].get('stability', {}).get('max_linear_velocity', 50) if backend == 'pybullet' else math.inf
     dynamic = [body for body in world['bodies'] if body['mode'] == 'dynamic']
     fixed = [body for body in world['bodies'] if body['mode'] != 'dynamic']
-    launch, reached = {}, {}
+    driven, reached = {}, {}
     for body in dynamic:
-        mass, thrown = body['mass']['kilograms'], math.hypot(*body['linear_velocity'])
-        pulls = [(world['gravity'], duration)]
+        mass = body['mass']['kilograms']
+        extra = 0.
         for force in world['forces']:
             if body['id'] not in force['bodies'] or force['type'] not in ('force', 'impulse'):
                 continue
-            change = [x*force['strength']/mass for x in force['vector']]
-            if force['type'] == 'impulse':
-                thrown += math.hypot(*change)
-            else:
+            change = math.hypot(*force['vector'])*force['strength']/mass
+            if force['type'] == 'force':
                 frames = min(force['frame_range']['end'], world['frame_range']['end']) - force['frame_range']['start']
-                pulls.append((change, min(duration, frames/fps + step)))
-        launch[body['id']] = thrown
-        timed = thrown + sum(math.hypot(*pull)*seconds for pull, seconds in pulls)
+                change *= min(duration, frames/fps + step)
+            extra += change
+        driven[body['id']] = math.hypot(*body['linear_velocity']) + extra
+        timed = driven[body['id']] + gravity_size*duration
         size = body['colliders'][0]['shape'].get('size')
         radius = math.hypot(*size)/2 if size else body['colliders'][0]['shape']['radius']
         for other in fixed:
             offset = [b-a for a, b in zip(body['transform']['translation'], other['transform']['translation'])]
-            work = sum(max(0., sum(a*b for a, b in zip(pull, offset)) + _half_extent(other, pull) + radius*math.hypot(*pull))
-                       for pull, _ in pulls)
-            reached[body['id'], other['id']] = min(ceiling, timed,
-                math.sqrt(thrown*thrown + 2*work) + step*sum(math.hypot(*pull) for pull, _ in pulls))
+            work = max(0., sum(a*b for a, b in zip(gravity, offset)) + _half_extent(other, gravity) + radius*gravity_size)
+            # Forces and impulses may act after a fall or launch an excursion.
+            energy = math.sqrt(2*work) + driven[body['id']] + step*gravity_size
+            reached[body['id'], other['id']] = min(ceiling, timed, energy)
         reached[body['id']] = max((reached[body['id'], other['id']] for other in fixed), default=min(ceiling, timed))
     pairs = [(body, other, reached[body['id'], other['id']]) for body in dynamic for other in fixed]
-    pairs += [(body, other, max(reached[body['id']]+launch[other['id']], reached[other['id']]+launch[body['id']]))
-              for index, body in enumerate(dynamic) for other in dynamic[index+1:]]
-    for body, other, speed in pairs:
-        travel, thickness = speed*step, _thickness(body)+_thickness(other)
-        require(travel <= thickness*MAX_STEP_TRAVEL, 'PHYSICS_TIME_UNSUPPORTED',
-                'Solver step is too coarse: %s can travel up to %.6g m per step against %s, above 2/3 of their combined %.6g m thickness, and could pass through undetected. Use at least %d substeps or thicker colliders.' % (
-                    body['id'], travel, other['id'], thickness,
-                    math.ceil(world['solver']['substeps']*travel/(thickness*MAX_STEP_TRAVEL))),
-                category='capability-gap')
+    materials = {m['id']: m for m in world['materials']}
+    for index, body in enumerate(dynamic):
+        for other in dynamic[index+1:]:
+            a, b = body['id'], other['id']
+            speed = max(reached[a]+driven[b], reached[b]+driven[a])
+            # Equal damping and identical free-flight dynamics cancel common gravity.
+            ma = materials[body['colliders'][0]['material']]['linear_damping']
+            mb = materials[other['colliders'][0]['material']]['linear_damping']
+            if not fixed and ma == mb and body.get('sleep') == other.get('sleep'):
+                relative = math.hypot(*(x-y for x, y in zip(body['linear_velocity'], other['linear_velocity'])))
+                extra = driven[a]+driven[b]-math.hypot(*body['linear_velocity'])-math.hypot(*other['linear_velocity'])
+                speed = min(speed, relative+extra)
+            pairs.append((body, other, min(2*ceiling, speed)))
+    return step, pairs
 
 
-def _admit_world(value, backend):
+def _admit_step_travel(world, backend):
+    step, pairs = _step_travel_pairs(world, backend)
+    failures = [(body, other, speed) for body, other, speed in pairs
+                if speed*step > (_thickness(body)+_thickness(other))*MAX_STEP_TRAVEL]
+    if not failures:
+        return
+    body, other, speed = failures[0]
+    thickness = _thickness(body)+_thickness(other)
+    # Re-evaluate all pairs at each legal setting: the speed bound itself depends
+    # on the step, and clock, impulse and resource constraints also change.
+    candidate = deepcopy(world)
+    ratio = 1/(_ratio(world['fps'])*_ratio(world['solver']['fixed_step']))
+    maximum = min(1024, math.floor(1000/ratio))
+    suggestion = None
+    for count in range(world['solver']['substeps']+1, maximum+1):
+        candidate['solver']['substeps'] = count
+        clock_ratio = ratio*count
+        if backend == 'blender' and clock_ratio.denominator != 1:
+            continue
+        effective = _ratio(candidate['solver']['fixed_step']) / count
+        fps = _ratio(candidate['fps'])
+        if any((Fraction(force['frame_range']['start'], 1)/fps/effective).denominator != 1
+               for force in candidate['forces'] if force['type'] in ('impulse', 'angular-impulse')):
+            continue
+        steps = math.ceil(Fraction(candidate['frame_range']['end']-1, 1)/fps/effective)
+        job_steps = math.ceil(Fraction(candidate['frame_range']['end'], 1)/fps /
+                              _ratio(candidate['solver']['fixed_step']))*count
+        if max(steps, job_steps) > candidate['budgets']['steps'] or sum(len(force['bodies']) for force in candidate['forces'])*steps > 5_000_000:
+            continue
+        samples = steps+1 if backend == 'pybullet' else candidate['frame_range']['end']
+        allocation = len(candidate['bodies'])*samples*1024
+        budget = candidate['budgets']
+        if 512*1024**2+allocation > budget['memory_bytes'] or 8*1024**2+allocation > min(budget['cache_bytes'], budget['temporary_bytes'], budget['bake_file_bytes']):
+            continue
+        new_step, new_pairs = _step_travel_pairs(candidate, backend)
+        if all(v*new_step <= (_thickness(a)+_thickness(b))*MAX_STEP_TRAVEL for a,b,v in new_pairs):
+            suggestion = count
+            break
+    remedy = ('Use %d substeps (subject to source resource estimates) or thicker colliders.' % suggestion
+              if suggestion is not None else 'Use thicker colliders or reduce speeds, forces, gravity or fall distances; no legal substep count suffices within the clock and budgets.')
+    raise BackendError('PHYSICS_TIME_UNSUPPORTED',
+        'Solver step is too coarse: %s can travel up to %.6g m per step against %s, above 2/3 of their combined %.6g m thickness, and could pass through undetected. %s' %
+        (body['id'], speed*step, other['id'], thickness, remedy), category='capability-gap')
+
+
+def _admit_world(value, backend, *, simulation_limits=True):
     world = _world(value)
     solver, budget = world['solver'], world['budgets']
     require(solver['backend'] == backend and solver['adapter_version'] == ADAPTER_VERSION,
@@ -711,10 +757,11 @@ def _admit_world(value, backend):
                     require(abs(observed-target) <= max(expected)*1e-6,
                             'PHYSICS_INERTIA_UNSUPPORTED', 'Requested inertia differs from the native uniform primitive.', category='capability-gap')
     _admit_rigid_controls(world, backend)
-    masses = [body['mass']['kilograms'] for body in world['bodies'] if body['mode'] == 'dynamic']
-    require(max(masses) <= min(masses)*MAX_DYNAMIC_MASS_RATIO, 'PHYSICS_MASS_UNSUPPORTED',
-            'The heaviest dynamic body may weigh at most 20 times the lightest; larger ratios can crush or pass through the lighter body.', category='capability-gap')
-    _admit_step_travel(world, backend)
+    if simulation_limits:
+        masses = [body['mass']['kilograms'] for body in world['bodies'] if body['mode'] == 'dynamic']
+        require(max(masses) <= min(masses)*MAX_DYNAMIC_MASS_RATIO, 'PHYSICS_MASS_UNSUPPORTED',
+                'The heaviest dynamic body may weigh at most 20 times the lightest; larger ratios can cause unrealistic rebounds or penetration.', category='capability-gap')
+        _admit_step_travel(world, backend)
     return world, math.ceil(steps_per_frame)
 
 
@@ -1185,7 +1232,7 @@ class BlenderBackend:
                       'Central global effectors, native kinematic translation and sleep controls are implemented; basic readiness smoke does not exercise them.',
                       'Direct off-center forces, torque, impulses, initial velocity, shifted COM and custom inertia lack an admitted Blender API.',
                       'Nonzero additional contact skin is unsupported; native shape margin property is not evidence of extra separation.',
-                      'Dynamic masses may differ by at most 20:1, and one solver step may cross at most 2/3 of two colliders combined thickness; heavy impacts within 20:1 can still sink into a lighter body.',
+                      'Dynamic masses may differ by at most 20:1, and one solver step may cross at most 2/3 of two colliders combined thickness; a heavy box can still rebound and fall off a lighter box within 20:1 even with zero restitution.',
                       'CPU Bullet only; GPU rendering hardware does not establish physics acceleration.',
                       'Blender does not expose its embedded Bullet version separately.',
                       'Numerical recomputation is not promised deterministic; verified cache replay is supported.',
@@ -1373,6 +1420,7 @@ class PyBulletBackend(BlenderBackend):
         categories={name:FeatureCapability('unsupported',False,'No adapter implementation for this category.') for name in ALL_CATEGORIES}
         limitations=('Optional PyBullet3.2.7; not installed or imported by normal2D workflows.',
                      'Dynamic masses may differ by at most 20:1, and one solver step may cross at most 2/3 of two colliders combined thickness.',
+                     'Spin, including requested angular velocity, is not counted in travel admission; PyBullet does not check for missed contacts after a run.',
                      'DIRECT CPU only; distinct numerical behavior from Blender.',
                      'Only box/sphere rigid bodies, fixed stepping and actual contacts are implemented.',
                      'Bounded native force/torque/one-step integrated impulses, initial velocities and inertial frames are implemented; basic readiness smoke does not exercise these controls.',
@@ -1651,7 +1699,7 @@ def _read_cache_impl(root, *, expected_world_sha256=None):
         require(manifest['backend']['id']=='pybullet' or 'solver-states.json' not in payloads,
                 'PHYSICS_CACHE_CORRUPT','Blender solver-substep cache extraction is unsupported.',category='cache-corruption')
         world = _world(parse(payloads['world.json']))
-        _admit_world(world,manifest['backend']['id'])
+        _admit_world(world,manifest['backend']['id'], simulation_limits=False)
         require(total+len(manifest_payload)<=min(world['budgets']['cache_bytes'],world['budgets']['temporary_bytes'],MAX_CACHE_BYTES) and
                 all(file['bytes']<=world['budgets']['bake_file_bytes'] for file in manifest['files']),
                 'PHYSICS_CACHE_CORRUPT','Actual retained cache files/manifest exceed bound world budgets.',category='cache-corruption')
