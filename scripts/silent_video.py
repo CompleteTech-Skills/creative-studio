@@ -181,7 +181,8 @@ def _image_unchecked(data, expected=None):
 def _image(data, expected=None):
     try:
         return _image_unchecked(data, expected)
-    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+    # Pillow leaks IndexError for a cut-short iCCP chunk after the pixels.
+    except (OSError, SyntaxError, IndexError, Image.DecompressionBombError) as exc:
         raise ValueError('invalid or unsafe PNG frame') from exc
 
 

@@ -538,6 +538,26 @@ class SilentContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'transparency'):
             video.build_source(self.root, [path.name], fps={'numerator': 24, 'denominator': 1})
 
+    def test_cut_short_color_profile_after_pixels_is_rejected(self):
+        frame = (self.root / self.paths[0]).read_bytes()
+        path = self.root / 'profile.png'
+
+        def build(profile):
+            # Insert the chunk after the pixels, before the 12-byte IEND chunk.
+            body = b'iCCP' + profile
+            path.write_bytes(frame[:-12] + struct.pack('>I', len(profile)) + body +
+                             struct.pack('>I', zlib.crc32(body)) + frame[-12:])
+            return video.build_source(self.root, [path.name], fps={'numerator': 24, 'denominator': 1})
+        for profile in (b'', b'name\x00'):
+            with self.subTest(profile=profile):
+                with self.assertRaisesRegex(ValueError, 'invalid or unsafe PNG frame'):
+                    build(profile)
+                with self.assertRaisesRegex(ValueError, 'invalid or unsafe PNG frame'):
+                    video._image(path.read_bytes())
+        # A complete chunk in the same place is still accepted, pixels unchanged.
+        build(b'name\x00\x00' + zlib.compress(b'profile'))
+        self.assertEqual(video._image(path.read_bytes()).tobytes(), video._image(frame).tobytes())
+
     def test_mismatched_frame_dimensions_are_rejected(self):
         Image.new('RGB', (32, 48)).save(self.root / self.paths[-1])
         with self.assertRaises(ValueError):
