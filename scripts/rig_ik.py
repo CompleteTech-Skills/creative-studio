@@ -418,6 +418,33 @@ def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str)
                 len(constraints))
 
 
+def _cross_term_magnitudes(left, right):
+    """Sum the two product magnitudes for each cross product component."""
+    return left[[1, 2, 0]] * right[[2, 0, 1]] + left[[2, 0, 1]] * right[[1, 2, 0]]
+
+
+def _pole_determinant(axis, joint, toward, axis_error, joint_error, pole_error):
+    """Return the scalar triple product and its coordinate and arithmetic error."""
+    cross = np.cross(joint, toward)
+    determinant = np.dot(axis, cross)
+    linear_error = (np.dot(np.abs(cross), axis_error)
+                    + np.dot(np.abs(np.cross(toward, axis)), joint_error)
+                    + np.dot(np.abs(np.cross(axis, joint)), pole_error))
+    axis_abs, joint_abs, pole_abs = np.abs(axis), np.abs(joint), np.abs(toward)
+    # Expand the remaining terms with two or three perturbed coordinates.
+    mixed_error = (
+        np.dot(axis_abs + axis_error, _cross_term_magnitudes(joint_error, pole_error))
+        + np.dot(axis_error, _cross_term_magnitudes(joint_error, pole_abs)
+                 + _cross_term_magnitudes(joint_abs, pole_error)))
+    # Bound rounding in the determinant and its error terms by the sum of the
+    # six absolute products. Each term has two multiplications and at most
+    # three additions or subtractions in the cross and dot products.
+    magnitude = np.dot(axis_abs + axis_error,
+                       _cross_term_magnitudes(joint_abs + joint_error, pole_abs + pole_error))
+    rounding_error = 8 * np.finfo(float).eps * magnitude
+    return determinant, linear_error + mixed_error + rounding_error
+
+
 def _matched_nested_fold(points, target, pole):
     """Recognize an already satisfied pole when its neighbor axes are ill-conditioned."""
     if not np.array_equal(points[-1], target):
@@ -438,35 +465,31 @@ def _matched_nested_fold(points, target, pole):
     match_error = _matching_pole_error(points, reach, reach_axis)
     if match_error is None:
         return False
-    # Bound the scalar triple product that measures projected misalignment.
-    # Each coordinate has its own resolution; only its contribution to the
-    # triple product can affect the pole test.
-    eps = np.finfo(float).eps
     for i, (axis, length) in enumerate(zip(axes, lengths), 1):
         if length < 1e-8:
             continue
         previous_error = _coordinate_resolution(points[i-1])
-        axis_error = _coordinate_resolution(points[i+1]) + previous_error
-        axis = axis / length
+        axis_error = _coordinate_resolution(points[i+1]) + previous_error + _coordinate_resolution(axis)
         if np.linalg.norm(axis_error) >= length * .01:
             return False
-        axis_error = 2 * (axis_error + np.abs(axis) * np.dot(np.abs(axis), axis_error)) / length
+        axis = axis / length
+        # The determinant uses the same divisor for each axis component, so
+        # only the componentwise division error affects the coplanarity test.
+        axis_error = axis_error / length + _coordinate_resolution(axis)
         joint = points[i] - points[i-1]
         toward = pole - points[i-1]
-        joint_error = _coordinate_resolution(points[i]) + previous_error
-        pole_error = _coordinate_resolution(pole) + previous_error + match_error
-        triple_error = (np.dot(np.abs(np.cross(joint, toward)), axis_error)
-                        + np.dot(np.abs(np.cross(toward, axis)), joint_error)
-                        + np.dot(np.abs(np.cross(axis, joint)), pole_error)
-                        + 64 * eps * np.linalg.norm(joint) * np.linalg.norm(toward))
-        joint -= axis * np.dot(joint, axis)
-        toward -= axis * np.dot(toward, axis)
+        joint_error = _coordinate_resolution(points[i]) + previous_error + _coordinate_resolution(joint)
+        pole_error = _coordinate_resolution(pole) + previous_error + _coordinate_resolution(toward) + match_error
+        # Components parallel to the axis cancel in the determinant. Compute
+        # it from the offsets, and use the projections to scale the bound and
+        # check that the joint and pole point to the same side of the axis.
+        determinant, triple_error = _pole_determinant(axis, joint, toward, axis_error, joint_error, pole_error)
+        joint, _ = _pole_projection(axis, joint)
+        toward, _ = _pole_projection(axis, toward)
         jlen, plen = np.linalg.norm(joint), np.linalg.norm(toward)
         if jlen == 0 or plen < POLE_PROJECTION_CUTOFF or np.dot(joint, toward) <= 0:
             return False
-        sine = np.linalg.norm(np.cross(joint, toward)) / (jlen * plen)
-        uncertainty = triple_error / (jlen * plen)
-        if not sine <= uncertainty <= .01:
+        if not abs(determinant) <= triple_error <= .01 * jlen * plen:
             return False
     return True
 
