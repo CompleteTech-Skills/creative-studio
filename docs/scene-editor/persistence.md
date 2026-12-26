@@ -37,11 +37,13 @@ parent revision, transaction identity, operation label and request digest.
 `sha256` in the API is the canonical hash of this inventory, not a screenshot or
 an unverified caller-supplied asset list.
 
-An OS lock serializes writers. The expected revision and optional inventory hash
+An OS lock serializes writers. Each writer checks the opened directory identity
+and repository metadata under the lock. Reopen the project after replacement.
+The expected revision and inventory hash (optional in Python, required over HTTP)
 are checked under that lock. A stale client gets `EDITOR3D_STALE`; no automatic
 rebase or overwrite occurs. Repeating the same transaction identifier with the
 same request returns the original acknowledged revision. Reusing an identifier
-with changed content fails. A returned revision means HEAD publication finished;
+with changed content or a different base fails. A returned revision means HEAD publication finished;
 exceptions before acknowledgement retain the last valid HEAD or an inspectable
 journal. A client should reload before reapplying a rejected optimistic edit.
 
@@ -62,8 +64,9 @@ native payloads. A genuinely interrupted unverified build can be rolled back wit
 identity and an attempt-specific marker. If a different directory occupies that
 name, or a legacy building journal lacks proof of ownership for an existing
 stage, discard preserves both the directory and the journal for inspection.
-If the stage exists before its identity reaches the journal, it also requires
-inspection. Discard only moves stages with recorded ownership. It needs a
+During setup an explicit null identity allows discard to remove an empty real
+directory or one containing only its own empty marker directory. Anything else
+requires inspection. Discard only moves stages with recorded ownership. It needs a
 writable parent directory on the same filesystem as the repository.
 If traversal encounters a quota, an invalid path, a link or an unreadable
 descendant, discard retains the owned directory intact beside the repository
@@ -71,7 +74,10 @@ and returns its path in `retained_stage`. This field also identifies a stage
 left there by an interrupted cleanup. Retained directories stay available for
 manual inspection and take up space until removed separately. The exact discarded
 journal moves to `failed/` for retained diagnosis. Other writes remain blocked
-until recovery or that explicit discard. External import/render job recovery
+until recovery or that explicit discard. Use the Python API for recovery after
+stopping the viewer. A failure reported late in a save can leave a verified edit
+that recovery will finish. Check the saved revision before retrying the edit.
+External import/render job recovery
 stays with those job owners.
 
 ## Undo, redo, drag and autosave
@@ -127,11 +133,45 @@ trusted code, never deserialized from an HTTP request or loaded from a project.
 
 ## Resource limits and validation
 
-Defaults allow 256 retained revisions, 128 interactive history entries, a 1 GiB
-repository, 64 MiB per file, 10,000 files and bounded directory traversal. Limits
-can be lowered at creation. When retention is full, new edits fail explicitly;
-export/archive and begin a new repository instead of deleting old provenance.
-The existing native Scene3D budgets also apply and may be stricter.
+The defaults cap storage at 256 revisions including import, 128 interactive
+history entries, 1 GiB total, 64 MiB per file and 10,000 files. Traversal is
+also bounded. Creation can lower these limits. Each transaction needs room for
+a journal, which discard retains as a failure receipt. Undo and redo also write
+revisions and can fail at capacity.
+
+Each revision copies its full native project. On the supplied example, eight
+native files grow by three per scene edit (previous project, new scene and new
+shot). Edit 19 would need 65 files and exceeds the native 64-file allowance.
+With the maximum native file allowance of 4,096, the repository file cap
+stops the same sequence at edit 79. Other budgets may bind sooner.
+
+Archive the original for its history. A new repository resets editor history
+but retains the native files. To continue the example at its native file
+limit, copy the selected snapshot to a new directory and raise the file
+allowance on that copy. Pass the active scene explicitly whenever the project
+contains multiple scenes. Keep the original revision untouched.
+
+```python
+import json
+import shutil
+from pathlib import Path
+from scene3d_contracts import canonical_bytes
+
+repo.archive("before-continuation.zip")
+saved = repo.snapshot()
+native = repo.native_snapshot(saved["revision"], saved["sha256"])
+working = Path("continuation-source")
+shutil.copytree(native["root"], working)
+manifest = working / "project.json"
+project = json.loads(manifest.read_bytes())
+project["budgets"]["max_files"] = 256  # raised from 64 for this example
+manifest.write_bytes(canonical_bytes(project))
+continued = EditorRepository.create(working, "continued", scene_path=native["scene_path"])
+```
+
+If only editor retention is full, import the selected native root directly
+with its scene path. If a native hard limit is reached, reimport alone
+cannot make space. The editor does not compact native history.
 
 Run:
 

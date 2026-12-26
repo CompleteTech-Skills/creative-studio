@@ -229,6 +229,55 @@ class EditorHttpTests(unittest.TestCase):
         request = Request(self.base + route, headers=all_headers, data=data)
         return urlopen(request, timeout=10)
 
+    def test_mutations_require_exact_hash_before_dispatch(self):
+        from editor3d_repository import EditorRepository
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as directory:
+            repository = EditorRepository.create(ROOT / 'examples/scene3d-contracts', Path(directory) / 'saved')
+            self.server.repository = repository
+            commands = dict(schema_version=1, commands=[dict(operation='configure-world',
+                parameters=dict(properties=dict(exposure=1)))])
+            for route in ('commands', 'undo', 'redo'):
+                before = repository.snapshot()
+                for digest in (None, 42, 'A' * 64, 'a' * 63, 'g' * 64, 'a' * 64 + '\n'):
+                    request = dict(expected_revision=before['revision'], expected_sha256=digest, transaction_id=route)
+                    if route == 'commands':
+                        request['commands'] = commands
+                    with self.subTest(route=route, digest=digest), self.assertRaises(HTTPError) as caught:
+                        self.fetch('/api/' + route, data=json.dumps(request).encode(),
+                                   headers={'Content-Type': 'application/json'})
+                    self.assertEqual(json.load(caught.exception)['error']['code'], 'EDITOR3D_VIEW_FIELDS')
+                self.assertEqual(repository.snapshot(), before)
+                if route == 'commands':
+                    repository.apply(0, commands, 'edit')
+                elif route == 'undo':
+                    repository.undo(1, 'back')
+
+    def test_snapshot_keeps_native_io_paths_private(self):
+        from editor3d_repository import EditorRepository
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        with TemporaryDirectory() as directory:
+            repo = EditorRepository.create(ROOT / 'examples/scene3d-contracts', Path(directory) / 'saved')
+            self.server.repository = repo
+            original = os.open
+            def deny(path, *args, **kwargs):
+                if Path(path).name == 'triangle.obj':
+                    raise PermissionError(str(path))
+                return original(path, *args, **kwargs)
+            with patch('os.open', side_effect=deny):
+                with self.assertRaises(RigError) as caught:
+                    repo.snapshot()
+                self.assertEqual(caught.exception.report['code'], 'EDITOR3D_FILE')
+                self.assertNotIn(directory, str(caught.exception))
+                with self.assertRaises(HTTPError) as response:
+                    self.fetch('/api/snapshot')
+                self.assertNotIn(Path(directory).name, str(json.load(response.exception)))
+            for error in (OSError(directory), RigError('EDITOR3D_FILE', directory, asset=directory)):
+                with patch.object(repo, 'snapshot', side_effect=error), self.assertRaises(HTTPError) as response:
+                    self.fetch('/api/snapshot')
+                self.assertNotIn(Path(directory).name, str(json.load(response.exception)))
+
     def test_actual_http_snapshot_and_offline_assets(self):
         with self.fetch('/api/snapshot') as response:
             snapshot = json.load(response)
@@ -297,6 +346,7 @@ class EditorHttpTests(unittest.TestCase):
     def test_auth_origin_and_static_path_boundaries(self):
         for route, options in (
             ('/api/snapshot', dict(token=False)),
+            ('/api/snapshot', dict(token=False, headers={'Authorization': 'Bearer wrong'})),
             ('/api/snapshot', dict(headers={'Origin': 'https://evil.invalid'})),
             ('/api/snapshot', dict(headers={'Host': 'evil.invalid'})),
             ('/editor/../../scripts/editor3d_viewer.py', {}),
@@ -316,7 +366,7 @@ class EditorHttpTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(),payload)
         path.write_bytes(payload+b'changed')
         with self.assertRaises(RigError):self.server.upload_path(receipt['upload_id'])
-        for name in ('../source.obj','%2e%2e%2fsource.obj','C:%5csource.obj'):
+        for name in ('dir/source.obj','../source.obj','%2e%2e%2fsource.obj','C:%5csource.obj'):
             with self.subTest(name=name),self.assertRaises(HTTPError):
                 self.fetch('/api/uploads',data=payload,headers={'Content-Type':'application/octet-stream','X-Filename':name})
 
@@ -502,6 +552,70 @@ class EditorPersistentBrowserTests(unittest.TestCase):
                         browser.close()
             finally:
                 server.shutdown(); server.server_close(); thread.join(timeout=5)
+
+    def test_mixed_axis_rotation_and_history_conflicts_in_two_windows(self):
+        from math import pi
+        from tempfile import TemporaryDirectory
+        from editor3d_repository import EditorRepository
+        from editor3d_adapters import euler_to_quaternion
+        from playwright.sync_api import sync_playwright, expect
+        from browser_runtime import launch_chromium
+
+        with TemporaryDirectory() as directory, sync_playwright() as runtime:
+            repo = EditorRepository.create(ROOT / 'examples/scene3d-contracts', Path(directory) / 'saved')
+            with EditorServer(repo) as server:
+                browser = launch_chromium(runtime)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    def open_window():
+                        page = browser.new_page(viewport={'width': 1400, 'height': 900})
+                        page.goto(server.url)
+                        page.wait_for_function('() => window.editorReady === true')
+                        page.locator('[data-id="mesh"]').click()
+                        return page
+
+                    def edit(page, axis, revision):
+                        field = page.get_by_label('rotation ' + axis, exact=True)
+                        field.fill('90')
+                        field.press('Tab')
+                        expect(page.locator('#status')).to_have_text(f'Saved revision {revision}')
+
+                    first = open_window()
+                    edit(first, 'X', 1)
+                    other = open_window()
+                    edit(first, 'Z', 2)
+                    expected = euler_to_quaternion([pi / 2, 0, pi / 2])
+                    for repository in (repo, EditorRepository(repo.root)):
+                        mesh = next(n for n in repository.snapshot()['scene']['nodes'] if n['id'] == 'mesh')
+                        for actual, target in zip(mesh['transform']['rotation'], expected, strict=True):
+                            self.assertAlmostEqual(actual, target)
+                    other.click('#undo')
+                    expect(other.locator('#diagnostic')).to_contain_text('Reload and reapply')
+                    self.assertEqual(other.evaluate('window.hatchEditor.snapshot.revision'), 2)
+                    for page in (other, open_window()):
+                        for axis, angle in zip('XYZ', ('90', '0', '90')):
+                            expect(page.get_by_label('rotation ' + axis, exact=True)).to_have_value(angle)
+                    other.click('#undo')
+                    other.wait_for_function('() => window.hatchEditor.snapshot.revision === 3')
+                    expect(other.locator('#redo')).to_be_enabled()
+                    first.click('#refresh')
+                    first.wait_for_function('() => window.hatchEditor.snapshot.revision === 3')
+                    first.click('#redo')
+                    first.wait_for_function('() => window.hatchEditor.snapshot.revision === 4')
+                    other.route('**/api/snapshot', lambda route: route.abort())
+                    other.click('#redo')
+                    expect(other.locator('#diagnostic')).to_contain_text('Could not refresh')
+                    expect(other.locator('#diagnostic')).to_contain_text('Reload and reapply')
+                    other.unroute('**/api/snapshot')
+                    other.click('#redo')
+                    expect(other.locator('#redo')).to_be_disabled()
+                    other.wait_for_function('() => window.hatchEditor.snapshot.revision === 4')
+                    self.assertEqual(repo.snapshot()['revision'], 4)
+                finally:
+                    browser.close()
+                    server.shutdown()
+                    thread.join(timeout=5)
 
     def test_numeric_group_undo_redo_and_reopen_are_real_native_edits(self):
         from tempfile import TemporaryDirectory

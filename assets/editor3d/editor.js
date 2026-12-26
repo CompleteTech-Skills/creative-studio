@@ -326,14 +326,8 @@ async function commit(commands) {
     clearDiagnostic();
     $("status").textContent = "Saved revision " + revision;
   } catch (error) {
-    diagnostic(error);
     if (currentSnapshot === acknowledged) clearPreview();
-    try {
-      await reload(false);
-    } catch (refreshError) {
-      diagnostic(error.message + " Could not refresh the saved revision: " + refreshError.message);
-      $("status").textContent = "Showing last acknowledged revision " + revision + ".";
-    }
+    await refreshAfterRejection(error);
   } finally {
     setBusy(false);
   }
@@ -871,7 +865,7 @@ function inspect() {
     return;
   }
   const channels = drag && !transformReason(id) ? localTransform(object) : node.transform;
-  const euler = new THREE.Euler().setFromQuaternion(new THREE.Quaternion().fromArray(channels.rotation), "XYZ");
+  const euler = new THREE.Euler().setFromQuaternion(new THREE.Quaternion().fromArray(channels.rotation), "ZYX");
   const values = {
     translation: channels.translation,
     rotation: [euler.x, euler.y, euler.z].map(THREE.MathUtils.radToDeg),
@@ -921,7 +915,7 @@ function numeric(kind, index, value) {
     const object = objects.get(id),
       transform = localTransform(object);
     if (kind === "rotation") {
-      const e = new THREE.Euler().setFromQuaternion(object.quaternion, "XYZ");
+      const e = new THREE.Euler().setFromQuaternion(object.quaternion, "ZYX");
       e["xyz"[index]] = THREE.MathUtils.degToRad(number);
       transform.rotation = new THREE.Quaternion().setFromEuler(e).toArray();
     } else transform[kind][index] = number;
@@ -1325,6 +1319,15 @@ $("time").oninput = () => {
   mixers.forEach((x) => x.mixer.setTime(animationTime));
   $("clock").textContent = animationTime.toFixed(2) + " s";
 };
+async function refreshAfterRejection(error) {
+  try {
+    await reload(false);
+    diagnostic(error);
+  } catch (refreshError) {
+    diagnostic(error.message + " Could not refresh the saved revision: " + refreshError.message);
+    $("status").textContent = "Showing last acknowledged revision " + revision + ".";
+  }
+}
 async function historyCommand(name) {
   if (rejectPendingEdit()) return;
   setBusy(true);
@@ -1338,7 +1341,7 @@ async function historyCommand(name) {
     );
     if (displayed !== false) clearDiagnostic();
   } catch (e) {
-    diagnostic(e);
+    await refreshAfterRejection(e);
   } finally {
     setBusy(false);
   }

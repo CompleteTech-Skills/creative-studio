@@ -126,7 +126,10 @@ def project_components(root, snapshot, *, max_vertices, max_resource_bytes, max_
             used += count
             resource_bytes += encoded_resources
         except (RigError, ValueError, OSError, KeyError, TypeError, UnicodeError) as error:
+            message = str(error)
+            if isinstance(error, OSError) or '/' in message or '\\' in message:
+                message = 'Could not load native component.'
             if key is not None and key not in cache:
-                cache[key] = {'error': str(error)}
-            projections[node['id']] = dict(format='unavailable', message=str(error))
+                cache[key] = {'error': message}
+            projections[node['id']] = dict(format='unavailable', message=message)
     return projections, used

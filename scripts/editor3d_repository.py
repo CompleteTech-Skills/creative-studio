@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from functools import wraps
 import hashlib
 import io
 from itertools import chain
@@ -57,6 +58,13 @@ def _archive_snapshot(source):
         data = capture(stream)
         _require(len(data) == info.st_size, 'ARCHIVE', 'Archive changed while reading.')
         return data
+
+
+def _write_member(archive, name, payload):
+    info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+    info.create_system = 3
+    info.external_attr = (stat.S_IFREG | 0o600) << 16
+    archive.writestr(info, payload, compress_type=_archive_compression(payload))
 
 
 def _archive_compression(payload):
@@ -185,9 +193,28 @@ def _replay_history(records, maximum):
     return head
 
 
+def _repository_io(function):
+    """Keep OS paths in the exception chain, outside public diagnostics."""
+    @wraps(function)
+    def checked(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except RigError as exc:
+            if exc.report['code'] == 'RIG_BUSY' or not (
+                    isinstance(exc.__cause__, OSError) or
+                    any(re.search(r'(?<!\w)/', str(value)) or '\\' in str(value) for value in exc.report.values())):
+                raise
+            raise RigError(exc.report['code'], 'Could not verify repository data.',
+                           stage='editor3d-repository') from exc
+        except OSError as exc:
+            code = 'EDITOR3D_ARCHIVE' if function.__name__ in ('archive', 'restore_archive') else 'EDITOR3D_FILE'
+            raise RigError(code, 'Could not access repository files.', stage='editor3d-repository') from exc
+    return checked
+
+
 def _read_json(path):
     try:
-        _require(not path.is_symlink() and path.is_file(), 'FILE', 'Expected regular metadata: ' + str(path))
+        _require(not path.is_symlink() and path.is_file(), 'FILE', 'Expected regular repository metadata.')
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
         with os.fdopen(fd, 'rb') as stream:
             import stat
@@ -198,7 +225,7 @@ def _read_json(path):
         _require(isinstance(value, dict), 'FILE', 'Metadata must be a JSON object.')
         return value
     except OSError as exc:
-        raise RigError('EDITOR3D_FILE', str(exc), stage='editor3d-repository') from exc
+        raise RigError('EDITOR3D_FILE', 'Could not read repository data.', stage='editor3d-repository') from exc
 
 
 def _sync_directory(path):
@@ -286,7 +313,7 @@ def _regular_bytes(root, name, expected, max_bytes):
                  hashlib.sha256(payload).hexdigest() == expected['sha256'], 'HASH', 'Resource bytes changed: ' + name)
         return payload
     except OSError as exc:
-        raise RigError('EDITOR3D_FILE', str(exc), stage='editor3d-repository', asset=name) from exc
+        raise RigError('EDITOR3D_FILE', 'Could not read repository data.', stage='editor3d-repository', asset=name) from exc
 
 
 def _portable_alias(name):
@@ -386,6 +413,7 @@ class EditorRepository:
     ``apply`` accepts the native Scene3D command batch (not executable callbacks).
     The complete native owner must be installed; absence fails explicitly.
     """
+    @_repository_io
     def __init__(self, root):
         given = Path(root).absolute()
         _require(not given.is_symlink() and given.is_dir(), 'FILE', 'Open an existing editor repository.')
@@ -404,6 +432,7 @@ class EditorRepository:
         self._head()
 
     @classmethod
+    @_repository_io
     def create(cls, source, destination, *, identifier='editor-project', scene_path=None, limits=None):
         """Capture a verified native project at a new exclusive destination."""
         _check_id(identifier)
@@ -417,8 +446,9 @@ class EditorRepository:
             revision = stage / 'revisions' / '00000000'; revision.mkdir(parents=True)
             bundle = _copy_closure(Path(source), revision / 'native', limits)
             scenes = [r['path'] for r in bundle['project']['scenes']]
-            scene_path = scene_path or (scenes[0] if scenes else None)
-            _require(scene_path in scenes, 'SCENE', 'Select a scene in the native project.')
+            if scene_path is None and len(scenes) == 1:
+                scene_path = scenes[0]
+            _require(scene_path in scenes, 'SCENE', 'Specify scene_path for a scene in the native project.')
             closure = _digest(bundle['inventory'])
             record = dict(schema_version=FORMAT, revision=0, parent=None, snapshot_sha256=closure,
                           project_sha256=bundle['inventory']['project.json']['sha256'], scene_path=scene_path,
@@ -487,6 +517,7 @@ class EditorRepository:
     def _history_at(self, revision):
         return _replay_history((self._record(i) for i in range(revision + 1)), self.limits['max_history'])
 
+    @_repository_io
     def snapshot(self, revision=None):
         head = self._head(verify_history=True)
         record = self._committed_record(head['revision'] if revision is None else revision, head)
@@ -498,6 +529,7 @@ class EditorRepository:
                     scene=deepcopy(bundle['documents'][record['scene_path']]), scene_path=record['scene_path'],
                     undo_available=bool(head['undo']), redo_available=bool(head['redo']))
 
+    @_repository_io
     def native_snapshot(self, revision, expected_sha256):
         """Verified immutable source reference for native render/import owners.
 
@@ -510,6 +542,7 @@ class EditorRepository:
         return dict(root=self._native_root(revision), revision=revision, sha256=expected_sha256,
                     scene_path=record['scene_path'], inventory=deepcopy(record['inventory']))
 
+    @_repository_io
     def read_file(self, path, snapshot_sha256):
         _require(isinstance(snapshot_sha256, str) and re.fullmatch('[0-9a-f]{64}', snapshot_sha256), 'HASH', 'Use an exact snapshot digest.')
         head = self._head()
@@ -524,17 +557,23 @@ class EditorRepository:
         _require(type(expected_revision) is int and expected_revision == head['revision'] and
                  (expected_sha256 is None or expected_sha256 == head['sha256']), 'STALE', 'Reload and reapply against the current revision.')
 
-    def _existing_transaction(self, head, transaction_id, request_hash):
+    def _existing_transaction(self, head, transaction_id, request_hash, expected_revision, expected_sha256):
         for revision in range(head['revision'] + 1):
             record = self._record(revision)
             if record['transaction_id'] == transaction_id:
                 _require(record['request_sha256'] == request_hash, 'IDEMPOTENCY', 'Transaction identifier was used for different content.')
+                parent = record['parent']
+                _require(type(expected_revision) is int and expected_revision == parent and
+                         (expected_sha256 is None or expected_sha256 == self._record(parent)['snapshot_sha256']),
+                         'IDEMPOTENCY', 'Transaction identifier was used with a different base.')
                 return self.snapshot(revision)
         return None
 
     def _space(self, next_revision, estimate):
         _require(next_revision < self.limits['max_revisions'], 'LIMIT', 'Revision budget reached; export and start a new repository.')
-        used = sum(_scan(self.root, self.limits).values())
+        files = _scan(self.root, self.limits)
+        _require(len(files) < self.limits['max_files'], 'LIMIT', 'No room for a transaction journal.')
+        used = sum(files.values())
         _require(used + estimate <= self.limits['max_bytes'], 'LIMIT', 'Retained repository byte budget exceeded.')
 
     def _commit(self, head, transaction_id, request, label, action, build,
@@ -553,14 +592,14 @@ class EditorRepository:
                        expected_revision=head['revision'], expected_sha256=head['sha256'], revision=revision,
                        status='building', new_head=None, stage=stage.name, stage_identity=None)
         _write_metadata(journal, pending)
-        _sync_directory(self.root)
-        stage.mkdir(mode=0o700)
-        marker = stage / _stage_marker(stage.name)
-        marker.mkdir(mode=0o700)
-        pending['stage_identity'] = _stage_identity(stage)
-        _sync_directory(stage)
-        _write_metadata(journal, pending)
         try:
+            _sync_directory(self.root)
+            stage.mkdir(mode=0o700)
+            marker = stage / _stage_marker(stage.name)
+            marker.mkdir(mode=0o700)
+            pending['stage_identity'] = _stage_identity(stage)
+            _sync_directory(stage)
+            _write_metadata(journal, pending)
             scene_path = build(stage / 'native')
             bundle = load_project(stage / 'native')
             _require(expected_inventory is None or bundle['inventory'] == expected_inventory,
@@ -610,15 +649,17 @@ class EditorRepository:
                 self._pending_autosave = (time.monotonic(), (snapshot['revision'], snapshot['sha256']))
         return snapshot
 
+    @_repository_io
     def apply(self, expected_revision, commands, transaction_id, *, expected_sha256=None, label='Edit scene',
               schedule_autosave=False):
         _check_id(transaction_id)
         request = dict(action='apply', commands=commands, label=label)
         _require(isinstance(label, str) and 1 <= len(label) <= 256 and len(_bytes(request)) <= MAX_COMMAND_BYTES,
                  'COMMAND', 'Command batch exceeds limits.')
-        with job_lock(self.root):
+        with self._writer():
             head = self._head(verify_history=True)
-            previous = self._existing_transaction(head, transaction_id, _digest(request))
+            previous = self._existing_transaction(head, transaction_id, _digest(request),
+                                                  expected_revision, expected_sha256)
             if previous is not None: return previous
             self._check_expected(head, expected_revision, expected_sha256)
             record = self._record(head['revision'])
@@ -647,9 +688,10 @@ class EditorRepository:
                  *, schedule_autosave=False):
         _check_id(transaction_id)
         request = dict(action=action, target=target)
-        with job_lock(self.root):
+        with self._writer():
             head = self._head(verify_history=True)
-            previous = self._existing_transaction(head, transaction_id, _digest(request))
+            previous = self._existing_transaction(head, transaction_id, _digest(request),
+                                                  expected_revision, expected_sha256)
             if previous is not None: return previous
             self._check_expected(head, expected_revision, expected_sha256)
             if action in ('undo', 'redo'):
@@ -665,17 +707,21 @@ class EditorRepository:
             return self._commit(head, transaction_id, request, action.capitalize(), action, build,
                                 schedule_autosave=schedule_autosave, expected_inventory=original['inventory'])
 
+    @_repository_io
     def undo(self, expected_revision, transaction_id, *, expected_sha256=None, schedule_autosave=False):
         return self._restore(expected_revision, transaction_id, 'undo', expected_sha256=expected_sha256,
                              schedule_autosave=schedule_autosave)
 
+    @_repository_io
     def redo(self, expected_revision, transaction_id, *, expected_sha256=None, schedule_autosave=False):
         return self._restore(expected_revision, transaction_id, 'redo', expected_sha256=expected_sha256,
                              schedule_autosave=schedule_autosave)
 
+    @_repository_io
     def restore_revision(self, revision, expected_revision, transaction_id, *, expected_sha256=None):
         return self._restore(expected_revision, transaction_id, 'restore', revision, expected_sha256)
 
+    @_repository_io
     def history(self):
         head = self._head()
         return [{key: value for key, value in self._record(n).items() if key != 'inventory'}
@@ -716,6 +762,7 @@ class EditorRepository:
                      'RECOVERY', 'Invalid journal head.')
         return item
 
+    @_repository_io
     def recovery(self):
         """Report interrupted attempts without applying or discarding evidence."""
         head = self._head(); result=[]
@@ -766,9 +813,10 @@ class EditorRepository:
                  'HASH', 'Revision project digest differs from the verified native project.')
         return record
 
+    @_repository_io
     def recover(self, transaction_id, expected_revision, *, expected_sha256=None):
         _check_id(transaction_id)
-        with job_lock(self.root):
+        with self._writer():
             head = self._head(verify_history=True)
             self._check_expected(head, expected_revision, expected_sha256)
             journal_name = hashlib.sha256(transaction_id.encode()).hexdigest() + '.json'
@@ -828,6 +876,25 @@ class EditorRepository:
         if not stage.exists():
             return None
 
+        if 'stage_identity' in item and identity is None:
+            # Setup never writes payloads before recording the identity.
+            # Never recurse into an unidentified directory, even on retry.
+            _stage_identity(stage)
+            marker = stage / _stage_marker(stage.name)
+            with os.scandir(stage) as entries:
+                entry = next(entries, None)
+                only_marker = entry is not None and entry.name == marker.name and next(entries, None) is None
+            _require(entry is None or only_marker,
+                     'RECOVERY', 'Unexpected contents in an unfinished private stage.')
+            if only_marker:
+                _stage_identity(marker)
+                with os.scandir(marker) as contents:
+                    _require(next(contents, None) is None, 'RECOVERY', 'Private marker is not empty.')
+                marker.rmdir()
+            stage.rmdir()
+            _sync_directory(stage.parent)
+            return None
+
         def check_owned(directory):
             _require(_stage_identity(directory) == identity, 'RECOVERY', 'Cannot identify the original private stage.')
             marker = safe_path(directory, _stage_marker(stage.name))
@@ -857,15 +924,18 @@ class EditorRepository:
         _sync_directory(retained.parent)
         return None
 
+    @_repository_io
     def discard_incomplete(self, transaction_id, expected_revision, *, expected_sha256=None):
         """Roll back only an unverified private attempt, retaining its journal."""
         _check_id(transaction_id)
-        with job_lock(self.root):
+        with self._writer():
             head=self._head(verify_history=True);self._check_expected(head,expected_revision,expected_sha256)
             path=safe_path(self.root,'journal/'+hashlib.sha256(transaction_id.encode()).hexdigest()+'.json',exists=True)
             item=self._journal(path)
             _require(item['status']=='building' and item['expected_revision']==head['revision'] and
                      item['expected_sha256']==head['sha256'], 'RECOVERY','Only an unverified current attempt can be discarded.')
+            installed = safe_path(self.root, f"revisions/{item['revision']:08d}")
+            _require(not installed.exists(), 'RECOVERY', 'Cannot discard an installed revision.')
             retained = self._discard_build(item)
             failure_root=safe_path(self.root,'failed');failure_root.mkdir(exist_ok=True)
             _sync_directory(self.root)
@@ -876,6 +946,7 @@ class EditorRepository:
             result['retained_stage'] = str(retained)
         return result
 
+    @_repository_io
     def transact_native(self, expected_revision, transaction_id, request, builder, *, expected_sha256=None, label='Native edit'):
         """Trusted in-process extension for an existing native subsystem adapter.
 
@@ -888,15 +959,17 @@ class EditorRepository:
         request = dict(action='native-adapter', label=label, parameters=request)
         _require(callable(builder) and isinstance(label, str) and 0 < len(label) <= 256 and
                  len(_bytes(request)) <= MAX_COMMAND_BYTES, 'COMMAND', 'Invalid native adapter transaction.')
-        with job_lock(self.root):
+        with self._writer():
             head = self._head(verify_history=True)
-            previous = self._existing_transaction(head, transaction_id, _digest(request))
+            previous = self._existing_transaction(head, transaction_id, _digest(request),
+                                                  expected_revision, expected_sha256)
             if previous is not None: return previous
             self._check_expected(head, expected_revision, expected_sha256)
             record = self._record(head['revision']); self._bundle(record)
             return self._commit(head, transaction_id, request, label, 'native-adapter',
                 lambda destination: builder(self._native_root(head['revision']), destination, record['scene_path']))
 
+    @_repository_io
     def begin_drag(self, expected_revision, *, expected_sha256=None):
         """Remember a saved base. Preview state remains local and nonpersistent."""
         _require(self._drag is None, 'DRAG', 'Finish or cancel the current drag first.')
@@ -904,6 +977,7 @@ class EditorRepository:
         self._drag = dict(revision=head['revision'], sha256=head['sha256'], commands=None)
         return self.snapshot()
 
+    @_repository_io
     def preview_drag(self, commands):
         _require(self._drag is not None, 'DRAG', 'Begin a drag before preview.')
         _require(len(_bytes(commands)) <= MAX_COMMAND_BYTES, 'LIMIT', 'Drag commands exceed the bound.')
@@ -920,11 +994,13 @@ class EditorRepository:
         self._drag['commands'] = deepcopy(commands)
         return dict(revision=record['revision'], sha256=record['snapshot_sha256'], scene=graph.document(), persistent=False)
 
+    @_repository_io
     def cancel_drag(self):
         _require(self._drag is not None, 'DRAG', 'No active drag.')
         self._drag = None
         return self.snapshot()
 
+    @_repository_io
     def commit_drag(self, transaction_id):
         _require(self._drag is not None and self._drag['commands'] is not None, 'DRAG', 'No valid drag preview to commit.')
         drag = self._drag
@@ -951,29 +1027,37 @@ class EditorRepository:
             return (pending is not None and self._drag is None and
                     self._autosave_delay_elapsed(pending, time.monotonic()))
 
-    def _check_checkpoint_root(self):
+    @contextmanager
+    def _writer(self):
+        with job_lock(self.root):
+            self._check_root()
+            metadata = _read_json(safe_path(self.root, 'repository.json', exists=True))
+            _require(metadata == self._metadata, 'PATH', 'Repository changed. Reopen the project.')
+            yield
+
+    def _check_root(self):
         _require(_directory_identity(self.root) == self._root_identity,
-                 'PATH', 'Repository root changed during autosave.')
+                 'PATH', 'Repository root changed. Reopen the project.')
 
     @contextmanager
     def _checkpoint_directory(self):
-        self._check_checkpoint_root()
+        self._check_root()
         if private_stage_supported():
             with pinned_directory(self.root) as descriptor, directory_capability(descriptor) as capability:
-                _require(capability.identity == self._root_identity, 'PATH', 'Repository root changed during autosave.')
+                _require(capability.identity == self._root_identity, 'PATH', 'Repository root changed. Reopen the project.')
                 yield capability.path
             return
         if private_stage_fd_supported() and os.scandir in os.supports_fd and os.rename in os.supports_dir_fd:
             with pinned_directory_fd(self.root) as descriptor:
                 info = os.fstat(descriptor)
-                _require((info.st_dev, info.st_ino) == self._root_identity, 'PATH', 'Repository root changed during autosave.')
+                _require((info.st_dev, info.st_ino) == self._root_identity, 'PATH', 'Repository root changed. Reopen the project.')
                 yield descriptor
             return
         if windows_private_stage_supported():
             from atomic_windows import pinned_directory as pinned_windows_directory
             try:
                 with pinned_windows_directory(self.root) as directory:
-                    self._check_checkpoint_root()
+                    self._check_root()
                     yield directory.path
             except RigError:
                 raise
@@ -982,6 +1066,7 @@ class EditorRepository:
             return
         _require(False, 'PATH', 'Anchored autosave publication is unavailable on this platform.')
 
+    @_repository_io
     def autosave(self, *, now=None, force=False, _writer_guard=None):
         now = time.monotonic() if now is None else now
         _require(type(now) in (int,float) and now >= 0 and type(force) is bool, 'TIME', 'Invalid autosave arguments.')
@@ -992,8 +1077,7 @@ class EditorRepository:
             if not force and not self._autosave_delay_elapsed(pending, now):
                 return dict(saved=False, reason='debounced')
         guard = nullcontext() if _writer_guard is None else _writer_guard
-        with guard, job_lock(self.root):
-            self._check_checkpoint_root()
+        with guard, self._writer():
             with self._autosave_lock:
                 pending = self._pending_autosave
                 if self._drag is not None or pending is None:
@@ -1012,7 +1096,7 @@ class EditorRepository:
         # Published revisions are immutable. Verify the captured closure
         # without holding the writer lock across its file reads.
         self._bundle(record)
-        with guard, job_lock(self.root), self._checkpoint_directory() as checkpoint_root:
+        with guard, self._writer(), self._checkpoint_directory() as checkpoint_root:
             current = self._head()
             with self._autosave_lock:
                 if self._drag is not None:
@@ -1025,25 +1109,29 @@ class EditorRepository:
                         self._pending_autosave = None
                     return dict(saved=False, reason='superseded')
             checkpoint = dict(schema_version=FORMAT, revision=head['revision'], sha256=head['sha256'], created_at=timestamp())
-            name = 'autosave.json'
-            if isinstance(checkpoint_root, int):
-                payload = _bytes(checkpoint) + b'\n'
-                _scan(self.root, self.limits, replacement=(name, len(payload)))
-                self._check_checkpoint_root()
-                _write_checkpoint_at(checkpoint_root, name, payload)
-            else:
-                _scan(checkpoint_root, self.limits, replacement=(name, len(_metadata_bytes(checkpoint))))
-                self._check_checkpoint_root()
-                _write_metadata(safe_path(checkpoint_root, name), checkpoint)
-            self._check_checkpoint_root()
+            self._publish_checkpoint(checkpoint_root, checkpoint)
+            self._check_root()
             with self._autosave_lock:
                 if self._pending_autosave is pending:
                     self._pending_autosave = None
                 self._last_autosave = now
         return dict(saved=True, **checkpoint)
 
+    def _publish_checkpoint(self, checkpoint_root, checkpoint):
+        name = 'autosave.json'
+        if isinstance(checkpoint_root, int):
+            payload = _bytes(checkpoint) + b'\n'
+            _scan(self.root, self.limits, replacement=(name, len(payload)))
+            self._check_root()
+            _write_checkpoint_at(checkpoint_root, name, payload)
+        else:
+            _scan(checkpoint_root, self.limits, replacement=(name, len(_metadata_bytes(checkpoint))))
+            self._check_root()
+            _write_metadata(safe_path(checkpoint_root, name), checkpoint)
+
+    @_repository_io
     def checkpoint(self, expected_revision, *, expected_sha256=None):
-        with job_lock(self.root):
+        with self._writer():
             head = self._head(); self._check_expected(head, expected_revision, expected_sha256)
             self._bundle(self._record(head['revision']))
             record = dict(schema_version=FORMAT, revision=head['revision'], sha256=head['sha256'], created_at=timestamp())
@@ -1051,6 +1139,7 @@ class EditorRepository:
             _write_metadata(safe_path(self.root, 'checkpoint.json'), record)
         return record
 
+    @_repository_io
     def save_as(self, destination):
         """Copy the complete editor repository, preserving exact native bytes/history."""
         destination = Path(destination).absolute()
@@ -1058,10 +1147,10 @@ class EditorRepository:
         destination = destination.resolve()
         _require(not destination.exists() and not destination.is_relative_to(self.root),
                  'DESTINATION', 'Save As needs a new destination outside the repository.')
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with job_lock(self.root):
+        with self._writer():
             self._verify_all()
             _require(not self.recovery(), 'RECOVERY', 'Resolve interrupted transactions before Save As.')
+            destination.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix='.editor-copy-', dir=destination.parent) as temporary:
                 stage = Path(temporary) / 'repository'; stage.mkdir()
                 for name, record in self._all_files().items():
@@ -1096,6 +1185,7 @@ class EditorRepository:
         _require(expected == head, 'HISTORY', 'HEAD history differs from its revision actions.')
         return head
 
+    @_repository_io
     def archive(self, destination):
         """Create an exact hashed ZIP with bounded verified extraction semantics."""
         destination = Path(destination).absolute()
@@ -1105,22 +1195,22 @@ class EditorRepository:
         if os.name == 'nt':
             from atomic_windows import validate_destination
             validate_destination(destination)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        parent_identity = _directory_identity(destination.parent)
-        with job_lock(self.root):
+        with self._writer():
             head = self._verify_all()
             _require(not self.recovery(), 'RECOVERY', 'Resolve interrupted transactions before archive export.')
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            parent_identity = _directory_identity(destination.parent)
             files = self._all_files()
             receipt = dict(schema_version=FORMAT, kind='editor3d-archive', files=files, head=head)
             # Keep the writer and verifier on the same open temporary file.
             # No published pathname can redirect either one to replacement bytes.
             with tempfile.TemporaryFile(mode='w+b') as stream:
                 with zipfile.ZipFile(stream, 'w') as archive:
-                    for name, record in files.items():
+                    for name, record in sorted(files.items()):
                         payload = _regular_bytes(self.root, name, record, self.limits['max_file_bytes'])
-                        archive.writestr(name, payload, compress_type=_archive_compression(payload))
+                        _write_member(archive, name, payload)
                     metadata = _bytes(receipt)
-                    archive.writestr('archive-receipt.json', metadata, compress_type=_archive_compression(metadata))
+                    _write_member(archive, 'archive-receipt.json', metadata)
                 stream.flush(); os.fsync(stream.fileno())
                 size = os.fstat(stream.fileno()).st_size
                 maximum = self.limits['max_bytes'] + MAX_METADATA_BYTES + self.limits['max_files'] * 4096
@@ -1143,6 +1233,7 @@ class EditorRepository:
         return result
 
     @staticmethod
+    @_repository_io
     def verify_archive(path):
         try:
             snapshot = _archive_snapshot(path)
@@ -1159,18 +1250,26 @@ class EditorRepository:
                 payload_bytes = sum(i.file_size for i in entries if i.filename != 'archive-receipt.json')
                 _require(0 < len(entries) <= DEFAULT_LIMITS['max_files'] + 1 and
                          payload_bytes <= DEFAULT_LIMITS['max_bytes'], 'LIMIT', 'Archive exceeds resource limits.')
-                names = set(); aliases = set()
+                names = set(); prefixes = {}
                 for entry in entries:
                     name = portable_name(entry.filename)
-                    alias = _portable_alias(name)
+                    parts = name.split('/')
+                    _require(len(parts) <= 129 and (name.isascii() or entry.flag_bits & 0x800),
+                             'ARCHIVE', 'Unsupported archive path depth or encoding.')
+                    for index, part in enumerate(parts, 1):
+                        _require(len(part.encode('utf-8')) <= 255, 'ARCHIVE', 'Archive path component too long.')
+                        prefix = '/'.join(parts[:index])
+                        role = (prefix, index == len(parts))
+                        _require(prefixes.setdefault(_portable_alias(prefix), role) == role,
+                                 'ARCHIVE', 'Conflicting archive path prefixes.')
                     mode = entry.external_attr >> 16
-                    _require(name == entry.orig_filename and name not in names and alias not in aliases and
+                    _require(name == entry.orig_filename and name not in names and
                              not entry.is_dir() and (mode & 0o170000) in (0,0o100000) and
                              entry.file_size <= (MAX_METADATA_BYTES if name == 'archive-receipt.json' else DEFAULT_LIMITS['max_file_bytes']) and
                              (entry.file_size == 0 or entry.compress_size > 0) and
                              entry.file_size <= max(entry.compress_size, 1)*ARCHIVE_MAX_RATIO,
                              'ARCHIVE', 'Unsafe, duplicate or excessively compressed archive member.')
-                    names.add(name); aliases.add(alias)
+                    names.add(name)
                 _require('archive-receipt.json' in names and archive.getinfo('archive-receipt.json').file_size <= MAX_METADATA_BYTES,
                          'ARCHIVE', 'Missing or excessive archive receipt.')
                 receipt = decode_json(_archive_member(archive, archive.getinfo('archive-receipt.json'), snapshot))
@@ -1222,10 +1321,13 @@ class EditorRepository:
                 _require(_bytes(head) == _bytes(expected) == _bytes(receipt['head']),
                          'HISTORY', 'Archive HEAD history differs from its revision actions.')
                 return receipt
+        except RigError as exc:
+            raise RigError('EDITOR3D_ARCHIVE', exc.report['message'], stage='editor3d-repository') from exc
         except (zipfile.BadZipFile, KeyError, OSError, RuntimeError, NotImplementedError, EOFError, zlib.error, ValueError) as exc:
-            raise RigError('EDITOR3D_ARCHIVE', str(exc), stage='editor3d-repository') from exc
+            raise RigError('EDITOR3D_ARCHIVE', 'Cannot read the editor archive.', stage='editor3d-repository') from exc
 
     @classmethod
+    @_repository_io
     def restore_archive(cls, archive_path, destination):
         snapshot = _archive_snapshot(archive_path)
         receipt = cls.verify_archive(io.BytesIO(snapshot))

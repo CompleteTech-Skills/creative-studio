@@ -15,6 +15,7 @@ import json
 import logging
 import mimetypes
 from pathlib import Path
+import re
 import secrets
 import stat
 import uuid
@@ -31,6 +32,16 @@ MAX_PREVIEW_VERTICES = 500_000
 MAX_PREVIEW_DECODED_VERTICES = 500_000
 MAX_COMPONENT_RESOURCE_BYTES = 64 * 1024 * 1024
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _public_error(error):
+    if isinstance(error, RigError):
+        code = error.report['code']
+        message = error.report['message']
+        if re.search(r'(?<!\w)/', message) or '\\' in message or isinstance(error.__cause__, OSError):
+            message = 'Could not access or validate editor data.'
+        return dict(code=code, message=message)
+    return dict(code='EDITOR3D_VIEW_INPUT', message='Could not process the editor request.')
 
 
 def asset_identity(reference):
@@ -122,7 +133,7 @@ def preview_snapshot(repository, snapshot):
                                              materials=geometry.materials, images=images)
                 projected_vertices += instance_vertices
             except (RigError, ValueError, OSError) as error:
-                assets[identifier] = dict(format='unavailable', message=str(error))
+                assets[identifier] = dict(format='unavailable', message=_public_error(error)['message'])
         from editor3d_components import project_components
         components, _ = project_components(root, snapshot, max_vertices=MAX_PREVIEW_VERTICES-projected_vertices,
             max_resource_bytes=MAX_COMPONENT_RESOURCE_BYTES, max_decoded_vertices=MAX_PREVIEW_DECODED_VERTICES-decoded_vertices)
@@ -131,7 +142,7 @@ def preview_snapshot(repository, snapshot):
             result['viewport_state'] = project_editor_state(snapshot, root)
         except RigError as error:
             result['viewport_state'] = dict(schema_version=1, available=False, revision=snapshot['revision'],
-                sha256=snapshot['sha256'], error=error.report)
+                sha256=snapshot['sha256'], error=_public_error(error))
     result['viewport_nodes'] = components
     result['viewport_assets'] = assets
     result['preview'] = dict(backend='three-0.180.0', offline_render=False,
@@ -216,7 +227,7 @@ class EditorServer(HTTPServer):
                 # Persisted native state still supplies the revision, even when
                 # the optional WebGL projection cannot be built or encoded.
                 if isinstance(error, RigError):
-                    report = error.report
+                    report = _public_error(error)
                     if report['code'] not in ('EDITOR3D_VIEW_LIMIT', 'EDITOR3D_VIEW_EXPOSURE'):
                         raise
                     diagnostic = dict(code=report['code'], message=report['message'])
@@ -367,7 +378,7 @@ class EditorHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return  # The document was closed; _handle still owns all cleanup.
         except (RigError, ValueError, OSError, TypeError) as exc:
-            report = exc.report if isinstance(exc, RigError) else dict(code='EDITOR3D_VIEW_INPUT', message=str(exc))
+            report = _public_error(exc)
             status = 401 if report['code'] == 'EDITOR3D_VIEW_AUTH' else 409 if any(word in report['code'] for word in ('STALE', 'CONFLICT')) else 400
             self.respond(status, dict(error=report))
 
@@ -418,6 +429,8 @@ class EditorHandler(BaseHTTPRequestHandler):
         body = self.body()
         expected = {'expected_revision', 'expected_sha256', 'transaction_id'} | ({'commands'} if route == 'commands' else set())
         require(set(body) == expected, 'EDITOR3D_VIEW_FIELDS', 'Unexpected or missing command envelope fields.')
+        require(isinstance(body['expected_sha256'], str) and re.fullmatch('[0-9a-f]{64}', body['expected_sha256']),
+                'EDITOR3D_VIEW_FIELDS', 'Expected a lowercase SHA-256 digest.')
         # Only the checkpoint's short writer sections share this gate. Native
         # closure verification stays independent of new browser mutations.
         with self.server._checkpoint_writer_guard:

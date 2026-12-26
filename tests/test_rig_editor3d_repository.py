@@ -298,9 +298,17 @@ raise AssertionError('writer was not excluded')
 
     def test_failed_checkpoint_retries_and_superseded_checkpoint_is_skipped(self):
         scheduled = self.repo.apply(0, self.move(), 'move', schedule_autosave=True)
-        with patch('editor3d_repository._write_metadata', side_effect=OSError('checkpoint unavailable')):
-            with self.assertRaises(OSError):
+        import editor3d_repository as module
+        if module.private_stage_fd_supported():
+            self.enterContext(patch.object(module, 'private_stage_supported', return_value=False))
+        failure = OSError('checkpoint unavailable')
+        with patch.object(module, '_write_metadata', side_effect=failure), patch.object(
+                module, '_write_checkpoint_at', side_effect=failure) as descriptor:
+            with self.assertRaises(RigError) as caught:
                 self.repo.autosave(force=True)
+            self.assertIs(caught.exception.__cause__, failure)
+            if module.private_stage_fd_supported():
+                descriptor.assert_called_once()
         checkpoint = self.repo.root / 'autosave.json'
         self.assertFalse(checkpoint.exists())
         self.assertEqual(self.repo.autosave(force=True)['sha256'], scheduled['sha256'])
@@ -470,7 +478,7 @@ raise AssertionError('writer was not excluded')
         return patch.object(module,'_write_metadata',side_effect=fail)
 
     def test_published_but_unacknowledged_revision_recovers_after_reopen(self):
-        with self.fail_head_once(),self.assertRaises(OSError):self.repo.apply(0,self.move(8),'interrupted')
+        with self.fail_head_once(),self.assertRaises(RigError):self.repo.apply(0,self.move(8),'interrupted')
         reopened=EditorRepository(self.repo.root)
         self.assertEqual(reopened.snapshot()['revision'],0)
         self.assertTrue(reopened.recovery()[0]['can_recover'])
@@ -478,14 +486,14 @@ raise AssertionError('writer was not excluded')
         self.assertFalse(reopened.recovery())
 
     def test_interruption_after_head_commit_is_idempotently_reconciled(self):
-        with self.fail_head_once(write_then_fail=True),self.assertRaises(OSError):self.repo.apply(0,self.move(8),'after-head')
+        with self.fail_head_once(write_then_fail=True),self.assertRaises(RigError):self.repo.apply(0,self.move(8),'after-head')
         reopened=EditorRepository(self.repo.root);self.assertEqual(reopened.snapshot()['revision'],1)
         self.assertTrue(reopened.recovery()[0]['committed'])
         reopened.recover('after-head',1)
         self.assertFalse(reopened.recovery());self.assertEqual(len(reopened.history()),2)
 
     def test_corrupt_recovery_head_never_replaces_last_good_head(self):
-        with self.fail_head_once(),self.assertRaises(OSError):self.repo.apply(0,self.move(),'corrupt-journal')
+        with self.fail_head_once(),self.assertRaises(RigError):self.repo.apply(0,self.move(),'corrupt-journal')
         path=next((self.repo.root/'journal').glob('*.json'));value=json.loads(path.read_text())
         value['new_head']['undo']=['bad'];path.write_text(json.dumps(value))
         head=(self.repo.root/'HEAD.json').read_bytes()
@@ -500,7 +508,7 @@ raise AssertionError('writer was not excluded')
                 repo = EditorRepository.create(self.source, self.root / f'bounded-{committed}', limits={'max_history': 2})
                 for i in range(3):
                     repo.apply(i, self.move(4 + i), f'edit-{i}')
-                with self.fail_head_once(write_then_fail=committed), self.assertRaises(OSError):
+                with self.fail_head_once(write_then_fail=committed), self.assertRaises(RigError):
                     repo.undo(3, 'recover-undo')
                 journal, = (repo.root / 'journal').glob('*.json')
                 original = json.loads(journal.read_bytes())
@@ -527,7 +535,7 @@ raise AssertionError('writer was not excluded')
                 self.assertEqual(self.mesh_x(repo.redo(4, 'redo')), 6)
 
     def test_public_snapshots_only_admit_committed_revisions(self):
-        with self.fail_head_once(), self.assertRaises(OSError):
+        with self.fail_head_once(), self.assertRaises(RigError):
             self.repo.apply(0, self.move(8), 'pending')
         reopened = EditorRepository(self.repo.root)
         item, = reopened.recovery()
@@ -544,7 +552,7 @@ raise AssertionError('writer was not excluded')
     def test_recovery_acknowledges_exact_revision_after_next_writer_commits(self):
         import editor3d_repository as module
 
-        with self.fail_head_once(), self.assertRaises(OSError):
+        with self.fail_head_once(), self.assertRaises(RigError):
             self.repo.apply(0, self.move(8), 'pending')
         next_writer = EditorRepository(self.repo.root)
         waiting = [True]
@@ -568,7 +576,7 @@ raise AssertionError('writer was not excluded')
     def test_verified_private_stage_can_recover_before_publication(self):
         import editor3d_repository as module
         with patch.object(module,'_rename_no_replace',side_effect=OSError('injected publication stop')):
-            with self.assertRaises(OSError):self.repo.apply(0,self.move(8),'before-publish')
+            with self.assertRaises(RigError):self.repo.apply(0,self.move(8),'before-publish')
         self.assertEqual(self.repo.snapshot()['revision'],0)
         self.assertTrue(self.repo.recovery()[0]['can_recover'])
         self.assertEqual(self.mesh_x(self.repo.recover('before-publish',0)),8)
@@ -585,7 +593,7 @@ raise AssertionError('writer was not excluded')
         before = self.repo.snapshot()
         source_bytes = (self.source / 'triangle.obj').read_bytes()
         with patch.object(module, '_write_metadata', side_effect=stop_after_install):
-            with self.assertRaises(OSError):
+            with self.assertRaises(RigError):
                 self.repo.apply(0, self.move(8), 'after-install')
 
         reopened = EditorRepository(self.repo.root)
@@ -593,6 +601,16 @@ raise AssertionError('writer was not excluded')
         self.assertEqual(item['status'], 'verified')
         self.assertTrue(item['can_recover'])
         self.assertEqual(reopened.snapshot(), before)
+        journal, = (reopened.root / 'journal').glob('*.json')
+        original = journal.read_bytes()
+        with self.assertRaisesRegex(RigError, 'Only an unverified'):
+            reopened.discard_incomplete('after-install', 0)
+        # A stale building journal must not strand the installed revision.
+        module._write_metadata(journal, dict(json.loads(original), status='building', new_head=None))
+        with self.assertRaisesRegex(RigError, 'installed revision'):
+            reopened.discard_incomplete('after-install', 0)
+        self.assertTrue(journal.exists())
+        journal.write_bytes(original)
         recovered = reopened.recover('after-install', 0, expected_sha256=before['sha256'])
         self.assertEqual(self.mesh_x(recovered), 8)
         self.assertEqual(EditorRepository(self.repo.root).snapshot(), recovered)
@@ -804,7 +822,7 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
             Path(target).write_bytes(b'foreign archive destination')
             return original(source_fd, target, **kwargs)
         with patch.object(module, 'publish_verified_file', side_effect=race):
-            with self.assertRaises(FileExistsError):
+            with self.assertRaises(RigError):
                 self.repo.archive(destination)
         self.assertEqual(destination.read_bytes(), b'foreign archive destination')
 
@@ -821,7 +839,7 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
             parent.mkdir()
             return publish(source_fd, target, **kwargs)
 
-        with patch.object(module, 'publish_verified_file', side_effect=change_parent), self.assertRaises(OSError):
+        with patch.object(module, 'publish_verified_file', side_effect=change_parent), self.assertRaises(RigError):
             self.repo.archive(parent / 'archive.zip')
         self.assertEqual(list(admitted.iterdir()), [])
         self.assertEqual(list(parent.iterdir()), [])
@@ -839,15 +857,210 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
         self.assertEqual(result['sha256'], hashlib.sha256(destination.read_bytes()).hexdigest())
         self.assertEqual(EditorRepository.verify_archive(destination)['head']['revision'], result['revision'])
 
-    def test_archive_rejects_path_traversal_duplicates_and_link_members(self):
-        for name,mode in (('../escape',0),('Foo',0),('link',0o120777<<16)):
-            archive_path=self.root/(name.replace('/','_')+'.zip')
-            with zipfile.ZipFile(archive_path,'w') as archive:
-                info=zipfile.ZipInfo(name);info.external_attr=mode;archive.writestr(info,b'x')
-                if name=='Foo':archive.writestr('foo',b'x')
-                archive.writestr('archive-receipt.json',b'{}')
-            with self.subTest(name=name),self.assertRaises(RigError):EditorRepository.verify_archive(archive_path)
-        self.assertFalse((self.root/'escape').exists())
+    def test_setup_write_failure_rolls_back(self):
+        import editor3d_repository as module
+        write = module._write_metadata
+
+        def full(path, value):
+            if value.get('stage_identity'):
+                raise OSError('disk full')
+            write(path, value)
+
+        with patch.object(module, '_write_metadata', side_effect=full), self.assertRaises(RigError) as caught:
+            self.repo.apply(0, self.move(), 'full')
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+        self.assertFalse(self.repo.recovery())
+        self.assertFalse(list((self.repo.root / 'revisions').glob('.editor-*')))
+        self.repo.apply(0, self.move(), 'retry')
+
+    def test_setup_exit_preserves_foreign_and_legacy_stages(self):
+        import editor3d_repository as module
+        script = """import os, sys, editor3d_repository as module
+repo = module.EditorRepository(sys.argv[1])
+module._stage_identity = lambda stage: os._exit(17)
+repo.transact_native(0, 'setup', {}, lambda *args: None)
+"""
+        for empty in (False, True):
+            repo = EditorRepository.create(self.source, self.root / f'exit-{empty}')
+            result = subprocess.run([sys.executable, '-c', script, str(repo.root)], timeout=20,
+                env={**os.environ, 'PYTHONPATH': str(Path(module.__file__).parent)})
+            self.assertEqual(result.returncode, 17)
+            repo = EditorRepository(repo.root)
+            journal, = (repo.root / 'journal').glob('*.json')
+            original = journal.read_bytes()
+            item = json.loads(original)
+            self.assertIsNone(item.pop('stage_identity'))
+            stage = repo.root / 'revisions' / item['stage']
+            marker, = stage.iterdir()
+            journal.write_text(json.dumps(item))
+            with self.assertRaises(RigError):
+                repo.discard_incomplete('setup', 0)
+            self.assertTrue(marker.is_dir())
+            journal.write_bytes(original)
+            for folder in (marker, stage):
+                foreign = folder / 'foreign'
+                foreign.write_bytes(b'keep')
+                with self.assertRaises(RigError):
+                    repo.discard_incomplete('setup', 0)
+                self.assertEqual(foreign.read_bytes(), b'keep')
+                self.assertTrue(marker.is_dir())
+                foreign.unlink()
+            if empty:
+                marker.rmdir()
+            repo.discard_incomplete('setup', 0)
+            self.assertFalse(stage.exists())
+            repo.apply(0, self.move(), 'retry')
+
+    def test_writer_refuses_replaced_root_or_project_identity(self):
+        original = self.repo.snapshot()
+        root = self.repo.root
+        root.rename(self.root / 'moved')
+        replacement = EditorRepository.create(self.source, root, identifier='replacement')
+        self.assertEqual(replacement.snapshot(), original)
+        metadata = root / 'repository.json'
+        for kind in ('both', 'directory', 'id'):
+            if kind == 'directory':
+                metadata.write_bytes((self.root / 'moved/repository.json').read_bytes())
+            if kind == 'id':
+                self.repo = EditorRepository(root)
+                metadata.write_text(json.dumps(dict(self.repo._metadata, id='changed')))
+            for action in (lambda: self.repo.apply(0, self.move(), 'stale'),
+                           lambda: self.repo.checkpoint(0), lambda: self.repo.undo(0, 'undo'),
+                           lambda: self.repo.transact_native(0, 'native', {}, lambda *args: None),
+                           lambda: self.repo.save_as(self.root / 'copy'), lambda: self.repo.archive(self.root / 'export')):
+                with self.subTest(kind=kind, action=action), self.assertRaises(RigError) as caught:
+                    action()
+                self.assertEqual(caught.exception.report['code'], 'EDITOR3D_PATH')
+        self.assertEqual(EditorRepository(root).snapshot(), original)
+        self.assertFalse((root / 'checkpoint.json').exists())
+
+    def test_journal_slot_reserved_before_builder_runs(self):
+        for ceiling in (11, 12):
+            repo = EditorRepository.create(self.source, self.root / str(ceiling), limits={'max_files': ceiling})
+            def stop(*args):
+                raise SystemExit
+            if ceiling == 11:
+                with self.assertRaisesRegex(RigError, 'journal'):
+                    repo.transact_native(0, 'stop', {}, stop)
+            else:
+                with self.assertRaises(SystemExit):
+                    repo.transact_native(0, 'stop', {}, stop)
+                repo.discard_incomplete('stop', 0)
+            self.assertFalse(repo.recovery())
+            repo.archive(self.root / f'{ceiling}.zip')
+            self.assertEqual(repo.save_as(self.root / f'copy-{ceiling}').snapshot(), repo.snapshot())
+
+    def test_reimport_requires_active_scene_and_retains_native_budget(self):
+        import shutil
+        from scene3d_contracts import canonical_bytes
+        saved = self.repo.apply(0, self.move(9), 'move')
+        native = self.repo.native_snapshot(1, saved['sha256'])
+        copy = self.root / 'working'
+        shutil.copytree(native['root'], copy)
+        with self.assertRaisesRegex(RigError, 'scene_path'):
+            EditorRepository.create(copy, self.root / 'ambiguous')
+        project = copy / 'project.json'
+        data = json.loads(project.read_bytes())
+        self.assertEqual(len(saved['inventory']), 11)
+        data['budgets']['max_files'] = 11
+        project.write_bytes(canonical_bytes(data))
+        small = EditorRepository.create(copy, self.root / 'small', scene_path=native['scene_path'])
+        with self.assertRaisesRegex(RigError, 'budgets'):
+            small.apply(0, self.move(10), 'full')
+        data['budgets']['max_files'] = 256
+        project.write_bytes(canonical_bytes(data))
+        continued = EditorRepository.create(copy, self.root / 'continued', scene_path=native['scene_path'])
+        self.assertEqual(self.mesh_x(continued.snapshot()), 9)
+        self.assertEqual(self.mesh_x(continued.apply(0, self.move(10), 'next')), 10)
+        self.assertEqual(self.repo.snapshot(), saved)
+
+    def test_replay_requires_original_parent_and_digest(self):
+        before = self.repo.snapshot()
+        first = self.repo.apply(0, self.move(), 'edit', expected_sha256=before['sha256'])
+        undone = self.repo.undo(1, 'undo', expected_sha256=first['sha256'])
+        latest = self.repo.redo(2, 'redo', expected_sha256=undone['sha256'])
+        for operation, parent, result in (
+                (lambda rev, digest: self.repo.apply(rev, self.move(), 'edit', expected_sha256=digest), before, first),
+                (lambda rev, digest: self.repo.undo(rev, 'undo', expected_sha256=digest), first, undone),
+                (lambda rev, digest: self.repo.redo(rev, 'redo', expected_sha256=digest), undone, latest)):
+            self.assertEqual(operation(parent['revision'], parent['sha256']), result)
+            for rev, digest in ((3, latest['sha256']), (parent['revision'], '0' * 64)):
+                with self.assertRaises(RigError) as caught:
+                    operation(rev, digest)
+                self.assertEqual(caught.exception.report['code'], 'EDITOR3D_IDEMPOTENCY')
+        self.assertEqual(self.repo.snapshot(), latest)
+
+    def test_archive_repeatable_and_destination_errors_private(self):
+        archive = self.root / 'one.zip'
+        first = self.repo.archive(archive)
+        second = self.repo.archive(self.root / 'two.zip')
+        self.assertEqual(first['sha256'], second['sha256'])
+        with zipfile.ZipFile(archive) as saved:
+            for entry in saved.infolist():
+                self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0))
+                self.assertEqual(entry.external_attr >> 16, 0o100600)
+        destination = self.root / ('x' * 300)
+        for operation in (self.repo.archive, self.repo.save_as, lambda path: EditorRepository.create(self.source, path),
+                          lambda path: EditorRepository.restore_archive(archive, path)):
+            with self.assertRaises(RigError) as caught:
+                operation(destination)
+            self.assertNotIn(self.root.name, str(caught.exception.report))
+        self.assertEqual(caught.exception.report['code'], 'EDITOR3D_ARCHIVE')
+        payload = archive.read_bytes()
+        with patch.object(Path, 'open', side_effect=PermissionError(str(destination))), self.assertRaises(RigError) as caught:
+            EditorRepository.restore_archive(io.BytesIO(payload), self.root / 'bad')
+        self.assertEqual(caught.exception.report['code'], 'EDITOR3D_ARCHIVE')
+        self.assertNotIn(self.root.name, str(caught.exception.report))
+        self.assertFalse((self.root / 'bad').exists())
+
+    def test_archive_rejects_conflicting_paths_and_unsafe_members(self):
+        archive = self.root / 'valid.zip'
+        self.repo.archive(archive)
+        with zipfile.ZipFile(archive) as source:
+            members = {name: source.read(name) for name in source.namelist()}
+        receipt = members.pop('archive-receipt.json')
+
+        def modified(names, mode=0, payload=b'x', compression=zipfile.ZIP_STORED):
+            stream = io.BytesIO()
+            metadata = json.loads(receipt)
+            with zipfile.ZipFile(stream, 'w') as output:
+                for name, data in members.items():
+                    output.writestr(name, data)
+                for name in names:
+                    info = zipfile.ZipInfo(name)
+                    info.external_attr = mode << 16
+                    output.writestr(info, payload, compress_type=compression)
+                    metadata['files'][name] = dict(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+                output.writestr('archive-receipt.json', json.dumps(metadata))
+            return stream
+
+        self.repo.verify_archive(modified(['plain/sub', 'plain/other']))
+        foreign = modified(['journal/foreign.json'], payload=b'{}')
+        with self.assertRaisesRegex(RigError, 'Malformed transaction journal'):
+            EditorRepository.restore_archive(foreign, self.root / 'foreign')
+        self.assertFalse((self.root / 'foreign').exists())
+        for names, message in ((['a', 'a/b'], 'Conflicting'), (['a/b', 'A'], 'Conflicting'),
+                               (['Dir/x', 'dir/y'], 'Conflicting'), (['é/x', 'e\u0301/y'], 'Conflicting'),
+                               (['Foo', 'foo'], 'Conflicting'), (['é' * 128 + '/x'], 'too long'),
+                               (['x' * 256], 'too long'), (['../escape'], 'unsafe'),
+                               (['revisions/extra'], 'outside its committed')):
+            with self.subTest(names=names), self.assertRaises(RigError) as caught:
+                self.repo.verify_archive(modified(names))
+            self.assertIn(message, str(caught.exception.__cause__))
+        for mode in (0o120777, 0o060000):
+            with self.subTest(mode=mode), self.assertRaisesRegex(RigError, 'Unsafe'):
+                self.repo.verify_archive(modified(['member'], mode))
+        with self.assertRaisesRegex(RigError, 'excessively compressed'):
+            self.repo.verify_archive(modified(['dense'], payload=bytes(4 * 1024**2), compression=zipfile.ZIP_DEFLATED))
+        # CP437 encoded member with a matching Unicode receipt and no UTF-8 flag.
+        class LegacyName(zipfile.ZipInfo):
+            def _encodeFilenameFlags(self):
+                return self.filename.encode('cp437'), 0
+
+        with patch('zipfile.ZipInfo', LegacyName):
+            legacy = modified(['é'])
+        with self.assertRaisesRegex(RigError, 'encoding'):
+            self.repo.verify_archive(legacy)
 
     def test_archive_rejects_forged_deflate_lengths_and_truncation(self):
         receipt = json.dumps({'schema_version': 1, 'kind': 'editor3d-archive', 'files': {}, 'head': {}}).encode()
@@ -959,7 +1172,7 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
             raise ValueError('interrupted build')
 
         with patch.object(module.shutil, 'rmtree', side_effect=PermissionError('busy stage')):
-            with self.assertRaises(PermissionError):
+            with self.assertRaises(RigError):
                 self.repo.transact_native(0, 'busy', {}, fail)
         reopened = EditorRepository(self.repo.root)
         attempt, = reopened.recovery()
@@ -989,7 +1202,7 @@ EditorRepository(sys.argv[1]).transact_native(0, 'identity', {}, stop)
         self.assertEqual(item['stage_identity'], [info.st_dev, info.st_ino])
         journal, = (self.repo.root / 'journal').glob('*.json')
         original = journal.read_bytes()
-        with patch('editor3d_repository._directory_identity', return_value=(info.st_dev, info.st_ino + 1)):
+        with patch('editor3d_repository._stage_identity', return_value=[info.st_dev, info.st_ino + 1]):
             with self.assertRaises(RigError) as refused:
                 reopened.discard_incomplete('identity', 0)
         self.assertEqual(refused.exception.report['code'], 'EDITOR3D_RECOVERY')
@@ -1172,7 +1385,7 @@ EditorRepository(sys.argv[1]).transact_native(0, 'many', {}, stop)
         def race(stage,target):
             target.mkdir();(target/'mine').write_bytes(b'preserve')
             return real(stage,target)
-        with patch.object(module,'_rename_no_replace',side_effect=race),self.assertRaises(FileExistsError):
+        with patch.object(module,'_rename_no_replace',side_effect=race),self.assertRaises(RigError):
             EditorRepository.restore_archive(self.root/'race.zip',destination)
         self.assertEqual((destination/'mine').read_bytes(),b'preserve')
 
@@ -1192,6 +1405,8 @@ r.transact_native(0,'crashed',{},crash)
         report=reopened.recovery();self.assertEqual(report[0]['status'],'building')
         self.assertEqual(reopened.snapshot()['revision'],0)
         with self.assertRaises(RigError):reopened.apply(0,self.move(),'while-interrupted')
+        with self.assertRaisesRegex(RigError, 'interrupted transactions'):
+            reopened.archive(self.root / 'unfinished.zip')
         result=reopened.discard_incomplete('crashed',0)
         self.assertTrue(result['discarded']);self.assertFalse(reopened.recovery())
         self.assertEqual(len(list((reopened.root/'failed').glob('*.json'))),1)

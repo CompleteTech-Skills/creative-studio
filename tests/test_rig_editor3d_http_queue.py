@@ -101,24 +101,28 @@ class HttpQueueTests(unittest.TestCase):
         self.assertEqual(self.permits.available,8);self.assertEqual(self.permits.releases,8)
         self.server.server_close();self.assertEqual(self.permits.releases,8)
 
-    def test_due_checkpoint_does_not_block_http_or_accept_loop_shutdown(self):
+    def checkpoint_writer(self):
         import editor3d_repository
+        if editor3d_repository.private_stage_fd_supported():
+            self.enterContext(patch('editor3d_repository.private_stage_supported', return_value=False))
+        return EditorRepository._publish_checkpoint
+
+    def test_due_checkpoint_does_not_block_http_or_accept_loop_shutdown(self):
 
         entered = threading.Event()
         release = threading.Event()
         calls = []
-        write = editor3d_repository._write_metadata
+        write = self.checkpoint_writer()
         repository = EditorRepository(self.repository.root)
 
-        def gate_checkpoint(path, value):
-            if path.name == 'autosave.json':
-                calls.append(value['revision'])
-                entered.set()
-                if not release.wait(10):
-                    self.fail('checkpoint release deadline exceeded')
-            return write(path, value)
+        def gate_checkpoint(repo, root, value):
+            calls.append(value['revision'])
+            entered.set()
+            if not release.wait(10):
+                self.fail('checkpoint release deadline exceeded')
+            return write(repo, root, value)
 
-        with patch('editor3d_repository._write_metadata', side_effect=gate_checkpoint), EditorServer(
+        with patch('editor3d_repository.EditorRepository._publish_checkpoint', autospec=True, side_effect=gate_checkpoint), EditorServer(
                 repository, workers=1) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             repository.request_autosave(now=time.monotonic() - repository.limits['autosave_delay'])
@@ -146,12 +150,11 @@ class HttpQueueTests(unittest.TestCase):
         self.assertEqual(checkpoint['sha256'], repository.snapshot()['sha256'])
 
     def test_edit_during_checkpoint_verification_supersedes_checkpoint(self):
-        import editor3d_repository
 
         entered = threading.Event()
         release = threading.Event()
         bundle = self.repository._bundle
-        write = editor3d_repository._write_metadata
+        write = self.checkpoint_writer()
         written = []
 
         def gate_verification(record):
@@ -161,10 +164,9 @@ class HttpQueueTests(unittest.TestCase):
                     self.fail('checkpoint release deadline exceeded')
             return bundle(record)
 
-        def record_write(path, value):
-            write(path, value)
-            if path.name == 'autosave.json':
-                written.append((value['revision'], value['sha256']))
+        def record_write(repo, root, value):
+            write(repo, root, value)
+            written.append((value['revision'], value['sha256']))
 
         def edit(base, x):
             commands = dict(schema_version=1, commands=[dict(operation='transform', parameters=dict(
@@ -175,7 +177,7 @@ class HttpQueueTests(unittest.TestCase):
             return json.loads(body)
 
         with patch.object(self.repository, '_bundle', side_effect=gate_verification), patch(
-                'editor3d_repository._write_metadata', side_effect=record_write):
+                'editor3d_repository.EditorRepository._publish_checkpoint', autospec=True, side_effect=record_write):
             try:
                 first = edit(self.repository.snapshot(), 3)
                 self.assertTrue(entered.wait(5))
@@ -188,13 +190,12 @@ class HttpQueueTests(unittest.TestCase):
             self.assertEqual(written, [(2, latest['sha256'])])
 
     def test_edit_waits_for_checkpoint_publication_and_is_acknowledged(self):
-        import editor3d_repository
         from editor3d_viewer import EditorHandler
 
         publishing = threading.Event()
         parsed = threading.Event()
         release = threading.Event()
-        write = editor3d_repository._write_metadata
+        write = self.checkpoint_writer()
         read_body = EditorHandler.body
         baseline = self.repository.snapshot()
         request = dict(expected_revision=baseline['revision'], expected_sha256=baseline['sha256'],
@@ -202,12 +203,12 @@ class HttpQueueTests(unittest.TestCase):
                            dict(operation='transform', parameters=dict(identifier='mesh', transform=dict(
                                translation=[4, 0, 0], rotation=[0, 0, 0, 1], scale=[1, 1, 1])))]))
 
-        def gate_checkpoint(path, value):
-            if path.name == 'autosave.json' and value['revision'] == baseline['revision']:
+        def gate_checkpoint(repo, root, value):
+            if value['revision'] == baseline['revision']:
                 publishing.set()
                 if not release.wait(10):
                     self.fail('checkpoint release deadline exceeded')
-            return write(path, value)
+            return write(repo, root, value)
 
         def observe_body(handler):
             body = read_body(handler)
@@ -215,7 +216,7 @@ class HttpQueueTests(unittest.TestCase):
                 parsed.set()
             return body
 
-        with patch('editor3d_repository._write_metadata', side_effect=gate_checkpoint), patch.object(
+        with patch('editor3d_repository.EditorRepository._publish_checkpoint', autospec=True, side_effect=gate_checkpoint), patch.object(
                 EditorHandler, 'body', observe_body):
             self.repository.request_autosave(now=time.monotonic() - self.repository.limits['autosave_delay'])
             try:
