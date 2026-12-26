@@ -11,16 +11,17 @@ from copy import deepcopy
 from functools import partial
 import hashlib
 import json
+import math
 from numbers import Real
 from pathlib import Path
 
 import numpy as np
 
 from rig_animation import blend_poses, clip_from_poses, save_pose as write_pose
-from rig_constraints import apply_constraints
+from rig_constraints import apply_constraints, constraint_order
 from rig_contracts import validate_contract
 from rig_errors import MAX_JSON_BYTES, RigError, decode_json, open_payload, require as rig_require, safe_path
-from rig_math import qangle, slerp
+from rig_math import EPS, qangle, qinverse, qmul, quaternion, unit
 from rig_models import RigAsset
 from rig_skeleton import evaluate_fk, mirror_pose as mirror_native_pose, neutral_pose
 from rig_skinning import evaluate_deformation
@@ -30,8 +31,8 @@ require = partial(rig_require, stage='animation3d')
 # a target at playback, so a stored pose does not have to satisfy them.
 LIMIT_TYPES = ('hinge', 'ball', 'swing-twist', 'locked', 'translation')
 LIMIT_TOLERANCE = 1e-6  # radians and meters; imported clips hold 32-bit numbers
+QUATERNION_ROUNDOFF = 8*np.finfo(float).eps
 MAX_SAMPLES = 256
-PATH_CHECKS = 32
 MAX_LIBRARY_POSES = 4096
 MAX_LIBRARY_BYTES = 64 * 1024 * 1024
 
@@ -224,26 +225,133 @@ def blend_pose(rig: RigAsset, source: dict, target: dict, weight: float, *, lock
     return _keep_locked(rig, source, blend_poses(rig, source, _complete(rig, target), float(weight)), locked)
 
 
-def _half_turns(rig, source, target):
-    """Yield the blend weights at which a limited joint passes half a turn from rest.
+def _arc_point(start, tangent, phase):
+    return start*math.cos(phase) + tangent*math.sin(phase)
 
-    There a joint can leave its range for so short a moment that even steps miss it.
-    """
-    rests = {bone['id']: bone['rest']['rotation'] for bone in rig.skeleton['bones']}
-    for limit in rig.manifest.get('controllers', {}).get('constraints', []):
-        if limit['type'] not in ('hinge', 'ball', 'swing-twist'):
+
+def _projection_peak(start, tangent):
+    # The squared length of a projected quaternion is a sinusoid in twice
+    # the phase. Its minimum is a quarter turn of phase from this maximum.
+    return .5*math.atan2(2*np.dot(start, tangent), np.dot(start, start) - np.dot(tangent, tangent))
+
+
+def _max_projection(start, tangent, length):
+    peak = _projection_peak(start, tangent) % math.pi
+    phases = (0., peak, length) if 0 < peak < length else (0., length)
+    return max(math.hypot(*_arc_point(start, tangent, phase)) for phase in phases)
+
+
+def _twist_error(first, last, limit):
+    # On a continuous branch of the signed twist, clamping yields a monotone
+    # angular correction. A difference of an odd multiple of pi is the peak.
+    low, high = sorted((first, last))
+    low -= min(limit['maximum'], max(limit['minimum'], low))
+    high -= min(limit['maximum'], max(limit['minimum'], high))
+    if math.ceil((low-math.pi)/math.tau) <= math.floor((high-math.pi)/math.tau):
+        return math.pi
+    return max(abs(math.remainder(low, math.tau)), abs(math.remainder(high, math.tau)))
+
+
+def _max_twist_error(start, tangent, end, length, limit):
+    """Bound the native signed twist on each continuous part of its arc."""
+    phases = {0., length}
+    if start[1] or tangent[1]:
+        cut = math.atan2(-start[1], tangent[1]) % math.pi
+        if 0 < cut < length:
+            phases.add(cut)
+
+    # The native swing-twist decomposition uses identity twist when its
+    # projection has length <= EPS. Split the arc at that circle as well.
+    error = 0.
+    peak = _projection_peak(start, tangent)
+    trough = (peak + math.pi/2) % math.pi
+    smallest = math.hypot(*_arc_point(start, tangent, trough))
+    largest = math.hypot(*_arc_point(start, tangent, peak))
+    if smallest <= EPS < largest:
+        distance = math.asin(math.sqrt((EPS**2-smallest**2)/(largest**2-smallest**2)))
+        for phase in ((trough-distance) % math.pi, (trough+distance) % math.pi):
+            if 0 < phase < length:
+                phases.add(phase)
+                error = _twist_error(0., 0., limit)
+
+    points = sorted(phases)
+    projections = [start, *(_arc_point(start, tangent, phase) for phase in points[1:-1]), end]
+    for projection in (start, end):
+        axial, scalar = projection
+        angle = (2*math.atan2(axial, scalar)+math.pi) % math.tau - math.pi if math.hypot(*projection) > EPS else 0.
+        error = max(error, _twist_error(angle, angle, limit))
+    for left, right, first, last in zip(points, points[1:], projections, projections[1:]):
+        axial, scalar = _arc_point(start, tangent, (left+right)/2)
+        if math.hypot(axial, scalar) <= EPS:
+            error = max(error, _twist_error(0., 0., limit))
+        elif scalar == 0.:
+            error = max(error, _twist_error(-math.pi, -math.pi, limit))
+        else:
+            # The projected direction is monotone on this part of the arc.
+            # Use the sign inside it to read the one-sided twist at the cut.
+            side = math.copysign(1., scalar)
+            angles = [2*math.atan2(side*p, abs(w)) for p, w in (first, last)]
+            error = max(error, _twist_error(*angles, limit))
+    return error
+
+
+def _rotation_limit_error(start, tangent, end, length, limit):
+    kind = limit['type']
+    if kind == 'ball':
+        swing = 2*math.asin(min(1., _max_projection(start[:3], tangent[:3], length)))
+        return max(0., swing-limit.get('swing', math.pi))
+    if kind == 'locked':
+        axes = sorted(set(limit.get('axes', [0, 1, 2])))
+        forbidden = min(1., _max_projection(start[axes], tangent[axes], length))
+        # Removing components in rotation-vector space differs from dropping
+        # them in quaternion space by at most pi times their squared length.
+        return 2*math.asin(forbidden) + math.pi*forbidden**2
+    axis = unit(limit.get('axis', [0, 1, 0]))
+    projected = [np.array([q[:3] @ axis, q[3]]) for q in (start, tangent, end)]
+    cross_start, cross_tangent = (q[:3] - axis*p[0] for q, p in zip((start, tangent), projected))
+    swing = 2*math.asin(min(1., _max_projection(cross_start, cross_tangent, length)))
+    swing_error = max(0., swing - (0. if kind == 'hinge' else limit.get('swing', math.pi)))
+    twist_error = _max_twist_error(*projected, length, limit)
+    # The swing and twist corrections act around perpendicular axes.
+    return math.hypot(swing_error, twist_error)
+
+
+def _check_transition_limits(rig, source, target, locked):
+    constraints = rig.manifest.get('controllers', {}).get('constraints', [])
+    limits = [limit for limit in constraints if limit['type'] in LIMIT_TYPES and limit['bone'] not in locked]
+    if not limits:
+        return
+    rests = {bone['id']: bone['rest'] for bone in rig.skeleton['bones']}
+    for limit in constraint_order(rig.skeleton, limits):
+        name, kind = limit['bone'], limit['type']
+        rest = rests[name]
+        first = {**rest, **source['bones'].get(name, {})}
+        last = target['bones'][name]
+        start, end = (quaternion(values['rotation']) for values in (first, last))
+        if np.dot(start, end) < 0.:
+            end = -end
+        difference = end - start
+        tangent = difference - start*np.dot(start, difference)
+        sine = math.hypot(*tangent)
+        if sine <= QUATERNION_ROUNDOFF and np.array_equal(first['translation'], last['translation']):
+            # A joint held still keeps the same rest exemption as a stored pose.
             continue
-        rest = rests[limit['bone']]
-        start = source['bones'].get(limit['bone'], {}).get('rotation', rest)
-        end = target['bones'][limit['bone']]['rotation']
-        # The product with the rest quaternion is zero at half a turn.
-        low, high, side = 0., 1., slerp(start, end, 0.) @ rest
-        if side*(slerp(start, end, 1.) @ rest) >= 0:
-            continue
-        for _ in range(60):
-            middle = (low+high)/2
-            low, high = (middle, high) if side*(slerp(start, end, middle) @ rest) > 0 else (low, middle)
-        yield middle
+
+        if kind == 'translation':
+            # Each translation component is linear, so the endpoints bound it.
+            axes = limit.get('axes', [0, 1, 2])
+            offsets = (np.array([first['translation'], last['translation']]) - rest['translation'])[:, axes]
+            error = np.max(np.abs(offsets - np.clip(offsets, limit['minimum'], limit['maximum'])))
+        else:
+            # SLERP and the small-angle normalized lerp traverse the same
+            # unit-quaternion arc. Its phase need not equal the blend weight.
+            length = math.atan2(sine, np.dot(start, end))
+            inverse = qinverse(rest['rotation'])
+            tangent = tangent/sine if sine else tangent
+            error = _rotation_limit_error(qmul(inverse, start), qmul(inverse, tangent),
+                                          qmul(inverse, end), length, limit)
+        require(error <= LIMIT_TOLERANCE, 'ANIMATION_POSE_LIMIT',
+                'Pose exceeds a joint limit of the rig.', asset=name, observed=[limit['id']])
 
 
 def transition_samples(rig: RigAsset, source: dict, target: dict, *, samples=2, locked_bones=()) -> list[dict]:
@@ -259,8 +367,7 @@ def transition_samples(rig: RigAsset, source: dict, target: dict, *, samples=2, 
             'The transition exceeds the key budget of the rig.')
     source, target, locked = validate_pose(rig, source), validate_pose(rig, target), _locked(rig, locked_bones)
     target = _complete(rig, target)
-    for weight in {*(step/PATH_CHECKS for step in range(1, PATH_CHECKS)), *_half_turns(rig, source, target)}:
-        _check_limits(rig, _put_back(source, blend_poses(rig, source, target, weight), locked))
+    _check_transition_limits(rig, source, target, locked)
     return [_keep_locked(rig, source, blend_poses(rig, source, target, index/(samples-1)), locked)
             for index in range(samples)]
 
@@ -275,7 +382,19 @@ def pose_transition(rig: RigAsset, source: dict, target: dict, *, identifier='po
             'Transition frame rate must be a whole number within the limit of the rig.')
     poses = transition_samples(rig, source, target, samples=samples, locked_bones=locked_bones)
     times = [float(duration_seconds)*index/(samples-1) for index in range(samples)]
-    return clip_from_poses(rig, identifier, times, poses, fps=fps)
+    clip = clip_from_poses(rig, identifier, times, poses, fps=fps)
+    if samples == 2:
+        # At a half turn between the keys, normalizing or making their signs
+        # continuous can select the other semicircle. Check the authored keys.
+        tied = [track for track in clip['tracks'] if track['path'] == 'rotation'
+                and abs(np.dot(*track['values'])) <= QUATERNION_ROUNDOFF]
+        if tied:
+            first, last = poses
+            for track in tied:
+                name = track['target']
+                first['bones'][name]['rotation'], last['bones'][name]['rotation'] = track['values']
+            _check_transition_limits(rig, first, last, set(locked_bones))
+    return clip
 
 
 def compare_poses(rig: RigAsset, source: dict, target: dict) -> dict:

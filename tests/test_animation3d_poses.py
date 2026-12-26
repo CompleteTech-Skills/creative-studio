@@ -4,6 +4,7 @@ from decimal import Decimal
 from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -294,6 +295,80 @@ class TransitionTests(PoseCase):
             self.assert_moved(evaluate_animation(self.rig, clip, time)['pose'], [time, 0, time/10])
         locked = pose_transition(self.rig, self.pose, target, locked_bones=['b0'])
         self.assert_moved(evaluate_animation(self.rig, locked, 1)['pose'], [0, 0, .2])
+
+    def test_a_short_translation_gap_at_rest_is_refused_in_both_directions(self):
+        self.limit(bone='b0', type='translation', minimum=.01, maximum=2, axes=[0])
+        moved = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}})
+        for source, target in ((self.pose, moved), (moved, self.pose)):
+            with self.subTest(source=source['bones']):
+                report = self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, source, target)
+                self.assertEqual((report['asset'], report['observed']), ('b0', ['limit']))
+
+        # An exempt joint may stay at rest while another joint moves.
+        other = edit_pose(self.rig, self.pose, bones={'b1': {'translation': [0, 2, 0]}})
+        pose_transition(self.rig, self.pose, other)
+        pose_transition(self.rig, self.pose, moved, locked_bones=['b0'])
+
+    def test_a_short_hinge_gap_at_rest_is_refused_in_both_directions(self):
+        self.limit(bone='b0', type='hinge', axis=[0, 0, 1], minimum=.01, maximum=2)
+        moved = edit_pose(self.rig, self.pose, bones={'b0': {'rotation': axis_angle([0, 0, 1], 2).tolist()}})
+        for source, target in ((self.pose, moved), (moved, self.pose)):
+            with self.subTest(source=source['bones']):
+                self.refuses('ANIMATION_POSE_LIMIT', transition_samples, self.rig, source, target)
+
+    def test_a_swing_can_peak_between_even_steps(self):
+        self.limit(bone='b0', type='swing-twist', minimum=-math.pi, maximum=math.pi, swing=.7)
+        peak = axis_angle([1, 0, 0], .700005)
+        tangent = np.array([0., 1., 0., 0.])
+        first, second = (edit_pose(self.rig, self.pose, bones={'b0': {
+            'rotation': (peak*math.cos(phase) + tangent*math.sin(phase)).tolist(),
+        }}) for phase in (-.35, .65))
+        for step in range(33):
+            blend_pose(self.rig, first, second, step/32)
+        self.refuses('ANIMATION_POSE_LIMIT', blend_pose, self.rig, first, second, .35)
+        for samples in (2, 5):
+            self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, second, samples=samples)
+
+    def test_a_twist_can_leave_its_range_next_to_a_half_turn_endpoint(self):
+        self.limit(bone='b0', type='swing-twist', minimum=-math.pi, maximum=.1)
+        axial = .001
+        side = math.sqrt(1 - axial**2)
+        first, second = (edit_pose(self.rig, self.pose, bones={'b0': {'rotation': rotation}})
+                         for rotation in ([0, axial, 0, side], [side, axial, 0, 0]))
+        for step in range(33):
+            blend_pose(self.rig, first, second, step/32)
+        for source, target in ((first, second), (second, first)):
+            with self.subTest(source=source['bones']):
+                self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, source, target)
+
+    def test_twist_limits_apply_just_outside_the_identity_fallback(self):
+        self.limit(bone='b0', type='swing-twist', minimum=-.2, maximum=.2)
+        for axial in (0., 5e-11):
+            with self.subTest(axial=axial):
+                first, second = (edit_pose(self.rig, self.pose, bones={'b0': {
+                    'rotation': [math.sqrt(.99), axial, 0, scalar],
+                }}) for scalar in (.1, -.1))
+                blend_pose(self.rig, first, second, .5)
+                if axial:
+                    self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, second)
+                else:
+                    pose_transition(self.rig, first, second)
+
+    def test_a_two_key_clip_checks_the_actual_arc_at_a_half_turn_tie(self):
+        self.limit(bone='b0', type='ball', swing=2.4)
+        first, second = (edit_pose(self.rig, self.pose, bones={'b0': {'rotation': rotation}})
+                         for rotation in (
+                             [.35750055986447926, -.29799883756832274, -.2081474747908437, .8602711543571724],
+                             [-.8149657721057962, .31008581434023685, -.32294090781116674, .36794979809243794],
+                         ))
+        try:
+            clip = pose_transition(self.rig, first, second)
+        except RigError as error:
+            self.assertEqual(error.report['code'], 'ANIMATION_POSE_LIMIT')
+        else:
+            # Roundoff in choosing a semicircle can vary across platforms.
+            middle = evaluate_animation(self.rig, clip, .5, constraints=False)['pose']
+            validate_pose(self.rig, middle)
 
     def test_a_transition_through_a_forbidden_angle_is_refused_with_any_number_of_samples(self):
         self.limit(bone='b0', type='hinge', axis=[0, 0, 1], minimum=-2.9, maximum=2.9)

@@ -40,6 +40,8 @@ A function returns a new pose and leaves its input alone. Both are checked: the 
 | `transition_samples(rig, source, target, samples=2)` | 2 to 256 evenly spaced poses, both ends included. The whole way between them has to stay within the joint limits, whatever the number of samples |
 | `pose_transition(rig, source, target, duration_seconds=1.0, fps=24)` | a rig animation clip in seconds. Rational Animation3D frame rates need `transition_samples` and their own keys |
 
+Transition validation allows a joint to stay at rest even if its limit excludes rest. A joint that moves must satisfy its limits at both ends and through the blend. Translation bounds are checked at the endpoints, and rotation bounds are checked over the shortest quaternion arc.
+
 **Locks.** `edit_pose`, `reset_pose`, `blend_pose`, `mirror_pose` and both transition functions take `locked_bones=['arm.left']`. A locked bone keeps its local channels, so it still travels with its parent. Editing a locked bone is an error.
 
 **Symmetry.** Partners come from the rig's `mirror` fields, never from bone names. `mirror_pose` takes other pairs through `mapping={'left': 'right', 'right': 'left'}`; `None` leaves a bone without a partner. Face shapes stay as they are unless `morph_mapping={'face': {'smile.left': 'smile.right', 'smile.right': 'smile.left'}}` names their pairs. `edit_pose(..., symmetric=True, approved=True)` sets the same channels of the partner bones, and morph weights only where they are given.
