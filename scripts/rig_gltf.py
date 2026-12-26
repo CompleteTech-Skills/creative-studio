@@ -126,7 +126,8 @@ class GltfDocument:
         return data
 
 
-def read_gltf(path: str | Path, limits=None, *, source_reader=None) -> GltfDocument:
+def read_gltf(path: str | Path, limits=None, *, source_reader=None, codecs=frozenset()) -> GltfDocument:
+    """Read a bounded document; ``codecs`` admits further required extensions the caller handles."""
     limits = dict(limits or DEFAULT_LIMITS)
     path = Path(path)
     require(path.is_file() and not path.is_symlink(), 'RIG_SOURCE', 'Model must be a regular local file.')
@@ -157,7 +158,7 @@ def read_gltf(path: str | Path, limits=None, *, source_reader=None) -> GltfDocum
         document = decode_json(raw)
     require(isinstance(document, dict) and document.get('asset', {}).get('version') == '2.0',
             'RIG_GLTF_VERSION', 'Only glTF 2.0 is supported.')
-    missing = set(document.get('extensionsRequired', []))-MATERIAL_EXTENSIONS
+    missing = set(document.get('extensionsRequired', []))-MATERIAL_EXTENSIONS-set(codecs)
     require(not missing, 'RIG_GLTF_EXTENSION', 'Decode required unsupported extensions before import.', observed=sorted(missing))
     result = GltfDocument(path, document, [], limits, [path], source_reader=source_reader,
                           source_sha256=hashlib.sha256(raw).hexdigest())

@@ -66,3 +66,5 @@ Source snapshots canonicalize the explicitly selected root once so system path
 aliases work on macOS and Windows; descendant symlinks remain rejected. Native
 glTF source hierarchies are capped at depth 256 as well as 10,000 total nodes,
 returning a structured resource diagnostic before Python recursion limits.
+
+To shrink an exported GLB for delivery, see [mesh compression](mesh-compression.md).
