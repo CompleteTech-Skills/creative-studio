@@ -45,11 +45,17 @@ class RigHandler(BaseHTTPRequestHandler):
         encoded=json.dumps(payload,allow_nan=False).encode();self.send_response(code)
         self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(encoded)))
         self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(encoded)
-    def _body(self):
+    def _body(self, limit=4*1024*1024):
         require(self.headers.get('Content-Type','').split(';')[0]=='application/json','RIG_API_CONTENT_TYPE','Use application/json.')
-        raw=self.headers.get('Content-Length','');require(raw.isdigit(),'RIG_API_LENGTH','A bounded Content-Length is required.')
-        length=int(raw);require(0<length<=4*1024*1024,'RIG_API_BODY','JSON body exceeds the four MiB limit.')
-        value=decode_json(self.rfile.read(length));require(isinstance(value,dict),'RIG_API_BODY','Request must be a JSON object.');return value
+        lengths=self.headers.get_all('Content-Length', [])
+        require(len(lengths)==1 and lengths[0].isascii() and lengths[0].isdigit()
+                and len(lengths[0])<=10,'RIG_API_LENGTH','A single decimal Content-Length is required.')
+        require(not self.headers.get_all('Transfer-Encoding') and not self.headers.get_all('Content-Encoding'),
+                'RIG_API_ENCODING','Transfer and content encodings are not supported.')
+        length=int(lengths[0]);require(0<length<=limit,'RIG_API_BODY','JSON body exceeds the allowed limit.')
+        data=self.rfile.read(length)
+        require(len(data)==length,'RIG_API_LENGTH','The request body is incomplete.')
+        value=decode_json(data);require(isinstance(value,dict),'RIG_API_BODY','Request must be a JSON object.');return value
     def _root(self,identifier):
         require(identifier==slug(identifier) and len(identifier)<=128,'RIG_API_ID','Invalid job identifier.')
         root=safe_path(self.server.root,identifier);require(root.is_dir(),'RIG_API_NOT_FOUND','Job does not exist.');return root
@@ -68,10 +74,17 @@ class RigHandler(BaseHTTPRequestHandler):
         try:
             result=self._dispatch();self._respond(200,result)
         except RigError as exc:
+            self.close_connection=True
             code=404 if exc.report['code']=='RIG_API_NOT_FOUND' else 409 if 'STALE' in exc.report['code'] or 'LOCK' in exc.report['code'] else 400
             self._respond(code,dict(ok=False,error=exc.report))
-        except (OSError,ValueError,KeyError,TypeError) as exc:
-            self._respond(400,dict(ok=False,error=RigError('RIG_API_INPUT',str(exc)).report))
+        except Exception as exc:
+            self.close_connection=True
+            if urlsplit(self.path).path.strip('/').split('/') in (['v1','continuity','capabilities'], ['v1','continuity','admit']):
+                self._respond(500,dict(ok=False,error=RigError('RIG_API_HOST','Continuity service failed.').report))
+            elif isinstance(exc,(OSError,ValueError,KeyError,TypeError)):
+                self._respond(400,dict(ok=False,error=RigError('RIG_API_INPUT',str(exc)).report))
+            else:
+                self._respond(500,dict(ok=False,error=RigError('RIG_API_HOST','Service failed.').report))
         finally:self.server.budget.release()
     def _dispatch(self):
         route=urlsplit(self.path);require(not route.query,'RIG_API_ROUTE','Queries are not accepted on these JSON endpoints.')
@@ -81,6 +94,7 @@ class RigHandler(BaseHTTPRequestHandler):
             admission = self.server.continuity
             require(admission is not None, 'RIG_API_CONTINUITY_UNAVAILABLE',
                     'No trusted continuity owner and policy have been configured.')
+            body = self._body(256*1024) if self.command == 'POST' else None
             root = self.server.continuity_root
             require(admission.root == root and root.is_dir() and root.resolve() == root
                     and root.is_relative_to(self.server.root),
@@ -88,7 +102,24 @@ class RigHandler(BaseHTTPRequestHandler):
             if self.command == 'GET':
                 from continuity_capabilities import discover
                 return discover()
-            return admission.run(self._body())
+            try:
+                return admission.run(body)
+            except ValueError as exc:
+                from continuity_capabilities import CapabilityRefusal
+                if isinstance(exc, CapabilityRefusal):
+                    raise RigError(exc.code, 'Continuity admission was refused.') from exc
+                if isinstance(exc, RigError) or str(exc) in {
+                    'CONTINUITY_CAPABILITY_SCHEMA: document does not match its schema',
+                    'CONTINUITY_CAPABILITY_SCHEMA: repeated check ID',
+                    'CONTINUITY_CAPABILITY_LIMIT: serial checks require positive CPU/memory and concurrency one',
+                    'CONTINUITY_CAPABILITY_LIMIT: aggregate CPU/disk reservation exceeds host budget',
+                    'CONTINUITY_PATH: expected canonical portable relative path',
+                    'CONTINUITY_PATH: unsafe portable path',
+                    'CONTINUITY_JSON: invalid JSON value',
+                    'CONTINUITY_LIMIT: manifest exceeds 8 MiB',
+                }:
+                    raise RigError('RIG_API_INPUT', 'Invalid continuity admission request.') from exc
+                raise
         from rig_jobs import create_run,status
         from rig_models import load_rig
         from rig_operations import mutate,pose_operation,solve_operation,export_operation

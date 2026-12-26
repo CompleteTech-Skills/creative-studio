@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 import hashlib
 import http.client
 import json
+import socket
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,7 +20,7 @@ from continuity_capabilities import Admission, CapabilityRefusal, Policy, MATRIX
 from continuity_capability_owners import RigOwner, ImageMastersOwner, pointer
 from continuity_contracts import VERSION, canonical_bytes, digest
 from rig_errors import RigError
-from rig_http import RigServer
+from rig_http import RigServer, RigHandler
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -102,6 +103,113 @@ class CapabilityTest(unittest.TestCase):
                 self.assertEqual(response.status, 400)
             finally:
                 connection.close()
+                server.shutdown()
+                thread.join(timeout=2)
+
+    def test_schema_stops_at_first_error_but_evidence_errors_take_priority(self):
+        import jsonschema
+        error = jsonschema.ValidationError('bad')
+        def errors(*args):
+            yield error
+            self.fail('request validation continued after its first error')
+        with patch.object(jsonschema, 'Draft202012Validator') as mocked:
+            mocked.return_value.iter_errors.side_effect = errors
+            with self.assertRaises(ValueError):
+                validate(self.request('geometry-inspection'), 'request')
+        result = dict(outcome='bad', evidence=['bad'], measurements={}, verified_fields=[], limitations=[])
+        with self.assertRaises(CapabilityRefusal) as refusal:
+            validate(result, 'execution-result')
+        self.assertEqual(refusal.exception.code, 'CONTINUITY_CAPABILITY_EVIDENCE')
+        evidence_error = jsonschema.ValidationError('bad evidence', path=['evidence', 0])
+        with patch.object(jsonschema, 'Draft202012Validator') as mocked:
+            mocked.return_value.iter_errors.return_value = iter([error, evidence_error])
+            with self.assertRaises(CapabilityRefusal) as refusal:
+                validate(result, 'execution-result')
+        self.assertEqual(refusal.exception.code, 'CONTINUITY_CAPABILITY_EVIDENCE')
+
+    def test_http_framing_recovery_root_and_host_errors(self):
+        owner, request = self.bound('geometry-inspection')
+        admission = self.engine(owner)
+        with RigServer(self.root, self.root, continuity=admission) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 2)
+            self.addCleanup(server.shutdown)
+            def raw(headers, body=b'', shutdown=True):
+                with socket.create_connection(('127.0.0.1', server.server_port), timeout=10) as sock:
+                    sock.sendall((f'POST /v1/continuity/admit HTTP/1.0\r\nAuthorization: Bearer {server.token}\r\n'
+                                  f'Content-Type: application/json\r\n{headers}\r\n').encode() + body)
+                    if shutdown: sock.shutdown(socket.SHUT_WR)
+                    response = bytearray()
+                    while True:
+                        part = sock.recv(65536)
+                        if not part: break
+                        response.extend(part)
+                    head, data = bytes(response).split(b'\r\n\r\n', 1)
+                    return int(head.split()[1]), json.loads(data)
+            with patch.object(admission, 'run', wraps=admission.run) as run:
+                for headers, body in (('Content-Length: 20\r\n', b'{}'),
+                                      ('Content-Length: 2\r\nContent-Length: 2\r\n', b'{}'),
+                                      ('Content-Length: 2\r\nTransfer-Encoding: chunked\r\n', b'{}'),
+                                      ('Content-Length: 2\r\nContent-Encoding: gzip\r\n', b'{}'),
+                                      ('Content-Length: 262145\r\n', b'')):
+                    with self.subTest(headers=headers):
+                        self.assertEqual(raw(headers, body)[0], 400)
+                run.assert_not_called()
+            invalid = copy.deepcopy(request)
+            invalid['checks'][0]['inputs'] = [42] * 10000
+            payload = json.dumps(invalid).encode()
+            self.assertLess(len(payload), 256*1024)
+            self.assertEqual(raw(f'Content-Length: {len(payload)}\r\n', payload)[0], 400)
+            payload = json.dumps(request).encode()
+            status, result = raw(f'Content-Length: {len(payload)}\r\n', payload)
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result['outcome'], 'partial')
+            with patch.object(Path, 'is_dir', side_effect=PermissionError(str(self.root))):
+                status, result = raw(f'Content-Length: {len(payload)}\r\n', payload)
+            self.assertEqual(status, 500)
+            self.assertEqual(result['error']['code'], 'RIG_API_HOST')
+            self.assertNotIn(str(self.root), json.dumps(result))
+            with patch.object(admission, 'run', side_effect=ValueError(str(self.root))):
+                status, result = raw(f'Content-Length: {len(payload)}\r\n', payload)
+            self.assertEqual(status, 500)
+            self.assertNotIn(str(self.root), json.dumps(result))
+
+    def test_http_rechecks_root_after_upload(self):
+        project = self.root / 'project'
+        project.mkdir()
+        admission = Admission(project, policy=Policy())
+        started = threading.Event()
+        original_body = RigHandler._body
+        def wait_for_body(handler, *args):
+            started.set()
+            return original_body(handler, *args)
+        with patch.object(RigHandler, '_body', wait_for_body), RigServer(self.root, self.root, continuity=admission) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            thread.start()
+            try:
+                with socket.create_connection(('127.0.0.1', server.server_port), timeout=10) as sock:
+                    sock.sendall((f'POST /v1/continuity/admit HTTP/1.0\r\nAuthorization: Bearer {server.token}\r\n'
+                                  'Content-Type: application/json\r\nContent-Length: 2\r\n\r\n').encode())
+                    # Synchronize with the blocking body read before replacing the root.
+                    self.assertTrue(started.wait(5))
+                    with patch.object(admission, 'run', wraps=admission.run) as run:
+                        moved = self.root / 'moved'
+                        project.rename(moved)
+                        try:
+                            project.symlink_to(moved, target_is_directory=True)
+                        except (OSError, NotImplementedError):
+                            self.skipTest('directory symlinks unavailable')
+                        sock.sendall(b'{}')
+                        sock.shutdown(socket.SHUT_WR)
+                        response = bytearray()
+                        while True:
+                            part = sock.recv(65536)
+                            if not part: break
+                            response.extend(part)
+                        self.assertIn(b'RIG_API_CONTINUITY_ROOT', response)
+                        run.assert_not_called()
+            finally:
                 server.shutdown()
                 thread.join(timeout=2)
 

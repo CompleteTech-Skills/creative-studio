@@ -127,9 +127,11 @@ def validate(value, kind):
     from jsonschema import Draft202012Validator
     value = deepcopy(value)
     schema = {'$defs':definitions(), '$ref':'#/$defs/'+kind}
-    errors = list(Draft202012Validator(schema).iter_errors(value))
-    if errors:
-        if kind == 'execution-result' and any(list(error.path)[:1] == ['evidence'] for error in errors):
+    errors = Draft202012Validator(schema).iter_errors(value)
+    first = next(errors, None)
+    if first is not None:
+        if kind == 'execution-result' and (list(first.path)[:1] == ['evidence'] or
+                any(list(error.path)[:1] == ['evidence'] for error in errors)):
             raise CapabilityRefusal('CONTINUITY_CAPABILITY_EVIDENCE', 'integrity',
                                     'Execution evidence references did not match their contract')
         raise ValueError('CONTINUITY_CAPABILITY_SCHEMA: document does not match its schema')

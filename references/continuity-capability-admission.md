@@ -32,7 +32,11 @@ result = admission.run(request)
 
 To enable the authenticated loopback routes, construct
 `RigServer(server_root, intake, continuity=admission)` with the host-configured
-`Admission` instance. Its project root must be within the server root. Use the
+`Admission` instance. Its project root must be within the server root. The trusted
+host must keep the project root and its ancestors stable during each admission;
+concurrent moves or replacements during an admission are not supported. Owner
+roots and evidence locations are trusted host configuration and must be within
+the intended project boundary. POST bodies are limited to 256 KiB. Use the
 server's bearer token for `GET /v1/continuity/capabilities` and
 `POST /v1/continuity/admit`. The POST body is the admission request JSON.
 
