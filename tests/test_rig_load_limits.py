@@ -306,6 +306,34 @@ class NativeLoadLimitTests(unittest.TestCase):
         self.assertEqual(caught.exception.report['code'], code)
         return caught.exception.report
 
+    def test_corrupt_deflate_after_readable_array_header_is_structured(self):
+        # A valid uncompressed DEFLATE block contains the NPY header; the next
+        # block has the reserved type 3. The ZIP directory claims the full size.
+        for image in (True, False):
+            with self.subTest(image=image):
+                size = 3_000_000 if image else 100_000
+                header = io.BytesIO()
+                np.lib.format.write_array_header_1_0(
+                    header, dict(descr='|u1', fortran_order=False, shape=(size,)))
+                prefix = (header.getvalue() + self.padded_png(60_000))[:60_000]
+                length = len(prefix)
+                broken = b'\x00' + struct.pack('<HH', length, length ^ 0xffff) + prefix + b'\x06'
+                path = Path(self.temp.name) / 'broken.npz'
+                metadata = {'images': [{'name': 'wood', 'data': 'image0'}]} if image else {}
+                with zipfile.ZipFile(path, 'w', zipfile.ZIP_STORED) as archive:
+                    archive.writestr('metadata.json', json.dumps(metadata))
+                    archive.writestr('image0.npy', broken)
+                data = bytearray(path.read_bytes())
+                with zipfile.ZipFile(path) as archive:
+                    info = archive.getinfo('image0.npy')
+                central = data.index(b'PK\x01\x02', data.index(b'PK\x01\x02') + 4)
+                struct.pack_into('<H', data, info.header_offset + 8, zipfile.ZIP_DEFLATED)
+                struct.pack_into('<I', data, info.header_offset + 22, len(header.getvalue()) + size)
+                struct.pack_into('<H', data, central + 10, zipfile.ZIP_DEFLATED)
+                struct.pack_into('<I', data, central + 24, len(header.getvalue()) + size)
+                path.write_bytes(data)
+                self.assert_bundle_refused(path, 'RIG_BINARY')
+
     def test_3_mb_texture_imports_saves_reloads_and_exports_unchanged(self):
         from rig_gltf import export_gltf
         from rig_import import load_character_model
