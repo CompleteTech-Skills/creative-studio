@@ -84,6 +84,34 @@ class ArchiveProvenance(DeliveryFixture):
                     restore_render(self.archive, target)
                 self.assertFalse(target.exists())
 
+    def test_unreferenced_passes_alias_fails_creation_and_restore(self):
+        self.archive_delivery()
+        name = 'PASSES/notes.txt'
+        note = self.delivery_root / name
+        note.parent.mkdir()
+        note.write_bytes(b'notes')
+        with self.subTest(operation='create'):
+            target = self.root / 'bad.zip'
+            with self.assertRaisesRegex(Render3DError, 'exact inventory'):
+                archive_render(self.delivery_root, target, request=self.request, snapshot_root=self.snapshot)
+            self.assertFalse(target.exists())
+
+        # Keep the ZIP and its inventory consistent so only the spelling is wrong.
+        forged = self.root / 'forged.zip'
+        with zipfile.ZipFile(self.archive) as original, zipfile.ZipFile(forged, 'w') as archive:
+            index = json.loads(original.read('inventory.json'))
+            index['files'].append(dict(path=name, bytes=note.stat().st_size, sha256=sha256(note)))
+            archive.writestr('inventory.json', json.dumps(index))
+            for member in original.namelist():
+                if member != 'inventory.json':
+                    archive.writestr(member, original.read(member))
+            archive.writestr('payload/' + name, note.read_bytes())
+        with self.subTest(operation='restore'):
+            target = self.root / 'restored'
+            with self.assertRaisesRegex(Render3DError, 'exact inventory'):
+                restore_render(forged, target)
+            self.assertFalse(target.exists())
+
     def test_request_snapshot_reference_requires_exact_spelling(self):
         self.request['snapshot']['path'] = 'Snapshot.json'
         report = json.loads(self.evidence.read_bytes())
@@ -365,6 +393,24 @@ class ArchiveProvenance(DeliveryFixture):
         for source in (self.delivery_root, self.snapshot):
             with self.subTest(source=source.name):
                 parent = source / 'new'
+                with self.assertRaisesRegex(Render3DError, 'inside either source tree'):
+                    archive_render(self.delivery_root, parent / 'film.zip', request=self.request,
+                                   snapshot_root=self.snapshot)
+                self.assertFalse(parent.exists())
+
+    def test_destination_ancestor_alias_is_rejected_before_mkdir(self):
+        original_stat = Path.stat
+        for source in (self.delivery_root, self.snapshot):
+            alias = source.with_name(source.name.upper())
+            # Use native case-insensitive lookup where available. Else simulate
+            # the same directory identity without changing the resolved spelling.
+            simulate = not alias.exists()
+
+            def lookup(path, **kwargs):
+                return original_stat(source if simulate and path == alias else path, **kwargs)
+
+            with self.subTest(source=source.name), patch.object(Path, 'stat', lookup):
+                parent = alias / 'new'
                 with self.assertRaisesRegex(Render3DError, 'inside either source tree'):
                     archive_render(self.delivery_root, parent / 'film.zip', request=self.request,
                                    snapshot_root=self.snapshot)

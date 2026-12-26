@@ -13,9 +13,10 @@ returns the size and SHA-256 of the ZIP it published.
 
 Both operations require exact inventory spelling for the request, result,
 logs, manifest, verification evidence, images and all snapshot files, even
-when the filesystem ignores case. The request may name the snapshot metadata
-as `snapshot.json` relative to the snapshot root or `snapshot/snapshot.json`
-relative to the delivery.
+when the filesystem ignores case. Top-level `frames` and `passes` names must
+use lowercase even when no image references them. The request may name the
+snapshot metadata as `snapshot.json` relative to the snapshot root or
+`snapshot/snapshot.json` relative to the delivery.
 
 `restore_render(archive_path, new_destination)` captures the ZIP into bounded
 temporary storage before checking its directory and reading its entries. It

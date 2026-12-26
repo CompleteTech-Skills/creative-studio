@@ -248,7 +248,15 @@ def verify_delivery(root, inventory):
     from render3d_verify import RenderArtifactVerifier
     root=Path(root)
     require(not root.is_symlink() and root.is_dir(),'invalid-input','Delivery root must be a regular directory.')
-    names = {item['path'] for item in inventory}
+    names = set()
+    for item in inventory:
+        name = item['path']
+        # The verifier probes both directories even for combined-only renders.
+        top = name.partition('/')[0]
+        folded = unicodedata.normalize('NFC', top).casefold()
+        if folded in ('frames', 'passes'):
+            require(top == folded, 'invalid-input', 'Image directory lacks an exact inventory match.', path=name)
+        names.add(name)
 
     def check_name(name):
         require(name in names, 'invalid-input', 'Delivery path lacks an exact inventory match.', path=name)
@@ -337,10 +345,14 @@ def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
     destination = Path(destination).absolute()
     require(not destination.exists() and not destination.is_symlink(), 'ownership', 'Archive destination exists.')
     parent = destination.parent.resolve()
-    publication = parent / destination.name
-    require(not publication.is_relative_to(source.resolve())
-            and (snapshot is None or not publication.is_relative_to(snapshot.resolve())),
-            'ownership', 'Archive cannot be inside either source tree.')
+    # resolve() can retain alternate spellings on case-insensitive volumes.
+    roots = {_identity(root.stat()) for root in (source, snapshot) if root is not None}
+    for ancestor in (parent, *parent.parents):
+        try:
+            identity = _identity(ancestor.stat())
+        except FileNotFoundError:
+            continue
+        require(identity not in roots, 'ownership', 'Archive cannot be inside either source tree.')
     parent.mkdir(parents=True, exist_ok=True)
     with _publication() as commit, _pin_parent(parent) as held_parent, _archive_workspace(held_parent) as payload:
         _stage_payload(source, payload, reserve_snapshot=snapshot is not None)
