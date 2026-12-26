@@ -1,25 +1,43 @@
 """Audit retained JSON and manifest references.
 
-Run the historical scan with AUDIT_RETAINED_JSON=1 python -m unittest
-discover -s tests -p test_repo_evidence_integrity.py. It reports inherited
-findings until a historical-evidence policy is approved; normal gates do not discover it.
+With requirements-delivery.txt installed, run the historical scan with
+AUDIT_RETAINED_JSON=1 python -m unittest discover -s tests -p test_repo_evidence_integrity.py.
+It reports inherited findings until a historical-evidence policy is approved.
+Normal gates discover the behavior tests and leave the historical scan opt-in.
 """
+from dataclasses import dataclass
 import json
 import math
 import os
 import stat
 import tempfile
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from portable_paths import existing_relative
+from production_sources import _path as delivery_path
+
 # Match paths in prose as well as standalone values, without matching URL paths.
 LOCAL_PATH = re.compile(
-    r'(?<![\w./:\\-])(?:file://)?/(?:home|Users|root|tmp|var|opt|mnt|private|Volumes|etc|usr|workspace)(?:/|$)'
-    r'|(?<![\w])(?:[A-Za-z]:[/\\]|\\\\[^\\\s]+\\)', re.IGNORECASE)
+    r'(?<![\w./:\\-])(?:'
+    r'/(?:home|Users|root|tmp|var|opt|mnt|private|Volumes|etc|usr|workspace)(?:/|$)'
+    r'|[A-Za-z]:[/\\]|\\\\[^\\\s]+\\'
+    r"|//[^/\\\s<>\"'`]+/[^/\\\s<>\"'`]+"
+    r"|file:(?://[^/\\\s<>\"'`]*/|/(?!/))"
+    r')', re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Reference:
+    path: object
+    location: str
+    kind: str = 'file'
 
 
 def parse_finite_json(text):
@@ -65,28 +83,41 @@ def manifest_references(name, value):
     if name == 'manifest.json' and (value.get('kind') == 'asset-library-version'
                                     or value.get('package') == 'three'):
         for index, record in enumerate(value['files']):
-            yield record['path'], False, f'files[{index}].path'
+            yield Reference(record['path'], f'files[{index}].path')
+    elif name == 'rig.json' and value.get('kind') == 'hatch-3d-rig':
+        yield Reference('identity.json', 'identity.json')
+        yield Reference(value['source']['path'], 'source.path')
+        for index, record in enumerate(value['source']['dependencies']):
+            yield Reference(record['path'], f'source.dependencies[{index}].path')
+        yield Reference(value['geometry']['data']['path'], 'geometry.data.path')
+        for index, record in enumerate(value['skins']):
+            yield Reference(record['data']['path'], f'skins[{index}].data.path')
+        for section in ('animations', 'validation'):
+            for index, record in enumerate(value[section]):
+                yield Reference(record['path'], f'{section}[{index}].path')
+        for index, record in enumerate(value['review']['receipts']):
+            yield Reference(record['path'], f'review.receipts[{index}].path', 'rig-review')
     elif name == 'delivery-manifest.json':
         for section in ('project_files', 'supporting_files', 'public_files'):
             for index, record in enumerate(value.get(section, [])):
-                yield record['path'], False, f'{section}[{index}].path'
+                yield Reference(record['path'], f'{section}[{index}].path')
         for index, record in enumerate(value.get('bundles', {}).values()):
-            yield record['path'], True, f'bundles[{index}].path'
+            yield Reference(record['path'], f'bundles[{index}].path', 'bundle')
         # History is a logical file inside the reviews transport bundle.
     elif name == 'acceptance.json':
         # Scene render paths in the production fixture receipt refer to its
         # original generated output, which was not retained in the repository.
         if 'performance_evidence' in value:
-            yield value['performance_evidence'], False, 'performance_evidence'
+            yield Reference(value['performance_evidence'], 'performance_evidence')
         for index, fixture in enumerate(value.get('fixtures', [])):
             for artifact_index, path in enumerate(fixture.get('artifacts', {}).values()):
-                yield path, False, f'fixtures[{index}].artifacts[{artifact_index}]'
+                yield Reference(path, f'fixtures[{index}].artifacts[{artifact_index}]')
             if 'archive' in fixture and 'path' in fixture['archive']:
-                yield fixture['archive']['path'], False, f'fixtures[{index}].archive.path'
+                yield Reference(fixture['archive']['path'], f'fixtures[{index}].archive.path')
         def evidence_paths(item, location):
             if isinstance(item, dict):
                 if 'artifact_id' in item and 'path' in item:
-                    yield item['path'], False, location + '.path'
+                    yield Reference(item['path'], location + '.path')
                 for index, child in enumerate(item.values()):
                     yield from evidence_paths(child, f'{location}.value[{index}]')
             elif isinstance(item, list):
@@ -107,35 +138,44 @@ def tracked_files(root):
     return result
 
 
-def reference_exists(base, path, directory=False, *, root=ROOT, tracked=None):
-    if not isinstance(path, str) or not path or PurePosixPath(path).is_absolute() or PureWindowsPath(path).drive or PureWindowsPath(path).is_absolute() or '\\' in path:
+def reference_exists(base, path, directory=False, *, root=ROOT, tracked=None, delivery=False):
+    if not isinstance(path, str) or '\0' in path:
         return False
-    root = root.resolve()
-    target = Path(os.path.abspath(base.resolve() / path))
-    if target.resolve() != target or not target.is_relative_to(root):
-        return False
-    if tracked is None:
-        tracked = tracked_files(root)
-    if directory:
-        if not target.is_dir() or not reference_exists(target, 'sources-index.json', root=root, tracked=tracked):
+    try:
+        root = root.resolve()
+        target = delivery_path(base, path) if delivery or directory else base.resolve() / existing_relative(path)
+        if not target.is_relative_to(root) or target.resolve() != target:
             return False
-        try:
+        if tracked is None:
+            tracked = tracked_files(root)
+        if directory:
+            if not target.is_dir() or not reference_exists(target, 'sources-index.json', root=root,
+                                                          tracked=tracked, delivery=True):
+                return False
             index = parse_finite_json((target / 'sources-index.json').read_text(encoding='utf-8'))
-            parts = [part['path'] for part in index['parts']]
-            referenced = [part for record in index['files'] for part in record['parts']]
             if not isinstance(index['files'], list) or not isinstance(index['parts'], list):
                 return False
-            if any(not isinstance(part, str) or '..' in PurePosixPath(part).parts
-                   for part in parts + referenced):
-                return False
+            parts = [part['path'] for part in index['parts']]
+            referenced = [part for record in index['files'] for part in record['parts']]
             if not set(referenced).issubset(set(parts)):
                 return False
-            return all(reference_exists(target, part, root=root, tracked=tracked)
+            return all(reference_exists(target, part, root=root, tracked=tracked, delivery=True)
                        for part in parts)
-        except (OSError, ValueError, UnicodeError, KeyError, TypeError, AttributeError):
-            return False
-    name = target.relative_to(root).as_posix()
-    return tracked.get(name) in ('100644', '100755') and target.is_file()
+        name = target.relative_to(root).as_posix()
+        return tracked.get(name) in ('100644', '100755') and target.is_file()
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        return False
+
+
+def rig_review_references(base, reference):
+    # The loader resolves evidence from the rig root, even for nested receipts.
+    location = reference.location.removesuffix('.path') + '.evidence'
+    try:
+        receipt = parse_finite_json((base / reference.path).read_text(encoding='utf-8'))
+        for index, record in enumerate(receipt['evidence']):
+            yield Reference(record['path'], f'{location}[{index}].path')
+    except (OSError, ValueError, KeyError, TypeError):
+        yield Reference(None, location)
 
 
 def audit_file(root, name, mode='100644', tracked=None):
@@ -147,14 +187,19 @@ def audit_file(root, name, mode='100644', tracked=None):
                 or not path.resolve().is_relative_to(root.resolve())):
             return [f'{name}: not a regular contained file']
         value = parse_finite_json(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, RuntimeError):
         return [f'{name}: invalid or unreadable JSON']
     if contains_local_path(value):
         problems.append(f'{name}: absolute local path')
     try:
-        for relative, directory, location in manifest_references(path.name, value):
-            if not reference_exists(path.parent, relative, directory, root=root, tracked=tracked):
-                problems.append(f'{name}: missing or invalid reference at {location}')
+        for reference in manifest_references(path.name, value):
+            if not reference_exists(path.parent, reference.path, reference.kind == 'bundle',
+                                    root=root, tracked=tracked, delivery=path.name == 'delivery-manifest.json'):
+                problems.append(f'{name}: missing or invalid reference at {reference.location}')
+            elif reference.kind == 'rig-review':
+                for evidence in rig_review_references(path.parent, reference):
+                    if not reference_exists(path.parent, evidence.path, root=root, tracked=tracked):
+                        problems.append(f'{name}: missing or invalid reference at {evidence.location}')
     except (KeyError, TypeError, AttributeError):
         problems.append(f'{name}: malformed file reference')
     return problems
@@ -193,17 +238,30 @@ class EvidenceAuditBehavior(unittest.TestCase):
         self.assertTrue(contains_local_path(['C:' + '\\' + 'Users' + '\\' + 'operator' + '\\item']))
         self.assertFalse(contains_local_path({'url': 'https://example.org/a', 'path': 'examples/a.json'}))
 
+    def test_recognizes_unc_and_file_urls_without_matching_web_urls(self):
+        for value in ('//example.invalid/share/render.png', r'\\example.invalid\share\render.png',
+                      'file://LOCALHOST/tmp/render.png', 'file:///fixtures/render.png',
+                      'file://example.invalid/share/render.png'):
+            with self.subTest(value=value):
+                self.assertTrue(contains_local_path({'note': f'Exported to ({value})'}))
+        for value in ('https://example.invalid/share/render.png',
+                      'https://example.invalid//share/render.png',
+                      'https://localhost/tmp/render.png', 'examples/tmp/render.png',
+                      'examples//share/render.png'):
+            with self.subTest(value=value):
+                self.assertFalse(contains_local_path({'note': f'Exported to ({value})'}))
+
     def test_manifest_references_and_containment(self):
         acceptance = {'fixtures': [{'artifacts': {'viewer': 'viewer.html'},
                                     'archive': {'path': 'archive.zip'}}]}
         self.assertEqual(list(manifest_references('acceptance.json', acceptance)),
-                         [('viewer.html', False, 'fixtures[0].artifacts[0]'),
-                          ('archive.zip', False, 'fixtures[0].archive.path')])
+                         [Reference('viewer.html', 'fixtures[0].artifacts[0]'),
+                          Reference('archive.zip', 'fixtures[0].archive.path')])
         delivery = {'project_files': [{'path': 'project.json'}],
                     'bundles': {'source': {'path': 'bundle'}}}
         self.assertEqual(list(manifest_references('delivery-manifest.json', delivery)),
-                         [('project.json', False, 'project_files[0].path'),
-                          ('bundle', True, 'bundles[0].path')])
+                         [Reference('project.json', 'project_files[0].path'),
+                          Reference('bundle', 'bundles[0].path', 'bundle')])
         self.assertTrue(reference_exists(ROOT, 'CONTRIBUTING.md'))
         self.assertFalse(reference_exists(ROOT, 'missing-evidence.json'))
         self.assertFalse(reference_exists(ROOT, '../outside'))
@@ -244,6 +302,89 @@ class EvidenceAuditBehavior(unittest.TestCase):
             problems = audit_file(ROOT, str(path.relative_to(ROOT)))
             self.assertTrue(any('performance_evidence' in problem for problem in problems))
             self.assertNotIn(secret, '\n'.join(problems))
+
+    def test_rig_manifest_checks_files_loaded_from_rig_root(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            name = 'rig.json'
+            (root / name).write_text(json.dumps({
+                'kind': 'hatch-3d-rig',
+                'source': {'path': 'source.glb',
+                           'dependencies': [{'path': 'source.glb'}, {'path': 'texture.png'}]},
+                'geometry': {'data': {'path': 'geometry.npz'}},
+                'skins': [{'data': {'path': 'weights.npz'}}],
+                'animations': [{'path': 'clip.json'}],
+                'validation': [{'path': 'validation.json'}],
+                'review': {'receipts': [{'path': 'review/receipt.json'}]},
+            }), encoding='utf-8')
+            files = {
+                'identity.json': 'identity.json',
+                'source.glb': 'source.path',
+                'texture.png': 'source.dependencies[1].path',
+                'geometry.npz': 'geometry.data.path',
+                'weights.npz': 'skins[0].data.path',
+                'clip.json': 'animations[0].path',
+                'validation.json': 'validation[0].path',
+                'review/receipt.json': 'review.receipts[0].path',
+                'render.png': 'review.receipts[0].evidence[0].path',
+            }
+            (root / 'review').mkdir()
+            for relative in files:
+                (root / relative).touch()
+            (root / 'review/receipt.json').write_text(json.dumps({
+                'kind': 'hatch-3d-rig-review', 'evidence': [{'path': 'render.png'}],
+            }), encoding='utf-8')
+            tracked = dict.fromkeys(files, '100644')
+            self.assertEqual(audit_file(root, name, tracked=tracked), [])
+            for relative, location in files.items():
+                with self.subTest(relative=relative):
+                    path = root / relative
+                    content = path.read_bytes()
+                    path.unlink()
+                    try:
+                        self.assertIn(f'{name}: missing or invalid reference at {location}',
+                                      audit_file(root, name, tracked=tracked))
+                    finally:
+                        path.write_bytes(content)
+
+    def test_delivery_rejects_paths_that_only_exist_after_normalization(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            name = 'delivery-manifest.json'
+            (root / 'project.json').touch()
+            (root / 'public').mkdir()
+            (root / 'public/render.png').touch()
+            tracked = dict.fromkeys(('project.json', 'public/render.png'), '100644')
+            for section in ('project_files', 'supporting_files', 'public_files'):
+                for relative in ('missing-dir/../project.json', './project.json', 'public//render.png'):
+                    with self.subTest(section=section, relative=relative):
+                        (root / name).write_text(json.dumps({
+                            section: [{'path': relative}, {'path': 'project.json'}],
+                        }), encoding='utf-8')
+                        self.assertEqual(audit_file(root, name, tracked=tracked),
+                                         [f'{name}: missing or invalid reference at {section}[0].path'])
+
+    def test_invalid_reference_paths_do_not_stop_later_findings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            name = 'acceptance.json'
+            (root / name).write_text(json.dumps({
+                'performance_evidence': 'render\0.png',
+                'fixtures': [{'artifacts': {'unresolvable': 'blocked.json', 'missing': 'missing.json'}}],
+            }), encoding='utf-8')
+            resolve = type(root).resolve
+
+            def resolve_path(path, *args, **kwargs):
+                if path == root / 'blocked.json':
+                    raise OSError('synthetic resolution failure')
+                return resolve(path, *args, **kwargs)
+
+            with patch.object(type(root), 'resolve', resolve_path):
+                self.assertEqual(audit_file(root, name, tracked={}), [
+                    f'{name}: missing or invalid reference at performance_evidence',
+                    f'{name}: missing or invalid reference at fixtures[0].artifacts[0]',
+                    f'{name}: missing or invalid reference at fixtures[0].artifacts[1]',
+                ])
 
     def test_references_require_tracked_files_and_bundle_parts(self):
         with tempfile.TemporaryDirectory() as folder:
