@@ -4,6 +4,7 @@ The retained examples are engineering bindings. These tests never promote a
 valid binding or a parsed native manifest into scene execution or art approval.
 """
 from copy import deepcopy
+import errno
 from fractions import Fraction
 import hashlib
 import importlib.util
@@ -14,6 +15,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from unittest.mock import patch
 
@@ -719,6 +721,67 @@ class ReviewAdmissionRegressions(unittest.TestCase):
         with patch('editor3d_adapters.os.open',side_effect=PermissionError('denied')):
             with self.assertRaises(RigError) as caught:verify_native_reference(reference,ROOT)
         self.assertEqual(caught.exception.report['code'],'EDITOR3D_FILE')
+
+    def assert_document_failure(self, path, name, *, reason=None):
+        """The file cannot be opened, and nothing raised shows its folder."""
+        with self.assertRaises(RigError) as caught:load_document(path)
+        error=caught.exception
+        self.assertEqual((error.report['code'],error.report['stage'],error.report['asset']),('EDITOR3D_FILE','editor3d',name))
+        self.assertTrue(str(error).startswith('Cannot open editor document: '))
+        if reason is not None:self.assertEqual(str(error),'Cannot open editor document: '+reason)
+        self.assertIsNone(error.__cause__);self.assertIsNone(error.__context__)
+        for text in (str(error),repr(error),json.dumps(error.report),''.join(traceback.format_exception(error))):
+            self.assertNotIn('private-folder',text)
+
+    def test_missing_document_reports_reason_without_folder(self):
+        self.assert_document_failure('/nonexistent/private-folder/doc.json','doc.json',reason=os.strerror(errno.ENOENT))
+
+    def test_unusable_document_locations_do_not_show_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'private-folder';root.mkdir()
+            (root/'folder').mkdir();(root/'file.json').write_text('{}')
+            for path,name in ((root/'missing'/'doc.json','doc.json'),(root/'folder','folder'),(root/'file.json'/'doc.json','doc.json')):
+                with self.subTest(name=name):
+                    self.assert_document_failure(path,name);self.assert_document_failure(str(path),name)
+
+    def test_document_system_failures_keep_reason_without_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'private-folder';root.mkdir();path=root/'doc.json';path.write_text('{}')
+            for number in (errno.EACCES,errno.ELOOP,errno.ENOSPC,errno.EIO,errno.EMFILE):
+                for call in ('open','fstat'):
+                    failure=OSError(number,os.strerror(number),str(path))
+                    with self.subTest(errno=errno.errorcode[number],call=call),patch('editor3d_contracts.os.'+call,side_effect=failure):
+                        self.assert_document_failure(path,'doc.json',reason=os.strerror(number))
+            with patch('editor3d_contracts.os.open',side_effect=PermissionError('denied: '+str(path))):
+                self.assert_document_failure(path,'doc.json',reason='PermissionError')
+
+    def test_unrepresentable_document_paths_are_structured(self):
+        # A raw UnicodeEncodeError would carry the whole path in its arguments.
+        self.assert_document_failure('/private-folder/null\0byte.json','null\0byte.json',reason='Invalid file path')
+        failure=UnicodeEncodeError('utf-8','/private-folder/\ud800.json',16,17,'surrogates not allowed')
+        with patch('editor3d_contracts.os.open',side_effect=failure):
+            self.assert_document_failure('/private-folder/\ud800.json','\ud800.json',reason='Invalid file path')
+
+    def test_foreign_document_path_separators_do_not_show_folder(self):
+        self.assert_document_failure('Q:\\private-folder\\doc.json','doc.json')
+
+    def test_undecodable_document_bytes_do_not_show_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'private-folder';root.mkdir();path=root/'doc.json'
+            for payload in (b'{"id":"\xff"}',b'{"id":'):
+                with self.subTest(payload=payload):
+                    path.write_bytes(payload)
+                    with self.assertRaises(RigError) as caught:load_document(path)
+                    self.assertEqual(caught.exception.report['code'],'RIG_JSON')
+                    self.assertNotIn('private-folder',json.dumps(caught.exception.report)+''.join(traceback.format_exception(caught.exception)))
+
+    def test_document_cli_failure_does_not_show_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'private-folder'/'doc.json'
+            result=subprocess.run([sys.executable,'scripts/editor3d_contracts.py','--validate',str(path)],cwd=ROOT,capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,1);self.assertEqual(result.stderr,'')
+        self.assertNotIn('private-folder',result.stdout);self.assertNotIn(Path(directory).name,result.stdout)
+        report=json.loads(result.stdout);self.assertEqual((report['code'],report['asset']),('EDITOR3D_FILE','doc.json'))
 
     def test_invalid_production_structure_is_structured(self):
         with tempfile.TemporaryDirectory() as directory:

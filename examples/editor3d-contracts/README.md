@@ -11,7 +11,9 @@ manifest. The scene pins an intentionally missing Scene3D document; the absent
 The other roots illustrate intent/revision/session/derived/service records;
 `response.json` explicitly records unavailable execution.
 
-Run `python scripts/editor3d_contracts.py --validate FILE` for one root. Run
+Run `python scripts/editor3d_contracts.py --validate FILE` for one root. If the
+file cannot be opened, the `EDITOR3D_FILE` report gives the system's reason and
+the file's own name, never its folder. Run
 `test_rig_editor3d_contracts` for relational closure and negative controls. Structural
 admission and exact JSON hashes cannot establish native resource truth, actual
 persistence, rendering, browser behavior, source licensing or visual approval.

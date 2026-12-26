@@ -13,7 +13,7 @@ import math
 import os
 import re
 import stat
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from rig_contracts import COORDINATES, obj, arr, ref
 from rig_errors import RigError, decode_json, finite_json, object_hash, portable_name, require
@@ -542,7 +542,12 @@ def generated_files():
 
 
 def load_document(path):
-    """Read a bounded regular descriptor; reject nonregular and symlink inputs."""
+    """Read a bounded regular descriptor; reject nonregular and symlink inputs.
+
+    A host failure is reported by its reason and the document's own name. It is
+    raised after the handler, not inside it, so that the native exception and
+    the host path it carries stay out of ``__context__`` as well.
+    """
     flags = (os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
              | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
     try:
@@ -558,10 +563,16 @@ def load_document(path):
             payload = stream.read(MAX_DOCUMENT_BYTES + 1)
             if len(payload) > MAX_DOCUMENT_BYTES or len(payload) != observed.st_size:
                 _error('LIMIT', 'Editor document size changed during bounded admission.')
+    except RigError:
+        raise
     except OSError as exc:
-        raise RigError('EDITOR3D_FILE', 'Cannot open editor document: ' + str(exc),
-                       stage='editor3d', asset=str(path)) from exc
-    return decode_json(payload)
+        reason = os.strerror(exc.errno) if type(exc.errno) is int else type(exc).__name__
+    except ValueError:  # A null byte or a character the file system cannot encode.
+        reason = 'Invalid file path'
+    else:
+        return decode_json(payload)
+    # Windows rules split on both separators, so a foreign path is shortened too.
+    _error('FILE', 'Cannot open editor document: ' + reason, PureWindowsPath(path).name)
 
 
 def main(argv=None):
