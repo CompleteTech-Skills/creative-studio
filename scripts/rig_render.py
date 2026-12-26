@@ -203,7 +203,10 @@ def _owned_pixels(tri,window):
 
 def _shade_textured(surface,tri,intensity,uv,vertex_color,weights,mask):
     """Return linear lit RGB and coverage for the selected pixels of one triangle."""
-    weights=np.column_stack([w[mask] for w in weights]);value=surface.sample(weights@uv,surface.minified(tri,uv))
+    weights=np.column_stack([w[mask] for w in weights])
+    # Interpolate differences to preserve constant UVs at nearest texel boundaries.
+    coords=uv[0]+weights[:,1:]@(uv[1:]-uv[0])
+    value=surface.sample(coords,surface.minified(tri,uv))
     if vertex_color is not None:
         vertex_color=np.asarray(vertex_color,dtype=np.float64)
         value*=vertex_color[0]+weights[:,1:]@(vertex_color[1:]-vertex_color[0])
@@ -218,7 +221,11 @@ def _draw_textured(rgba,depth,surface,tri,intensity,uv,vertex_color,available_by
     if not np.any(mask):return False
     linear,alpha=_shade_textured(surface,tri,intensity,uv,vertex_color,weights,mask)
     if surface.alpha_mode=='MASK':
-        keep=alpha>=surface.cutoff;mask[mask]=keep;linear=linear[keep]
+        # Multiplying normalized texel alpha by the factor can round equality down one ULP.
+        # Keep exact zero coverage and cutoffs above one outside this allowance.
+        lower=math.nextafter(surface.cutoff,0.)
+        keep=alpha>=(lower if 0<lower<1 else surface.cutoff)
+        mask[mask]=keep;linear=linear[keep]
     rgba[window][mask]=np.rint(np.column_stack([_encode_srgb(linear),np.ones(len(linear))])*255).astype(np.uint8)
     region[mask]=z[mask]
     return True

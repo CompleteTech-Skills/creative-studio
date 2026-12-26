@@ -86,6 +86,27 @@ class RigTextureRenderTests(unittest.TestCase):
         for cards in ((front(.5),back),(back,front(.5))):self.assertColor(self.render(card_rig(*cards))[63,64],[*lit(BLUE),255])
         self.assertColor(self.render(card_rig(front(.3),back))[63,64],[*lit(RED),255])
 
+    def test_nearest_mask_keeps_constant_uv_on_texel_boundary(self):
+        for axis,image in enumerate((texture([CLEAR,RED]),texture([CLEAR],[RED]))):
+            with self.subTest(axis=axis):
+                rig=card_rig((0,image,dict(alphaMode='MASK')))
+                rig.geometry.meshes[0].attributes['TEXCOORD_0'][:]=.5
+                self.assertTrue(np.all(self.render(rig)[13:113,14:114,3]==255))
+
+    def test_mask_combines_texel_and_material_alpha_at_cutoff(self):
+        pbr=dict(baseColorFactor=[1,1,1,.75])
+        for cutoff,expected in ((.45,255),(.450000000000001,0)):
+            with self.subTest(cutoff=cutoff):
+                material=dict(alphaMode='MASK',alphaCutoff=cutoff,pbrMetallicRoughness=pbr)
+                rig=card_rig((0,texture([(*RED[:3],153)]),material))
+                self.assertTrue(np.all(self.render(rig)[13:113,14:114,3]==expected))
+
+    def test_mask_rounding_preserves_coverage_limits(self):
+        for texel,cutoff in ((CLEAR,5e-324),(RED,1.0000000000000002)):
+            with self.subTest(cutoff=cutoff):
+                rig=card_rig((0,texture([texel]),dict(alphaMode='MASK',alphaCutoff=cutoff)))
+                self.assertFalse(np.any(self.render(rig)[:,:,3]))
+
     def test_mask_keeps_bilinear_alpha_equal_to_cutoff(self):
         material=dict(alphaMode='MASK',alphaCutoff=200/255)
         for image in (texture([(*RED[:3],200)]),
