@@ -148,6 +148,18 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         self.assertEqual(failure.report['last_valid_frame'],3)
         self.assertEqual(failure.report['category'],'numerical-instability')
 
+    def test_worker_numerical_failure_preserves_the_complete_body_id_list(self):
+        ids=[f'ball-{n:02d}-'+'x'*55 for n in range(32)]
+        detail=dict(code='PHYSICS_NUMERICAL_INSTABILITY',message='Group gained at least 0.75 J/kg.',
+                    last_valid_frame=15,body_ids=ids)
+        payload=json.dumps(dict(ok=False,error=detail))
+        code=f'import sys;open("worker-report.json","w").write({payload!r});sys.exit(2)'
+        failure=error_code(self,'PHYSICS_NUMERICAL_INSTABILITY',lambda:physics._run_process(
+            [sys.executable,'-I','-c',code],self.root,timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2))
+        self.assertEqual(failure.report['message'],detail['message'])
+        self.assertEqual(failure.report['last_valid_frame'],15)
+        self.assertEqual(failure.report['body_ids'],ids)
+
     def test_native_scene_and_real_mesh_semantics_are_not_replaced_by_hashes(self):
         identity=dict(id='blender',adapter_version='1.0.0',solver_name='test-negative-only',solver_version='test',
             application_version='test',platform=sys.platform,precision='mixed',device='cpu',executable_sha256='0'*64)

@@ -27,9 +27,10 @@ BASIS = Matrix(((1., 0., 0., 0.), (0., 0., -1., 0.),
 
 
 class NativeFailure(ValueError):
-    def __init__(self,code,message):
+    def __init__(self,code,message,*,body_ids=None):
         super().__init__(message)
         self.code=code
+        self.body_ids=body_ids
 
 
 def canonical(value):
@@ -231,6 +232,46 @@ def trajectory_motion(world, tracks):
     return dt, travel
 
 
+def box_crossing_frame(track, half, inner, travel):
+    """Return the first crossing interval, once the center is beyond an opposite face."""
+    entered, pending = [], []
+    pending_frame = None
+    for k, (start, end) in enumerate(zip(track, track[1:])):
+        if any(side*end[axis] > half[axis] for axis, side in pending):
+            return pending_frame
+
+        in_closed_box = all(abs(value) <= limit for value, limit in zip(end, half))
+        faces = slab_faces(start, end, half)
+        if faces is None:
+            # A center can stay on the exit face for more than one sample.
+            # Leaving along that face via a side ends the pending crossing.
+            if in_closed_box:
+                pending = [(axis, side) for axis, side in pending if side*end[axis] == half[axis]]
+            else:
+                entered, pending = [], []
+            continue
+
+        entry, leave = faces
+        # An interval through the interior cancels the previous pending exit,
+        # but the original entry still applies if the center only turned back.
+        pending = []
+        opposite = [(axis, side) for axis, side in leave if (axis, -side) in (entered or entry)]
+        if not entered and opposite:
+            opposite = [(axis, side) for axis, side in opposite
+                        if slab_detour(start, end, half, inner, axis) > travel[k]]
+            if not opposite:
+                continue
+        if any(side*end[axis] > half[axis] for axis, side in opposite):
+            return k
+        if in_closed_box:
+            entered = entered or entry
+            pending = [(axis, side) for axis, side in opposite if side*end[axis] == half[axis]]
+            pending_frame = k
+        else:
+            entered = []
+    return None
+
+
 def static_box_crossing(world, tracks, travel):
     """First dynamic center that went through a static box to its opposite face.
 
@@ -252,28 +293,10 @@ def static_box_crossing(world, tracks, travel):
             origin = slab['transform']['translation']
             local = [to_local(slab['transform']['rotation'], [a-b for a, b in zip(point, origin)])
                      for point in tracks[body['id']]]
-            entered = None
-            for k, (start, end) in enumerate(zip(local, local[1:])):
-                if found is not None and k >= found[0]:
-                    break
-                faces = slab_faces(start, end, half)
-                if faces is None:
-                    entered = None
-                    continue
-                entry, leave = faces
-                entered = entry or entered
-                if not entered or not leave:
-                    continue
-                opposite = [axis for axis, side in entered if (axis, -side) in leave]
-                entered = None
-                if not opposite:
-                    continue
-                if entry and all(slab_detour(start, end, half, inner, axis) <= travel[body['id']][k]
-                                 for axis in opposite):
-                    continue
-                found = (k, 'Dynamic body '+body['id']+' passed through static box '+slab['id'],
-                         'use a smaller solver step or thicker geometry')
-                break
+            frame = box_crossing_frame(local, half, inner, travel[body['id']])
+            if frame is not None and (found is None or frame < found[0]):
+                found = (frame, 'Dynamic body '+body['id']+' passed through static box '+slab['id'],
+                         'use a smaller solver step or thicker geometry', [body['id'], slab['id']])
     return found
 
 
@@ -399,8 +422,8 @@ def energy_gain(world, tracks, dt, travel):
             tolerance = ENERGY_GAIN_LIMIT*released+step_allowance*speed+potential_rounding
             if energy > tolerance:
                 if found is None or k < found[0]:
-                    found = (k, 'Bodies '+', '.join(body['id'] for body in members)+' gained at least '
-                             '%.3g J/kg in a world with gravity only' % energy, 'lower the restitution')
+                    found = (k, f'Bodies gained at least {energy:.3g} J/kg in a world with gravity only',
+                             'lower the restitution', [body['id'] for body in members])
                 break
     return found
 
@@ -416,10 +439,10 @@ def check_trajectories(world, states):
     faults = [fault for fault in (static_box_crossing(world, tracks, travel),
                                   energy_gain(world, tracks, dt, travel)) if fault is not None]
     if faults:
-        frame, message, advice = min(faults, key=lambda fault: fault[0])
+        frame, message, advice, body_ids = min(faults, key=lambda fault: fault[0])
         LAST_VALID_FRAME = frame
-        raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY', message[:1024]+' between frames '+str(frame)+
-                            ' and '+str(frame+1)+'; '+advice+'.')
+        raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY', message+' between frames '+str(frame)+
+                            ' and '+str(frame+1)+'; '+advice+'.', body_ids=body_ids)
 
 
 def preview(root,scene,bodies, replay_framing=None):
@@ -856,8 +879,11 @@ if __name__ == '__main__':
     except Exception as exc:
         root=Path(__file__).resolve().parent
         if root.name.startswith('hatch-physics-prepared-'):
-            emit(root,dict(ok=False,error=dict(code=getattr(exc,'code','PHYSICS_BACKEND_CRASH'),
+            error = dict(code=getattr(exc,'code','PHYSICS_BACKEND_CRASH'),
                 message=str(exc)[:2048],last_valid_frame=LAST_VALID_FRAME,
                 category='numerical-instability' if isinstance(exc,NativeFailure) else 'backend-crash',
-                cache_valid=False,recoverable=False)))
+                cache_valid=False,recoverable=False)
+            if isinstance(exc,NativeFailure) and exc.body_ids is not None:
+                error['body_ids'] = exc.body_ids
+            emit(root,dict(ok=False,error=error))
         raise

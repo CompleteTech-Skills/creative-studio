@@ -138,7 +138,7 @@ def worker_trajectory_checks():
     """Load only the pure trajectory checks; importing the worker needs bpy."""
     source=(Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text(encoding='utf-8')
     names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','to_local','slab_faces','slab_detour','trajectory_motion',
-           'static_box_crossing','dot','cross','authored_collider','colliders_overlap','authored_overlaps',
+           'box_crossing_frame','static_box_crossing','dot','cross','authored_collider','colliders_overlap','authored_overlaps',
            'energy_gain','check_trajectories'}
     body=[node for node in ast.parse(source).body if getattr(node,'name',None) in names or
           isinstance(node,ast.Assign) and node.targets[0].id in names]
@@ -166,8 +166,13 @@ class TrajectoryCheckTests(unittest.TestCase):
         return dict(id=identifier,mode=mode,transform=dict(translation=list(translation),rotation=list(rotation)),
             mass=dict(kilograms=mass if mode=='dynamic' else 0),colliders=[dict(shape=shape)])
 
-    def check(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240,substeps=1):
-        """Return the failure and its last valid frame, or None when accepted."""
+    def check(self,bodies,paths,**options):
+        """Return the message and last valid frame, or None when accepted."""
+        failure=self.trajectory_failure(bodies,paths,**options)
+        if failure is not None:
+            return str(failure),self.worker['LAST_VALID_FRAME']
+
+    def trajectory_failure(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240,substeps=1):
         world=dict(bodies=bodies,gravity=list(gravity),forces=list(forces),joints=list(joints),fps=dict(numerator=fps,denominator=1),
             solver=dict(fixed_step=dict(numerator=1,denominator=step),substeps=substeps))
         count=len(next(iter(paths.values())))
@@ -178,7 +183,7 @@ class TrajectoryCheckTests(unittest.TestCase):
             self.worker['check_trajectories'](world,states)
         except self.worker['NativeFailure'] as failure:
             self.assertEqual(failure.code,'PHYSICS_NUMERICAL_INSTABILITY')
-            return str(failure),self.worker['LAST_VALID_FRAME']
+            return failure
         self.assertEqual(self.worker['LAST_VALID_FRAME'],count-1)
 
     def drop(self,heights,*,shape=.25,slab=(10,.2,10),x=0,**options):
@@ -206,7 +211,7 @@ class TrajectoryCheckTests(unittest.TestCase):
         for heights,last,gravity in [([.875,.375,0,-.125,-.3],3,0),
                                      ([.875,.75,.375,-.25,-1.125],2,-1),
                                      ([.875,.375,0,-.25,-1.125],2,0),
-                                     ([.875,0,0,-.125,-.25],3,0)]:
+                                     ([.875,0,0,-.125,-.25,-.5],3,0)]:
             with self.subTest(heights=heights):
                 fault=self.drop(heights,shape=.001,slab=(4,.25,4),fps=2,gravity=(0,gravity,0))
                 self.assertIsNotNone(fault)
@@ -214,7 +219,7 @@ class TrajectoryCheckTests(unittest.TestCase):
                 self.assertIn('passed through',message)
                 self.assertEqual(frame,last)
         # The entry at the top edge belongs to both the top and the side.
-        path=[(2.25,.25,0),(2,0,0),(1.75,-.125,0),(1.5,-.25,0)]
+        path=[(2.25,.25,0),(2,0,0),(1.75,-.125,0),(1.5,-.25,0),(1.25,-.375,0)]
         ball=self.body('ball','dynamic',.001,path[0])
         slab=self.body('floor','static',(4,.25,4),(0,-.125,0))
         message,frame=self.check([ball,slab],dict(ball=path),gravity=(0,0,0))
@@ -307,10 +312,58 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertIsNone(self.drop([.05,.0415,.016,-.0015,.0005,.001,.001],shape=(1,.002,1),slab=(4,.01,4)))
         self.assertIsNone(self.drop([-.005,-.004,-.002,0,.001],shape=.001,slab=(4,.01,4)))
 
+    def test_opposite_face_touch_requires_a_sample_beyond_it(self):
+        thickness=1/512
+        prefix=[1/16,1/64,-thickness]
+        for suffix in ([],[1/1024,1/128],[-thickness,1/1024,1/128]):
+            with self.subTest(suffix=suffix):
+                self.assertIsNone(self.drop(prefix+suffix,shape=.001,slab=(4,thickness,4),gravity=(0,0,0)))
+        # Staying on the exit face for several samples preserves the original
+        # crossing interval when the center finally moves beyond that face.
+        message,frame=self.drop(prefix+[-thickness,-thickness,-1/128],
+                                shape=.001,slab=(4,thickness,4),gravity=(0,0,0))
+        self.assertIn('passed through',message)
+        self.assertEqual(frame,1)
+
+    def test_opposite_face_pending_exit_is_cleared_on_reentry_or_side_exit(self):
+        slab=self.body('slab','static',(4,.25,4),(0,-.125,0))
+        prefix=[(1.75,.375,0),(1.75,-.125,0),(1.75,-.25,0)]
+        for suffix in ([(1.75,-.125,0),(2.25,-.125,0),(2.25,-.375,0)],
+                       [(2,-.25,0),(2.25,-.25,0),(2.25,-.375,0)]):
+            with self.subTest(suffix=suffix):
+                ball=self.body('ball','dynamic',.001,prefix[0])
+                self.assertIsNone(self.check([ball,slab],dict(ball=prefix+suffix),gravity=(0,0,0)))
+
+        # Moving back inside cancels the first touch. A later exit still
+        # counts and is reported at the interval that actually went through.
+        ball=self.body('ball','dynamic',.001,prefix[0])
+        path=prefix+[(1.75,-.125,0),(1.75,-.375,0)]
+        message,frame=self.check([ball,slab],dict(ball=path),gravity=(0,0,0))
+        self.assertIn('passed through',message)
+        self.assertEqual(frame,3)
+
+        # A chord ending exactly on the far face can still represent a path
+        # around the edge when neighboring samples show sufficient travel.
+        path=[(1.98,.375,0),(1.98,-.25,0),(1.98,-1.25,0)]
+        ball=self.body('ball','dynamic',.001,path[0])
+        self.assertIsNone(self.check([ball,slab],dict(ball=path),gravity=(0,0,0)))
+
+    def test_large_energy_group_reports_the_gain_and_every_body_id(self):
+        ids=[f'ball-{n:02d}-'+'x'*55 for n in range(31)]
+        paths={name:[(.55*n,y,0) for y in self.BOUNCE_1] for n,name in enumerate(ids)}
+        bodies=[self.body(name,'dynamic',.25,paths[name][0]) for name in ids]
+        bodies.append(self.body('floor','static',(40,.2,10),(8,-.1,0)))
+        failure=self.trajectory_failure(bodies,paths)
+        self.assertIsNotNone(failure)
+        self.assertRegex(str(failure),r'gained at least [0-9.]+ J/kg')
+        self.assertIn('between frames 15 and 16',str(failure))
+        self.assertTrue(str(failure).endswith('lower the restitution.'))
+        self.assertEqual(failure.body_ids,ids)
+
     def test_recorded_bounce_above_the_drop_is_refused_and_lossy_bounce_accepted(self):
         self.assertAlmostEqual(max(self.BOUNCE_1),2.10299)
         message,frame=self.drop(self.BOUNCE_1)
-        self.assertIn('ball gained at least',message)
+        self.assertIn('gained at least',message)
         self.assertEqual(frame,15)
         self.assertIsNone(self.drop(self.BOUNCE_9))
         self.assertIsNone(self.drop([.25]*25))
@@ -403,8 +456,9 @@ class TrajectoryCheckTests(unittest.TestCase):
         ball=[(0,y,0) for y in self.BOUNCE_1]
         bodies=[self.body('ball','dynamic',.25,ball[0]),self.body('crate','dynamic',(1,1,1),(9,5,0),mass=100),floor]
         # A heavy crate landing far away must not pay for the ball's gain.
-        message,_=self.check(bodies,dict(ball=ball,crate=[(9,y,0) for y in heavy]))
-        self.assertIn('Bodies ball gained',message)
+        failure=self.trajectory_failure(bodies,dict(ball=ball,crate=[(9,y,0) for y in heavy]))
+        self.assertIsNotNone(failure)
+        self.assertEqual(failure.body_ids,['ball'])
         # A crate landing on the ball's side can hand it that energy.
         bodies[1]=self.body('crate','dynamic',(1,1,1),(1,5,0),mass=100)
         self.assertIsNone(self.check(bodies,dict(ball=ball,crate=[(1,y,0) for y in heavy])))
@@ -417,7 +471,9 @@ class TrajectoryCheckTests(unittest.TestCase):
                 self.body('bridge','dynamic',(1,1,1),bridge[0]),self.body('floor','static',(10,.2,10),(0,-.1,0))]
         # Each neighbor can contact the bridge. The ball and crate stay apart.
         paths=dict(ball=ball,crate=crate,bridge=bridge)
-        self.assertIn('ball gained',self.check(bodies[:2]+bodies[3:],paths)[0])
+        failure=self.trajectory_failure(bodies[:2]+bodies[3:],paths)
+        self.assertIsNotNone(failure)
+        self.assertEqual(failure.body_ids,['ball'])
         self.assertIsNone(self.check(bodies,paths))
 
 
@@ -655,11 +711,12 @@ class NativeRigidTests(unittest.TestCase):
             return [self.pose(physics.parse((root/'states.json').read_bytes()),k)['translation'][1] for k in range(49)]
 
     def test_real_tunneling_and_bounce_gain_are_refused(self):
-        for options,text,last in [(dict(shape=.001,height=2,slab=[4,.002,4]),'passed through static box floor',15),
-                                  (dict(shape=.25,height=2,slab=[10,.2,10],restitution=1),'gained at least',15)]:
+        for options,text,last,ids in [(dict(shape=.001,height=2,slab=[4,.002,4]),'passed through static box floor',15,['ball','floor']),
+                                      (dict(shape=.25,height=2,slab=[10,.2,10],restitution=1),'gained at least',15,['ball'])]:
             with self.subTest(text),self.assertRaises(physics.BackendError) as raised:self.run_worker(**options)
             self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
             self.assertEqual(raised.exception.report['last_valid_frame'],last)
+            self.assertEqual(raised.exception.report['body_ids'],ids)
             self.assertIn(text,str(raised.exception))
         # The same drops, solved finely enough or with a lossy material.
         self.assertAlmostEqual(self.run_worker(.001,2,[4,.002,4],substeps=10)[-1],.001,delta=1e-4)
@@ -670,4 +727,5 @@ class NativeRigidTests(unittest.TestCase):
         with self.assertRaises(physics.BackendError) as raised:self.run_world('blender',world,payloads)
         self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
         self.assertEqual(raised.exception.report['category'],'numerical-instability')
+        self.assertEqual(raised.exception.report['body_ids'],['ball'])
         self.assertIn('gained at least',str(raised.exception))
