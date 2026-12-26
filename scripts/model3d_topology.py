@@ -11,6 +11,7 @@ import copy
 import math
 from collections import deque
 from fractions import Fraction
+from itertools import groupby
 import numpy as np
 
 from rig_contracts import DEFAULT_LIMITS
@@ -122,6 +123,18 @@ def face_components(mesh: Mesh, limits=None) -> list[np.ndarray]:
 
 
 def _scaled_positions(positions):
+    if positions.dtype.kind in 'iu':
+        origin = positions[0]
+        # Order in the native dtype. The unsigned difference represents the
+        # full distance even between the signed endpoints of int64.
+        upper = np.maximum(positions, origin).astype(np.uint64)
+        lower = np.minimum(positions, origin).astype(np.uint64)
+        np.subtract(upper, lower, out=upper)
+        local = upper.astype(np.longdouble)
+        np.negative(local, out=local, where=positions < origin)
+        magnitude = np.max(np.abs(local))
+        return local / magnitude if magnitude else local
+
     p = positions.astype(np.longdouble)
     with np.errstate(over='ignore', invalid='ignore'):
         local = p - p[0]
@@ -151,10 +164,12 @@ def _exact_cross(points):
     return [a[i] * b[j] - a[j] * b[i] for i, j in ((1, 2), (2, 0), (0, 1))]
 
 
-def _face_vectors(mesh):
-    """Return scaled cross products and the logs of their actual magnitudes."""
+def _face_vectors(mesh, *, with_errors=False):
+    """Return scaled crosses, log scales, and optionally their rounding error."""
     p = mesh.positions[mesh.triangles]
     wide = p.astype(np.longdouble)
+    eps = np.finfo(wide.dtype).eps
+    eps64 = np.finfo(np.float64).eps
     with np.errstate(over='ignore', invalid='ignore', divide='ignore', under='ignore'):
         a, b = wide[:, 1] - wide[:, 0], wide[:, 2] - wide[:, 0]
         sa, sb = np.max(np.abs(a), axis=1), np.max(np.abs(b), axis=1)
@@ -162,9 +177,17 @@ def _face_vectors(mesh):
         b /= np.where(sb, sb, 1)[:, None]
         cross = np.cross(a, b)
         magnitude = np.max(np.abs(cross), axis=1)
-        logs = np.asarray(np.log(sa) + np.log(sb) + np.log(magnitude), dtype=np.float64)
+        log_a, log_b, log_cross = np.log(sa), np.log(sb), np.log(magnitude)
+        logs = np.asarray(log_a + log_b + log_cross, dtype=np.float64)
+        if with_errors:
+            # The scaled edges have components bounded by one, so subtraction,
+            # division and cross-product rounding contribute O(eps) absolute
+            # error. Normalizing by the cross magnitude amplifies it on slivers.
+            # Log-area rounding depends on the operands even if their sum is small.
+            errors = np.asarray(32 * eps / magnitude + 8 * eps64 * (
+                1 + np.abs(log_a) + np.abs(log_b) + np.abs(log_cross)), dtype=np.float64)
         cross /= np.where(magnitude, magnitude, 1)[:, None]
-    uncertain = ~np.isfinite(logs) | (magnitude <= np.finfo(np.longdouble).eps * 64)
+    uncertain = ~np.isfinite(logs) | (magnitude <= eps * 64)
     if mesh.positions.dtype.kind in 'iu':
         uncertain[:] = True
     for face in np.flatnonzero(uncertain):
@@ -172,11 +195,17 @@ def _face_vectors(mesh):
         scale = max(map(abs, exact))
         if scale:
             ratio = Fraction(scale)
-            logs[face] = math.log(ratio.numerator) - math.log(ratio.denominator)
+            log_num, log_den = math.log(ratio.numerator), math.log(ratio.denominator)
+            logs[face] = log_num - log_den
             cross[face] = [float(Fraction(x) / ratio) for x in exact]
+            if with_errors:
+                errors[face] = 8 * eps64 * (1 + log_num + log_den)
         else:
             cross[face], logs[face] = 0, -np.inf
-    return np.asarray(cross, dtype=np.float64), logs
+            if with_errors:
+                errors[face] = 0
+    vectors = np.asarray(cross, dtype=np.float64)
+    return (vectors, logs, errors) if with_errors else (vectors, logs)
 
 
 def _degenerate(mesh):
@@ -185,31 +214,43 @@ def _degenerate(mesh):
 
 
 def _normals(mesh):
-    cross, logs = _face_vectors(mesh)
+    cross, logs, face_error = _face_vectors(mesh, with_errors=True)
     t = mesh.triangles
     maximum = np.full(len(mesh.positions), -np.inf)
     for i in range(3):
         np.maximum.at(maximum, t[:, i], logs)
     normals = np.zeros((len(mesh.positions), 3), dtype=np.float64)
     total_weight = np.zeros(len(mesh.positions), dtype=np.float64)
+    total_error = np.zeros(len(mesh.positions), dtype=np.float64)
+    incident_count = np.zeros(len(mesh.positions), dtype=np.intp)
     valid = np.isfinite(logs)
-    for i in range(3):
-        vertices = t[valid, i]
-        weight = np.exp(logs[valid] - maximum[vertices])
-        np.add.at(normals, vertices, cross[valid] * weight[:, None])
-        np.add.at(total_weight, vertices, weight)
-    # Recompute near-cancelling sums from the unscaled coordinates. This also
-    # recovers a small valid contribution that underflowed beside larger faces.
-    # Allow for rounding in conversion from the logarithmic area weights.
+    eps = np.finfo(np.float64).eps
+    with np.errstate(under='ignore'):
+        for i in range(3):
+            vertices = t[valid, i]
+            log_weight = logs[valid] - maximum[vertices]
+            weight = np.exp(log_weight)
+            np.add.at(normals, vertices, cross[valid] * weight[:, None])
+            np.add.at(total_weight, vertices, weight)
+            np.add.at(total_error, vertices, (face_error[valid] + eps * np.abs(log_weight)) * weight)
+            np.add.at(incident_count, vertices, 1)
+    # Recompute a direction when accumulated face and summation errors could
+    # change it by more than about 1e-7. The exact sum recovers underflowed weights.
     scale = np.max(np.abs(normals), axis=1)
-    uncertain = (total_weight > 0) & (scale <= total_weight * 1e-11)
+    rounding = eps * (incident_count + 4) * total_weight
+    uncertain = (total_weight > 0) & (scale * 1e-7 <= total_error + rounding)
     if uncertain.any():
-        sums = {int(vertex): [0, 0, 0] for vertex in np.flatnonzero(uncertain)}
-        for face in t[valid & np.any(uncertain[t], axis=1)]:
-            exact = _exact_cross(mesh.positions[face])
-            for vertex in face[uncertain[face]]:
-                sums[int(vertex)] = [a + b for a, b in zip(sums[int(vertex)], exact)]
-        for vertex, exact in sums.items():
+        faces, corners = np.nonzero(valid[:, None] & uncertain[t])
+        vertices = t[faces, corners]
+        # Keep only one vertex's exact sum in memory. Each face is visited at
+        # most three times, once per uncertain corner.
+        order = np.argsort(vertices, kind='stable')
+        for vertex, group in groupby(order, key=vertices.__getitem__):
+            exact = [0, 0, 0]
+            for incidence in group:
+                face = t[faces[incidence]]
+                cross_exact = _exact_cross(mesh.positions[face])
+                exact = [a + b for a, b in zip(exact, cross_exact)]
             magnitude = max(map(abs, exact))
             if magnitude:
                 normals[vertex] = [float(Fraction(x) / Fraction(magnitude)) for x in exact]
@@ -338,9 +379,9 @@ def _closed_volume_sign(positions, triangles):
         volume6 = np.sum(forward - reverse)
         term_magnitude = np.sum(np.abs(forward)) + np.sum(np.abs(reverse))
         precision = np.finfo(p.dtype)
-        # Bound rounding against the terms before cancellation. The summation
-        # allowance grows with the number of terms, with a separate floor for
-        # arithmetic that may have rounded to a subnormal or to zero.
+        # Bound rounding against the terms before cancellation, including the
+        # conversion of exact integer differences and the common scaling.
+        # Allow for the sum of all terms and for subnormal rounding.
         term_count = forward.size
         tolerance = ((16 + 4 * term_count) * precision.eps * term_magnitude
                      + 16 * term_count * precision.smallest_subnormal)
@@ -458,12 +499,43 @@ def _subdivided_values(values, edges, dtype):
     return np.concatenate((values.astype(dtype, copy=False), midpoints))
 
 
+def _subdivision_preserves_winding(parent, child):
+    parents, children = copy.copy(parent), copy.copy(child)
+    batch_size = 4096
+    for start in range(0, len(parent.triangles), batch_size):
+        stop = start + batch_size
+        parents.triangles = parent.triangles[start:stop]
+        children.triangles = child.triangles[4 * start:4 * stop]
+        parent_cross, parent_logs, parent_error = _face_vectors(parents, with_errors=True)
+        child_cross, child_logs, child_error = _face_vectors(children, with_errors=True)
+        valid = np.isfinite(parent_logs)[:, None]
+        if np.any(valid & ~np.isfinite(child_logs.reshape(-1, 4))):
+            return False
+
+        dot = np.einsum('ij,ikj->ik', parent_cross, child_cross.reshape(-1, 4, 3))
+        # All cross components are at most one in magnitude. Check near-zero
+        # dot products exactly to distinguish a small positive dot from a flip.
+        error = 3 * (parent_error[:, None] + child_error.reshape(-1, 4))
+        if np.any(valid & (dot < -error)):
+            return False
+        for face, corner in np.argwhere(valid & (dot <= error)):
+            a = _exact_cross(parent.positions[parents.triangles[face]])
+            b = _exact_cross(child.positions[children.triangles[face * 4 + corner]])
+            if sum(x * y for x, y in zip(a, b)) <= 0:
+                return False
+    return True
+
+
 def subdivide_mesh(mesh: Mesh, *, levels=1, limits=None) -> Mesh:
     """Linear midpoint subdivision (four triangles per face), not smoothing/remeshing.
 
     UV/color values interpolate on native indexed edges, retaining split seams.
     Morph and tangent interpolation require an authored frame policy and fail
-    explicitly. The source and all its arrays remain untouched.
+    explicitly. Position precision widens if rounding collapses a child or
+    loses its winding relative to a nondegenerate parent. The operation raises
+    MODEL3D_TOPOLOGY_PRECISION if the platform has no suitable wider dtype.
+    This can affect slivers whose area comes from rounding, such as a fan
+    along a straight edge. The source and all its arrays remain untouched.
     """
     limits = _check(mesh, limits)
     require(isinstance(levels, (int, float)) and not isinstance(levels, bool)
@@ -479,8 +551,6 @@ def subdivide_mesh(mesh: Mesh, *, levels=1, limits=None) -> Mesh:
         position_dtype = _midpoint_dtype(result.positions, edges)
         attribute_dtypes = {name: _midpoint_dtype(values, edges)
                             for name, values in result.attributes.items() if name != 'NORMAL'}
-        # Retry only if rounding makes a child of a nondegenerate face
-        # degenerate. A wider float can often preserve a distinct midpoint.
         output = copy.copy(result)
         triangles = None
         while True:
@@ -498,12 +568,12 @@ def subdivide_mesh(mesh: Mesh, *, levels=1, limits=None) -> Mesh:
                     triangles[i * 4:(i + 1) * 4] = ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))
                 output.triangles = triangles
             output.positions = _subdivided_values(result.positions, edge_array, position_dtype)
-            collapsed = _degenerate(output).reshape(-1, 4).any(axis=1)
-            if not collapsed.any() or not np.any(collapsed & ~_degenerate(result)):
+            if _subdivision_preserves_winding(result, output):
                 break
             wide = np.dtype(np.float64 if position_dtype.itemsize < 8 else np.longdouble)
             require(position_dtype.kind == 'f' and np.finfo(wide).nmant > np.finfo(position_dtype).nmant,
-                    'MODEL3D_TOPOLOGY_PRECISION', 'Subdivision collapses a nondegenerate triangle at native precision.')
+                    'MODEL3D_TOPOLOGY_PRECISION',
+                    'Subdivision cannot preserve a nondegenerate triangle and its winding at native precision.')
             position_dtype = wide
             del output.positions
         output.attributes = {name: _subdivided_values(result.attributes[name], edge_array, dtype)

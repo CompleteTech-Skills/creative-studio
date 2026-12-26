@@ -82,6 +82,8 @@ class TopologyTests(unittest.TestCase):
         self.assertEqual(len(result.positions), 4)
         np.testing.assert_array_equal(result.triangles, [[0,1,2],[3,1,2],[0,1,2]])
         self.assertEqual(result.morph_defaults, {'smile':.5})
+        result.morph_defaults['smile'] = 1
+        self.assertEqual(mesh.morph_defaults, {'smile': .5})
         mesh.morphs['smile']['POSITION'][4] = [0,0,.1]
         self.assertEqual(len(clean_mesh(mesh,weld_exact_vertices=True).positions),5)
 
@@ -170,6 +172,25 @@ class TopologyTests(unittest.TestCase):
                 np.testing.assert_array_equal(result.triangles, outward)
                 np.testing.assert_array_equal(mesh.triangles, winding)
 
+    def test_outward_translates_distant_integers_before_rounding(self):
+        base = 2**60
+        mesh = tetra()
+        outward = mesh.triangles.copy()
+        inward = outward[:, [0, 2, 1]]
+        with mock.patch.object(np, 'longdouble', np.float64):
+            for dtype, offset, a, b, determinant in (
+                (np.int64, base, (base + 127, 1, 0), (base + 129, 2, 0), 125),
+                (np.int64, base, (2 * base, base, base), (base + 2, 1, 0), -base),
+                (np.uint64, 2**63 - 128, (2**63 - 1, 2, 0), (2**63 + 1, 1, 0), -131),
+                (np.int64, -2**63, (2**63 - 1, 1, 0), (-2**63, 2, 0), 2 * (2**64 - 1)),
+            ):
+                with self.subTest(dtype=dtype, offset=offset, determinant=determinant):
+                    mesh.positions = np.array([(offset, 0, 0), a, b, (offset, 0, 1)], dtype=dtype)
+                    expected = outward if determinant > 0 else inward
+                    for winding in (outward, inward):
+                        mesh.triangles = winding.copy()
+                        np.testing.assert_array_equal(orient_mesh(mesh, outward=True).triangles, expected)
+
     def test_open_or_nonmanifold_orientation_rejected(self):
         mesh=tetra();mesh.triangles=mesh.triangles[:3]
         self.assertCode('MODEL3D_TOPOLOGY_ORIENTATION', lambda: orient_mesh(mesh,outward=True))
@@ -200,10 +221,47 @@ class TopologyTests(unittest.TestCase):
         self.assertEqual(len(mesh.positions),4)
         self.assertEqual(result.name,mesh.name)
 
+    def test_subdivision_rebuilds_normals_from_children(self):
+        mesh = tetra()
+        mesh.attributes['NORMAL'] = np.tile([0., 0., 1.], (4, 1))
+        result = subdivide_mesh(mesh)
+        np.testing.assert_allclose(result.attributes['NORMAL'], shade_mesh(result).attributes['NORMAL'])
+        np.testing.assert_allclose(result.attributes['NORMAL'][0], np.full(3, -1 / np.sqrt(3)))
+
     def test_large_finite_midpoints_do_not_overflow(self):
-        mesh=tetra();mesh.positions=(mesh.positions*.1+.5)*1e308
+        mesh=tetra();mesh.positions=(mesh.positions*.05+.9)*1e308
         result=subdivide_mesh(mesh)
         self.assertTrue(np.isfinite(result.positions).all())
+
+    def test_subdivision_widens_instead_of_reversing_subnormal_children(self):
+        triangles = np.array([[0, 1, 2]])
+        for dtype in (np.float32, np.float64):
+            with self.subTest(dtype=dtype):
+                unit = np.finfo(dtype).smallest_subnormal
+                mesh = Mesh('subnormal', np.array([[0, 0, 0], [1, 2, 0], [6, 3, 0]], dtype) * unit,
+                            triangles)
+                with mock.patch.object(np, 'longdouble', np.float64):
+                    if dtype == np.float64:
+                        self.assertCode('MODEL3D_TOPOLOGY_PRECISION', lambda: subdivide_mesh(mesh))
+                        continue
+                    result = subdivide_mesh(mesh)
+                self.assertEqual(result.positions.dtype, np.dtype(np.float64))
+                points = result.positions[result.triangles] / float(unit)
+                a, b = points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]
+                np.testing.assert_array_equal(np.cross(a, b)[:, 2], [-2.25] * 4)
+                self.assertEqual(subdivide_mesh(mesh).positions.dtype, np.dtype(np.float64))
+
+    def test_subdivision_widens_when_a_child_is_perpendicular(self):
+        unit = np.finfo(np.float32).smallest_subnormal
+        # At float32 precision, rounding gives the third child a cross
+        # of (1, -1, 0), perpendicular to the parent's (-1, -1, 1).
+        mesh = Mesh('perpendicular', np.array([[0, 0, 0], [1, 1, 2], [1, 2, 3]], np.float32) * unit,
+                    np.array([[0, 1, 2]]))
+        result = subdivide_mesh(mesh)
+        self.assertEqual(result.positions.dtype, np.dtype(np.float64))
+        points = result.positions[result.triangles] / float(unit)
+        normals = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
+        np.testing.assert_array_equal(normals, np.tile([-0.25, -0.25, 0.25], (4, 1)))
 
     def test_subdivision_exact_boundary_budget_and_negative(self):
         self.assertEqual(len(subdivide_mesh(tetra(),limits={'vertices':10,'triangles':16}).positions),10)
@@ -239,6 +297,19 @@ class TopologyTests(unittest.TestCase):
         self.assertEqual(len(mesh.triangles),3)
         self.assertEqual(len(result.positions),4)
 
+    def test_hole_cap_preserves_one_unit_integer_plane_offset(self):
+        mesh = tetra()
+        mesh.triangles = mesh.triangles[:3]
+        with mock.patch.object(np, 'longdouble', np.float64):
+            for dtype, base in ((np.int64, 2**60), (np.uint64, 2**63 - 1)):
+                with self.subTest(dtype=dtype):
+                    mesh.positions = np.array([[base, 0, 0], [base + 1, 0, 0],
+                                               [base + 1, 1, 0], [base + 1, 0, 1]], dtype=dtype)
+                    result = fill_planar_hole(mesh, [1, 2, 3])
+                    np.testing.assert_array_equal(result.triangles, tetra().triangles)
+                    np.testing.assert_array_equal(result.positions, mesh.positions)
+                    self.assertEqual(topology_report(result)['boundary_edges'], [])
+
     def test_hole_cap_preserves_other_open_component(self):
         mesh=tetra();mesh.triangles=mesh.triangles[:3]
         # An unrelated component below the cap plane stays open and untouched.
@@ -264,7 +335,10 @@ class TopologyTests(unittest.TestCase):
         capped=fill_planar_hole(mesh,[4,5,6,7],limits={'triangles':12})
         self.assertAlmostEqual(volume(capped),1)
         self.assertEqual(topology_report(capped)['boundary_edges'],[])
-        self.assertCode('MODEL3D_TOPOLOGY_LIMIT',lambda:fill_planar_hole(mesh,[4,5,6,7],limits={'triangles':11}))
+        with mock.patch('model3d_topology.copy.deepcopy') as copy_mesh:
+            self.assertCode('MODEL3D_TOPOLOGY_LIMIT',
+                            lambda: fill_planar_hole(mesh, [4, 5, 6, 7], limits={'triangles': 11}))
+            copy_mesh.assert_not_called()
         self.assertCode('MODEL3D_TOPOLOGY_HOLE',lambda:fill_planar_hole(mesh,[4,5,6,10**1000]))
         mesh.positions[6,2]=1.2
         self.assertCode('MODEL3D_TOPOLOGY_HOLE',lambda:fill_planar_hole(mesh,[4,5,6,7]))
@@ -276,6 +350,43 @@ class TopologyTests(unittest.TestCase):
         self.assertCode('MODEL3D_TOPOLOGY_NORMAL',lambda:shade_mesh(mesh))
         mesh=Mesh('zero',np.zeros((3,3)),np.array([[0,1,2]]))
         self.assertCode('MODEL3D_TOPOLOGY_NORMAL',lambda:shade_mesh(mesh))
+
+    def test_smooth_normals_account_for_rounding_in_needle_faces(self):
+        positions = np.array([
+            [-0.8147856589556963, -0.8690582086433147, -0.913360358083056],
+            [-0.3955349250325082, 0.8438842880411168, -0.3445077133529135],
+            [-0.5525487775446615, 0.2023719975128297, -0.5575489603346203],
+            [-0.5525487775446443, 0.20237199751289098, -0.5575489603345992],
+        ])
+        mesh = Mesh('needles', positions, np.array([[0, 1, 2], [1, 0, 3]]))
+        # The sum of the crosses is the shared edge crossed with the tip
+        # difference. The tips are close enough to subtract exactly.
+        expected = np.cross(positions[1] - positions[0], positions[2] - positions[3])
+        expected /= np.linalg.norm(expected)
+        with mock.patch.object(np, 'longdouble', np.float64):
+            normals = shade_mesh(mesh).attributes['NORMAL']
+        np.testing.assert_allclose(normals[:2], np.tile(expected, (2, 1)), rtol=0, atol=1e-12)
+
+    def test_smooth_normals_account_for_log_area_rounding(self):
+        scale = 2.0**1000
+        faces = np.array([[0, 1, 2], [0, 3, 1]])
+        # Equal Z offsets cancel the Y components exactly. Include faces with
+        # well-conditioned crosses to isolate error in the log-area weights.
+        for a, relative_gap in ((2.0**-45, 100000 * 2.0**-52), (0.5, 2.0**-20)):
+            c = a * (1 + relative_gap)
+            positions = scale * np.array([[0, 0, 0], [1, 0, 0], [1, a, a/2], [1, c, a/2]])
+            mesh = Mesh('large-faces', positions, faces)
+            with mock.patch.object(np, 'longdouble', np.float64):
+                normals = shade_mesh(mesh).attributes['NORMAL']
+            np.testing.assert_array_equal(normals[:2], [[0, 0, -1]] * 2)
+
+    def test_smooth_normals_use_full_area_weighted_integer_cross_products(self):
+        # The two crosses are (0, 0, 2) and (6, -3, 0).
+        positions = [[0, 0, 0], [1, 2, 0], [0, 2, 0], [0, 0, 3]]
+        expected = np.array([6., -3., 2.]) / 7
+        for dtype in (np.int64, np.float64):
+            mesh = Mesh('weighted', np.array(positions, dtype), np.array([[0, 1, 2], [0, 1, 3]]))
+            np.testing.assert_allclose(shade_mesh(mesh).attributes['NORMAL'][:2], [expected] * 2)
 
     def test_multiscale_disconnected_components_are_not_deleted(self):
         mesh=tetra(); tiny=tetra()
@@ -358,6 +469,17 @@ class TopologyTests(unittest.TestCase):
         else:
             self.assertCode('MODEL3D_TOPOLOGY_PRECISION', lambda: subdivide_mesh(mesh))
 
+    def test_integer_subdivision_checks_mantissa_boundary_in_binary64(self):
+        base = 2**52
+        mesh = Mesh('midpoint', np.array([[base, 0, 0], [base - 1, 0, 0], [base, 1, 0]], np.int64),
+                    np.array([[0, 1, 2]]))
+        with mock.patch.object(np, 'longdouble', np.float64):
+            result = subdivide_mesh(mesh)
+            self.assertEqual(result.positions.dtype, np.dtype(np.float64))
+            self.assertEqual(result.positions[3, 0] - base, -.5)
+            mesh.positions[1, 0] = base + 1
+            self.assertCode('MODEL3D_TOPOLOGY_PRECISION', lambda: subdivide_mesh(mesh))
+
     def test_adjacent_float_midpoints_do_not_collapse_valid_children(self):
         for dtype in (np.float32, np.float64, np.longdouble):
             next_x = np.nextafter(dtype(1), dtype(2))
@@ -418,6 +540,20 @@ class TopologyTests(unittest.TestCase):
             self.assertCode('MODEL3D_TOPOLOGY_LIMIT',
                             lambda: subdivide_mesh(mesh, limits={'memory_bytes': 36500}))
             subdivided.assert_not_called()
+
+    def test_orientation_checks_rebuilt_normal_budget_and_winding(self):
+        mesh = tetra()
+        inward = mesh.triangles = mesh.triangles[:, [0, 2, 1]]
+        mesh.attributes['NORMAL'] = shade_mesh(mesh).attributes['NORMAL'].astype(np.float32)
+        # Float32 normals fit, but the rebuilt float64 normals exceed this budget.
+        with mock.patch('model3d_topology._normals') as normals:
+            self.assertCode('MODEL3D_TOPOLOGY_LIMIT',
+                            lambda: orient_mesh(mesh, outward=True, limits={'memory_bytes': 10000}))
+            normals.assert_not_called()
+        result = orient_mesh(mesh, outward=True)
+        np.testing.assert_array_equal(result.triangles, tetra().triangles)
+        np.testing.assert_allclose(result.attributes['NORMAL'], -mesh.attributes['NORMAL'])
+        np.testing.assert_array_equal(mesh.triangles, inward)
 
     def test_invalid_native_arrays_fail_structured(self):
         for value in (np.array([[0,1,7]]),np.array([[0,-1,2]]),np.array([[0.,1.,2.]])):
