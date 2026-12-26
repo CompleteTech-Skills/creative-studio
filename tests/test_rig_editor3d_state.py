@@ -286,7 +286,7 @@ class EditorNativeStateTests(unittest.TestCase):
                 try:
                     page=browser.new_page(viewport={'width':1400,'height':900});page.goto(server.url);page.wait_for_function('() => window.editorReady === true')
                     page.locator('[data-id="mesh"]').click()
-                    point=page.evaluate('''async () => {
+                    handle_position = '''async () => {
                         const THREE=await import('/vendor/build/three.module.min.js');
                         const editor=window.hatchEditor, helper=editor.gizmo.getHelper();helper.updateWorldMatrix(true,true);
                         const handles=[];helper.traverse(object=>{if(object.name==='X'&&object.isMesh){let visible=true;
@@ -296,7 +296,8 @@ class EditorNativeStateTests(unittest.TestCase):
                         const center=new THREE.Box3().setFromObject(handles[0]).getCenter(new THREE.Vector3()).project(editor.camera);
                         const rect=editor.renderer.domElement.getBoundingClientRect();
                         return {x:rect.left+(center.x+1)*rect.width/2,y:rect.top+(1-center.y)*rect.height/2};
-                    }''')
+                    }'''
+                    point = page.evaluate(handle_position)
                     before = repository.snapshot()
                     original = next(node['transform'] for node in before['scene']['nodes'] if node['id'] == 'mesh')
                     original_world = SceneGraph(before['scene']).evaluate_base('mesh')['world_matrix']
@@ -335,6 +336,21 @@ class EditorNativeStateTests(unittest.TestCase):
                     actual=page.evaluate('''() => {const o=window.hatchEditor.objects.get('mesh');o.updateWorldMatrix(true,true);let result=[];
                         o.traverse(m=>{if(m.isMesh){const p=m.geometry.attributes.position;for(let i=0;i<p.count;i++)result.push(m.localToWorld(m.position.clone().set(p.getX(i),p.getY(i),p.getZ(i))).toArray());}});return result;}''')
                     np.testing.assert_allclose(actual,transform_points(np.asarray(native['world_matrix']),vertices),atol=1e-6)
+                    page.click('#undo')
+                    page.wait_for_function('() => window.hatchEditor.snapshot.revision === 2')
+                    undone = repository.snapshot()
+                    page.locator('[data-id="mesh"]').click()
+                    point = page.evaluate(handle_position)
+                    page.mouse.move(point['x'], point['y'])
+                    page.mouse.down()
+                    self.assertTrue(page.evaluate('window.hatchEditor.gizmo.dragging'))
+                    page.mouse.up()
+                    self.assertFalse(page.evaluate('window.hatchEditor.gizmo.dragging'))
+                    self.assertEqual(len(command_requests), 1)
+                    self.assertEqual(repository.snapshot(), undone)
+                    page.click('#redo')
+                    page.wait_for_function('() => window.hatchEditor.snapshot.revision === 3')
+                    self.assertEqual(repository.snapshot()['sha256'], saved['sha256'])
                     self.assertEqual(page.evaluate('window.hatchEditor.errors'),[])
                 finally:browser.close()
         finally:server.shutdown();server.server_close();thread.join(timeout=5)

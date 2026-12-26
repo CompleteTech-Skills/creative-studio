@@ -29,7 +29,7 @@ import zipfile
 from atomic_publish import (_rename_no_replace, pinned_directory, pinned_directory_fd,
                             private_stage_fd_supported, private_stage_supported,
                             publish_verified_file, VerifiedFileCleanupError, windows_private_stage_supported)
-from rig_errors import (RigError, atomic_bytes, decode_json, directory_capability, finite_json,
+from rig_errors import (RigError, decode_json, directory_capability, finite_json,
                         job_lock, portable_name, safe_path, timestamp, open_payload)
 from scene3d_contracts import load_project
 
@@ -253,9 +253,61 @@ def _metadata_bytes(value):
     return (json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
 
 
+_WRITE_STAGE = re.compile(r'\.editor-write-([0-9a-f]{32})')
+_METADATA_ROLES = {'journal': False, 'failed': False, 'checkpoint.json': True, 'autosave.json': True}
+
+
+def _replace_metadata(path, payload, *, directory=None):
+    # Pair the private directory and its only file by attempt, even if the
+    # process stops before writing a single byte of the new metadata.
+    token = secrets.token_hex(16)
+    stage = path.parent / ('.editor-write-' + token)
+    temporary = stage / (token + '.tmp')
+    os.mkdir(stage, 0o700, dir_fd=directory)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+        fd = os.open(temporary, flags, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if directory is None:
+                os.replace(temporary, path)
+            else:
+                os.replace(temporary, path, src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            os.unlink(temporary, dir_fd=directory)
+            raise
+    finally:
+        os.rmdir(stage, dir_fd=directory)
+
+
+def _clear_interrupted_writes(parent):
+    # Only the writer may reap these. Never descend into links or remove
+    # unrecognized contents, including a different attempt's temporary file.
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            match = _WRITE_STAGE.fullmatch(entry.name)
+            if not match:
+                continue
+            stage = safe_path(parent, entry.name)
+            _require(entry.is_dir(follow_symlinks=False) and not getattr(stage, 'is_junction', lambda: False)(),
+                     'RECOVERY', 'Invalid metadata write directory.')
+            temporary = stage / (match[1] + '.tmp')
+            with os.scandir(stage) as children:
+                for child in children:
+                    _require(child.name == temporary.name and child.is_file(follow_symlinks=False),
+                             'RECOVERY', 'Unexpected metadata write contents.')
+            temporary.unlink(missing_ok=True)
+            stage.rmdir()
+            _sync_directory(parent)
+
+
 def _write_metadata(path, value):
     _require(not path.is_symlink(), 'PATH', 'Metadata cannot be a symbolic link.')
-    atomic_bytes(path, _metadata_bytes(value))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _replace_metadata(path, _metadata_bytes(value))
     _sync_directory(path.parent)
 
 
@@ -277,20 +329,8 @@ def _stage_marker(stage_name):
 
 
 def _write_checkpoint_at(directory, name, payload):
-    temporary = '.autosave-' + secrets.token_hex(16) + '.tmp'
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-    committed = False
-    try:
-        with os.fdopen(fd, 'wb') as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
-        committed = True
-        os.fsync(directory)
-    finally:
-        if not committed:
-            os.unlink(temporary, dir_fd=directory)
+    _replace_metadata(Path(name), payload, directory=directory)
+    os.fsync(directory)
 
 
 def _check_id(value):
@@ -1033,6 +1073,11 @@ class EditorRepository:
             self._check_root()
             metadata = _read_json(safe_path(self.root, 'repository.json', exists=True))
             _require(metadata == self._metadata, 'PATH', 'Repository changed. Reopen the project.')
+            _clear_interrupted_writes(self.root)
+            journal = safe_path(self.root, 'journal')
+            if journal.exists():
+                _require(not getattr(journal, 'is_junction', lambda: False)(), 'PATH', 'Invalid journal directory.')
+                _clear_interrupted_writes(journal)
             yield
 
     def _check_root(self):
@@ -1250,10 +1295,14 @@ class EditorRepository:
                 payload_bytes = sum(i.file_size for i in entries if i.filename != 'archive-receipt.json')
                 _require(0 < len(entries) <= DEFAULT_LIMITS['max_files'] + 1 and
                          payload_bytes <= DEFAULT_LIMITS['max_bytes'], 'LIMIT', 'Archive exceeds resource limits.')
-                names = set(); prefixes = {}
+                names = set()
+                prefixes = {name: (name, is_file) for name, is_file in _METADATA_ROLES.items()}
                 for entry in entries:
                     name = portable_name(entry.filename)
                     parts = name.split('/')
+                    _require(not _WRITE_STAGE.fullmatch(parts[0]) and
+                             not (parts[0] == 'journal' and len(parts) > 1 and _WRITE_STAGE.fullmatch(parts[1])),
+                             'ARCHIVE', 'Archive contains a private metadata write.')
                     _require(len(parts) <= 129 and (name.isascii() or entry.flag_bits & 0x800),
                              'ARCHIVE', 'Unsupported archive path depth or encoding.')
                     for index, part in enumerate(parts, 1):
@@ -1346,6 +1395,10 @@ class EditorRepository:
                     with target.open('xb') as output:
                         output.write(raw)
                         output.flush(); os.fsync(output.fileno())
+            for name, is_file in _METADATA_ROLES.items():
+                target = safe_path(stage, name)
+                _require(not target.exists() or (target.is_file() if is_file else target.is_dir()),
+                         'ARCHIVE', 'Conflicting repository metadata path.')
             restored = cls(stage)
             _scan(stage, restored.limits)
             _require(restored._verify_all() == receipt['head'], 'HASH', 'Archive HEAD differs from receipt.')

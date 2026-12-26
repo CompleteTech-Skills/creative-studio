@@ -203,6 +203,13 @@ function setTransform(object, value) {
   object.scale.fromArray(value.scale);
   object.updateMatrix();
 }
+function sameTransform(a, b) {
+  // Decomposition can introduce roundoff, and q and -q encode the same rotation.
+  const close = (x, y) => Math.abs(x - y) <= 32 * Number.EPSILON * Math.max(1, Math.abs(x), Math.abs(y));
+  return a.translation.every((x, i) => close(x, b.translation[i])) &&
+    a.scale.every((x, i) => close(x, b.scale[i])) &&
+    [1, -1].some(sign => a.rotation.every((x, i) => close(x, sign * b.rotation[i])));
+}
 function dragTransforms(current) {
   const primary = objects.get(current.primary);
   primary.updateMatrixWorld(true);
@@ -1416,6 +1423,13 @@ function initialize() {
       } else if (drag) {
         const current = drag;
         drag = null;
+        // All secondary transforms derive from the primary delta. An identity
+        // delta restores them exactly, without another matrix decomposition.
+        if (sameTransform(localTransform(objects.get(current.primary)), current.records.get(current.primary).local)) {
+          restoreDragTransforms(current);
+          refreshSelection();
+          return;
+        }
         const blocked = [...current.records.keys()].some(id => transformReason(id));
         const transforms = blocked ? null : dragTransforms(current);
         if (!transforms) {

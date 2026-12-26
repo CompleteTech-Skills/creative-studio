@@ -950,6 +950,67 @@ repo.transact_native(0, 'setup', {}, lambda *args: None)
             repo.archive(self.root / f'{ceiling}.zip')
             self.assertEqual(repo.save_as(self.root / f'copy-{ceiling}').snapshot(), repo.snapshot())
 
+    def test_interrupted_metadata_replace_releases_reserved_slot(self):
+        child = """import os, sys
+from pathlib import Path
+from editor3d_repository import EditorRepository
+repo = EditorRepository(sys.argv[1])
+replace = os.replace
+def stop(source, target, **kwargs):
+    path = Path(target)
+    if (sys.argv[2] == 'first' and path.parent.name == 'journal'
+            or sys.argv[2] == 'journal' and path.parent.name == 'journal' and path.exists()
+            or path.name == sys.argv[2]):
+        os._exit(41)
+    replace(source, target, **kwargs)
+os.replace = stop
+if sys.argv[2] == 'checkpoint.json':
+    repo.checkpoint(0)
+elif sys.argv[2] == 'autosave.json':
+    repo.request_autosave()
+    repo.autosave(force=True)
+elif sys.argv[2] == 'HEAD.json':
+    import json
+    repo.apply(0, json.loads(sys.argv[3]), 'stop')
+else:
+    repo.transact_native(0, 'stop', {}, lambda *args: None)
+"""
+        for target in ('first', 'journal', 'checkpoint.json', 'autosave.json', 'HEAD.json'):
+            with self.subTest(target=target):
+                limits = {} if target == 'HEAD.json' else {'max_files': 12}
+                repo = EditorRepository.create(self.source, self.root / target, limits=limits)
+                result = subprocess.run([sys.executable, '-c', child, str(repo.root), target, json.dumps(self.move())],
+                    timeout=20,
+                    env={**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'scripts')})
+                self.assertEqual(result.returncode, 41)
+                reopened = EditorRepository(repo.root)
+                if target == 'journal':
+                    reopened.discard_incomplete('stop', 0)
+                elif target == 'HEAD.json':
+                    self.assertEqual(reopened.recover('stop', 0)['revision'], 1)
+                else:
+                    reopened.checkpoint(0)
+                self.assertFalse(reopened.recovery())
+                self.assertFalse(list(repo.root.rglob('.editor-write-*')))
+                reopened.archive(self.root / f'{target}.zip')
+                self.assertEqual(reopened.save_as(self.root / f'copy-{target}').snapshot(), repo.snapshot())
+
+    def test_interrupted_write_preserves_unrelated_files(self):
+        journal = self.repo.root / 'journal'
+        foreign = journal / '.unrelated.tmp'
+        foreign.write_bytes(b'keep')
+        stage = journal / ('.editor-write-' + 'a' * 32)
+        stage.mkdir()
+        other = stage / ('b' * 32 + '.tmp')
+        other.write_bytes(b'keep')
+        with self.assertRaisesRegex(RigError, 'Unexpected metadata write contents'):
+            self.repo.checkpoint(0)
+        self.assertEqual(other.read_bytes(), b'keep')
+        other.unlink()
+        self.repo.checkpoint(0)
+        self.assertFalse(stage.exists())
+        self.assertEqual(foreign.read_bytes(), b'keep')
+
     def test_reimport_requires_active_scene_and_retains_native_budget(self):
         import shutil
         from scene3d_contracts import canonical_bytes
@@ -1035,6 +1096,15 @@ repo.transact_native(0, 'setup', {}, lambda *args: None)
             return stream
 
         self.repo.verify_archive(modified(['plain/sub', 'plain/other']))
+        for name in ('journal', 'failed', 'JOURNAL', 'Failed/entry', 'checkpoint.json/file', 'AUTOSAVE.JSON'):
+            with self.subTest(name=name):
+                conflict = modified([name])
+                with self.assertRaisesRegex(RigError, 'Conflicting'):
+                    self.repo.verify_archive(conflict)
+                destination = self.root / 'conflict'
+                with self.assertRaisesRegex(RigError, 'Conflicting'):
+                    EditorRepository.restore_archive(conflict, destination)
+                self.assertFalse(destination.exists())
         foreign = modified(['journal/foreign.json'], payload=b'{}')
         with self.assertRaisesRegex(RigError, 'Malformed transaction journal'):
             EditorRepository.restore_archive(foreign, self.root / 'foreign')
@@ -1043,6 +1113,8 @@ repo.transact_native(0, 'setup', {}, lambda *args: None)
                                (['Dir/x', 'dir/y'], 'Conflicting'), (['é/x', 'e\u0301/y'], 'Conflicting'),
                                (['Foo', 'foo'], 'Conflicting'), (['é' * 128 + '/x'], 'too long'),
                                (['x' * 256], 'too long'), (['../escape'], 'unsafe'),
+                               (['.editor-write-' + 'a' * 32 + '/payload'], 'private metadata'),
+                               (['journal/.editor-write-' + 'b' * 32], 'private metadata'),
                                (['revisions/extra'], 'outside its committed')):
             with self.subTest(names=names), self.assertRaises(RigError) as caught:
                 self.repo.verify_archive(modified(names))
