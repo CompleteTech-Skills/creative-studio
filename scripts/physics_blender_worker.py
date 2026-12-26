@@ -218,6 +218,43 @@ def preview(root,scene,bodies, replay_framing=None):
                 scope='neutral solver diagnostic only',visual_review='not-performed')
 
 
+def check_native_overlap(world):
+    """Check the float-backed transforms and mesh bounds used by Blender's shapes."""
+    from itertools import combinations
+    native = []
+    for body in world['bodies']:
+        obj = bpy.data.objects[body['id']]
+        # Bounding-box coordinates and object transform are the inputs to the
+        # native box/sphere collision shapes, in Blender's coordinate system.
+        bounds = [list(vertex) for vertex in obj.bound_box]
+        low = [min(v[i] for v in bounds) for i in range(3)]
+        high = [max(v[i] for v in bounds) for i in range(3)]
+        center = obj.matrix_world @ Vector([(a+b)/2 for a,b in zip(low,high)])
+        q = obj.matrix_world.to_quaternion()
+        size = [b-a for a,b in zip(low,high)]
+        shape = body['colliders'][0]['shape']
+        actual = dict(type='box', size=size) if shape['type'] == 'box' else dict(type='sphere', radius=max(size)/2)
+        native.append(dict(id=body['id'], mode=body['mode'],
+            transform=dict(translation=list(center), rotation=[q.x,q.y,q.z,q.w]),
+            colliders=[dict(shape=actual)]))
+    step = world['solver']['fixed_step']['numerator'] / world['solver']['fixed_step']['denominator'] / world['solver']['substeps']
+    def thickness(body):
+        shape = body['colliders'][0]['shape']
+        return 2*shape['radius'] if shape['type'] == 'sphere' else min(shape['size'])
+    for (first, a), (second, b) in combinations(zip(world['bodies'], native), 2):
+        if 'dynamic' not in (first['mode'], second['mode']):
+            continue
+        allowed = min(.25*step, .1*min(thickness(first), thickness(second)))
+        depth = overlap(a, b)
+        scale = max(allowed, *(abs(x-y) for x,y in zip(a['transform']['translation'],b['transform']['translation'])),
+                    *(dimension for item in (a,b) for dimension in
+                      (item['colliders'][0]['shape'].get('size') or [2*item['colliders'][0]['shape']['radius']])))
+        if depth > allowed + 64*math.ulp(scale):
+            raise NativeFailure('PHYSICS_INITIAL_OVERLAP',
+                'Bodies %s and %s start %.6g m inside each other in Blender; at most %.6g m is allowed at this solver step. Move them apart.' %
+                (first['id'], second['id'], depth, allowed))
+
+
 def create(root, job):
     world = job['world']
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -305,6 +342,8 @@ def create(root, job):
     cache.frame_start = 1
     cache.frame_end = scene.frame_end
     scene.frame_set(1)
+    bpy.context.view_layer.update()
+    check_native_overlap(world)
     bpy.ops.wm.save_as_mainfile(filepath=str(root / 'scene.blend'))
     with bpy.context.temp_override(scene=scene, point_cache=cache):
         outcome = bpy.ops.ptcache.bake(bake=True)
@@ -596,6 +635,7 @@ if __name__ == '__main__':
         if root.name.startswith('hatch-physics-prepared-'):
             emit(root,dict(ok=False,error=dict(code=getattr(exc,'code','PHYSICS_BACKEND_CRASH'),
                 message=str(exc)[:2048],last_valid_frame=LAST_VALID_FRAME,
-                category='numerical-instability' if isinstance(exc,NativeFailure) else 'backend-crash',
+                category=('invalid-input' if getattr(exc,'code',None) == 'PHYSICS_INITIAL_OVERLAP' else
+                          'numerical-instability' if isinstance(exc,NativeFailure) else 'backend-crash'),
                 cache_valid=False,recoverable=False)))
         raise

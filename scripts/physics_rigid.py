@@ -62,12 +62,13 @@ def overlap(first, second):
     depths = []
     for direction in directions:
         length = math.hypot(*direction)
-        if length < 1e-9:
+        if length == 0:
             continue  # Parallel edges, or a center inside the box; the faces decide.
-        reach = sum(length*shape['radius'] if not own else
+        direction = [component / length for component in direction]
+        reach = sum(shape['radius'] if not own else
                     sum(abs(sum(a*b for a,b in zip(axis, direction)))*size/2 for axis,size in zip(own, shape['size']))
                     for own,shape in zip(axes, shapes))
-        depths.append((reach-abs(sum(a*b for a,b in zip(direction, offset))))/length)
+        depths.append(reach-abs(sum(a*b for a,b in zip(direction, offset))))
     # Only spheres that share a center have no direction left.
     return min(depths, default=sum(shape.get('radius', 0) for shape in shapes))
 

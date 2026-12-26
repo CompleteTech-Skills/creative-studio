@@ -384,6 +384,23 @@ class InitialOverlapTests(unittest.TestCase):
                 floor_world['bodies'][0]['transform']['translation'][1]=.4989999999
                 self.refuse(floor_world)
 
+    def test_nearly_parallel_long_edges_at_finest_step(self):
+        shape = dict(type='box', size=[1000,.1,.1])
+        world = self.world(shape, [0,0,0], backend='pybullet', rate=240)
+        world['solver']['substeps'] = 1000
+        world['fps'] = dict(numerator=240, denominator=1)
+        world['frame_range']['end'] = 2
+        other = world['bodies'][1]
+        other['colliders'][0]['shape'] = deepcopy(shape)
+        angle = 9.9e-10
+        other['transform'] = dict(translation=[0,.09999927875108322,.09999927875108322],
+                                  rotation=[0,math.sin(angle/2)/math.sqrt(2),math.sin(angle/2)/math.sqrt(2),math.cos(angle/2)])
+        self.assertAlmostEqual(overlap(*world['bodies']), 1.020e-6, delta=2e-9)
+        self.admit(world)
+        other['transform']['translation'][1] -= 1e-7
+        other['transform']['translation'][2] -= 1e-7
+        self.refuse(world)
+
     def test_declared_contact_tolerance_is_allowed_on_top(self):
         world=self.world(self.CUBE,[0,.45,0],backend='pybullet');self.refuse(world)
         world['solver']['stability']=dict(contact_penetration_tolerance=.05);self.admit(world)
@@ -561,6 +578,37 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
             self.assertAlmostEqual(last[2],9.81/240**2*(480*481)/2,delta=.005)
             self.assertNotEqual(result.world_sha256,self.result.world_sha256)
         finally:self.backend.cleanup(prepared)
+
+    def test_blender_rejects_overlap_created_by_native_position_rounding(self):
+        if self.backend.backend_id != 'blender':
+            self.skipTest('Blender native precision regression')
+        world, payloads = build_inputs(backend='blender', dynamic_shape='box')
+        world['solver']['fixed_step'] = dict(numerator=1, denominator=2400)
+        world['frame_range']['end'] = 2
+        world['bodies'][0]['transform']['translation'] = [0,8193.00045,0]
+        world['bodies'][1]['transform']['translation'] = [0,8192.40050,0]
+        self.backend.validate_scene(world)
+        scene_path = world['scene']['path']
+        scene = json.loads(payloads[scene_path])
+        for node in scene['nodes']:
+            node['transform']['translation'] = next(body['transform']['translation'] for body in world['bodies'] if body['id'] == node['id'])
+        payloads[scene_path] = physics.canonical(scene)
+        scene_hash = hashlib.sha256(payloads[scene_path]).hexdigest()
+        world['scene']['sha256'] = scene_hash
+        project = json.loads(payloads['project.json'])
+        from scene3d_contracts import all_refs
+        for reference in all_refs(project):
+            if reference['path'] == scene_path:
+                reference['sha256'] = scene_hash
+        payloads['project.json'] = physics.canonical(project)
+        prepared = self.backend.prepare(world, payloads)
+        try:
+            error = error_code(self, 'PHYSICS_INITIAL_OVERLAP', lambda: self.backend.simulate(prepared))
+            self.assertIn('ball and floor', str(error))
+            self.assertIn('in Blender', str(error))
+            self.assertFalse((prepared.root/'scene.blend').exists())
+        finally:
+            self.backend.cleanup(prepared)
 
     def test_native_bake_consumption_is_distinct_from_solver_restart(self):
         if self.backend.backend_id=='blender':

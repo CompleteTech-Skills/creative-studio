@@ -138,6 +138,9 @@ than the world schema.
   because the solver leaves that depth alone. Exact contact passes. The depth is exact
   for spheres and boxes at any rotation. Kinematic bodies count at their starting pose
   only, and two bodies that are both static or kinematic are not compared.
+  Before baking, Blender also checks its stored single-precision transforms and
+  collision mesh bounds; rounding at large offsets can turn an admitted pose into
+  an excessive overlap and cause the bake to be refused.
   Admission allows a small floating-point rounding allowance at the pair's geometric
   scale. Poses from a settled run are not a resting start: a tall DIRECT stack may
   be refused on restart. To continue the motion, use a longer original run.
