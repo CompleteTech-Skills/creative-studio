@@ -32,7 +32,11 @@ offsets=None, parents=None)` constructs a first project through this batch API.
 
 Meshes use meters, right-handed Y-up coordinates and counterclockwise exterior
 triangles. OBJ resources contain actual triangles and explicit flat normals.
-The default UVs repeat per triangle.
+Texture coordinates are written only when the mesh has authored UVs, such as
+`planar_uv` terrain; none are invented. Without authored UVs, the native importer
+shares corners when their position indices match and their face normals match
+after rounding to nine decimals. Coplanar faces can still split through rounding;
+the default box imports with 24 vertices.
 
 `rooms`, `workshop`, `fantasy`, and `science-fiction` accept room count,
 width/depth/height, wall thickness, door width/height, a windows boolean, and an `external_door` boolean (default
@@ -61,8 +65,8 @@ Set `parameters.planar_uv` to `true` to map the whole ground footprint into
 one texture tile. Native U increases with +X and V with +Z, with both axes
 spanning [0, 1]. The stored OBJ uses bottom-left V, which the native importer
 converts to glTF V. Each LOD uses the same coordinates at its shared vertices.
-The option defaults to `false` and preserves existing recipe and OBJ bytes
-when omitted.
+The option defaults to `false`; omitting it and passing `false` write the same
+assets, without texture coordinates.
 `test_saved_planar_terrain_uvs_match_lods_and_native_obj_import` verifies the
 saved boolean, unchanged assets for explicit `false`, shared ground/LOD UVs,
 and actual GLB/glTF native roundtrips with preserved triangles. It rejects
