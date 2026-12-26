@@ -1,0 +1,489 @@
+"""Squash and stretch: area, ground contact, lean, lattice bends, edges and hostile input."""
+import contextlib
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+import vfx2d_squash
+from vfx2d_squash import load_lattice, main, squash, write_squash
+
+RED, BLUE = (200, 60, 40), (40, 80, 200)
+STILL = [[(0, 0)] * 3] * 3
+
+
+def drawing(kind, box, *, color=RED, size=(128, 128), scale=4, opacity=255):
+    """Antialiased by default; scale=1 gives hard pixel-art edges."""
+    mask = Image.new('L', (size[0] * scale, size[1] * scale))
+    left, top, right, bottom = (round(value * scale) for value in box)
+    getattr(ImageDraw.Draw(mask), kind)((left, top, right - 1, bottom - 1), fill=opacity)
+    result = Image.new('RGBA', size)
+    mask = mask.reduce(scale)
+    result.paste((*color, 255), (0, 0), mask.point([0] + [255] * 255))
+    result.putalpha(mask)
+    return result
+
+
+def pet(row=0, column=0):
+    with Image.open(ROOT / 'assets/pet/spritesheet.webp') as sheet:
+        return sheet.convert('RGBA').crop((column * 192, row * 208, column * 192 + 192, row * 208 + 208))
+
+
+def area(image):
+    return sum(image.getchannel('A').tobytes()) / 255
+
+
+def bounds(image, threshold=128):
+    return image.getchannel('A').point([255 * (value >= threshold) for value in range(256)]).getbbox()
+
+
+def centroid(image):
+    alpha = image.getchannel('A').tobytes()
+    return tuple(math.fsum((at % image.width if axis == 0 else at // image.width) * value + value / 2
+                           for at, value in enumerate(alpha)) / sum(alpha) for axis in (0, 1))
+
+
+def curl(box, degrees, points=13):
+    """Offsets that roll a flat bar into part of a ring."""
+    (left, top, right, bottom), turn = box, math.radians(degrees)
+    rows = []
+    for y in (top, bottom):
+        row = []
+        for index in range(points):
+            share = index / (points - 1)
+            radius = (right - left) / turn + y - (top + bottom) / 2
+            row.append(((left + right) / 2 + radius * math.sin(turn * share) - (left + (right - left) * share),
+                        bottom + radius * math.cos(turn * share) - y))
+        rows.append(row)
+    return rows
+
+
+def chunk(name, data):
+    return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
+
+
+def png(size, rows=b'', header=None):
+    header = chunk(b'IHDR', struct.pack('>2I5B', *size, 8, 6, 0, 0, 0)) if header is None else header
+    return b'\x89PNG\r\n\x1a\n' + header + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b'')
+
+
+class SquashTests(unittest.TestCase):
+    def test_a_factor_of_four_fifths_keeps_the_area_and_the_feet(self):
+        ball, block = (34, 40, 94, 100), (40, 30, 88, 100)
+        for name, image in (('ball', drawing('ellipse', ball)), ('block', drawing('rectangle', block)),
+                            ('pixel ball', drawing('ellipse', ball, scale=1)),
+                            ('pixel block', drawing('rectangle', block, scale=1)), ('pet', pet())):
+            with self.subTest(name):
+                result, summary = squash(image, .8, padding=20)
+                old, new = bounds(image), bounds(result)
+                self.assertAlmostEqual(new[3] - new[1], .8 * (old[3] - old[1]), delta=1)
+                self.assertAlmostEqual(new[2] - new[0], 1.25 * (old[2] - old[0]), delta=1)
+                self.assertEqual(bounds(result, 16)[3] - 20, bounds(image, 16)[3])
+                self.assertAlmostEqual(area(result) / area(image), 1, delta=.02)
+                self.assertEqual(summary['baseline_y'][0], summary['baseline_y'][1])
+                self.assertEqual((summary['width_factor'], summary['warnings']), (1.25, []))
+                self.assertEqual(summary['area_px'], [round(area(image), 3), round(area(result), 3)])
+
+    def test_every_factor_keeps_the_area_and_the_ground(self):
+        image = drawing('ellipse', (30.5, 20.25, 97.75, 99.5))
+        for factor in (.25, .5, .9, 1.1, 1.37, 2, 4):
+            result, summary = squash(image, factor, padding=250)
+            self.assertAlmostEqual(area(result) / area(image), 1, delta=.01)
+            # Even the faintest edge pixel of the lowest row stays in its row.
+            self.assertEqual(result.getchannel('A').getbbox()[3] - 250, image.getchannel('A').getbbox()[3])
+            self.assertEqual(summary['warnings'], [])
+
+    def test_a_faint_trace_below_the_feet_is_not_the_ground(self):
+        image = drawing('rectangle', (40, 40, 80, 90))
+        image.paste((*RED, 15), (50, 110, 60, 111))
+        self.assertEqual(squash(image, .8)[1]['pivot_xy'][1], 90)
+        image.paste((*RED, 16), (50, 110, 60, 111))
+        self.assertEqual(squash(image, .8)[1]['pivot_xy'][1], 111)
+
+    def test_a_factor_of_one_changes_nothing(self):
+        for image in (pet(), drawing('ellipse', (20, 20, 100, 90), scale=1)):
+            result, _ = squash(image)
+            self.assertEqual(result.getchannel('A').tobytes(), image.getchannel('A').tobytes())
+            solid = image.getchannel('A').point([0] * 255 + [255])
+            difference = ImageChops.difference(result.convert('RGB'), image.convert('RGB'))
+            self.assertIsNone(Image.composite(difference, Image.new('RGB', image.size), solid).getbbox())
+
+    def test_a_lean_moves_the_top_and_not_the_feet(self):
+        image = drawing('rectangle', (50, 28, 70, 108))
+        for factor in (1, .5):
+            for shear in (.25, -.25):
+                result, _ = squash(image, factor, shear_x=shear, padding=40)
+                top = 108 - 80 * factor
+                self.assertEqual(result.getchannel('A').getbbox()[1::2], (40 + top, 148))
+                for y in (round(top) + 2, 107):
+                    row = bounds(result.crop((0, 40 + y, result.width, 41 + y)))
+                    self.assertAlmostEqual((row[0] + row[2]) / 2 - 40, 60 + shear * (107.5 - y), delta=.6)
+                self.assertAlmostEqual(area(result), 1600, delta=32)
+
+    def test_the_pivot_stays_put(self):
+        image = drawing('rectangle', (40, 40, 80, 80))
+        for pivot, expected in (((40, 40), (40, 40, 90, 72)), ((80, 80), (30, 48, 80, 80)), ((60, 60), (35, 44, 85, 76)),
+                                (None, (35, 48, 85, 80))):
+            result, summary = squash(image, .8, pivot_xy=pivot)
+            self.assertEqual(bounds(result), expected)
+            self.assertEqual(summary['pivot_xy'], list(pivot or (60, 80)))
+        _, summary = squash(image, .8, pivot_xy=(60, 60))
+        self.assertEqual((summary['baseline_y'], summary['warnings']), ([80, 76], []))
+
+    def test_the_default_pivot_sits_under_the_mass(self):
+        image = drawing('rectangle', (20, 40, 60, 100))
+        image.paste((*RED, 255), (60, 60, 100, 65))    # a thin arm
+        self.assertAlmostEqual(squash(image, .9)[1]['pivot_xy'][0], (2400 * 40 + 200 * 80) / 2600)
+
+    def test_half_transparent_drawings_keep_their_opacity(self):
+        image = drawing('rectangle', (40, 40, 80, 80), opacity=128)
+        result, _ = squash(image, .8)
+        self.assertEqual(result.getchannel('A').getextrema()[1], 128)
+        self.assertLessEqual(max(abs(a - b) for a, b in zip(result.getpixel((60, 60)), image.getpixel((60, 60)))), 1)
+        self.assertAlmostEqual(area(result), area(image), delta=.02 * area(image))
+
+    def test_edges_gain_no_fringe_and_clear_pixels_hide_no_color(self):
+        image = drawing('ellipse', (30, 30, 90, 90))
+        image.paste((0, 255, 0, 0), (0, 0, 20, 20))    # hidden color outside the drawing
+        for lattice in (None, STILL):
+            data = squash(image, .83, shear_x=.1, lattice=lattice)[0].tobytes()
+            for at in range(0, len(data), 4):
+                if data[at + 3] == 0:
+                    self.assertEqual(data[at:at + 4], bytes(4))
+                elif data[at + 3] >= 64:
+                    self.assertLessEqual(max(abs(a - b) for a, b in zip(data[at:at + 3], RED)), 3)
+
+    def test_pixel_art_stays_hard_edged_and_gains_no_colors(self):
+        image = drawing('ellipse', (20, 20, 100, 100), scale=1)
+        image.paste((*BLUE, 255), (40, 40, 60, 60))
+        for options in ({'squash_factor': .8}, {'squash_factor': 1.3, 'shear_x': .2},
+                        {'squash_factor': .9, 'lattice': [[(6, 0), (6, 0)], [(-5, 2), (-5, 2)], [(0, 0), (0, 0)]]}):
+            result, summary = squash(image, padding=30, **options)
+            self.assertEqual(summary['edges'], 'hard')
+            self.assertEqual({color for _, color in result.getcolors()}, {(0, 0, 0, 0), (*RED, 255), (*BLUE, 255)})
+        image.putpixel((0, 0), (*RED, 1))
+        self.assertEqual(squash(image)[1]['edges'], 'antialiased')
+
+    def test_reports_pixel_art_that_the_pixel_grid_distorts(self):
+        line = drawing('rectangle', (20, 60, 100, 63), scale=1)
+        for factor, change in ((.8, 'area changed by -'), (.9, 'area changed by +')):    # 2.4 and 2.7 rows
+            self.assertIn(change, squash(line, factor)[1]['warnings'][0])
+        tip = drawing('rectangle', (40, 40, 80, 80), scale=1)
+        tip.paste((*RED, 255), (50, 80, 51, 82))
+        moved = [squash(tip, factor, padding=100)[1] for factor in (2, 2.5, 3, 3.5, 4)]
+        moved = [summary for summary in moved if summary['baseline_y'][1] != 82]
+        self.assertTrue(moved)
+        self.assertTrue(all('lowest row' in summary['warnings'][-1] for summary in moved))
+
+    def test_a_result_that_would_be_cut_names_the_padding_it_needs(self):
+        image = drawing('rectangle', (4, 40, 124, 100))
+        with self.assertRaisesRegex(ValueError, 'needs a padding of 11$'):
+            squash(image, .8)
+        with self.assertRaisesRegex(ValueError, 'needs a padding of 11$'):
+            squash(image, .8, padding=10)
+        result, _ = squash(image, .8, padding=11)
+        self.assertEqual((result.size, bounds(result)), ((150, 150), (0, 63, 150, 111)))
+        # Each side counts: left, right, top and bottom.
+        for factor, pivot, needed in ((.5, (124, 100), 116), (.5, (4, 100), 116), (2, (64, 100), 20), (2, (64, 40), 32)):
+            with self.assertRaisesRegex(ValueError, f'needs a padding of {needed}$'):
+                squash(image, factor, pivot_xy=pivot)
+
+
+class LatticeTests(unittest.TestCase):
+    def test_a_lattice_that_does_not_move_changes_nothing(self):
+        image = pet()
+        for factor in (1, .8, 1.37):
+            plain, bent = (squash(image, factor, shear_x=.2, lattice=lattice, padding=80)[0] for lattice in (None, STILL))
+            self.assertLess(ImageChops.difference(plain, bent).getchannel('A').getextrema()[1], 32)
+            self.assertAlmostEqual(area(bent) / area(plain), 1, delta=.002)
+
+    def test_moving_every_point_alike_moves_the_picture(self):
+        image = pet()
+        result, summary = squash(image, lattice=[[(7, -5)] * 4] * 3, padding=8)
+        self.assertEqual(result.getchannel('A').tobytes(), squash(ImageChops.offset(image, 7, -5), padding=8)[0]
+                         .getchannel('A').tobytes())
+        self.assertAlmostEqual(summary['width_factor'], 1)
+        self.assertEqual(summary['baseline_y'], [202, 197])
+        self.assertIn('lowest row', summary['warnings'][0])
+
+    def test_the_curve_passes_through_every_point_smoothly(self):
+        values = [3, -2, 7, 7, 1]
+
+        def at(place):
+            return math.fsum(weight * value for weight, value in zip(vfx2d_squash._spline(5, place), values))
+        for index, value in enumerate(values):
+            self.assertAlmostEqual(at(index / 4), value)
+        for knot in (.25, .5, .75):
+            before, after = (at(knot) - at(knot - 1e-6)) / 1e-6, (at(knot + 1e-6) - at(knot)) / 1e-6
+            self.assertAlmostEqual(before, after, delta=1e-3)
+        for count in (2, 3, 5, 16):
+            for place in (0, .1, .5, .77, 1):
+                weights = vfx2d_squash._spline(count, place)
+                self.assertAlmostEqual(math.fsum(weights), 1)
+                # Points in a straight line give a straight line.
+                self.assertAlmostEqual(math.fsum(w * i for i, w in enumerate(weights)), place * (count - 1))
+
+    def test_a_point_lands_where_it_is_sent(self):
+        for scale in (4, 1):
+            image = drawing('rectangle', (20, 20, 108, 108), scale=scale)
+            image.paste((*BLUE, 255), (62, 62, 66, 66))    # on the center point
+            lattice = [[(0, 0)] * 3, [(0, 0), (0, -12), (0, 0)], [(0, 0)] * 3]
+            result, summary = squash(image, lattice=lattice)
+            mark = Image.new('RGBA', result.size)
+            blue = result.getchannel('B').point([255 * (value > 150) for value in range(256)])
+            mark.paste(result, (0, 0), blue)
+            self.assertAlmostEqual(centroid(mark)[0], 64, delta=.6)
+            self.assertAlmostEqual(centroid(mark)[1], 52, delta=.6)
+            self.assertEqual(summary['warnings'], [])
+
+    def test_the_first_row_is_the_top_and_the_first_point_is_on_the_left(self):
+        image = drawing('rectangle', (40, 40, 80, 80))
+        result, _ = squash(image, lattice=[[(-10, 0), (0, 0)], [(0, 0), (0, 0)]], pivot_xy=(80, 80))
+        self.assertLess(bounds(result.crop((0, 41, 128, 42)))[0], 38)
+        self.assertGreater(bounds(result.crop((0, 78, 128, 79)))[0], 40)
+
+    def test_the_outer_points_sit_on_the_bounds_of_the_drawing(self):
+        result, _ = squash(drawing('rectangle', (40, 40, 80, 80)), lattice=[[(0, 0), (0, -12)]] * 2)
+        self.assertEqual(bounds(result), (40, 28, 80, 80))
+
+    def test_each_piece_stays_within_its_own_outline(self):
+        wavy = [[(12 * math.sin(2 * row + column), 9 * math.cos(row - 2 * column)) for column in range(4)] for row in range(4)]
+        coarse = squash(pet(), lattice=wavy, padding=40)[0]
+        with mock.patch.object(vfx2d_squash, '_BENT_PATCH', 2):
+            fine = squash(pet(), lattice=wavy, padding=40)[0]
+        difference = ImageChops.difference(coarse.getchannel('A'), fine.getchannel('A'))
+        self.assertLess(difference.getextrema()[1], 90)
+
+    def test_a_bend_keeps_the_area_and_the_ground(self):
+        image = pet()
+        bulge = [[(0, 0)] * 3, [(-15, 0), (0, 0), (15, 0)], [(0, 0)] * 3]
+        for factor in (1, .8, 1.2):
+            result, summary = squash(image, factor, lattice=bulge, padding=60)
+            self.assertAlmostEqual(area(result) / area(image), 1, delta=.005)
+            self.assertLess(summary['width_factor'], .95 / factor)
+            self.assertEqual((summary['baseline_y'], summary['warnings']), ([202, 202], []))
+
+    def test_no_seam_shows_between_the_pieces(self):
+        image = drawing('rectangle', (14, 14, 114, 114))
+        wavy = [[(8 * math.sin(2 * row + column), 6 * math.cos(row - 2 * column)) for column in range(5)] for row in range(5)]
+        for lattice in (None, wavy):
+            alpha = squash(image, 1.37, shear_x=.3, lattice=lattice, padding=90)[0].getchannel('A')
+            inner = alpha.point([0] + [255] * 255).filter(ImageFilter.MinFilter(5))
+            self.assertGreater(inner.histogram()[255], 6000)
+            self.assertEqual(Image.composite(alpha, Image.new('L', alpha.size, 255), inner).getextrema()[0], 255)
+
+    def test_refuses_a_fold_and_reports_a_drawing_that_covers_itself(self):
+        box = (100.5, 180.5, 299.5, 199.5)
+        bar = drawing('rectangle', box, size=(400, 400))
+        ring, summary = squash(bar, lattice=curl(box, 300))
+        self.assertAlmostEqual(area(ring) / area(bar), 1, delta=.01)
+        self.assertNotIn('area', ' '.join(summary['warnings']))
+        _, summary = squash(bar, lattice=curl(box, 400))
+        self.assertIn('cover itself', summary['warnings'][0])
+        for lattice in ([[(110, 0), (-110, 0)], [(0, 0), (0, 0)]], [[(200, 0), (-200, 0)]] * 2, [[(0, 20), (0, 20)], [(0, 0), (0, 0)]]):
+            with self.assertRaisesRegex(ValueError, 'folds'):
+                squash(bar, lattice=lattice)
+
+    def test_tiny_drawings_can_be_bent(self):
+        for size in (1, 2, 5):
+            image = drawing('rectangle', (30, 30, 30 + size, 30 + size), scale=1)
+            result, _ = squash(image, lattice=[[(3, 0)] * 16] * 16)
+            self.assertEqual(bounds(result), (33, 30, 33 + size, 30 + size))
+
+
+class InputTests(unittest.TestCase):
+    def test_rejects_bad_arguments(self):
+        image, nan, inf = drawing('rectangle', (40, 40, 80, 80)), math.nan, math.inf
+        point = [0, 0]
+        cases = [('squash_factor', {'squash_factor': value}) for value in (0, -1, .2499, 4.01, nan, inf, True, None, '1', 10 ** 400)]
+        cases += [('shear_x', {'shear_x': value}) for value in (2.01, -2.01, nan, False, '0')]
+        cases += [('padding', {'padding': value}) for value in (-1, 1025, 1., True, None)]
+        cases += [('pivot', {'pivot_xy': value}) for value in (5, 'ab', (1,), (1, 2, 3), (-1, 0), (0, 129), (nan, 0), (0, True))]
+        cases += [('lattice', {'lattice': value}) for value in (
+            5, 'ab', {}, [], [[point, point]], [[point], [point]], [[point] * 2, [point] * 3], [[point] * 17] * 2,
+            [[point] * 2] * 17, [[point, 5]] * 2, [[point, [0]]] * 2, [[point, [0, 0, 0]]] * 2, [[point, [0, nan]]] * 2,
+            [[point, [0, inf]]] * 2, [[point, [0, 1e5]]] * 2, [[point, [0, '1']]] * 2, [[point, [0, True]]] * 2)]
+        for label, options in cases:
+            with self.subTest(options), self.assertRaisesRegex(ValueError, label):
+                squash(image, **options)
+
+    def test_rejects_drawings_with_nothing_to_squash(self):
+        for alpha in (0, 15):
+            with self.assertRaisesRegex(ValueError, 'nothing to squash'):
+                squash(Image.new('RGBA', (32, 32), (*RED, alpha)), .8)
+        speck = Image.new('RGBA', (32, 32))
+        speck.putpixel((8, 8), (*RED, 255))
+        speck.putpixel((23, 8), (*RED, 255))
+        for factor in (.25, .5, 1, 2, 3, 4):
+            with contextlib.suppress(ValueError):
+                self.assertGreater(squash(speck, factor, padding=40)[1]['area_px'][1], 0)
+
+    def test_rejects_oversized_work_before_doing_it(self):
+        image = drawing('rectangle', (10, 10, 1100, 20), size=(1200, 40), scale=1)
+        with mock.patch.object(vfx2d_squash, '_draw', side_effect=AssertionError('drawn')):
+            with self.assertRaisesRegex(ValueError, 'canvas exceeds'):
+                squash(image, padding=1024)
+            with self.assertRaisesRegex(ValueError, 'canvas exceeds'):
+                squash(Image.new('L', (2_000_001, 1)))
+            with self.assertRaisesRegex(ValueError, 'cover more than'):
+                squash(image, lattice=[[(0, 0), (0, 9000)]] * 2)
+
+    def test_does_not_change_the_image_it_is_given(self):
+        image = pet()
+        before = image.tobytes()
+        squash(image, .8, lattice=STILL)
+        self.assertEqual(image.tobytes(), before)
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.sprite, self.lattice = self.root / 'idle.png', self.root / 'bend.json'
+        drawing('ellipse', (34, 40, 94, 100)).save(self.sprite)
+        self.lattice.write_text(json.dumps({'schema_version': 1, 'offsets': [[[5, 0], [5, 0]], [[0, 0], [0, 0]]]}))
+
+    def run_command(self, *extra, source=None, output='out'):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(['--input', str(source or self.sprite), '--output', str(self.root / output), *extra])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_writes_the_sprite_and_its_record(self):
+        before = self.sprite.read_bytes()
+        code, out, err = self.run_command('--squash-factor', '0.8', '--shear-x', '-0.1', '--pivot', '64,99.5',
+                                          '--lattice', str(self.lattice), '--padding', '4')
+        self.assertEqual((code, err), (0, ''))
+        record = json.loads((self.root / 'out/squash.json').read_bytes())
+        self.assertEqual({'ok': True, **record}, json.loads(out))
+        self.assertEqual({name: record[name] for name in ('schema_version', 'kind', 'squash_factor', 'shear_x', 'pivot_xy',
+                                                          'padding', 'lattice', 'source_sha256')},
+                         {'schema_version': 1, 'kind': 'vfx2d-squash', 'squash_factor': .8, 'shear_x': -.1,
+                          'pivot_xy': [64, 99.5], 'padding': 4, 'lattice': [[[5, 0], [5, 0]], [[0, 0], [0, 0]]],
+                          'source_sha256': hashlib.sha256(before).hexdigest()})
+        data = (self.root / 'out/sprite.png').read_bytes()
+        with Image.open(io.BytesIO(data)) as written, Image.open(self.sprite) as source:
+            expected, _ = squash(source, .8, shear_x=-.1, pivot_xy=(64, 99.5), lattice=load_lattice(self.lattice), padding=4)
+            self.assertEqual(written.tobytes(), expected.tobytes())
+            self.assertEqual(record['image'], {'path': 'sprite.png', 'size': [136, 136], 'sha256': hashlib.sha256(data).hexdigest(),
+                                               'pixels_sha256': hashlib.sha256(expected.tobytes()).hexdigest()})
+        self.assertEqual(sorted(path.name for path in (self.root / 'out').iterdir()), ['sprite.png', 'squash.json'])
+        self.assertEqual(self.sprite.read_bytes(), before)
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ['bend.json', 'idle.png', 'out'])
+
+    def test_the_same_input_gives_the_same_bytes(self):
+        for name in ('one', 'two'):
+            self.assertEqual(self.run_command('--squash-factor', '1.2', '--lattice', str(self.lattice), output=name)[0], 0)
+        for name in ('sprite.png', 'squash.json'):
+            self.assertEqual((self.root / 'one' / name).read_bytes(), (self.root / 'two' / name).read_bytes())
+
+    def test_never_replaces_an_existing_output(self):
+        (self.root / 'out').mkdir()
+        (self.root / 'out/keep.txt').write_text('mine')
+        code, _, err = self.run_command()
+        self.assertEqual((code, json.loads(err)['ok']), (1, False))
+        self.assertIn('choose a new folder', err)
+        self.assertEqual([path.name for path in (self.root / 'out').iterdir()], ['keep.txt'])
+
+    def test_an_output_that_appears_during_the_run_is_kept(self):
+        def racing(*arguments, **options):
+            (self.root / 'out').mkdir()
+            return squash(*arguments, **options)
+        with mock.patch.object(vfx2d_squash, 'squash', racing):
+            self.assertEqual(self.run_command()[0], 1)
+        self.assertEqual(list((self.root / 'out').iterdir()), [])
+
+    def test_a_failed_write_leaves_nothing_behind(self):
+        before = sorted(self.root.iterdir())
+        with mock.patch.object(Path, 'write_bytes', side_effect=OSError('disk full')):
+            self.assertIn('disk full', self.run_command()[2])
+        self.assertIn('squash_factor', self.run_command('--squash-factor', 'nan')[2])
+        self.assertIn('padding of', self.run_command('--squash-factor', '0.3')[2])
+        self.assertEqual(sorted(self.root.iterdir()), before)
+
+    def test_usage_errors_exit_with_two(self):
+        for extra in (('--pivot', '5'), ('--pivot=-1,5',), ('--pivot', 'nan,5'), ('--squash-factor', 'x'), ('--padding', '1.5')):
+            with self.subTest(extra), self.assertRaises(SystemExit) as caught:
+                self.run_command(*extra)
+            self.assertEqual(caught.exception.code, 2)
+
+    def test_rejects_hostile_drawings(self):
+        good = self.sprite.read_bytes()
+        animated, jpeg, gray = io.BytesIO(), io.BytesIO(), io.BytesIO()
+        drawing('ellipse', (9, 9, 60, 60)).save(animated, 'WEBP', save_all=True, append_images=[drawing('ellipse', (20, 20, 60, 60))])
+        Image.new('RGB', (8, 8)).save(jpeg, 'JPEG')
+        Image.new('I;16', (8, 8), 16384).save(gray, 'PNG')
+        late = b''.join(chunk(b'IHDR', struct.pack('>2I5B', *size, 8, 6, 0, 0, 0)) for size in ((8, 8), (1500, 1400)))
+        cases = {'empty': (b'', ''), 'text': (b'not an image', 'not a readable'), 'truncated': (good[:len(good) // 2], ''),
+                 'jpeg': (jpeg.getvalue(), 'not a readable'), 'animated': (animated.getvalue(), 'single drawings'),
+                 'gray': (gray.getvalue(), '16-bit'), 'huge': (png((2_000_001, 1)), '2000000 pixels'),
+                 'bomb': (png((60_000, 60_000)), ''), 'second header': (png(None, header=late), '2000000 pixels'),
+                 'missing rows': (png((128, 128), b'\0' * 9), '')}
+        path = self.root / 'bad.png'
+        for name, (data, message) in cases.items():
+            with self.subTest(name):
+                path.write_bytes(data)
+                code, out, err = self.run_command(source=path)
+                self.assertEqual((code, out), (1, ''))
+                self.assertTrue(json.loads(err)['error'].startswith('bad.png: '))
+                self.assertIn(message, err)
+                self.assertNotIn(str(self.root), err)
+                self.assertFalse((self.root / 'out').exists())
+        self.assertEqual(self.run_command(source=self.root / 'missing.png')[0], 1)
+        with mock.patch.object(vfx2d_squash, 'MAX_SOURCE_BYTES', 10):
+            self.assertIn('file exceeds 10 bytes', self.run_command()[2])
+
+    def test_rejects_hostile_lattice_files(self):
+        still = [[[0, 0], [0, 0]]] * 2
+        path = self.root / 'bad.json'
+        cases = (b'', b'\xff\xfe', b'[' * 60_000, b'9' * 60_000, b'[]', b'{}', json.dumps({'schema_version': 1}).encode(),
+                 *(json.dumps({'schema_version': version, 'offsets': still}).encode() for version in (0, 2, True, 1., '1', None)),
+                 json.dumps({'schema_version': 1, 'offsets': still, 'other': 1}).encode(),
+                 b'{"schema_version": 1, "offsets": [[[NaN, 0], [0, 0]], [[0, 0], [0, 0]]]}',
+                 b'{"schema_version": 1, "offsets": [[[1e999, 0], [0, 0]], [[0, 0], [0, 0]]]}', b' ' * 65_537)
+        for data in cases:
+            with self.subTest(data[:70]):
+                path.write_bytes(data)
+                code, out, err = self.run_command('--lattice', str(path))
+                self.assertEqual((code, out, json.loads(err)['ok']), (1, '', False))
+                self.assertNotIn(str(self.root), err)
+        self.assertFalse((self.root / 'out').exists())
+
+    def test_never_waits_for_a_pipe_or_reads_a_folder(self):
+        sources = [self.root]
+        if hasattr(os, 'mkfifo'):
+            os.mkfifo(self.root / 'pipe')
+            sources.append(self.root / 'pipe')
+        for source in sources:
+            self.assertIn('not a regular file', self.run_command(source=source)[2])
+            self.assertIn('not a regular file', self.run_command('--lattice', str(source))[2])
+
+    def test_runs_without_optional_packages(self):
+        code = ('import sys\n'
+                'for name in ("numpy", "scipy", "cv2", "jsonschema"): sys.modules[name] = None\n'
+                'sys.path.insert(0, sys.argv.pop(1))\n'
+                'from vfx2d_squash import main\n'
+                'raise SystemExit(main())')
+        result = subprocess.run([sys.executable, '-c', code, str(ROOT / 'scripts'), '--input', str(self.sprite),
+                                 '--squash-factor', '0.8', '--output', str(self.root / 'plain')],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
