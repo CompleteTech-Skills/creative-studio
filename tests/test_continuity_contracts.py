@@ -23,6 +23,28 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 
 
+def assert_sqlite_full(test, error):
+    if hasattr(error, 'sqlite_errorcode'):
+        test.assertEqual(error.sqlite_errorcode, getattr(sqlite3, 'SQLITE_FULL', 13))
+    else:
+        test.assertEqual(str(error), 'database or disk is full')
+
+
+class SQLiteFullAssertionTests(unittest.TestCase):
+    def test_full_error_with_and_without_error_code(self):
+        legacy = sqlite3.OperationalError('database or disk is full')
+        assert_sqlite_full(self, legacy)
+        with self.assertRaises(AssertionError):
+            assert_sqlite_full(self, sqlite3.OperationalError('another database error'))
+
+        coded = sqlite3.OperationalError('database or disk is full')
+        coded.sqlite_errorcode = 13  # SQLITE_FULL
+        assert_sqlite_full(self, coded)
+        coded.sqlite_errorcode = 1  # SQLITE_ERROR
+        with self.assertRaises(AssertionError):
+            assert_sqlite_full(self, coded)
+
+
 def symlink_or_skip(test, link, target, *, directory=False):
     try:
         link.symlink_to(target, target_is_directory=directory)
@@ -391,7 +413,7 @@ class RegistryTests(unittest.TestCase):
                 with self.assertRaises(sqlite3.OperationalError) as error:
                     with registry._transaction():
                         registry.db.execute('CREATE TABLE capacity_probe (value TEXT)')
-                self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+                assert_sqlite_full(self, error.exception)
                 self.assertFalse(registry.db.in_transaction)
         self.assertEqual(path.read_bytes(), original)
 
