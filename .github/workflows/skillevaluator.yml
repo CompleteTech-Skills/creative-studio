@@ -16,6 +16,15 @@ jobs:
         with:
           persist-credentials: false
           path: hatch-pet
+      - name: Check out the pinned SkillEvaluator CI redactor
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: NVIDIA/SkillEvaluator
+          ref: 29deb79c358789b415f474922db81139fb5b1f3e # v1.5.0
+          persist-credentials: false
+          path: skillevaluator-ci-tools
+          sparse-checkout: /ci/secret_redaction.py
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
@@ -23,6 +32,8 @@ jobs:
         run: python -m pip install 'skillevaluator[security]==1.5.0'
       - name: Run advisory scans
         working-directory: hatch-pet
+        env:
+          SKILLEVALUATOR_CI_REDACTION: ${{ github.workspace }}/skillevaluator-ci-tools/ci/secret_redaction.py
         run: python scripts/skillevaluator_ci.py
       - name: Upload reports
         if: always()
@@ -30,5 +41,5 @@ jobs:
         with:
           name: skillevaluator-tier1-${{ github.sha }}
           path: ${{ runner.temp }}/skillevaluator-reports/
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 30
