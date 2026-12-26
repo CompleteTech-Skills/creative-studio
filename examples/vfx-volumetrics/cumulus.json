@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "kind": "volume-cloud-field",
+  "id": "cumulus",
+  "version": "1.0.0",
+  "seed": 914,
+  "grid": {
+    "cells": [
+      128,
+      64,
+      128
+    ],
+    "border_cells": 2,
+    "bounds_m": {
+      "minimum": [
+        -40,
+        20,
+        -40
+      ],
+      "maximum": [
+        40,
+        60,
+        40
+      ]
+    }
+  },
+  "medium": {
+    "extinction_per_m": 0.4,
+    "scattering_albedo": [
+      0.99,
+      0.99,
+      0.99
+    ],
+    "anisotropy": 0.6
+  },
+  "noise": {
+    "worley_weight": 0.7,
+    "frequency_per_m": 0.05,
+    "octaves": 5,
+    "gain": 0.5,
+    "coverage": 0.55
+  },
+  "falloff": {
+    "bottom_fade": 0.1,
+    "top_fade": 0.5,
+    "side_fade": 0.6
+  },
+  "animation": {
+    "fps": {
+      "numerator": 24,
+      "denominator": 1
+    },
+    "frame_count": 96,
+    "wind_m_per_s": [
+      1.5,
+      0,
+      0
+    ],
+    "evolution_hz": 0.05
+  },
+  "limits": {
+    "voxels": 2097152,
+    "memory_bytes": 268435456,
+    "cache_bytes": 536870912,
+    "timeout_seconds": 120
+  }
+}
