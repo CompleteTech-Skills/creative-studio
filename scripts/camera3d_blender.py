@@ -12,10 +12,11 @@ from camera3d_contracts import validate
 from camera3d_math import optical_gate, world_transform, blender_camera_transform, _matrix
 
 # Blender 4.5.3 RNA hard limits that an admitted Camera3D document can exceed:
-# plan key -> (authored setting, lowest, highest). Blender would silently clamp.
+# plan key -> (setting, lowest, highest). Blender would silently clamp.
 BLENDER_LIMITS = {
-    'lens': ('focal_length_mm', 1.0, None),
-    'sensor_width': ('sensor_width_mm after fit and overscan', 1.0, None),
+    'lens': ('focal_length_mm', 1, None),
+    'sensor_width': ('sensor_width_mm after fit and overscan', 1, None),
+    'ortho_scale': ('ortho_scale after overscan', 2.0 ** -126, None),  # FLT_MIN
     'clip_start': ('near_clip_m', 1e-6, None),
     'aperture_blades': ('aperture_blades', None, 16),
     'aperture_ratio': ('anamorphic_ratio', 0.01, None),
@@ -68,21 +69,21 @@ def optical_plan(optics, render, *, exposure=0.0, motion_blur=False, shutter_fra
     if not isinstance(motion_blur, bool):
         raise ValueError('camera3d motion_blur must be boolean')
     p, dof = optics['projection'], optics['depth_of_field']
-    if p['type'] == 'orthographic' and width <= 0:
-        raise ValueError('camera3d orthographic gate width must be positive')
-    if p['type'] == 'orthographic' and dof['enabled']:
+    perspective = p['type'] == 'perspective'
+    if not perspective and dof['enabled']:
         raise ValueError('camera3d Blender orthographic physical DOF is unsupported')
     if dof['aperture_blades'] in (1, 2):
         raise ValueError('camera3d Blender aperture blades must be zero or at least three')
     # Every gate has the raster's aspect; dividing tiny gates could underflow.
     pixel = render['pixel_aspect']
     aspect = render['width'] * pixel['numerator'] / (render['height'] * pixel['denominator'])
-    plan = dict(type='PERSP' if p['type'] == 'perspective' else 'ORTHO',
+    scaled_width = width * render['overscan']
+    plan = dict(type='PERSP' if perspective else 'ORTHO',
                 lens=p.get('focal_length_mm'),
                 # Blender's sensor width is always millimeters, even when its
                 # orthographic scale expresses world-space meter coverage.
-                sensor_width=width * render['overscan'] if p['type'] == 'perspective' else 36.0,
-                ortho_scale=width * render['overscan'],
+                sensor_width=scaled_width if perspective else 36.0,
+                ortho_scale=None if perspective else scaled_width,
                 shift_x=-p['shift_x'] / render['overscan'],
                 shift_y=-p['shift_y'] / (render['overscan'] * aspect),
                 clip_start=p['near_clip_m'], clip_end=p['far_clip_m'],
@@ -92,10 +93,10 @@ def optical_plan(optics, render, *, exposure=0.0, motion_blur=False, shutter_fra
                 exposure=float(exposure), motion_blur=motion_blur, shutter_frames=float(shutter_frames))
     for key, (setting, low, high) in BLENDER_LIMITS.items():
         value = plan[key]
-        if value is None:  # An orthographic camera has no lens.
+        if value is None:  # Lens and orthographic scale apply to different projections.
             continue
         if low is not None and value < low:
-            raise ValueError(f'camera3d Blender supports {setting} of at least {low:g}')
+            raise ValueError(f'camera3d Blender supports {setting} of at least {low}')
         if high is not None and value > high:
             raise ValueError(f'camera3d Blender supports {setting} of at most {high:g}')
     return plan

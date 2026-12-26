@@ -119,6 +119,7 @@ limits are the hard limits reported by Blender 4.5.3:
 | --- | --- |
 | `focal_length_mm` | 1 mm or more |
 | `sensor_width_mm`, after sensor fit and overscan | 1 mm or more |
+| `ortho_scale`, the horizontal orthographic gate width after raster aspect and overscan | 2⁻¹²⁶ m (about 1.17549435e-38 m) or more |
 | `near_clip_m` | 0.000001 m or more |
 | `anamorphic_ratio` | 0.01 or more |
 | `aperture_blades` | 16 or fewer, and not 1 or 2 |

@@ -90,6 +90,24 @@ def check_limits(bpy, apply_camera, limits, scene, optics, render, world):
                     raise
             else:
                 raise AssertionError(f'{field} {value} was applied')
+    minimum = 2.0 ** -126
+    portrait = dict(render, width=4, height=16, overscan=2,
+                    pixel_aspect=dict(numerator=1, denominator=1))
+    orthographic = dict(optics, projection=dict(type='orthographic',
+                        orthographic_height_m=2 * minimum, shift_x=0, shift_y=0,
+                        near_clip_m=.1, far_clip_m=100))
+    camera = apply_camera(scene, orthographic, portrait, world_matrix=world)
+    if camera.data.ortho_scale != minimum:
+        raise AssertionError(f'orthographic scale {minimum} became {camera.data.ortho_scale}')
+    discard(camera)
+    orthographic['projection']['orthographic_height_m'] = math.nextafter(2 * minimum, 0)
+    try:
+        apply_camera(scene, orthographic, portrait, world_matrix=world)
+    except ValueError as exc:
+        if str(exc) != f'camera3d Blender supports ortho_scale after overscan of at least {minimum}':
+            raise
+    else:
+        raise AssertionError('An orthographic scale below the minimum was applied')
     for angle in (0, 4.0, -4.0, math.pi, -math.pi, 2 * math.pi, 3 * math.pi, math.nextafter(math.pi, 4), 1e9, -1e9):
         camera = attempt(dof, 'aperture_rotation_rad', angle)
         observed = camera.data.dof.aperture_rotation
