@@ -401,6 +401,135 @@ class NativeLoadLimitTests(unittest.TestCase):
         self.assertEqual(probe.call_count, 1)
         self.assertEqual(budget.texture_rgba_bytes, 50 * 16 * 8 * 4)
 
+    def test_image_probe_reads_in_bounded_chunks(self):
+        path = self.bundle({'image0': np.frombuffer(self.padded_png(3_000_000), dtype='u1')},
+                           [('image0', 'wood')])
+        real = zipfile.ZipExtFile.read
+        requests = []
+        def observed(stream, size=-1):
+            requests.append(size)
+            return real(stream, size)
+        with patch.object(zipfile.ZipExtFile, 'read', observed):
+            _read_bundle(path, DEFAULT_LIMITS)
+        self.assertTrue(requests)
+        self.assertTrue(all(0 <= size <= 64 * 1024 for size in requests), max(requests))
+
+    def test_image_pixel_budget_is_checked_before_next_image_probe(self):
+        head = b'IHDR' + struct.pack('>LL5B', 4096, 4096, 8, 2, 0, 0, 0)
+        png = b'\x89PNG\r\n\x1a\n' + struct.pack('>L', 13) + head + struct.pack('>L', zlib.crc32(head))
+        path = self.bundle({'first': np.frombuffer(png, 'u1'), 'second': np.frombuffer(b'bad', 'u1')},
+                           [('first', 'large'), ('second', 'bad')])
+        with patch('rig_load_limits.image_dimensions', side_effect=image_dimensions) as probe:
+            report = self.assert_bundle_refused(path, 'RIG_LIMIT_MEMORY', {'memory_bytes': 128 * 1024**2})
+        self.assertEqual(probe.call_count, 1)
+        self.assertIn('first (large)', report['asset'])
+
+    def test_memory_charge_includes_incompressible_encoded_snapshot(self):
+        encoded = self.padded_png(33) + np.random.default_rng(9).bytes(2_100_000)
+        path = self.bundle({'image0': np.frombuffer(encoded, 'u1')}, [('image0', 'noise')])
+        with zipfile.ZipFile(path) as archive:
+            infos = archive.infolist()
+            expanded = sum(i.file_size for i in infos)
+            meta = archive.getinfo('metadata.json').file_size
+        data = path.read_bytes()
+        end = data.rfind(b'PK\x05\x06')
+        directory_size = struct.unpack_from('<I', data, end + 12)[0]
+        expected = (2 * 1024**2 + len(data) + len(infos) * 1024 + 2 * directory_size
+                    + 4 * expanded + 64 * meta + 16 * 16 * 8)
+        budget = LoadBudget(DEFAULT_LIMITS)
+        _read_bundle(path, DEFAULT_LIMITS, budget)
+        self.assertEqual(budget.memory, expected)
+
+    def test_forged_matching_image_and_zip_lengths_rejected(self):
+        path = Path(self.temp.name) / 'short-image.npz'
+        stream = io.BytesIO()
+        np.lib.format.write_array_header_1_0(stream, dict(descr='|u1', fortran_order=False, shape=(3_000_000,)))
+        payload = stream.getvalue() + self.padded_png(100)
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('metadata.json', json.dumps({'images': [{'data': 'image0'}]}))
+            archive.writestr('image0.npy', payload)
+        data = bytearray(path.read_bytes())
+        cursor = data.index(b'PK\x01\x02')
+        while True:
+            name_size, extra_size, comment_size = struct.unpack_from('<3H', data, cursor + 28)
+            if data[cursor + 46:cursor + 46 + name_size] == b'image0.npy':
+                break
+            cursor += 46 + name_size + extra_size + comment_size
+        struct.pack_into('<I', data, cursor + 24, len(stream.getvalue()) + 3_000_000)
+        path.write_bytes(data)
+        report = self.assert_bundle_refused(path, 'RIG_BINARY')
+        self.assertEqual(report['message'], 'Native image byte count changed.')
+
+    def test_skin_image_record_rejected_in_preflight_and_direct_load(self):
+        from rig_models import load_weights
+        rig = load_rig(self.root)
+        desc = rig.manifest['skins'][0]
+        path = self.root / desc['data']['path']
+        meta, arrays = _read_bundle(path, DEFAULT_LIMITS)
+        arrays['inverse_bind'] = np.frombuffer(self.padded_png(3_000_000), 'u1')
+        meta['images'] = [dict(data='inverse_bind')]
+        path.write_bytes(_binary_bundle(meta, arrays))
+        desc['data']['sha256'] = sha256(path)
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+        with patch('rig_models._materialize_array', side_effect=AssertionError('array allocated')):
+            for action in (lambda: load_rig(self.root), lambda: load_weights(self.root, desc)):
+                with self.assertRaises(RigError) as caught:
+                    action()
+                self.assertEqual(caught.exception.report['code'], 'RIG_SKIN')
+
+    def test_geometry_image_alias_cannot_exempt_geometry_fields(self):
+        from rig_models import load_geometry
+        rig = load_rig(self.root)
+        desc = rig.manifest['geometry']
+        path = self.root / desc['data']['path']
+        original_meta, original_arrays = _read_bundle(path, DEFAULT_LIMITS)
+        for role in ('positions', 'triangles', 'attribute', 'morph'):
+            with self.subTest(role=role):
+                meta, arrays = deepcopy(original_meta), dict(original_arrays)
+                arrays['alias'] = np.frombuffer(self.padded_png(3_000_000), 'u1')
+                meta['images'] = [dict(data='alias')]
+                mesh = meta['meshes'][0]
+                if role in ('positions', 'triangles'):
+                    mesh[role] = 'alias'
+                elif role == 'attribute':
+                    mesh['attributes']['NORMAL'] = 'alias'
+                else:
+                    mesh['morphs']['alias'] = {'POSITION': 'alias'}
+                path.write_bytes(_binary_bundle(meta, arrays))
+                desc['data']['sha256'] = sha256(path)
+                (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+                with patch('rig_models._materialize_array', side_effect=AssertionError('array allocated')):
+                    for action in (lambda: load_rig(self.root), lambda: load_geometry(self.root, desc)):
+                        with self.assertRaises(RigError) as caught:
+                            action()
+                        self.assertEqual(caught.exception.report['code'], 'RIG_BINARY')
+                        self.assertEqual(caught.exception.report['observed'], 3_000_000)
+
+    def test_shared_image_processing_budget_rejected_before_materialization(self):
+        from rig_models import load_geometry
+        rig = load_rig(self.root)
+        rig.geometry.images = [TextureImage('large', 'image/png', self.padded_png(3_000_000))]
+        desc = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        path = self.root / desc['data']['path']
+        meta, arrays = _read_bundle(path, DEFAULT_LIMITS)
+        meta['images'] *= 10
+        path.write_bytes(_binary_bundle(meta, arrays))
+        desc['data']['sha256'] = sha256(path)
+        rig.manifest['geometry'] = desc
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+        accepted = load_rig(self.root)
+        self.assertEqual(len(accepted.geometry.images), 10)
+        self.assertIs(accepted.geometry.images[0].data, accepted.geometry.images[-1].data)
+        cap = 80 * 1024**2
+        with patch('rig_models._materialize_array', side_effect=AssertionError('array allocated')):
+            for action in (lambda: load_rig(self.root, limits={'memory_bytes': cap}),
+                           lambda: load_geometry(self.root, desc, dict(DEFAULT_LIMITS, memory_bytes=cap))):
+                with self.assertRaises(RigError) as caught:
+                    action()
+                self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_MEMORY')
+                self.assertEqual(caught.exception.report['expected'], cap)
+                self.assertGreater(caught.exception.report['observed'], cap)
+
     def test_image_record_without_native_data_is_structured(self):
         for data in ('missing', None, 5, ['image0'], 'metadata.json'):
             with self.subTest(data=data):

@@ -58,13 +58,17 @@ bytes. PNG IHDR and JPEG SOF dimension-only probes follow the [PNG specification
 Every axis of a geometry or skin array is limited to 2,000,000 elements. An embedded
 image is one byte vector, so that limit does not apply to it: its length is an encoded
 file size, bounded by `archive_bytes` (expanded bundle) and `memory_bytes` (the charges
-above). Only a one-dimensional `uint8` array that an image record names is exempt. With
+above). Only a one-dimensional `uint8` array named by a geometry image record and not
+also used by geometry is exempt; skin bundles cannot contain image records. With
 the default 2 GiB the charges admit one incompressible image of about 429 MB when little
 else is loaded; import is stricter, at 256 MiB for the whole source file. Shared image
 bytes are read and probed once, while every record is charged its decoded pixels. An
-error over a budget gives the limit and the observed value. It names the largest bundle
-member, where `image3.npy` is the model's image 3 counted from 0, or the image itself
-with its source name.
+error over a budget gives the limit and the observed value when available. The expanded
+bundle byte and working-set checks name the largest member, where `image3.npy` is the
+model's image 3 counted from 0. Image-specific checks name the image and its source
+name. Earlier snapshot, directory and metadata charges name the bundle or stage instead.
+The separate geometry processing estimate counts encoded bytes for each image record;
+its header-derived check also runs before array allocation.
 
 All geometry, attributes, morphs, skins, clips and retained review JSON share
 one budget; per-file admission cannot waive the aggregate. Header-derived RGBA capacity counts even when the encoded PNG is tiny. JSON and NPY input sizes are

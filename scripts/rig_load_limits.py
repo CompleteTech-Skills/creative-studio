@@ -252,7 +252,7 @@ def _largest_member(infos) -> str:
     return f'largest member {largest.filename[:80]}, {largest.file_size} bytes'
 
 
-def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None):
+def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None, kind=None):
     """Inspect all headers and image dimensions without allocating NumPy arrays."""
     size = budget.file(path)
     budget.add(size, path.name + ': immutable encoded bundle snapshot')
@@ -289,6 +289,15 @@ def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None
             metadata = decode_json(read_bundle_member(archive, meta_info))
             require(isinstance(metadata, dict), 'RIG_BINARY', 'Binary metadata must be an object.')
             images = metadata.get('images', [])
+            require(isinstance(images, list), 'RIG_BINARY', 'Image records must be a list.')
+            require(kind != 'skin' or not images, 'RIG_SKIN', 'A skin bundle cannot hold image records.')
+            geometry_keys = set()
+            if kind == 'geometry':
+                for mesh in metadata.get('meshes', []):
+                    geometry_keys.update((mesh['positions'], mesh['triangles']))
+                    geometry_keys.update(mesh['attributes'].values())
+                    for fields in mesh['morphs'].values():
+                        geometry_keys.update(fields.values())
             image_labels = {}
             members = set(names)
             for image in images:
@@ -316,7 +325,8 @@ def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None
                     count = 1
                     for dimension in shape:
                         require(type(dimension) is int and dimension >= 0
-                                and (key in image_labels or dimension <= MAX_ARRAY_DIMENSION),
+                                and (key in image_labels and key not in geometry_keys and kind != 'skin'
+                                     or dimension <= MAX_ARRAY_DIMENSION),
                                 'RIG_BINARY', 'Invalid NumPy array dimension.', asset=label,
                                 expected=MAX_ARRAY_DIMENSION, observed=dimension)
                         count *= dimension
@@ -331,20 +341,28 @@ def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None
             # Several image records can share one byte vector. Read and probe it once;
             # repeating that per record would let small metadata multiply large reads.
             sizes = {}
-            for name in image_labels:
-                shape, _, offset, _ = headers[name]
-                with archive.open(name + '.npy') as stream:
-                    stream.read(offset)
-                    payload = stream.read(shape[0] + 1)
-                require(len(payload) == shape[0], 'RIG_BINARY', 'Native image byte count changed.')
-                sizes[name] = image_dimensions(payload)
             for image in images:
-                width, height = sizes[image['data']]
+                name = image['data']
+                if name not in sizes:
+                    shape, _, offset, _ = headers[name]
+                    with archive.open(name + '.npy') as stream:
+                        stream.read(offset)
+                        payload = bytearray()
+                        while len(payload) < shape[0]:
+                            chunk = stream.read(min(64 * 1024, shape[0] - len(payload)))
+                            if not chunk:
+                                break
+                            payload.extend(chunk)
+                        require(len(payload) == shape[0] and stream.read(1) == b'',
+                                'RIG_BINARY', 'Native image byte count changed.')
+                    sizes[name] = image_dimensions(payload)
+                    del payload
+                width, height = sizes[name]
                 pixels = width * height * 4
                 budget.texture_rgba_bytes += pixels
                 budget.add(pixels * 4, _image_label(image['data'], image.get('name')) + ': decoded texture working set')
             return metadata, headers, snapshot
     except RigError:
         raise
-    except (OSError, ValueError, EOFError, KeyError, TypeError, zipfile.BadZipFile, OverflowError, RuntimeError, struct.error) as exc:
+    except (OSError, ValueError, EOFError, KeyError, TypeError, AttributeError, zipfile.BadZipFile, OverflowError, RuntimeError, struct.error) as exc:
         raise RigError('RIG_BINARY', 'Invalid native binary data: ' + str(exc), asset=path.name) from exc
