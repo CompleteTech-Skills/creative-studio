@@ -525,7 +525,12 @@ def match_fk_to_ik(skeleton: dict, pose: dict, chain: dict) -> dict:
         # though its endpoint coincides with its root.
         pole = points[1]
     else:
-        bend = _matching_bend(points[0], points[1], points[-1], reach)
+        if len(points) == 3:
+            bend = _matching_bend(points[0], points[1], points[-1], reach)
+        else:
+            # FABRIK steers each joint around its own neighbor axis, which
+            # need not agree with the first joint's root-to-end bend.
+            bend = _pole_perpendicular(unit(points[-1]-points[0]), points[0], points[1])
         # Below the 1e-8 m pole-degeneracy cutoff a reach-distance pole would
         # be replaced by an arbitrary axis, moving the elbow of a valid
         # near-closed seed. Keep the same bend direction at a safe distance.

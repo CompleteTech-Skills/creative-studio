@@ -34,6 +34,24 @@ def bent_pose(skeleton, bend, *, translation=None):
 
 
 class RigTinyChainMatchingTests(unittest.TestCase):
+    def test_multisegment_backfold_keeps_both_interior_joints(self):
+        scale = 2.**-27
+        heads = [np.array([0., y, z])*scale for y, z in ((0, 0), (3, 1), (1, 1), (4, 0))]
+        tails = heads[1:]+[heads[-1]+(heads[-1]-heads[-2])]
+        skeleton = skeleton_from_heads([dict(id=f'b{i}', role=f'joint-{i}',
+            parent=f'b{i-1}' if i else None, head=head.tolist(), tail=tail.tolist(), deform=True)
+            for i, (head, tail) in enumerate(zip(heads, tails))],
+            source='procedural-fixture', reference='Tiny backfold', confidence=1.)
+        pose = neutral_pose(skeleton)
+        declaration = dict(boundaries.chain(4), solver='fabrik', tolerance=1e-13)
+        before = evaluate_fk(skeleton, pose)
+        result = solve_ik(skeleton, pose, declaration, **match_fk_to_ik(skeleton, pose, declaration))
+        after = evaluate_fk(skeleton, result.pose)
+        self.assertTrue(result.converged, result.report())
+        for name in ('b1', 'b2'):
+            with self.subTest(joint=name):
+                np.testing.assert_allclose(after[name][:3, 3], before[name][:3, 3], rtol=0, atol=1e-15)
+
     def assert_preserved(self, skeleton, pose, solver, segment, *, tolerance=None):
         declaration = dict(boundaries.chain(len(skeleton['bones'])), solver=solver,
                            tolerance=1e-13*segment/1e-8 if tolerance is None else tolerance)

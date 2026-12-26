@@ -386,7 +386,7 @@ direction must exceed `1e-9` meters. An explicitly changed pole reorients a clos
 seed's existing shape, including backfolded multisegment chains with degenerate
 neighbor axes. At the equal-length two-segment fold, either solver can also
 construct the elbow along that pole from an open seed.
-The matching bend direction is taken from the first joint's measured
+For two-segment chains, the matching bend direction is taken from the first joint's measured
 perpendicular to the root-to-endpoint direction whenever that perpendicular
 exceeds its own first-order rounding, `64*eps*dot(abs(b), s)*(1 + |first segment|/reach)`,
 where `b` is that perpendicular's unit direction and each component of `s` is
@@ -399,7 +399,9 @@ segments exceed the `1e-8` meter validity threshold can have a shorter
 perpendicular, which the solver's absolute `1e-8` meter cutoff replaced by an
 arbitrary axis. Matching poles are unchanged whenever that perpendicular exceeds
 `1e-8` meters; below it, a resolved perpendicular is now used even when shorter
-than the `1e-10` floor of ordinary direction normalisation.
+than the `1e-10` floor of ordinary direction normalisation. Chains with more
+than two segments retain the previous matching pole: FABRIK steers each joint
+around its own neighbor axis, which can differ from the root-to-endpoint axis.
 Runtime segment-length checks, joint limits, endpoint orientation, actual
 residuals and bounded convergence reporting remain authoritative.
 
