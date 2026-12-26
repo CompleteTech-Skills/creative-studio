@@ -86,21 +86,31 @@ async beforeTurn(ctx: TurnContext): Promise<TurnConfig> {
 
 Inside an async parent method, await the child lookup and pass a `StreamCallback`
 to `chat`. Each `onEvent` receives a JSON-serialized `UIMessageChunk`.
+If the stream stalls, a scheduled continuation can take over. In that case
+`chat()` resolves after `onInterrupted` and the parent reports recovery.
+Only `onDone` makes the collected chunks available to the caller.
 
 ```typescript
 const child = await this.subAgent(SpecialistAgent, "specialist-1");
 const chunks: string[] = [];
+let result: string[] | { status: "recovering" } | undefined;
 await child.chat("Analyze this data...", {
   onStart() {},
   onEvent(json) {
     chunks.push(json);
   },
-  onDone() {},
+  onDone() {
+    result = chunks;
+  },
+  onInterrupted() {
+    result = { status: "recovering" };
+  },
   onError(message) {
     throw new Error(message);
   }
 });
-return chunks;
+if (result === undefined) throw new Error("Missing child stream outcome");
+return result;
 ```
 
 ## Client

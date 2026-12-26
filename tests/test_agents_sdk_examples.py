@@ -503,6 +503,7 @@ assert.ok(options.every(({ abortSignal }) => abortSignal === signal));
     def test_think_sub_agent_streams_after_async_lookup(self):
         self.run_example("think.md", "this.subAgent(", r"""
 class SpecialistAgent {}
+let outcome = "done";
 const event = JSON.stringify({ type: "text-delta", id: "1", delta: "Hello" });
 const parent = {
   async subAgent(agent, name) {
@@ -513,7 +514,11 @@ const parent = {
         assert.equal(typeof callback.onError, "function");
         await callback.onStart({ requestId: "request" });
         await callback.onEvent(event);
-        await callback.onDone();
+        if (outcome === "interrupted") {
+          await callback.onInterrupted();
+        } else if (outcome === "done") {
+          await callback.onDone();
+        }
       }
     };
   },
@@ -522,6 +527,10 @@ const parent = {
   }
 };
 assert.deepEqual(await parent.analyze(), [event]);
+outcome = "interrupted";
+assert.deepEqual(await parent.analyze(), { status: "recovering" });
+outcome = "missing";
+await assert.rejects(parent.analyze(), /Missing child stream outcome/);
 """)
 
     def test_think_tool_uses_ai_sdk_input_schema(self):
