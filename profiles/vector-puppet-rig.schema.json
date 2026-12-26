@@ -1,0 +1,502 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch vector-puppet-rig v1",
+  "description": "Structural validation only; runtime also checks references, hierarchy, curves and pixel sizes.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!~)[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    },
+    "outline": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "closed": {
+            "type": "boolean"
+          },
+          "vertices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "point": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": -1000000.0,
+                    "maximum": 1000000.0
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
+                },
+                "handle_in": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": -1000000.0,
+                    "maximum": 1000000.0
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
+                },
+                "handle_out": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": -1000000.0,
+                    "maximum": 1000000.0
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
+                },
+                "mode": {
+                  "enum": [
+                    "corner",
+                    "smooth"
+                  ]
+                }
+              },
+              "required": [
+                "point",
+                "handle_in",
+                "handle_out",
+                "mode"
+              ]
+            },
+            "minItems": 2,
+            "maxItems": 50000
+          }
+        },
+        "required": [
+          "closed",
+          "vertices"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 1024
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "vector-puppet-rig"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "coordinates": {
+      "const": {
+        "x": "right",
+        "y": "down",
+        "unit": "svg-user-unit",
+        "matrix": "svg-abcdef"
+      }
+    },
+    "source": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/file"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "view_box": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "number",
+          "minimum": -1000000.0,
+          "maximum": 1000000.0
+        },
+        {
+          "type": "number",
+          "minimum": -1000000.0,
+          "maximum": 1000000.0
+        },
+        {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000.0
+        },
+        {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000.0
+        }
+      ],
+      "items": false,
+      "minItems": 4
+    },
+    "bones": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "svg_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^[^\\x00-\\x1f\\x7f\\ud800-\\udfff]+(?![\\s\\S])"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "matrix": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1000000.0,
+              "maximum": 1000000.0
+            },
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "pivot": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1000000.0,
+              "maximum": 1000000.0
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "pivot_source": {
+            "enum": [
+              "authored",
+              "svg-attribute",
+              "decomposition",
+              "bounds-center"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "parent",
+          "svg_id",
+          "matrix",
+          "pivot",
+          "pivot_source"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 1024
+    },
+    "paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "bone": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "svg_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^[^\\x00-\\x1f\\x7f\\ud800-\\udfff]+(?![\\s\\S])"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outline": {
+            "$ref": "#/$defs/outline"
+          },
+          "fill": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "color": {
+                    "type": "string",
+                    "pattern": "^#[0-9a-fA-F]{6}(?![\\s\\S])"
+                  },
+                  "opacity": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "rule": {
+                    "enum": [
+                      "nonzero",
+                      "evenodd"
+                    ]
+                  }
+                },
+                "required": [
+                  "color",
+                  "opacity",
+                  "rule"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stroke": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "color": {
+                    "type": "string",
+                    "pattern": "^#[0-9a-fA-F]{6}(?![\\s\\S])"
+                  },
+                  "opacity": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "width": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1000000.0
+                  },
+                  "width_mode": {
+                    "enum": [
+                      "transform",
+                      "uniform",
+                      "fixed"
+                    ]
+                  },
+                  "cap": {
+                    "enum": [
+                      "butt",
+                      "round",
+                      "square"
+                    ]
+                  },
+                  "join": {
+                    "enum": [
+                      "miter",
+                      "round",
+                      "bevel"
+                    ]
+                  },
+                  "miter_limit": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 1000000.0
+                  }
+                },
+                "required": [
+                  "color",
+                  "opacity",
+                  "width",
+                  "width_mode",
+                  "cap",
+                  "join",
+                  "miter_limit"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "bone",
+          "svg_id",
+          "outline",
+          "fill",
+          "stroke"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 4096
+    },
+    "shape_keys": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+                },
+                "outline": {
+                  "$ref": "#/$defs/outline"
+                }
+              },
+              "required": [
+                "path",
+                "outline"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 4096
+          }
+        },
+        "required": [
+          "id",
+          "targets"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 256
+    },
+    "omitted_features": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "feature": {
+            "enum": [
+              "blend-mode",
+              "clip-path",
+              "dash-pattern",
+              "filter",
+              "gradient",
+              "group-opacity",
+              "image",
+              "marker",
+              "mask",
+              "paint-order",
+              "pattern",
+              "text"
+            ]
+          },
+          "svg_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^[^\\x00-\\x1f\\x7f\\ud800-\\udfff]+(?![\\s\\S])"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "feature",
+          "svg_id"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 4096
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "coordinates",
+    "source",
+    "view_box",
+    "bones",
+    "paths",
+    "shape_keys",
+    "omitted_features"
+  ]
+}
