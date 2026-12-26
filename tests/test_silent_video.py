@@ -30,6 +30,11 @@ if os.environ.get('HATCH_SILENT_MEDIA_TEST') == '1' and not MEDIA_AVAILABLE:
     raise RuntimeError('HATCH_SILENT_MEDIA_TEST requires real FFmpeg and ffprobe')
 
 
+def chunk(kind, payload):
+    return (struct.pack('>I', len(payload)) + kind + payload +
+            struct.pack('>I', zlib.crc32(kind + payload)))
+
+
 class SilentContracts(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='silent-contract-')
@@ -508,9 +513,6 @@ class SilentContracts(unittest.TestCase):
                                origin='synthetic')
 
     def test_high_precision_png_is_rejected_before_lossy_pillow_decode(self):
-        def chunk(kind, payload):
-            return (struct.pack('>I', len(payload)) + kind + payload +
-                    struct.pack('>I', zlib.crc32(kind + payload)))
         for color_type, pixel in ((2, b'\x12\x34\x56\x78\x9a\xbc'),
                                   (6, b'\x12\x34\x56\x78\x9a\xbc\xff\x00')):
             # Real 16-bit PNGs; ff00 alpha is nonopaque but Pillow presents
@@ -529,6 +531,36 @@ class SilentContracts(unittest.TestCase):
                     video.build_source(self.root, [path.name],
                                        fps={'numerator': 24, 'denominator': 1})
 
+    def test_repeated_png_header_is_rejected_before_decode(self):
+        def header(width=4, height=2, depth=8):
+            return chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, depth, 6, 0, 0, 0))
+        signature, end = b'\x89PNG\r\n\x1a\n', chunk(b'IEND', b'')
+        note = chunk(b'tEXt', b'note\x00IHDR')
+        eight = chunk(b'IDAT', zlib.compress((b'\x00' + b'\x12\x56\x9a\xff' * 4) * 2))
+        # Alpha ff00 is nonopaque, but Pillow reduces it to 255.
+        sixteen = chunk(b'IDAT', zlib.compress((b'\x00' + bytes.fromhex('123456789abcff00') * 4) * 2))
+        path = self.root / 'headers.png'
+
+        def build(data):
+            path.write_bytes(data)
+            return video.build_source(self.root, [path.name], fps={'numerator': 24, 'denominator': 1})
+        for name, body in (('identical', header() + header() + eight),
+                           ('other size', header(2, 2) + header() + eight),
+                           ('other depth', header() + header(depth=16) + sixteen),
+                           ('after another chunk', header() + note + header(depth=16) + sixteen),
+                           ('after the pixels', header() + eight + header())):
+            with self.subTest(name):
+                with patch.object(video.Image, 'open', wraps=Image.open) as opened:
+                    with self.assertRaisesRegex(ValueError, 'more than one IHDR'):
+                        build(signature + body + end)
+                opened.assert_not_called()
+        # The letters IHDR inside another chunk or after IEND are not a header.
+        for name, tail in (('plain', b''), ('trailing bytes', header())):
+            with self.subTest(name):
+                source = build(signature + header() + note + eight + end + tail)
+                self.assertEqual((source['width'], source['height']), (4, 2))
+                self.assertEqual(video._image(path.read_bytes()).getpixel((3, 1)), (0x12, 0x56, 0x9a))
+
     def test_rgb_png_transparency_is_not_silently_discarded(self):
         path = self.root / 'transparent-rgb.png'
         Image.new('RGB', (2, 2), (10, 20, 30)).save(path, transparency=(10, 20, 30))
@@ -537,6 +569,26 @@ class SilentContracts(unittest.TestCase):
             self.assertEqual(im.convert('RGBA').getchannel('A').getextrema(), (0, 0))
         with self.assertRaisesRegex(ValueError, 'transparency'):
             video.build_source(self.root, [path.name], fps={'numerator': 24, 'denominator': 1})
+
+    def test_cut_short_color_profile_after_pixels_is_rejected(self):
+        frame = (self.root / self.paths[0]).read_bytes()
+        path = self.root / 'profile.png'
+
+        def build(profile):
+            # Insert the chunk after the pixels, before the 12-byte IEND chunk.
+            body = b'iCCP' + profile
+            path.write_bytes(frame[:-12] + struct.pack('>I', len(profile)) + body +
+                             struct.pack('>I', zlib.crc32(body)) + frame[-12:])
+            return video.build_source(self.root, [path.name], fps={'numerator': 24, 'denominator': 1})
+        for profile in (b'', b'name\x00'):
+            with self.subTest(profile=profile):
+                with self.assertRaisesRegex(ValueError, 'invalid or unsafe PNG frame'):
+                    build(profile)
+                with self.assertRaisesRegex(ValueError, 'invalid or unsafe PNG frame'):
+                    video._image(path.read_bytes())
+        # A complete chunk in the same place is still accepted, pixels unchanged.
+        build(b'name\x00\x00' + zlib.compress(b'profile'))
+        self.assertEqual(video._image(path.read_bytes()).tobytes(), video._image(frame).tobytes())
 
     def test_mismatched_frame_dimensions_are_rejected(self):
         Image.new('RGB', (32, 48)).save(self.root / self.paths[-1])
