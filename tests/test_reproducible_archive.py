@@ -286,6 +286,17 @@ class ReproducibleArchiveTests(unittest.TestCase):
         self.refuses('ARCHIVE_SOURCE', archives.pack, self.root / 'missing', self.root / 'o.zip')
         self.refuses('ARCHIVE_SOURCE', archives.pack, existing, self.root / 'o.zip')
 
+    def test_invalid_destinations_are_refused_before_creating_parents(self):
+        archive = self.write(zip_bytes([('file', b'content')]))
+        missing = self.root / 'missing'
+        for destination in (missing / '..', missing / 'out\0tail', Path('.'),
+                            missing / 'bad\0parent' / 'out'):
+            with self.subTest(destination=destination):
+                self.refuses('ARCHIVE_DESTINATION', archives.extract, archive, destination)
+                self.assertFalse(missing.exists())
+        self.refuses('ARCHIVE_DESTINATION', archives.pack, self.tree('source'),
+                     missing / 'bad\0parent' / 'out.zip')
+
     def test_pack_refuses_nonportable_archive_names(self):
         source = self.tree('source', {'file': b'content'})
         for name in ('aux.zip', 'CON.tar.gz', 'bad?.tgz'):

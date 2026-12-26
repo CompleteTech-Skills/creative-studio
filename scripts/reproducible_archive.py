@@ -27,7 +27,7 @@ import unicodedata
 import zipfile
 import zlib
 
-from atomic_publish import _rename_no_replace
+from atomic_publish import _rename_no_replace, _validate_publication_path
 from rig_errors import RigError, object_hash, open_payload, portable_name, require
 
 VERSION = 1
@@ -109,6 +109,12 @@ def _epoch(value):
 
 def _new_destination(path):
     path = Path(path)
+    try:
+        _validate_publication_path(path)
+    except ValueError as exc:
+        raise RigError('ARCHIVE_DESTINATION', 'Invalid destination path.', stage=STAGE) from exc
+    require(path.name not in ('', '.', '..'), 'ARCHIVE_DESTINATION',
+            'Choose a destination with a file or folder name.', stage=STAGE)
     # On POSIX, a directory link must be followed before a subsequent "..".
     path = path.parent.resolve() / path.name
     require(not os.path.lexists(path), 'ARCHIVE_EXISTS', 'Choose a new destination; existing files are preserved.',
