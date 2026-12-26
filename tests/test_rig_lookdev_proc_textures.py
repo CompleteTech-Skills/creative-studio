@@ -302,6 +302,18 @@ class RecipeTests(unittest.TestCase):
                                           parameters=dict(gap=1 / width, bevel=bevel))
                 self.assertEqual(decode(maps['height']).max(), 255)
 
+    def test_grid_has_a_sample_on_every_flat_top(self):
+        # At five texels per tile the center lies halfway between samples.
+        # A 2.5 texel joint and two one-texel bevels leave only half a texel.
+        for width, height in ((20, 32), (32, 20), (20, 20)):
+            with self.subTest(width=width, height=height):
+                self.refuses('GAP', 'grid_tile', width=width, height=height,
+                             parameters=dict(gap=2.5 / width, bevel=0))
+                _, maps = proc.synthesize('grid_tile', width=width, height=height,
+                                          parameters=dict(gap=2 / width, bevel=0))
+                tiles = decode(maps['height']).reshape(4, height // 4, 4, width // 4)
+                self.assertTrue((tiles.max(axis=(1, 3)) == 255).all())
+
     def test_impossible_layouts_are_refused(self):
         self.refuses('RESOLUTION', width=64, height=512, parameters=dict(cells=17))
         self.refuses('RESOLUTION', width=512, height=64, parameters=dict(cells=17))
@@ -399,11 +411,32 @@ class RecordTests(unittest.TestCase):
         else:
             self.fail('Accepted an unknown map key')
 
+    def test_records_require_the_whole_set(self):
+        spec, maps = small('grid_tile')
+        del maps['ao']
+        for incomplete in (maps, {}):
+            with self.assertRaises(RigError):
+                proc.texture_records(spec, incomplete, 'tiles')
+
     def test_records_reject_a_seed_changed_after_synthesis(self):
         spec, maps = small('micro_noise')
         spec['seed'] = 6
         with self.assertRaises(RigError):
             proc.texture_records(spec, maps, 'stone')
+
+    def test_dimensions_come_from_the_recorded_recipe(self):
+        spec, maps = small('grid_tile')
+        original = proc.recipe_text
+
+        def change_after_serialization(value):
+            description = original(value)
+            value['width'] = 42
+            return description
+
+        with mock.patch.object(proc, 'recipe_text', change_after_serialization):
+            records = proc.texture_records(spec, maps, 'tiles')
+        for record in records.values():
+            self.assertEqual(record['width'], json.loads(record['description'])['width'])
 
     def test_bad_record_details_are_refused_without_repeating_them(self):
         spec, maps = small('grid_tile')
@@ -523,6 +556,48 @@ class CommandTests(unittest.TestCase):
                         proc.write_set(self.root / f"{target}-{extra}", images, docs)
                     self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_map_metadata_cannot_be_reassigned(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
+        _, other = small('grid_tile', seed=6)
+        height, metal = maps['height'], maps['metallic']
+        for label, item in (
+                ('key', metal._replace(key='height')),
+                ('recipe', other['height']._replace(recipe_sha256=height.recipe_sha256)),
+                ('file', height._replace(png=metal.png, png_sha256=metal.png_sha256)),
+                ('pixels', height._replace(pixels_sha256=metal.pixels_sha256)),
+                ('seam', height._replace(edge_delta=1))):
+            images = dict(maps, height=item)
+            docs = dict(records, height=dict(records['height'], file=dict(
+                records['height']['file'], sha256=item.png_sha256, bytes=len(item.png))))
+            with self.subTest(label=label, api='records'), self.assertRaises(RigError):
+                proc.texture_records(spec, images, 'tiles')
+            with self.subTest(label=label, api='write'), self.assertRaises(RigError):
+                proc.write_set(self.root / label, images, docs)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_invalid_inputs_fail_without_quoting_private_values(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
+        private = 'private-folder/tiles'
+        invalid = dict(maps, base_color=private)
+        for label, call in (
+                ('map', lambda: proc.texture_records(spec, invalid, 'tiles')),
+                ('writer', lambda: proc.write_set(self.output, invalid, records)),
+                ('recipe', lambda: proc.texture_records(dict(spec, seed=10**5000), maps, 'tiles')),
+                ('record', lambda: proc.write_set(self.output, maps, dict(
+                    records, ao=dict(records['ao'], width=10**5000, id=private)))),
+                ('path', lambda: proc.write_set(private.encode(), maps, records))):
+            with self.subTest(label=label):
+                try:
+                    call()
+                except RigError as error:
+                    for text in (str(error), json.dumps(error.report), traceback.format_exc()):
+                        self.assertNotIn(private, text)
+                else:
+                    self.fail('Expected invalid input to be refused')
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_records_reject_changed_png_with_original_map_identity(self):
         spec, maps = small('grid_tile')
         maps['height'] = maps['height']._replace(png=maps['metallic'].png)
@@ -633,6 +708,46 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual(caught.exception.report['code'], 'PROC_TEXTURE_RECORD')
                 self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_write_rejects_inconsistent_record_metadata(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles', created_at=TIME)
+        ao = records['ao']
+        for index, (field, value) in enumerate((
+                ('id', records['height']['id']), ('id', 'other-occlusion'),
+                ('version', '2.0.0'), ('wrap', 'clamp'), ('filter', 'nearest'),
+                ('provenance', dict(ao['provenance'], license=dict(identifier='CC0-1.0', source='Example'))),
+                ('dependencies', [dict(id='missing', kind='texture3d', version='1.0.0',
+                                       path='missing.json', sha256='0' * 64)]))):
+            with self.subTest(field=field, value=value), self.assertRaises(RigError):
+                docs = dict(records, ao=dict(ao, **{field: value}))
+                proc.write_set(self.root / str(index), maps, docs)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_write_requires_procedural_provenance_even_when_all_records_agree(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
+        for field, value in (('origin', 'import'), ('tool', 'other')):
+            docs = {key: dict(record, provenance=dict(record['provenance'], **{field: value}))
+                    for key, record in records.items()}
+            with self.subTest(field=field), self.assertRaises(RigError):
+                proc.write_set(self.root / field, maps, docs)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_writer_publishes_the_record_bytes_it_verified(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
+        expected = canonical_bytes(records['ao'])
+
+        def change_after_verification(record, *args, **kwargs):
+            result = verify_texture_document(record, *args, **kwargs)
+            if record['role'] == 'occlusion':
+                records['ao']['file']['sha256'] = '0' * 64
+            return result
+
+        with mock.patch.object(proc, 'verify_texture_document', change_after_verification):
+            proc.write_set(self.output, maps, records)
+        self.assertEqual((self.output / 'ao.json').read_bytes(), expected)
+
     def test_write_checks_records_against_the_pngs(self):
         spec, maps = small('grid_tile')
         records = proc.texture_records(spec, maps, 'tiles', folder='textures/tiles')
@@ -711,6 +826,11 @@ class CommandTests(unittest.TestCase):
                 self.assertNotIn('private-folder', json.dumps(error.report))
                 self.assertNotIn('private-folder', ''.join(traceback.format_exception(error)))
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_filesystem_error_detail_cannot_expose_a_path(self):
+        failure = OSError(errno.EACCES, 'Denied access to ' + str(self.output))
+        with mock.patch.object(proc, '_publish_files', side_effect=failure):
+            self.rejects('PROC_TEXTURE_IO')
 
     def test_bad_output_locations_are_refused(self):
         (self.root / 'file').write_bytes(b'')

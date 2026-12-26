@@ -41,7 +41,9 @@ removing it by name could delete a replacement. The output holds a PNG and a
 | `micro_noise` | Concrete, stone, cast surfaces. High `contrast` gives patches, such as a patina. |
 
 For `grid_tile`, each bevel is at least one texel wide, even when `bevel` is zero.
-The joint and both bevels must leave space for a flat top on both axes.
+The joint and both bevels must leave a flat top with at least one texel sample
+on every tile. A narrow top can fall between samples when the center of the tile
+is halfway between texels.
 
 For `woven_fabric`, read across a weft row. In each repeat, `over` consecutive warp
 threads lie above the weft and `under` lie below it. Each new row shifts the repeat
@@ -95,13 +97,18 @@ records = texture_records(spec, maps, 'patina', folder='textures/patina')
 write_set('textures/patina', maps, records)
 ```
 
-Each map stores its original name in `key` and its recipe digest in `recipe_sha256`.
-Both `texture_records` and `write_set` check the name and compare the PNG bytes with
-the `png_sha256` digest saved during synthesis.
-Pass the unchanged recipe to `texture_records`. Before publishing, `write_set` checks that all six maps,
-record descriptions and source hashes agree on that recipe.
+Pass the unchanged recipe and all six maps to `texture_records`. Each map stores
+its original name in `key` and its recipe digest in `recipe_sha256`. Both Python
+functions check the seam result, the PNG bytes and a checksum covering the name,
+recipe digest, pixel digest and PNG digest. These checks detect accidental edits.
+
+`write_set` verifies the exact PNG and JSON bytes before publishing them.
+The six records must agree on the folder, ID prefix, version and provenance.
+Each must describe the original recipe and use repeat wrapping and mipmap filtering.
 
 `folder` is the path of the set below the project root, as a `material3d` registry expects it.
+An empty `folder` makes paths relative to the output directory. The registry accepts
+up to 64 MiB of payloads in total, so a large set may exceed its limit.
 In a `material3d` height slot, use `relief_meters` as the strength.
 
 `procedural_maps` in `lookdev_textures.py` is older and unchanged. Its patterns repeat only

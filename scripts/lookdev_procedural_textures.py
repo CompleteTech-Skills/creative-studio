@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import argparse
 from collections import namedtuple
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal, localcontext
+import errno
 from functools import lru_cache
 import hashlib
 import io
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -23,7 +24,7 @@ import sys
 from atomic_publish import pinned_directory_fd, private_stage_fd, rename_no_replace_at, windows_private_stage
 from lookdev_contracts import canonical_bytes, portable_path, validate_resource
 from lookdev_textures import Limits, verify_texture_document
-from rig_errors import RigError, require, timestamp
+from rig_errors import RigError, decode_json, require, timestamp
 
 # Raise this whenever a recipe gives different pixels than before.
 VERSION = '1.0.0'
@@ -39,7 +40,7 @@ UNKNOWN = 'NOASSERTION'
 Parameter = namedtuple('Parameter', 'default minimum maximum whole meaning', defaults=(False, ''))
 Pattern = namedtuple('Pattern', 'summary tile_size_meters color_low color_high parameters')
 MapKind = namedtuple('MapKind', 'role encoding channels')
-TextureMap = namedtuple('TextureMap', 'png pixels_sha256 edge_delta recipe_sha256 key png_sha256')
+TextureMap = namedtuple('TextureMap', 'png pixels_sha256 edge_delta recipe_sha256 key png_sha256 synthesis_sha256')
 
 MAPS = {'base_color': MapKind('base-color', 'srgb', 3), 'normal': MapKind('normal', 'data', 3),
         'roughness': MapKind('roughness', 'data', 1), 'metallic': MapKind('metallic', 'data', 1),
@@ -143,6 +144,15 @@ def _grid_bevel(values, width):
     return max(values['bevel'], 1 / width)
 
 
+def _grid_sample_margin(size, count, width):
+    """Distance to the nearest joint at the best sample in the worst placed tile."""
+    # Twice the center position, in units of 1/count texels. Keep the
+    # rounding error integral until converting to a share of the width.
+    offsets = ((2 * i + 1) * size % (2 * count) for i in range(count))
+    error = max(min(offset, 2 * count - offset) for offset in offsets)
+    return (size - error) / (2 * count * width)
+
+
 def recipe(pattern, *, width=512, height=512, seed=0, tile_size_meters=None, parameters=None,
            color_low=None, color_high=None):
     """Check the arguments and return the complete recipe, defaults included. No image library is needed."""
@@ -178,7 +188,10 @@ def recipe(pattern, *, width=512, height=512, seed=0, tile_size_meters=None, par
             fits(name, height)
     if pattern == 'grid_tile':
         smallest = min(1 / values['columns'], height / width / values['rows'])
-        _check(values['gap'] + 2 * _grid_bevel(values, width) < smallest, 'GAP',
+        margin = values['gap'] / 2 + _grid_bevel(values, width)
+        _check(2 * margin < smallest
+               and margin <= _grid_sample_margin(width, values['columns'], width)
+               and margin <= _grid_sample_margin(height, values['rows'], width), 'GAP',
                'Joint and bevels leave no flat tile.', 'gap')
     if pattern == 'woven_fabric':
         repeat = values['over'] + values['under']
@@ -379,6 +392,11 @@ def _band(np, spec, field, first, last):
                 metallic=blend('metallic'), height=codes(here), ao=ao)
 
 
+def _synthesis_digest(key, recipe_hash, pixel_hash, png_hash):
+    """Bind the map's role and recipe to both representations of its pixels."""
+    return hashlib.sha256(canonical_bytes([key, recipe_hash, pixel_hash, png_hash])).hexdigest()
+
+
 def synthesize(pattern, **options):
     """Return (recipe, {map name: TextureMap}); see recipe() for the options."""
     spec = recipe(pattern, **options)
@@ -409,14 +427,19 @@ def synthesize(pattern, **options):
         stream = io.BytesIO()
         image.fromarray(value).save(stream, format='PNG', compress_level=6)
         png = stream.getvalue()
-        result[name] = TextureMap(png, hashlib.sha256(value.tobytes()).hexdigest(),
-                                  seams[name], digest, name, hashlib.sha256(png).hexdigest())
+        pixel_hash = hashlib.sha256(value).hexdigest()
+        png_hash = hashlib.sha256(png).hexdigest()
+        result[name] = TextureMap(png, pixel_hash, seams[name], digest, name, png_hash,
+                                  _synthesis_digest(name, digest, pixel_hash, png_hash))
     return spec, result
 
 
 def recipe_text(spec):
     """The recipe as one line of canonical JSON, as it is stored in every texture record."""
-    return canonical_bytes(spec).decode('utf-8').rstrip('\n')
+    try:
+        return canonical_bytes(spec).decode('utf-8').rstrip('\n')
+    except (TypeError, ValueError, OverflowError):
+        raise RigError('PROC_TEXTURE_RECIPE', 'Expected a JSON texture recipe.', stage='lookdev') from None
 
 
 def _recipe_digest(description):
@@ -429,10 +452,19 @@ def _text(value, limit, name):
     return value
 
 
-def _check_map(key, item):
-    _check(key in MAPS and item.key == key, 'MAP', 'Expected a known map under its original key.')
-    _check(isinstance(item.png, bytes) and hashlib.sha256(item.png).hexdigest() == item.png_sha256,
-           'MAP', 'PNG does not match the synthesized map.', key)
+def _checked_maps(maps):
+    images = dict(maps) if isinstance(maps, Mapping) else {}
+    _check(images.keys() == MAPS.keys(), 'MAP', 'Expected one image for each of the six maps.')
+    for key, item in images.items():
+        _check(isinstance(item, TextureMap) and isinstance(item.key, str) and item.key == key, 'MAP',
+               'Expected a synthesized map under its original key.')
+        hashes = item.recipe_sha256, item.pixels_sha256, item.png_sha256
+        _check(type(item.edge_delta) is int and item.edge_delta == 0 and isinstance(item.png, bytes)
+               and all(isinstance(h, str) and re.fullmatch('[0-9a-f]{64}', h) for h in hashes)
+               and isinstance(item.synthesis_sha256, str) and _synthesis_digest(key, *hashes) == item.synthesis_sha256
+               and hashlib.sha256(item.png).hexdigest() == item.png_sha256,
+               'MAP', 'Image or metadata differs from the synthesized map.', key)
+    return images
 
 
 def texture_records(spec, maps, name, *, folder='', created_at=None, attribution=None, license_id=UNKNOWN,
@@ -453,6 +485,8 @@ def texture_records(spec, maps, name, *, folder='', created_at=None, attribution
                           else 'License supplied by the caller.')
     description = recipe_text(spec)
     digest = _recipe_digest(description)
+    # Read dimensions from the same snapshot as the digest.
+    spec = decode_json(description)
     provenance = dict(
         origin='procedural-fixture', tool=GENERATOR + ' ' + VERSION, created_at=created_at,
         # The recipe is the only source. Its text is the description, so the digest can be checked.
@@ -468,8 +502,7 @@ def texture_records(spec, maps, name, *, folder='', created_at=None, attribution
             raise RigError('PROC_TEXTURE_PATH', 'Expected a portable relative folder.', stage='lookdev',
                            asset='folder') from None
     records = {}
-    for key, item in maps.items():
-        _check_map(key, item)
+    for key, item in _checked_maps(maps).items():
         _check(item.recipe_sha256 == digest, 'RECIPE', 'Map was made with a different recipe.')
         kind = MAPS[key]
         path = (folder + '/' if folder else '') + key + '.png'
@@ -511,6 +544,54 @@ def _publish_files(destination, files):
         rename_no_replace_at(stage, 'set', parent, destination.name)
 
 
+def _set_files(maps, records):
+    """Check a snapshot of the exact bytes that will be published."""
+    images = _checked_maps(maps)
+    records = dict(records) if isinstance(records, Mapping) else {}
+    _check(records.keys() == MAPS.keys(), 'SET', 'Expected one record for each of the six maps.')
+    digest = images['base_color'].recipe_sha256
+    # The shared decoder budgets 96 working bytes per pixel. Admit the full generator range.
+    limits = Limits(pixels=MAX_SIZE ** 2, working_bytes=96 * MAX_SIZE ** 2)
+    files = {}
+    shared = None
+    for name, kind in MAPS.items():
+        item = images[name]
+        _check(item.recipe_sha256 == digest, 'SET', 'All maps must come from the same recipe.')
+        try:
+            document = canonical_bytes(records[name])
+            record = decode_json(document)
+            image_format = verify_texture_document(record, item.png, limits=limits).format
+        except (TypeError, ValueError, OverflowError):
+            # Schema and serialization errors can quote private paths or other supplied values.
+            raise RigError('PROC_TEXTURE_RECORD', 'Invalid texture record or image.',
+                           stage='lookdev', asset=name) from None
+        provenance = record['provenance']
+        _check(_recipe_digest(record.get('description', '')) == digest
+               and provenance['source_hashes'] == [digest] and provenance['origin'] == 'procedural-fixture'
+               and provenance['tool'] == GENERATOR + ' ' + VERSION and not record['dependencies'], 'RECORD',
+               'Record does not match the recipe used to make the maps.', name)
+        folder, _, filename = record['file']['path'].rpartition('/')
+        suffix = '-' + kind.role
+        _check(image_format == 'PNG' and filename == name + '.png' and record['id'].endswith(suffix)
+               and (record['role'], record['encoding'], record['channels']) == kind
+               and record['bit_depth'] == 8 and record['wrap'] == 'repeat' and record['filter'] == 'mipmap',
+               'RECORD', 'Record does not match the map.', name)
+        identity = (folder, record['id'].removesuffix(suffix), record['version'], provenance)
+        if shared is None:
+            shared = identity
+        _check(identity == shared, 'RECORD', 'Records must share one folder, name, version and provenance.', name)
+        files[name + '.png'] = item.png
+        files[name + '.json'] = document
+    return files
+
+
+def _io_message(error):
+    # Even strerror can contain a path supplied by an I/O adapter.
+    if isinstance(error.errno, int) and error.errno in errno.errorcode:
+        return os.strerror(error.errno)
+    return 'File access failed.'
+
+
 def write_set(destination, maps, records):
     """Publish all maps and records as one new folder; an existing path is never replaced."""
     try:
@@ -520,44 +601,14 @@ def write_set(destination, maps, records):
         _check(destination.parent.is_dir(), 'OUTPUT',
                'The folder that will hold the new folder does not exist.', 'output')
         _check(not os.path.lexists(destination), 'EXISTS', 'The output already exists; choose a new folder.', 'output')
-        _check(maps.keys() == records.keys() == MAPS.keys(), 'SET',
-               'Expected one image and record for each of the six maps.')
-        digest = maps['base_color'].recipe_sha256
-        # The shared decoder budgets 96 working bytes per pixel. Admit the full generator range.
-        limits = Limits(pixels=MAX_SIZE ** 2, working_bytes=96 * MAX_SIZE ** 2)
-        files = {}
-        shared_folder = None
-        for name, kind in MAPS.items():
-            item, record = maps[name], records[name]
-            _check_map(name, item)
-            _check(item.recipe_sha256 == digest, 'SET', 'All maps must come from the same recipe.')
-            png = item.png
-            try:
-                image_format = verify_texture_document(record, png, limits=limits).format
-            except RigError:
-                # Schema errors can quote private paths or other supplied values.
-                raise RigError('PROC_TEXTURE_RECORD', 'Invalid texture record or image.',
-                               stage='lookdev', asset=name) from None
-            _check(_recipe_digest(record.get('description', '')) == digest
-                   and record['provenance']['source_hashes'] == [digest], 'RECORD',
-                   'Record does not match the recipe used to make the maps.', name)
-            folder, _, filename = record['file']['path'].rpartition('/')
-            if shared_folder is None:
-                shared_folder = folder
-            _check(folder == shared_folder, 'RECORD', 'All maps must share one record folder.', name)
-            _check(image_format == 'PNG' and filename == name + '.png'
-                   and (record['role'], record['encoding'], record['channels']) == kind
-                   and record['bit_depth'] == 8, 'RECORD', 'Record does not match the map.', name)
-            files[name + '.png'] = png
-            files[name + '.json'] = canonical_bytes(record)
-        try:
-            _publish_files(destination, files)
-        except ValueError:
-            raise RigError('PROC_TEXTURE_OUTPUT', 'Invalid output location.', stage='lookdev',
-                           asset='output') from None
-    except OSError as exc:
-        raise RigError('PROC_TEXTURE_IO', exc.strerror or 'File access failed.', stage='lookdev',
+        _publish_files(destination, _set_files(maps, records))
+    except RigError:
+        raise
+    except (TypeError, ValueError):
+        raise RigError('PROC_TEXTURE_OUTPUT', 'Invalid output location.', stage='lookdev',
                        asset='output') from None
+    except OSError as exc:
+        raise RigError('PROC_TEXTURE_IO', _io_message(exc), stage='lookdev', asset='output') from None
 
 
 def patterns():
@@ -630,7 +681,7 @@ def main(argv=None):
         return 2
     except OSError as exc:
         # The full text of an OSError holds the local path.
-        message = exc.strerror or 'File access failed.'
+        message = _io_message(exc)
         print(json.dumps(dict(ok=False, error=dict(code='PROC_TEXTURE_IO', message=message)), indent=2),
               file=sys.stderr)
         return 2
