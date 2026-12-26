@@ -50,7 +50,9 @@ lengths, `auto` or `100%`. With `auto` or `100%`, the size follows the viewBox.
 - Every reference that is not a `#name` in the same file: links, images, `data:` content, CSS
   `url()`, `@import`, `xml:base` and stylesheets.
 - Files over 16 MiB, 100,000 elements, 64 levels or 200,000 path segments, and drawings that exceed
-  a fixed work budget. Stylesheets have a budget of 50,000 selectors and 200,000 declaration entries.
+  a fixed work budget. Each applied style property value is limited to 2,048 characters, including
+  values from SVG presentation attributes. Stylesheets have a budget of 50,000 selectors and
+  200,000 declaration entries.
 - CSS beyond `*`, element, `.class` and `#id` selectors. Geometry uses SVG attributes, with inline
   root dimensions also supported. Use a single supported keyword such as `inline`, `block` or
   `none` for `display`. Expressions such as `var(--state)` are refused.

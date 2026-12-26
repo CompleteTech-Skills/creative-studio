@@ -274,6 +274,25 @@ class VectorSvgTests(unittest.TestCase):
         document = parse_svg(svg('', 'width="4095.5" height="4096.5"'))
         self.refuses('SVG_LIMIT', vector_svg._viewport, document, None, None, None)
 
+    def test_property_limit_precedes_sibling_conversions(self):
+        siblings = '<path/>' * 20
+        name_part = 'a' * 26
+        target = f'url(#{name_part})'
+        with patch.dict(vector_svg.LIMITS, property_characters=len(target)):
+            document = parse_svg(svg(f'<g fill="{target}">{siblings}</g>'))
+            self.assertEqual([item.feature for item in document.unsupported], ['gradient'] * 20)
+            for name in ('fill', 'stroke', 'marker', 'marker-end'):
+                with self.subTest(name=name):
+                    data = svg(f'<g {name}="url(#a{name_part})">{siblings}</g>')
+                    self.refuses('SVG_LIMIT', parse_svg, data)
+
+            color = 'rgb(1,' + ' ' * 32 + '2,3)'
+            for body in (f'<g style="color:{color};fill:currentColor">{siblings}</g>',
+                         f'<style>path{{opacity:0.{"5" * 32}}}</style>{siblings}'):
+                with self.subTest(body=body), patch.object(vector_svg, '_color', wraps=vector_svg._color) as convert:
+                    self.refuses('SVG_LIMIT', parse_svg, svg(body))
+                    self.assertEqual(convert.call_count, 0)
+
     def test_inherited_dashes_are_classified_once_per_document(self):
         zeros = '0% ' * 50
         lines = '<line x2="2"/>' * 20

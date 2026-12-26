@@ -30,7 +30,7 @@ SVG_NS = 'http://www.w3.org/2000/svg'
 INKSCAPE_NS = 'http://www.inkscape.org/namespaces/inkscape'
 CSS_DPI = 96.0
 LIMITS = dict(file_bytes=16 * 1024**2, elements=100_000, depth=64, segments=200_000, name_characters=1024,
-              css_selectors=50_000, css_declarations=200_000,
+              css_selectors=50_000, css_declarations=200_000, property_characters=2048,
               coordinate=1e6, pixels=2**24, pixels_per_side=16384, buffer_pixels=2**26,
               # Work budgets for one render, so a small hostile file cannot run for hours.
               edges=4_000_000, shape_edges=1_000_000, crossings=60_000_000, painted_pixels=2**31)
@@ -541,7 +541,9 @@ def _style(element, parent, rules, root=False):
     if root:
         own.update(ROOT_SIZE)
     for name, value in found.items():
-        # Avoid copying long shared stylesheet values to check short keywords.
+        # A single inherited or stylesheet value can be processed by every shape.
+        if len(value) > LIMITS['property_characters']:
+            _fail('SVG_LIMIT', 'A style property value is too long.', element.line)
         keyword = value.lower() if len(value) <= len('currentcolor') else None
         if name in INHERITED:
             if keyword == 'initial':
