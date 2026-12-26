@@ -70,6 +70,8 @@ Run `python scripts/model3d.py mesh capabilities` for supported boundaries or
 for eighteen real format roundtrips. Original import bytes remain in exported
 source inventories; fixture checks do not grant production-art approval.
 
+[Mesh compression](references/model3d/mesh-compression.md) shrinks a finished GLB with an optional glTF Transform installation and publishes it only when the measured vertex error stays within a tolerance.
+
 The additive [cinematic authoring contracts](references/cinematics3d-contracts.md) define versioned effect stacks, immutable references and explicit capability admission. These are authoring contracts; effect execution and final silent cinematic delivery remain separate acceptance work.
 
 ## Explicit silent video exports
