@@ -66,7 +66,9 @@ def _captured_json(root, name, expected_sha256):
 
 
 def _time(value):
-    require(isinstance(value, str) and 0 < len(value) <= 32, 'RIG_BRIDGE_TIME',
+    require(isinstance(value, str) and 0 < len(value) <= 32 and
+            re.fullmatch(r'[+]?(?:[0-9]+(?:\.[0-9]*|/[0-9]+)?|\.[0-9]+)',value),
+            'RIG_BRIDGE_TIME',
             'Start time must be a bounded decimal or rational string.')
     try:
         result=Fraction(value)
@@ -179,6 +181,13 @@ def _verify_bridge(rig_root, bridge, *, expected_sha256):
         if key.endswith('_sha256'):
             _require_digest(manifest[key],key)
     require(manifest['camera'] in ('front','side','back','three-quarter'),'RIG_BRIDGE_SCHEMA','Unsupported bridge camera.')
+    bounds=manifest['bounds']
+    # decode_json already rejects nonfinite floats. Exclude booleans as coordinates.
+    require(isinstance(bounds,list) and len(bounds)==2 and
+            all(isinstance(vector,list) and len(vector)==3 and
+                all(type(value) in (int,float) for value in vector) for vector in bounds) and
+            all(low<=high for low,high in zip(*bounds)),
+            'RIG_BRIDGE_SCHEMA','Expected ordered three-dimensional bounds.')
     rig=load_rig(rig_root)
     require(rig_signature(rig.manifest)==manifest['rig_sha256'] and
             rig.manifest['source']['sha256']==manifest['source_sha256'] and
@@ -257,7 +266,7 @@ def import_bridge(rig_root, bridge, run_root, *, expected_sha256, note):
             target_constraints=dict(profile_sha256=profile_hash,request_sha256=sha256(run/'pet_request.json'),
                                     style_sha256=data.get('style_sha256')))
         result=import_source(run,data,manifest['job'],descriptor,note,
-                             origin_paths=origins,rig_2d_bridge=lineage)
+                             origin_paths=origins,rig_2d_bridge=lineage,verified_profile=definition)
     return dict(**result,bridge_sha256=expected_sha256,rig_sha256=manifest['rig_sha256'],review_status='pending')
 
 

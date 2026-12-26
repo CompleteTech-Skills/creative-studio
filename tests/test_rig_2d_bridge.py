@@ -133,6 +133,64 @@ class Rig2DBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(RigError,'different exact profile'):
             bridge.import_bridge(self.rig.root,result['path'],other,expected_sha256=result['sha256'],note='test')
 
+    def test_profile_swap_during_staging_prevents_import(self):
+        self.base()
+        result=self.render('staging')
+        before=(self.run/'imagegen-jobs.json').read_bytes()
+        changed=small_profile()
+        changed['states'][1]['durations']=[50,70,90]
+        authenticate=bridge._authenticated
+        def swap(root,name,*args):
+            payload=authenticate(root,name,*args)
+            if name=='frame-0000.png' and list(self.home.glob('.rig-2d-import-*')):
+                hatch.atomic(self.profile,changed)
+            return payload
+        with patch.object(bridge,'_authenticated',side_effect=swap), self.assertRaisesRegex(ValueError,'profile'):
+            bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='test')
+        self.assertNotEqual(sha256(self.profile),result['manifest']['profile_sha256'])
+        self.assertEqual((self.run/'imagegen-jobs.json').read_bytes(),before)
+        self.assertFalse((self.run/hatch.job_for(hatch.manifest(self.run),'jump')['output_path']).exists())
+
+    def test_profile_swap_before_generated_save_prevents_commit(self):
+        self.base()
+        result=self.render('late')
+        changed=small_profile()
+        changed['states'][1]['durations']=[50,70,90]
+        inputs=hatch.inputs
+        def swap(root,job,**kwargs):
+            hashes=inputs(root,job,**kwargs)
+            if job['id']=='jump':
+                hatch.atomic(self.profile,changed)
+            return hashes
+        with patch.object(hatch,'inputs',side_effect=swap), self.assertRaisesRegex(ValueError,'profile'):
+            bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='test')
+        self.assertNotEqual(sha256(self.profile),result['manifest']['profile_sha256'])
+        job=hatch.job_for(hatch.manifest(self.run),'jump')
+        self.assertNotEqual(job['status'],'generated')
+        self.assertNotIn('import_receipt',job)
+
+    def test_invalid_bounds_rejected_before_import(self):
+        result=self.render('bounds',job='base')
+        path=Path(result['path'])/'bridge.json'
+        before=(self.run/'imagegen-jobs.json').read_bytes()
+        vector=[0,0,0]
+        for bounds in ([0]*100, [vector], [vector,vector,vector], [vector,[1,2]],
+                       [vector,[1,2,3,4]], [vector,[1,False,3]], [vector,[1,'2',3]],
+                       [vector,[1,2,-1]], [vector,[1,float('inf'),3]]):
+            with self.subTest(bounds=bounds):
+                path.write_text(json.dumps(dict(result['manifest'],bounds=bounds)))
+                with self.assertRaises(RigError):
+                    bridge.import_bridge(self.rig.root,path.parent,self.run,expected_sha256=sha256(path),note='test')
+                self.assertEqual((self.run/'imagegen-jobs.json').read_bytes(),before)
+
+    def test_start_time_rejects_exponents_before_fraction(self):
+        for value in ('1e1000000000','1E-1000000000','0.1e+2'):
+            with self.subTest(value=value), patch.object(bridge,'Fraction',return_value=0) as fraction:
+                with self.assertRaises(ValueError):
+                    bridge._time(value)
+                fraction.assert_not_called()
+        self.assertEqual(bridge._time('.25'),bridge._time('1/4'))
+
     def test_publication_preserves_racing_destination(self):
         publish=bridge._rename_no_replace
         def race(stage,destination):
