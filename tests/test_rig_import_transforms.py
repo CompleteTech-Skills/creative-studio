@@ -158,12 +158,12 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         self.positions = np.array([[0, 0, 0], [1, 1, 0], [0, 0, 1.]])
 
     def chain(self, scales, *, matrix=False, clip=None, turns=None, skew=False, all_scales=False,
-              translation_clip=None, child_translation=None):
+              scale_clips=(), translation_clip=None, child_translation=None, offset=(0., .25, .1)):
         """Skin one triangle to a bone chain; by default every child bends away from its parent."""
         turns = [0.]+[.8]*(len(scales)-1) if turns is None else turns
         builder = GltfBuilder();nodes = [];world = np.eye(4);inverse = []
         for i, (scale, turn) in enumerate(zip(scales, turns)):
-            node = dict(translation=[0., .25, .1], scale=list(map(float, scale)),
+            node = dict(translation=list(offset), scale=list(map(float, scale)),
                         rotation=axis_angle([1, .3, .2], turn).tolist())
             if i == 1 and child_translation is not None:node['translation'] = child_translation
             local = node_matrix(node);world = world @ local
@@ -185,6 +185,12 @@ class RigImportScaleNoiseTests(unittest.TestCase):
             sampler = dict(input=builder.accessor(times, 'SCALAR', bounds=True), output=builder.accessor(keys, 'VEC3'), interpolation=interpolation)
             targets = range(len(scales)-1) if all_scales else [0]
             builder.json['animations'] = [dict(name='move', samplers=[sampler], channels=[dict(sampler=0, target=dict(node=i, path='scale')) for i in targets])]
+        for node, (interpolation, times, keys) in scale_clips:
+            animation = builder.json.setdefault('animations', [dict(name='move', samplers=[], channels=[])])[0]
+            sampler = len(animation['samplers'])
+            animation['samplers'].append(dict(input=builder.accessor(times, 'SCALAR', bounds=True),
+                                               output=builder.accessor(keys, 'VEC3'), interpolation=interpolation))
+            animation['channels'].append(dict(sampler=sampler, target=dict(node=node, path='scale')))
         if translation_clip:
             interpolation, times, keys = translation_clip
             animation = builder.json.setdefault('animations', [dict(name='move', samplers=[], channels=[])])[0]
@@ -279,11 +285,16 @@ class RigImportScaleNoiseTests(unittest.TestCase):
             with self.subTest(interpolation=interpolation):
                 cubic = interpolation == 'CUBICSPLINE'
                 keys = [tangent, BLENDER_SCALE, tangent, tangent, stretch, tangent] if cubic else [BLENDER_SCALE, stretch]
-                path = self.chain([BLENDER_SCALE, [1, 1, 1], [1, 1, 1]], clip=(interpolation, [0, 1], keys))
-                track = load_character_model(path, scale=10.).clips['move']['tracks'][0]
-                np.testing.assert_allclose(track['values'][0], [10*np.mean(BLENDER_SCALE)]*3, rtol=1e-12)
-                np.testing.assert_allclose(track['values'][1], [10, 15, 10], rtol=1e-12)
-                if cubic:np.testing.assert_allclose(track['in_tangents'], [[1, 2, 3]]*2, rtol=1e-6)
+                # Real scale animation on a non-leaf is safe when its child is aligned.
+                path = self.chain([BLENDER_SCALE, [1, 1, 1], [1, 1, 1]], turns=[0, .8, 0],
+                                  scale_clips=[(1, (interpolation, [0, 1], keys))])
+                model = load_character_model(path)
+                track = model.clips['move']['tracks'][0]
+                np.testing.assert_allclose(track['values'][0], [np.mean(BLENDER_SCALE)]*3, rtol=1e-12)
+                np.testing.assert_allclose(track['values'][1], stretch, rtol=1e-12)
+                if cubic:np.testing.assert_allclose(track['in_tangents'], [tangent]*2, rtol=1e-6)
+                pose = {'bones': {track['target']: {'scale': evaluate_track(track, .5).tolist()}}}
+                for world in evaluate_fk(model.skeleton, pose).values():decompose(world)
 
     def test_matrix_skew_accepted_by_existing_validation_is_unchanged(self):
         model = load_character_model(self.chain([[1, 1, 1], [1, 1, 1], [1, 1, 1.00005]],
@@ -312,6 +323,56 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         for time in np.linspace(0, 2, 21):
             pose = {'bones': {track['target']: {'scale': evaluate_track(track, time).tolist()}}}
             for world in evaluate_fk(model.skeleton, pose).values():decompose(world)
+
+    def test_cubic_scale_curve_can_be_rounding_noise_beyond_its_control_hull(self):
+        # Controls differ by 1.2e-4. The two tangents cancel enough that the
+        # largest difference on the curve is only about 3.46e-5.
+        for dt in (.25, 1., 2.):
+            with self.subTest(segment_seconds=dt):
+                tangent = [0, 0, .00036/dt]
+                keys = [[0, 0, 0], [1, 1, 1], tangent, tangent, [1, 1, 1], [0, 0, 0]]
+                path = self.chain([BLENDER_SCALE, [1, 1, 1]], clip=('CUBICSPLINE', [1, 1+dt], keys))
+                model = load_character_model(path, scale=dt)
+                track = model.clips['move']['tracks'][0]
+                for u in np.linspace(0, 1, 21):
+                    value = evaluate_track(track, 1+u*dt)
+                    np.testing.assert_allclose(value/dt, 1+u*(u-1)*(2*u-1)*.00012, atol=1e-11, rtol=0)
+                    pose = {'bones': {track['target']: {'scale': value.tolist()}}}
+                    for world in evaluate_fk(model.skeleton, pose).values():decompose(world)
+
+    def test_repair_refuses_cubic_shear_between_uniform_keys(self):
+        tangent = [0, 0, .00144]
+        keys = [[0, 0, 0], [1, 1, 1], tangent, tangent, [1, 1, 1], [0, 0, 0]]
+        path = self.chain([BLENDER_SCALE, [1, 1, 1]], clip=('CUBICSPLINE', [0, 1], keys))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
+        self.assertIn('animation may contain shear', str(caught.exception))
+
+    def test_repair_cannot_break_compensating_ancestor_scales(self):
+        noisy = [1, 1, 1.00009]
+        unit = [1, 1, 1]
+        tracks = [noisy, [1, 1, 2], [1, 1, 1/(2*noisy[2])]]
+        turns = [0, 0, 0, .8]
+        for interpolation in ('STEP', 'LINEAR', 'CUBICSPLINE'):
+            with self.subTest(interpolation=interpolation):
+                scale_clips = []
+                for node, key in enumerate(tracks):
+                    keys = [[0, 0, 0], key, [0, 0, 0]]*2 if interpolation == 'CUBICSPLINE' else [key]*2
+                    scale_clips.append((node, (interpolation, [0, 1], keys)))
+                path = self.chain([noisy, unit, unit, unit], turns=turns, scale_clips=scale_clips)
+                # Compare the source axes with the independently averaged root.
+                scales = np.asarray(tracks, dtype=np.float32).astype(float)
+                turn = node_matrix(read_document(path)['nodes'][3])
+                decompose(np.diag([*scales.prod(axis=0), 1]) @ turn)
+                scales[0] = scales[0].mean()
+                with self.assertRaises(RigError) as uncompensated:
+                    decompose(np.diag([*scales.prod(axis=0), 1]) @ turn)
+                self.assertEqual(uncompensated.exception.report['code'], 'RIG_SHEAR')
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
+                self.assertIn('animation may contain shear', str(caught.exception))
 
     def test_accumulated_animated_scale_repair_is_refused(self):
         scales = [BLENDER_SCALE]+[[1, 1, 1]]*24
@@ -357,3 +418,28 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                 load_character_model(path)
             self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
             self.assertIn('joint displacement limit', str(caught.exception))
+
+    def test_unkeyed_joint_displacement_is_checked_throughout_the_chain(self):
+        noisy = [1, 1, 1.00009]
+        unit = [1, 1, 1]
+        clip = ('LINEAR', [0, 1], [unit]*2)
+        # One short omitted offset stays inside 0.1 mm, but two together do not.
+        offset = [0, 0, .1]
+        for lengths, unit_scale, refused in ((2, 40, True), (2, 12, False), (3, 12, True)):
+            with self.subTest(bones=lengths, unit_scale=unit_scale):
+                path = self.chain([noisy]+[unit]*(lengths-1), turns=[0]*(lengths-1)+[.8], clip=clip, offset=offset)
+                shift = offset[2]*unit_scale*(noisy[2]/np.mean(noisy)-1)
+                self.assertEqual(shift*(lengths-1) > .0001, refused)
+                if refused:
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(path, scale=unit_scale)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
+                    self.assertIn('joint displacement limit', str(caught.exception))
+                else:
+                    model = load_character_model(path, scale=unit_scale)
+                    track = model.clips['move']['tracks'][0]
+                    child = self.bones(model)[-1]['id']
+                    pose = {'bones': {track['target']: {'scale': evaluate_track(track, .5).tolist()}}}
+                    head = evaluate_fk(model.skeleton, pose)[child][:3, 3]
+                    np.testing.assert_allclose(head, np.asarray(offset)*unit_scale*lengths+[0, 0, shift],
+                                               atol=1e-10, rtol=0)
