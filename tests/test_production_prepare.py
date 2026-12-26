@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import hatch
 import prepare_production_art as acquisition
+from symlink_fixtures import symlink_or_skip
 
 
 def snapshot(root):
@@ -62,7 +63,7 @@ class ProductionPrepareTests(unittest.TestCase):
         for name, target in [('linked', existing), ('dangling', self.root / 'absent')]:
             with self.subTest(name=name):
                 destination = self.root / name
-                destination.symlink_to(target, target_is_directory=True)
+                symlink_or_skip(self, destination, target, target_is_directory=True)
                 self.assert_rejected_without_changes(destination)
 
     def test_each_sibling_file_or_directory_collision_preserves_all_inputs(self):
@@ -88,7 +89,7 @@ class ProductionPrepareTests(unittest.TestCase):
                     target = parent / 'target.json'
                     if not dangling:
                         target.write_bytes(b'prior linked input\n')
-                    (parent / sibling).symlink_to(target)
+                    symlink_or_skip(self, parent / sibling, target)
                     self.assert_rejected_without_changes(parent / 'milo')
 
     def test_existing_recovery_journal_is_preserved(self):

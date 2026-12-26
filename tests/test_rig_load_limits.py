@@ -142,6 +142,50 @@ class NativeLoadLimitTests(unittest.TestCase):
             self.assertEqual(caught.exception.report['code'], 'RIG_BINARY')
             materialize.assert_not_called()
 
+    def test_damaged_npy_headers_are_structured_in_loader_and_cli(self):
+        manifest_path = self.root / 'rig.json'
+        original_manifest = json.loads(manifest_path.read_bytes())
+        path = self.root / original_manifest['geometry']['data']['path']
+        original = path.read_bytes()
+        for version in (1, 2):
+            for damage in ('null', 'dtype'):
+                with self.subTest(version=version, damage=damage):
+                    header = io.BytesIO()
+                    writer = (np.lib.format.write_array_header_1_0 if version == 1
+                              else np.lib.format.write_array_header_2_0)
+                    writer(header, dict(descr='<f4', fortran_order=False, shape=(1,)))
+                    payload = header.getvalue() + b'\x00' * 4
+                    old, new = ((b'(1,)', b'(\x00,1') if damage == 'null'
+                                else (b'<f4', b'<,4'))
+                    self.assertIn(old, payload)
+                    payload = payload.replace(old, new, 1)
+                    output = io.BytesIO()
+                    with zipfile.ZipFile(io.BytesIO(original)) as source, \
+                            zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as target:
+                        replaced = False
+                        for info in source.infolist():
+                            data = source.read(info.filename)
+                            if not replaced and info.filename.endswith('.npy'):
+                                data, replaced = payload, True
+                            target.writestr(info.filename, data)
+                    self.assertTrue(replaced)
+                    path.write_bytes(output.getvalue())
+                    manifest = deepcopy(original_manifest)
+                    manifest['geometry']['data']['sha256'] = sha256(path)
+                    manifest_path.write_text(json.dumps(manifest))
+                    with patch('rig_models._materialize_array', side_effect=AssertionError('array materialized')):
+                        with self.assertRaises(RigError) as caught:
+                            load_rig(self.root)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BINARY')
+                    result = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/rig.py'),
+                                             'validate', '--run-dir', str(self.root)],
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 1)
+                    report = json.loads(result.stdout)
+                    self.assertIs(report['ok'], False)
+                    self.assertEqual(report['error']['code'], 'RIG_BINARY')
+                    self.assertNotIn('Traceback', result.stderr)
+
     def test_pickle_traversal_duplicate_and_bomb_members_fail_before_arrays(self):
         payloads = (
             [('metadata.json', b'{}'), ('../bad.npy', b'unsafe')],
@@ -353,6 +397,30 @@ class NativeLoadLimitTests(unittest.TestCase):
         exported = Path(self.temp.name) / 'exported.glb'
         export_gltf(reopened, exported)
         self.assertEqual([i.data for i in load_character_model(exported).geometry.images], [encoded])
+
+    def test_inspection_reports_mesh_counts_and_large_texture_before_allocation(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (1000, 1000), 'blue').save(stream, format='PNG', compress_level=0)
+        encoded = stream.getvalue()
+        self.assertGreater(len(encoded), 2_000_000)
+        rig.geometry.images = [TextureImage('blue', 'image/png', encoded)]
+        rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+
+        class Inspected(Exception):
+            pass
+
+        def inspect(files, inventory, usage, limits):
+            self.assertEqual(inventory['mesh_vertices'], tuple(len(m.positions) for m in rig.geometry.meshes))
+            self.assertEqual(inventory['triangles'], rig.geometry.triangle_count)
+            self.assertEqual(inventory['images'], 1)
+            self.assertEqual(usage['texture_rgba_bytes'], 4_000_000)
+            raise Inspected
+
+        with patch('rig_models._materialize_array', side_effect=AssertionError('premature allocation')):
+            with self.assertRaises(Inspected):
+                load_rig(self.root, inspect_admission=inspect)
 
     def test_image_bytes_cross_the_element_limit_without_an_edge(self):
         for size in (1_999_999, 2_000_000, 2_000_001, 5_000_000):

@@ -14,6 +14,7 @@ import zipfile
 import zlib
 import numpy as np
 
+from rig_mesh_precision import preserves_face_winding
 from rig_contracts import COORDINATES, DEFAULT_LIMITS, valid_import_scale, validate_contract
 from rig_errors import (atomic_bytes, decode_json, finite_json, object_hash, require,
                         safe_path, sha256, normalize_root)
@@ -101,6 +102,40 @@ _MATERIAL_TEXTURE_SLOTS = {
     'KHR_materials_volume': ('thicknessTexture',),
     'KHR_materials_anisotropy': ('anisotropyTexture',),
 }
+
+
+def retained_extension_groups(materials, textures, samplers):
+    """Yield extension dictionaries at retained material-resource locations."""
+    from rig_gltf import MATERIAL_EXTENSIONS
+
+    def group(item):
+        extensions = item.get('extensions', {})
+        require(isinstance(extensions, dict), 'RIG_MATERIAL', 'Extensions must be an object.')
+        return extensions
+
+    for category, resources in (('textures', textures), ('samplers', samplers)):
+        for resource in resources:
+            yield category, group(resource)
+    for material in materials:
+        declared = group(material)
+        yield 'materials', declared
+        pbr = material.get('pbrMetallicRoughness', {})
+        yield 'pbrMetallicRoughness', group(pbr)
+        containers = [(material, ('normalTexture', 'occlusionTexture', 'emissiveTexture')),
+                      (pbr, ('baseColorTexture', 'metallicRoughnessTexture'))]
+        # Only known extension schemas define additional material containers.
+        # An unknown outer extension already marks the receipt partial.
+        for name, payload in declared.items():
+            if name in MATERIAL_EXTENSIONS and name != 'KHR_texture_transform':
+                yield 'material_extensions', group(payload)
+                containers.append((payload, _MATERIAL_TEXTURE_SLOTS.get(name, ())))
+        for container, slots in containers:
+            for slot in slots:
+                if slot in container:
+                    binding = group(container[slot])
+                    yield 'texture_bindings', binding
+                    if 'KHR_texture_transform' in binding:
+                        yield 'texture_transforms', group(binding['KHR_texture_transform'])
 
 
 def _material_number(value, label: str, *, minimum=None, maximum=None) -> None:
@@ -324,20 +359,58 @@ def _store(root: Path, folder: str, payload: bytes) -> dict:
     return dict(path=name, sha256=digest)
 
 
+def _native_positions(mesh: Mesh, triangles: np.ndarray) -> np.ndarray:
+    positions = np.asarray(mesh.positions)
+    kind, width = positions.dtype.kind, positions.dtype.itemsize
+    require(kind in 'fiub', 'RIG_GEOMETRY_PRECISION',
+            'Native positions must be real numbers.', asset=mesh.id)
+    with np.errstate(over='ignore', under='ignore'):
+        stored = positions.astype('<f8', copy=False)
+    if kind == 'f' and (width <= 8 or np.array_equal(positions, stored)):
+        return stored
+    # Mixed integer/float equality can round the source before comparing.
+    if kind in 'iub' and (width < 8 or -2**53 <= int(positions.min()) <= int(positions.max()) <= 2**53):
+        return stored
+    require(np.isfinite(stored).all(), 'RIG_GEOMETRY_PRECISION',
+            'Native float64 storage cannot represent finite positions.', asset=mesh.id)
+    require(preserves_face_winding(positions, triangles, stored, triangles),
+            'RIG_GEOMETRY_PRECISION',
+            'Native float64 storage would collapse a face or change its winding.', asset=mesh.id)
+    return stored
+
+
+def _portable_vertex_data(values: np.ndarray, asset: str) -> np.ndarray:
+    if values.dtype.kind in 'fiu' and values.dtype.itemsize <= 8:
+        return values
+    require(values.dtype.kind == 'f', 'RIG_GEOMETRY_PRECISION',
+            'Native vertex data must use a portable numeric dtype.', asset=asset)
+    with np.errstate(over='ignore', under='ignore'):
+        stored = values.astype('<f8')
+    require(np.array_equal(values, stored), 'RIG_GEOMETRY_PRECISION',
+            'Native float64 storage cannot preserve the vertex data exactly.', asset=asset)
+    return stored
+
+
 def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
+    """Store portable geometry, raising RIG_GEOMETRY_PRECISION for unsafe narrowing."""
     validate_geometry(geometry, limits)
     arrays, meshes = {}, []
     for i, mesh in enumerate(geometry.meshes):
         prefix = f'm{i}'
-        arrays[prefix + '.positions'] = np.asarray(mesh.positions, dtype='<f8')
-        arrays[prefix + '.triangles'] = np.asarray(mesh.triangles, dtype='<u4')
+        triangles = np.asarray(mesh.triangles)
+        arrays[prefix + '.positions'] = _native_positions(mesh, triangles)
+        arrays[prefix + '.triangles'] = triangles.astype('<u4', copy=False)
         attributes, morphs = {}, {}
         for key, values in mesh.attributes.items():
-            name = prefix + '.' + key; arrays[name] = values; attributes[key] = name
+            name = prefix + '.' + key
+            arrays[name] = _portable_vertex_data(values, mesh.id + ':' + key)
+            attributes[key] = name
         for j, (key, values) in enumerate(mesh.morphs.items()):
             morphs[key] = {}
             for semantic, data in values.items():
-                name = f'{prefix}.morph{j}.{semantic}'; arrays[name] = data; morphs[key][semantic] = name
+                name = f'{prefix}.morph{j}.{semantic}'
+                arrays[name] = _portable_vertex_data(data, mesh.id + ':' + key + ':' + semantic)
+                morphs[key][semantic] = name
         meshes.append(dict(id=mesh.id, name=mesh.name, region=mesh.region, source_node=mesh.source_node,
                            material=mesh.material, positions=prefix+'.positions', triangles=prefix+'.triangles',
                            attributes=attributes, morphs=morphs, morph_defaults=mesh.morph_defaults))
@@ -408,15 +481,19 @@ def _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_m
             require(isinstance(meshes, list) and 0 < len(meshes) <= 4096,
                     'RIG_GEOMETRY', 'Expected 1–4096 native mesh primitives.')
             vertices = triangles = total_morph_targets = allocation = 0
+            mesh_vertices = []
+
             def array_size(name):
                 shape, dtype = headers[name][:2]
                 return math.prod(shape) * dtype.itemsize
+
             for mesh in meshes:
                 v = headers[mesh['positions']][0]
                 t = headers[mesh['triangles']][0]
                 require(len(v) == len(t) == 2 and v[1] == t[1] == 3,
                         'RIG_BINARY', 'Invalid native mesh array shapes.')
                 vertices += v[0]
+                mesh_vertices.append(v[0])
                 triangles += t[0]
                 allocation += array_size(mesh['positions']) + array_size(mesh['triangles'])
                 allocation += sum(array_size(name) for name in mesh['attributes'].values())
@@ -433,6 +510,7 @@ def _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_m
             require(allocation * 4 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
                     'Estimated geometry processing allocation exceeds the memory budget.',
                     expected=limits['memory_bytes'], observed=allocation * 4)
+            return tuple(mesh_vertices), triangles
         elif kind == 'skin':
             require(len(metadata['joints']) <= limits['bones'], 'RIG_LIMIT_BONES', 'Native skin joint count exceeds the load budget.')
             for name in ('weights', 'indices'):
@@ -458,7 +536,7 @@ def _check_clip_load_limits(clip, limits, keyframes):
 
 
 def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_targets=None,
-                    captured_manifest_bytes=None):
+                    captured_manifest_bytes=None, inspect_admission=None):
     from rig_load_limits import LoadBudget, scan_bundle, read_bundle_member
     budget = LoadBudget(limits)
     budget.charge_json(root / 'rig.json', captured_size=captured_manifest_bytes)
@@ -472,15 +550,31 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
         require(len(manifest['skeleton']['bones']) <= limits['bones'], 'RIG_LIMIT_BONES',
                 'Skeleton exceeds the caller/manifest bone budget.')
     require(len(manifest['animations']) <= limits['clips'], 'RIG_LIMIT_CLIPS', 'Animation count exceeds the load budget.')
+    inventory = {}
     for descriptor, kind in [(manifest['geometry'], 'geometry')] + [(d, 'skin') for d in manifest['skins']]:
         path = safe_path(root, descriptor['data']['path'], exists=True)
         meta, headers, _ = scan_bundle(path, limits, budget, descriptor['data']['sha256'], kind)
-        _check_load_headers(meta, headers, limits, kind, descriptor, max_total_morph_targets)
-    keyframes = 0
+        shape = _check_load_headers(meta, headers, limits, kind, descriptor, max_total_morph_targets)
+        if inspect_admission is not None:
+            if kind == 'geometry':
+                mesh_vertices, triangles = shape
+                inventory.update(mesh_vertices=mesh_vertices, triangles=triangles,
+                                 materials=len(meta['materials']), images=len(meta['images']),
+                                 textures=len(meta['textures']), samplers=len(meta['samplers']),
+                                 extension_tokens=len(meta['extensions_used']) + sum(
+                                     len(group) for _, group in retained_extension_groups(
+                                         meta['materials'], meta['textures'], meta['samplers'])),
+                                 mesh_channels=sum(len(mesh['attributes']) + sum(map(len, mesh['morphs'].values()))
+                                                   for mesh in meta['meshes']))
+            else:
+                inventory['skin_joints'] = inventory.get('skin_joints', 0) + len(meta['joints'])
+    keyframes = channels = 0
     for descriptor in manifest['animations']:
         clip = validate_contract(budget.json(safe_path(root, descriptor['path'], exists=True),
                                  expected_hash=descriptor['sha256']), 'AnimationClip')
         keyframes = _check_clip_load_limits(clip, limits, keyframes)
+        if inspect_admission is not None:
+            channels += len(clip['tracks'])
     for descriptor in manifest['validation']:
         budget.file(safe_path(root, descriptor['path'], exists=True))
     for descriptor in manifest['review']['receipts']:
@@ -488,17 +582,24 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
                                           expected_hash=descriptor['sha256'], hash_code='RIG_EVIDENCE_CHANGED'), 'RigReviewReceipt')
         for evidence in receipt['evidence']:
             budget.file(safe_path(root, evidence['path'], exists=True))
+    if inspect_admission is not None:
+        inventory.update(clip_channels=channels)
+        inspect_admission(frozenset(path.relative_to(root).as_posix() for path in budget.files),
+                          inventory, budget.report(), dict(limits))
     return budget.report()
 
 
 def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | None = None,
              expected_manifest_sha256: str | None = None,
-             max_total_morph_targets: int | None = None) -> RigAsset:
+             max_total_morph_targets: int | None = None, inspect_admission=None) -> RigAsset:
     """Load using restrictive caller caps without modifying source/review identity.
 
     Aggregate admission precedes every NumPy allocation. Limits cover native input
     loading, not an OS memory sandbox or subsequent evaluation/render operations.
     An optional manifest pin checks the exact captured JSON bytes before decoding.
+    A trusted inspection adapter may supply an admission callback to check the
+    consumed relative paths and reserve its own work from header counts before
+    materialization. The callback runs on the caller's immutable snapshot.
     """
     from rig_load_limits import LoadBudget, effective_limits
     if max_total_morph_targets is not None:
@@ -515,7 +616,7 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
     captured_manifest_bytes = manifest_budget.json_bytes
     limits = effective_limits(manifest['limits'], limits)
     _preflight_load(root, manifest, limits, verify_source, max_total_morph_targets=max_total_morph_targets,
-                    captured_manifest_bytes=captured_manifest_bytes)
+                    captured_manifest_bytes=captured_manifest_bytes, inspect_admission=inspect_admission)
     budget = LoadBudget(limits)
     # Count the already parsed manifest in the live aggregate as well.
     budget.charge_json(root / 'rig.json', captured_size=captured_manifest_bytes)
