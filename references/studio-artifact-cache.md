@@ -21,6 +21,7 @@ The key is the SHA-256 of the operation, input digests, parameters and tool vers
 canonical JSON. It is only as complete as the caller makes it: anything that changes the
 output but is missing from the key, such as a seed, an add-on version or a dependency,
 returns a stale artifact. `1`, `1.0` and `true` are different parameters.
+The tool version must contain a non-whitespace character.
 
 A field that is an absolute path is refused. A path differs between hosts, and its file can
 change under an unchanged key, so put the file's digest in `input_hashes`. A path embedded
@@ -37,14 +38,18 @@ in a longer string is not detected. The cache stores the key but none of its fie
 
 An operating-system lock serializes every operation, including the copy in `fetch`. It is
 released when a process dies. Waiting longer than `lock_timeout` seconds raises a retryable
-`CACHE_BUSY` error. Replacing `index.json` commits a change. A process that stops earlier
-leaves the previous state, and the next operation removes what it left behind.
+`CACHE_BUSY` error. Replacing `index.json` commits a cache change. If a process stops
+before that replacement, the previous index still describes the cache. The next operation
+clears abandoned files in `staging/` and blobs absent from the committed index.
 
-`fetch` hashes each file while copying it, then publishes the whole directory at once. If a
-blob is missing or differs, the result is a miss and every entry that uses the blob is
-evicted. An unreadable index empties the cache. Hashes detect damage; they do not protect
-against someone who can write to the directory and recompute them, so the cache refuses a
-directory that other users own or can write to.
+`fetch` hashes each file while copying it, then publishes the whole directory at once. A
+process killed during `fetch` can leave a `.artifact-*` directory beside the destination.
+Remove that directory manually after the process has stopped. If a blob is missing or
+differs, the result is a miss and every entry that uses the blob is evicted. An unreadable
+index empties the cache.
+
+Hashes detect damage. Anyone who can write to the directory can also recompute them. On
+POSIX, the cache refuses a directory that other users own or can write to.
 
 ## Limits
 

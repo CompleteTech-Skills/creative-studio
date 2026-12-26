@@ -2,8 +2,8 @@
 
 Keys are SHA-256 digests of an operation, its input digests, parameters and tool
 version. Blobs are stored by content digest and one index names them, so replacing
-the index is the only commit point. Whatever an interrupted or damaged transaction
-leaves behind reads as a miss and is removed by a later one. Standard library only.
+the index is the only commit point for cache changes. Each transaction clears
+abandoned cache staging files and unreferenced blobs. Standard library only.
 """
 from __future__ import annotations
 
@@ -69,8 +69,9 @@ def cache_key(operation, input_hashes, params, tool_version):
     """
     require(isinstance(operation, str) and _OPERATION.fullmatch(operation) is not None,
             'CACHE_KEY', 'Operation must be a bounded lowercase identifier.', stage=STAGE)
-    require(isinstance(tool_version, str) and 0 < len(tool_version) <= 1024,
-            'CACHE_KEY', 'Tool version must be a string of 1 to 1024 characters.', stage=STAGE)
+    require(isinstance(tool_version, str) and len(tool_version) <= 1024 and bool(tool_version.strip()),
+            'CACHE_KEY', 'Tool version must contain a non-whitespace character and be at most 1024 characters.',
+            stage=STAGE)
     require(isinstance(input_hashes, dict), 'CACHE_KEY', 'Input hashes must map names to SHA-256 digests.', stage=STAGE)
     for name, digest in input_hashes.items():
         portable_name(name)
@@ -258,10 +259,10 @@ class ArtifactCache:
         _check_key(key)
         require(isinstance(files, dict) and bool(files), 'CACHE_FILES', 'An artifact needs named files.', stage=STAGE)
         _check_names(files)
-        if _index_cost(dict(files=files)) > MAX_INDEX_BYTES - 1024:
-            return False
         with self._transaction():
             clock, entries = self._load()
+            if _index_cost(dict(files=files)) > MAX_INDEX_BYTES - 1024:
+                return False
             records, staged, total = {}, {}, 0
             for name, source in sorted(files.items()):
                 target = self._staging / str(len(records))
@@ -308,10 +309,13 @@ class ArtifactCache:
         try:
             with _regular_file(self._index) as (stream, _):
                 payload = stream.read(MAX_INDEX_BYTES + 1)
-            return _decode(payload)
+            clock, entries = _decode(payload)
         except (_Damaged, RigError):
             # Without a trustworthy index nothing can be verified, so start empty.
-            return 0, {}
+            clock, entries = 0, {}
+        referenced = {record['sha256'] for entry in entries.values() for record in entry['files'].values()}
+        self._sweep_blobs(referenced)
+        return clock, entries
 
     def _commit(self, clock, entries):
         """Evict to the limits, publish the index, then delete unreferenced blobs."""
@@ -327,8 +331,11 @@ class ArtifactCache:
             evicted = entries.pop(key)
             cost -= _index_cost(evicted)
             for record in evicted['files'].values():
-                uses[record['sha256']] -= 1
-                total -= 0 if uses[record['sha256']] else record['bytes']
+                digest = record['sha256']
+                uses[digest] -= 1
+                if not uses[digest]:
+                    total -= record['bytes']
+                    del uses[digest]
         staged = self._staging / 'index'
         with open(staged, 'xb') as stream:
             stream.write(_encode(clock, entries))
@@ -336,8 +343,11 @@ class ArtifactCache:
             # Blobs need no flush: a torn blob costs one entry, a torn index all of them.
             os.fsync(stream.fileno())
         _replace(staged, self._index)
+        self._sweep_blobs(uses)
+
+    def _sweep_blobs(self, referenced):
         for name in os.listdir(self._blobs):
-            if _HASH.fullmatch(name) and not uses[name]:
+            if _HASH.fullmatch(name) and name not in referenced:
                 _discard(self._blobs / name)
 
     @contextmanager

@@ -1,4 +1,5 @@
 """Real files and processes against the local artifact cache; no build tool runs."""
+import errno
 import hashlib
 import json
 import os
@@ -38,6 +39,7 @@ class KeyTests(unittest.TestCase):
             dict(params={'deflection': .1, 'parts': ['b', 'a']}), dict(params=None),
             dict(params=1), dict(params=1.), dict(params=True), dict(tool_version='FreeCAD 1.1'))]
         self.assertEqual(len({base, *changed}), 11)
+        self.assertNotEqual(base, cache_key(**self.fields(tool_version='FreeCAD 1.0\n')))
 
     def test_invalid_fields_fail_with_a_typed_error(self):
         cyclic = []
@@ -45,10 +47,11 @@ class KeyTests(unittest.TestCase):
         for change in (dict(operation='Bad Name'), dict(operation='a\n'), dict(operation=None),
                        dict(input_hashes=[DIGEST]), dict(input_hashes={'a': DIGEST.upper()}),
                        dict(input_hashes={'a': DIGEST + '\n'}), dict(input_hashes={'../a': DIGEST}),
-                       dict(input_hashes={1: DIGEST}), dict(tool_version=''), dict(tool_version=1),
+                       dict(input_hashes={1: DIGEST}), dict(tool_version=''), dict(tool_version=' '),
+                       dict(tool_version='\n'), dict(tool_version='\t\u2003'), dict(tool_version=1),
                        dict(params=float('nan')), dict(params={1: 'a'}), dict(params=b'raw'), dict(params={1, 2}),
                        dict(params=10 ** 5000), dict(params=cyclic)):
-            with self.subTest(change=list(change)), self.assertRaises(RigError):
+            with self.subTest(field=list(change), tool_version=change.get('tool_version')), self.assertRaises(RigError):
                 cache_key(**self.fields(**change))
 
     def test_locations_cannot_enter_a_key(self):
@@ -183,6 +186,7 @@ class CacheTests(unittest.TestCase):
             with self.subTest(payload=payload[:20]):
                 index.write_bytes(payload)
                 self.assertIsNone(self.fetch('b'))
+                self.assertEqual(list((self.root / 'blobs').iterdir()), [])
                 self.assertIsNone(self.fetch('a'))
                 self.put('a', mesh_glb=b'mesh')
                 self.assertEqual(self.fetch('a'), {'mesh.glb': b'mesh'})
@@ -286,7 +290,32 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(self.fetch('a'), {'a.bin': b'old'})
             self.assert_consistent()
 
-    @unittest.skipUnless(os.name == 'posix', 'uses SIGKILL semantics')
+    def test_next_operation_reclaims_blobs_after_an_index_write_fails(self):
+        self.put('a', a_bin=b'old')
+        index = self.root / 'index.json'
+        committed = index.read_bytes()
+        for operation in ('stats', 'fetch miss', 'oversized put'):
+            with self.subTest(operation=operation):
+                with mock.patch.object(module.os, 'fsync', side_effect=OSError(errno.ENOSPC, 'no space left')):
+                    with self.assertRaises(RigError) as caught:
+                        self.put('a', a_bin=b'new', b_bin=b'two')
+                self.assertEqual(caught.exception.report['code'], 'CACHE_IO')
+                self.assertEqual(index.read_bytes(), committed)
+                self.assertTrue(self.blob(b'new').is_file())
+                self.assertTrue(self.blob(b'two').is_file())
+
+                if operation == 'stats':
+                    self.assertEqual(self.cache.stats(), dict(entries=1, files=1, bytes=3))
+                elif operation == 'fetch miss':
+                    self.assertIsNone(self.fetch('miss'))
+                else:
+                    with mock.patch.object(module, 'MAX_INDEX_BYTES', 1400):
+                        self.assertFalse(self.cache.put(key('b'), {'n' * 200: self.source(b'')}))
+
+                self.assert_consistent()
+                self.assertEqual(index.read_bytes(), committed)
+        self.assertEqual(self.fetch('a'), {'a.bin': b'old'})
+
     def test_killed_writer_leaves_a_usable_cache_and_no_debris(self):
         self.put('a', a_bin=b'old')
         script = ('import os, sys; sys.path.insert(0, sys.argv[1]); import studio_artifact_cache as m\n'
@@ -300,6 +329,27 @@ class CacheTests(unittest.TestCase):
         self.put('b', a_bin=b'next')
         self.assertEqual(self.fetch('a'), {'a.bin': b'old'})
         self.assert_consistent()
+
+    def test_killed_fetch_leaves_staging_beside_the_destination(self):
+        self.put('a', a_bin=b'artifact')
+        output = self.work / 'output'
+        script = ('import os, sys; sys.path.insert(0, sys.argv[1]); import studio_artifact_cache as m\n'
+                  'm._rename_no_replace = lambda *_: os._exit(9)\n'
+                  'm.ArtifactCache(sys.argv[2], max_bytes=1000, max_entries=9).fetch(sys.argv[3], sys.argv[4])')
+        result = subprocess.run([sys.executable, '-c', script, str(ROOT / 'scripts'), str(self.root), key('a'),
+                                 str(output)], timeout=60)
+        self.assertEqual(result.returncode, 9)
+        self.assertFalse(output.exists())
+        [stage] = self.work.glob('.artifact-*')
+        self.assertEqual(self.fetch('a'), {'a.bin': b'artifact'})
+        self.assertEqual((stage / 'payload' / 'a.bin').read_bytes(), b'artifact')
+
+    def test_delivery_discovery_has_no_skipped_cache_tests(self):
+        loader = unittest.TestLoader()
+        for case in (CacheTests, KeyTests):
+            for name in loader.getTestCaseNames(case):
+                with self.subTest(test=name):
+                    self.assertFalse(getattr(getattr(case, name), '__unittest_skip__', False))
 
     def test_parallel_processes_lose_no_entry(self):
         script = ('import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path\n'
@@ -333,13 +383,14 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(caught.exception.report['code'], 'CACHE_ROOT')
         self.assertEqual([path for path in self.root.rglob('*') if path.is_file()], [notes])
 
-    @unittest.skipUnless(os.name == 'posix', 'POSIX permission bits')
-    def test_directory_writable_by_others_is_refused(self):
-        self.put('a', a_bin=b'a')
-        self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
-        self.root.chmod(0o777)
-        with self.assertRaises(RigError):
-            self.fetch('a')
+    if os.name == 'posix':
+        def test_directory_writable_by_others_is_refused(self):
+            self.put('a', a_bin=b'a')
+            self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
+            self.root.chmod(0o777)
+            with self.assertRaises(RigError) as caught:
+                self.fetch('a')
+            self.assertEqual(caught.exception.report['code'], 'CACHE_ROOT')
 
     def test_unsafe_names_sources_and_destinations_are_refused(self):
         source = self.source(b'a')
@@ -358,14 +409,14 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(list(taken.iterdir()), [])
         self.assert_consistent()
 
-    @unittest.skipUnless(os.name == 'posix', 'symbolic links and FIFOs')
-    def test_special_sources_are_refused_without_blocking(self):
-        link, fifo = self.work / 'link', self.work / 'fifo'
-        link.symlink_to(self.source(b'a'))
-        os.mkfifo(fifo)
-        for source in (link, fifo):
-            with self.subTest(source=source.name), self.assertRaises(RigError):
-                self.cache.put(key('a'), {'a': source})
+    if os.name == 'posix':
+        def test_special_sources_are_refused_without_blocking(self):
+            link, fifo = self.work / 'link', self.work / 'fifo'
+            link.symlink_to(self.source(b'a'))
+            os.mkfifo(fifo)
+            for source in (link, fifo):
+                with self.subTest(source=source.name), self.assertRaises(RigError):
+                    self.cache.put(key('a'), {'a': source})
 
     def test_destination_created_during_a_fetch_is_not_overwritten(self):
         self.put('a', a_bin=b'a')
