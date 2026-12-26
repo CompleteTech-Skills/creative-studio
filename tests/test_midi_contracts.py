@@ -654,7 +654,7 @@ class ContractTests(unittest.TestCase):
 
     def test_parts_choose_their_notes(self):
         song = sequence(track('lead', note(), note(channel=1), note(480)), track('bass', note(3360)))
-        for parts, played in (((part(),), 3), ((part(channel=0),), 2), ((part(channel=1),), 1), ((part(channel=5),), 0),
+        for parts, played in (((part(),), 3), ((part(channel=0),), 2), ((part(channel=1),), 1),
                               ((part('bass'), part(channel=1)), 2), ((part('bass'), part()), 4)):
             with self.subTest(parts=parts):
                 found = check_arrangement(arrangement(*parts), song, [patch()] * len(parts))
@@ -662,6 +662,18 @@ class ContractTests(unittest.TestCase):
         # Only the notes that are played count for the length.
         self.assertEqual(check_arrangement(arrangement(), song, [patch()])['samples'], 192000)
         self.assertEqual(check_arrangement(arrangement(part('bass')), song, [patch()])['samples'], 201600)
+
+    def test_explicit_channel_needs_notes_on_its_track(self):
+        for notes, channels in (((), []), ((note(channel=9),), [9]),
+                                ((note(channel=3), note(480), note(960)), [0, 3])):
+            with self.subTest(channels=channels):
+                song = sequence(track('bass', note(channel=5)), track('lead', *notes))
+                value = arrangement(part('bass'), part(channel=5))
+                report = self.rejects(value, 'MIDI_CHANNEL', '/parts/1/channel',
+                                      lambda item: check_arrangement(item, song, [patch(), patch()]))
+                self.assertEqual(report['expected'], channels)
+                self.assertEqual(report['observed'], 5)
+        self.assertEqual(check_arrangement(arrangement(), sequence(track()), [patch()])['notes_played'], 0)
 
     def test_parts_need_their_track_and_drums(self):
         kit, song = patch('drum_kit'), sequence(track('lead', note(0, pitch=36), note(480, pitch=38, channel=1)))
@@ -808,6 +820,26 @@ class CommandTests(unittest.TestCase):
         for item in song['tracks']:
             for entry in item['notes']:
                 self.assertTrue(entry['channel'] == 9 or entry['pitch'] % 12 in scale)
+
+    def test_drum_channel_is_zero_based(self):
+        value = self.project(sequence(track('lead', note(pitch=36, channel=9))), patch('drum_kit'))
+        value['parts'][0]['channel'] = 10
+        error = self.fails(value, 'MIDI_CHANNEL', '/parts/0/channel')
+        self.assertEqual(error['expected'], [9])
+
+    def test_raw_decimal_tempo(self):
+        payload = json.dumps(sequence()).replace('"bpm": 120', '"bpm": 999.99166673611053')
+        self.assertEqual(self.passes(payload.encode())['duration_s'], 8 * 60001 / 1000000)
+
+    def test_raw_decimal_tails(self):
+        for engine, event, path in (('additive', note(0, 3840), 'envelope/release_s'),
+                                    ('drum_kit', note(3840, 1, 36), 'drum_kit/drums/0/decay_s')):
+            with self.subTest(engine=engine):
+                song = sequence(track('lead', event), length_ticks=event['tick'] + event['duration_ticks'])
+                sound = edit(patch(engine), path, .175)
+                payload = json.dumps(sound).replace('0.175', '0.17499999999999999')
+                value = self.project(song, payload.encode(), sample_rate=44100)
+                self.assertEqual(self.passes(value)['samples'], 4 * 44100 + 7717)
 
     def test_linked_records_are_checked(self):
         report = self.passes(self.project())

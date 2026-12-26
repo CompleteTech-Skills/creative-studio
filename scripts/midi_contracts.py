@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from copy import deepcopy
-from fractions import Fraction
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 from functools import lru_cache
 import math
 
@@ -206,9 +206,30 @@ def file_references(value):
 # Time
 
 
+class MidiFloat(float):
+    """Keep the JSON spelling for timing while supporting ordinary float arithmetic elsewhere."""
+
+    __slots__ = ('token',)
+
+    def __new__(cls, token):
+        value = super().__new__(cls, token)
+        value.token = token
+        return value
+
+
+def _decimal_token(value):
+    return value.token if isinstance(value, MidiFloat) else str(value)
+
+
 def tempo_microseconds(bpm):
     """Return the whole microseconds in a quarter note that a tempo stands for; a half rounds up."""
-    return math.floor(MICROSECONDS / Fraction(str(bpm)) + Fraction(1, 2))
+    token = _decimal_token(bpm)
+    # Keep the sum exact, including all nine digits of twice the microseconds per minute.
+    # Divide only once, discarding the remainder after adding half the denominator.
+    with localcontext() as context:
+        context.prec = len(token) + 9
+        tempo = Decimal(token)
+        return int((2 * MICROSECONDS + tempo) // (2 * tempo))
 
 
 class Clock:
@@ -238,7 +259,11 @@ class Clock:
 
 def sample_count(duration_s, sample_rate):
     """Return the whole number of samples nearest to a length; a half rounds up."""
-    return math.floor(Fraction(str(duration_s)) * sample_rate + Fraction(1, 2))
+    token = _decimal_token(duration_s)
+    with localcontext() as context:
+        context.prec = len(token) + len(str(sample_rate))
+        samples = Decimal(token) * sample_rate
+        return int(samples.to_integral_value(rounding=ROUND_HALF_UP))
 
 
 def bar_starts(sequence):
@@ -420,15 +445,22 @@ def check_arrangement(arrangement, sequence, patches):
     for index, (part, patch) in enumerate(zip(arrangement['parts'], patches, strict=True)):
         place = f'/parts/{index}'
         _check(part['track'] in tracks, 'TRACK', 'The sequence has no track with this id.', place + '/track')
-        notes = [note for note in tracks[part['track']] if part['channel'] in (None, note['channel'])]
+        notes = tracks[part['track']]
+        channel = part['channel']
+        if channel is not None:
+            selected = [note for note in notes if note['channel'] == channel]
+            if not selected:
+                _check(False, 'CHANNEL', 'Choose a channel with notes on this track or null for the whole track.',
+                       place + '/channel', expected=sorted({note['channel'] for note in notes}), observed=channel)
+            notes = selected
         played += len(notes)
         if patch['engine'] == DRUMS:
             drums = {item['pitch']: item for item in patch[DRUMS]['drums']}
+            decays = {pitch: sample_count(item['decay_s'], rate) for pitch, item in drums.items()}
             for note in notes:
                 _check(note['pitch'] in drums, 'DRUM', 'A note of this part has a pitch without a drum in the kit.',
                        place + '/patch', observed=dict(tick=note['tick'], pitch=note['pitch']))
-                last = max(last, clock.sample(note['tick'], rate)
-                           + sample_count(drums[note['pitch']]['decay_s'], rate))
+                last = max(last, clock.sample(note['tick'], rate) + decays[note['pitch']])
             highest = max((item['tone']['start_hz'] for item in drums.values() if item['tone'] is not None), default=0)
         else:
             release = sample_count(patch['envelope']['release_s'], rate)

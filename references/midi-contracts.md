@@ -95,7 +95,7 @@ points and use null if nothing remains. Report changes to the name.
 - **Tempo:** `bpm` counts quarter notes per minute, whatever the time signature. An
   `audio-beat-grid` counts its own beats instead, so its tempo is `bpm * denominator / 4`.
 - **Whole microseconds:** a MIDI file stores a tempo as whole microseconds per quarter note. So the
-  time follows from `floor(60000000 / bpm + 0.5)`, and never from `bpm` itself. 90 bpm lasts 666667
+  time follows from `floor(60000000 / bpm + 0.5)` using the exact JSON decimal. 90 bpm lasts 666667
   microseconds. A reader writes `60000000 / microseconds`, and gets the same number back.
 - **Changes:** a tempo holds from its tick until the next entry. There are no gradual changes: a
   slowdown is a row of entries.
@@ -293,7 +293,9 @@ of the synthesizer.
 | `seed` | 0 to 4294967295. The same records always give the same sound |
 
 - **Parts:** a part plays the notes of one track, or with `channel` only those on that channel, as a
-  type 0 file with all channels in one track needs. No note can belong to two parts. Notes without a
+  type 0 file with all channels in one track needs. A numbered channel must have at least one note
+  on that track. Otherwise validation lists the channels with notes. Use `null` for the whole track,
+  even when it is empty. No note can belong to two parts. Notes without a
   part are silent, so an arrangement with one part gives a stem. The report counts them in
   `notes_left_out`. Each part has its own voices, also when two parts share a patch.
 - **Start:** sample 0 is tick 0. A note starts at the sample of its tick, with the attack at zero.
@@ -302,7 +304,8 @@ of the synthesizer.
 - **`ring_out`** counts every selected note in full, even after voice stealing. Take the latest
   of the sequence end, each pitched note's end sample plus its full release, and each drum's
   start sample plus its full decay. Round each tail separately to the nearest sample, halves up.
-  Use decimal durations so that 0.175 s at 44100 Hz gives 7717.5 samples and rounds to 7718.
+  Use the exact JSON duration. At 44100 Hz, 0.175 s gives 7717.5 samples and rounds to 7718,
+  while 0.17499999999999999 s rounds to 7717.
   Simultaneous notes all count. Keep any resulting silence. For example, a note held to 4 s
   with a 2 s release requires 288000 samples at 48000 Hz even if another note steals its voice
   at 0.5 s.

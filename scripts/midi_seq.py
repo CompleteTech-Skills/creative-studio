@@ -11,7 +11,7 @@ import sys
 
 from midi_contracts import (A4, ARRANGEMENT, BEAT_GRID, CONVENTIONS, DENOMINATORS, DRUM_SOUNDS, ENDINGS, ENGINES,
                             KINDS, LIMITS, MIDDLE_C, OUTPUT_MODES, SAMPLE_FORMATS, SAMPLE_RATES, SCALES, SEQUENCE,
-                            STAGE, STOLEN_VOICE_FADE_S, TONICS, VERSION, WAVEFORMS, Clock, check_arrangement,
+                            STAGE, STOLEN_VOICE_FADE_S, TONICS, VERSION, WAVEFORMS, Clock, MidiFloat, check_arrangement,
                             file_references, validate_contract)
 from rig_errors import RigError, decode_json, open_payload, require
 
@@ -52,7 +52,7 @@ def _open(root, name, where):
 
 def _decode(payload, where):
     try:
-        return decode_json(payload)
+        return decode_json(payload, parse_float=MidiFloat)
     except RigError as exc:
         # The shared message for a repeated key contains that key.
         message = ('An object repeats a field name.' if exc.report['code'] == 'RIG_JSON_DUPLICATE'
