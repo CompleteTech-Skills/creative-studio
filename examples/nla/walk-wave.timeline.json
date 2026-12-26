@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "kind": "nla-timeline",
+  "id": "walk-wave",
+  "version": "1.0.0",
+  "fps": {
+    "numerator": 24,
+    "denominator": 1
+  },
+  "tracks": [
+    {
+      "id": "locomotion",
+      "strips": [
+        {
+          "clip_id": "walk",
+          "start_frame": 0,
+          "end_frame": 72,
+          "scale": 1,
+          "repeat": 3,
+          "blend_in_frames": 0,
+          "blend_out_frames": 12,
+          "blend_mode": "REPLACE",
+          "influence": 1,
+          "muted": false
+        },
+        {
+          "clip_id": "idle",
+          "start_frame": 60,
+          "end_frame": 120,
+          "scale": 1,
+          "repeat": 1,
+          "blend_in_frames": 12,
+          "blend_out_frames": 0,
+          "blend_mode": "REPLACE",
+          "influence": 1,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "id": "gesture",
+      "strips": [
+        {
+          "clip_id": "wave",
+          "start_frame": 24,
+          "end_frame": 60,
+          "scale": 1,
+          "repeat": 1,
+          "blend_in_frames": 6,
+          "blend_out_frames": 6,
+          "blend_mode": "ADD",
+          "influence": 0.8,
+          "muted": false
+        }
+      ]
+    }
+  ]
+}
