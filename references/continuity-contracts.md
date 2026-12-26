@@ -80,7 +80,11 @@ hostile concurrent ancestor renames; this API is not an OS sandbox.
 `IdentityRegistry(database_path, asset_root=...)` is a data-only SQLite continuity
 sidecar, with explicit format/application identity, foreign keys, bounded growth,
 full synchronous rollback-journal transactions and five-second lock timeout.
-Its parent must already exist. The constructor owns the native SQLite connection
+Its parent and the asset root must already exist as accessible directories; the
+constructor creates neither. A missing, inaccessible, looping or non-directory
+location, or a database file that cannot be accessed, created or opened, raises
+`ValueError` starting with `CONTINUITY_PATH`, without the host path or the native
+exception. The constructor owns the native SQLite connection
 until every initialization step succeeds. Application/format rejection, PRAGMA
 failure and schema-transaction failure close that connection explicitly; rollback
 or a SQLite context manager alone does not close it. A successful constructor
