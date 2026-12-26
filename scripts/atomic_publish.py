@@ -262,6 +262,23 @@ def _registered_directory(path):
             yield descriptor
 
 
+def macos_system_path(path):
+    """Canonicalize a known macOS top-level alias in an absolute path."""
+    if sys.platform != 'darwin' or path.anchor != '/' or len(path.parts) < 2:
+        return path
+    first, *tail = path.parts[1:]
+    if first not in ('etc', 'tmp', 'var'):
+        return path
+    target = Path('/private') / first
+    try:
+        link = os.readlink('/' + first)
+    except OSError:
+        return path
+    if link in (str(target), str(target.relative_to('/'))):
+        return target.joinpath(*tail)
+    return path
+
+
 @contextmanager
 def _pinned_directory_common(path):
     """Open every existing path component without following symbolic links.
@@ -277,6 +294,7 @@ def _pinned_directory_common(path):
     path = Path(path).absolute()
     if any(part == '..' for part in path.parts):
         raise ValueError('pinned directory path must not contain parent traversal')
+    path = macos_system_path(path)
     descriptor = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     error = None
     try:

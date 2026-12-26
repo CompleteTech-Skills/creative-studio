@@ -12,6 +12,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import sys
 import tempfile
 from typing import Any, Iterator
 
@@ -332,8 +333,10 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
     path identity are rechecked after the caller finishes. POSIX retains each
     directory descriptor; Windows checks the opened handle's canonical path.
     """
-    capability,anchored,root_parts = _directory_anchor(root)
-    root = anchored if capability is not None else Path(root).absolute()
+    capability,root,root_parts = _directory_anchor(root)
+    if capability is None and sys.platform == 'darwin':
+        from atomic_publish import macos_system_path
+        root = macos_system_path(root)
     target = safe_path(root, name, exists=True, profile=profile)
     def check_root(info):
         require(root_identity is None or (info.st_dev,info.st_ino) == root_identity,
@@ -352,7 +355,8 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
                 descriptors.append(os.dup(capability.fd))
                 directory_parts = root_parts
             else:
-                # Ordinary untrusted path behavior is deliberately unchanged.
+                # The known macOS alias was canonicalized above. Walk every
+                # component of the selected path without following symlinks.
                 descriptors.append(os.open(root.anchor, directory_flags))
                 directory_parts = root.parts[1:]
             for part in directory_parts:

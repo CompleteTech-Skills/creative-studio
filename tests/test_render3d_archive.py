@@ -171,13 +171,17 @@ class ArchiveProvenance(DeliveryFixture):
 
     @unittest.skipIf(os.name == 'nt', 'Windows reserves these names on the filesystem')
     def test_windows_device_paths_are_rejected_at_both_source_trees(self):
-        for root, relative in ((self.delivery_root, 'logs/COM¹.txt'), (self.snapshot, 'lpt³/evidence')):
+        cases = ((self.delivery_root, 'logs/COM¹.txt', 'Windows device path'),
+                 (self.snapshot, 'lpt³/evidence', 'Windows device path'),
+                 (self.delivery_root, 'logs/NUL .txt', 'nonportable'),
+                 (self.snapshot, 'AuX  .data/evidence', 'nonportable'))
+        for number, (root, relative, message) in enumerate(cases):
             entry = root / relative
             entry.parent.mkdir()
             entry.write_bytes(b'fixture')
-            self.archive = self.root / (root.name + '.zip')
+            self.archive = self.root / f'device-{number}.zip'
             with self.subTest(path=relative):
-                with self.assertRaisesRegex(Render3DError, 'Windows device path'):
+                with self.assertRaisesRegex(Render3DError, message):
                     self.archive_delivery()
                 self.assertFalse(self.archive.exists())
             entry.unlink()
@@ -451,6 +455,41 @@ class ArchiveMemberAdmission(unittest.TestCase):
             self.make_archive(extra=[(self.member, self.payload)])
         self.assert_rejected('duplicate entries')
 
+    def test_unindexed_local_record_is_rejected_anywhere_before_the_directory(self):
+        self.make_archive()
+        with zipfile.ZipFile(self.archive) as archive:
+            indexed = [(name, archive.read(name)) for name in archive.namelist()]
+        hidden = 'payload/unindexed'
+        for position in range(len(indexed) + 1):
+            with self.subTest(position=position):
+                members = indexed.copy()
+                members.insert(position, (hidden, b'unindexed fixture bytes'))
+                with zipfile.ZipFile(self.archive, 'w') as archive:
+                    for name, data in members:
+                        archive.writestr(name, data)
+                    directory = archive.start_dir
+
+                # Keep the entire local record and omit only its central entry.
+                data = self.archive.read_bytes()
+                entry = directory + sum(zipfile.sizeCentralDir + len(name) for name, _ in indexed[:position])
+                entry_end = entry + zipfile.sizeCentralDir + len(hidden)
+                end = len(data) - zipfile.sizeEndCentDir
+                end_record = bytearray(data[end:])
+                struct.pack_into('<HHI', end_record, 8, len(indexed), len(indexed),
+                                 end - directory - (entry_end - entry))
+                self.archive.write_bytes(data[:entry] + data[entry_end:end] + end_record)
+                self.destination = self.root / f'restored-{position}'
+                self.assert_rejected('local records must exactly cover the payload area')
+
+    def test_overlapping_indexed_local_records_are_rejected(self):
+        other = 'payload/other'
+        self.files.append(dict(self.files[0], path='other'))
+        self.make_archive(extra=[(other, self.payload)])
+        with zipfile.ZipFile(self.archive) as archive:
+            offset = archive.getinfo(self.member).header_offset
+        self.patch_headers(other, central_field=(42, struct.pack('<I', offset)))
+        self.assert_rejected('local records must exactly cover the payload area')
+
     def test_listed_case_alias_is_rejected(self):
         self.files.append(dict(self.files[0], path='FRAME'))
         self.make_archive(extra=[('payload/FRAME', self.payload)])
@@ -478,13 +517,16 @@ class ArchiveMemberAdmission(unittest.TestCase):
                 self.assert_rejected('Archive paths alias or conflict')
 
     def test_windows_device_members_are_rejected(self):
-        for number, name in enumerate(('logs/COM¹.txt', 'lPt²/log.txt', 'logs/LPT³')):
+        cases = (('logs/COM¹.txt', 'Windows device path'), ('lPt²/log.txt', 'Windows device path'),
+                 ('logs/LPT³', 'Windows device path'), ('logs/NUL .txt', 'nonportable'),
+                 ('AuX  .data/evidence', 'nonportable'))
+        for number, (name, message) in enumerate(cases):
             with self.subTest(name=name):
                 self.destination = self.root / f'restored-{number}'
                 self.files[0]['path'] = name
                 self.member = 'payload/' + name
                 self.make_archive()
-                self.assert_rejected('Windows device path')
+                self.assert_rejected(message)
 
 
 @unittest.skipUnless(fixtures.DEPENDENCIES,'optional render decoders unavailable')

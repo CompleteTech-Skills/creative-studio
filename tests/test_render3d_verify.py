@@ -343,6 +343,30 @@ class ImageVerification(unittest.TestCase):
                 self.assertEqual(report['sha256'],hashlib.sha256(path.read_bytes()).hexdigest())
 
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS system temporary paths')
+    def test_macos_temporary_paths_verify_without_following_nested_symlinks(self):
+        for directory in (None, '/tmp'):
+            with self.subTest(directory=directory), tempfile.TemporaryDirectory(dir=directory) as temporary:
+                workspace = Path(temporary)
+                fixture = workspace / 'fixture'
+                fixture.mkdir()
+                request, result, root, snapshot, backend = self.scene_result(fixture)
+                settings = request['settings']
+                relative = result['images'][0]['file']['path']
+                options = dict(output=settings['output'], resolution=settings['resolution'])
+                image = verify_image(root / relative, **options)
+                self.assertEqual(image['sha256'], result['images'][0]['file']['sha256'])
+                report = verify_result(request, result, root, snapshot_root=snapshot, expected_backend=backend)
+                self.assertEqual(report['decoded_images'], 2)
+
+                redirect = workspace / 'redirect'
+                redirect.symlink_to(fixture, target_is_directory=True)
+                redirected_root = redirect / root.name
+                with self.assertRaisesRegex(Render3DError, 'captured safely'):
+                    verify_image(redirected_root / relative, **options)
+                with self.assertRaisesRegex(Render3DError, 'inventory could not be verified safely'):
+                    verify_result(request, result, redirected_root, snapshot_root=snapshot, expected_backend=backend)
+
     def test_empty_idat_after_eof_accepts_but_trailing_compressed_data_rejects(self):
         def chunk(kind,payload):
             return struct.pack('>I',len(payload))+kind+payload+struct.pack('>I',zlib.crc32(kind+payload)&0xffffffff)

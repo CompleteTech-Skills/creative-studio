@@ -13,12 +13,14 @@ returns the size and SHA-256 of the ZIP it published.
 `restore_render(archive_path, new_destination)` captures the ZIP into bounded
 temporary storage before checking its directory and reading its entries. It
 checks the archive's own inventory and hashes, rejects unlisted or missing
-entries, and verifies the restored source and decoded images before exclusive
-publication. Existing and racing destinations survive. Each member must be a
-regular stored file with a portable name, consistent sizes and only the optional
-UTF-8 flag. Windows device names are reserved on every platform. Limits are
-500,000 payload files and directory entries combined, 1 GiB per payload file,
-8 GiB aggregate payload and 128 MiB inventory.
+entries, and requires the indexed local records to cover the entire area before
+the central directory without gaps or overlaps. It verifies the restored source
+and decoded images before exclusive publication. Existing and racing
+destinations survive. Each member must be a regular stored file with a portable
+name, consistent sizes and only the optional UTF-8 flag. Windows device names
+are reserved on every platform. Limits are 500,000 payload files and directory
+entries combined, 1 GiB per payload file, 8 GiB aggregate payload and 128 MiB
+inventory.
 
 Both operations publish from private stages to held destination directories.
 On POSIX, the verifier uses protected local temporary storage and restoration

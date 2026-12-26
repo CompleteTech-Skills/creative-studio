@@ -27,6 +27,16 @@ class PortablePathTests(unittest.TestCase):
                 with self.assertRaises(ValueError): decomposition_package._relative(name)
                 with self.assertRaises(rig_errors.RigError): rig_errors.portable_name(name)
 
+    def test_windows_device_stems_allow_no_padding_before_an_extension(self):
+        for name in ('NUL .txt', 'CoM1  .tar.gz', 'lpt9 .files/frame', 'CONOUT$ .log'):
+            with self.subTest(name=name):
+                self.assertTrue(portable_paths.is_windows_device_name(name.split('/')[0]))
+                for profile in ('default', 'scene3d'):
+                    with self.assertRaises(ValueError):
+                        portable_paths.existing_relative(name, profile=profile)
+        self.assertTrue(portable_paths.is_windows_device_name('COM¹ .txt'))
+        self.assertEqual(portable_paths.existing_relative('annul .txt'), 'annul .txt')
+
     def test_stdlib_worker_opens_payload_without_imaging_dependencies(self):
         scripts=str(pathlib.Path(__file__).resolve().parents[1] / 'scripts')
         code='''import pathlib,sys,tempfile

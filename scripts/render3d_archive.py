@@ -432,11 +432,13 @@ def _validate_member(stream, info, directory_offset):
         LOCAL_HEADER.unpack(stream.read(LOCAL_HEADER.size)))
     require(signature == b'PK\x03\x04' and (flags, method, crc) == (info.flag_bits, info.compress_type, info.CRC),
             'invalid-input', 'Archive local encoding differs from its directory entry.')
-    require(stream.tell() + name_bytes + extra_bytes + info.compress_size <= directory_offset,
+    member_end = stream.tell() + name_bytes + extra_bytes + info.compress_size
+    require(member_end <= directory_offset,
             'invalid-input', 'Archive member extends beyond the payload area.')
     stream.seek(name_bytes, 1)  # ZipFile.open checks the local spelling against orig_filename.
     require(_local_sizes(stream.read(extra_bytes), (expanded, stored)) == (info.file_size, info.compress_size),
             'invalid-input', 'Archive local sizes differ from its directory entry.')
+    return member_end
 
 
 def _read_inventory(archive, names):
@@ -483,8 +485,12 @@ def _extract_archive(stream, stage):
         names = {info.filename for info in infos}
         require(len(names) == len(infos), 'invalid-input', 'Archive has duplicate entries.')
         require('inventory.json' in names, 'invalid-input', 'Archive inventory missing.')
-        for info in infos:
-            _validate_member(stream, info, directory_offset)
+        member_end = 0
+        layout_error = 'Archive local records must exactly cover the payload area.'
+        for info in sorted(infos, key=lambda member: member.header_offset):
+            require(info.header_offset == member_end, 'invalid-input', layout_error)
+            member_end = _validate_member(stream, info, directory_offset)
+        require(member_end == directory_offset, 'invalid-input', layout_error)
         records = _read_inventory(archive, names)
         for name, item in records.items():
             info = archive.getinfo(name)
