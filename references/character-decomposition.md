@@ -52,6 +52,8 @@ Single-frame PNG, JPEG and WebP inputs are accepted. Animated files, SVG, GIF, v
 
 `--background auto` uses existing alpha as foreground evidence when at least **1% of source pixels are fully transparent**. A few damaged or fractional-alpha pixels do not establish a background boundary. Otherwise, a near-uniform edge can support a proposal for edge-connected background removal. The operation preserves source RGB rather than repainting or decontaminating edges. A complex background is retained with an explicit unresolved warning until supplied evidence distinguishes foreground membership. Use `--foreground-mask ./mask.png` to provide a full-canvas binary mask, `--background alpha` to use alpha explicitly, or `--background keep` to retain the complete image deliberately. An opaque retained image still needs foreground review.
 
+If automatic edge-connected removal would leave no visible foreground, the source support is retained with an unresolved warning and requires manual review. Explicit solid/chroma selections that produce an empty mask still fail, as do empty supplied masks.
+
 Use `--pixel-art` for pixel artwork. Extraction never resizes the source or individual parts. Pixel previews and newly prepared forward profiles use nearest-neighbor handling, so hard pixel boundaries and palette entries are not smoothed. Fractional source alpha in other artwork is retained exactly; a segmentation mask is membership, not a second opacity layer.
 
 Disconnected large regions cause a **multiple-character suspicion**, not a semantic assertion. They may be two figures, a detached hand, lettering or floating details. Select a character using half-open source bounds:

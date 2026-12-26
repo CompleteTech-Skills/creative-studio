@@ -735,6 +735,8 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
     require(len(finite_ops)<=65536,"TEXTURE_LIMIT","Operation metadata exceeds its budget.")
     texture=decode_texture(source,role=role,encoding=encoding,limits=limits)
     destination=Path(destination).absolute();parent=destination.parent
+    # Exclusive rename takes a C string: a null byte would publish a shortened name.
+    require("\0" not in destination.name,"TEXTURE_PATH","Destination name must not contain a null byte.")
     # Reject every parent symlink before creating files. Publication callers own
     # this parent; the returned receipt makes later byte verification explicit.
     for part in (parent,*parent.parents):
