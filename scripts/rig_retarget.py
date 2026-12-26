@@ -55,7 +55,7 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
     # Parents come first and are final once visited, so one pass places every joint.
     target_world, target_rotation = {}, {}
     order = hierarchy_order(target.skeleton)
-    last_mapped = next(name for name in reversed(order) if name in reverse)
+    last_mapped = next((name for name in reversed(order) if name in reverse), None)
     for name in order:
         bone = dst_bones[name]
         if name not in reverse:

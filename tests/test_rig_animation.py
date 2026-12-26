@@ -74,6 +74,24 @@ class RigAnimationTests(unittest.TestCase):
         profile['source_rig']='wrong'
         with self.assertRaises(RigError):retarget_animation(self.rig,target,'bend',profile=profile)
 
+    def test_retarget_empty_joint_mapping_preserves_morphs(self):
+        source=self.rig;target=fixture(self.temp.name,name='morph-only-target')
+        profile=build_retarget_profile(source,target)
+        profile['mapping']={};profile['orientation_offsets']={}
+        pose=neutral_pose(source.skeleton)
+        pose['morphs']={'strip':{'blink':.7}}
+        clip=deepcopy(source.clips['neutral'])
+        clip['tracks']=[dict(schema_version=1,target='strip',path='weights',interpolation='LINEAR',
+                             times=[0.,1.],values=[[.2],[.8]])]
+        with self.subTest(operation='pose'):
+            result=retarget_pose(source,target,pose,profile)
+            self.assertEqual(result['morphs'],pose['morphs'])
+        with self.subTest(operation='animation'):
+            baked=retarget_animation(source,target,clip,profile=profile,partial=True)['clip']
+            tracks=[t for t in baked['tracks'] if t['target']=='strip' and t['path']=='weights']
+            self.assertEqual(len(tracks),1)
+            self.assertAlmostEqual(evaluate_animation(target,baked,.5)['pose']['morphs']['strip']['blink'],.5)
+
     def test_retarget_bakes_tiny_terminal_scale_but_checks_needed_parent(self):
         source=self.rig;target=fixture(self.temp.name,name='tiny-target')
         target.manifest['controllers']['constraints']=[]
