@@ -13,7 +13,7 @@ from typing import Any
 import zipfile
 import numpy as np
 
-from mesh_precision import preserves_face_winding
+from rig_mesh_precision import preserves_face_winding
 from rig_contracts import COORDINATES, DEFAULT_LIMITS, valid_import_scale, validate_contract
 from rig_errors import (atomic_bytes, decode_json, finite_json, object_hash, require,
                         safe_path, sha256, normalize_root)

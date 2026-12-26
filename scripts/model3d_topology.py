@@ -14,7 +14,7 @@ from fractions import Fraction
 from itertools import groupby
 import numpy as np
 
-from mesh_precision import exact_coordinates, exact_cross, face_vectors, preserves_face_winding
+from rig_mesh_precision import exact_coordinates, exact_cross, face_vectors, preserves_face_winding
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
 from rig_models import Geometry, Mesh, validate_geometry
