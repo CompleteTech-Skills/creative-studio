@@ -106,8 +106,8 @@ snapshot's file type. WebM reads at most the first 64 KiB and requires the EBML
 document type `webm`. MP4 walks all top-level box extents on one open snapshot
 descriptor. The metadata budget is 4096 boxes and 64 KiB of headers and
 file-type data. After MP4 identification, a separate allowance covers one
-`moof`/`mdat` pair and one DASH `sidx` index per supported frame, including
-64-bit box extents. Each of the three box types has its own limit.
+`moof`/`mdat` pair, one DASH `sidx` index, and one `prft` producer reference time
+per supported frame, including 64-bit box extents. Each box type has its own limit.
 After MP4 identification, a rejected file may require one eight-byte lookahead
 to classify the next box. The walk seeks past padding and media payloads. Extents must fit the captured file;
 extended sizes and a final size-zero box extending to EOF retain their defined
@@ -131,6 +131,8 @@ positive regression constructs a one-frame H.264 fragmented MP4 with a
 65536-byte leading `free` box, checks unchanged stream and timeline facts,
 and exercises actual strict decode plus Python and CLI verification. A separate
 native control verifies a final `mdat` whose size is zero (extends to EOF).
+The native suite also verifies an FFmpeg export with 4096 per-frame `prft` boxes
+through the CLI and revalidates the resulting receipt.
 
 It requires exactly one video and zero audio/subtitle/data/attachment streams;
 checks the explicit codec, container, pixel format, resolution, square samples,

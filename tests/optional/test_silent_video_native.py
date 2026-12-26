@@ -171,7 +171,7 @@ class SilentMedia(core.SilentContracts):
         self.assert_receipt(receipt, output)
         self.assertEqual(receipt['decode']['exit_status'], 0)
 
-    def assert_native_fragmented_mp4_verifies(self, count, movflags):
+    def make_native_fragmented_mp4(self, count, movflags, *muxer_options):
         frame = self.root / 'fragment-template.png'
         Image.new('RGB', (32, 32), 'black').save(frame)
         pixels = frame.read_bytes()
@@ -187,21 +187,14 @@ class SilentMedia(core.SilentContracts):
         self.ffmpeg('-framerate', '24', '-i', self.root / 'fragment-%06d.png',
                     '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
                     '-vf', 'setsar=1', '-bf', '0',
-                    '-movflags', movflags, output)
+                    '-movflags', movflags, *muxer_options, output)
         probe = self.independent_probe(output)
         self.assertEqual(len(probe['streams']), 1)
         self.assertEqual(int(probe['streams'][0]['nb_read_frames']), count)
         self.independent_decode(output)
-        self.assert_receipt(video.verify_export(output, request, root=self.root), output)
-        return output
+        return output, request
 
-    def test_native_per_frame_fragmented_mp4_exceeding_base_box_budget(self):
-        self.assert_native_fragmented_mp4_verifies(2048, 'empty_moov+default_base_moof+frag_every_frame')
-
-    def test_native_dash_mp4_with_per_frame_indexes_exceeding_base_box_budget(self):
-        # FFmpeg writes one sidx box ahead of every fragment for DASH.
-        count = video.MAX_CONTAINER_BOXES
-        output = self.assert_native_fragmented_mp4_verifies(count, '+dash+frag_every_frame')
+    def mp4_top_level_kinds(self, output):
         kinds = []
         with output.open('rb') as stream:
             while header := stream.read(8):
@@ -209,7 +202,39 @@ class SilentMedia(core.SilentContracts):
                 self.assertGreaterEqual(size, 8)
                 kinds.append(kind)
                 stream.seek(size - 8, os.SEEK_CUR)
+        return kinds
+
+    def test_native_per_frame_fragmented_mp4_exceeding_base_box_budget(self):
+        output, request = self.make_native_fragmented_mp4(2048, 'empty_moov+default_base_moof+frag_every_frame')
+        self.assert_receipt(video.verify_export(output, request, root=self.root), output)
+
+    def test_native_dash_mp4_with_per_frame_indexes_exceeding_base_box_budget(self):
+        # FFmpeg writes one sidx box ahead of every fragment for DASH.
+        count = video.MAX_CONTAINER_BOXES
+        output, request = self.make_native_fragmented_mp4(count, '+dash+frag_every_frame')
+        kinds = self.mp4_top_level_kinds(output)
         self.assertEqual([kinds.count(kind) for kind in (b'sidx', b'moof', b'mdat')], [count] * 3)
+        self.assert_receipt(video.verify_export(output, request, root=self.root), output)
+
+    def test_native_mp4_with_per_frame_producer_reference_times_exceeding_base_box_budget(self):
+        count = video.MAX_CONTAINER_BOXES
+        output, request = self.make_native_fragmented_mp4(
+            count, '+empty_moov+default_base_moof+frag_every_frame', '-write_prft', 'wallclock')
+        kinds = self.mp4_top_level_kinds(output)
+        self.assertEqual([kinds.count(kind) for kind in (b'prft', b'moof', b'mdat')], [count] * 3)
+
+        request_path = self.root / 'fragmented-request.json'
+        request_path.write_text(json.dumps(request), encoding='utf-8')
+        result = subprocess.run(
+            [sys.executable, str(Path(video.__file__).resolve()), 'verify-export',
+             str(output), '--request', str(request_path), '--root', str(self.root), '--require-silent'],
+            capture_output=True, text=True, timeout=30)
+        receipt = json.loads(result.stdout) if result.stdout else {}
+        self.assertEqual(result.returncode, 0, receipt.get('error', result.stderr))
+        self.assert_receipt(receipt, output)
+        self.assertEqual(receipt['frame_count'], count)
+        accepted = video.validate_receipt(receipt, output, request, root=self.root)
+        self.assert_receipt(accepted, output)
 
     def test_distinct_containers_with_shared_probe_family_are_rejected(self):
         cases = (('vp9-webm', '.webm', 'matroska', '.mkv'),

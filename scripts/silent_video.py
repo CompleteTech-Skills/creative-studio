@@ -664,7 +664,7 @@ def _mp4_file_matches(stream, file_size):
     offset = 0
     read_bytes = 0
     boxes = 0
-    fragment_boxes = {b'sidx': 0, b'moof': 0, b'mdat': 0}
+    fragment_boxes = {b'sidx': 0, b'prft': 0, b'moof': 0, b'mdat': 0}
     found_type = False
 
     def read_at(position, length, *, metadata=True):
@@ -687,11 +687,10 @@ def _mp4_file_matches(stream, file_size):
             return False
         size = int.from_bytes(header[:4], 'big')
         kind = header[4:8]
-        # A fragmented export can carry one moof/mdat pair per frame, and DASH
-        # adds a sidx index before each pair. Only those box headers use the
-        # additional per-type allowance. Their bodies are skipped.
-        fragment = found_type and (kind in (b'sidx', b'moof') or
-                                   (kind == b'mdat' and fragment_boxes[b'moof'] > 0))
+        # Each frame can have a moof/mdat pair, a DASH sidx index, and a prft
+        # producer timestamp. Only their headers use the per-type allowance.
+        fragment = (found_type and kind in fragment_boxes and
+                    (kind != b'mdat' or fragment_boxes[b'moof'] > 0))
         if fragment:
             fragment_boxes[kind] += 1
             if fragment_boxes[kind] > MAX_FRAMES:

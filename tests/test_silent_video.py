@@ -189,6 +189,16 @@ class SilentContracts(unittest.TestCase):
         # An index cannot stand in for the required leading file type.
         self.assertFalse(video._mp4_header_matches(mp4_box(b'sidx') + SIMULATED_MP4_FTYP))
 
+    def test_mp4_producer_reference_times_have_an_independent_fragment_allowance(self):
+        fragment = (mp4_box(b'sidx') + mp4_box(b'prft', extended=True)
+                    + mp4_box(b'moof') + mp4_box(b'mdat'))
+        padding = mp4_box(b'free') * (video.MAX_CONTAINER_BOXES - 1)
+        full = SIMULATED_MP4_FTYP + padding + fragment * video.MAX_FRAMES
+        self.assertTrue(video._mp4_header_matches(full))
+        self.assertFalse(video._mp4_header_matches(full + mp4_box(b'prft')))
+        self.assertFalse(video._mp4_header_matches(full + mp4_box(b'free')))
+        self.assertFalse(video._mp4_header_matches(mp4_box(b'prft') + SIMULATED_MP4_FTYP))
+
     def _simulated_verification_records(self):
         # Portable contract fixtures: these records do not establish real media
         # probing or decoding. The optional suite executes those processes.
