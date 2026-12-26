@@ -1,6 +1,6 @@
 # Comic speech bubbles
 
-[`vfx2d_bubbles.py`](../scripts/vfx2d_bubbles.py) draws a speech, thought or shout bubble to lay over a picture: text wrapped to fit, and a tail that ends at the speaker. It writes an SVG and a transparent PNG of the same bubble. Use it for silent comics, storyboards, captions of a sound ("KA-BLAM!") and 2D scenes.
+[`vfx2d_bubbles.py`](../scripts/vfx2d_bubbles.py) draws a speech, thought or shout bubble to lay over a picture, with text wrapped to fit and a tail pointing to the speaker. It writes an SVG and a transparent PNG of the same bubble. Use it for silent comics, storyboards, captions of a sound ("KA-BLAM!") and 2D scenes.
 
 Only Pillow is required; NumPy is not used.
 
@@ -20,7 +20,7 @@ Both pictures are as large as the frame and clear around the bubble, so they lie
 | `--text` | required | Up to 500 characters. A line break starts a new line; other spacing is evened out. |
 | `--frame` | required | Size of the scene, 32 to 4096 pixels per side and 2,000,000 pixels in all. |
 | `--rect` | required | Left, top, right and bottom of the bubble, outline included and tail excluded. |
-| `--speaker` | required | Where the tail ends. Write a negative number as `--speaker=-40,90`. |
+| `--speaker` | required | Point the tail aims at. Write a negative number as `--speaker=-40,90`. |
 | `--style` | `speech` | `speech`: rounded box. `thought`: cloud with three dots as a tail. `shout`: spiky burst, also for sound effects. |
 | `--font-size` | largest that fits | Exact letter size, 6 to 512 pixels. Use one size for all bubbles of a scene. |
 | `--outline` | 3 | Line thickness, 1 to 32 pixels. |
@@ -30,10 +30,11 @@ From Python, `render_bubble(text, speaker_xy=..., bubble_rect=..., frame=..., st
 
 ## Place the tail
 
-The tail stops exactly at the speaker point, so give a point just beside the mouth or head, not its center: the tail would cover the face.
+Give a speaker point just beside the mouth or head to keep the tail clear of the face. The tail reaches the speaker when its outline has room in the frame.
 
-- **Speaker outside the frame:** the tail points that way and stops at the edge of the frame. `tail_tip` in the record says where.
-- **No room:** a speaker inside the bubble or right beside it is refused, and so is a bubble that touches the frame edge on the speaker's side. The dots of a thought need more room than a pointed tail, about 40 pixels with the default outline.
+- Near an edge or corner, the tail can end slightly inside the frame to make room for the outline. For an in-frame speaker, it stops short by at most the outline thickness, plus the radius of the last dot for a thought tail, within rounding to hundredths of a pixel.
+- For a speaker outside the frame, the tail aims at the first frame edge in that direction. The same clearance applies there. `tail_tip` records the point reached by the tail's outline in both cases.
+- The command reports an error when the speaker is inside the bubble or there is too little room for the tail. Thought tails need more space for their dots, about 40 pixels with the default outline.
 
 ## What the result guarantees
 
@@ -44,9 +45,9 @@ The tail stops exactly at the speaker point, so give a point just beside the mou
 
 ## What it cannot do
 
-- **Other alphabets, accents and emoji.** The letters come from the font inside Pillow, which has only unaccented Latin letters, digits and common punctuation. Any other character is refused by its code, for example `U+00E9`.
+- **Other alphabets, accents and emoji.** The letters come from the font inside Pillow, which supports unaccented Latin letters, digits and common ASCII punctuation. For example, it refuses en and em dashes (`U+2013` and `U+2014`). Python's whitespace and line separators are treated as spacing. Other unsupported characters are reported by their code.
 - **Finding the head.** You choose both the bubble and the speaker point. It does not look at the picture or avoid covering something.
-- **Joined or curved tails, or captions without a tail.** Every bubble has one straight tail.
+- **Joined or curved tails, or captions without a tail.** Every bubble has one tail.
 - **Movement.** It draws one still bubble. For a moving speaker, draw one per frame with the same `--rect` and `--font-size`.
 
 Look at the bubble over the real picture; a finished command says nothing about whether it covers something important.

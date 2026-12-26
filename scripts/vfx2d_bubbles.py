@@ -2,7 +2,7 @@
 """Draw a speech, thought or shout bubble as an SVG and a matching transparent PNG.
 
 The bubble fills a rectangle inside a frame, its text is wrapped to fit, and its tail
-ends at the speaker. Coordinates are frame pixels, X right and Y down.
+points to the speaker. Coordinates are frame pixels, X right and Y down.
 
 Both files are drawn from the same rounded outlines. Letters are outlines too, taken
 from the font that ships inside Pillow, so the SVG needs no font to be installed.
@@ -324,23 +324,35 @@ def _inside(rect, radius, x, y):
 def _tail(style, body, side, speaker, frame, outline):
     """Rings of the tail and the point its outline reaches."""
     half = .13 * side
-    # Radii of the dots of a thought. Far smaller than the outline, a dot would be a mere speck of ink.
-    sizes = [max(.085 * side, 1.2 * outline), max(.06 * side, .9 * outline), max(.04 * side, .6 * outline)]
-    margin = outline + (sizes[0] if style == 'thought' else 0)
     core, middle = _inset(body.text, half), ((body.text.left + body.text.right) / 2, (body.text.top + body.text.bottom) / 2)
     # Leave the body near the speaker, a little toward its middle, so that the tail leans.
     root = [.75 * min(max(value, low), high) + .25 * center for value, low, high, center in
             zip(speaker, core[:2], core[2:], middle)]
     distance = math.dist(root, speaker)
     way = [(value - start) / distance if distance else 0 for value, start in zip(speaker, root)]
-    # Stop at the speaker, or inside the edge of the frame for one who stands outside it.
-    reach = min([distance, *(((size - margin if step > 0 else margin) - start) / step + margin
+    # Aim at the speaker or the first frame edge on the way to an off-frame speaker.
+    reach = min([distance, *(((size if step > 0 else 0) - start) / step
                              for start, step, size in zip(root, way, frame) if step)])
 
     def at(length):
         return root[0] + way[0] * length, root[1] + way[1] * length
+
+    def within_frame(point, clearance):
+        # Move the center inward along the frame axes, even for a tail that grazes an edge.
+        return tuple(min(max(value, clearance), limit - clearance) for value, limit in zip(point, frame))
+
+    target = at(reach)
+
+    def tip_from(center, radius):
+        # The outer stroke has a round cap at a pointed tip or around the final dot.
+        toward = target[0] - center[0], target[1] - center[1]
+        distance_to_target = math.hypot(*toward)
+        if distance_to_target <= radius:
+            return target
+        return tuple(value + radius * step / distance_to_target for value, step in zip(center, toward))
+
     leave, outer = 0., reach
-    if not _inside(*body.edge, *at(reach)):
+    if not _inside(*body.edge, *target):
         for _ in range(40):
             between = (leave + outer) / 2
             leave, outer = (between, outer) if _inside(*body.edge, *at(between)) else (leave, between)
@@ -350,23 +362,49 @@ def _tail(style, body, side, speaker, frame, outline):
                          'and the bubble must not touch the frame edge on that side')
     if style != 'thought':
         across = way[1] * half, -way[0] * half
-        ends = [(root[0] + across[0], root[1] + across[1]), at(reach - outline), (root[0] - across[0], root[1] - across[1])]
-        return [Ring(ends[-1], tuple(ends))], at(reach)
-    # Three shrinking dots with equal gaps, outlines included.
+        point = within_frame(at(reach - outline), outline)
+        ends = [(root[0] + across[0], root[1] + across[1]), point, (root[0] - across[0], root[1] - across[1])]
+        return [Ring(ends[-1], tuple(ends))], tip_from(point, outline)
+    # The three radii include their outlines. Far smaller than this, a dot would be a speck of ink.
+    radii = [outline + max(fraction * side, minimum * outline)
+             for fraction, minimum in ((.085, 1.2), (.06, .9), (.04, .6))]
     gap = max(1, .03 * side)
-    shrink = min(1, room / sum(2 * (size + outline) + gap for size in sizes))
-    if shrink < 1:
-        gap, sizes = gap * shrink, [(size + outline) * shrink - outline for size in sizes]
-        if sizes[-1] < outline / 2:
-            raise ValueError('no room for the dots of a thought tail: move the bubble away from speaker_xy '
-                             'or use a thinner outline')
-    spare = room - sum(2 * (size + outline) for size in sizes)
-    rings, place = [], outer
-    for size in sizes:
-        place += spare / 3 + size + outline
-        rings.append(_circle(*at(place), size))
-        place += size + outline
-    return rings, at(reach)
+    # A quadratic arc bulges slightly between its endpoints. Allow for that and coordinate rounding.
+    min_gap = .03 + .004 * (radii[0] + radii[1] - 2 * outline)
+
+    def place_dots(scale):
+        sizes = [radius * scale for radius in radii]
+        spacing = (room - 2 * sum(sizes)) / 3
+        dots, end = [], reach
+        # Work from the tip back so moving a dot in from the frame cannot cover the dot before it.
+        for radius in reversed(sizes):
+            center = within_frame(at(end - radius), radius)
+            dots.append((center, radius))
+            along = sum((value - start) * step for value, start, step in zip(center, root, way))
+            front = along - radius
+            # Leave equal gaps when possible. Projecting onto the ray gives a safe gap even at an angle.
+            end = min(end - 2 * radius - spacing, front - min_gap)
+        return dots, front
+
+    biggest = min(1, room / (2 * sum(radii) + 3 * gap))
+    smallest = 1.5 * outline / radii[-1]
+    dots, front = place_dots(biggest)
+    if front < outer + min_gap and biggest > smallest:
+        # Near a corner the shifted dots may need the same shrinking used for a short tail.
+        low, high = smallest, biggest
+        for _ in range(20):
+            scale = (low + high) / 2
+            if place_dots(scale)[1] < outer + min_gap:
+                high = scale
+            else:
+                low = scale
+        biggest = low
+        dots, front = place_dots(biggest)
+    if biggest < smallest or front < outer + min_gap:
+        raise ValueError('no room for the dots of a thought tail: move the bubble away from speaker_xy '
+                         'or use a thinner outline')
+    rings = [_circle(*center, radius - outline) for center, radius in reversed(dots)]
+    return rings, tip_from(*dots[0])
 
 
 # --- Drawing -----------------------------------------------------------------------------
@@ -455,7 +493,7 @@ def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_
     """Return (SVG text, RGBA image, record).
 
     frame is the width and height of the picture, bubble_rect the left, top, right and
-    bottom of the bubble in it, and speaker_xy the point where the tail ends.
+    bottom of the bubble in it, and speaker_xy the point the tail aims at.
     """
     if not isinstance(style, str) or style not in STYLES:
         raise ValueError('style must be one of ' + ', '.join(STYLES))
@@ -569,7 +607,7 @@ def main(argv=None):
     parser.add_argument('--rect', required=True, type=_numbers(4, '40,24,340,144'), metavar='LEFT,TOP,RIGHT,BOTTOM',
                         help='place of the bubble in the frame, its outline included')
     parser.add_argument('--speaker', required=True, type=_numbers(2, '420,250'), metavar='X,Y',
-                        help='where the tail ends; write negative numbers as --speaker=-40,90')
+                        help='where the tail aims; write negative numbers as --speaker=-40,90')
     parser.add_argument('--output', required=True, help='new folder for bubble.svg, bubble.png and bubble.json')
     parser.add_argument('--style', choices=STYLES, default='speech', help='default: %(default)s')
     parser.add_argument('--font-size', type=int, metavar='PX', help='exact letter size (default: the largest that fits)')
