@@ -430,11 +430,15 @@ def load_character_model(path: str | Path, *, scale=1., limits=None, blender=Non
     suffix = path.suffix.lower()
     if suffix == '.obj':
         from rig_obj import import_obj
-        return import_obj(path, scale=scale, limits=limits, source_reader=source_reader)
-    if suffix == '.blend':
+        model = import_obj(path, scale=scale, limits=limits, source_reader=source_reader)
+    elif suffix == '.blend':
         require(source_reader is None, 'RIG_SOURCE_READER', 'Controlled source readers support GLB, glTF and OBJ only.')
         from rig_blender import import_blend
-        return import_blend(path, scale=scale, limits=limits, executable=blender)
-    require(suffix in ('.gltf', '.glb'), 'RIG_FORMAT', 'Supported model inputs are GLB, glTF, OBJ and Blender.')
-    return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
-                       _animation_targets=_animation_targets)
+        model = import_blend(path, scale=scale, limits=limits, executable=blender)
+    else:
+        require(suffix in ('.gltf', '.glb'), 'RIG_FORMAT', 'Supported model inputs are GLB, glTF, OBJ and Blender.')
+        model = _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
+                            _animation_targets=_animation_targets)
+    if model.report.get('fixture'):
+        model.geometry.mark_fixture()
+    return model

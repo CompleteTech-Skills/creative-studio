@@ -30,6 +30,8 @@ class Mesh:
     region: str = ''
     source_node: int = -1
     morph_defaults: dict[str, float] = field(default_factory=dict)
+    # Test material. Copies and combined geometry keep it, so exports can write it.
+    fixture: bool = False
 
 
 @dataclass
@@ -58,6 +60,15 @@ class Geometry:
 
     def by_id(self) -> dict[str, Mesh]:
         return {mesh.id: mesh for mesh in self.meshes}
+
+    @property
+    def fixture(self) -> bool:
+        """One marked mesh marks the whole, because a file has one mark."""
+        return any(mesh.fixture for mesh in self.meshes)
+
+    def mark_fixture(self) -> None:
+        for mesh in self.meshes:
+            mesh.fixture = True
 
 
 @dataclass
@@ -234,6 +245,7 @@ def validate_geometry(geometry: Geometry, limits: dict | None = None) -> None:
     bindings = _validate_materials(geometry)
     allocation = 0
     for mesh in geometry.meshes:
+        require(type(mesh.fixture) is bool, 'RIG_FIXTURE', 'The test fixture mark must be true or false.', asset=mesh.id)
         v, f = np.asarray(mesh.positions), np.asarray(mesh.triangles)
         require(v.ndim == 2 and v.shape[1] == 3 and len(v) > 0 and np.isfinite(v).all(),
                 'RIG_VERTICES', 'Mesh positions must be nonempty finite Nx3 arrays.', asset=mesh.id)
@@ -543,6 +555,8 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
                     'Original source changed; dependent rig evidence is stale.', asset=descriptor['path'])
     geometry = load_geometry(root, manifest['geometry'], limits, budget=budget,
                              max_total_morph_targets=max_total_morph_targets)
+    if manifest['source']['fixture']:
+        geometry.mark_fixture()
     weights = {d['mesh']: load_weights(root, d, limits, budget=budget) for d in manifest['skins']}
     clips = {}
     keyframes = 0

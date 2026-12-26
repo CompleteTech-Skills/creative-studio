@@ -27,6 +27,8 @@ def next_version(version):
 def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
     """Write immutable blobs first and atomically promote the one active manifest last."""
     require(rig.root is not None, 'RIG_RUN', 'The rig needs a run directory.')
+    require(rig.manifest['source']['fixture'] or not rig.geometry.fixture, 'RIG_FIXTURE',
+            'Test fixture geometry needs a rig marked as a test fixture; import the combined model as a new rig.')
     root = Path(rig.root);old = read_json(root/'rig.json') if (root/'rig.json').exists() else None
     manifest = deepcopy(rig.manifest)
     if old and bump:
