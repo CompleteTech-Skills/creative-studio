@@ -109,12 +109,55 @@ MP4 with 4,320 `prft` and `moof` boxes. A future MP4 box-counting guard must
 specify and test its own boundary without rejecting that supported case.
 
 All verification commands limit input demuxers to the MOV/MP4 and Matroska/WebM
-families and protocols to local files. They still detect the actual container;
-an edit list disguised as a supported media file is refused before following
-its referenced inputs. Failure transcripts exclude unrelated metadata and
-replace command-owned paths, including a path cut at a UTF-8 capture boundary.
+families and protocols to local files. The verifier also checks the private
+snapshot's file type. For WebM it walks up to 4096 EBML header elements, reads
+at most 64 KiB of element headers and document-type data, and seeks over
+other payloads such as `Void` after checking their extents. The header must
+declare a single document type `webm`. MP4 walks all top-level box extents
+on one open snapshot descriptor. The metadata budget is 4096 boxes and
+64 KiB of headers, file-type data and any inspected sample-table counts.
+After `ftyp`, separate allowances cover one `moof`/`mdat`
+pair, one DASH `styp` segment type, one `sidx` index, and one `prft` producer
+reference time per supported frame, including 64-bit box extents. Each box type
+has its own limit. After `ftyp`, a rejected file may require one eight-byte
+lookahead to classify the next box. The walk seeks past padding and media
+payloads. Extents must fit the captured file. Extended sizes and a final
+size-zero box extending to EOF retain their defined meaning. Partial headers,
+invalid extents, exhausted budgets and repeated
+`ftyp` declarations fail. The single `ftyp` can declare `mp41` or `mp42` as
+its major brand, or list either as a compatible brand with an `isom`, `iso2`
+through `iso9`, or `avc1` major brand. Without `mp41` or `mp42`, a file can
+qualify with an ISO base major brand from that list, or with an `avc1` major
+brand and an ISO base compatible brand from that list. A fragmented file
+qualifies with `moov`, `moof` and `mdat` in that order. A finalized file
+qualifies with an `iso5` through `iso9` major or compatible brand, a nonempty
+`mdat`, and a single top-level `moov` containing a populated sample table in
+one track. The nested walk shares the metadata budget. A standalone DASH
+media segment lacks the required `ftyp`. QuickTime, 3GP and 3G2 major brands
+are rejected even if they list MP4 compatibility. This check trusts the
+declared brands, so relabeling an alternate container can make its declaration
+indistinguishable. An edit list disguised as a supported media file is refused
+before following its referenced inputs. Failure
+transcripts exclude unrelated metadata and replace command-owned paths,
+including a path cut at a UTF-8 capture boundary.
 Their matching spellings also cover POSIX filesystem bytes that decode to
 replacement characters in a native tool's transcript.
+
+Portable box-conformance tests cover padding, media skipping, extended and
+size-zero extents, later conflicting type declarations and both resource
+limits. These are parser checks, without native media claims. The native
+positive regression constructs a one-frame H.264 fragmented MP4 with a
+65536-byte leading `free` box, checks unchanged stream and timeline facts,
+and exercises actual strict decode plus Python and CLI verification. A separate
+native control verifies a final `mdat` whose size is zero (extends to EOF).
+The native suite also verifies an FFmpeg export with 4096 per-frame `prft` boxes
+through the CLI and revalidates the resulting receipt. It verifies fragmented
+H.264 files without an explicit MP4 version brand and a 4096-segment DASH file
+with a `styp` and `sidx` per segment. A finalized hybrid MP4 without a version
+brand is verified and its receipt revalidated. Older FFmpeg versions exercise
+the same top-level layout with an ISO-branded nonfragmented export. A native
+VP9 WebM fixture exercises strict decode and verification with 64 KiB of
+EBML `Void` padding.
 
 It requires exactly one video and zero audio/subtitle/data/attachment streams;
 checks the explicit codec, container, pixel format, resolution, square samples,
