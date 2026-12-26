@@ -364,6 +364,7 @@ def master(signal, path, settings):
     gain_db = 0.0 if target is None else target - before['lufs_approx']
     # Start a little lower: other meters interpolate peaks slightly differently.
     margin, tried = .1, None
+    lower = upper = None
     for passes in range(1, MAX_PASSES + 1):
         gain_db = round(min(gain_db, MAX_GAIN_DB), 2)
         gain = 10 ** (gain_db / 20)
@@ -374,18 +375,36 @@ def master(signal, path, settings):
         level, loudness = after['true_peak_dbtp'], after['lufs_approx']
         safe = level is None or level <= ceiling
         error = 0.0 if target is None else math.inf if loudness is None else target - loudness
-        if safe and (abs(error) <= AIM_LU or passes == MAX_PASSES or gain_db == MAX_GAIN_DB and error > 0):
+        if passes == MAX_PASSES:
             break
         if not safe:
             margin += level - ceiling + .01
-        if math.isfinite(error) and abs(error) > AIM_LU:
-            # Limiting gives back part of each gain step, so extrapolate from the last one.
-            slope = 1.0
-            if tried is not None and gain_db != tried[0]:
-                slope = (loudness - tried[1]) / (gain_db - tried[0])
-                if safe and error > 0 and slope < .05:
-                    break  # more gain only drives the limiter harder
-            tried = gain_db, loudness
+            # Changing the limiter invalidates the previous gain measurements.
+            lower = upper = tried = None
+            continue
+        if abs(error) <= AIM_LU or gain_db == MAX_GAIN_DB and error > 0:
+            break
+
+        if error > 0:
+            lower = gain_db
+        else:
+            upper = gain_db
+        if lower is not None and upper is not None:
+            # Refine a crossing without extrapolating back out of the interval.
+            gain_db = (lower + upper) / 2
+            continue
+
+        # Limiting gives back part of each gain step. A quiet passage entering
+        # the gate can even lower the reading, so probe beyond a stalled step.
+        slope = 1.0
+        if tried is not None and gain_db != tried[0] and loudness is not None:
+            slope = (loudness - tried[1]) / (gain_db - tried[0])
+        tried = None if loudness is None else (gain_db, loudness)
+        if error > 0 and slope < .05:
+            if error <= TOLERANCE_LU:
+                break
+            gain_db += max(10.0, (MAX_GAIN_DB - gain_db) / 2)
+        else:
             gain_db += error / min(1.0, max(.2, slope))
     _need(safe, 'AUDIO_CEILING_UNREACHABLE', 'The limiter could not hold the requested peak ceiling.',
           expected=ceiling, observed=_rounded(level))

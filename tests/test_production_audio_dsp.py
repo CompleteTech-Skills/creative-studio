@@ -278,6 +278,23 @@ class AudioDspTests(unittest.TestCase):
         self.assertGreater(result['mastering']['max_reduction_db'], 3)
         self.assertEqual(int(2.5 * RATE), result['sample_count'])
 
+    def test_normalization_probes_past_a_flat_or_falling_gated_reading(self):
+        clicks = [0] * (2 * RATE)
+        clicks[400::800] = [30000] * 20
+        # The clicks are limited early. The tone initially stays outside the
+        # gate or enters it on the second pass and pulls the average down.
+        for amplitude, target in ((40, -25), (80, -20)):
+            with self.subTest(amplitude=amplitude):
+                values = clicks + [0] * RATE + tone(1000, amplitude, 2)
+                source = write_wav(self.home / 'clicks.wav', values)
+                output = self.home / f'limited-{amplitude}.wav'
+                result = dsp.master_wav(source, output, target_lufs=target, ceiling_dbfs=-1)['mastering']
+                levels = dsp.measure_wav(output)['levels']
+                self.assertEqual(result['after'], levels)
+                self.assertAlmostEqual(target, levels['lufs_approx'], delta=1)
+                self.assertLessEqual(levels['true_peak_dbtp'], -1)
+                self.assertLess(result['gain_db'], 40)
+
     def test_normalization_continues_when_limiting_absorbs_part_of_a_gain_step(self):
         period = RATE // 5
         values = [value if index % period < period // 10 else round(value / 15)
