@@ -57,6 +57,35 @@ window.dispatchEvent(new CustomEvent('hatch-pet-event', {detail: 'request'}));
 
 For OBS, use `examples/obs-mascot.json` and point a browser source at the exported local HTML, with `?overlay=1&state=idle` to hide controls and select that state. This implements a local transparent page, not OBS scene setup or verified Program output. Controls still work when opened normally. There is no network event listener, authentication layer, hardware driver, or external service connection.
 
+## Game-engine atlas metadata
+
+`export-aseprite` describes an existing atlas for engines that read Aseprite or TexturePacker JSON, such as Phaser and PixiJS:
+
+```bash
+python scripts/export_assets.py export-aseprite --run-dir <local-work-dir>/run --destination <local-work-dir>/engine
+```
+
+`python scripts/export_game_2d.py export-aseprite` is the same command. `--run-dir` accepts a validated run, an export or package folder, or a pet package that holds only `pet.json` and its atlas, which uses the `codex-v1` timing. The command checks run freshness without rewriting the run and decodes the atlas to check its size against the profile. For an export with a receipt, it requires receipt schema version 1 and verifies the canonical profile hash and the file hashes of `profile.json` and the selected atlas. The destination must be new and outside the source. It receives:
+
+| File | Content |
+| --- | --- |
+| `spritesheet.png` or `spritesheet.webp` | Exact copy of the source atlas. PNG is used when both exist; `--image` selects one |
+| `spritesheet.aseprite.json` | Aseprite hash: frames keyed `"0"`, `"1"`, … as Phaser's Aseprite loader expects, one frame tag per state, and a `pivot` slice for states that declare `alignment.pivot` |
+| `spritesheet.texturepacker.json` | TexturePacker hash: frames named `state/00.png`, state lists in `animations`, and declared pivots as `pivot` and `anchor` |
+| `export-receipt.json` | Hashes of the files above |
+
+- Every frame keeps its integer `duration` in milliseconds. TexturePacker has no duration field of its own, so its readers may ignore this one.
+- Frames are whole cells: never trimmed or rotated. Unused cells are not listed.
+- An Aseprite tag for a `once` state has `repeat: "1"`. A `hold` state's tag and animation contain only its held frame. The other frames stay addressable.
+- Set looping in the game. Phaser's `createFromAseprite` ignores the tag's `repeat`. The animations it creates play once by default. Set `repeat: -1` for loops.
+  PixiJS's `AnimatedSprite` loops by default. Set `loop = false` for a `once` state and supply frames as `{ texture, time }` objects with the exported `duration` as `time` in milliseconds.
+- Slice pivots are rounded to whole pixels from the cell's top-left corner. A key with zero-size bounds marks where a state without a pivot begins. The TexturePacker values keep the exact profile fractions.
+- The command lists playback settings omitted from the metadata in `not_exported`. The `events` entry covers event mappings and rules. The `playback` entry covers profile-wide settings (`initial`, `cancel_state`, `queue_limit` and `max_consecutive_interruptions`).
+  The `completion`, `interruptible` and `reduced_motion_frame` entries name state settings. The `texturepacker-once` entry means the TexturePacker animation has no one-shot marker.
+  For the original settings, read the source profile or its `animation.json` if present.
+
+Neither file is a native `.aseprite` project, and no engine import is verified.
+
 ## Representative examples
 
 All profile versions use the same [style registry](style-catalog.md). Their own subject and generation requirements remain authoritative. Controller exports retain the complete frozen style under `provenance.json.resolved_style`; reviewed packages add hashed `style-provenance.json` without changing `pet.json` or atlas dimensions. These are requested artistic specifications, with separate actual source origins and review evidence.
