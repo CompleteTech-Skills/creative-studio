@@ -237,6 +237,18 @@ class ProductionPreviewTests(unittest.TestCase):
                 self.page.evaluate("hatchPreview.seek(1)")
                 self.page.wait_for_function("hatchPreview.renderedFrame === 1")
 
+    def test_playback_restart_does_not_hide_a_pending_picture_failure(self):
+        request = self.hold_frame(5)
+        self.page.evaluate("hatchPreview.play()")
+        self.page.wait_for_function("!hatchPreview.playing && hatchPreview.frame === 23")
+        self.page.evaluate("hatchPreview.play()")
+        self.page.wait_for_function("hatchPreview.playing")
+        request.abort()
+        self.page.locator("#error", has_text=self.manifest["frames"][5]["path"]).wait_for()
+        self.assertFalse(self.page.evaluate("hatchPreview.playing"))
+        self.page.evaluate("hatchPreview.seek(1)")
+        self.page.wait_for_function("hatchPreview.renderedFrame === 1")
+
     def test_redraws_do_not_hide_a_playback_picture_failure(self):
         for action in ("comparison", "pin", "track"):
             with self.subTest(action=action):
@@ -278,6 +290,40 @@ class ProductionPreviewTests(unittest.TestCase):
         self.assertEqual(field.input_value(), "23")
         request.continue_()
         self.page.wait_for_function("hatchPreview.renderedFrame === 23")
+
+    def test_enter_then_blur_keeps_commit_while_picture_loads_or_fails(self):
+        field = self.page.locator("#frame-number")
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                self.page.reload()
+                self.page.wait_for_function("window.hatchPreview && hatchPreview.renderedFrame === 0")
+                self.page.evaluate("hatchPreview.seek(4)")
+                self.page.wait_for_function("hatchPreview.renderedFrame === 4")
+                held = []
+                pattern = "**/" + self.manifest["frames"][23]["path"]
+                handler = lambda route: held.append(route)
+                self.page.route(pattern, handler)
+                field.fill("999")
+                field.press("Enter")
+                self.page.wait_for_function("hatchPreview.frame === 23")
+                for _ in range(3000):
+                    if held:
+                        break
+                    self.page.wait_for_timeout(10)
+                self.assertTrue(held, "the browser never requested the picture")
+                field.press("Tab")
+                self.assertEqual(field.input_value(), "23")
+                self.assertEqual(self.page.evaluate("hatchPreview.renderedFrame"), 4)
+                if fail:
+                    held[0].abort()
+                    self.page.locator("#error", has_text=self.manifest["frames"][23]["path"]).wait_for()
+                    self.assertEqual(field.input_value(), "23")
+                    self.page.evaluate("hatchPreview.seek(1)")
+                    self.page.wait_for_function("hatchPreview.renderedFrame === 1")
+                else:
+                    held[0].continue_()
+                    self.page.wait_for_function("hatchPreview.renderedFrame === 23")
+                self.page.unroute(pattern, handler)
 
     def test_seeking_to_the_failed_frame_still_reports_its_error(self):
         request = self.hold_frame(5)

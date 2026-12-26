@@ -181,7 +181,7 @@
   }
   async function play() {
     if (state.playing) { pause(); return; }
-    if (state.frame === count - 1) setFrame(0);
+    if (state.frame === count - 1) setFrame(0, true);
     const epoch = ++state.epoch;
     try {
       if ($("audio-enabled").checked) {
@@ -222,21 +222,21 @@
   // themselves, because the browser sends no change event when the typed number equals
   // the one shown before, even if another frame is current by then.
   const frameNumber = $("frame-number");
-  let committedOnChange = false;
+  let committedFrame = null;
   function applyTyped() {
     if (!state.typing) return false;
     state.typing = false; seek(frameNumber.value); frameNumber.value = state.frame;
     return true;
   }
-  frameNumber.addEventListener("input", () => { state.typing = true; committedOnChange = false; });
-  frameNumber.addEventListener("change", () => { committedOnChange = applyTyped(); });
+  frameNumber.addEventListener("input", () => { state.typing = true; committedFrame = null; });
+  frameNumber.addEventListener("change", () => { if (applyTyped()) committedFrame = state.frame; });
   frameNumber.addEventListener("blur", () => {
-    if (!applyTyped() && !committedOnChange) frameNumber.value = state.renderedFrame < 0 ? state.frame : state.renderedFrame;
-    committedOnChange = false;
+    if (!applyTyped() && committedFrame !== state.frame) frameNumber.value = state.renderedFrame < 0 ? state.frame : state.renderedFrame;
+    committedFrame = null;
   });
   frameNumber.addEventListener("keydown", event => {
-    if (event.key === "Enter") { applyTyped(); committedOnChange = false; }
-    if (event.key === "Escape") { state.typing = false; committedOnChange = false; frameNumber.blur(); }
+    if (event.key === "Enter" && applyTyped()) committedFrame = state.frame;
+    if (event.key === "Escape") { state.typing = false; committedFrame = null; frameNumber.blur(); }
   });
   $("scrubber").addEventListener("input", event => seek(event.target.value));
   $("play").addEventListener("click", () => void play()); $("pin").addEventListener("click", pin);
