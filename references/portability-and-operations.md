@@ -53,3 +53,19 @@ New claims retain exact UTF-8 prompt snapshots, input roles/hashes and identity.
 The restore destination must remain absent until publication. A destination symlink is rejected even if its target is missing. If another writer creates the destination during restoration, even as an empty directory or symlink, restoration fails and preserves it. Only this attempt's temporary extraction directory is removed. The restore CLI locks the requested leaf without following a newly introduced destination link and does not recover unrelated interrupted prepare transactions; their journals and files remain available to the prepare workflow.
 
 Cleanup's compact repair archive can also be restored, but requires rebuilding removed deterministic artifacts. `minimal-delivery` omits decoded rows and therefore may need matching originals or new generation. Never use cleanup as an incidental way to delete external imagegen results, user art or unrelated files. Installed packages remain separate and require explicit installation authority.
+
+## Reproducible archives of any folder
+
+`scripts/reproducible_archive.py` packs a folder of finished files into a ZIP or TAR.GZ whose SHA-256 is the same on every run. It needs only the standard library. The archives above, which bind review evidence, keep their own formats.
+
+```powershell
+python scripts/reproducible_archive.py pack work/deliverables work/deliverables.zip
+python scripts/reproducible_archive.py pack work/deliverables work/deliverables.tar.gz
+python scripts/reproducible_archive.py extract work/deliverables.zip work/elsewhere/deliverables --sha256 SHA256_FROM_PACK
+```
+
+The bytes depend only on relative names, file contents, the owner's execute permission and `SOURCE_DATE_EPOCH`. Names are sorted and stored in NFC form. Files get mode 0644, or 0755 if their owner can execute them. User, group and host details are left out. Member times are `SOURCE_DATE_EPOCH` when it is set, otherwise 1980-01-01 in a ZIP and 1970-01-01 in a TAR. ZIP times are never earlier than 1980 and are rounded down to an even second. The gzip header time is always 0.
+
+- **Another machine:** the compressed bytes also depend on the zlib build that Python uses, which `pack` reports as `zlib`. `inventory_sha256` covers the names, contents and execute permissions instead, so it is the same for both formats and any zlib build. Windows has no execute permission, so files packed there are never marked executable.
+- **What is refused:** links, Windows junctions and special files, names that are not portable or that collide when case is ignored, more than 10,000 files or 1 GiB, and a destination that already exists. Empty folders are not stored; `pack` reports how many it left out.
+- **Extraction:** the same rules apply to every member, and archives from other tools must follow them too. Folder entries, encrypted, sparse and ZIP64 members, and data before or after the archive are also refused. The new folder appears only after every size and checksum has been verified. An archive proves which bytes were packed, not that they were reviewed.
