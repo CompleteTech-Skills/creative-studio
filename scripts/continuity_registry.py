@@ -131,8 +131,15 @@ class IdentityRegistry:
                         (action, subject, canonical_bytes(details)))
 
     def _limit(self, table):
-        # All table names are fixed callers, never input SQL.
-        if self.db.execute('SELECT count(*) FROM ' + table).fetchone()[0] >= MAX_RECORDS:
+        queries = {
+            'identities': 'SELECT count(*) FROM identities',
+            'drafts': 'SELECT count(*) FROM drafts',
+            'revisions': 'SELECT count(*) FROM revisions',
+            'projects': 'SELECT count(*) FROM projects',
+        }
+        if not isinstance(table, str) or table not in queries:
+            raise ValueError('CONTINUITY_ID: invalid registry table')
+        if self.db.execute(queries[table]).fetchone()[0] >= MAX_RECORDS:
             raise ValueError('CONTINUITY_LIMIT: too many registry records')
 
     def create_identity(self, document):

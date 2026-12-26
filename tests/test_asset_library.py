@@ -2,6 +2,7 @@
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import errno
 import hashlib
 import json
 import os
@@ -329,6 +330,31 @@ class AssetLibraryTests(unittest.TestCase):
             os.mkfifo(fifo)
             with self.assertRaises(RigError):
                 read_source_bytes(fifo)
+
+    def test_source_reader_closes_every_descriptor_it_opens(self):
+        payload = self.mesh.read_bytes()
+        refused = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM))
+        opened = []
+        native_open = os.open
+
+        def recorded_open(*args, **kwargs):
+            opened.append(native_open(*args, **kwargs))
+            return opened[-1]
+
+        with patch('os.open', recorded_open):
+            self.assertEqual(read_source_bytes(self.mesh), payload)
+            # POSIX opens a folder and os.fdopen refuses it; Windows can't open it.
+            with self.assertRaises(RigError) as folder:
+                read_source_bytes(self.root)
+            with patch('os.fdopen', side_effect=refused) as stream, self.assertRaises(RigError) as failed:
+                read_source_bytes(self.mesh)
+        stream.assert_called_once()
+        for rejection in (folder, failed):
+            self.assertEqual(rejection.exception.report['code'], 'LIBRARY_SOURCE')
+        self.assertTrue(opened)
+        for descriptor in set(opened):
+            with self.subTest(descriptor=descriptor), self.assertRaises(OSError):
+                os.fstat(descriptor)
 
     def test_replaced_private_root_is_rejected_before_storage_access(self):
         original = self.library.database.read_bytes()

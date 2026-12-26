@@ -16,7 +16,10 @@ from rig_import import load_character_model
 class OptimizationDocumentationTests(unittest.TestCase):
     def test_models_entry_links_lod_command_and_guide(self):
         skill = (Path(__file__).resolve().parents[1] / "SKILL.md").read_text(encoding="utf-8")
-        models = next((line for line in skill.splitlines() if line.startswith("- **Models:**")), "")
+        entries = [line for line in skill.splitlines() if line.startswith("- **Models:**")]
+        self.assertEqual(len(entries), 1)
+        models = entries[0]
+        self.assertIn("](references/model3d/collider-vertex-limit-status.md)", models)
         self.assertIn("python scripts/model3d_optimization.py", models)
         self.assertIn("](references/model3d/optimization.md)", models)
 
