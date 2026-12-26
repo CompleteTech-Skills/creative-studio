@@ -87,8 +87,10 @@ class _Surface:
         if self.sampler.get('minFilter' if minified else 'magFilter') in _NEAREST_FILTERS:value=self._texels(np.floor(x),np.floor(y))
         else:
             x=x-.5;y=y-.5;x0=np.floor(x);y0=np.floor(y);fx=(x-x0)[:,None];fy=(y-y0)[:,None]
-            value=((self._texels(x0,y0)*(1-fx)+self._texels(x0+1,y0)*fx)*(1-fy)
-                   +(self._texels(x0,y0+1)*(1-fx)+self._texels(x0+1,y0+1)*fx)*fy)
+            # Interpolate differences so constant alpha stays exact at the MASK cutoff.
+            top=self._texels(x0,y0);top+=(self._texels(x0+1,y0)-top)*fx
+            bottom=self._texels(x0,y0+1);bottom+=(self._texels(x0+1,y0+1)-bottom)*fx
+            value=top+(bottom-top)*fy
         return value*self.factor
 
 
@@ -101,13 +103,14 @@ def _textured_materials(geometry):
     return result
 
 
-def _limits(rig):
-    return {**DEFAULT_LIMITS,**rig.manifest.get('limits',{})}
+def _memory_budget(rig,requested=None):
+    declared=rig.manifest.get('limits',{}).get('memory_bytes',DEFAULT_LIMITS['memory_bytes'])
+    return declared if requested is None else min(declared,requested)
 
 
-def _texture_sizes(rig,sources):
+def _texture_sizes(rig,sources,*,memory_bytes=None):
     """Admit all assigned images and their decoding workspace before opening them."""
-    limit=_limits(rig)['memory_bytes']//2
+    limit=_memory_budget(rig,memory_bytes)//2
     sizes={};pixels=0
     for source in dict.fromkeys(sources):
         width,height=image_dimensions(rig.geometry.images[source].data)
@@ -140,9 +143,9 @@ def _decode_rgba(data,size):
         return pixels
 
 
-def _load_surfaces(rig,*,sizes=None):
+def _load_surfaces(rig,*,sizes=None,memory_bytes=None):
     geometry=rig.geometry;materials=_textured_materials(geometry);images={};surfaces={}
-    if sizes is None:sizes=_texture_sizes(rig,materials.values())
+    if sizes is None:sizes=_texture_sizes(rig,materials.values(),memory_bytes=memory_bytes)
     for index,source in materials.items():
         if source not in images:images[source]=_decode_rgba(geometry.images[source].data,sizes[source])
         material=geometry.materials[index];pbr=material['pbrMetallicRoughness'];info=pbr['baseColorTexture']
@@ -154,22 +157,34 @@ def _load_surfaces(rig,*,sizes=None):
     return surfaces
 
 
-def _coverage(tri,width,height,available_bytes,*,textured=False):
-    """Return the pixel window, barycentric weights and view depth of one projected triangle."""
+def _triangle_window(tri,width,height):
+    """Clip the triangle's bounds to the image and discard degenerate triangles."""
     x0=max(0,int(np.floor(tri[:,0].min())));x1=min(width-1,int(np.ceil(tri[:,0].max())))
     y0=max(0,int(np.floor(tri[:,1].min())));y1=min(height-1,int(np.ceil(tri[:,1].max())))
     if x1<x0 or y1<y0:return None
     a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
     if abs(den)<1e-10:return None
-    pixels=(x1-x0+1)*(y1-y0+1)
-    bytes_per_pixel=_TEXTURED_TRIANGLE_BYTES_PER_PIXEL if textured else _FLAT_TRIANGLE_BYTES_PER_PIXEL
-    require(pixels*bytes_per_pixel<=available_bytes,'RIG_RENDER_BUDGET',
-            'Triangle rasterization exceeds the remaining processing memory budget.')
-    ys,xs=np.mgrid[y0:y1+1,x0:x1+1];xs=xs+.5;ys=ys+.5
+    return (slice(y0,y1+1),slice(x0,x1+1)),den
+
+
+def _coverage(tri,window,den):
+    """Compute weights and view depth at image-space pixel centers in the window."""
+    a,b,c=tri
+    ys,xs=np.mgrid[window];xs=xs+.5;ys=ys+.5
     wa=((b[1]-c[1])*(xs-c[0])+(c[0]-b[0])*(ys-c[1]))/den
     wb=((c[1]-a[1])*(xs-c[0])+(a[0]-c[0])*(ys-c[1]))/den;wc=1-wa-wb
     inside=(wa>=-1e-7)&(wb>=-1e-7)&(wc>=-1e-7)
-    return (slice(y0,y1+1),slice(x0,x1+1)),(wa,wb,wc),wa*a[2]+wb*b[2]+wc*c[2],inside
+    return (wa,wb,wc),wa*a[2]+wb*b[2]+wc*c[2],inside
+
+
+def _textured_coverage(tri,width,height,available_bytes):
+    found=_triangle_window(tri,width,height)
+    if found is None:return None
+    window,den=found;rows,columns=window
+    pixels=(rows.stop-rows.start)*(columns.stop-columns.start)
+    require(pixels*_TEXTURED_TRIANGLE_BYTES_PER_PIXEL<=available_bytes,'RIG_RENDER_BUDGET',
+            'Triangle rasterization exceeds the remaining processing memory budget.')
+    return window,*_coverage(tri,window,den)
 
 
 def _owned_pixels(tri,window):
@@ -189,13 +204,15 @@ def _owned_pixels(tri,window):
 def _shade_textured(surface,tri,intensity,uv,vertex_color,weights,mask):
     """Return linear lit RGB and coverage for the selected pixels of one triangle."""
     weights=np.column_stack([w[mask] for w in weights]);value=surface.sample(weights@uv,surface.minified(tri,uv))
-    if vertex_color is not None:value*=weights@vertex_color
+    if vertex_color is not None:
+        vertex_color=np.asarray(vertex_color,dtype=np.float64)
+        value*=vertex_color[0]+weights[:,1:]@(vertex_color[1:]-vertex_color[0])
     return np.clip(value[:,:3]*(weights@intensity)[:,None],0,1),value[:,3]
 
 
 def _draw_textured(rgba,depth,surface,tri,intensity,uv,vertex_color,available_bytes):
     """Draw one OPAQUE or MASK triangle and report whether it sampled the texture."""
-    found=_coverage(tri,rgba.shape[1],rgba.shape[0],available_bytes,textured=True)
+    found=_textured_coverage(tri,rgba.shape[1],rgba.shape[0],available_bytes)
     if found is None:return False
     window,weights,z,inside=found;region=depth[window];mask=inside&(z>region)
     if not np.any(mask):return False
@@ -208,9 +225,23 @@ def _draw_textured(rgba,depth,surface,tri,intensity,uv,vertex_color,available_by
 
 
 def _draw_flat(rgba,depth,tri,colors,alpha,available_bytes):
-    found=_coverage(tri,rgba.shape[1],rgba.shape[0],available_bytes)
+    found=_triangle_window(tri,rgba.shape[1],rgba.shape[0])
     if found is None:return
-    window,(wa,wb,wc),z,inside=found;region=depth[window];mask=inside&(z>region)
+    window,den=found;rows,columns=window
+    tile_pixels=int(available_bytes//_FLAT_TRIANGLE_BYTES_PER_PIXEL)
+    require(tile_pixels>0,'RIG_RENDER_BUDGET',
+            'Triangle rasterization exceeds the remaining processing memory budget.')
+    # Keep full rows when possible. Use columns as well if even one row cannot fit.
+    tile_width=min(columns.stop-columns.start,tile_pixels)
+    tile_height=tile_pixels//tile_width
+    for y in range(rows.start,rows.stop,tile_height):
+        for x in range(columns.start,columns.stop,tile_width):
+            tile=(slice(y,min(y+tile_height,rows.stop)),slice(x,min(x+tile_width,columns.stop)))
+            _draw_flat_tile(rgba,depth,tri,colors,alpha,den,tile)
+
+
+def _draw_flat_tile(rgba,depth,tri,colors,alpha,den,window):
+    (wa,wb,wc),z,inside=_coverage(tri,window,den);region=depth[window];mask=inside&(z>region)
     if not np.any(mask):return
     color=wa[:,:,None]*colors[0]+wb[:,:,None]*colors[1]+wc[:,:,None]*colors[2]
     rgba[window][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
@@ -224,7 +255,7 @@ def _require_blend_memory(used,available_bytes):
 
 def _blend_triangle(depth,surface,tri,intensity,uv,vertex_color,available_bytes):
     height,width=depth.shape
-    found=_coverage(tri,width,height,available_bytes,textured=True)
+    found=_textured_coverage(tri,width,height,available_bytes)
     if found is None:return None,False
     window,weights,z,_=found;mask=_owned_pixels(tri,window)&(z>depth[window])
     if not np.any(mask):return None,False
@@ -300,19 +331,20 @@ def _draw_blended(rgba,depth,items,available_bytes):
 
 def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
                        camera='three-quarter',transparent=False,skeleton=False,bounds=None,surfaces=None,
-                       retained_frame_bytes=0):
-    """Render a Pillow image and budget for any frame or sheet pixels held by the caller."""
+                       retained_frame_bytes=0,memory_bytes=None):
+    """Render a Pillow image within the manifest and any smaller caller memory cap."""
     require(type(width) is int and type(height) is int and 64<=width<=2048 and 64<=height<=2048,
             'RIG_RENDER_SIZE','Use dimensions from 64 to 2048 pixels.')
     require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
-    if surfaces is None:surfaces=_load_surfaces(rig)
+    memory_bytes=_memory_budget(rig,memory_bytes)
+    if surfaces is None:surfaces=_load_surfaces(rig,memory_bytes=memory_bytes)
     # Textured passes compare against the same precision used to compute fragment depth.
     depth_type=np.dtype(np.float64 if surfaces else np.float32)
     cached_images={id(surface.pixels):surface.pixels for surface in surfaces.values()}
     texture_bytes=sum(pixels.nbytes for pixels in cached_images.values())
     live_bytes=(retained_frame_bytes+texture_bytes+width*height*(4+depth_type.itemsize)
                 +rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX)
-    available_bytes=_limits(rig)['memory_bytes']-live_bytes
+    available_bytes=memory_bytes-live_bytes
     require(available_bytes>=0,'RIG_RENDER_BUDGET','Preview buffers exceed the processing memory budget.')
     if pose is None:pose=evaluate_animation(rig,clip,time)['pose'] if clip else neutral_pose(rig.skeleton)
     evaluated=evaluate_deformation(rig,pose,normals=True)

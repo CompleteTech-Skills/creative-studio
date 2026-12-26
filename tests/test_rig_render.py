@@ -15,7 +15,7 @@ from rig_animation import clip_from_poses
 from rig_contracts import DEFAULT_LIMITS
 from rig_gltf import export_geometry
 from rig_jobs import create_run,save_rig
-from rig_models import Geometry,Mesh,RigAsset,TextureImage,validate_geometry
+from rig_models import Geometry,Mesh,RigAsset,TextureImage,load_rig,validate_geometry
 import rig_render
 from rig_render import render_rig_preview,render_frame_sequence,render_pose_sheet
 from rig_errors import RigError,sha256
@@ -85,6 +85,19 @@ class RigTextureRenderTests(unittest.TestCase):
         back=(0,texture([BLUE]),{})
         for cards in ((front(.5),back),(back,front(.5))):self.assertColor(self.render(card_rig(*cards))[63,64],[*lit(BLUE),255])
         self.assertColor(self.render(card_rig(front(.3),back))[63,64],[*lit(RED),255])
+
+    def test_mask_keeps_bilinear_alpha_equal_to_cutoff(self):
+        material=dict(alphaMode='MASK',alphaCutoff=200/255)
+        for image in (texture([(*RED[:3],200)]),
+                      texture([(*RED[:3],200),(*BLUE[:3],200)],[(*GREEN[:3],200),(*WHITE[:3],200)])):
+            with self.subTest(image_bytes=len(image)):
+                rig=card_rig((0,image,material),sampler=dict(magFilter=9729))
+                self.assertTrue(np.all(self.render(rig)[30:96,31:97,3]==255))
+
+    def test_mask_keeps_constant_vertex_alpha_equal_to_cutoff(self):
+        rig=card_rig((0,texture([RED]),dict(alphaMode='MASK',alphaCutoff=.75)))
+        rig.geometry.meshes[0].attributes['COLOR_0']=np.tile([1.,1.,1.,.75],(4,1))
+        self.assertTrue(np.all(self.render(rig)[30:96,31:97,3]==255))
 
     def test_zero_vertex_alpha_reveals_the_card_behind(self):
         for mode in ('MASK','BLEND'):
@@ -360,6 +373,64 @@ class RigTextureRenderTests(unittest.TestCase):
                     self.assertEqual(evidence['measurements']['texture_shading'],expected)
                 rig.geometry.meshes[0].positions[:,0]+=5
 
+    def test_continuity_probe_caps_blend_buffers_after_admitting_load(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root=Path(parent).resolve()
+            (root/'evidence').mkdir()
+            geometry=card_rig((0,texture([(*RED[:3],128)]),dict(alphaMode='BLEND'))).geometry
+            mesh=geometry.meshes[0]
+            mesh.triangles=np.tile(mesh.triangles,(128,1))
+            source=root/'cards.glb'
+            export_geometry(geometry,source,provenance={'fixture':True})
+            rig=create_run(source,root/'cards',identifier='cards')
+            rig.manifest['skeleton']=chain_skeleton(2)
+            rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+            save_rig(rig,operation='test-blend-reservation')
+            retained=load_rig(root/'cards').resource_usage['estimated_memory_bytes']
+            # A busy process can still load this small rig but has only 4 MiB
+            # left to render once the retained rig and evidence workspace are charged.
+            peak=(512-32-4)*1024**2-retained
+            collect=rig_render._blend_fragments
+            completed=[]
+
+            def record_collection(*args):
+                result=collect(*args)
+                completed.append(True)
+                return result
+
+            with patch('continuity_capabilities._peak_memory_bytes',return_value=peak), \
+                    patch.object(rig_render,'_blend_fragments',side_effect=record_collection) as fragments:
+                with self.assertRaisesRegex(RigError,'Overlapping transparent surfaces') as caught:
+                    RigOwner(root,'cards/rig.json','evidence','visual-reference')
+            self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+            fragments.assert_called_once()
+            self.assertEqual(completed,[])
+            self.assertEqual(list((root/'evidence').iterdir()),[])
+
+    def test_continuity_probe_caps_textures_before_decoding(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root=Path(parent).resolve()
+            (root/'evidence').mkdir()
+            image=png(np.tile(np.array(RED,dtype=np.uint8),(512,512,1)))
+            geometry=card_rig((0,image,{})).geometry
+            source=root/'card.glb'
+            export_geometry(geometry,source,provenance={'fixture':True})
+            rig=create_run(source,root/'card',identifier='card')
+            rig.manifest['skeleton']=chain_skeleton(2)
+            rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+            save_rig(rig,operation='test-texture-reservation')
+            retained=load_rig(root/'card').resource_usage['estimated_memory_bytes']
+            # Native load fits. The 4 MiB decoding estimate exceeds half of the
+            # remaining 6 MiB render budget.
+            peak=(512-32-6)*1024**2-retained
+            with patch('continuity_capabilities._peak_memory_bytes',return_value=peak), \
+                    patch.object(rig_render,'_decode_rgba',wraps=rig_render._decode_rgba) as decode:
+                with self.assertRaisesRegex(RigError,'Decoded textures exceed') as caught:
+                    RigOwner(root,'card/rig.json','evidence','visual-reference')
+            self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+            decode.assert_not_called()
+            self.assertEqual(list((root/'evidence').iterdir()),[])
+
     def test_discarded_texture_samples_still_count_as_sampling(self):
         for mode in ('MASK','BLEND'):
             with self.subTest(mode=mode):
@@ -387,10 +458,10 @@ class RigRenderTests(unittest.TestCase):
         with self.assertRaises(RigError):render_frame_sequence(self.rig,Path(self.temp.name)/'big',clip='bend',fps=60,width=2048,height=2048)
 
     def test_frame_triangle_budget_fails_before_raster_allocations(self):
-        for mode in ('BLEND','MASK','OPAQUE',None):
+        for mode in ('BLEND','MASK','OPAQUE'):
             with self.subTest(mode=mode):
-                image=None if mode is None else texture([(*RED[:3],128)])
-                material={} if mode is None else dict(alphaMode=mode)
+                image=texture([(*RED[:3],128)])
+                material=dict(alphaMode=mode)
                 rig=card_rig((0,image,material),(.1,image,material))
                 rig.manifest.update(id='cards',source=self.rig.manifest['source'])
                 rig.manifest['limits']['memory_bytes']=64*1024**2
@@ -403,3 +474,27 @@ class RigRenderTests(unittest.TestCase):
                                               width=2048,height=2048,camera='front')
                 self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
                 grid.__getitem__.assert_not_called()
+
+    def test_flat_preview_tiles_match_full_triangle_rasterization(self):
+        rig=card_rig((0,None,{}))
+        # At 512px a whole triangle exceeds 21 MiB with the live buffers.
+        # The 64px case has space for only 32 pixels, less than a whole row.
+        for size,limit in ((512,21*1024**2),(64,64*64*8+4*144+32*128)):
+            with self.subTest(size=size):
+                options=dict(width=size,height=size,camera='front',transparent=True)
+                rig.manifest['limits']['memory_bytes']=DEFAULT_LIMITS['memory_bytes']
+                expected=render_rig_preview(rig,**options).tobytes()
+                rig.manifest['limits']['memory_bytes']=limit
+                pixel_limit=(limit-size*size*8-4*144)//128
+                mgrid=np.mgrid
+
+                def checked_grid(window):
+                    rows,columns=window
+                    pixels=(rows.stop-rows.start)*(columns.stop-columns.start)
+                    self.assertLessEqual(pixels,pixel_limit)
+                    return mgrid[window]
+
+                with patch.object(rig_render.np,'mgrid') as grid:
+                    grid.__getitem__.side_effect=checked_grid
+                    actual=render_rig_preview(rig,**options)
+                self.assertEqual(actual.tobytes(),expected)
