@@ -16,7 +16,9 @@ An option that cannot be parsed, such as `--width abc`, prints plain usage text 
 also with status 2.
 
 `--output` is a new folder, which appears only when it is complete. An existing path is
-never replaced. It holds:
+never replaced. Use a real parent directory without symlinks or `..` components. On Windows,
+use a local drive. An empty `.hdri-*` folder remains beside the output because removing it
+by name could delete another writer’s replacement. The output contains these files.
 
 | File | Content |
 | --- | --- |
@@ -26,7 +28,8 @@ never replaced. It holds:
 | `report.json` | The recipe, and the measured values of each file |
 
 Widths go from 128 to 2048 in steps of 16, 1024 by default, and the height is half the
-width. 2048 is the largest size that `lookdev_textures.py` reads with its default limits.
+width. The generator caps width at 2048. The default limits in `lookdev_textures.py`
+also allow larger images, including a 2560 × 1280 uncompressed RGB float EXR.
 Values are scene-linear with sRGB primaries.
 
 ## Presets
@@ -75,8 +78,8 @@ The report describes the stored pixels of each file, so the two files differ sli
 Each pixel counts as a patch of constant radiance, and its solid angle and cosine are
 integrated in closed form. A renderer that blends between pixels differs a little.
 
-The same recipe gives the same `.hdr` and `.exr` bytes on Python builds that use IEEE 754
-binary64 without extended precision in intermediate calculations. The `.exr` uses uncompressed
+The same recipe and EXR bit depth give the same `.hdr` and `.exr` bytes on Python builds that use
+IEEE 754 binary64 without extended precision in intermediate calculations. The `.exr` uses uncompressed
 scanlines to avoid differences between zlib builds. RGBE keeps 8 bits per channel with one
 exponent per pixel, so a channel may be off by 1/255 of the brightest channel of its pixel.
 Each file is decoded and compared with the image before it is returned.
@@ -97,3 +100,17 @@ files['exr'].measured['plane_irradiance']['up']['luminance']
 ```
 
 `folder` is the path of the set below the project root, as a `light3d` registry expects it.
+
+To reproduce the image bytes with the recorded generator version, read the EXR bit depth
+separately from the pixel recipe. The recipe hash covers only the recipe.
+
+```python
+import json
+from pathlib import Path
+from lookdev_hdri_gen import synthesize
+
+report = json.loads(Path('textures/noon/report.json').read_bytes())
+recipe = report['recipe']
+spec, files = synthesize(recipe['preset'], width=recipe['width'], parameters=recipe['parameters'],
+                         exr_bits=report['files']['exr']['bit_depth'])
+```

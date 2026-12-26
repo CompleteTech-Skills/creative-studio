@@ -1,9 +1,9 @@
 """Write procedural equirectangular HDR environments: a softbox studio, a clear day sky and a calibration dome.
 
 Only the standard library is used, also for the Radiance .hdr and OpenEXR .exr files. The same
-recipe gives the same image bytes on Python builds that use IEEE 754 binary64 without extended
-precision in intermediate calculations. The sine and exponential below avoid platform-dependent
-C library rounding.
+recipe and EXR bit depth give the same image bytes on Python builds using IEEE 754 binary64
+without extended precision in intermediate calculations. The sine and exponential below avoid
+platform-dependent C library rounding.
 """
 from __future__ import annotations
 
@@ -21,16 +21,15 @@ from pathlib import Path
 import re
 import struct
 import sys
-import tempfile
 
-from atomic_publish import _rename_no_replace
+import atomic_publish
 from lookdev_contracts import canonical_bytes, portable_path
 from rig_errors import RigError, require, timestamp
 
 # Raise this whenever a recipe gives different pixels than before.
 VERSION = '1.0.1'
 GENERATOR = 'lookdev_hdri_gen'
-# 2048 x 1024 is the largest 2:1 image that the default Limits of lookdev_textures.py accept.
+# The generator caps width at 2048 to bound rendering time and memory.
 MIN_WIDTH, MAX_WIDTH, WIDTH_STEP = 128, 2048, 16
 LUMINANCE = (.2126, .7152, .0722)
 DIRECTIONS = ('center', 'right', 'back', 'left', 'up', 'down')
@@ -90,7 +89,7 @@ def _number(value, minimum, maximum, name, *, whole=False):
 
 
 def recipe(preset, *, width=1024, parameters=None):
-    """Check the arguments and return the complete recipe, defaults included."""
+    """Check the arguments and return the pixel recipe, defaults included."""
     _check(isinstance(preset, str) and preset in PRESETS, 'PRESET', 'Unknown preset.', 'preset', expected=list(PRESETS))
     width = _number(width, MIN_WIDTH, MAX_WIDTH, 'width', whole=True)
     _check(width % WIDTH_STEP == 0, 'WIDTH', 'The width must be a multiple of 16.', 'width')
@@ -504,7 +503,10 @@ def write_set(destination, spec, files, records):
     """Publish both files, their records and report.json as one new folder; an existing path is never replaced."""
     try:
         _publish(Path(destination), spec, files, records)
-    except (OSError, UnicodeError) as exc:
+    except RigError:
+        raise
+    except (OSError, ValueError) as exc:
+        # The pinning adapters reject unsupported path components with ValueError.
         # The full exception text can hold the local path.
         message = getattr(exc, 'strerror', None) or 'File access failed.'
         raise RigError('HDRI_IO', message, stage='lookdev', asset='output') from None
@@ -517,14 +519,31 @@ def _publish(destination, spec, files, records):
     os.fsencode(destination)
     _check(destination.parent.is_dir(), 'OUTPUT', 'The folder that will hold the new folder does not exist.', 'output')
     _check(not os.path.lexists(destination), 'EXISTS', 'The output already exists; choose a new folder.', 'output')
-    with tempfile.TemporaryDirectory(prefix='.hdri-', dir=destination.parent) as temporary:
-        stage = Path(temporary) / 'set'
-        stage.mkdir()
-        for key, item in files.items():
-            (stage / ('environment.' + key)).write_bytes(item.data)
-            (stage / ('environment-' + key + '.json')).write_bytes(canonical_bytes(records[key]))
-        (stage / 'report.json').write_bytes(canonical_bytes(report(spec, files)))
-        _rename_no_replace(stage, destination)
+    if atomic_publish.windows_private_stage_supported():
+        with atomic_publish.windows_private_stage(destination.parent, prefix='.hdri-') as stage:
+            _write_payload(lambda name: (stage.path / name).open('xb'), spec, files, records)
+            stage.publish_to(destination)
+        return
+
+    with atomic_publish.pinned_directory_fd(destination.parent) as parent:
+        with atomic_publish.private_stage_fd(parent, prefix='.hdri-') as stage:
+            os.mkdir('set', dir_fd=stage)
+
+            def opener(path, flags):
+                return os.open(path, flags, dir_fd=stage)
+
+            _write_payload(lambda name: open('set/' + name, 'xb', opener=opener), spec, files, records)
+            atomic_publish.rename_no_replace_at(stage, 'set', parent, destination.name)
+
+
+def _write_payload(create, spec, files, records):
+    for key in ('hdr', 'exr'):
+        with create('environment.' + key) as stream:
+            stream.write(files[key].data)
+        with create('environment-' + key + '.json') as stream:
+            stream.write(canonical_bytes(records[key]))
+    with create('report.json') as stream:
+        stream.write(canonical_bytes(report(spec, files)))
 
 
 def presets():

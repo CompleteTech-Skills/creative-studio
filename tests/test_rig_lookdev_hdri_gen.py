@@ -524,7 +524,7 @@ class CommandTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='private-folder-')
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.output = self.root / 'set'
 
     def run_cli(self, *args):
@@ -537,13 +537,23 @@ class CommandTests(unittest.TestCase):
         return self.run_cli('generate', '--preset', SKY, '--output', str(output or self.output),
                             '--name', 'noon', '--width', '128', '--created-at', TIME, *extra)
 
+    def output_entries(self):
+        entries = []
+        for path in self.root.iterdir():
+            if path.name.startswith('.hdri-'):
+                self.assertFalse(path.is_symlink())
+                self.assertEqual(list(path.iterdir()), [])
+            else:
+                entries.append(path.name)
+        return sorted(entries)
+
     def rejects(self, code, *extra, output=None):
-        before = sorted(path.name for path in self.root.iterdir())
+        before = self.output_entries()
         status, result = self.generate(*extra, output=output)
         self.assertEqual((status, result['ok'], result['error']['code']), (2, False, code), result)
         for hidden in ('private-folder', 'secret'):
             self.assertNotIn(hidden, json.dumps(result))
-        self.assertEqual(sorted(path.name for path in self.root.iterdir()), before)
+        self.assertEqual(self.output_entries(), before)
 
     def test_generate_writes_a_complete_set(self):
         status, result = self.generate('--parameter', 'turbidity=4', '--parameter', 'sun_azimuth_degrees=30',
@@ -552,7 +562,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(status, 0, result)
         self.assertEqual(sorted(path.name for path in self.output.iterdir()), [
             'environment-exr.json', 'environment-hdr.json', 'environment.exr', 'environment.hdr', 'report.json'])
-        self.assertEqual([path.name for path in self.root.iterdir()], ['set'])
+        self.assertEqual(self.output_entries(), ['set'])
         spec, files = hdri.synthesize(SKY, width=128, exr_bits=16, parameters=dict(turbidity=4, sun_azimuth_degrees=30))
         self.assertEqual(result, json.loads((self.output / 'report.json').read_bytes()))
         self.assertEqual((result['ok'], result['recipe'], result['network_calls']), (True, spec, False))
@@ -568,6 +578,30 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(record['provenance']['attribution'], 'Example')
             self.assertEqual(record['provenance']['license'],
                              dict(identifier='CC0-1.0', source='Chosen by the author'))
+
+    def test_replay_half_float_report(self):
+        guide = (ROOT / 'references/lookdev-hdri.md').read_text(encoding='utf-8')
+        self.assertIn("exr_bits=report['files']['exr']['bit_depth']", guide)
+        self.assertIn('recipe and EXR bit depth', hdri.__doc__)
+        status, result = self.generate('--exr-bits', '16', '--parameter', 'turbidity=4')
+        self.assertEqual(status, 0, result)
+        report = json.loads((self.output / 'report.json').read_bytes())
+        recipe = report['recipe']
+        spec, files = hdri.synthesize(recipe['preset'], width=recipe['width'], parameters=recipe['parameters'],
+                                      exr_bits=report['files']['exr']['bit_depth'])
+        self.assertEqual(files['exr'].bit_depth, 16)
+        self.assertEqual(hdri.report(spec, files), report)
+        for key, item in files.items():
+            self.assertEqual(item.data, (self.output / report['files'][key]['file']).read_bytes())
+
+    def test_skill_links_to_generator_guide(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertLess(len(skill), 15000)
+        self.assertIn('](references/lookdev-hdri.md)', skill)
+
+    def test_generator_width_cap_is_documented(self):
+        guide = (ROOT / 'references/lookdev-hdri.md').read_text(encoding='utf-8')
+        self.assertIn(f'generator caps width at {hdri.MAX_WIDTH}', guide)
 
     def test_the_defaults_are_those_of_the_recipe(self):
         status, result = self.run_cli('generate', '--preset', CHECKER, '--output', str(self.output), '--name', 'dome')
@@ -598,35 +632,34 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b'mine')
 
     def test_a_folder_that_appears_meanwhile_is_kept(self):
-        publish = hdri._rename_no_replace
+        write = hdri._write_payload
 
-        def late(stage, destination):
-            self.assertIn(destination.parent, stage.parents)
-            destination.mkdir()
-            (destination / 'mine').write_bytes(b'mine')
-            publish(stage, destination)
+        def late(*args):
+            write(*args)
+            self.assertEqual(len(list(self.root.glob('.hdri-*'))), 1)
+            self.output.mkdir()
+            (self.output / 'mine').write_bytes(b'mine')
 
-        with mock.patch.object(hdri, '_rename_no_replace', late):
+        with mock.patch.object(hdri, '_write_payload', late):
             status, result = self.generate()
         self.assertEqual((status, result['error']['code']), (2, 'HDRI_IO'), result)
         self.assertNotIn('private-folder', json.dumps(result))
         self.assertEqual([path.name for path in self.output.iterdir()], ['mine'])
-        self.assertEqual([path.name for path in self.root.iterdir()], ['set'])
+        self.assertEqual(self.output_entries(), ['set'])
 
     def test_python_callers_get_no_local_path(self):
         spec, files = hdri.synthesize(CHECKER, width=128)
         records = hdri.texture_records(spec, files, 'dome', created_at=TIME)
 
-        def late(stage, destination):
-            raise FileExistsError(17, 'File exists', str(destination))
-
-        for name, replaced in (('x' * 300, hdri._rename_no_replace), ('set', late)):
-            with mock.patch.object(hdri, '_rename_no_replace', replaced), self.assertRaises(RigError) as caught:
+        late = FileExistsError(17, 'File exists', str(self.output))
+        for name, failure in (('x' * 300, None), ('set', late)):
+            patch = mock.patch.object(hdri, '_write_payload', side_effect=failure) if failure else contextlib.nullcontext()
+            with patch, self.assertRaises(RigError) as caught:
                 hdri.write_set(self.root / name, spec, files, records)
             self.assertEqual(caught.exception.report['code'], 'HDRI_IO')
             text = ''.join(traceback.format_exception(caught.exception))
             self.assertNotIn('private-folder', text + json.dumps(caught.exception.report))
-            self.assertEqual(list(self.root.iterdir()), [])
+            self.assertEqual(self.output_entries(), [])
 
     def test_unencodable_output_paths_are_reported_without_leaking_paths(self):
         spec, files = hdri.synthesize(CHECKER, width=128)
@@ -640,13 +673,11 @@ class CommandTests(unittest.TestCase):
             text = ''.join(traceback.format_exception(caught.exception))
             self.assertNotIn('private-folder', text + json.dumps(caught.exception.report))
             self.assertNotIn('UnicodeEncodeError', text)
-            self.assertEqual(list(self.root.iterdir()), [])
+            self.assertEqual(self.output_entries(), [])
             self.rejects('HDRI_IO', output=output)
 
-        def bad_rename(stage, destination):
-            raise UnicodeEncodeError('utf-8', str(destination), 0, 1, 'cannot encode destination')
-
-        with mock.patch.object(hdri, '_rename_no_replace', bad_rename):
+        failure = UnicodeEncodeError('utf-8', str(self.output), 0, 1, 'cannot encode destination')
+        with mock.patch.object(hdri, '_write_payload', side_effect=failure):
             rejects(self.output)
         if os.name == 'posix':
             rejects(self.root / 'a\ud800b')
@@ -660,6 +691,48 @@ class CommandTests(unittest.TestCase):
             hdri.write_set('secret\0', {}, {}, {})
 
     if os.name == 'posix':
+        def test_replacing_outer_stage_cannot_redirect_publication_or_cleanup(self):
+            write = hdri._write_payload
+            moved = self.root / 'moved'
+
+            def swap(*args):
+                write(*args)
+                outer, = self.root.glob('.hdri-*')
+                outer.rename(moved)
+                (outer / 'set').mkdir(parents=True)
+
+            with mock.patch.object(hdri, '_write_payload', swap):
+                status, result = self.generate()
+            self.assertEqual(status, 0, result)
+            self.assertEqual(json.loads((self.output / 'report.json').read_bytes()), result)
+            for item in result['files'].values():
+                data = (self.output / item['file']).read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), item['sha256'])
+                verify_texture_document(json.loads((self.output / item['record']).read_bytes()), data)
+            self.assertEqual(list(moved.iterdir()), [])
+            outer, = self.root.glob('.hdri-*')
+            self.assertEqual(list((outer / 'set').iterdir()), [])
+
+        def test_writes_and_failure_cleanup_stay_in_moved_stage(self):
+            moved = self.root / 'moved'
+
+            def interrupt(create, *args):
+                outer, = self.root.glob('.hdri-*')
+                outer.rename(moved)
+                (outer / 'set').mkdir(parents=True)
+                with create('environment.hdr') as stream:
+                    stream.write(b'partial')
+                self.assertEqual((moved / 'set/environment.hdr').read_bytes(), b'partial')
+                raise OSError('interrupted')
+
+            with mock.patch.object(hdri, '_write_payload', interrupt):
+                status, result = self.generate()
+            self.assertEqual((status, result['error']['code']), (2, 'HDRI_IO'))
+            self.assertFalse(self.output.exists())
+            self.assertEqual(list(moved.iterdir()), [])
+            outer, = self.root.glob('.hdri-*')
+            self.assertEqual(list((outer / 'set').iterdir()), [])
+
         def test_links_are_never_followed_or_replaced(self):
             loop, dangling = self.root / 'loop', self.root / 'dangling'
             loop.symlink_to(loop)
