@@ -243,9 +243,8 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
 
     @unittest.skipUnless(Path('/proc/self/status').is_file(),'Requires Linux procfs.')
     def test_process_exit_during_status_check_is_not_a_survivor(self):
-        # Real children are killed and reaped at the exact point where each
-        # race was lost, so the kernel raises the errors, not a mock.
-        original=Path.read_text
+        # Use a real procfs read race, and simulate the later cleanup race
+        # without signalling a PID after it has been released.
         def start():
             process=subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(30)'])
             self.addCleanup(process.wait);self.addCleanup(process.kill)
@@ -255,15 +254,15 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                 process.kill();process.wait()
                 with self.assertRaises(ProcessLookupError) as raised:stream.read()
                 raise raised.exception
-        def after_read(path,*args,**kwargs):
-            value=original(path,*args,**kwargs)
-            process.kill();process.wait()
-            return value
         process=start()
         with patch.object(Path,'read_text',between_open_and_read):self.assertFalse(self.living(process.pid))
         self.assertFalse(self.living(process.pid))
         process=start()
-        with patch.object(Path,'read_text',after_read):self.kill_survivor(process.pid)
+        value=Path('/proc',str(process.pid),'status').read_text()
+        process.kill();process.wait()
+        with patch.object(Path,'read_text',return_value=value),patch.object(os,'kill',side_effect=ProcessLookupError) as kill:
+            self.kill_survivor(process.pid)
+            kill.assert_called_once_with(process.pid,signal.SIGKILL)
         # A child that really survives is still reported, and still killed.
         process=start()
         self.assertTrue(self.living(process.pid))
