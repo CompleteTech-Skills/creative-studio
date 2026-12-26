@@ -463,6 +463,49 @@ class AudioDspTests(unittest.TestCase):
         self.assertEqual('AUDIO_OUTPUT', self.failure('master', '--input', source, '--destination', blocked,
                                                       '--ceiling-dbfs', '-1'))
 
+    def test_invalid_pcm_layout_is_rejected_before_publication(self):
+        source = write_wav(self.home / 'input.wav', [0, 0], channels=2)
+        good = source.read_bytes()
+        cases = {'12-bit': good[:34] + struct.pack('<H', 12) + good[36:],
+                 'wrong-alignment': good[:32] + struct.pack('<H', 2) + good[34:]}
+        if sys.version_info >= (3, 12):  # wave supports WAVE_FORMAT_EXTENSIBLE
+            pcm_guid = bytes.fromhex('01000000 0000 1000 8000 00aa00389b71')
+            extended = (b'RIFF' + struct.pack('<I', len(good) - 8 + 24) + good[8:16]
+                        + struct.pack('<IH', 40, 0xfffe) + good[22:36]
+                        + struct.pack('<HHI', 22, 16, 3) + pcm_guid + good[36:])
+            source.write_bytes(extended)
+            self.assertEqual(1, dsp.measure_wav(source)['sample_count'])
+            cases['12-valid-bits'] = extended[:38] + struct.pack('<H', 12) + extended[40:]
+        for size in (2, 6):
+            cases[f'{size}-bytes'] = (b'RIFF' + struct.pack('<I', 36 + size) + good[8:40]
+                                      + struct.pack('<I', size) + bytes(size - 2) + struct.pack('<h', 100))
+        for name, payload in cases.items():
+            source.write_bytes(payload)
+            output = self.home / (name + '.wav')
+            with self.subTest(name=name, command='measure'):
+                self.assertEqual('AUDIO_FORMAT', self.failure('measure', '--input', source))
+            with self.subTest(name=name, command='master'):
+                self.assertEqual('AUDIO_FORMAT', self.failure('master', '--input', source,
+                                                            '--destination', output, '--target-lufs', '-16'))
+                self.assertFalse(output.exists())
+            with self.subTest(name=name, command='mix'):
+                track = {'file': {'path': source.name, 'sha256': file_hash(source)}}
+                with self.assertRaisesRegex(ValueError, 'invalid PCM WAV'):
+                    self.mix(name + '-mix.wav', [track], mastering={'target_lufs': -16})
+                self.assertFalse((self.home / (name + '-mix.wav')).exists())
+
+    def test_empty_stereo_wav_with_padded_metadata_is_valid(self):
+        source = write_wav(self.home / 'empty.wav', [], channels=2)
+        good = source.read_bytes()
+        extra = b'JUNK' + struct.pack('<I', 1) + b'x\0'
+        source.write_bytes(b'RIFF' + struct.pack('<I', 36 + 2 * len(extra)) + good[8:12]
+                           + extra + good[12:36] + extra + good[36:])
+        self.assertEqual(0, dsp.measure_wav(source)['sample_count'])
+        output = self.home / 'empty-copy.wav'
+        result = dsp.master_wav(source, output, target_lufs=-16)
+        self.assertFalse(result['mastering']['normalized'])
+        self.assertEqual(read_wav(source), read_wav(output))
+
     def test_damaged_and_unsupported_inputs_use_project_errors(self):
         good = write_wav(self.home / 'good.wav', tone(440, 9000, 1)).read_bytes()
 

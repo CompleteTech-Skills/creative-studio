@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Measure 16-bit PCM loudness and, on request, normalize and limit a mix.
 
-Standard library only, so the ordinary 2D environment is enough. Nothing here
-runs in a production render unless mastering is explicitly requested. Levels are
+Standard library only, so the ordinary 2D environment is enough. Only WAV
+validation runs in a production render unless mastering is requested. Levels are
 measurements of samples, never a claim that anyone listened to the result.
 """
 from __future__ import annotations
@@ -16,6 +16,7 @@ import math
 from operator import mul
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import wave
@@ -401,6 +402,36 @@ def master(signal, path, settings):
             'before': _public(before), 'after': _public(after)}
 
 
+def check_pcm_layout(stream, source):
+    """Check fields that wave rounds to whole bytes and whole frames."""
+    # wave.open has already located the first data chunk. Walk just its
+    # header, skipping metadata (including RIFF padding) without loading it.
+    data_start = stream.tell()
+    frame_size = 2 * source.getnchannels()
+    stream.seek(12)
+    while stream.tell() + 8 <= data_start:
+        header = stream.read(8)
+        if len(header) != 8:
+            break
+        kind, size = struct.unpack('<4sI', header)
+        if kind == b'data':
+            if stream.tell() != data_start or size != source.getnframes() * frame_size:
+                raise wave.Error('Incomplete PCM frame')
+            return
+        end = stream.tell() + size + (size & 1)
+        if kind == b'fmt ':
+            fmt = stream.read(min(size, 20))
+            if len(fmt) < 16:
+                raise wave.Error('Incomplete PCM format')
+            tag, channels, alignment, bits = struct.unpack_from('<HH8xHH', fmt)
+            if bits != 16 or alignment != 2 * channels:
+                raise wave.Error('Expected aligned 16-bit PCM')
+            if tag == 0xfffe and int.from_bytes(fmt[18:20], 'little') != 16:
+                raise wave.Error('Expected 16 valid bits in extensible PCM')
+        stream.seek(end)
+    raise wave.Error('Missing PCM data')
+
+
 def _with_wave(path, use):
     """Open one local WAV without following links and pass its signal to use()."""
     path = Path(path)
@@ -417,6 +448,7 @@ def _with_wave(path, use):
                           'The input must be uncompressed signed 16-bit mono or stereo PCM.')
                     _need(MIN_RATE <= source.getframerate() <= MAX_RATE, 'AUDIO_FORMAT',
                           f'The sample rate must be from {MIN_RATE} to {MAX_RATE} Hz.')
+                    check_pcm_layout(stream, source)
                     signal = _wave_signal(source)
                     if signal.count > signal.rate * MAX_DURATION_SECONDS:
                         # A false length in the header is still a truncated WAV.

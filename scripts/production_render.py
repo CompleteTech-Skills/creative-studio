@@ -317,11 +317,13 @@ def _wave_info(root, reference, expected_rate=None):
     if reference.get("sha256") and reference["sha256"] != digest:
         raise ValueError("audio source hash changed: " + reference["path"])
     try:
-        with wave.open(str(path), "rb") as source:
+        from production_audio_dsp import check_pcm_layout
+        with path.open("rb") as stream, wave.open(stream, "rb") as source:
             info = {"sample_rate": source.getframerate(), "channels": source.getnchannels(),
                     "sample_width": source.getsampwidth(), "sample_count": source.getnframes()}
             if source.getcomptype() != "NONE" or info["sample_width"] != 2 or info["channels"] not in (1, 2):
                 raise ValueError("audio must be uncompressed PCM signed 16-bit mono or stereo WAV")
+            check_pcm_layout(stream, source)
             if not 8000 <= info["sample_rate"] <= 192000 or info["sample_count"] > MAX_AUDIO_SAMPLES:
                 raise ValueError("audio rate/sample count exceeds resource limits")
             if expected_rate and info["sample_rate"] != expected_rate:
