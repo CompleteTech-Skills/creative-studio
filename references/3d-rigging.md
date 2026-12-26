@@ -43,7 +43,11 @@ Immutable example fixtures and retained validation evidence preserve their autho
 
 Shared JSON ingestion bounds document size in encoded bytes and nesting, rejects duplicate keys and nonfinite numbers, and reports decoder failures as structured `RIG_JSON` errors. This includes the interpreter's decimal-integer conversion limit; it does not disable or raise that resource limit. String payloads count UTF-8 bytes in bounded chunks before parsing, matching byte-payload admission without allocating a full encoded copy. Invalid raw Unicode encoding produces `RIG_JSON`; JSON escape spelling retains its prior parsing semantics. Existing specific duplicate-key, nonfinite, nesting and size diagnostic codes remain distinct. Invalid input is rejected before a CLI configuration/correction operation persists state.
 
-Transforms must be finite and nonsingular. Rest transforms that contain shear or a reflection are rejected for the skeletal core; apply those transforms in an editor first. Static reflected geometry is baked with corrected winding. Original files are copied byte for byte and hash checked. `identity.json` locks the source identity, origin, fixture classification and import scale. Its complete version-1 shape and field types are validated independently of its hash. New records store the import scale as a number greater than zero and at most 10,000. Historical records with JSON `true` for unit scale remain readable under their original byte hashes. An imported procedural fixture stays a fixture when exported and reimported.
+Transforms must be finite and nonsingular. The skeletal core rejects rest shear and reflections. Apply those transforms in an editor first. When a skeleton fails because of rounding, the importer can average near-uniform bone scales while preserving rest joint positions. For example, Blender can write `1.0000235` on one axis and `1.0` on another, producing slight shear at a rotated child bone. The repair applies a relative limit of `1e-4` to rest scales, scale keys and cubic control points. It can also average an entire cubic segment when subdivision proves the evaluated curve stays within that limit. The import report warns when this repair is applied.
+
+Child translation curves are converted to the repaired parent frame. The importer bounds joint displacement over each clip using both the transformed curves and the rest offsets used by unkeyed joints. It adds displacement along the hierarchy and refuses a repair with `RIG_SHEAR` if the bound can exceed `1e-4` meters at any joint. The repair also bounds world-axis drift to `5e-4` and requires the animated axes to stay within the decomposition shear tolerance, including between keys. These bounds can refuse a repair when ancestor scales stretch different axes or when the source clip relies on those scales canceling. Skeletons that pass the original rest validation follow the existing import path.
+
+Static reflected geometry is baked with corrected winding. Original files are copied byte for byte and hash checked. `identity.json` locks the source identity, origin, fixture classification and import scale. Its complete version-1 shape and field types are validated independently of its hash. New records store the import scale as a number greater than zero and at most 10,000. Historical records with JSON `true` for unit scale remain readable under their original byte hashes. An imported procedural fixture stays a fixture when exported and reimported.
 
 glTF node admission retains the existing `abs(det(linear)) > 1e-12` admission,
 and additionally admits smaller determinants when the determinant after dividing
@@ -83,6 +87,8 @@ GLB/glTF import handles real mesh primitives and scene instances, local or embed
 Use a new, nonexistent run destination. Import captures and decodes a private exact-byte source closure, builds and reopens the complete run in a sibling staging directory, then publishes it with an exclusive rename. Changing the original source after capture cannot change the retained source or its provenance. Failure before publication leaves no partial run, and an existing or racing destination is preserved, including an empty directory. The persistent sibling writer-lock file is retained for safe future locking.
 
 When static glTF node transforms are baked into canonical geometry, normals use the inverse transpose while tangent XYZ uses the forward linear transform. Base vectors are normalized, and their morph deltas use the same per-vertex normalization denominator, preserving the direction of the transformed base plus weighted deltas. Reflections retain the existing triangle-winding correction and invert tangent handedness. This assumes an authored valid normal/tangent basis; the importer does not infer UV tangents or repair artistic shading. Direction morphs require their corresponding base attribute, and zero-length direction attributes are rejected. Original source bytes remain unchanged. These attribute checks do not establish renderer or skinned shading equivalence; independent rendering remains a separate gate.
+
+Import refuses a model whose files or folders have names that differ only in letter case or Unicode form, such as `Skin` beside `skin/base.png`, or `Textures/a.png` beside `textures/b.png`. They can be one name on Windows or macOS, so the retained copy could lose a file or stop loading on another system. The `RIG_PATH` error gives both names; use one spelling in the model and on disk. This also applies on Windows and macOS when a model spells one folder in two ways.
 
 OBJ import handles groups, materials, per-corner attributes, negative indices and planar concave polygons through deterministic ear clipping. It converts bottom-left OBJ UVs to glTF texture coordinates. Self-crossing/nonplanar polygons and partial per-face UV/normal data need explicit source repair. MTL support covers diffuse color, opacity and local PNG/JPEG diffuse textures; bake advanced MTL shader/texture options in an editor. OBJ has no skin or animation data to recover.
 
@@ -131,6 +137,17 @@ The viewer downloads a correction bound to the current revision. A later edit ma
 ## Pose, IK, face and objects
 
 FK evaluates parent-to-child TRS without mutating the rest pose. Analytical two-bone IK uses a pole target; FABRIK handles longer chains. Both measure the actual evaluated endpoint, handle unreachable targets and obey bounded iterations. Constraints include hinges, swing/twist, ball limits, locked rotation axes, translation limits, aiming and transform copying, with dependency-cycle rejection.
+
+Hinge and swing/twist limits are rest-relative radians in the ordered range
+`[-pi, pi]`; angular endpoints outside it are rejected, including ranges such
+as 0 to 270 degrees. A quaternion pose does not encode extra revolutions. An
+allowed twist stays within the range, including the equivalent +pi and -pi
+orientations. An outside twist uses the nearest endpoint around the circle. If
+both endpoints are equally distant (within floating-point precision), the
+ordinary clamp of the signed angle in `[-pi, pi)` chooses the endpoint: the
+minimum if the signed angle is below the range, otherwise the maximum. Baking
+and default GLB/glTF export reject a sampled rotation interval when its linear
+quaternion interpolation would leave a twist limit; adjust the clip or bake rate.
 
 Structural validation checks every declared IK chain, even when no clip or contact uses it. Chain IDs must be unique, bone references must exist, the ordered bones must follow direct parent relationships, and an optional target orientation must be a valid unit quaternion. Every evaluated rest-pose segment between consecutive joint origins must be strictly longer than `1e-8` meters, matching the existing solver threshold; positive authored bone head-to-tail lengths alone do not establish this separation. Both two-bone and FABRIK solvers also enforce that same length guard on the supplied runtime pose. GLB/glTF export runs declaration checks before writing output; Blender export uses that same validated native export boundary.
 
@@ -244,6 +261,8 @@ Job status and portable archives record the canonical ID and the operation's `te
 ## Resource limits, jobs and recovery
 
 Defaults: 256 MiB encoded source, 1 GiB dependencies/archive expansion, one million vertices, two million triangles, 256 bones, four influences, 128 morph targets per mesh, 64 clips, 250,000 total authored keys, 120 seconds per clip, 60 FPS, two GiB estimated processing memory, 128 solver iterations, 300 seconds per external/render operation and three attempts for a failed step.
+
+An embedded-buffer `.gltf` holds its images and geometry as base64 inside the JSON, and JSON import is limited to 32 MiB, which leaves room for about 25 MB of data. A larger `.gltf` export is refused with `RIG_LIMIT_JSON` before anything is written, and an existing file at the destination stays as it is. The error gives the size and the limit. If the `.glb` JSON chunk and total file fit the default import size limits, the error suggests exporting to `.glb`, which stores the data outside the JSON. Otherwise, reduce image sizes or split the model into smaller models.
 
 `configure --file limits.json` uses strict bounded overrides. `status` shows active/pending/failed/stale work. `resume` retries failed/interrupted operations within the attempt budget. An OS file lock gives one writer ownership; claims survive in the journal and lock ownership releases after a process crash. Cache identity covers the core rig, parameters, implementation files and retained artifact hashes. Changing a covered input makes prior results stale. Failed exports never count as independent acceptance.
 
@@ -527,6 +546,23 @@ request. An unsupported requested side fails rather than inventing a wing. A
 one-sided pose does not automatically mirror to the other side. Finger spread and
 tail phase follow parent-to-child hierarchy, so reordering the serialized bone
 array does not change those authored motions.
+
+For the humanoid template, finger controls assume a rest hand in the XY plane,
+with the finger row along Z and palms facing inward toward the body (and down in
+the A-pose). Curl bends toward that palm normal; positive spread separates the
+fingertips and negative spread brings them closer. The existing template places
+the thumb at the rear (-Z) and the pinky at the front (+Z) on both hands; this
+is a stylized ordering, not an anatomical thumb placement for an inward palm.
+The template geometry and stored poses and clips are unchanged. Newly evaluated
+humanoid finger controls use the corrected axes, so procedural callers that
+recreate poses will see different finger motion. The controller recognizes a
+complete five-finger row with a shared parent, increasing Z from thumb to pinky,
+and segments in the XY plane pointing outward on the appropriate side. It also
+recognizes that layout on a rig labeled custom, including older template
+corrections. Other archetypes and hands outside this convention retain the
+previous control axes. Imported or custom humanoid hands with a different
+rest plane or finger ordering need individually authored controls; this
+convention is not a general anatomical inference.
 
 For imported wing joints, the twist axis follows the authored head-to-tail
 direction in the space where rotation acts after local rest scale. The full
