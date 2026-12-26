@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -192,9 +193,82 @@ class ContractTests(unittest.TestCase):
         report = self.rejects(pattern(panel('a', SQUARE), panel('b', bad['bow tie'])), 'OUTLINE')
         self.assertEqual({report['asset'], report['observed']}, {'/panels/1/contour_m/0', '/panels/1/contour_m/2'})
 
+    def test_outline_sweep_matches_all_pairs_on_seeded_polygons(self):
+        # Integer-grid polygons avoid float ambiguity while catching sweep-line sorting faults.
+        def cross(o, a, b):
+            return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+        def on_segment(p, a, b):
+            return (cross(a, b, p) == 0 and min(a[0], b[0]) <= p[0] <= max(a[0], b[0])
+                    and min(a[1], b[1]) <= p[1] <= max(a[1], b[1]))
+
+        def segments_meet(a, b, c, d):
+            d1, d2, d3, d4 = cross(a, b, c), cross(a, b, d), cross(c, d, a), cross(c, d, b)
+            if (d1 > 0) != (d2 > 0) and (d3 > 0) != (d4 > 0):
+                return True
+            return on_segment(c, a, b) or on_segment(d, a, b) or on_segment(a, c, d) or on_segment(b, c, d)
+
+        def simple_ccw(points):
+            n = len(points)
+            area = sum(points[i][0] * points[(i + 1) % n][1] - points[(i + 1) % n][0] * points[i][1] for i in range(n))
+            if area <= 0:
+                return False
+            for i in range(n):
+                a, b = points[i], points[(i + 1) % n]
+                for j in range(i + 1, n):
+                    c, d = points[j], points[(j + 1) % n]
+                    if j == i + 1:
+                        if on_segment(a, c, d) or on_segment(d, a, b):
+                            return False
+                    elif i == 0 and j == n - 1:
+                        if on_segment(c, a, b) or on_segment(b, c, d):
+                            return False
+                    elif segments_meet(a, b, c, d):
+                        return False
+            return True
+
+        rng = random.Random(1060)
+        valid_count = invalid_count = 0
+        for _ in range(300):
+            n = rng.randint(4, 8)
+            pts = []
+            while len(pts) < n:
+                candidate = (rng.randint(0, 10), rng.randint(0, 10))
+                if candidate not in pts:
+                    pts.append(candidate)
+            # Ensure positive area so direction alone does not mask crossing checks.
+            area = sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+            if area == 0:
+                continue
+            if area < 0:
+                pts.reverse()
+            expected = simple_ccw(pts)
+            # Scale by 0.1 m so grid step (100 mm) is far above MIN_EDGE_M (1 mm) and MIN_GAP_M (0.1 mm).
+            scaled = [[x * .1, y * .1] for x, y in pts]
+            try:
+                validate_contract(pattern(panel('a', scaled)))
+                observed = True
+            except RigError as exc:
+                self.assertEqual(exc.report['code'], 'CLOTH_PATTERN_OUTLINE')
+                observed = False
+            self.assertEqual(observed, expected, pts)
+            valid_count += observed
+            invalid_count += not observed
+        self.assertGreater(valid_count, 20)
+        self.assertGreater(invalid_count, 100)
+
     def test_edges_have_a_length_and_outlines_a_direction(self):
-        for points in (SQUARE + SQUARE[:1], SQUARE[:2] + SQUARE[1:], [[0, 0], [.0009, 0], [1, 1]]):
+        for points in (SQUARE + SQUARE[:1], SQUARE[:2] + SQUARE[1:], [[0, 0], [.0009, 0], [1, 1]],
+                       [[.008, 0], [.0089, 0], [.009, .01]]):
             self.assertIn('too short', self.rejects(pattern(panel('a', points)), 'OUTLINE')['message'])
+        # 0.009 - 0.008 rounds below 0.001 in float64, yet the edge is exactly 1 mm long.
+        validate_contract(pattern(panel('a', [[.008, 0], [.009, 0], [.009, .01]])))
+        # Similarly, 0.0009 - 0.0008 rounds below 0.0001 yet is an exact 0.1 mm gap between two >= 1 mm edges.
+        outer = [[0, .0008], [.1, .0008], [.1, .1], [0, .1]]
+        cutout_ok = dict(id='c', contour_m=[[.01, .0009], [.09, .0009], [.09, .09], [.01, .09]])
+        cutout_bad = dict(id='c', contour_m=[[.01, .00089], [.09, .00089], [.09, .09], [.01, .09]])
+        validate_contract(pattern(dict(panel('a', outer), cutouts=[cutout_ok])))
+        self.rejects(pattern(dict(panel('a', outer), cutouts=[cutout_bad])), 'OUTLINE')
         self.rejects(pattern(panel('a', SQUARE[::-1])), 'OUTLINE', '/panels/0/contour_m')
         for name in ('cutouts', 'darts'):
             value = tunic()
@@ -230,6 +304,19 @@ class ContractTests(unittest.TestCase):
         # The legs from the tips to the two sides must be equally long, within half a millimeter.
         self.rejects(edit(tunic(), {place + '/3': [.09, .23]}), 'SEAM_LENGTH', '/' + place)
         validate_contract(edit(tunic(), {place + '/3': [.09, .2203]}))
+        # A multi-edge curved dart where each edge pair differs by < 0.5 mm, but the total legs differ by > 0.5 mm.
+        steps = 20
+        right_leg = [[.5 + .04 * math.sin(math.pi * i / steps), .1 + .8 * i / steps] for i in range(steps + 1)]
+        left_leg = [[.5 - .055 * math.sin(math.pi * i / steps), .1 + .8 * i / steps]
+                    for i in range(steps - 1, 0, -1)]
+        curved_dart = right_leg + left_leg
+        # Confirm every individual pair is within 0.5 mm, while total leg lengths differ by more than 0.5 mm.
+        pair_diffs = [abs(math.dist(curved_dart[a], curved_dart[(a + 1) % len(curved_dart)])
+                          - math.dist(curved_dart[b], curved_dart[(b + 1) % len(curved_dart)]))
+                      for a, b in dart_edges(dict(contour_m=curved_dart))]
+        self.assertLess(max(pair_diffs), 5e-4)
+        self.rejects(pattern(dict(panel('a', SQUARE), darts=[dict(id='d', contour_m=curved_dart)])),
+                     'SEAM_LENGTH', '/panels/0/darts/0/contour_m')
 
     def test_limits(self):
         def ring(count, radius=1):
@@ -264,19 +351,22 @@ class ContractTests(unittest.TestCase):
         validate_contract(edit(tunic(), {'panels/1/darts': tunic()['panels'][0]['darts']}))
 
     def test_seams_name_real_panels_and_edges(self):
+        tunic_doc = tunic()
+        panel_counts = {item['id']: len(item['contour_m']) for item in tunic_doc['panels']}
         for side in 'ab':
             for wrong in ('sleeve', 'Front'):
-                self.rejects(edit(tunic(), {'seam_pairs/2/panel_' + side: wrong}), 'SEAM_PANEL',
+                self.rejects(edit(tunic_doc, {'seam_pairs/2/panel_' + side: wrong}), 'SEAM_PANEL',
                              '/seam_pairs/2/panel_' + side)
             place = f'seam_pairs/0/edge_range_{side}/'
-            self.rejects(edit(tunic(), {place + 'first_edge': 13}), 'SEAM_RANGE', f'/{place}first_edge')
-            self.rejects(edit(tunic(), {place + 'edge_count': 14}), 'SEAM_RANGE', f'/{place}edge_count')
+            count = panel_counts[tunic_doc['seam_pairs'][0]['panel_' + side]]
+            self.rejects(edit(tunic_doc, {place + 'first_edge': count}), 'SEAM_RANGE', f'/{place}first_edge')
+            self.rejects(edit(tunic_doc, {place + 'edge_count': count + 1}), 'SEAM_RANGE', f'/{place}edge_count')
             for field in ('first_edge', 'edge_count'):
                 for wrong in (-1, 1.0, 5000, True, None):
-                    self.rejects(edit(tunic(), {place + field: wrong}), 'SCHEMA', f'/{place}{field}')
-            self.rejects(edit(tunic(), {place + 'edge_count': 0}), 'SCHEMA', f'/{place}edge_count')
+                    self.rejects(edit(tunic_doc, {place + field: wrong}), 'SCHEMA', f'/{place}{field}')
+            self.rejects(edit(tunic_doc, {place + 'edge_count': 0}), 'SCHEMA', f'/{place}edge_count')
         for wrong in (None, 1, 'true'):
-            self.rejects(edit(tunic(), {'seam_pairs/0/flip_direction': wrong}), 'SCHEMA')
+            self.rejects(edit(tunic_doc, {'seam_pairs/0/flip_direction': wrong}), 'SCHEMA')
 
     def test_both_sides_have_the_same_edges_and_each_is_sewn_once(self):
         a, b = panel('a', SQUARE), panel('b', SQUARE)
@@ -321,14 +411,30 @@ class ContractTests(unittest.TestCase):
                     self.assertEqual(report['observed'], [width, 1])
         for wrong in (-.1, 3.1, None):
             self.rejects(gathered(1, wrong), 'SCHEMA', '/seam_pairs/0/max_ease_fraction')
+        # Multi-edge seams cannot hide total length drift behind per-edge rounding slack.
+        def strip(name, count, step):
+            bottom = [[i * step, 0] for i in range(count + 1)]
+            return panel(name, bottom + [[count * step, .2], [0, .2]])
+
+        for count, short_step, long_step, ok_ease in ((20, .02, .02049, .03), (100, .005, .00549, .1)):
+            with self.subTest(count=count, short_step=short_step, long_step=long_step):
+                a, b = strip('a', count, short_step), strip('b', count, long_step)
+                report = self.rejects(pattern(a, b, seams=[seam('s', 'a', 0, 'b', 0, count, ease=0)]),
+                                      'SEAM_LENGTH', '/seam_pairs/0')
+                self.assertAlmostEqual(report['observed'][0], count * short_step, places=9)
+                self.assertAlmostEqual(report['observed'][1], count * long_step, places=9)
+                validate_contract(pattern(a, b, seams=[seam('s', 'a', 0, 'b', 0, count, ease=ok_ease)]))
+        # When total difference stays within a single 0.5 mm allowance, ease=0 still passes.
+        validate_contract(pattern(strip('a', 20, .02), strip('b', 20, .02002),
+                                  seams=[seam('s', 'a', 0, 'b', 0, 20, ease=0)]))
 
     def test_a_garment_has_an_outer_side(self):
         # A tube of one panel: its left side meets its right side.
         validate_contract(pattern(panel('a', SQUARE), seams=[seam('s', 'a', 1, 'a', 3)]))
         self.rejects(pattern(panel('a', SQUARE), seams=[seam('s', 'a', 1, 'a', 3, flip=False)]), 'SEAM_TWIST',
                      '/seam_pairs/0/flip_direction')
-        # One wrong direction among the four seams of the tunic is found, whichever it is.
-        for index in range(4):
+        # One wrong direction among the seams of the tunic is found, whichever it is.
+        for index in range(len(tunic()['seam_pairs'])):
             self.rejects(edit(tunic(), {f'seam_pairs/{index}/flip_direction': False}), 'SEAM_TWIST')
         # A facing lies on the panels it is sewn to, so all its seams run the other way.
         names, square = 'abcd', [panel(name, SQUARE) for name in 'abcd']
@@ -342,6 +448,22 @@ class ContractTests(unittest.TestCase):
                         self.rejects(pattern(*square, seams=order), 'SEAM_TWIST', '/seam_pairs/3/flip_direction')
                     else:
                         validate_contract(pattern(*square, seams=order))
+        # All 64 direction choices on 4 panels each sewn to the other 3 (complete graph K4),
+        # verified against a brute-force search over every panel orientation.
+        hex_panels = [panel(name, [[0, 0], [1, 0], [1.5, .5], [1, 1], [0, 1], [-.5, .5]]) for name in names]
+        edges = ((0, 1, 0, 0), (2, 3, 0, 0), (0, 2, 1, 1), (1, 3, 1, 1), (0, 3, 2, 2), (1, 2, 2, 2))
+        for mask in range(64):
+            flips = [bool(mask & (1 << bit)) for bit in range(6)]
+            # Valid iff there exist panel turns t[0..3] in {0, 1} such that t[u] ^ t[v] == (not flip).
+            expected = any(all(((turns >> u) & 1) ^ ((turns >> v) & 1) == (not flip)
+                               for (u, v, _, _), flip in zip(edges, flips))
+                           for turns in range(16))
+            seams = [seam(f'k{i}', names[u], ea, names[v], eb, flip=flip)
+                     for i, ((u, v, ea, eb), flip) in enumerate(zip(edges, flips))]
+            if expected:
+                validate_contract(pattern(*hex_panels, seams=seams))
+            else:
+                self.rejects(pattern(*hex_panels, seams=seams), 'SEAM_TWIST')
 
     def test_a_neckline_dart_is_a_seam_within_one_panel(self):
         # A notch from the top edge down to (0.5, 0.7), closed by sewing edge 3 to edge 4.
@@ -354,16 +476,22 @@ class ContractTests(unittest.TestCase):
         dart = [[.8, .2], [.85, .5], [.8, .8], [.75, .5]]
         a = dict(panel('a', SQUARE), cutouts=[dict(id='h', contour_m=square)], darts=[dict(id='d', contour_m=dart)])
         b = panel('b', SQUARE)
-        for point in ([.2, .2], [0, 0], [.5, 1], [.4, .5], [.8, .2], [.5, 1.00005]):
-            validate_contract(pattern(a, b, tacks=[tack('t', 'a', point, 'b', [.5, .5])]))
-            validate_contract(pattern(a, b, tacks=[tack('t', 'b', [.5, .5], 'a', point, .1)]))
-        for point in ([.5, .5], [.8, .5], [1.1, .5], [.5, 1.0002], [-3, 0]):
-            with self.subTest(point=point):
+        slanted = [.8 + (.85 - .8) / 3, .2 + (.5 - .2) / 3]
+        for point in ([.2, .2], [0, 0], [.5, 1], [.4, .5], [.5, .6], [.8, .2], slanted, [.5, .99995], [.39995, .5]):
+            with self.subTest(accepted=point):
+                validate_contract(pattern(a, b, tacks=[tack('t', 'a', point, 'b', [.5, .5])]))
+                validate_contract(pattern(a, b, tacks=[tack('t', 'b', [.5, .5], 'a', point, .1)]))
+        for point in ([.5, .5], [.8, .5], [1.1, .5], [.5, 1.0002], [.5, 1.00005], [.5, 1 + 1e-6], [-1e-5, .5],
+                      [.40005, .5], [.4 + 1e-6, .5], [.5, .59995], [.8, .20005], [.75 + 1e-5, .5], [-3, 0]):
+            with self.subTest(rejected=point):
                 self.rejects(pattern(a, b, tacks=[tack('t', 'a', point, 'b', [.5, .5])]), 'TACK', '/tacks/0/point_a_m')
                 self.rejects(pattern(a, b, tacks=[tack('t', 'b', [.5, .5], 'a', point)]), 'TACK', '/tacks/0/point_b_m')
         # The same coordinates are two points on two panels, but one point on one panel.
         validate_contract(pattern(a, b, tacks=[tack('t', 'a', [0, 0], 'b', [0, 0])]))
         self.rejects(pattern(a, tacks=[tack('t', 'a', [0, 0], 'a', [.0005, 0])]), 'TACK', '/tacks/0/point_b_m')
+        # 0.009 - 0.008 rounds below 0.001 in float64, yet the points are exactly 1 mm apart; 0.9 mm still fails.
+        validate_contract(pattern(a, tacks=[tack('t', 'a', [.008, 0], 'a', [.009, 0])]))
+        self.rejects(pattern(a, tacks=[tack('t', 'a', [.008, 0], 'a', [.0089, 0])]), 'TACK', '/tacks/0/point_b_m')
         validate_contract(pattern(a, tacks=[tack('t', 'a', [0, 0], 'a', [1, 0])]))
         for side in 'ab':
             self.rejects(edit(tunic(), {'tacks/0/panel_' + side: 'sleeve'}), 'TACK', '/tacks/0/panel_' + side)
@@ -393,6 +521,13 @@ class ContractTests(unittest.TestCase):
         self.assertPoint(place_point(wrapped, [.1 + radius * math.pi / 2, .6]), (1.5, 2.4, 3))
         turned = dict(wrapped, rotation=[0, 1, 0, 0])
         self.assertPoint(place_point(turned, [.1 + radius * math.pi / 2, .6]), (.5, 2.4, 3))
+        # A wrapped panel rotated around X and around the slanted axis (1, 1, 1) tests nonzero z terms.
+        wx, wy, wz = radius * math.sin(.3 / radius), .4, radius * math.cos(.3 / radius)
+        self.assertPoint(place_point(dict(wrapped, rotation=[half, 0, 0, half]), [.4, .6]),
+                         (1 + wx, 2 - wz, 3 + wy))
+        # 120 degrees around (1, 1, 1) permutes (x, y, z) -> (z, x, y).
+        self.assertPoint(place_point(dict(wrapped, rotation=[.5, .5, .5, .5]), [.4, .6]),
+                         (1 + wz, 2 + wx, 3 + wy))
         # The outer side, from which the outline runs counterclockwise, faces away from the axis.
         origin, right, up = (place_point(dict(wrapped, translation_m=[0, 0, 0]), point)
                              for point in ([.3, .2], [.3001, .2], [.3, .2001]))
@@ -403,17 +538,35 @@ class ContractTests(unittest.TestCase):
     def test_panels_meet_where_they_are_sewn(self):
         value = tunic()
         panels = {item['id']: item for item in value['panels']}
+        dart_seams = 0
         for item in value['seam_pairs']:
             a, b = panels[item['panel_a']], panels[item['panel_b']]
             (first, second), = seam_edges(item, len(a['contour_m']), len(b['contour_m']))
             corners = [[place_point(side['placement'], side['contour_m'][(edge + step) % len(side['contour_m'])])
                         for step in (0, 1)] for side, edge in ((a, first), (b, second))]
-            for start, end in zip(corners[0], reversed(corners[1])):
-                # Same side of the body and same height; only the gap from front to back is left to pull shut.
-                self.assertAlmostEqual(start[0], end[0], places=9)
-                self.assertAlmostEqual(start[1], end[1], places=9)
-                self.assertAlmostEqual(start[2], -end[2], places=9)
-                self.assertGreater(start[2], 0)
+            if item['panel_a'] == item['panel_b']:
+                # Within-panel neckline dart: tips coincide and mouths sit at the same height on the back panel.
+                dart_seams += 1
+                mouth_a, tip_a = corners[0]
+                tip_b, mouth_b = corners[1]
+                self.assertPoint(tip_a, tip_b)
+                self.assertAlmostEqual(mouth_a[1], mouth_b[1], places=9)
+                self.assertLess(mouth_a[2], 0)
+                self.assertLess(math.dist(mouth_a, mouth_b), .015)
+            else:
+                for start, end in zip(corners[0], reversed(corners[1])):
+                    # Same side of the body and same height; only the gap from front to back is left to pull shut.
+                    self.assertAlmostEqual(start[0], end[0], places=9)
+                    self.assertAlmostEqual(start[1], end[1], places=9)
+                    self.assertAlmostEqual(start[2], -end[2], places=9)
+                    self.assertGreater(start[2], 0)
+        self.assertEqual(dart_seams, 2)
+        # The example neck-stay tack must be shorter than the starting separation on the wrapped back panel.
+        stay, = value['tacks']
+        back = panels[stay['panel_a']]
+        start_gap = math.dist(place_point(back['placement'], stay['point_a_m']),
+                              place_point(back['placement'], stay['point_b_m']))
+        self.assertLess(stay['max_distance_m'], start_gap)
 
     def test_placement_is_possible(self):
         place = 'panels/0/placement/'
@@ -471,6 +624,12 @@ class ContractTests(unittest.TestCase):
         for _ in range(100):
             deep = [deep]
         self.rejects(edit(tunic(), {'panels': deep}), 'RIG_JSON_DEPTH')
+
+    def test_guide_is_linked_from_skill_entry_point(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        _, _, section = skill.partition('## 3D document foundations')
+        self.assertIn('(references/cloth-pattern-contracts.md)', section)
+        self.assertTrue((ROOT / 'references/cloth-pattern-contracts.md').is_file())
 
     def test_generated_schemas_are_registered_valid_and_independent(self):
         from jsonschema import Draft202012Validator

@@ -91,9 +91,13 @@
         [0.2, 0.5],
         [0.19, 0.62],
         [0.08, 0.66],
-        [0.05, 0.64],
+        [0.056, 0.64],
+        [0.05, 0.58],
+        [0.044, 0.64],
         [0, 0.62],
-        [-0.05, 0.64],
+        [-0.044, 0.64],
+        [-0.05, 0.58],
+        [-0.056, 0.64],
         [-0.08, 0.66],
         [-0.19, 0.62],
         [-0.2, 0.5],
@@ -122,7 +126,7 @@
       },
       "panel_b": "back",
       "edge_range_b": {
-        "first_edge": 12,
+        "first_edge": 16,
         "edge_count": 1
       },
       "flip_direction": true,
@@ -152,7 +156,7 @@
       },
       "panel_b": "back",
       "edge_range_b": {
-        "first_edge": 9,
+        "first_edge": 13,
         "edge_count": 1
       },
       "flip_direction": true,
@@ -172,6 +176,36 @@
       },
       "flip_direction": true,
       "max_ease_fraction": 0
+    },
+    {
+      "id": "neck-dart-1",
+      "panel_a": "back",
+      "edge_range_a": {
+        "first_edge": 6,
+        "edge_count": 1
+      },
+      "panel_b": "back",
+      "edge_range_b": {
+        "first_edge": 7,
+        "edge_count": 1
+      },
+      "flip_direction": true,
+      "max_ease_fraction": 0
+    },
+    {
+      "id": "neck-dart-2",
+      "panel_a": "back",
+      "edge_range_a": {
+        "first_edge": 10,
+        "edge_count": 1
+      },
+      "panel_b": "back",
+      "edge_range_b": {
+        "first_edge": 11,
+        "edge_count": 1
+      },
+      "flip_direction": true,
+      "max_ease_fraction": 0
     }
   ],
   "tacks": [
@@ -181,7 +215,7 @@
       "point_a_m": [-0.08, 0.66],
       "panel_b": "back",
       "point_b_m": [0.08, 0.66],
-      "max_distance_m": 0.16
+      "max_distance_m": 0.13
     }
   ]
 }

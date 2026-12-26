@@ -23,6 +23,11 @@ LIMITS = dict(panels=64, points_per_panel=1024, points=8192, cutouts_per_panel=6
 # A shorter edge, or a narrower strip of cloth or gap, cannot be meshed without needles.
 MIN_EDGE_M = 1e-3
 MIN_GAP_M = 1e-4
+# Floating-point margins so exact limits (e.g. 0.009 - 0.008 m) and boundary points are not rejected by rounding.
+_RELATIVE_EPS = 1e-9
+_MIN_EDGE = MIN_EDGE_M * (1 - _RELATIVE_EPS)
+_MIN_GAP = MIN_GAP_M * (1 - _RELATIVE_EPS)
+_BOUNDARY_EPS = 1e-11
 # Two sides this close in length count as equal; a finished seam may stay open by twice as much.
 LENGTH_TOLERANCE_M = 5e-4
 # Every record repeats its block, so a reader never has to guess a unit, an axis or a definition.
@@ -204,17 +209,17 @@ def _distance(point, start, end):
 def _too_close(a, b, c, d):
     """Whether the edges ab and cd cross, or come closer than MIN_GAP_M."""
     first, second = _side(a, b, c), _side(a, b, d)
-    if min(first, second) >= MIN_GAP_M or max(first, second) <= -MIN_GAP_M:
+    if min(first, second) >= _MIN_GAP or max(first, second) <= -_MIN_GAP:
         return False
     third, fourth = _side(c, d, a), _side(c, d, b)
-    if min(third, fourth) >= MIN_GAP_M or max(third, fourth) <= -MIN_GAP_M:
+    if min(third, fourth) >= _MIN_GAP or max(third, fourth) <= -_MIN_GAP:
         return False
     return ((first > 0) != (second > 0) and (third > 0) != (fourth > 0)
-            or min(_distance(c, a, b), _distance(d, a, b), _distance(a, c, d), _distance(b, c, d)) < MIN_GAP_M)
+            or min(_distance(c, a, b), _distance(d, a, b), _distance(a, c, d), _distance(b, c, d)) < _MIN_GAP)
 
 
 def _inside(point, outline):
-    """Even-odd rule. The point is never close to the outline, so rounding does not matter."""
+    """Even-odd rule for points clear of the outline."""
     x, y = point
     inside = False
     for (ax, ay), (bx, by) in zip(outline, outline[1:] + outline[:1]):
@@ -235,7 +240,7 @@ def _outlines(panel, where):
     for place, points in outlines:
         for index, (start, end) in enumerate(zip(points, points[1:] + points[:1])):
             length = math.dist(start, end)
-            _check(length >= MIN_EDGE_M, 'OUTLINE', 'An edge is too short. The last point must not repeat the first.',
+            _check(length >= _MIN_EDGE, 'OUTLINE', 'An edge is too short. The last point must not repeat the first.',
                    f'{place}/{index}', expected=MIN_EDGE_M, observed=length)
             edges.append((min(start[0], end[0]), place, index, len(points), start, end))
     # Sorted by their left end, an edge can only meet those that start before its right end.
@@ -250,9 +255,9 @@ def _outlines(panel, where):
             step = (number - index) % count if place == other else 0
             if step == 1:
                 # Neighbors share a point. They must not fold back onto each other.
-                near = min(_distance(a, c, d), _distance(d, a, b)) < MIN_GAP_M
+                near = min(_distance(a, c, d), _distance(d, a, b)) < _MIN_GAP
             elif step and step == count - 1:
-                near = min(_distance(c, a, b), _distance(b, c, d)) < MIN_GAP_M
+                near = min(_distance(c, a, b), _distance(b, c, d)) < _MIN_GAP
             else:
                 near = _too_close(a, b, c, d)
             if near:
@@ -277,12 +282,19 @@ def _unique(items, where):
 
 
 def _same_length(points_a, points_b, pairs, ease, where):
+    side_a, side_b = [], []
     for a, b in pairs:
         lengths = [math.dist(points[edge], points[(edge + 1) % len(points)])
                    for points, edge in ((points_a, a), (points_b, b))]
         _check(max(lengths) <= min(lengths) * (1 + ease) + LENGTH_TOLERANCE_M, 'SEAM_LENGTH',
                f'Edge {a} is sewn to edge {b}, but their lengths differ too much.', where,
                expected=dict(max_ease_fraction=ease), observed=lengths)
+        side_a.append(lengths[0])
+        side_b.append(lengths[1])
+    totals = [math.fsum(side_a), math.fsum(side_b)]
+    _check(max(totals) <= min(totals) * (1 + ease) + LENGTH_TOLERANCE_M, 'SEAM_LENGTH',
+           'The two sides differ too much in total length.', where,
+           expected=dict(max_ease_fraction=ease), observed=totals)
 
 
 def _pattern(value):
@@ -349,7 +361,7 @@ def _seams(seams, contours):
 def _on_cloth(point, panel):
     """Whether a panel has cloth at this point. Its edges belong to it."""
     outlines = [panel['contour_m'], *(item['contour_m'] for item in (*panel['cutouts'], *panel['darts']))]
-    if any(_distance(point, start, end) < MIN_GAP_M for points in outlines
+    if any(_distance(point, start, end) <= _BOUNDARY_EPS for points in outlines
            for start, end in zip(points, points[1:] + points[:1])):
         return True
     return _inside(point, outlines[0]) and not any(_inside(point, hole) for hole in outlines[1:])
@@ -364,7 +376,7 @@ def _tacks(tacks, panels):
             _check(name in panels, 'TACK', 'The pattern has no panel with this ID.', f'{where}/panel_{side}')
             _check(_on_cloth(tack[f'point_{side}_m'], panels[name]), 'TACK', 'The panel has no cloth at this point.',
                    f'{where}/point_{side}_m')
-        _check(tack['panel_a'] != tack['panel_b'] or math.dist(tack['point_a_m'], tack['point_b_m']) >= MIN_EDGE_M,
+        _check(tack['panel_a'] != tack['panel_b'] or math.dist(tack['point_a_m'], tack['point_b_m']) >= _MIN_EDGE,
                'TACK', 'A tack needs two different points.', where + '/point_b_m', expected=MIN_EDGE_M)
 
 

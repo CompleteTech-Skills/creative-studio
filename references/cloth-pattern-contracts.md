@@ -60,23 +60,30 @@ large panel is valid, so a mesher has to set its own limit on triangles.
 
 A dart inside a panel is an outline of cloth that is taken away, with an even number of points. The
 first point and the one halfway are its tips. The two legs between them are sewn together: of `n`
-edges, edge `i` is sewn to edge `n - 1 - i`. `dart_edges` returns these pairs. The two edges of a
-pair must be equally long.
+edges, edge `i` is sewn to edge `n - 1 - i`. `dart_edges` returns these pairs. Both each pair of
+edges and the two legs as a whole must be equally long, within 0.5 mm of slack for rounded
+coordinates.
 
 A dart that starts at the outline is part of the outline: cut the notch into `contour_m` and sew
 its two sides together with a seam that names the same panel twice. A neckline dart is one of
-these.
+these; the back panel of `examples/cloth-pattern/tunic.json` includes two 12 mm neckline darts
+sewn this way.
 
 ## Seams
 
-- A range starts at `first_edge` and covers `edge_count` edges in outline order. It may pass the
-  last edge and go on at edge 0. Both sides have the same number of edges.
+- A range indexes only the panel's outer `contour_m`, starting at `first_edge` and covering
+  `edge_count` edges in outline order. It may pass the last edge and go on at edge 0. Both sides
+  have the same number of edges.
 - Edges are sewn one to one, so corners meet corners. `seam_edges` returns the pairs.
 - `flip_direction` is true when the start of range a meets the end of range b. That is the normal
   seam between two neighboring panels, because both outlines run counterclockwise. It is false when
   start meets start, as for a facing or a pocket that lies on the other panel.
 - `max_ease_fraction` says how much longer one side may be, for gathers and sleeve caps. It is
-  checked for each pair of edges, with 0.5 mm of slack for rounded coordinates.
+  checked for each pair of edges and for the two whole sides together, each with 0.5 mm of slack
+  for rounded coordinates so the slack does not add up across many short edges.
+- Only edges of the panel's outer `contour_m` can be sewn, not edges of a cutout. To sew a collar,
+  facing or neckline dart to a cutout neckline (such as in a one-piece poncho), cut the panel so
+  that the neckline is part of its outer `contour_m` and sew the cut together.
 - An edge can be sewn only once, so a seam through three layers cannot be described yet.
 - A direction that leaves the joined panels without an outer side, like a twisted ring, is
   refused. This finds one wrong `flip_direction` among several, but not a set that is wrong
@@ -95,8 +102,11 @@ that length: the points may come closer, but not move further apart.
 
 Seams alone do not keep a garment in place. On sloped shoulders, a top that is held only by
 straight shoulder and side seams slides outward and its neckline opens. A neckline dart takes in
-the inner edge. A tack across the neck, like `neck-stay` in the example, keeps the two straps from
-moving apart.
+the inner edge. A tack pulls in only when `max_distance_m` is shorter than the unconstrained
+distance between its points on the draped cloth; set to the flat or starting distance, it stays
+slack and only stops the neckline from opening further. In the tunic example, the two 12 mm back
+neckline darts and the 130 mm `neck-stay` tack (shorter than the ~156 mm starting separation across
+the wrapped back panel) work together to keep the straps from sliding apart.
 
 Both points must be on cloth: inside the outline or on it, and not in a cutout or a dart. A mesher
 puts a vertex at each of them. A tack cannot hold the cloth to the body; that is left to the
