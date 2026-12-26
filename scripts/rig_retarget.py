@@ -7,7 +7,7 @@ from rig_animation import clip_from_poses, evaluate_animation, validate_animatio
 from rig_constraints import apply_constraints
 from rig_contracts import validate_contract
 from rig_errors import require
-from rig_math import decompose, qinverse, qmul, quaternion
+from rig_math import decompose, qinverse, qmatrix, qmul, quaternion
 from rig_skeleton import evaluate_fk, hierarchy_order, neutral_pose
 
 
@@ -52,6 +52,7 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
     src_bones = {b['id']: b for b in source.skeleton['bones']};dst_bones = {b['id']: b for b in target.skeleton['bones']}
     require(set(mapping) <= set(src_bones) and set(reverse) <= set(dst_bones), 'RIG_RETARGET_MAPPING', 'Retarget mapping references missing joints.')
     source_world = evaluate_fk(source.skeleton, pose);result = neutral_pose(target.skeleton, pose['id']+'-retargeted')
+    source_rest = evaluate_fk(source.skeleton);target_rest = evaluate_fk(target.skeleton)
     for name in hierarchy_order(target.skeleton):
         if name not in reverse:continue
         original = reverse[name];bone = dst_bones[name]
@@ -63,6 +64,11 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
         if 'translation' in incoming:
             scale = profile['root_scale'] if name == target.skeleton['root'] else bone['length']/src_bones[original]['length']
             delta = np.asarray(incoming['translation'])-src_bones[original]['rest']['translation']
+            if parent:
+                source_parent = src_bones[original]['parent']
+                source_q = decompose(source_rest[source_parent])['rotation'] if source_parent else [0, 0, 0, 1]
+                target_q = decompose(target_rest[parent])['rotation']
+                delta = qmatrix(qmul(qinverse(target_q), source_q)) @ delta
             values['translation'] = (np.asarray(bone['rest']['translation'])+delta*scale).tolist()
         if 'scale' in incoming:
             values['scale'] = (np.asarray(bone['rest']['scale'])*np.asarray(incoming['scale'])/src_bones[original]['rest']['scale']).tolist()

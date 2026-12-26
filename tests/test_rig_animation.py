@@ -10,6 +10,7 @@ from rig_math import decompose
 from rig_math import axis_angle,qangle
 from rig_facial import apply_expressions
 from rig_retarget import build_retarget_profile,retarget_animation,retarget_pose
+from rig_demo import create_demo
 from rig_skinning import evaluate_deformation
 from rig_errors import RigError
 
@@ -73,6 +74,31 @@ class RigAnimationTests(unittest.TestCase):
         with self.assertRaises(RigError):build_retarget_profile(self.rig,target)
         profile['source_rig']='wrong'
         with self.assertRaises(RigError):retarget_animation(self.rig,target,'bend',profile=profile)
+
+    def test_retarget_translation_uses_parent_rest_orientation(self):
+        source=self.rig;target=fixture(self.temp.name,name='turned-target')
+        for rig in (source,target):
+            rig.skeleton['bones'][1]['rest']['translation']=[0.,.5,0.]
+        target.skeleton['bones'][0]['rest']['rotation']=axis_angle([0,1,0],math.pi/2).tolist()
+        target.skeleton['bones'][1]['rest']['rotation']=axis_angle([0,1,0],-math.pi/2).tolist()
+        pose=neutral_pose(source.skeleton)
+        pose['bones']['b1']={'translation':[0.,.5,.3]}
+        result=retarget_pose(source,target,pose,build_retarget_profile(source,target))
+        np.testing.assert_allclose(evaluate_fk(target.skeleton,result)['b1'][:3,3],
+                                   [0.,.5,.3],rtol=0,atol=1e-5)
+        np.testing.assert_allclose(result['bones']['b1']['translation'],[-.3,.5,0.],rtol=0,atol=1e-8)
+
+    def test_retarget_matching_parent_frames_keep_proportional_translation(self):
+        source,_=create_demo(self.temp.name+'/source-human','humanoid',identifier='source-human',animate=False)
+        target,_=create_demo(self.temp.name+'/target-human','humanoid',identifier='target-human',
+                             proportions=(.5,2.,.5),animate=False)
+        source_bone=next(b for b in source.skeleton['bones'] if b['id']=='pelvis')
+        target_bone=next(b for b in target.skeleton['bones'] if b['id']=='pelvis')
+        delta=np.array([.1,.2,.3]);pose=neutral_pose(source.skeleton)
+        pose['bones']['pelvis']={'translation':(np.array(source_bone['rest']['translation'])+delta).tolist()}
+        result=retarget_pose(source,target,pose,build_retarget_profile(source,target))
+        expected=np.array(target_bone['rest']['translation'])+delta*target_bone['length']/source_bone['length']
+        np.testing.assert_allclose(result['bones']['pelvis']['translation'],expected,rtol=0,atol=1e-6)
 
     def test_identity_retarget_preserves_authored_contact_orientation(self):
         source=self.rig;target=fixture(self.temp.name,name='contact-target')
