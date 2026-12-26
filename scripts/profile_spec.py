@@ -31,7 +31,10 @@ def _object(value, keys, context):
 
 
 def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _generation(value, context):
@@ -249,7 +252,7 @@ def validate_export_options(p):
         raise ValueError('content_review must be text')
     for key, low, high in (('cell_mm', 5, 100), ('dpi', 72, 300)):
         value = options.get(key, 40 if key == 'cell_mm' else 150)
-        if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
+        if not _number(value) or not low <= value <= high:
             raise ValueError(f'{key} must be {low}..{high}')
     if 'hotspot' in options:
         value = options['hotspot']
