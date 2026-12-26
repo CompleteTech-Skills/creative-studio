@@ -76,9 +76,9 @@ class _Surface:
         texel=self.pixels[wrap(y,height,self.sampler.get('wrapT',_REPEAT)),wrap(x,width,self.sampler.get('wrapS',_REPEAT))]
         return np.column_stack([_LINEAR[texel[:,:3]],texel[:,3]/255])
 
-    def minified(self,tri,uv):
+    def minified(self,gradient):
         """Tell whether one pixel step crosses more than one texel of this triangle."""
-        step=np.linalg.solve(tri[1:,:2]-tri[0,:2],(uv[1:]-uv[0])*self.pixels.shape[1::-1])
+        step=gradient*self.pixels.shape[1::-1]
         return bool(np.linalg.norm(step,axis=1).max()>1)
 
     def sample(self,uv,minified):
@@ -115,8 +115,11 @@ def _texture_sizes(rig,sources,*,memory_bytes=None):
     for source in dict.fromkeys(sources):
         width,height=image_dimensions(rig.geometry.images[source].data)
         pixels+=width*height
-        require(0<width*height<=_TEXTURE_PIXEL_LIMIT and pixels*_TEXTURE_WORK_BYTES_PER_PIXEL<=limit,
-                'RIG_LIMIT_TEXTURE','Decoded textures exceed the pixel/memory budget.')
+        require(0<width*height<=_TEXTURE_PIXEL_LIMIT,
+                'RIG_LIMIT_TEXTURE','Decoded texture exceeds the pixel limit.')
+        require(pixels*_TEXTURE_WORK_BYTES_PER_PIXEL<=limit,
+                'RIG_LIMIT_TEXTURE','Decoded textures exceed the memory budget.',
+                expected={'memory_bytes':limit},observed={'memory_bytes':pixels*_TEXTURE_WORK_BYTES_PER_PIXEL})
         sizes[source]=(width,height)
     return sizes
 
@@ -201,12 +204,19 @@ def _owned_pixels(tri,window):
     return inside
 
 
-def _shade_textured(surface,tri,intensity,uv,vertex_color,weights,mask):
+def _shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask):
     """Return linear lit RGB and coverage for the selected pixels of one triangle."""
     weights=np.column_stack([w[mask] for w in weights])
-    # Interpolate differences to preserve constant UVs at nearest texel boundaries.
-    coords=uv[0]+weights[:,1:]@(uv[1:]-uv[0])
-    value=surface.sample(coords,surface.minified(tri,uv))
+    # Use a consistent origin and solve once for the UV change per screen pixel.
+    # A zero gradient then stays zero along an entire nearest-texel boundary.
+    order=np.lexsort((tri[:,1],tri[:,0]))
+    xy=tri[order,:2];uv=uv[order]
+    gradient=np.linalg.solve(xy[1:]-xy[0],uv[1:]-uv[0])
+    rows,columns=np.nonzero(mask)
+    dx=columns+window[1].start+.5-xy[0,0]
+    dy=rows+window[0].start+.5-xy[0,1]
+    coords=uv[0]+dx[:,None]*gradient[0]+dy[:,None]*gradient[1]
+    value=surface.sample(coords,surface.minified(gradient))
     if vertex_color is not None:
         vertex_color=np.asarray(vertex_color,dtype=np.float64)
         value*=vertex_color[0]+weights[:,1:]@(vertex_color[1:]-vertex_color[0])
@@ -219,7 +229,7 @@ def _draw_textured(rgba,depth,surface,tri,intensity,uv,vertex_color,available_by
     if found is None:return False
     window,weights,z,inside=found;region=depth[window];mask=inside&(z>region)
     if not np.any(mask):return False
-    linear,alpha=_shade_textured(surface,tri,intensity,uv,vertex_color,weights,mask)
+    linear,alpha=_shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask)
     if surface.alpha_mode=='MASK':
         # Multiplying normalized texel alpha by the factor can round equality down one ULP.
         # Keep exact zero coverage and cutoffs above one outside this allowance.
@@ -266,7 +276,7 @@ def _blend_triangle(depth,surface,tri,intensity,uv,vertex_color,available_bytes)
     if found is None:return None,False
     window,weights,z,_=found;mask=_owned_pixels(tri,window)&(z>depth[window])
     if not np.any(mask):return None,False
-    linear,alpha=_shade_textured(surface,tri,intensity,uv,vertex_color,weights,mask)
+    linear,alpha=_shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask)
     alpha=alpha.astype(np.float32)
     keep=alpha>0
     visible=np.count_nonzero(keep)

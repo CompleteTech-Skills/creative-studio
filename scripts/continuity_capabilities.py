@@ -231,7 +231,7 @@ _NATIVE_INTEGRITY_CODES = frozenset({
 _NATIVE_RESOURCE_CODES = frozenset({
     'RIG_LIMITS', 'RIG_LIMIT_ANIMATION', 'RIG_LIMIT_BINARY', 'RIG_LIMIT_BONES', 'RIG_LIMIT_CLIPS',
     'RIG_LIMIT_INFLUENCES', 'RIG_LIMIT_JSON', 'RIG_LIMIT_KEYFRAMES', 'RIG_LIMIT_MEMORY',
-    'RIG_LIMIT_MORPHS', 'RIG_LIMIT_TRIANGLES', 'RIG_LIMIT_VERTICES',
+    'RIG_LIMIT_MORPHS', 'RIG_LIMIT_TEXTURE', 'RIG_LIMIT_TRIANGLES', 'RIG_LIMIT_VERTICES', 'RIG_RENDER_BUDGET',
 })
 
 
@@ -243,7 +243,10 @@ def _execution_refusal(exc):
         if code == 'RIG_BUSY':
             return CapabilityRefusal(code, 'ownership', 'Another writer owns the native rig')
         if code in _NATIVE_RESOURCE_CODES:
-            gate = 'resource-memory_bytes' if code == 'RIG_LIMIT_MEMORY' else 'resource-admission'
+            expected = exc.report['expected']
+            memory = code in ('RIG_LIMIT_MEMORY', 'RIG_RENDER_BUDGET') or (
+                code == 'RIG_LIMIT_TEXTURE' and isinstance(expected, dict) and 'memory_bytes' in expected)
+            gate = 'resource-memory_bytes' if memory else 'resource-admission'
             return CapabilityRefusal(code, gate, 'Native resource limit refused admission')
     return CapabilityRefusal('CONTINUITY_CAPABILITY_EXECUTION', 'execution', 'Native owner operation failed')
 

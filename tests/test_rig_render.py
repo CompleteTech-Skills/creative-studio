@@ -10,7 +10,9 @@ import numpy as np
 from PIL import Image
 from rig_test_helpers import fixture
 from test_rig_math import chain_skeleton
-from continuity_capability_owners import RigOwner
+from continuity_capabilities import Admission,Policy
+from continuity_capability_owners import RigOwner,pointer
+from continuity_contracts import VERSION
 from rig_animation import clip_from_poses
 from rig_contracts import DEFAULT_LIMITS
 from rig_gltf import export_geometry
@@ -92,6 +94,20 @@ class RigTextureRenderTests(unittest.TestCase):
                 rig=card_rig((0,image,dict(alphaMode='MASK')))
                 rig.geometry.meshes[0].attributes['TEXCOORD_0'][:]=.5
                 self.assertTrue(np.all(self.render(rig)[13:113,14:114,3]==255))
+
+    def test_nearest_mask_boundary_is_straight_for_every_cyclic_order(self):
+        for axis,image in enumerate((texture([CLEAR,RED,RED,RED]),texture([CLEAR],[RED],[RED],[RED]))):
+            rig=card_rig((0,image,dict(alphaMode='MASK')))
+            mesh=rig.geometry.meshes[0]
+            for shift in range(3):
+                with self.subTest(axis=axis,shift=shift):
+                    mesh.triangles=np.roll(mesh.triangles,1,axis=1)
+                    alpha=np.asarray(render_rig_preview(rig,width=100,height=100,camera='front',
+                                                        transparent=True))[10:88,11:89,3]
+                    # 19.5 pixels into the 78-pixel card is exactly one quarter.
+                    lines=alpha.T if axis==0 else alpha
+                    self.assertTrue(np.all(lines[:19]==0))
+                    self.assertTrue(np.all(lines[19:]==255))
 
     def test_mask_combines_texel_and_material_alpha_at_cutoff(self):
         pbr=dict(baseColorFactor=[1,1,1,.75])
@@ -394,6 +410,29 @@ class RigTextureRenderTests(unittest.TestCase):
                     self.assertEqual(evidence['measurements']['texture_shading'],expected)
                 rig.geometry.meshes[0].positions[:,0]+=5
 
+    def check_render_refusal(self,root,name,retained,remaining_mib,code,gate='resource-memory_bytes',
+                             pixel_limit=None):
+        project=root/'project.json'
+        project.write_bytes(b'{}')
+        baseline=64*1024**2
+        with patch('continuity_capabilities._peak_memory_bytes',return_value=baseline):
+            owner=RigOwner(root,name+'/rig.json','evidence','visual-reference')
+            policy=Policy(asset_rights=True,allowed_owners=frozenset(['hatch-rig']))
+            runner=Admission(root,policy=policy,owners=[owner])
+            reservation=baseline+retained+(32+remaining_mib)*1024**2
+            check=dict(id='check',capability='visual-reference',schema_version=VERSION,
+                       inputs=[owner.bound],input_types=['hatch-3d-rig'],output_types=['native-inspection'],
+                       resources=dict(memory_bytes=reservation,disk_bytes=8*1024**2,cpu_seconds=30,
+                                      gpu_bytes=0,concurrency=1),required_fields=[],allow_fallback=True,
+                       gpu_required=False,needs_visual_approval=False)
+            request=dict(schema_version=VERSION,kind='continuity-capability-request',request_id='render',
+                         project_revision=pointer(root,project,kind='project-revision'),checks=[check])
+            with patch.object(rig_render,'_TEXTURE_PIXEL_LIMIT',pixel_limit or rig_render._TEXTURE_PIXEL_LIMIT):
+                result=runner.run(request)['checks'][0]
+        self.assertEqual(result['outcome'],'failed',result)
+        self.assertIn(code,result['error'])
+        self.assertEqual(result['unsatisfied_gates'],[gate])
+
     def test_continuity_probe_caps_blend_buffers_after_admitting_load(self):
         with tempfile.TemporaryDirectory() as parent:
             root=Path(parent).resolve()
@@ -427,6 +466,7 @@ class RigTextureRenderTests(unittest.TestCase):
             fragments.assert_called_once()
             self.assertEqual(completed,[])
             self.assertEqual(list((root/'evidence').iterdir()),[])
+            self.check_render_refusal(root,'cards',retained,4,'RIG_RENDER_BUDGET')
 
     def test_continuity_probe_caps_textures_before_decoding(self):
         with tempfile.TemporaryDirectory() as parent:
@@ -451,6 +491,10 @@ class RigTextureRenderTests(unittest.TestCase):
             self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
             decode.assert_not_called()
             self.assertEqual(list((root/'evidence').iterdir()),[])
+            with self.subTest(limit='memory'):
+                self.check_render_refusal(root,'card',retained,6,'RIG_LIMIT_TEXTURE')
+            with self.subTest(limit='pixels'):
+                self.check_render_refusal(root,'card',retained,16,'RIG_LIMIT_TEXTURE','resource-admission',1)
 
     def test_discarded_texture_samples_still_count_as_sampling(self):
         for mode in ('MASK','BLEND'):
