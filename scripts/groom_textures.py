@@ -10,6 +10,9 @@ opposite image-down. Treat these three maps as linear data. Albedo is an sRGB
 brown gradient with a darker root; use opacity separately for the cutout.
 The same inputs are byte-identical within the same NumPy/Pillow/zlib runtime;
 PNG compression bytes can differ between library versions or platforms.
+Width must be at least 3. If the sampled strands produce no visible 8-bit
+opacity, generation fails; increase the resolution or strand count, or try
+another seed.
 """
 from __future__ import annotations
 
@@ -39,7 +42,7 @@ def generate_textures(*, width=256, height=512, seed=0, strand_count=80):
     strand_count is the number of individual overlapping curved strands.
     Dimensions are bounded to control memory and runtime.
     """
-    for name, value, low, high in (('width', width, 2, 2048), ('height', height, 2, 2048),
+    for name, value, low, high in (('width', width, 3, 2048), ('height', height, 2, 2048),
                                     ('seed', seed, 0, 2**32 - 1), ('strand_count', strand_count, 1, 2000)):
         if type(value) is not int or not low <= value <= high:
             raise ValueError(f'{name} must be an integer in {low}..{high}')
@@ -76,6 +79,8 @@ def generate_textures(*, width=256, height=512, seed=0, strand_count=80):
     edge = _smooth(np.minimum(x, 1 - x) / .08)
     tip = _smooth((1 - y) / .10)
     opacity *= edge * tip
+    if not np.any(np.rint(np.clip(opacity, 0, 1) * 255)):
+        raise ValueError('sampled strands produce empty opacity; increase resolution or strand count, or try another seed')
     slope = np.divide(slope_sum, weight, out=np.zeros_like(weight), where=weight > 1e-12)
     length = np.sqrt(1 + slope * slope)
     flow = np.stack((.5 + .5 * slope / length, .5 + .5 / length,

@@ -22,6 +22,29 @@ def pixels(data):
 
 
 class GroomTextureTests(unittest.TestCase):
+    def test_empty_opacity_is_rejected(self):
+        # Two columns contain only the transparent card edges. Even with more
+        # columns, a sparse strand can miss every sample after PNG rounding.
+        for args in ({'width': 2, 'height': 16, 'strand_count': 100},
+                     {'width': 3, 'height': 2, 'seed': 0, 'strand_count': 1}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                groom.generate_textures(**args)
+
+        maps = groom.generate_textures(width=3, height=2, seed=0, strand_count=100)
+        self.assertGreater(int(pixels(maps['alpha_opacity']).max()), 0)
+
+    def test_cli_rejects_empty_opacity_without_writing_files(self):
+        for width, count in ((2, 100), (3, 1)):
+            with self.subTest(width=width), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'maps'
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / 'scripts/groom_textures.py'), str(output),
+                     '--width', str(width), '--height', '2', '--seed', '0',
+                     '--strand-count', str(count)], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('error:', result.stderr)
+                self.assertFalse(output.exists())
+
     def test_pngs_repeat_and_seed_changes_strands(self):
         a = groom.generate_textures(width=96, height=128, seed=42, strand_count=60)
         b = groom.generate_textures(width=96, height=128, seed=42, strand_count=60)
