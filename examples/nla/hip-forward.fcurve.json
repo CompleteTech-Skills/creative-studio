@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "kind": "nla-fcurve",
+  "id": "hip-forward",
+  "version": "1.0.0",
+  "keyframes": [
+    {
+      "frame": 0,
+      "value": 0,
+      "handle_left": {
+        "frame": -4,
+        "value": -0.1
+      },
+      "handle_right": {
+        "frame": 4,
+        "value": 0.2
+      },
+      "handle_mode": "FREE"
+    },
+    {
+      "frame": 12,
+      "value": 0.5,
+      "handle_left": {
+        "frame": 8,
+        "value": 0.3
+      },
+      "handle_right": {
+        "frame": 16,
+        "value": 0.7
+      },
+      "handle_mode": "ALIGNED"
+    },
+    {
+      "frame": 18,
+      "value": 0.8,
+      "handle_left": null,
+      "handle_right": null,
+      "handle_mode": "AUTO_CLAMPED"
+    },
+    {
+      "frame": 24,
+      "value": 1,
+      "handle_left": null,
+      "handle_right": null,
+      "handle_mode": "VECTOR"
+    }
+  ],
+  "extrapolation_before": "HOLD",
+  "extrapolation_after": "CYCLE_OFFSET"
+}

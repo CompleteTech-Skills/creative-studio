@@ -46,6 +46,8 @@ Deterministic scripts preserve motion, validate provenance, compose the atlas, a
 
 Validate separately versioned animation documents with `python scripts/animation3d.py validate --file FILE`; inspect supported operations with `python scripts/animation3d.py capabilities`. The [foundation guide](references/3d-animation-contracts.md) covers exact rational time, strict contracts and native rig channel sampling. Full timeline, scene evaluation and cinematic rendering remain downstream work.
 
+The additive [NLA contracts](references/nla-contracts.md) validate Bezier F-curves and layered strip timelines with `python scripts/nla_animation.py validate --file FILE`. No curve is sampled and no strip is blended yet.
+
 ## Model3D contract and payload verification
 
 The additive [Model3D foundation](references/model3d-contracts.md) validates strict
