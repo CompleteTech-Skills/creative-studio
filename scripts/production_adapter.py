@@ -22,7 +22,7 @@ import zipfile
 
 from PIL import Image, ImageChops
 
-from production_render import (MAX_FRAME_PIXELS, MAX_RENDER_FRAMES, _color,
+from production_render import (MAX_FRAME_PIXELS, MAX_RENDER_FRAMES, NonRegularFileError, _color,
     _output_record_valid, _wave_info, atomic_json, file_hash, fps_fraction,
     open_regular_file, path_free_errors, safe_path, sample_at_frame, validate_render)
 
@@ -395,7 +395,7 @@ def validate_handoff(destination):
                     directories.append(path)
                     continue
                 if not stat.S_ISREG(mode):
-                    raise ValueError("handoff contains an unsupported special file")
+                    raise NonRegularFileError("handoff contains an unsupported special file")
                 if name in ("handoff.json", "consumer-integration.json") or relative.parts[0] == "consumer-evidence":
                     continue
                 actual.add(name)

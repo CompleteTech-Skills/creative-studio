@@ -11,8 +11,9 @@ import shutil
 import sys
 import tempfile
 import traceback
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,8 +24,10 @@ import production
 import production_adapter as adapter
 import production_render as render
 import production_workflow as workflow
+import rig_errors
 from director_budget import BudgetLedger, METRICS, bind_native_budget
 from fixture_workflow import small_profile
+from rig_errors import RigError
 from test_production_render import fixture_project
 
 
@@ -302,6 +305,57 @@ class ProductionPathErrorTests(unittest.TestCase):
             self.assert_path_free(lambda: workflow.generation_status(root, reconcile=False),
                                   os.strerror(errno.EACCES))
 
+    def test_budget_replay_lock_failure_keeps_rig_diagnostic(self):
+        root, run = self.acquisition()
+        limits = {key: int(key == "provider_calls") for key in METRICS}
+        ledger = BudgetLedger.create(root/"ledger", limits, provider_limits={"imagegen": limits})
+        evidence = self.private/"usage.json"
+        evidence.write_text('{"fixture": true}', encoding="utf-8")
+        bind_native_budget(run, ledger.root, owner_root=root, provider="imagegen",
+                           estimate=limits, retry_allowance=0, evidence=[])
+        token = workflow.claim_generation(root, "a", "base")["token"]
+        observation = dict(id="known-failure", outcome="failed", usage=limits,
+                           evidence=[ledger.retain_evidence(evidence)],
+                           measurement_source="Synthetic usage", resolves=[])
+        with patch.object(BudgetLedger, "settle", side_effect=RuntimeError("interrupted settlement")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted settlement"):
+                workflow.fail_generation(root, "a", "base", token, "Synthetic failure",
+                                         budget_usage=observation)
+        before = ledger.snapshot()
+
+        settle = BudgetLedger.settle
+        crt = SimpleNamespace(LK_NBLCK=2, locking=Mock(side_effect=self.host_error(errno.EIO)(ledger.root)))
+        windows_os = Mock(wraps=os)
+        windows_os.name = "nt"
+
+        def settle_with_windows_lock_failure(ledger, *args, **kwargs):
+            # Only the ledger settlement uses the simulated Windows lock.
+            with patch.object(rig_errors, "os", windows_os), patch.dict(sys.modules, msvcrt=crt):
+                return settle(ledger, *args, **kwargs)
+
+        def status():
+            try:
+                workflow.generation_status(root)
+            except RigError as error:
+                self.assertEqual(error.report, expected.report)
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                raise
+
+        reason = os.strerror(errno.EIO)
+        message = "Another writer owns this rig: " + reason
+        expected = RigError("RIG_BUSY", message, retryable=True)
+        with patch.object(BudgetLedger, "settle", settle_with_windows_lock_failure):
+            self.assertEqual(self.assert_path_free(status, reason), message)
+            self.assertEqual(self.cli_error(root), message)
+        self.assertEqual(crt.locking.call_count, 2)
+        self.assertEqual(ledger.snapshot(), before)
+        workflow.generation_status(root)
+        first_replay = ledger.snapshot()
+        workflow.generation_status(root)
+        self.assertEqual(first_replay["state"]["revision"], before["state"]["revision"] + 1)
+        self.assertEqual(ledger.snapshot(), first_replay)
+
     def test_failed_cleanup_does_not_hide_the_first_failure(self):
         root, run = self.acquisition()
         full, denied = self.host_error(errno.ENOSPC), self.host_error(errno.EACCES)
@@ -323,6 +377,22 @@ class ProductionPathErrorTests(unittest.TestCase):
         with patch("hatch.ownership", ownership), patch("hatch.reconcile", side_effect=ValueError("inputs changed")):
             message = self.assert_path_free(lambda: workflow.generation_status(root))
         self.assertEqual(message, "inputs changed: " + os.strerror(errno.EACCES))
+
+        def reconcile(run, data):
+            try:
+                raise self.host_error(errno.EIO)(run)
+            except OSError as error:
+                raise RigError("RIG_BUSY", "Another writer owns this rig.", retryable=True) from error
+
+        with patch("hatch.ownership", ownership), patch("hatch.reconcile", reconcile):
+            with self.assertRaises(RigError) as raised:
+                workflow.generation_status(root)
+        error = raised.exception
+        self.assertEqual(str(error), "Another writer owns this rig: " + os.strerror(errno.EIO)
+                         + "; then " + os.strerror(errno.EACCES))
+        self.assertEqual(error.report["message"], str(error))
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
 
         class Stream(io.BytesIO):
             def __init__(self, descriptor):
@@ -367,15 +437,28 @@ class ProductionPathErrorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid OpenRaster ZIP wrapper$") as raised:
             adapter.read_openraster(source)
         self.assertIsInstance(raised.exception.__cause__, zipfile.BadZipFile)
+        (self.private/"handoff.json").write_text("{}", encoding="utf-8")
         try:
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "earlier")
-        except FileNotFoundError as earlier:
-            with self.assertRaises(ValueError) as raised:
-                render.file_hash(self.private)
-            self.assertEqual(str(raised.exception), "file cannot be read: not a regular file")
+            raise ValueError("earlier")
+        except ValueError as earlier:
+            with self.assertRaisesRegex(ValueError, "unsupported editor handoff") as raised:
+                adapter.validate_handoff(self.private)
             self.assertIs(raised.exception.__context__, earlier)
         with self.assertRaises(TypeError):
             render.file_hash(None)
+
+    def test_regular_file_rejection_inside_a_host_exception_handler_is_path_free(self):
+        (self.private/"handoff.json").mkdir()
+        (self.private/"project.json").mkdir()
+        cases = ((render.file_hash, "file"), (adapter.read_openraster, "OpenRaster file"),
+                 (adapter.validate_handoff, "handoff.json"), (workflow.generation_status, "project.json"))
+        try:
+            (self.private/"primary").read_bytes()
+        except FileNotFoundError:
+            for operation, label in cases:
+                with self.subTest(operation=operation.__name__):
+                    self.assertEqual(self.assert_path_free(lambda: operation(self.private)),
+                                     label + " cannot be read: not a regular file")
 
     def test_host_failure_inside_an_exception_handler_has_no_caller_context(self):
         try:
@@ -478,6 +561,15 @@ class ProductionPathErrorTests(unittest.TestCase):
                 with self.subTest(operation=operation.__name__):
                     self.assert_path_free(lambda: operation(location), "not a regular file")
 
+        def test_handoff_inventory_rejects_special_files_without_caller_paths(self):
+            handoff = self.copy("handoff")
+            os.mkfifo(handoff/"consumer-integration.json")
+            try:
+                (self.private/"primary").read_bytes()
+            except FileNotFoundError:
+                self.assert_path_free(lambda: adapter.validate_handoff(handoff),
+                                      "handoff contains an unsupported special file")
+
         def test_workflow_pipe_and_dangling_link_are_not_absent_state(self):
             root, _ = self.acquisition()
             state = root/workflow.WORKFLOW_FILE
@@ -558,7 +650,10 @@ class ProductionPathErrorTests(unittest.TestCase):
                         with patch.object(os, "open", descriptor_open), \
                                 patch.object(io, "open", checked_open(original_io)), \
                                 patch.object(builtins, "open", checked_open(original_builtin)):
-                            self.assert_path_free(operation, "not a regular file")
+                            try:
+                                (self.private/"primary").read_bytes()
+                            except FileNotFoundError:
+                                self.assert_path_free(operation, "not a regular file")
                         self.assertEqual(attempts, occurrence)
                     finally:
                         target.unlink()

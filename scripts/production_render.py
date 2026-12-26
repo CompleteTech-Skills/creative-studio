@@ -27,6 +27,7 @@ import tempfile
 import wave
 
 from PIL import Image, ImageChops, ImageDraw, PngImagePlugin, features, __version__ as PILLOW_VERSION
+from rig_errors import RigError
 
 RENDERER_VERSION = "1.0.1"
 MAX_FRAME_PIXELS = 4096 * 2160
@@ -66,12 +67,16 @@ def _host_reason(exc):
     return type(exc).__name__ if not text or "/" in text or "\\" in text else text
 
 
+class NonRegularFileError(ValueError):
+    """A file location failed a regular-file check without a native exception."""
+
+
 def path_free_errors(message):
     """Report host failures as ValueError with their reasons but no local path.
 
     A failed cleanup can mask the error before it, so every reason is kept, oldest
     first, after the ValueError they belong to or else ``message``. Replacement
-    errors drop the native exceptions and any active caller context.
+    errors and regular-file rejections drop any active caller context.
     """
     def decorate(function):
         @wraps(function)
@@ -87,19 +92,31 @@ def path_free_errors(message):
                 reasons = "; then ".join(dict.fromkeys(
                     _host_reason(link) for link in reversed(links) if _host_failure(link)))
                 if not reasons or not isinstance(exc, ValueError) and not _host_failure(exc):
+                    if isinstance(exc, NonRegularFileError):
+                        exc.__context__ = None
                     raise
-                if not _host_failure(exc):
+                validation = next((link for link in links
+                                   if isinstance(link, ValueError) and not _host_failure(link)), None)
+                report = str(validation) if validation is not None else message
+                if isinstance(validation, RigError):
+                    detail = report.removesuffix(".") + ": " + reasons
+                    validation.args = (detail,)
+                    validation.report["message"] = detail
+                    replacement = validation
+                elif validation is exc:
                     if type(exc) is ValueError:
-                        exc.args = (str(exc) + ": " + reasons,)
-                    exc.__cause__ = exc.__context__ = None
+                        exc.args = (report + ": " + reasons,)
+                    replacement = exc
+                else:
+                    replacement = ValueError(report + ": " + reasons)
+                replacement.__cause__ = replacement.__context__ = None
+                if replacement is exc:
                     raise
-                report = next((str(link) for link in links
-                               if isinstance(link, ValueError) and not _host_failure(link)), message)
             try:
-                raise ValueError(report + ": " + reasons)
-            except ValueError as replacement:
-                # Python can attach a caller's active exception on the first raise.
-                replacement.__context__ = None
+                raise replacement
+            except ValueError as error:
+                # Raising here can attach an exception from the caller's handler.
+                error.__context__ = None
                 raise
         return guarded
     return decorate
@@ -129,12 +146,12 @@ def open_regular_file(path, label, *, missing_ok=False):
         yield None, None
         return
     if not stat.S_ISREG(info.st_mode):
-        raise ValueError(message + ": not a regular file")
+        raise NonRegularFileError(message + ": not a regular file")
     descriptor = os.open(path, flags)
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError(message + ": not a regular file")
+            raise NonRegularFileError(message + ": not a regular file")
         stream = os.fdopen(descriptor, "rb")
     except BaseException:
         os.close(descriptor)
