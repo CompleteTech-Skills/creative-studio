@@ -189,12 +189,20 @@ def draw_motion_arc(image, points, index, options=OnionSkinOptions()):
     return image
 
 
-def read_points(path):
-    path = Path(path)
-    if not path.is_file() or path.stat().st_size > MAX_POINTS_BYTES:
-        raise ValueError('motion arc points must be a JSON file of at most 4 MiB')
+def _read_bounded_input(path, limit, message):
+    from asset_library import read_source_bytes
+    from rig_errors import RigError
     try:
-        value = json.loads(path.read_text(encoding='utf-8'))
+        return read_source_bytes(Path(path).resolve(), limit, allow_empty=True)
+    except (RigError, OSError, RuntimeError) as exc:
+        raise ValueError(message) from exc
+
+
+def read_points(path):
+    data = _read_bounded_input(path, MAX_POINTS_BYTES,
+                               'motion arc points must be a stable JSON file of at most 4 MiB')
+    try:
+        value = json.loads(data.decode('utf-8'))
     except (ValueError, RecursionError) as exc:
         raise ValueError('motion arc points are not valid JSON') from exc
     if not isinstance(value, dict) or set(value) != {'points'}:
@@ -227,6 +235,27 @@ def ordered_frames(folder):
     return [numbered[n] for n in sorted(numbered)], first
 
 
+def _webp_size(data):
+    """Read the canvas dimensions from the first RIFF chunk Pillow accepts."""
+    if data[:4] != b'RIFF' or data[8:12] != b'WEBP':
+        return None
+    chunk, length = data[12:16], int.from_bytes(data[16:20], 'little')
+    header = data[20:20 + min(length, 10)]
+    if chunk == b'VP8X' and length == len(header) == 10:
+        # The extended header stores the canvas width and height minus one.
+        return (1 + int.from_bytes(header[4:7], 'little'),
+                1 + int.from_bytes(header[7:10], 'little'))
+    if chunk == b'VP8L' and len(header) >= 5 and header[0] == 0x2f:
+        # Lossless WebP packs two 14-bit dimensions minus one after its signature.
+        packed = int.from_bytes(header[1:5], 'little')
+        return (1 + (packed & 0x3fff), 1 + ((packed >> 14) & 0x3fff))
+    if chunk == b'VP8 ' and len(header) == 10 and not header[0] & 1 and header[3:6] == b'\x9d\x01\x2a':
+        # A lossy keyframe stores two 14-bit dimensions below its scale bits.
+        return (int.from_bytes(header[6:8], 'little') & 0x3fff,
+                int.from_bytes(header[8:10], 'little') & 0x3fff)
+    raise ValueError('not a readable PNG or WebP frame')
+
+
 class _Frames:
     """Decode on demand, keeping only the frames that one preview can need."""
 
@@ -237,28 +266,35 @@ class _Frames:
     def __len__(self):
         return len(self.paths)
 
+    def _check_canvas_size(self, size):
+        pixels = size[0] * size[1]
+        if pixels > MAX_FRAME_PIXELS:
+            raise ValueError('frame exceeds the 4096x2160 pixel bound')
+        if pixels * 4 * (self.capacity + 4) > MAX_WORK_BYTES:
+            raise ValueError('too many ghosts for this frame size; request fewer before/after frames')
+
     def __getitem__(self, index):
         if index in self.cache:
             self.cache.move_to_end(index)
             return self.cache[index]
         path = self.paths[index]
-        if not path.is_file() or path.stat().st_size > MAX_FRAME_BYTES:
-            raise ValueError(f'{path.name}: frame is missing or exceeds 64 MiB')
-        data = path.read_bytes()
+        data = _read_bounded_input(path, MAX_FRAME_BYTES,
+                                   f'{path.name}: frame must be a stable regular file of at most 64 MiB')
         digest = hashlib.sha256(data).hexdigest()
         if self.hashes.setdefault(index, digest) != digest:
             raise ValueError(f'{path.name}: frame changed while the previews were rendered')
         try:
+            # Pillow constructs the WebP decoder during Image.open.
+            webp_size = _webp_size(data)
+            if webp_size is not None:
+                self._check_canvas_size(webp_size)
             with Image.open(io.BytesIO(data), formats=sorted(set(FRAME_SUFFIXES.values()))) as opened:
                 size = opened.size
-                if size[0] * size[1] > MAX_FRAME_PIXELS:
-                    raise ValueError('frame exceeds the 4096x2160 pixel bound')
+                self._check_canvas_size(size)
                 if getattr(opened, 'n_frames', 1) != 1:
                     raise ValueError('animated files are not single frames')
                 if self.size not in (None, size):
                     raise ValueError(f'frame is {size[0]}x{size[1]}, not {self.size[0]}x{self.size[1]}')
-                if size[0] * size[1] * 4 * (self.capacity + 4) > MAX_WORK_BYTES:
-                    raise ValueError('too many ghosts for this frame size; request fewer before/after frames')
                 image = opened.convert('RGBA')
         except Image.UnidentifiedImageError as exc:
             raise ValueError(f'{path.name}: not a readable PNG or WebP frame') from exc
@@ -327,12 +363,19 @@ def _render(paths, folder, options, arc, points, only=None):
     return report
 
 
+def require_outside_hatch_run(path):
+    """Keep an already resolved output path outside Hatch's run artifacts."""
+    if any((directory / 'imagegen-jobs.json').is_file() for directory in (path, *path.parents)):
+        raise ValueError('choose a destination outside the Hatch run for onion-skin output')
+
+
 def new_destination(destination, source):
     """Require an unused folder that does not overlap the source frames."""
     path = Path(destination)
     if path.exists() or path.is_symlink():
         raise ValueError(f'onion-skin destination already exists: {path.name}; choose a new folder')
     path, source = path.parent.resolve() / path.name, Path(source).resolve()
+    require_outside_hatch_run(path)
     if path.is_relative_to(source) or source.is_relative_to(path):
         raise ValueError('onion-skin destination must be outside the source frames')
     return path

@@ -315,12 +315,18 @@ def main():
     parser.add_argument('--small-outlier-ratio', type=float, default=.35)
     parser.add_argument('--large-outlier-ratio', type=float, default=2.75)
     parser.add_argument('--onion-skin', action='store_true',
-                        help='Also render onion-skin and motion-arc previews into a new <json-out name>-onion-skin folder')
+                        help='Render previews beside --json-out, which must be outside any Hatch run')
     args = parser.parse_args()
     root = Path(args.frames_root).resolve()
+    json_out = Path(args.json_out).resolve()
+    if args.onion_skin:
+        from puppet2d_onionskin import render_profile_states, require_outside_hatch_run
+        try:
+            require_outside_hatch_run(json_out)
+        except ValueError as exc:
+            parser.error(str(exc))
     from profile_spec import load_profile
     args.profile_data = load_profile(args.profile or (root.parent / 'profile.json' if (root.parent / 'profile.json').exists() else None))
-    json_out = Path(args.json_out).resolve()
     try:
         manifest, initial = load_manifest(root), []
         extra = set(manifest) - {state['id'] for state in args.profile_data['states']}
@@ -335,7 +341,6 @@ def main():
     warnings += consistency['warnings']
     result = {'schema_version': EXTRACTION_SCHEMA, 'ok': not errors, 'frames_root': str(root), 'errors': errors, 'warnings': warnings, 'rows': rows, 'consistency_metrics': consistency, 'visual_review_required': True}
     if args.onion_skin:
-        from puppet2d_onionskin import render_profile_states
         previews = json_out.with_name(json_out.stem + '-onion-skin')
         try:
             result['onion_skin'] = render_profile_states(root, args.profile_data, previews)

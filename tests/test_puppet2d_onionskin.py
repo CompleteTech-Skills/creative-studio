@@ -15,7 +15,7 @@ from unittest import mock
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from fixture_workflow import build_run, hatch, small_profile
+from fixture_workflow import build_run, hatch, record_fixture_review, small_profile
 from extract_strip_frames import pixels
 import inspect_frames
 import puppet2d_onionskin as onion
@@ -300,12 +300,71 @@ class SequenceTests(Workspace):
         self.assertEqual(code, 1)
         self.assertIn('fewer before/after', result['error'])
 
-    def test_import_needs_only_the_base_raster_environment(self):
-        script = ("import sys;sys.modules['numpy']=None;sys.path.insert(0,sys.argv[1]);"
-                  "import puppet2d_onionskin;print('ok')")
-        result = subprocess.run([sys.executable, '-c', script, str(Path(onion.__file__).parent)],
-                                capture_output=True, text=True)
-        self.assertEqual(result.stdout.strip(), 'ok', result.stderr)
+    def test_webp_canvas_limits_precede_pillow_open(self):
+        pixels = SIZE[0] * SIZE[1]
+        for chunk, image, save_options in ((b'VP8 ', block(1).convert('RGB'), {}),
+                                           (b'VP8L', block(1), {'lossless': True}),
+                                           (b'VP8X', block(1), {})):
+            with self.subTest(chunk=chunk):
+                path = self.home / '00.webp'
+                image.save(path, **save_options)
+                self.assertEqual(path.read_bytes()[12:16], chunk)
+                self.assertEqual(onion._Frames([path], 1)[0].size, SIZE)
+                for limit, maximum, message in (('MAX_FRAME_PIXELS', pixels - 1, 'pixel bound'),
+                                                ('MAX_WORK_BYTES', pixels * 4 * 5 - 1, 'fewer before/after')):
+                    with self.subTest(limit=limit), mock.patch.object(onion, limit, maximum), \
+                            mock.patch.object(Image, 'open', wraps=Image.open) as opened:
+                        with self.assertRaisesRegex(ValueError, message):
+                            onion._Frames([path], 1)[0]
+                        opened.assert_not_called()
+
+    def test_growing_input_is_rejected_after_a_bounded_read(self):
+        frame = self.sequence([block(1)]) / '00.png'
+        points = self.home / 'points.json'
+        points.write_bytes(b'{"points": [null]}')
+        fstat, fdopen = os.fstat, os.fdopen
+        frames = onion._Frames([frame], 1)
+        for path, limit, read in ((frame, 'MAX_FRAME_BYTES', lambda: frames[0]),
+                                  (points, 'MAX_POINTS_BYTES', lambda: onion.read_points(points))):
+            with self.subTest(limit=limit):
+                last_size = path.stat().st_size
+                reads = []
+
+                def grow_after_stat(fd):
+                    info = fstat(fd)
+                    if info.st_size == last_size:
+                        with path.open('ab') as stream:
+                            stream.write(b' ' * 100)
+                    return info
+
+                def watch_read(*args, **kwargs):
+                    stream = fdopen(*args, **kwargs)
+                    stream.read = mock.Mock(wraps=stream.read)
+                    reads.append(stream.read)
+                    return stream
+
+                with mock.patch.object(onion, limit, last_size), mock.patch.object(os, 'fstat', grow_after_stat), \
+                        mock.patch.object(os, 'fdopen', watch_read), \
+                        mock.patch.object(onion.json, 'loads', wraps=json.loads) as parse:
+                    with self.assertRaises(ValueError):
+                        read()
+                self.assertEqual(path.stat().st_size, last_size + 100)
+                self.assertEqual(len(reads), 1)
+                reads[0].assert_called_once_with(last_size + 1)
+                self.assertEqual(frames.hashes, {})
+                parse.assert_not_called()
+
+    def test_standalone_needs_only_the_base_raster_environment(self):
+        frames = self.sequence([block(1)])
+        points = self.home / 'points.json'
+        points.write_text('{"points": [null]}', encoding='utf-8')
+        script = ("import sys;sys.modules.update(numpy=None,jsonschema=None);sys.path.insert(0,sys.argv[1]);"
+                  "import puppet2d_onionskin;sys.exit(puppet2d_onionskin.main(sys.argv[2:]))")
+        command = [sys.executable, '-c', script, str(Path(onion.__file__).parent),
+                   '--frames', str(frames), '--output', str(self.home / 'out'), '--points', str(points)]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)['ok'])
 
 
 class InspectionToggleTests(Workspace):
@@ -344,6 +403,42 @@ class InspectionToggleTests(Workspace):
                 with Image.open(folder / preview) as image:
                     self.assertEqual(image.size, (96, 96))
         self.assertEqual(hatch.artifact_hashes(self.root), artifacts)
+
+    def test_onion_skin_inspection_rejects_hatch_run_reports(self):
+        record_fixture_review(self.root, self.data)
+        report = self.root / 'qa/review.json'
+        original = report.read_bytes()
+        artifacts = hatch.artifact_hashes(self.root)
+        for destination in (report, self.root / 'final/extra.json',
+                            self.root / 'qa/previews/extra/inspect.json', self.root):
+            with self.subTest(destination=destination.name):
+                with mock.patch.object(sys, 'argv', ['inspect_frames.py', '--frames-root', str(self.root / 'frames'),
+                                                     '--json-out', str(destination), '--onion-skin']), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err, \
+                        self.assertRaises(SystemExit) as stop:
+                    inspect_frames.main()
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn('outside the Hatch run', err.getvalue())
+                self.assertFalse(destination.with_name(destination.stem + '-onion-skin').exists())
+        self.assertEqual(report.read_bytes(), original)
+        self.assertFalse((self.root / 'qa/previews/extra').exists())
+        self.assertEqual(hatch.artifact_hashes(self.root), artifacts)
+        hatch.require_review(self.root, self.data)
+
+    def test_standalone_previews_reject_hatch_run_destinations(self):
+        output = self.root / 'final/extra'
+        code, result = self.run_cli('--frames', self.root / 'frames/rest', '--output', output)
+        self.assertEqual(code, 1)
+        self.assertIn('outside the Hatch run', result['error'])
+        self.assertFalse(output.exists())
+        hatch.require_valid(self.root, self.data)
+
+    def test_review_desk_with_onion_skin_rejects_hatch_run_destinations(self):
+        output = self.root / 'annotations/desk'
+        with self.assertRaisesRegex(ValueError, 'outside the Hatch run'):
+            build_review(self.root, self.data, output, onion_skin=True)
+        self.assertFalse(output.exists())
+        hatch.require_valid(self.root, self.data)
 
     def test_inspection_toggle_keeps_reporting_broken_states(self):
         (self.root / 'frames/jump/02.png').unlink()
