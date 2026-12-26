@@ -148,9 +148,11 @@ class GeometryTests(unittest.TestCase):
         sweep=24*math.sin(2*math.pi/24)
         triangle=[(1,0),(2,0),(1,1),(1,0)]
         circle=[(2+.5*math.cos(2*math.pi*i/8),.5*math.sin(2*math.pi*i/8)) for i in range(9)]
+        straight_join=[(2,0),(3,0),(3,1),(1,1),(1,0),(2,1e-12)]
         self.assertNotEqual(circle[0],circle[-1])  # Only rounding separates the seam.
         cases=dict(triangle=(triangle,.5*4/3*sweep),reversed=(triangle[::-1],.5*4/3*sweep),
                    rounded=(circle,.5*8*.25*math.sin(math.pi/4)*2*sweep),
+                   straight_join=(straight_join,4*sweep),
                    axis=([(0,0),(1,-1),(1,1),(0,0)],2/3*sweep))
         for name,(profile,volume) in cases.items():
             with self.subTest(name=name):
@@ -210,6 +212,18 @@ class GeometryTests(unittest.TestCase):
                 mesh = revolve(profile, 8)
                 self.assertEqual((len(mesh.vertices), len(mesh.triangles)), counts)
                 self.assertEqual(mesh, open_mesh)
+
+    def test_approximate_seam_stays_open_when_closing_band_intersects_profile(self):
+        profiles = {
+            'first band overlap': [(1,0),(2,0),(3,0),(1,1e-12)],
+            'last band overlap': [(1,0),(1,2),(.5,0),(2,0),(1,-1e-12)],
+            'crossing': [(1,0),(1,-1),(1+4e-13,1),(3,1),(3,0),(1+1e-12,0)],
+            'nonadjacent touch': [(1,0),(1,2),(2,1),(2,0),(3,1),(3,0),(1,-1e-12)],
+        }
+        for contact, profile in profiles.items():
+            with self.subTest(contact=contact):
+                open_mesh = revolve(profile, 8, closed=False)
+                self.assertEqual(revolve(profile, 8), open_mesh)
 
     def test_closed_deque_profile(self):
         profile=[(1,0),(2,0),(1,1),(1,0)]

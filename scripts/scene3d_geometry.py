@@ -1,5 +1,6 @@
 """Bounded, deterministic Y-up mesh construction for editable Scene3D assets."""
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 import numpy as np
 from scene3d_graph import require
@@ -105,8 +106,39 @@ def plane(width=1, depth=1):
     return Mesh([[-w,0,-d],[-w,0,d],[w,0,d],[w,0,-d]], [[0,1,2],[0,2,3]])
 
 
+def _closing_segment_intersects(points):
+    """Check the proposed closing segment against the existing profile edges."""
+    start, end = points[-1], points[0]
+    radii = sorted((start[0], end[0]))
+    heights = sorted((start[1], end[1]))
+    last_edge = len(points) - 2
+
+    def cross(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    # Use exact signs for the mesh coordinates, including nearly collinear edges.
+    start = tuple(map(Fraction, start))
+    end = tuple(map(Fraction, end))
+    for i, (a, b) in enumerate(zip(points, points[1:])):
+        low_r = max(radii[0], min(a[0], b[0]))
+        high_r = min(radii[1], max(a[0], b[0]))
+        low_y = max(heights[0], min(a[1], b[1]))
+        high_y = min(heights[1], max(a[1], b[1]))
+        if low_r > high_r or low_y > high_y:
+            continue
+        a, b = tuple(map(Fraction, a)), tuple(map(Fraction, b))
+        side_a, side_b = cross(start, end, a), cross(start, end, b)
+        if i == 0 or i == last_edge:
+            # Adjacent edges may share the seam endpoint. Check for backtracking.
+            if side_a == side_b == 0 and (low_r < high_r or low_y < high_y):
+                return True
+        elif side_a * side_b <= 0 and cross(a, b, start) * cross(a, b, end) <= 0:
+            return True
+    return False
+
+
 def revolve(profile, segments=24, *, closed=None):
-    """Weld a repeated profile seam if its band is valid, unless closed=False."""
+    """Weld a repeated seam with a valid band, guarding approximate welds against intersections."""
     count(segments,'segments')
     profile=list(profile)
     require(len(profile) >= 2 and all(math.isfinite(r) and math.isfinite(y) and r >= 0 for r,y in profile), 'Invalid revolution profile.')
@@ -126,6 +158,8 @@ def revolve(profile, segments=24, *, closed=None):
             tolerance = 1e-12 * max(max(radii) - min(radii), max(heights) - min(heights))
             weld_seam = (abs(radii[0] - radii[-1]) <= tolerance
                          and abs(heights[0] - heights[-1]) <= tolerance)
+            if weld_seam and (radii[0], heights[0]) != (radii[-1], heights[-1]):
+                weld_seam = not _closing_segment_intersects(list(zip(radii[:-1], heights[:-1])))
     vertices = []
 
     def add_ring(radius, y):
