@@ -2,15 +2,13 @@
 from contextlib import nullcontext
 from copy import deepcopy
 from io import BytesIO
-import ast
-import math
 import os
 import shutil
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as p
 from physics_rigid_render import render_direct_cache, _check_report, _unchanged, _renderer_identity, _png
@@ -94,13 +92,11 @@ class ReplayAdmissionTests(unittest.TestCase):
         with self.assertRaises(p.BackendError): _png(valid[:50]+b'corrupted')
 
     def test_worker_read_sizes_accept_integral_floats_only_within_bounds(self):
-        # Extract only the pure size guard; importing the real worker requires bpy.
-        source = (Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text()
-        tree = ast.parse(source)
-        guard = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'replay_byte_count')
-        namespace = {'math': math}
-        exec(compile(ast.Module(body=[guard], type_ignores=[]), '<real-worker-size-guard>', 'exec'), namespace)
-        checked = namespace['replay_byte_count']
+        # The worker imports Blender's own modules, which exist only inside Blender. The
+        # size guard uses neither, so stand-ins are enough to import the real function.
+        blender_only = {name: MagicMock() for name in ('bpy', 'mathutils')}
+        with patch.dict(sys.modules, blender_only):
+            from physics_blender_worker import replay_byte_count as checked
         for value in [0, 0.0, 12, 12.0, 256*1024*1024.0]:
             self.assertEqual(checked(value), int(value)); self.assertIs(type(checked(value)), int)
         for value in [True, False, None, '12', -1, .5, float('inf'), float('nan'), 256*1024*1024+1, 10**400]:
