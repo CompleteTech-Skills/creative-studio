@@ -92,6 +92,8 @@ python scripts/rig.py review-ui --run-dir output/character --destination output/
 
 Read the [complete 3D guide](references/3d-rigging.md) for fitting uncertainty, corrections, animation authoring, APIs, state mapping, render/export commands and tool setup. Inspect the [acceptance report](references/3d-rigging-acceptance.md) and [retained demonstration evidence](examples/rig-3d/acceptance.json). The three character demonstrations each contain six real motions; a mechanical fixture and two proportion-changing retargets add coverage. Their source meshes are labelled procedural engineering fixtures, with production-art approval pending.
 
+Four- and six-legged rigs can also walk, trot or use a tripod gait along a path on flat or uneven ground; see [procedural gaits](references/rig-procedural-gait.md).
+
 The 3D contracts are additive. Existing Codex atlas geometry/timing, 2D profiles/playback, decomposition and the 416-state catalog retain their original contracts. Selected actual clips map to catalog definitions; missing anatomy or animation remains explicit. Blender, WebGL and the optional 3D Python packages are unnecessary for ordinary 2D use.
 
 The additive [Scene3D contract foundation](references/scene3d-contracts.md) defines strict project, scene, shot, asset and prefab documents, verifies actual dependency bytes, and evaluates static hierarchical transforms with explicit Blender/glTF conversions. It preserves production v1. The [Scene3D service](references/scene3d-service.md) adds transactional hierarchy editing, real GLB/glTF import, immutable nested prefabs and complete dependency snapshots through CLI/API. Interactive editing, scene geometry construction and scene rendering remain separate work; included geometry is an engineering fixture.
