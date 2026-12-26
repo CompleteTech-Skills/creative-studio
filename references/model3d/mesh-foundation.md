@@ -24,6 +24,8 @@ The primitive library provides box, plane, cylinder, cone, sphere and torus with
 
 `model3d_topology` exposes measured reports, face components, explicit cleanup, winding orientation, flat/smooth shading, linear subdivision, and explicit convex supporting-plane hole caps. Cleanup is opt-in and does not merge attribute seams or remove disconnected semantic parts. General hole filling/remeshing and robust self-intersection solving are unavailable. Operations return copies; cases whose attributes/morphs cannot be preserved fail explicitly.
 
+`model3d_lod` reduces a mesh to measured LOD tiers; see [LOD tiers](lod.md).
+
 `model3d_mesh_import.import_mesh` returns a context-managed `MeshImport` owning its private source snapshot. Geometry, weights, skeleton, morphs and clips use the existing native importer. Keep the context alive while using its source paths. The import CLI preserves exact originals under `source/` and writes `source.json` alongside the derived mesh. The export hash inventory covers both.
 
 `import_canonical(library, ref)` reads exact versions through `AssetLibrary.resolve/read_file` and retains the original provenance. It supports #138 runtime geometry and the native #139 GLB/glTF producer's `normalized.glb` payload. Automatic selection of that payload requires native producer provenance. For #139, the adapter checks the inventory and conversion report, reproduces the producer's packing at the reported source scale, and checks the registered GLB with the pinned offline Khronos validator. The returned mesh uses the units already baked into the GLB. A manually registered GLB with the same filename can still be selected explicitly at unit scale. The Blender-produced #139 fixture remains outside this adapter.
@@ -42,6 +44,7 @@ OBJ preserves semantic object/material names, UV0, normals, explicit diffuse col
 | Genuine OBJ/MTL/GLB/glTF output, material/UV/normal/source-byte preservation, unsupported loss rejection and destination races | test_model3d_interchange.py |
 | Native immutable snapshots, invalid inputs/resources and retained real rig/skin/morph/clip identity | test_model3d_mesh_import.py |
 | Operational commands, editable-source hash manifest, actual import/export and structured negative cases | test_model3d_mesh_cli.py |
+| Edge collapse to half and a fifth, exact boundaries and seams, measured and bounded surface error, hash-bound LOD records | test_model3d_lod.py |
 | Independent in-process pygltflib accessor decoding of six transformed primitives in both GLB/glTF, counts/positions/indices/normals/materials | test_model3d_independent.py |
 
 These are engineering fixtures and numerical checks, not aesthetic approval. Optional backend execution, current shared tangent/material/codec/matrix/resource-limit integration, current-head CI, and fresh independent review remain separate release gates.

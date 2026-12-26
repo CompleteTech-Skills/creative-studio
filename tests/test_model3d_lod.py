@@ -1,0 +1,553 @@
+"""Measured LOD tiers: real edge collapse, independent topology and distance checks."""
+from collections import Counter
+import contextlib
+import copy
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import numpy as np
+import model3d_lod as lod
+from model3d_lod import export_lods, generate_lods, split_normals_by_angle
+from model3d_lod_contracts import triangle_target, validate_lods
+from model3d_primitives import primitive
+from model3d_topology import subdivide_mesh
+from rig_errors import RigError
+from rig_import import load_character_model
+from rig_models import Geometry, Mesh
+
+ROOT = Path(__file__).resolve().parents[1]
+MATERIAL = dict(name='diffuse', pbrMetallicRoughness=dict(metallicFactor=0., roughnessFactor=.65))
+
+
+def sphere(**options):
+    return primitive('sphere', {'segments': 48, 'rings': 24}, **options).geometry()
+
+
+def grid(size, *, mesh_id='grid', offset=0., height=0., uv=False):
+    """A flat or wavy open sheet of (size - 1)^2 quads."""
+    points = np.array([[offset + i, height * math.sin(1.7 * i) * math.cos(1.3 * j), j]
+                       for i in range(size) for j in range(size)], float)
+    faces = []
+    for i in range(size - 1):
+        for j in range(size - 1):
+            a = i * size + j
+            faces += [[a, a + 1, a + size], [a + 1, a + size + 1, a + size]]
+    return Mesh(mesh_id, points, np.array(faces), attributes={'TEXCOORD_0': points[:, [0, 2]] / size} if uv else {})
+
+
+def seamed_sphere(segments=32, rings=16):
+    """A closed sphere whose UV chart opens along one meridian and at both poles."""
+    points, charts, faces = [], [], []
+    for j in range(rings + 1):
+        for i in range(segments + 1):
+            polar, turn = math.pi * j / rings, 2 * math.pi * (i % segments) / segments
+            radius = 0. if j in (0, rings) else math.sin(polar)
+            points.append([radius * math.cos(turn), math.cos(polar), radius * math.sin(turn)])
+            charts.append([i / segments, j / rings])
+    for j in range(rings):
+        for i in range(segments):
+            a = j * (segments + 1) + i
+            if j > 0:
+                faces.append([a, a + 1, a + segments + 1])
+            if j < rings - 1:
+                faces.append([a + 1, a + segments + 2, a + segments + 1])
+    return Mesh('seamed', np.array(points), np.array(faces), attributes={'TEXCOORD_0': np.array(charts)})
+
+
+def edge_uses(mesh):
+    """Directed edges by position, counted without the code under test."""
+    corners = [[tuple(point) for point in face] for face in (mesh.positions[mesh.triangles] + 0.).tolist()]
+    return Counter((a, b) for face in corners for a, b in zip(face, face[1:] + face[:1]))
+
+
+def open_edges(mesh):
+    uses = edge_uses(mesh)
+    return {edge for edge in uses if edge[::-1] not in uses}
+
+
+def volume(mesh):
+    a, b, c = (mesh.positions[mesh.triangles[:, i]] for i in range(3))
+    return float(np.einsum('ij,ij->', a, np.cross(b, c)) / 6)
+
+
+class LodCase(unittest.TestCase):
+    def refuses(self, code, operation):
+        with self.assertRaises(RigError) as caught:
+            operation()
+        self.assertEqual(caught.exception.report['code'], code)
+        return caught.exception.report
+
+    def assert_closed(self, mesh):
+        uses = edge_uses(mesh)
+        self.assertTrue(all(count == 1 and uses[(b, a)] == 1 for (a, b), count in uses.items()))
+        self.assertTrue(np.allclose(np.linalg.norm(mesh.attributes['NORMAL'], axis=1), 1))
+
+
+class SimplifyTests(LodCase):
+    def test_closed_sphere_reaches_half_and_a_fifth(self):
+        geometry = sphere()
+        before = copy.deepcopy(geometry.meshes[0])
+        chain = generate_lods(geometry)
+        self.assertIs(chain.levels[0], geometry)
+        np.testing.assert_array_equal(geometry.meshes[0].positions, before.positions)
+        np.testing.assert_array_equal(geometry.meshes[0].triangles, before.triangles)
+        self.assertEqual([level.triangle_count for level in chain.levels], [2208, 1104, 442])
+        source = set(map(tuple, before.positions.tolist()))
+        for geometry, record in zip(chain.levels[1:], chain.record['levels'][1:]):
+            mesh = geometry.meshes[0]
+            self.assert_closed(mesh)
+            self.assertLessEqual(set(map(tuple, mesh.positions.tolist())), source)
+            self.assertGreater(volume(mesh), .94 * volume(before))
+            self.assertTrue(record['target_met'])
+            self.assertTrue(record['meshes'][0]['watertight'] and record['meshes'][0]['two_manifold'])
+            # The sphere has radius .5, and points of a reduced sphere can only move inward.
+            self.assertTrue(0 < record['max_error_m'] <= record['error_bound_m'] < .05)
+        self.assertLess(chain.record['levels'][1]['max_error_m'], chain.record['levels'][2]['max_error_m'])
+
+    def test_machined_cylinder_keeps_its_rims_and_flat_surfaces(self):
+        geometry = primitive('cylinder', {'segments': 24}, normal_mode='flat').geometry()
+        geometry.meshes = [subdivide_mesh(geometry.meshes[0], levels=2)]
+        self.assertGreaterEqual(geometry.triangle_count * 2, 2000)
+        original = volume(geometry.meshes[0])
+        chain = generate_lods(geometry)
+        for level, record in zip(chain.levels[1:], chain.record['levels'][1:]):
+            mesh = level.meshes[0]
+            self.assertTrue(record['target_met'])
+            self.assert_closed(mesh)
+            # Only coplanar points were removed, so the shape is unchanged.
+            self.assertLess(record['max_error_m'], 1e-9)
+            self.assertAlmostEqual(volume(mesh), original, places=9)
+            # Caps stay flat up to the rim: their normals do not lean toward the side.
+            normals = mesh.attributes['NORMAL']
+            upright = np.abs(normals[:, 1]) > .5
+            np.testing.assert_allclose(np.abs(normals[upright, 1]), 1, atol=1e-9)
+            np.testing.assert_allclose(normals[~upright, 1], 0, atol=1e-9)
+
+    def test_unwelded_facets_simplify_like_the_welded_surface(self):
+        welded = generate_lods(sphere(), ratios=(.3,)).levels[1].meshes[0]
+        flat = sphere(normal_mode='flat').meshes[0]
+        corners = flat.positions[flat.triangles].reshape(-1, 3)
+        # Give every facet its own vertices, slightly off, as a rounded STL export does.
+        corners = corners + np.random.default_rng(4).uniform(-2e-7, 2e-7, corners.shape)
+        facets = Geometry([Mesh('facets', corners, np.arange(len(corners)).reshape(-1, 3))], [MATERIAL])
+        chain = generate_lods(facets, ratios=(.3,))
+        self.assertEqual(chain.record['levels'][0]['meshes'][0]['boundary_edges'], 0)
+        self.assertEqual(chain.levels[1].triangle_count, len(welded.triangles))
+        self.assert_closed(chain.levels[1].meshes[0])
+        # Without welding every facet is its own open boundary, so nothing may move.
+        locked = generate_lods(facets, ratios=(.3,), weld_tolerance_m=0.)
+        self.assertEqual(locked.levels[1].triangle_count, facets.triangle_count)
+        self.assertFalse(locked.record['levels'][1]['target_met'])
+
+    def test_welding_never_erases_a_tiny_part(self):
+        tiny = sphere()
+        tiny.meshes[0].positions = tiny.meshes[0].positions * 1e-6
+        chain = generate_lods(tiny)
+        self.assertEqual([level.triangle_count for level in chain.levels], [2208, 1104, 442])
+        self.assert_closed(chain.levels[2].meshes[0])
+
+    def test_open_boundaries_and_borders_between_materials_stay_exact(self):
+        left, right = grid(12, mesh_id='left', height=.2), grid(12, mesh_id='right', offset=11., height=.2)
+        right.positions[:12] = left.positions[-12:]
+        right.material = 1
+        chain = generate_lods(Geometry([left, right], [MATERIAL, MATERIAL]), ratios=(.6,))
+        for source, reduced, record in zip((left, right), chain.levels[1].meshes, chain.record['levels'][1]['meshes']):
+            self.assertLess(len(reduced.triangles), len(source.triangles) * .7)
+            self.assertEqual(open_edges(reduced), open_edges(source))
+            self.assertEqual(record['boundary_edges'], 44)
+            self.assertTrue(record['open_boundary_preserved'])
+            self.assertFalse(record['watertight'])
+            self.assertEqual((reduced.id, reduced.material), (source.id, source.material))
+
+    def test_uv_seams_stay_closed_and_keep_exact_values(self):
+        mesh = seamed_sphere()
+        chain = generate_lods(Geometry([mesh], [MATERIAL]))
+        known = set(map(tuple, np.concatenate([mesh.positions + 0., mesh.attributes['TEXCOORD_0']], axis=1).tolist()))
+        for level in chain.levels[1:]:
+            reduced = level.meshes[0]
+            chart = reduced.attributes['TEXCOORD_0']
+            self.assert_closed(reduced)
+            pairs = np.concatenate([reduced.positions + 0., chart], axis=1).tolist()
+            self.assertLessEqual(set(map(tuple, pairs)), known)
+            # A triangle that jumped across the seam would span most of the chart or be mirrored.
+            a, b, c = (chart[reduced.triangles[:, i]] for i in range(3))
+            area = (b - a)[:, 0] * (c - a)[:, 1] - (b - a)[:, 1] * (c - a)[:, 0]
+            self.assertTrue((area < 0).all() or (area > 0).all())
+            self.assertTrue({0., 1.} <= set(chart[:, 0].tolist()))
+        self.assertTrue(chain.record['levels'][2]['target_met'])
+
+    def test_seam_weight_holds_the_shape_of_a_seam(self):
+        # Two charts on one flat sheet meet along a zigzag that only the seam planes can see.
+        size, sheet = 17, grid(17, uv=True)
+        column = np.repeat(np.arange(size), size)
+        row = np.tile(np.arange(size), size)
+        sheet.positions[:, 0] += np.where(column == 8, .4 * (-1.) ** row, 0)
+        shifted = sheet.positions[sheet.triangles].mean(axis=1)[:, 0] > 8
+        corners = sheet.positions[sheet.triangles].reshape(-1, 3)
+        chart = corners[:, [0, 2]] / 40 + np.repeat(shifted, 3)[:, None] * .5
+        geometry = Geometry([Mesh('charts', corners, np.arange(len(corners)).reshape(-1, 3),
+                                  attributes={'TEXCOORD_0': chart})], [MATERIAL])
+
+        def kept(weight):
+            mesh = generate_lods(geometry, ratios=(.3,), seam_weight=weight).levels[1].meshes[0]
+            uses = Counter(map(tuple, np.unique(np.concatenate(
+                [mesh.positions, mesh.attributes['TEXCOORD_0']], axis=1), axis=0)[:, :3].tolist()))
+            return sum(count == 2 for count in uses.values())
+
+        self.assertEqual(kept(100.), size)
+        self.assertLess(kept(0.), size)
+
+    def test_error_limit_is_proven_and_stops_reduction(self):
+        box = generate_lods(primitive('box').geometry())
+        self.assertEqual([level.triangle_count for level in box.levels], [12, 12, 12])
+        self.assertEqual([level['target_met'] for level in box.record['levels']], [True, False, False])
+        geometry = Geometry([seamed_sphere()], [MATERIAL])
+        chain = generate_lods(geometry, ratios=(.1,), max_error_ratio=.01)
+        record = chain.record['levels'][1]
+        self.assertFalse(record['target_met'])
+        self.assertLess(record['triangles'], geometry.triangle_count)
+        self.assertLessEqual(record['error_bound_m'], .01 * 2 * math.sqrt(3))
+        self.assert_closed(chain.levels[1].meshes[0])
+
+    def test_defects_are_measured_and_left_alone(self):
+        sheet = grid(8)
+        fin = Mesh('fin', np.concatenate([sheet.positions, [[3., 5., 3.5]]]),
+                   np.concatenate([sheet.triangles, [[27, 28, 64]]]))
+        bow_tie = Mesh('bow-tie', np.concatenate([sheet.positions, sheet.positions[1:] * [-1, 1, -1]]),
+                       np.concatenate([sheet.triangles, np.where(sheet.triangles, sheet.triangles + 63, 0)]))
+        turned = grid(8, mesh_id='turned')
+        turned.triangles[40] = turned.triangles[40][::-1]
+        chain = generate_lods(Geometry([fin, bow_tie, turned], [MATERIAL]), ratios=(.6,))
+        before, after = (level['meshes'] for level in chain.record['levels'])
+        for name, counts in (('nonmanifold_edges', [1, 0, 0]), ('pinch_vertices', [0, 1, 0]),
+                             ('inconsistent_winding_edges', [0, 0, 3])):
+            self.assertEqual([part[name] for part in before], counts)
+            self.assertEqual([part[name] for part in after], counts)
+        self.assertEqual([part['two_manifold'] for part in after], [False, False, True])
+        self.assertTrue(all(part['open_boundary_preserved'] for part in after))
+        self.assertTrue(all(a['triangles'] < b['triangles'] for a, b in zip(after, before)))
+
+    def test_extreme_reduction_never_breaks_the_surface(self):
+        # Rings of three or four vertices around a tube are not faces; collapsing along one would pinch it.
+        for geometry, euler in ((primitive('torus', {'segments': 4, 'rings': 12}).geometry(), 0),
+                                (primitive('torus', {'segments': 24, 'rings': 3}).geometry(), 0), (sphere(), 2)):
+            chain = generate_lods(geometry, ratios=(.001,), max_error_ratio=1.)
+            mesh = chain.levels[1].meshes[0]
+            self.assert_closed(mesh)
+            self.assertGreater(volume(mesh), 1e-4)  # Not two triangles back to back.
+            self.assertLess(len(mesh.triangles), geometry.triangle_count / 2)
+            points = len({tuple(point) for point in (mesh.positions + 0.).tolist()})
+            self.assertEqual(points - len(mesh.triangles) // 2, euler)
+
+    def test_flat_sheet_with_a_notch_does_not_fold(self):
+        sheet = grid(12)
+        inside = ((sheet.positions[:, [0, 2]] > 0) & (sheet.positions[:, [0, 2]] < 11)).all(axis=1)
+        sheet.positions[:, [0, 2]] += np.random.default_rng(3).uniform(-.2, .2, (144, 2)) * inside[:, None]
+        center = sheet.positions[sheet.triangles].mean(axis=1)
+        sheet.triangles = sheet.triangles[(center[:, 0] < 5) | (np.abs(center[:, 2] - 5) > 2)]
+        chain = generate_lods(Geometry([sheet], [MATERIAL]), ratios=(.01,), max_error_ratio=1.)
+        mesh = chain.levels[1].meshes[0]
+        corners = mesh.positions[mesh.triangles]
+        area = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])[:, 1] / 2
+        self.assertTrue((area > 0).all())
+        original = sheet.positions[sheet.triangles]
+        original = np.cross(original[:, 1] - original[:, 0], original[:, 2] - original[:, 0])[:, 1] / 2
+        self.assertAlmostEqual(area.sum(), original.sum())
+        self.assertLess(len(mesh.triangles), len(sheet.triangles) / 2)
+
+    def test_values_never_cross_a_color_edge_or_its_open_end(self):
+        sheet = grid(13)
+        corners = sheet.positions[sheet.triangles]
+        right = np.repeat(corners.mean(axis=1)[:, 0] > 6, 3)
+        points = corners.reshape(-1, 3)
+        for first in (0, 6):  # The color edge crosses the sheet, or ends in its middle.
+            split = (points[:, 0] == 6) & (points[:, 2] > first)
+            color = np.where((split & right)[:, None], [0., 1, 0, 1], [1., 0, 0, 1])
+            geometry = Geometry([Mesh('paint', points, np.arange(len(points)).reshape(-1, 3),
+                                      attributes={'COLOR_0': color})], [MATERIAL])
+            mesh = generate_lods(geometry, ratios=(.4,), seam_weight=0.).levels[1].meshes[0]
+            self.assertLess(len(mesh.triangles), len(corners) * .5)
+            reduced = mesh.positions[mesh.triangles]
+            green = mesh.attributes['COLOR_0'][mesh.triangles][:, :, 1] == 1
+            # A triangle may reach around the open end; every other one lies on a single side.
+            left, right_side = (reduced[:, :, 0] <= 6).all(axis=1), (reduced[:, :, 0] >= 6).all(axis=1)
+            on_edge = (reduced[:, :, 0] == 6) & (reduced[:, :, 2] > first)
+            self.assertFalse(green[left].any())
+            np.testing.assert_array_equal(green[right_side], on_edge[right_side])
+            self.assertLessEqual(int((~left & ~right_side).sum()), 3 if first else 0)
+
+    def test_same_input_gives_the_same_arrays(self):
+        first, second = (generate_lods(Geometry([seamed_sphere()], [MATERIAL])) for _ in range(2))
+        self.assertEqual(first.record, second.record)
+        for a, b in zip(first.levels[1:], second.levels[1:]):
+            self.assertEqual(a.meshes[0].triangles.tobytes(), b.meshes[0].triangles.tobytes())
+            self.assertEqual(a.meshes[0].positions.tobytes(), b.meshes[0].positions.tobytes())
+
+
+class MeasurementTests(LodCase):
+    def test_distance_matches_known_and_sampled_values(self):
+        sheet = grid(6)
+        corners = sheet.positions[sheet.triangles] / 10
+        raised = corners + [0, .125, 0]
+        found, bound = lod._directed(corners, lod._Surface(raised), .004)
+        self.assertAlmostEqual(found, .125)
+        self.assertLessEqual(bound, .125 + .004)
+        # A spike in the middle of a triangle is far from every vertex of the flat sheet.
+        flat = np.array([[[0, 0, 0], [1, 0, 0], [0, 0, 1.]]])
+        spike = np.array([[[.3, .2, .3], [.31, .2, .3], [.3, .2, .31]]])
+        self.assertAlmostEqual(lod._directed(spike, lod._Surface(flat), .004)[0], .2)
+        found, bound = lod._directed(flat, lod._Surface(spike), .004)
+        exact = math.dist((1, 0, 0), (.31, .2, .3))
+        self.assertAlmostEqual(found, exact)
+        self.assertLessEqual(bound, exact * 1.01)
+
+    def test_a_gap_between_corners_is_found_and_bounded(self):
+        # The corners of the triangle touch the tent; only its middle is far away.
+        base, top = np.array([[0, 0, 0], [1, 0, 0], [0, 0, 1.]]), np.array([.3, .4, .3])
+        tent = np.array([[base[i], base[(i + 1) % 3], top] for i in range(3)])
+        weights = np.array([[i, j, 60 - i - j] for i in range(61) for j in range(61 - i)]) / 60
+        points = weights @ base
+        exact = math.sqrt(np.min([lod._pair_distance(points, np.broadcast_to(face, (len(points), 3, 3)))
+                                  for face in tent], axis=0).max())
+        found, bound = lod._directed(base[None], lod._Surface(tent), .001)
+        self.assertLess(abs(found - exact), .01)
+        self.assertGreaterEqual(bound, exact)
+        # A coarse search looks at the corners alone, and must still not promise too little.
+        found, bound = lod._directed(base[None], lod._Surface(tent), .9)
+        self.assertEqual(found, 0)
+        self.assertGreaterEqual(bound, exact)
+
+    def test_surface_added_by_a_level_counts_as_error(self):
+        source = grid(4)
+        data = lod._prepare(source, 0.)
+        extra = Mesh('grid', np.concatenate([source.positions, [[1., 2., 1.]]]),
+                     np.concatenate([source.triangles, [[5, 6, 16]]]))
+        self.assertAlmostEqual(lod._measure(data, extra, .05)['max_error_m'], 2)
+
+    def test_bound_holds_for_random_surface_points(self):
+        geometry = Geometry([seamed_sphere(24, 12)], [MATERIAL])
+        chain = generate_lods(geometry, ratios=(.2,))
+        random = np.random.default_rng(7)
+        source, reduced = geometry.meshes[0], chain.levels[1].meshes[0]
+        for a, b in ((source, reduced), (reduced, source)):
+            chosen = a.positions[a.triangles][random.integers(0, len(a.triangles), 400)]
+            points = np.einsum('ij,ijk->ik', random.dirichlet([1, 1, 1], 400), chosen)
+            nearest = np.min([lod._pair_distance(points, np.broadcast_to(face, (400, 3, 3)))
+                              for face in b.positions[b.triangles]], axis=0)
+            self.assertLessEqual(math.sqrt(nearest.max()), chain.record['levels'][1]['error_bound_m'])
+
+    def test_tree_search_finds_the_nearest_triangle(self):
+        random = np.random.default_rng(1)
+        triangles = random.random((300, 1, 3)) + random.random((300, 3, 3)) * .1
+        points = random.random((200, 3)) * 2 - .5
+        squared, nearest = lod._Surface(triangles).query(points)
+        exact = np.array([lod._pair_distance(np.broadcast_to(point, (300, 3)), triangles).min() for point in points])
+        np.testing.assert_allclose(squared, exact, rtol=1e-12)
+        self.assertEqual(len(nearest), 200)
+
+    def test_crease_angle_splits_only_sharp_edges(self):
+        box = primitive('box').geometry().meshes[0]
+        sharp = split_normals_by_angle(box)
+        self.assertEqual((len(box.positions), len(sharp.positions)), (8, 24))
+        np.testing.assert_allclose(np.sort(np.abs(sharp.attributes['NORMAL']), axis=1), [[0, 0, 1]] * 24, atol=1e-12)
+        self.assertEqual(len(split_normals_by_angle(box, math.radians(91)).positions), 8)
+        # Vertices split for UVs still shade as one surface.
+        seamed = split_normals_by_angle(seamed_sphere(), math.radians(60))
+        normals = {}
+        for point, normal in zip((seamed.positions + 0.).tolist(), seamed.attributes['NORMAL']):
+            np.testing.assert_allclose(normals.setdefault(tuple(point), normal), normal, atol=1e-12)
+        points = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0.]])
+        line = split_normals_by_angle(Mesh('line', points, np.array([[0, 1, 2]])))
+        np.testing.assert_allclose(np.linalg.norm(line.attributes['NORMAL'], axis=1), 1)
+
+
+class RefusalTests(LodCase):
+    def test_data_that_cannot_be_carried_is_refused(self):
+        geometry = sphere()
+        mesh = geometry.meshes[0]
+        mesh.morphs = {'smile': {'POSITION': np.zeros_like(mesh.positions)}}
+        self.refuses('MODEL3D_LOD_ATTRIBUTE', lambda: generate_lods(geometry))
+        mesh.morphs = {}
+        mesh.attributes = {**mesh.attributes, 'TANGENT': np.tile([1., 0, 0, 1], (len(mesh.positions), 1))}
+        self.refuses('MODEL3D_LOD_ATTRIBUTE', lambda: generate_lods(geometry))
+
+    def test_bad_settings_are_refused(self):
+        geometry = primitive('box').geometry()
+        for options in (dict(ratios=()), dict(ratios=(.2, .5)), dict(ratios=(.5, .5)), dict(ratios=(1.,)),
+                        dict(ratios=(0,)),
+                        dict(ratios=(float('nan'),)), dict(ratios=(True,)), dict(ratios=.5), dict(ratios=(.9,) * 8),
+                        dict(max_error_ratio=0), dict(max_error_ratio=float('inf')), dict(seam_weight=-1),
+                        dict(weld_tolerance_m=float('nan')), dict(crease_angle_rad=4), dict(crease_angle_rad='1'),
+                        dict(backend='other')):
+            with self.subTest(options=options):
+                self.refuses('MODEL3D_LOD_POLICY', lambda: generate_lods(geometry, **options))
+        self.refuses('MODEL3D_LOD_INPUT', lambda: generate_lods(geometry.meshes[0]))
+        self.refuses('RIG_LIMIT_MEMORY', lambda: generate_lods(geometry, limits=dict(memory_bytes=20_000)))
+        with mock.patch.object(lod, 'MAX_TRIANGLES', 11):
+            self.refuses('RIG_LIMIT_TRIANGLES', lambda: generate_lods(geometry))
+
+    def test_shapes_without_a_usable_size_are_refused(self):
+        face = np.array([[0, 1, 2]])
+        for points, code in (([[0, 0, 0]] * 3, 'MODEL3D_LOD_NUMERIC'),
+                             ([[1e200, 0, 0], [-1e200, 0, 0], [0, 1e200, 0]], 'MODEL3D_LOD_NUMERIC'),
+                             ([[1.7e308, 0, 0], [-1.7e308, 0, 0], [0, 1, 0]], 'MODEL3D_LOD_NUMERIC'),
+                             ([[1e9, 0, 0], [1e9 + 1e-6, 0, 0], [1e9, 1e-6, 0]], 'MODEL3D_LOD_NUMERIC'),
+                             ([[0, 0, 0], [0, 0, 0], [1, 0, 0]], 'MODEL3D_LOD_EMPTY')):
+            with self.subTest(points=points):
+                geometry = Geometry([Mesh('odd', np.array(points, float), face)], [MATERIAL])
+                self.refuses(code, lambda: generate_lods(geometry))
+
+
+class PublishTests(LodCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.chain = generate_lods(Geometry([seamed_sphere(16, 8)], [MATERIAL]))
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def invoke(self, *arguments):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = lod.main([str(item) for item in arguments])
+        return code, json.loads(out.getvalue() or err.getvalue())
+
+    def fails(self, code, *arguments):
+        status, result = self.invoke(*arguments)
+        self.assertEqual((status, result['ok'], result['error']['code']), (2, False, code))
+        self.assertNotIn(self.root.name, json.dumps(result))
+        return result['error']
+
+    def test_command_writes_hash_bound_levels_and_keeps_the_source(self):
+        export_lods(self.chain, self.root / 'first', name='ball')
+        source = self.root / 'first/lod0/model.glb'
+        original = source.read_bytes()
+        code, record = self.invoke('--file', source, '--destination', self.root / 'out', '--ratios', '.6', '.3')
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads((self.root / 'out/lods.json').read_text(encoding='utf-8')), record)
+        self.assertEqual((record['id'], record['backend'], record['settings']['seam_weight']), ('model', 'qem', 1.))
+        self.assertEqual((self.root / 'out' / record['source']['path']).read_bytes(), original)
+        self.assertEqual(source.read_bytes(), original)
+        for level in record['levels']:
+            data = (self.root / 'out' / level['file']['path']).read_bytes()
+            self.assertEqual(level['file']['sha256'], hashlib.sha256(data).hexdigest())
+            self.assertEqual(level['file']['bytes'], len(data))
+            decoded = load_character_model(self.root / 'out' / level['file']['path']).geometry
+            self.assertEqual((decoded.vertex_count, decoded.triangle_count), (level['vertices'], level['triangles']))
+            uses = edge_uses(decoded.meshes[0])
+            self.assertTrue(all(uses[edge[::-1]] == 1 for edge in uses))
+        self.assertEqual([level['target_ratio'] for level in record['levels']], [1., .6, .3])
+
+    def test_command_fails_early_and_without_local_paths(self):
+        export_lods(self.chain, self.root / 'first', name='ball')
+        source = self.root / 'first/lod0/model.glb'
+        with mock.patch.object(lod, 'generate_lods', side_effect=AssertionError('started before checking')):
+            self.fails('MODEL3D_EXPORT_EXISTS', '--file', source, '--destination', self.root / 'first')
+            self.fails('MODEL3D_IO', '--file', source, '--destination', self.root / 'missing/out')
+            self.fails('MODEL3D_LOD_POLICY', '--file', source, '--destination', self.root / 'out', '--id', '../up')
+            self.fails('RIG_SOURCE', '--file', self.root / 'missing.glb', '--destination', self.root / 'out')
+            damaged = self.root / 'damaged.glb'
+            damaged.write_bytes(source.read_bytes()[:200])
+            self.fails('RIG_GLB_HEADER', '--file', damaged, '--destination', self.root / 'out')
+            for loop in (RuntimeError, OSError):  # A link that points to itself, by Python version.
+                with mock.patch.object(Path, 'resolve', side_effect=loop(str(self.root))):
+                    self.fails('MODEL3D_IO', '--file', source, '--destination', self.root / 'out')
+        with mock.patch.object(lod, 'generate_lods', side_effect=ImportError("No module named 'PIL'")):
+            self.fails('MODEL3D_DEPENDENCY', '--file', source, '--destination', self.root / 'out')
+        with mock.patch.object(lod, 'validate_lods', side_effect=RigError('MODEL3D_LOD_RECORD', 'broken')):
+            self.fails('MODEL3D_LOD_RECORD', '--file', source, '--destination', self.root / 'out')
+        self.assertEqual(sorted(item.name for item in self.root.iterdir()), ['damaged.glb', 'first'])
+
+    def test_skinned_models_are_refused(self):
+        rigged = next(iter(sorted((ROOT / 'examples/rig-3d').rglob('*.glb'))))
+        self.fails('MODEL3D_LOD_ATTRIBUTE', '--file', rigged, '--destination', self.root / 'out')
+
+    def test_missing_numpy_is_reported_as_a_dependency(self):
+        (self.root / 'numpy.py').write_text("raise ModuleNotFoundError('numpy')\n", encoding='utf-8')
+        path = os.pathsep.join(filter(None, (str(self.root), os.environ.get('PYTHONPATH'))))
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/model3d_lod.py'), '--file', 'a.glb',
+                                 '--destination', 'b'], capture_output=True, text=True, timeout=60,
+                                env=dict(os.environ, PYTHONPATH=path))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stderr)['error']['code'], 'MODEL3D_DEPENDENCY')
+
+    def test_record_rejects_inconsistent_claims(self):
+        valid = export_lods(self.chain, self.root / 'out', name='ball')
+        self.assertIsNone(valid['source'])
+        validate_lods(dict(copy.deepcopy(valid), extensions=[]))
+        self.assertEqual([triangle_target(count, .5) for count in (1, 2, 2001)], [1, 1, 1001])
+
+        def broken(code, change):
+            record = copy.deepcopy(valid)
+            change(record)
+            return self.refuses(code, lambda: validate_lods(record))
+
+        def part(**values):
+            return lambda record: record['levels'][1]['meshes'][0].update(values)
+
+        def level(**values):
+            return lambda record: record['levels'][1].update(values)
+
+        for change in (level(level=2), level(target_ratio=1.), level(target_ratio=.1), level(triangle_ratio=.9),
+                       level(max_error_m=0.), level(target_met=False), level(vertices=3), level(meshes=[]),
+                       part(mesh='other'), part(watertight=False), part(two_manifold=False), part(target_met=False),
+                       part(error_bound_m=0.), part(pinch_vertices=1),
+                       lambda record: record['levels'][0].update(max_error_m=1.),
+                       lambda record: record['levels'][1].update(file=record['levels'][0]['file'])):
+            record = copy.deepcopy(valid)
+            change(record)
+            with self.assertRaises(RigError) as caught:
+                validate_lods(record)
+            self.assertIn(caught.exception.report['code'], ('MODEL3D_LOD_RECORD', 'MODEL3D_LOD_SCHEMA'))
+        broken('RIG_NONFINITE', part(max_error_m=float('nan')))
+        report = broken('MODEL3D_LOD_SCHEMA', lambda record: record.update({'private-key': 1}))
+        self.assertNotIn('private-key', json.dumps(report))
+        broken('MODEL3D_LOD_SCHEMA', lambda record: record['levels'][1]['file'].update(path='../model.glb'))
+
+    def test_blender_failures_are_reported_without_its_output(self):
+        geometry = self.chain.levels[0]
+        tool = self.root / 'blender'
+        tool.write_bytes(b'not a program')
+        run = lambda executable: generate_lods(geometry, backend='blender', blender=str(executable))
+        self.refuses('MODEL3D_LOD_BLENDER', lambda: run(self.root / 'missing'))
+        self.refuses('MODEL3D_LOD_BLENDER', lambda: run(tool))
+        secret = subprocess.CompletedProcess([], 1, b'', str(self.root).encode())
+        with mock.patch.object(lod.subprocess, 'run', return_value=secret):
+            report = self.refuses('MODEL3D_LOD_BLENDER', lambda: run(tool))
+        self.assertNotIn(self.root.name, json.dumps(report))
+        with mock.patch.object(lod.subprocess, 'run', side_effect=subprocess.TimeoutExpired('blender', 1)):
+            self.assertTrue(self.refuses('MODEL3D_LOD_BLENDER', lambda: run(tool))['retryable'])
+
+
+if os.environ.get('HATCH_BLENDER'):  # Defined only where the optional backend can really run.
+    class BlenderTests(LodCase):
+        def test_decimate_levels_are_measured_like_any_other(self):
+            chain = generate_lods(Geometry([seamed_sphere()], [MATERIAL]), backend='blender')
+            self.assertEqual(chain.record['tool']['name'], 'blender')
+            self.assertIsNone(chain.record['settings']['seam_weight'])
+            for level, record in zip(chain.levels[1:], chain.record['levels'][1:]):
+                self.assertTrue(record['target_met'])
+                self.assert_closed(level.meshes[0])
+                self.assertTrue(0 < record['max_error_m'] <= record['error_bound_m'] < .1)
+                chart = level.meshes[0].attributes['TEXCOORD_0']
+                self.assertTrue(chart.min() > -.1 and chart.max() < 1.1)
+
+        def test_decimate_beyond_the_error_limit_is_refused(self):
+            self.refuses('MODEL3D_LOD_QUALITY', lambda: generate_lods(
+                primitive('box').geometry(), ratios=(.4,), backend='blender'))
+
+
+if __name__ == '__main__':
+    unittest.main()

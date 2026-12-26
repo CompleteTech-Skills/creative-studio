@@ -1,0 +1,794 @@
+"""Reduce triangle meshes to measured LOD tiers with quadric-error edge collapse.
+
+LOD0 is the source geometry, unchanged. Every reduced tier starts from the source
+again, keeps original vertex positions and attribute values, never moves an open
+boundary, and reports its distance from the source as measured, not as estimated.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import copy
+from dataclasses import dataclass
+import hashlib
+import heapq
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from rig_errors import RigError, require, slug
+
+try:
+    import numpy as np
+    from model3d_interchange import export_mesh
+    from model3d_topology import _limits
+    from rig_models import Geometry, Mesh, validate_geometry
+except ImportError:
+    if __name__ != '__main__':
+        raise
+    print(json.dumps(dict(ok=False, error=RigError(
+        'MODEL3D_DEPENDENCY', 'Install requirements-rig.txt for LOD generation.', stage='lod').report), indent=2),
+        file=sys.stderr)
+    raise SystemExit(2)
+
+from model3d_contracts import IDENTIFIER_PATTERN
+from model3d_lod_contracts import KIND, MAX_LEVELS, MAX_TRIANGLES, VERSION, triangle_target, validate_lods
+
+RATIOS = (.5, .2)
+CREASE_ANGLE = math.radians(35)
+# Vertex data that travels with a corner. Normals are rebuilt from the reduced surface instead.
+CARRIED = ('COLOR_0', 'TEXCOORD_0', 'TEXCOORD_1')
+_TURN = .2          # A collapse may not turn a face by more than acos(.2), about 78 degrees.
+_SLIVER = 1e-3      # Twice the area over the summed squared edges; an equilateral triangle has .29.
+_SHAPE = 1e-7       # Among equally flat collapses prefer short edges, which keeps triangles compact.
+_FLOOR = 4e-3       # The error search stops within this share of the mesh diagonal,
+_RELATIVE = .01     # or this share of the error already found, whichever is larger.
+_SEARCH = 400_000   # Triangle pieces one direction of the error search may visit.
+
+
+# Measured topology -----------------------------------------------------------------------------
+
+def _weld(points, tolerance):
+    """Map every point to the first point within tolerance; exactly equal points always merge."""
+    _, first, inverse = np.unique(points + 0., axis=0, return_index=True, return_inverse=True)
+    owner = first[inverse.reshape(-1)]
+    if tolerance <= 0:
+        return owner
+    unique = np.unique(owner)
+    # Cells are far wider than the tolerance, so only a point that shares a cell with another
+    # point, or lies within tolerance of one that does, needs the exact comparison.
+    cell = 64 * tolerance
+    corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * tolerance
+    keys = np.floor((points[unique][:, None] + corners) / cell).astype(np.int64)
+    keys = (keys * np.array([73856093, 19349663, 83492791], dtype=np.int64)).sum(axis=2)
+    keys.sort(axis=1)
+    fresh = np.ones(keys.shape, dtype=bool)
+    fresh[:, 1:] = keys[:, 1:] != keys[:, :-1]
+    _, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    counts = np.bincount(inverse.reshape(-1), weights=fresh.reshape(-1).astype(float))
+    crowded = unique[(counts[inverse.reshape(keys.shape)] > 1).any(axis=1)]
+    cells, target = {}, np.arange(len(points))
+    for index in crowded.tolist():
+        x, y, z = points[index].tolist()
+        home = tuple(math.floor(value / tolerance) for value in (x, y, z))
+        near = [other for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
+                for other in cells.get((home[0] + dx, home[1] + dy, home[2] + dz), ())
+                if math.dist(points[other], (x, y, z)) <= tolerance]
+        if near:
+            target[index] = min(near)
+        else:
+            cells.setdefault(home, []).append(index)
+    return target[owner]
+
+
+def _pairs(faces):
+    """Return each edge's incidence count, and the half-edge pairs of two-sided edges."""
+    start, end = faces.reshape(-1), np.roll(faces, -1, axis=1).reshape(-1)
+    low, high = np.minimum(start, end), np.maximum(start, end)
+    order = np.lexsort((high, low))
+    changed = np.ones(len(order), dtype=bool)
+    changed[1:] = (low[order][1:] != low[order][:-1]) | (high[order][1:] != high[order][:-1])
+    first = np.flatnonzero(changed)
+    counts = np.diff(np.append(first, len(order)))
+    edges = np.stack([low[order][first], high[order][first]], axis=1)
+    two = first[counts == 2]
+    one, other = order[two], order[two + 1]
+    return edges, counts, one, other, start[one] != start[other]
+
+
+def _fans(faces, one, other):
+    """Join corners across the given consistently wound edges; one label per smooth fan."""
+    parent = list(range(3 * len(faces)))
+
+    def find(item):
+        while parent[item] != item:
+            parent[item] = parent[parent[item]]
+            item = parent[item]
+        return item
+
+    def after(half):
+        return half - half % 3 + (half + 1) % 3
+
+    for a, b in zip(one.tolist(), other.tolist()):
+        for x, y in ((a, after(b)), (after(a), b)):
+            x, y = find(x), find(y)
+            if x != y:
+                parent[max(x, y)] = min(x, y)
+    return np.array([find(item) for item in range(len(parent))], dtype=np.int64)
+
+
+def _topology(faces):
+    """Measure welded faces: counts, and the vertices whose surroundings form no closed fan."""
+    edges, counts, one, other, consistent = _pairs(faces)
+    labels = _fans(faces, one[consistent], other[consistent])
+    fans = np.unique(np.stack([faces.reshape(-1), labels], axis=1), axis=0)[:, 0]
+    vertices, fan_counts = np.unique(fans, return_counts=True)
+    boundary, nonmanifold = edges[counts == 1], edges[counts > 2]
+    crossing = edges[counts == 2][~consistent]
+    pinched = vertices[fan_counts > 1]
+    # Winding conflicts and shared nonmanifold edges also split fans; do not count those twice.
+    pinched = np.setdiff1d(pinched, np.concatenate([nonmanifold.reshape(-1), crossing.reshape(-1)]))
+    locked = np.unique(np.concatenate([boundary.reshape(-1), nonmanifold.reshape(-1),
+                                       crossing.reshape(-1), pinched]))
+    report = dict(boundary_edges=len(boundary), nonmanifold_edges=len(nonmanifold),
+                  inconsistent_winding_edges=len(crossing), pinch_vertices=len(pinched),
+                  watertight=len(boundary) == 0, two_manifold=len(nonmanifold) == len(pinched) == 0)
+    return report, boundary, locked
+
+
+# Measured surface error ------------------------------------------------------------------------
+
+def _pair_distance(points, triangles):
+    """Squared distance of each point to its own triangle, including edges and slivers."""
+    a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
+    best = np.full(len(points), np.inf)
+    for start, end in ((a, b), (b, c), (c, a)):
+        edge, offset = end - start, points - start
+        length = np.einsum('ij,ij->i', edge, edge)
+        along = np.clip(np.einsum('ij,ij->i', offset, edge) / np.where(length > 0, length, 1), 0, 1)
+        gap = offset - along[:, None] * edge
+        best = np.minimum(best, np.einsum('ij,ij->i', gap, gap))
+    normal = np.cross(b - a, c - a)
+    size = np.einsum('ij,ij->i', normal, normal)
+    longest = np.maximum(np.einsum('ij,ij->i', b - a, b - a), np.einsum('ij,ij->i', c - a, c - a))
+    inside = size > 1e-24 * longest * longest
+    for start, end in ((a, b), (b, c), (c, a)):
+        inside &= np.einsum('ij,ij->i', np.cross(end - start, points - start), normal) >= 0
+    height = np.einsum('ij,ij->i', points - a, normal)
+    return np.where(inside, np.minimum(best, height * height / np.where(size > 0, size, 1)), best)
+
+
+class _Surface:
+    """A balanced box tree over triangles, for nearest-triangle queries in whole arrays."""
+
+    def __init__(self, triangles):
+        count = len(triangles)
+        low, high, center = triangles.min(axis=1), triangles.max(axis=1), triangles.mean(axis=1)
+        self.depth = max(0, (count // 4).bit_length() - 1)
+        order = np.arange(count)
+        for level in range(self.depth):
+            starts = np.arange(2 ** level + 1) * count >> level
+            segment = np.repeat(np.arange(2 ** level), np.diff(starts))
+            spread = (np.maximum.reduceat(center[order], starts[:-1])
+                      - np.minimum.reduceat(center[order], starts[:-1]))
+            order = order[np.lexsort((order, center[order, np.argmax(spread, axis=1)[segment]], segment))]
+        self.triangles, self.low, self.high = triangles[order], low[order], high[order]
+        self.boxes = []
+        for level in range(self.depth + 1):
+            starts = np.arange(2 ** level + 1) * count >> level
+            self.boxes.append((np.minimum.reduceat(low[order], starts[:-1]),
+                               np.maximum.reduceat(high[order], starts[:-1])))
+        self.starts = starts
+
+    @staticmethod
+    def _box(points, boxes, nodes):
+        low, high = boxes
+        gap = np.maximum(0, np.maximum(low[nodes] - points, points - high[nodes]))
+        return np.einsum('ij,ij->i', gap, gap)
+
+    def _leaves(self, points, queries, nodes, best, nearest):
+        size = self.starts[nodes + 1] - self.starts[nodes]
+        queries = np.repeat(queries, size)
+        first = np.repeat(self.starts[nodes] - np.concatenate([[0], np.cumsum(size)[:-1]]), size)
+        items = first + np.arange(len(queries))
+        near = self._box(points[queries], (self.low, self.high), items) < best[queries]
+        queries, items = queries[near], items[near]
+        distance = _pair_distance(points[queries], self.triangles[items])
+        order = np.lexsort((items, distance, queries))
+        lead = order[np.unique(queries[order], return_index=True)[1]]
+        better = lead[distance[lead] < best[queries[lead]]]
+        best[queries[better]], nearest[queries[better]] = distance[better], items[better]
+
+    def query(self, points):
+        """Squared distance to the surface and the nearest triangle, per point."""
+        if len(points) > 4096:
+            parts = [self.query(points[i:i + 4096]) for i in range(0, len(points), 4096)]
+            return tuple(np.concatenate(column) for column in zip(*parts))
+        every = np.arange(len(points))
+        best, nearest = np.full(len(points), np.inf), np.zeros(len(points), dtype=np.int64)
+        node = np.zeros(len(points), dtype=np.int64)
+        for level in range(1, self.depth + 1):
+            left, right = (self._box(points, self.boxes[level], 2 * node + side) for side in (0, 1))
+            node = 2 * node + (right < left)
+        self._leaves(points, every, node, best, nearest)
+        queries, nodes = every, np.zeros(len(points), dtype=np.int64)
+        for level in range(1, self.depth + 1):
+            queries = np.repeat(queries, 2)
+            nodes = np.repeat(2 * nodes, 2) + np.tile([0, 1], len(nodes))
+            keep = self._box(points[queries], self.boxes[level], nodes) < best[queries]
+            queries, nodes = queries[keep], nodes[keep]
+            if len(queries) > 500_000 and len(points) > 1:
+                # Points far from the surface reach most of the tree; answer them in smaller groups.
+                half = len(points) // 2
+                parts = [self.query(points[:half]), self.query(points[half:])]
+                return tuple(np.concatenate(column) for column in zip(*parts))
+        for i in range(0, len(queries), 100_000):
+            self._leaves(points, queries[i:i + 100_000], nodes[i:i + 100_000], best, nearest)
+        return best, nearest
+
+
+def _directed(triangles, surface, floor):
+    """Largest distance found from triangles to a surface, and a bound it cannot exceed."""
+    found = bound = 0.
+    visited = 0
+    while len(triangles):
+        points, inverse = np.unique(triangles.reshape(-1, 3), axis=0, return_inverse=True)
+        squared, nearest = surface.query(points)
+        corner = inverse.reshape(-1, 3)
+        distance = np.sqrt(squared)[corner]
+        found = max(found, float(distance.max()))
+        edges = np.linalg.norm(triangles - np.roll(triangles, -1, axis=1), axis=2)
+        # No point of a triangle is farther than longest / sqrt(3) from its closest corner.
+        limit = distance.max(axis=1) + edges.max(axis=1) / math.sqrt(3)
+        for pick in range(3):
+            # Distance to one flat triangle is convex, so its largest value is at a corner.
+            target = surface.triangles[nearest[corner[:, pick]]]
+            reach = np.max([_pair_distance(triangles[:, i], target) for i in range(3)], axis=0)
+            limit = np.minimum(limit, np.sqrt(reach))
+        visited += len(triangles)
+        unsettled = limit > found + max(floor, _RELATIVE * found)
+        if visited + 4 * int(unsettled.sum()) > _SEARCH:
+            unsettled[:] = False
+        bound = max(bound, float(limit[~unsettled].max(initial=0.)))
+        triangles = triangles[unsettled]
+        a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
+        ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
+        triangles = np.concatenate([np.stack(part, axis=1) for part in
+                                    ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))])
+    return found, max(found, bound)
+
+
+# Edge collapse ---------------------------------------------------------------------------------
+
+@dataclass
+class _Welded:
+    """One mesh in unit scale, with shared positions apart from the attributes on its corners."""
+    mesh: Mesh
+    origin: np.ndarray
+    scale: float
+    points: np.ndarray      # Unit-scale position of every source vertex.
+    owner: np.ndarray       # Source vertex that holds the shared position.
+    faces: np.ndarray       # Shared positions, without triangles that welding closed.
+    wedges: np.ndarray      # Source vertex that holds the shared position and attributes.
+    source: np.ndarray      # Unit-scale corners of every source triangle.
+    surface: _Surface
+    topology: dict
+    boundary: np.ndarray
+    locked: np.ndarray
+
+
+def _prepare(mesh, weld_tolerance):
+    require(not mesh.morphs and not mesh.morph_defaults and 'TANGENT' not in mesh.attributes, 'MODEL3D_LOD_ATTRIBUTE',
+            'Morph targets and tangents cannot be carried through simplification.', asset=mesh.id, stage='lod',
+            correction='Remove them, or rebuild tangents from the normals and UVs of the finished levels.')
+    points = np.asarray(mesh.positions, dtype=np.float64)
+    low = points.min(axis=0)
+    with np.errstate(over='ignore', invalid='ignore'):
+        scale = float(np.linalg.norm(points.max(axis=0) - low))
+        local = (points - low) / scale if scale else points
+    require(math.isfinite(scale) and scale > 0 and np.isfinite(local).all()
+            and np.abs(points).max() < 1e12 * scale and 1e-9 <= scale <= 1e9, 'MODEL3D_LOD_NUMERIC',
+            'A mesh must be between 1e-9 and 1e9 meters across and not far smaller than its distance from the origin.',
+            asset=mesh.id, stage='lod')
+    # A tiny part keeps its shape: never merge more than a hundred-thousandth of its size.
+    owner = _weld(local, min(weld_tolerance / scale, 1e-5))
+    faces = owner[mesh.triangles]
+    valid = (faces != np.roll(faces, -1, axis=1)).all(axis=1)
+    require(valid.any(), 'MODEL3D_LOD_EMPTY', 'Every triangle of the mesh is closed at the weld tolerance.',
+            asset=mesh.id, stage='lod')
+    names = [name for name in CARRIED if name in mesh.attributes]
+    keys = np.concatenate([owner[:, None].astype(np.float64),
+                           *(np.asarray(mesh.attributes[name], dtype=np.float64) + 0. for name in names)], axis=1)
+    _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    wedge = first[inverse.reshape(-1)]
+    topology, boundary, locked = _topology(faces[valid])
+    source = local[mesh.triangles]
+    return _Welded(mesh, low, scale, local, owner, faces[valid], wedge[mesh.triangles][valid], source,
+                   _Surface(source), topology, boundary, locked)
+
+
+def _quadrics(data, seam_weight):
+    """Area-weighted plane quadrics per shared position, plus planes that hold attribute seams."""
+    faces, points = data.faces, data.points
+    corners = points[faces]
+    cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    length = np.sqrt((cross * cross).sum(axis=1))
+    normal = cross / np.where(length > 0, length, 1)[:, None]
+    result = np.zeros((len(points), 11))
+
+    def add(vertices, planes, origins, weights):
+        plane = np.concatenate([planes, -(planes * origins).sum(axis=1)[:, None]], axis=1)
+        rows = [plane[:, i] * plane[:, j] * weights for i in range(4) for j in range(i, 4)] + [weights]
+        rows = np.stack(rows, axis=1)
+        for column in vertices.T:
+            np.add.at(result, column, rows)
+
+    add(faces, normal, corners[:, 0], length / 2)
+    _, _, one, other, consistent = _pairs(faces)
+    one, other = one[consistent], other[consistent]
+    wedges = data.wedges.reshape(-1)
+    after = lambda half: half - half % 3 + (half + 1) % 3
+    seam = (wedges[one] != wedges[after(other)]) | (wedges[after(one)] != wedges[other])
+    if seam_weight and seam.any():
+        for half in (one[seam], other[seam]):
+            ends = np.stack([faces.reshape(-1)[half], faces.reshape(-1)[after(half)]], axis=1)
+            edge = points[ends[:, 1]] - points[ends[:, 0]]
+            squared = (edge * edge).sum(axis=1)
+            side = np.cross(edge, normal[half // 3])
+            size = np.sqrt((side * side).sum(axis=1))
+            add(ends, side / np.where(size > 0, size, 1)[:, None], points[ends[:, 0]],
+                np.where(size > 0, squared * seam_weight, 0))
+    return result
+
+
+def _collapse(data, target, limit, seam_weight):
+    """Collapse vertices onto neighbors, cheapest first, until target faces remain.
+
+    Only a vertex inside the surface is ever removed, and only onto an existing neighbor, so
+    boundaries, positions and attribute values stay exact. Returns shared and wedge faces.
+    """
+    quadrics = _quadrics(data, seam_weight).tolist()
+    points = data.points.tolist()
+    faces, wedges = data.faces.tolist(), data.wedges.tolist()
+    alive = [True] * len(faces)
+    incident = [[] for _ in points]
+    for index, face in enumerate(faces):
+        for vertex in face:
+            incident[vertex].append(index)
+    movable = [bool(item) for item in incident]
+    for vertex in data.locked.tolist():
+        movable[vertex] = False
+    charts = [np.asarray(data.mesh.attributes[name], dtype=np.float64).tolist()
+              for name in ('TEXCOORD_0', 'TEXCOORD_1') if name in data.mesh.attributes]
+    stamp = [0] * len(points)
+    limit *= limit
+    remaining, heap = len(faces), []
+
+    def push(u, v):
+        if not movable[u]:
+            return
+        x, y, z = points[v]
+        a, b = quadrics[u], quadrics[v]
+        xx, xy, xz, xw, yy, yz, yw, zz, zw, ww, weight = [p + q for p, q in zip(a, b)]
+        cost = max(0., x * (xx * x + 2 * (xy * y + xz * z + xw)) + y * (yy * y + 2 * (yz * z + yw))
+                   + z * (zz * z + 2 * zw) + ww)
+        if cost <= limit * weight:
+            p, q, r = points[u]
+            squared = (x - p) ** 2 + (y - q) ** 2 + (z - r) ** 2
+            heapq.heappush(heap, (cost + _SHAPE * weight * squared, squared, u, v, stamp[u], stamp[v]))
+
+    def cross(p, q, r):
+        ax, ay, az = q[0] - p[0], q[1] - p[1], q[2] - p[2]
+        bx, by, bz = r[0] - p[0], r[1] - p[1], r[2] - p[2]
+        return ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+
+    def quality(face, area):
+        p, q, r = (points[i] for i in face)
+        total = math.dist(p, q) ** 2 + math.dist(q, r) ** 2 + math.dist(r, p) ** 2
+        return area / total if total else 0.
+
+    def allowed(u, v):
+        """Return the replacement faces and wedges when removing u keeps a valid surface."""
+        around_u, around_v = incident[u], incident[v]
+        shared = [f for f in around_u if v in faces[f]]
+        if len(shared) != 2:
+            return None
+        common = {i for f in around_u for i in faces[f]} & {i for f in around_v for i in faces[f]}
+        if len(common) != 4:
+            return None
+        a, b = common - {u, v}
+        if (any(a in faces[f] and b in faces[f] for f in around_u)
+                and any(a in faces[f] and b in faces[f] for f in around_v)):
+            return None
+        moves = {}
+        for f in shared:
+            face, wedge = faces[f], wedges[f]
+            here, there = wedge[face.index(u)], wedge[face.index(v)]
+            if moves.setdefault(here, there) != there:
+                return None
+        result = []
+        for f in around_u:
+            if f in shared:
+                continue
+            face, wedge = faces[f], wedges[f]
+            slot = face.index(u)
+            if wedge[slot] not in moves:
+                return None
+            moved, corner = list(face), list(wedge)
+            moved[slot], corner[slot] = v, moves[wedge[slot]]
+            before = cross(*(points[i] for i in face))
+            now = cross(*(points[i] for i in moved))
+            old, new = math.hypot(*before), math.hypot(*now)
+            if before[0] * now[0] + before[1] * now[1] + before[2] * now[2] < _TURN * old * new:
+                return None
+            if new == 0 or quality(moved, new) < min(_SLIVER, quality(face, old)):
+                return None
+            for chart in charts:
+                p, q, r = (chart[i] for i in wedge)
+                first = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+                p, q, r = (chart[i] for i in corner)
+                second = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+                if first and first * second <= 0:
+                    return None  # The texture would fold over or vanish.
+            result.append((f, moved, corner))
+        return shared, result
+
+    for a, b in _pairs(data.faces)[0].tolist():
+        push(a, b)
+        push(b, a)
+    while heap and remaining > target:
+        _, _, u, v, su, sv = heapq.heappop(heap)
+        if stamp[u] != su or stamp[v] != sv:
+            continue
+        change = allowed(u, v)
+        if change is None:
+            continue
+        shared, moved = change
+        for f in shared:
+            alive[f] = False
+            for vertex in faces[f]:
+                if vertex != u:
+                    incident[vertex].remove(f)
+        for f, face, wedge in moved:
+            faces[f], wedges[f] = face, wedge
+            incident[v].append(f)
+        incident[u] = []
+        movable[u] = False
+        remaining -= 2
+        quadrics[v] = [p + q for p, q in zip(quadrics[u], quadrics[v])]
+        stamp[u] += 1
+        stamp[v] += 1
+        for other in sorted({i for f in incident[v] for i in faces[f]} - {v}):
+            push(v, other)
+            push(other, v)
+    keep = [f for f in range(len(faces)) if alive[f]]
+    return np.array([faces[f] for f in keep], dtype=np.int64), np.array([wedges[f] for f in keep], dtype=np.int64)
+
+
+# Output meshes ---------------------------------------------------------------------------------
+
+def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
+    """Return a copy with corner-angle weighted normals, split where faces meet more sharply.
+
+    Vertices at the same position share a normal across UV seams. Other attributes stay as they are.
+    """
+    require(type(angle_rad) in (int, float) and 0 <= angle_rad <= math.pi, 'MODEL3D_LOD_POLICY',
+            'The crease angle must be between 0 and pi radians.', stage='lod')
+    points = np.asarray(mesh.positions, dtype=np.float64)
+    low = points.min(axis=0)
+    points = (points - low) / (np.abs(points - low).max() or 1)
+    faces = _weld(points, 0)[mesh.triangles]
+    corners = points[faces]
+    cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    size = np.sqrt((cross * cross).sum(axis=1))
+    normal = cross / np.where(size > 0, size, 1)[:, None]
+    _, _, one, other, consistent = _pairs(faces)
+    first, second = normal[one // 3], normal[other // 3]
+    # A face without area has no direction of its own, so it never forms a crease.
+    flat = (size[one // 3] == 0) | (size[other // 3] == 0)
+    smooth = consistent & (flat | ((first * second).sum(axis=1) >= math.cos(angle_rad) - 1e-9))
+    labels = _fans(faces, one[smooth], other[smooth])
+    total = np.zeros((len(labels), 3))
+    for i in range(3):
+        a = corners[:, (i + 1) % 3] - corners[:, i]
+        b = corners[:, (i + 2) % 3] - corners[:, i]
+        angle = np.arctan2(size, (a * b).sum(axis=1))
+        np.add.at(total, labels.reshape(-1, 3)[:, i], normal * angle[:, None])
+    length = np.sqrt((total * total).sum(axis=1))
+    # Only corners of zero-area faces reach the fallback; they are invisible but need unit normals.
+    total = np.where(length[:, None] > 1e-9, total / np.where(length > 1e-9, length, 1)[:, None], [0., 1., 0.])
+    keys = np.stack([np.asarray(mesh.triangles).reshape(-1), labels], axis=1)
+    _, seen, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    rank = np.argsort(np.argsort(seen))  # Number vertices in the order the triangles use them.
+    chosen = np.sort(seen)
+    vertices = keys[chosen, 0]
+    result = copy.copy(mesh)
+    result.positions = np.array(mesh.positions)[vertices]
+    result.triangles = rank[inverse.reshape(-1)].reshape(-1, 3).astype(np.int64)
+    result.attributes = {name: np.array(values)[vertices] for name, values in mesh.attributes.items()}
+    result.attributes['NORMAL'] = total[labels[chosen]]
+    return result
+
+
+def _rebuild(data, faces, wedges, crease):
+    used, triangles = np.unique(wedges, return_inverse=True)
+    position = np.empty(len(data.points), dtype=np.int64)
+    position[wedges.reshape(-1)] = faces.reshape(-1)
+    mesh = copy.copy(data.mesh)
+    mesh.morphs, mesh.morph_defaults = {}, {}
+    mesh.positions = np.asarray(data.mesh.positions)[position[used]]
+    mesh.triangles = triangles.reshape(-1, 3).astype(np.int64)
+    mesh.attributes = {name: np.asarray(data.mesh.attributes[name])[used]
+                       for name in CARRIED if name in data.mesh.attributes}
+    return split_normals_by_angle(mesh, crease)
+
+
+def _measure(data, mesh, limit):
+    """Compare one reduced mesh with its source: topology, boundary and surface distance."""
+    points = (np.asarray(mesh.positions, dtype=np.float64) - data.origin) / data.scale
+    faces = _weld(points, 0)[mesh.triangles]
+    topology, boundary, _ = _topology(faces)
+    corners = points[mesh.triangles]
+    floor = min(_FLOOR, limit / 4)
+    forward = _directed(data.source, _Surface(corners), floor)
+    backward = _directed(corners, data.surface, floor)
+
+    def outline(positions, edges):
+        return Counter(tuple(sorted(map(tuple, pair))) for pair in (positions[edges] + 0.).tolist())
+
+    preserved = outline(np.asarray(mesh.positions), boundary) == outline(np.asarray(data.mesh.positions), data.boundary)
+    return dict(topology, open_boundary_preserved=preserved,
+                max_error_m=max(forward[0], backward[0]) * data.scale,
+                error_bound_m=max(forward[1], backward[1]) * data.scale)
+
+
+def _qem_level(data, ratio, settings):
+    """Simplify one mesh; tighten the estimate until the proven error is inside the limit."""
+    target, bound = triangle_target(len(data.mesh.triangles), ratio), settings['max_error_ratio']
+    estimate = bound
+    while True:
+        mesh = _rebuild(data, *_collapse(data, target, estimate, settings['seam_weight']), settings['crease_angle_rad'])
+        measured = _measure(data, mesh, bound)
+        if measured['error_bound_m'] <= bound * data.scale:
+            return mesh, measured
+        # The estimate is an average over planes, so the true distance can exceed it.
+        require(estimate > 1e-7, 'MODEL3D_LOD_QUALITY', 'The error limit is too small to verify for this mesh.',
+                asset=mesh.id, stage='lod', expected=bound * data.scale, observed=measured['error_bound_m'],
+                correction='Raise the error limit.')
+        estimate = estimate / 2 if estimate > bound / 64 else 1e-7
+
+
+# Optional Blender backend ----------------------------------------------------------------------
+
+def _blender_level(meshes, ratio, settings, executable, timeout):
+    """Run Blender's Decimate modifier on every welded mesh in one headless process."""
+    from rig_blender import find_blender
+    try:
+        blender = find_blender(executable)
+    except RigError as exc:
+        raise RigError('MODEL3D_LOD_BLENDER', 'Install Blender 4.5 LTS and set HATCH_BLENDER or --blender to its file.',
+                       stage='lod') from exc
+    with tempfile.TemporaryDirectory(prefix='model3d-lod-') as temporary:
+        root = Path(temporary)
+        arrays = {'count': np.array(len(meshes))}
+        for index, data in enumerate(meshes):
+            used, faces = np.unique(data.faces, return_inverse=True)
+            arrays[f'{index}.points'] = data.points[used]
+            arrays[f'{index}.faces'] = faces.reshape(-1, 3)
+            target = triangle_target(len(data.mesh.triangles), ratio)
+            arrays[f'{index}.ratio'] = np.array(min(1., target / len(data.faces)))
+            for name in CARRIED:
+                if name in data.mesh.attributes:
+                    values = np.asarray(data.mesh.attributes[name], np.float64)
+                    arrays[f'{index}.{name}'] = values[data.wedges.reshape(-1)]
+        np.savez(root / 'input.npz', **arrays)
+        command = [blender, '--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
+                   '--python', str(Path(__file__).with_name('model3d_lod_worker.py')), '--',
+                   str(root / 'input.npz'), str(root / 'output.npz')]
+        try:
+            code = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout).returncode
+        except subprocess.TimeoutExpired as exc:
+            raise RigError('MODEL3D_LOD_BLENDER', 'Blender exceeded the configured time limit.', stage='lod',
+                           retryable=True) from exc
+        except OSError as exc:
+            raise RigError('MODEL3D_LOD_BLENDER', 'The selected Blender file cannot be run.', stage='lod') from exc
+        require(code == 0 and (root / 'output.npz').is_file(), 'MODEL3D_LOD_BLENDER',
+                'Blender stopped before writing its result.', stage='lod', observed=code)
+        with np.load(root / 'output.npz', allow_pickle=False) as output:
+            result = {name: output[name] for name in output.files}
+    version = str(result['version'])
+    levels = []
+    for index, data in enumerate(meshes):
+        faces = result[f'{index}.faces']
+        require(len(faces) > 0, 'MODEL3D_LOD_BLENDER', 'Blender removed the whole mesh.',
+                asset=data.mesh.id, stage='lod')
+        names = [name for name in CARRIED if name in data.mesh.attributes]
+        columns = [faces.reshape(-1, 1).astype(np.float64), *(result[f'{index}.{name}'] for name in names)]
+        _, first, inverse = np.unique(np.concatenate(columns, axis=1), axis=0, return_index=True, return_inverse=True)
+        mesh = copy.copy(data.mesh)
+        mesh.positions = result[f'{index}.points'][faces.reshape(-1)[first]] * data.scale + data.origin
+        mesh.triangles = inverse.reshape(-1, 3).astype(np.int64)
+        mesh.attributes = {name: result[f'{index}.{name}'][first] for name in names}
+        mesh = split_normals_by_angle(mesh, settings['crease_angle_rad'])
+        measured = _measure(data, mesh, settings['max_error_ratio'])
+        require(measured['error_bound_m'] <= settings['max_error_ratio'] * data.scale, 'MODEL3D_LOD_QUALITY',
+                'Blender moved the surface farther than the error limit.', asset=mesh.id, stage='lod',
+                expected=settings['max_error_ratio'] * data.scale, observed=measured['error_bound_m'],
+                correction='Raise the ratio or the error limit, or use the qem backend, which stops at the limit.')
+        levels.append((mesh, measured))
+    return levels, version
+
+
+# Public API ------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class LodChain:
+    """Geometry per level, LOD0 first, and the matching measurements without file records."""
+    levels: tuple[Geometry, ...]
+    record: dict
+
+
+def _number(value, low, high, message):
+    require(type(value) in (int, float) and low <= value <= high, 'MODEL3D_LOD_POLICY', message, stage='lod')
+    return float(value)
+
+
+def generate_lods(geometry, *, ratios=RATIOS, crease_angle_rad=CREASE_ANGLE, seam_weight=1., weld_tolerance_m=1e-6,
+                  max_error_ratio=.05, backend='qem', blender=None, limits=None):
+    """Return LOD0, which is the given geometry, and one measured reduced level per ratio.
+
+    A ratio is the share of each mesh's triangles to keep. A level stops early, with
+    target_met false, when no collapse is left that keeps the surface valid and its proven
+    distance within max_error_ratio of that mesh's bounding-box diagonal.
+    """
+    limits = _limits(limits)
+    require(isinstance(geometry, Geometry), 'MODEL3D_LOD_INPUT', 'Expected native geometry.', stage='lod')
+    validate_geometry(geometry, limits)
+    require(isinstance(ratios, (list, tuple)) and 1 <= len(ratios) < MAX_LEVELS
+            and all(type(value) in (int, float) and 0 < value < 1 for value in ratios)
+            and all(a > b for a, b in zip(ratios, ratios[1:])), 'MODEL3D_LOD_POLICY',
+            'Give one to seven decreasing ratios between 0 and 1.', stage='lod')
+    require(backend in ('qem', 'blender'), 'MODEL3D_LOD_POLICY', 'Choose the qem or blender backend.', stage='lod')
+    settings = dict(
+        crease_angle_rad=_number(crease_angle_rad, 0, math.pi, 'The crease angle must be between 0 and pi radians.'),
+        weld_tolerance_m=_number(weld_tolerance_m, 0, 1, 'The weld tolerance must be between 0 and 1 meter.'),
+        max_error_ratio=_number(max_error_ratio, 1e-3, 1, 'The error limit must be between 0.001 and 1.'),
+        seam_weight=_number(seam_weight, 0, 1e6, 'The seam weight must be between 0 and 1000000.')
+        if backend == 'qem' else None)
+    require(geometry.triangle_count <= MAX_TRIANGLES, 'RIG_LIMIT_TRIANGLES', 'Too many triangles for LOD generation.',
+            stage='lod', expected=MAX_TRIANGLES, observed=geometry.triangle_count)
+    # A 200,000-triangle sphere peaks near 600 MB, Python included.
+    require(geometry.triangle_count * 3500 + geometry.vertex_count * 600 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
+            'LOD generation would exceed the memory budget.', stage='lod')
+    meshes = [_prepare(mesh, settings['weld_tolerance_m']) for mesh in geometry.meshes]
+    levels, records = [geometry], []
+    tool = dict(name='creative-studio', version=VERSION)
+
+    def record(ratio, parts):
+        entries = []
+        for data, (mesh, measured) in zip(meshes, parts):
+            source, triangles = len(data.mesh.triangles), len(mesh.triangles)
+            entries.append(dict(mesh=mesh.id, vertices=len(mesh.positions), triangles=triangles,
+                                target_met=triangles <= triangle_target(source, ratio), **measured))
+        triangles = sum(item['triangles'] for item in entries)
+        records.append(dict(level=len(records), target_ratio=float(ratio),
+                            triangle_ratio=triangles / geometry.triangle_count,
+                            vertices=sum(item['vertices'] for item in entries), triangles=triangles,
+                            target_met=all(item['target_met'] for item in entries),
+                            max_error_m=max(item['max_error_m'] for item in entries),
+                            error_bound_m=max(item['error_bound_m'] for item in entries), meshes=entries))
+
+    record(1, [(data.mesh, dict(data.topology, open_boundary_preserved=True, max_error_m=0., error_bound_m=0.))
+               for data in meshes])
+    for ratio in ratios:
+        if backend == 'qem':
+            parts = [_qem_level(data, ratio, settings) for data in meshes]
+        else:
+            parts, version = _blender_level(meshes, ratio, settings, blender, limits['timeout_seconds'])
+            tool = dict(name='blender', version=version)
+        record(ratio, parts)
+        level = copy.copy(geometry)
+        level.meshes = [mesh for mesh, _ in parts]
+        validate_geometry(level, limits)
+        levels.append(level)
+    return LodChain(tuple(levels), dict(backend=backend, tool=tool, settings=settings, levels=records))
+
+
+def _new_directory(destination, name):
+    """Check the record ID and the destination; return the destination in its resolved parent."""
+    require(isinstance(name, str) and re.fullmatch(IDENTIFIER_PATTERN, name) is not None, 'MODEL3D_LOD_POLICY',
+            'The ID needs 1 to 128 letters, digits, dots, colons, hyphens or underscores.', stage='lod')
+    destination = Path(destination).absolute()
+    destination = destination.parent.resolve(strict=True) / destination.name
+    require(not os.path.lexists(destination), 'MODEL3D_EXPORT_EXISTS', 'The destination must not exist.', stage='lod')
+    return destination
+
+
+def export_lods(chain, destination, *, name, version='1.0.0', format='glb', source_snapshot=None, limits=None):
+    """Publish lod0, lod1, ... folders and lods.json as one new directory; return the record.
+
+    Paths in the record are relative to the directory. With a source snapshot, the original
+    file bytes are kept below lod0/source.
+    """
+    from atomic_publish import _rename_no_replace
+    require(isinstance(chain, LodChain), 'MODEL3D_LOD_INPUT', 'Expected a generated LOD chain.', stage='lod')
+    destination = _new_directory(destination, name)
+    stage = Path(tempfile.mkdtemp(prefix='.model3d-lod-', dir=destination.parent))
+    try:
+        def payload(path):
+            data = (stage / path).read_bytes()
+            return dict(path=path, sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
+
+        levels = []
+        for index, (geometry, measured) in enumerate(zip(chain.levels, chain.record['levels'])):
+            export_mesh(geometry, stage / f'lod{index}', format=format, limits=limits,
+                        source_snapshot=None if index else source_snapshot)
+            levels.append(dict(measured, file=payload(f'lod{index}/model.{format}')))
+        entry = source_snapshot.provenance['source_entry'] if source_snapshot is not None else None
+        record = validate_lods(dict(
+            schema_version=1, kind=KIND, id=name, version=version,
+            source=payload('lod0/source/' + entry) if entry else None, backend=chain.record['backend'],
+            tool=chain.record['tool'], settings=chain.record['settings'], levels=levels))
+        (stage / 'lods.json').write_text(json.dumps(record, indent=2, allow_nan=False) + '\n', encoding='utf-8',
+                                         newline='\n')
+        _rename_no_replace(stage, destination)
+        return record
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Write measured LOD tiers of one unrigged model.')
+    parser.add_argument('--file', required=True, help='GLB, glTF or OBJ model, or a packed .blend file.')
+    parser.add_argument('--destination', required=True, help='New directory for the levels; never replaced.')
+    parser.add_argument('--id', help='Identifier of the LOD record (default: from the file name).')
+    parser.add_argument('--scale', type=float, default=1., help='Meters per source unit.')
+    parser.add_argument('--format', choices=['glb', 'gltf', 'obj'], default='glb')
+    parser.add_argument('--ratios', type=float, nargs='+', default=list(RATIOS),
+                        help='Share of triangles per reduced level.')
+    parser.add_argument('--crease-angle-deg', type=float, default=35.,
+                        help='Split normals where faces meet more sharply.')
+    parser.add_argument('--seam-weight', type=float, default=1.,
+                        help='How strongly UV and color seams keep their shape.')
+    parser.add_argument('--weld-tolerance', type=float, default=1e-6, help='Meters within which vertices are merged.')
+    parser.add_argument('--max-error-ratio', type=float, default=.05,
+                        help='Error limit as a share of each mesh diagonal.')
+    parser.add_argument('--backend', choices=['qem', 'blender'], default='qem')
+    parser.add_argument('--blender', help='Blender file; default HATCH_BLENDER, then PATH.')
+    args = parser.parse_args(argv)
+    try:
+        from rig_source_snapshot import import_snapshot
+        name = slug(Path(args.file).stem) if args.id is None else args.id
+        _new_directory(args.destination, name)  # Fail before the slow part.
+        with import_snapshot(args.file, scale=args.scale, blender=args.blender) as snapshot:
+            model = snapshot.model
+            require(model.skeleton is None and not model.weights and not model.clips, 'MODEL3D_LOD_ATTRIBUTE',
+                    'Skinned or animated models need a skin-aware simplifier.', stage='lod')
+            chain = generate_lods(model.geometry, ratios=args.ratios,
+                                  crease_angle_rad=math.radians(args.crease_angle_deg), seam_weight=args.seam_weight,
+                                  weld_tolerance_m=args.weld_tolerance, max_error_ratio=args.max_error_ratio,
+                                  backend=args.backend, blender=args.blender)
+            record = export_lods(chain, args.destination, name=name, format=args.format, source_snapshot=snapshot)
+        print(json.dumps(record, indent=2, allow_nan=False))
+        return 0
+    except RigError as exc:
+        report = exc.report
+    except ImportError:
+        report = RigError('MODEL3D_DEPENDENCY', 'Install requirements-rig.txt, and Pillow for textured models.',
+                          stage='lod').report
+    except (OSError, RuntimeError):
+        # Path loops raise either type. The system message can hold local paths, so leave it out.
+        report = RigError('MODEL3D_IO', 'Cannot read the model or write the destination.', stage='lod').report
+    print(json.dumps(dict(ok=False, error=report), indent=2), file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
