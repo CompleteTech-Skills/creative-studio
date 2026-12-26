@@ -71,6 +71,12 @@ class WardrobeContractTests(unittest.TestCase):
         self.assertEqual(caught.exception.report['code'], code, caught.exception.report)
         json.dumps(caught.exception.report)
 
+    def test_schema_math_includes_wardrobe_and_track_conversion_once(self):
+        from test_rig_gate import GROUPS
+
+        for filename in (Path(__file__).name, "test_rig_scene3d_track_conversion.py"):
+            self.assertEqual(GROUPS["schema-math"].count(filename), 1, filename)
+
     def test_valid_records(self):
         for value in (ITEM, LOADOUT):
             before = deepcopy(value)
