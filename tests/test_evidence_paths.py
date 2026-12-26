@@ -139,6 +139,37 @@ class EvidencePathGuard(unittest.TestCase):
         self.assertEqual(status, 1, errors)
         self.assertNotIn(name.decode(), errors)
 
+    def test_tracked_scan_checks_zip_after_zero_padding(self):
+        name = SYNTHETIC_NAMES[0]
+        path = self.repo / "padded.zip"
+        path.write_bytes(bytes(512))
+        with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("receipt.txt", b"path/" + name)
+        self.git("add", path.name)
+        self.assertNotIn(name, path.read_bytes())
+        status, errors = self.scan_tracked()
+        self.assertEqual(status, 1, errors)
+        self.assertNotIn(name.decode(), errors)
+
+    def test_tracked_scan_checks_all_zips_in_tar(self):
+        name = SYNTHETIC_NAMES[0]
+        path = self.repo / "evidence.tar"
+        with tarfile.open(path, "w") as archive:
+            for filename, content in (("first.zip", b"path/" + name), ("last.zip", b"clean")):
+                payload = io.BytesIO()
+                with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as nested:
+                    nested.writestr("receipt.txt", content)
+                member = tarfile.TarInfo(filename)
+                member.size = payload.tell()
+                payload.seek(0)
+                archive.addfile(member, payload)
+
+        self.git("add", path.name)
+        self.assertNotIn(name, path.read_bytes())
+        status, errors = self.scan_tracked()
+        self.assertEqual(status, 1, errors)
+        self.assertNotIn(name.decode(), errors)
+
     def test_tracked_scan_checks_compressed_tar_link_targets(self):
         name = SYNTHETIC_NAMES[0].decode()
         for link_type in (tarfile.SYMTYPE, tarfile.LNKTYPE):

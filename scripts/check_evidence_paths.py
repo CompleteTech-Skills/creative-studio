@@ -102,30 +102,17 @@ def scan_bytes(data, depth=0):
     if depth > 8 or len(data) > MAX_EXPANDED:
         raise ValueError("archive limit")
     stream = io.BytesIO(data)
-    is_zip = zipfile.is_zipfile(stream)
-    # ZIP detection seeks through the stream, including for non-ZIP data.
-    stream.seek(0)
-    if is_zip:
-        with zipfile.ZipFile(stream) as archive:
-            total = 0
-            for member in archive.infolist():
-                if contains_folder(member.filename.encode("utf-8")):
-                    return True
-                total += member.file_size
-                if total > MAX_EXPANDED:
-                    raise ValueError("archive limit")
-                if not member.is_dir() and scan_bytes(archive.read(member), depth + 1):
-                    return True
-    elif data.startswith(b"\x1f\x8b"):
+    if data.startswith(b"\x1f\x8b"):
         with gzip.GzipFile(fileobj=stream) as archive:
             expanded = archive.read(MAX_EXPANDED + 1)
-        if scan_bytes(expanded, depth + 1):
-            return True
+        return scan_bytes(expanded, depth + 1)
+
+    # ZIP detection searches backwards and can select just the last ZIP in a TAR.
+    try:
+        archive = tarfile.open(fileobj=stream, mode="r:")
+    except tarfile.TarError:
+        pass
     else:
-        try:
-            archive = tarfile.open(fileobj=stream, mode="r:")
-        except tarfile.TarError:
-            return False
         with archive:
             total = 0
             for member in archive:
@@ -137,6 +124,24 @@ def scan_bytes(data, depth=0):
                 if total > MAX_EXPANDED:
                     raise ValueError("archive limit")
                 if member.isfile() and scan_bytes(archive.extractfile(member).read(), depth + 1):
+                    return True
+            # A zero-filled prefix also looks like an empty TAR.
+            if archive.members:
+                return False
+
+    stream.seek(0)
+    is_zip = zipfile.is_zipfile(stream)
+    stream.seek(0)
+    if is_zip:
+        with zipfile.ZipFile(stream) as archive:
+            total = 0
+            for member in archive.infolist():
+                if contains_folder(member.filename.encode("utf-8")):
+                    return True
+                total += member.file_size
+                if total > MAX_EXPANDED:
+                    raise ValueError("archive limit")
+                if not member.is_dir() and scan_bytes(archive.read(member), depth + 1):
                     return True
     return False
 
