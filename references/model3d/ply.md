@@ -62,7 +62,9 @@ face colors are listed in `model.ignored`.
 Faces have 3 to 256 corners. Convex quads and larger polygons are split into a
 fan from their first corner. A slightly bent polygon is judged along its average
 normal. For faces with four or more corners, the reader rejects concave,
-self-crossing and zero-area polygons. Triangulate these in the source application.
+self-crossing and zero-area polygons, including loops that revisit a corner.
+The reader allows small rounding errors along straight edges but rejects a
+fan that reverses winding. Triangulate ambiguous faces in the source application.
 
 The reader keeps zero-area triangles. A fan can also produce one when its
 first three corners lie on a straight line. If at least one nondegenerate

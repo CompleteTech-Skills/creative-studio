@@ -250,6 +250,17 @@ class FaceColorTests(PlyCase):
         self.refuse('MODEL3D_PLY_LIMIT', with_face_colors, mesh, np.eye(3)[:2], limits=dict(vertices=5))
         self.refuse('RIG_TRIANGLES', with_face_colors, Mesh('bad', mesh.positions, np.array([[0, 1, 4]])), good[:1])
 
+    def test_face_color_output_memory_budget(self):
+        mesh = Mesh('square', np.array(SQUARE, float), np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64))
+        colors = np.eye(3)[:2]
+        self.refuse('RIG_LIMIT_MEMORY', with_face_colors, mesh, colors, limits=dict(memory_bytes=600))
+        mesh.attributes['TEXCOORD_0'] = np.zeros((4, 2), dtype=np.float32)
+        mesh.triangles = mesh.triangles.astype(np.uint16)
+        for palette, count in ((colors, 6), (np.ones_like(colors), 4)):
+            budget = 4 * (count * (24 + 8 + 32) + 6 * 8)
+            with_face_colors(mesh, palette, limits=dict(memory_bytes=budget))
+            self.refuse('RIG_LIMIT_MEMORY', with_face_colors, mesh, palette, limits=dict(memory_bytes=budget-1))
+
     def test_copies_count_against_the_vertex_limit(self):
         for payload in self.files([[0, 1, 2], [0, 2, 3]], [[1, 1, 1], [2, 2, 2]]):
             parse_ply(payload, limits=dict(vertices=6))
@@ -296,6 +307,29 @@ class PolygonTests(PlyCase):
         doubles = [line.replace('float', 'double') for line in XYZ]
         far = (np.array(bad['dart']) + [5e5, 4e6, 0]).tolist()
         self.refuse('MODEL3D_PLY_POLYGON', parse_ply, ascii_file(far, [[0, 1, 2, 3]], doubles))
+
+    def test_translated_crossings_and_concavities(self):
+        for build in (ascii_file, binary_file):
+            for offset in ([0, 0, 10**7], [10**7, 0, 0]):
+                for xy in ([(0, 0), (3, 3), (3, 0), (0, 1)], [(0, 0), (4, 0), (1, 1), (0, 4)]):
+                    points = np.array([[x, y, 0] for x, y in xy]) + offset
+                    self.refuse('MODEL3D_PLY_POLYGON', parse_ply, build(points, [[0, 1, 2, 3]]))
+                parse_ply(build(np.array(SQUARE) + offset, [[0, 1, 2, 3]]))
+
+    def test_rounding_allowance_cannot_reverse_a_fan_triangle(self):
+        points = [[0, 10**7, 0], [100, 10**7+1, 0], [200, 10**7, 0],
+                  [200, 10**7+100, 0], [0, 10**7+100, 0]]
+        for build in (ascii_file, binary_file):
+            self.refuse('MODEL3D_PLY_POLYGON', parse_ply, build(points, [list(range(5))]))
+
+    def test_polygons_cannot_retrace_their_surface(self):
+        triangle = SQUARE[:3]
+        folded = [[0, 0, 0], [2, 0, 0], [1, 0, 0], [3, 0, 0], [0, 2, 0]]
+        for build in (ascii_file, binary_file):
+            for points, loop in ((triangle, [0, 1, 2]*2), (triangle*2, list(range(6))),
+                                 (folded, list(range(5)))):
+                with self.subTest(build=build.__name__, loop=loop):
+                    self.refuse('MODEL3D_PLY_POLYGON', parse_ply, build(points, [loop]))
 
     def test_convex_loops_survive_rounding_and_slight_bending(self):
         rng = np.random.default_rng(7)

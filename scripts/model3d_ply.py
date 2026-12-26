@@ -404,10 +404,16 @@ def with_face_colors(mesh: Mesh, colors, *, limits: dict | None = None) -> Mesh:
     owner, color = pairs // len(palette), pairs % len(palette)
     first = np.r_[True, owner[1:] != owner[:-1]]
     copies, count = owner[~first], len(mesh.positions)
-    _budget(count + len(copies), limits['vertices'], 'vertex')
+    output_count = count + len(copies)
+    _budget(output_count, limits['vertices'], 'vertex')
+    # Match validate_geometry's fourfold estimate before copying the arrays.
+    row_bytes = sum(values.nbytes // count for values in (mesh.positions, *mesh.attributes.values()))
+    allocation = output_count * (row_bytes + 4 * np.dtype('f8').itemsize) + mesh.triangles.size * np.dtype('i8').itemsize
+    require(allocation * 4 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
+            'Estimated geometry processing allocation exceeds the memory budget.', observed=allocation * 4)
     index = owner.copy()
     index[~first] = count + np.arange(len(copies))
-    shown = np.ones((count + len(copies), 4))
+    shown = np.ones((output_count, 4))
     shown[index] = palette[color]
     attributes = {key: np.concatenate([values, values[copies]]) for key, values in mesh.attributes.items()}
     return replace(mesh, positions=np.concatenate([mesh.positions, mesh.positions[copies]]),
@@ -429,22 +435,46 @@ def _encode_color(values, encoding):
 def _require_convex(points, precision):
     """Accept a loop only if fanning it from its first corner stays inside it."""
     with np.errstate(all='ignore'):
-        magnitude = np.abs(points).max(axis=(1, 2))
+        uncertainty = np.abs(points) * precision * .5
         points = points - points[:, :1]
-        extent = np.abs(points).max(axis=(1, 2))
-        points = points / extent[:, None, None]
+        extent = np.abs(points).max(axis=(1, 2), keepdims=True)
+        points = points / extent
         fans = np.cross(points[:, 1:-1], points[:, 2:])
         normal = fans.sum(axis=1)
         length = np.linalg.norm(normal, axis=1)
         normal = normal / length[:, None]
+
+        # In the average plane, rays from the centroid must advance strictly
+        # through one revolution. Repeated corners and retraced edges cannot
+        # pass this check, even if every local turn has the same sign.
+        points -= np.einsum('ijk,ik->ij', points, normal)[:, :, None] * normal[:, None]
+        rays = points - points.mean(axis=1, keepdims=True)
+        following = np.roll(rays, -1, axis=1)
+        sine = np.einsum('ijk,ik->ij', np.cross(rays, following), normal)
+        cosine = np.einsum('ijk,ijk->ij', rays, following)
+        valid = (length > 1e-12) & np.all(sine > 0, axis=1)
+        valid &= np.isclose(np.arctan2(sine, cosine).sum(axis=1), 2 * np.pi)
+
+        # The fan itself must keep its winding. Allow only arithmetic
+        # roundoff here, even when the stored coordinates are imprecise.
+        radii = np.linalg.norm(points[:, 1:], axis=2)
+        roundoff = 16 * np.finfo(float).eps * radii[:, :-1] * radii[:, 1:]
+        valid &= np.all(np.einsum('ijk,ik->ij', fans, normal) >= -roundoff, axis=1)
+
+        # Bound each projected endpoint error by summing the contributions
+        # of its coordinate axes. A constant offset along the normal drops out.
+        axis_lengths = np.linalg.norm(np.cross(normal[:, None], np.eye(3)), axis=2)
+        error = np.einsum('ijk,ik->ij', uncertainty / extent, axis_lengths)
         edges = np.roll(points, -1, axis=1) - points
-        corners = np.cross(edges, np.roll(edges, -1, axis=1))
-        # The last group keeps the whole loop within half a turn of its first edge.
-        turns = np.concatenate([fans, corners, np.cross(points[:, 1:2], points[:, 2:])], axis=1)
-        turns = np.einsum('ijk,ik->ij', turns, normal)
-        # Straight runs may bend inward by the rounding of the stored coordinates.
-        slack = 1e-6 + 4 * precision * magnitude / extent
-        valid = (length > 1e-12) & np.all(turns >= -slack[:, None], axis=1)
+        sizes = np.linalg.norm(edges, axis=2)
+        relative = (error + np.roll(error, -1, axis=1)) / sizes
+        directions = edges / sizes[:, :, None]
+        following = np.roll(directions, -1, axis=1)
+        turns = np.arctan2(np.einsum('ijk,ik->ij', np.cross(directions, following), normal),
+                           np.einsum('ijk,ijk->ij', directions, following))
+        # Allow rounding on straight runs, never a substantial inward turn.
+        slack = np.minimum(.05, relative + np.roll(relative, -1, axis=1) + 1e-14)
+        valid &= np.all(turns >= -slack, axis=1)
     _check(np.all(valid), 'POLYGON', 'PLY polygons must be convex and have area; triangulate this mesh first.')
 
 
@@ -524,7 +554,7 @@ def parse_ply(payload: bytes, *, name: str = 'mesh', color_encoding: str = 'srgb
         indices = np.frombuffer(faces.corners, dtype='f8')
         _in_type(indices, face_types[corners], 'face index')
         _check(np.all((indices >= 0) & (indices < len(positions))), 'INDEX', 'PLY face names a missing vertex.')
-        precision = max(np.finfo(types[axis]).eps if types[axis][0] == 'f' else 0. for axis in _POSITION)
+        precision = [np.finfo(types[axis]).eps if types[axis][0] == 'f' else 0. for axis in _POSITION]
         triangles = _triangles(faces, positions, precision)
     mesh = Mesh(slug(name), positions, triangles, 0, attributes, name=str(name))
     if face_color:
