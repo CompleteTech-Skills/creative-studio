@@ -92,7 +92,7 @@ def report_tracked(commit):
     # when there are none.
     grep = subprocess.run(
         [
-            "git", "grep", "-I", "-i", "-n", "-z", "--no-color", "--full-name",
+            "git", "grep", "-I", "-i", "-n", "-z", "--no-column", "--no-color", "--full-name",
             "-E", "-e", r"(home|users|root)[/\\]", commit, "--", ":/",
         ],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

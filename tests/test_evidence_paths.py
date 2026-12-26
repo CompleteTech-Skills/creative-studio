@@ -109,6 +109,7 @@ class EvidencePathGuard(unittest.TestCase):
         self.assertNotIn("synthetic-", result.stderr)
 
     def test_tracked_scan_accepts_known_text_but_not_beside_a_local_path(self):
+        self.git("config", "grep.column", "true")
         reviewer = "/root" + "/persistence"
         native = "/root" + "/native_texture_integrity/review_texture"
         blender = "/home" + "/blender/git/blender-v450/blender.git/source/creator/symbols_unix.map"
@@ -131,6 +132,7 @@ class EvidencePathGuard(unittest.TestCase):
         ]
         self.write(RECEIPT, "\n".join(rejected))
         result = self.scan("--tracked", self.commit("Add local paths"))
+        self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr.count("absolute local path"), len(rejected))
 
     def test_tracked_scan_needs_one_commit(self):
