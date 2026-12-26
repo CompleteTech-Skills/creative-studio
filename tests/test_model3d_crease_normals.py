@@ -2,15 +2,18 @@
 import contextlib
 import copy
 import io
+from itertools import combinations
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import model3d_topology
 from model3d_interchange import export_mesh
 from model3d_mesh import main
 from model3d_primitives import primitive
@@ -158,6 +161,18 @@ class CreaseNormals(unittest.TestCase):
         self.assertShaded(result, source)
         self.assertEqual(topology_report(result)['isolated_vertices'], [6])
 
+    def test_vertices_without_measurable_faces_keep_their_own_indices(self):
+        source = Mesh('mixed', np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0],
+                                         [0, 0, 0], [0, 0, 0], [1, 0, 0], [0, 0, 0]]),
+                      np.array([[0, 1, 2], [3, 4, 5]]),
+                      attributes=dict(NORMAL=np.array([[0., 0, -1]]*3 +
+                                                      [[0, 0, 2], [0, 0, -3], [0, 0, 0], [5, 0, 0]])))
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        np.testing.assert_array_equal(result.triangles, source.triangles)
+        np.testing.assert_array_equal(result.attributes['NORMAL'],
+                                      [[0, 0, 1]]*4 + [[0, 0, -1], [0, 1, 0], [1, 0, 0]])
+
     def test_tiny_component_keeps_its_own_creases(self):
         box = primitive('box').mesh
         source = Mesh('two', np.concatenate((box.positions, box.positions*1e-9 + 3)),
@@ -173,6 +188,31 @@ class CreaseNormals(unittest.TestCase):
         result = split_normals_by_angle(source)
         self.assertEqual(len(result.positions), 48)
         self.assertFalse(set(result.triangles[:12].flat) & set(result.triangles[12:].flat))
+
+    def test_touching_closed_shells_with_split_indices_stay_separate(self):
+        box = primitive('box').mesh
+        for first, second in ((split_normals_by_angle(box), split_normals_by_angle(box)),
+                              (box, split_normals_by_angle(box)), (unwelded(box), unwelded(box))):
+            with self.subTest(input_vertices=(len(first.positions), len(second.positions))):
+                source = Mesh('two', np.concatenate((first.positions, second.positions + [1, 0, 0])),
+                              np.concatenate((first.triangles, second.triangles + len(first.positions))))
+                result = split_normals_by_angle(source)
+                self.assertShaded(result, source)
+                self.assertFalse(set(result.triangles[:12].flat) & set(result.triangles[12:].flat))
+                if len(first.positions) == 24:
+                    self.assertEqual(len(result.positions), 48)
+                    np.testing.assert_array_equal(result.triangles, source.triangles)
+
+    def test_open_seams_do_not_pair_over_an_existing_indexed_edge(self):
+        hinge = dihedral(20)
+        seam = unwelded(hinge)
+        source = Mesh('overlap', np.concatenate((hinge.positions, seam.positions)),
+                      np.concatenate((hinge.triangles, seam.triangles + len(hinge.positions))))
+        # Keep only the hinge edge coincident, so it is the sole possible seam.
+        source.positions[[6, 9], 0] = 0.5
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        np.testing.assert_array_equal(result.triangles, source.triangles)
 
     def test_nonmanifold_edge_smooths_only_its_flat_pair(self):
         # A fin stands on a flat plate; three faces share one edge.
@@ -192,6 +232,32 @@ class CreaseNormals(unittest.TestCase):
                 result = split_normals_by_angle(source)
                 self.assertShaded(result, source)
                 np.testing.assert_array_equal(result.attributes['NORMAL'], [[0, 0, 1]]*3)
+
+    def test_exact_area_survives_edge_scaling_and_weights_the_smoothed_normal(self):
+        edge = np.array([3., 1.5000000000000002, 0.])
+        step = np.spacing(edge[1])
+        source = Mesh('skinny_hinge', np.array([[0., 0, 0], edge, edge + [0, step, 0],
+                                                edge - [0, step, step / 4]]),
+                      np.array([[0, 1, 2], [1, 0, 3]]))
+        # Both edges of the first face round to the same vector when scaled.
+        self.assertEqual(topology_report(source)['degenerate_faces'], [])
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        np.testing.assert_array_equal(result.triangles, source.triangles)
+        first = np.cross(edge, [0, step, 0])
+        second = np.cross(edge, [0, step, step / 4])
+        expected = np.array([first + second, first + second, first, second])
+        expected /= np.linalg.norm(expected, axis=1)[:, None]
+        np.testing.assert_allclose(result.attributes['NORMAL'], expected, atol=1e-12)
+
+    def test_adjacent_large_integer_coordinates_still_form_a_face(self):
+        origin = 2**60
+        source = Mesh('integer', np.array([[origin, origin, 0], [origin + 1, origin, 0],
+                                           [origin, origin + 1, 0]], dtype=np.int64),
+                      np.array([[0, 1, 2]]))
+        result = split_normals_by_angle(source)
+        self.assertShaded(result, source)
+        np.testing.assert_array_equal(result.attributes['NORMAL'], [[0, 0, 1]]*3)
 
     def test_faces_sharing_one_edge_pair_by_angle_not_by_order(self):
         # Stored neighbours are far apart; 0 with 20 and 180 with 200 degrees are close.
@@ -243,7 +309,29 @@ class CreaseNormals(unittest.TestCase):
         first, second = primitive('box', name='a').mesh, primitive('box', name='b').mesh
         geometry = Geometry([first, second], primitive('box').geometry().materials)
         self.assertEqual(split_geometry_normals(geometry).vertex_count, 48)
-        self.assertCode('RIG_LIMIT_VERTICES', lambda: split_geometry_normals(geometry, limits=dict(vertices=47)))
+        with patch.object(model3d_topology, '_select', wraps=model3d_topology._select) as select:
+            self.assertCode('RIG_LIMIT_VERTICES', lambda: split_geometry_normals(geometry, limits=dict(vertices=47)))
+            select.assert_called_once()
+
+    def test_expanded_morph_budget_is_checked_before_copying_vertices(self):
+        t = np.arange(30) / 30
+        positions = np.stack((t, t**2, t**3), axis=1)
+        source = Mesh('fan', positions, np.array(list(combinations(range(len(t)), 3))),
+                      morphs={f'morph{i}': {'POSITION': positions.copy()} for i in range(128)})
+        with patch.object(model3d_topology, '_select', wraps=model3d_topology._select) as select:
+            self.assertCode('MODEL3D_TOPOLOGY_LIMIT', lambda: split_normals_by_angle(
+                source, 0, limits=dict(memory_bytes=10_000_000)))
+            self.assertEqual(select.call_count, 0)
+
+    def test_geometry_expanded_morph_budget_is_checked_before_each_mesh_copy(self):
+        source = primitive('box').mesh
+        meshes = [Mesh(name, source.positions, source.triangles,
+                       morphs={f'morph{i}': {'POSITION': np.zeros_like(source.positions)} for i in range(128)})
+                  for name in ('first', 'second', 'third')]
+        geometry = Geometry(meshes, [{}])
+        with patch.object(model3d_topology, '_select', wraps=model3d_topology._select) as select:
+            self.assertCode('RIG_LIMIT_MEMORY', lambda: split_geometry_normals(geometry, limits=dict(memory_bytes=700_000)))
+            self.assertEqual(select.call_count, 2)
 
 
 class CreaseExport(unittest.TestCase):
@@ -292,6 +380,31 @@ class CreaseExport(unittest.TestCase):
             manifest = export_mesh(item.geometry(), Path(temporary)/'out', editable=item, crease_angle_deg=30)
         self.assertEqual((manifest['vertices'], len(item.mesh.positions)), (24, 8))
         np.testing.assert_array_equal(shade_mesh(item.mesh).attributes['NORMAL'], item.mesh.attributes['NORMAL'])
+
+    def test_export_keeps_coincident_vertices_of_a_zero_area_triangle(self):
+        source = Mesh('line', np.array([[0., 0, 0], [0, 0, 0], [1, 0, 0]]), np.array([[0, 1, 2]]),
+                      attributes=dict(NORMAL=np.array([[0., 0, 2], [0, 0, -3], [0, 1, 0]])))
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / 'out'
+            manifest = export_mesh(Geometry([source], [{}]), destination, crease_angle_deg=30)
+            self.assertEqual(manifest['vertices'], 3)
+            encoded = load_character_model(destination / 'model.glb').geometry.meshes[0]
+            np.testing.assert_array_equal(encoded.triangles, source.triangles)
+            np.testing.assert_array_equal(encoded.attributes['NORMAL'], [[0, 0, 1], [0, 0, -1], [0, 1, 0]])
+
+    def test_manifest_angle_round_trips_at_the_crease_boundary(self):
+        source = dihedral(30.00012)
+        geometry = Geometry([source], [{}])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = export_mesh(geometry, root / 'original', crease_angle_deg=30.000049)
+            setting = next(text for text in manifest['limitations'] if text.startswith('Render vertices'))
+            recorded_angle = float(setting.split(' degrees', 1)[0].split()[-1])
+            repeated = export_mesh(geometry, root / 'repeated', crease_angle_deg=recorded_angle)
+            self.assertEqual(recorded_angle, 30.000049)
+            self.assertIn('0.0001 degrees', setting)
+            self.assertEqual((manifest['vertices'], repeated['vertices']), (4, 4))
+            self.assertEqual(manifest['files'], repeated['files'])
 
 
 if __name__ == '__main__':

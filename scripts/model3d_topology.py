@@ -19,7 +19,7 @@ from rig_errors import require
 from rig_models import Geometry, Mesh, validate_geometry
 
 # Float32 storage moves a face angle that equals the crease by about this much.
-_CREASE_TOLERANCE_DEG = 1e-4
+CREASE_TOLERANCE_DEG = 1e-4
 
 
 def _limits(limits):
@@ -35,6 +35,12 @@ def _limits(limits):
     return result
 
 
+def _check_working_set(vertices, triangles, attribute_bytes, limits):
+    # Allow for directed edges, adjacency, Python records, sort keys and copies.
+    require(vertices * 256 + triangles * 2048 + attribute_bytes * 8 <= limits['memory_bytes'],
+            'MODEL3D_TOPOLOGY_LIMIT', 'Topology working set exceeds memory budget.')
+
+
 def _check(mesh, limits=None, *, vertices=None, triangles=None):
     limits = _limits(limits)
     require(isinstance(mesh, Mesh), 'MODEL3D_TOPOLOGY', 'Expected a native Mesh.')
@@ -46,8 +52,6 @@ def _check(mesh, limits=None, *, vertices=None, triangles=None):
     nv, nt = len(v) if vertices is None else vertices, len(t) if triangles is None else triangles
     require(nv <= limits['vertices'] and nt <= limits['triangles'],
             'MODEL3D_TOPOLOGY_LIMIT', 'Topology output exceeds vertex/triangle budget.')
-    # Conservative allowance for directed-edge dictionaries, adjacency, Python
-    # integer/tuple records, sort keys and copied arrays, before constructing any.
     require(isinstance(mesh.attributes, dict) and isinstance(mesh.morphs, dict)
             and all(isinstance(k, str) and isinstance(a, np.ndarray) and a.dtype.kind in 'fiu'
                     for k, a in mesh.attributes.items())
@@ -60,8 +64,7 @@ def _check(mesh, limits=None, *, vertices=None, triangles=None):
             'MODEL3D_TOPOLOGY', 'Expected native attribute and morph arrays.')
     extra = sum(a.nbytes for a in mesh.attributes.values())
     extra += sum(a.nbytes for target in mesh.morphs.values() for a in target.values())
-    require(nv * 256 + nt * 2048 + extra * 8 <= limits['memory_bytes'],
-            'MODEL3D_TOPOLOGY_LIMIT', 'Topology working set exceeds memory budget.')
+    _check_working_set(nv, nt, extra, limits)
     require(isinstance(mesh.material, int) and not isinstance(mesh.material, bool)
             and 0 <= mesh.material < 4096, 'MODEL3D_TOPOLOGY', 'Invalid material slot.')
     validate_geometry(Geometry([mesh], [{} for _ in range(mesh.material + 1)]), limits)
@@ -143,39 +146,78 @@ def _face_vectors(mesh):
     return np.cross(a, b), logs
 
 
-def _exact_collinear(points):
-    # Slow path only for numerically near-collinear faces. Exact binary-rational
-    # arithmetic proves zero area rather than deleting a skinny valid triangle.
-    p = [[Fraction(int(x)) if points.dtype.kind in 'iu' else Fraction(float(x))
+def _exact_cross(points):
+    # Binary-rational arithmetic retains the area when floating-point scaling
+    # or subtraction would erase it.
+    p = [[Fraction(int(x)) if points.dtype.kind in 'iu' else Fraction(*x.as_integer_ratio())
           for x in row] for row in points]
     a = [p[1][i]-p[0][i] for i in range(3)]
     b = [p[2][i]-p[0][i] for i in range(3)]
-    return all(a[i]*b[j] == a[j]*b[i] for i, j in ((0,1),(0,2),(1,2)))
+    return tuple(a[i]*b[j] - a[j]*b[i] for i, j in ((1, 2), (2, 0), (0, 1)))
+
+
+def _positions_need_exact_math(positions):
+    return positions.dtype.kind in 'iu' or positions.dtype.itemsize > 8
+
+
+def _near_collinear(scale):
+    return np.flatnonzero(scale <= np.finfo(np.float64).eps * 64)
 
 
 def _degenerate(mesh):
-    cross, _ = _face_vectors(mesh)
-    uncertain = np.max(np.abs(cross), axis=1) <= np.finfo(np.float64).eps * 64
-    if mesh.positions.dtype.kind in 'iu':
-        uncertain[:] = True  # float64 can lose adjacent large integer coordinates.
+    if _positions_need_exact_math(mesh.positions):
+        uncertain = range(len(mesh.triangles))
+    else:
+        cross, _ = _face_vectors(mesh)
+        uncertain = _near_collinear(np.max(np.abs(cross), axis=1))
     result = np.zeros(len(mesh.triangles), dtype=bool)
-    for face in np.flatnonzero(uncertain):
-        result[face] = _exact_collinear(mesh.positions[mesh.triangles[face]])
+    for face in uncertain:
+        result[face] = not any(_exact_cross(mesh.positions[mesh.triangles[face]]))
     return result
+
+
+def _crease_face_vectors(mesh):
+    """Return cross products scaled by their largest component and its log."""
+    if _positions_need_exact_math(mesh.positions):
+        uncertain = range(len(mesh.triangles))
+        cross = np.zeros(mesh.triangles.shape)
+        logs = np.full(len(mesh.triangles), -np.inf)
+    else:
+        cross, logs = _face_vectors(mesh)
+        scale = np.max(np.abs(cross), axis=1)
+        uncertain = _near_collinear(scale)
+        nonzero = scale > 0
+        cross[nonzero] /= scale[nonzero, None]
+        logs[nonzero] += np.log(scale[nonzero])
+
+    for face in uncertain:
+        exact = _exact_cross(mesh.positions[mesh.triangles[face]])
+        scale = max(map(abs, exact))
+        if scale:
+            cross[face] = [float(component / scale) for component in exact]
+            logs[face] = math.log(scale.numerator) - math.log(scale.denominator)
+        else:
+            cross[face] = 0
+            logs[face] = -np.inf
+    return cross, logs
 
 
 def _normals(mesh):
     cross, logs = _face_vectors(mesh)
-    t = mesh.triangles
-    maximum = np.full(len(mesh.positions), -np.inf)
+    return _vertex_normals(mesh.triangles, len(mesh.positions), cross, logs)
+
+
+def _vertex_normals(triangles, vertices, cross, logs):
+    maximum = np.full(vertices, -np.inf)
     for i in range(3):
-        np.maximum.at(maximum, t[:, i], logs)
-    normals = np.zeros((len(mesh.positions), 3), dtype=np.float64)
+        np.maximum.at(maximum, triangles[:, i], logs)
+    normals = np.zeros((vertices, 3), dtype=np.float64)
     for i in range(3):
-        weight = np.zeros(len(t))
-        valid = np.isfinite(logs) & np.isfinite(maximum[t[:, i]])
-        weight[valid] = np.exp(logs[valid]-maximum[t[valid, i]])
-        np.add.at(normals, t[:, i], cross * weight[:, None])
+        corner = triangles[:, i]
+        weight = np.zeros(len(triangles))
+        valid = np.isfinite(logs) & np.isfinite(maximum[corner])
+        weight[valid] = np.exp(logs[valid]-maximum[corner[valid]])
+        np.add.at(normals, corner, cross * weight[:, None])
     # Normalize each vertex independently: tiny disconnected components keep
     # their own valid normals instead of inheriting a whole-mesh area cutoff.
     scale = np.max(np.abs(normals), axis=1)
@@ -410,33 +452,37 @@ def _smooth_pairs(refs, unit):
 def _smooth_corners(mesh, unit, measurable, crease_angle_deg):
     """Group face corners joined through edges no sharper than the crease angle."""
     edges = {}
-    for face in np.flatnonzero(measurable).tolist():
-        tri = mesh.triangles[face].tolist()
+    for face, triangle in enumerate(mesh.triangles):
+        tri = triangle.tolist()
         for i in range(3):
             j = (i + 1) % 3
             low, high = (i, j) if tri[i] < tri[j] else (j, i)
             edges.setdefault((tri[low], tri[high]), []).append((face, face*3+low, face*3+high))
-    # Attribute seams and unwelded faces have separate indices at one position.
-    # Only open indexed edges pair this way, so closed touching shells stay apart.
+    # Two boundary uses can recover an attribute seam or an unindexed edge.
+    # Count all indexed edges at those positions, including already linked
+    # edges, so a seam cannot borrow a face from another touching shell.
     _, position = np.unique(mesh.positions, axis=0, return_inverse=True)
     position = position.reshape(-1).tolist()
     seams, pairs = {}, []
-    for (a, b), refs in edges.items():
-        if len(refs) == 1:
+    for (a, b), uses in edges.items():
+        refs = [ref for ref in uses if measurable[ref[0]]]
+        seam = None
+        if len(uses) == 1 and refs:
             face, low, high = refs[0]
-            if position[a] > position[b]:
-                a, b, low, high = b, a, high, low
-            seams.setdefault((position[a], position[b]), []).append((face, low, high))
-        else:
-            pairs += _smooth_pairs(refs, unit)
+            seam = (face, low, high) if position[a] <= position[b] else (face, high, low)
+        elif len(refs) >= 2:
+            pairs.extend(_smooth_pairs(refs, unit))
+        key = (min(position[a], position[b]), max(position[a], position[b]))
+        seams.setdefault(key, []).append(seam)
     for refs in seams.values():
-        pairs += _smooth_pairs(refs, unit)
+        if len(refs) == 2 and all(ref is not None for ref in refs):
+            pairs.append((refs[0], refs[1]))
     parent = list(range(len(mesh.triangles) * 3))
     if pairs:
         a = unit[[first[0] for first, _ in pairs]]
         b = unit[[second[0] for _, second in pairs]]
         angle = np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b), axis=1), np.sum(a * b, axis=1)))
-        for i in np.flatnonzero(angle <= crease_angle_deg + _CREASE_TOLERANCE_DEG).tolist():
+        for i in np.flatnonzero(angle <= crease_angle_deg + CREASE_TOLERANCE_DEG).tolist():
             first, second = pairs[i]
             _join(parent, first[1], second[1])
             _join(parent, first[2], second[2])
@@ -458,18 +504,23 @@ def _join(parent, a, b):
 def split_normals_by_angle(mesh: Mesh, crease_angle_deg=30.0, *, limits=None) -> Mesh:
     """Recompute unit normals, splitting vertices only across sharp edges.
 
-    An edge is sharp when its face normals differ by more than crease_angle_deg.
+    An edge is sharp when its face normals differ by more than crease_angle_deg
+    plus a tolerance of 0.0001 degrees.
     Every triangle keeps its order, winding, corner positions, UVs, colors and
     position morphs; authored normals are replaced. Vertices that still agree in
     every value stay shared, so a surface without sharp edges keeps its indexing.
-    Open edges that coincide exactly also smooth, which carries normals across UV
-    seams without merging them and welds unindexed smooth faces.
+    A unique pair of coincident open edges can smooth across a UV seam or weld
+    unindexed smooth faces. Ambiguous coincident edge groups stay separate.
 
     Zero-area faces never join two smooth regions. A vertex used by no measurable
-    face keeps its supplied normal, or +Y without a usable one, because it has no
-    visible shading. Authored tangents and directional morphs are rejected, as in
+    face stays distinct and keeps its supplied normal direction, or +Y without a
+    usable normal. Authored tangents and directional morphs are rejected, as in
     shade_mesh, and exactly cancelling faces have no normal and fail.
     """
+    return _split_normals_by_angle(mesh, crease_angle_deg, limits)
+
+
+def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
     limits = _check(mesh, limits)
     require(isinstance(crease_angle_deg, (int, float, np.integer, np.floating))
             and not isinstance(crease_angle_deg, bool) and 0 <= crease_angle_deg <= 180,
@@ -477,22 +528,20 @@ def split_normals_by_angle(mesh: Mesh, crease_angle_deg=30.0, *, limits=None) ->
     require('TANGENT' not in mesh.attributes and not any(
             set(target) - {'POSITION'} for target in mesh.morphs.values()),
             'MODEL3D_TOPOLOGY_ATTRIBUTE', 'Splitting authored tangent/directional morph frames is unsupported.')
-    cross, _ = _face_vectors(mesh)
-    scale = np.max(np.abs(cross), axis=1)
-    measurable = ~_degenerate(mesh) & (scale > 0)
-    unit = np.zeros(cross.shape)
-    # Scale first: squaring a skinny face's tiny cross product would underflow.
-    unit[measurable] = cross[measurable] / scale[measurable, None]
+    cross, logs = _crease_face_vectors(mesh)
+    measurable = np.isfinite(logs)
+    unit = cross.copy()
     unit[measurable] /= np.linalg.norm(unit[measurable], axis=1)[:, None]
     parent = _smooth_corners(mesh, unit, measurable, float(crease_angle_deg))
 
     source = mesh.triangles.reshape(-1).tolist()
-    corners = np.flatnonzero(np.repeat(measurable, 3)).tolist()
+    measurable_corners = np.repeat(measurable, 3)
+    corners = np.flatnonzero(measurable_corners).tolist()
     normals = {}
     if corners:
         roots, group = np.unique([_root(parent, c) for c in corners], return_inverse=True)
-        shading = Mesh(mesh.id, mesh.positions[[source[root] for root in roots]], group.reshape(-1, 3))
-        normals = dict(zip(roots.tolist(), _normals(shading)))
+        smoothed = _vertex_normals(group.reshape(-1, 3), len(roots), cross[measurable], logs[measurable])
+        normals = dict(zip(roots.tolist(), smoothed))
     # Regions meeting only at this vertex need no split when their normals agree.
     agreeing = {}
     for corner in corners:
@@ -502,31 +551,55 @@ def split_normals_by_angle(mesh: Mesh, crease_angle_deg=30.0, *, limits=None) ->
 
     arrays = [mesh.positions] + [values for name, values in sorted(mesh.attributes.items()) if name != 'NORMAL']
     arrays += [target['POSITION'] for _, target in sorted(mesh.morphs.items())]
+    shaded = {source[c] for c in corners}
     seen = {}
-    identical = [seen.setdefault(tuple(x for values in arrays for x in values[i].tolist()), i)
+    identical = [seen.setdefault(tuple(x for values in arrays for x in values[i].tolist()), i) if i in shaded else i
                  for i in range(len(mesh.positions))]
-    # Each output vertex is one distinct source value within one smooth region.
-    output = sorted({(identical[source[c]], _root(parent, c)) for c in corners})
-    shaded = {vertex for vertex, _ in output}
-    output = sorted(output + [(vertex, -1) for vertex in set(identical) - shaded])
-    require(len(output) <= limits['vertices'], 'MODEL3D_TOPOLOGY_LIMIT',
+    # Choose a representative from within each smooth region. Equal values in
+    # separate shells must neither share an index nor affect each other's order.
+    representatives = {}
+    for corner in corners:
+        vertex = source[corner]
+        key = (identical[vertex], _root(parent, corner))
+        representatives[key] = min(vertex, representatives.get(key, vertex))
+    representatives.update(((vertex, -1), vertex) for vertex in range(len(mesh.positions)) if vertex not in shaded)
+    vertices, faces = len(representatives), len(mesh.triangles)
+    require(vertices <= limits['vertices'], 'MODEL3D_TOPOLOGY_LIMIT',
             'Topology output exceeds vertex/triangle budget.')
+    other_bytes = sum(values.nbytes // len(mesh.positions) for values in arrays[1:])
+    normal_bytes = 3 * np.dtype(np.float64).itemsize
+    supplied_normals = mesh.attributes.get('NORMAL')
+    supplied_bytes = 0 if supplied_normals is None else supplied_normals.dtype.itemsize * 3
+    _check_working_set(vertices, faces, vertices * (other_bytes + max(normal_bytes, supplied_bytes)), limits)
+    if admit_output is not None:
+        position_bytes = mesh.positions.dtype.itemsize * 3
+        triangle_bytes = faces * 3 * np.dtype(np.int64).itemsize
+        admit_output(vertices, vertices * (position_bytes + other_bytes + normal_bytes) + triangle_bytes)
+
+    output = sorted(representatives, key=lambda key: (representatives[key], key[1]))
     index, first = {}, {}
-    result_normals = np.empty((len(output), 3))
-    for i, (vertex, root) in enumerate(output):
-        index[vertex, root] = i
-        first.setdefault(vertex, i)
+    result_normals = np.empty((vertices, 3))
+    for i, key in enumerate(output):
+        vertex, root = representatives[key], key[1]
+        index[key] = i
         if root >= 0:
             result_normals[i] = normals[root]
             continue
-        supplied = mesh.attributes['NORMAL'][vertex].astype(np.float64) if 'NORMAL' in mesh.attributes else np.zeros(3)
+        first[vertex] = i
+        supplied = (supplied_normals[vertex].astype(np.result_type(supplied_normals.dtype, np.float64))
+                    if supplied_normals is not None else np.zeros(3))
         scale = np.max(np.abs(supplied))
         supplied = supplied / scale if scale > 0 else np.array([0., 1., 0.])
         result_normals[i] = supplied / np.linalg.norm(supplied)
-    triangles = np.array([first[identical[vertex]] for vertex in source], dtype=np.int64)
+    triangles = np.empty(len(source), dtype=np.int64)
     for corner in corners:
-        triangles[corner] = index[identical[source[corner]], _root(parent, corner)]
-    result = _select(mesh, [vertex for vertex, _ in output], triangles.reshape(-1, 3))
+        vertex = source[corner]
+        selected = index[identical[vertex], _root(parent, corner)]
+        triangles[corner] = selected
+        first[vertex] = min(selected, first.get(vertex, selected))
+    for corner in np.flatnonzero(~measurable_corners).tolist():
+        triangles[corner] = first[source[corner]]
+    result = _select(mesh, [representatives[key] for key in output], triangles.reshape(-1, 3))
     result.attributes['NORMAL'] = result_normals
     _check(result, limits)
     return result
@@ -535,9 +608,22 @@ def split_normals_by_angle(mesh: Mesh, crease_angle_deg=30.0, *, limits=None) ->
 def split_geometry_normals(geometry: Geometry, crease_angle_deg=30.0, *, limits=None) -> Geometry:
     """Apply split_normals_by_angle to each mesh; separate meshes never smooth together."""
     require(isinstance(geometry, Geometry), 'MODEL3D_TOPOLOGY', 'Expected native Geometry.')
-    result = replace(geometry, meshes=[split_normals_by_angle(mesh, crease_angle_deg, limits=limits)
+    limits = _limits(limits)
+    vertices = 0
+    allocation = sum(len(image.data) for image in geometry.images)
+
+    def admit_output(count, mesh_bytes):
+        nonlocal vertices, allocation
+        vertices += count
+        allocation += mesh_bytes
+        require(vertices <= limits['vertices'], 'RIG_LIMIT_VERTICES', 'Vertex budget exceeded.',
+                expected=limits['vertices'], observed=vertices)
+        require(allocation * 4 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
+                'Estimated geometry processing allocation exceeds the memory budget.', observed=allocation * 4)
+
+    result = replace(geometry, meshes=[_split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output)
                                        for mesh in geometry.meshes])
-    validate_geometry(result, _limits(limits))
+    validate_geometry(result, limits)
     return result
 
 

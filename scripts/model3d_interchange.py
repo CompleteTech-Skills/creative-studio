@@ -126,11 +126,16 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
         limits[key] = int(value)
     validate_geometry(geometry, limits)
     source_geometry = geometry
+    crease_limitations = []
     if crease_angle_deg is not None:
         require(editable is None or getattr(editable, 'normal_mode', None) == 'smooth', 'MODEL3D_PARAMETER',
                 'A crease angle applies to smooth normals; flat faces are already split.')
-        from model3d_topology import split_geometry_normals
+        from model3d_topology import CREASE_TOLERANCE_DEG, split_geometry_normals
         geometry = split_geometry_normals(geometry, crease_angle_deg, limits=limits)
+        angle = str(float(crease_angle_deg)).removesuffix('.0')
+        crease_limitations.append(f'Render vertices use a crease angle of {angle} degrees. '
+                                  f'The angle comparison allows a tolerance of {CREASE_TOLERANCE_DEG:g} degrees. '
+                                  'The split applies to the encoded copy.')
     require(format in ('obj', 'glb', 'gltf'), 'MODEL3D_EXPORT_FORMAT', 'Choose obj, glb or gltf.')
     require(geometry.vertex_count*2000 + geometry.triangle_count*500
             + sum(len(i.data)*2 for i in geometry.images) <= limits['memory_bytes'],
@@ -245,8 +250,7 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
                       exported_material_slots=[dict(slot=i,name=_name(geometry.materials[i].get('name'),f'material_{i}'))
                                                for i in sorted({m.material for m in geometry.meshes})],
                       limitations=['Standalone Geometry has no scene hierarchy, skin or animation authority.']
-                      +([f'Render vertices are split where face normals differ by more than {float(crease_angle_deg):g} degrees; '
-                         'they are not source topology.'] if crease_angle_deg is not None else [])
+                      + crease_limitations
                       +(['OBJ retains diffuse color/opacity/UV0 only; native IDs remain in this manifest.',
                          'Unreferenced material slots and images are not emitted to OBJ/MTL; source slot names remain in this manifest.'] if format=='obj' else []))
         from model3d_mesh_contracts import validate_export
