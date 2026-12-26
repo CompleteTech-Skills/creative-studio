@@ -366,7 +366,7 @@ class ContractTests(unittest.TestCase):
                          '/target/collider_id')
 
     def test_gusts_repeat_and_add_up(self):
-        for shares in ([1], [.5, .3, .2], [.7, .2, .1], [.333333] * 3, [.0625] * 16, [.142857] * 7):
+        for shares in ([1], [.5, .500006], [.5, .3, .2], [.7, .2, .1], [.333333] * 3, [.0625] * 16, [.142857] * 7):
             with self.subTest(shares=shares):
                 validate_contract(wind(keys_per_loop=128, gusts=[gust(index + 1, share)
                                                                  for index, share in enumerate(shares)]))
@@ -428,6 +428,30 @@ class ContractTests(unittest.TestCase):
         self.assertEqual([angles('fibonacci', node) for node in range(4)],
                          [[round(node * golden % 360, 6)] for node in range(4)])
 
+    def test_solver_conventions_in_guide_and_field_descriptions(self):
+        guide = (ROOT / 'references/botany-contracts.md').read_text(encoding='utf-8')
+        guide = ' '.join(guide.replace('`', '').split())
+        fields = {name.split('.')[0]: schema['properties'] for name, schema in schemas().items()}
+
+        def check(field, *terms):
+            for term in terms:
+                with self.subTest(term=term):
+                    self.assertIn(term, field['description'])
+                    self.assertIn(term, guide)
+
+        check(fields[TREE]['phyllotaxis']['properties']['mode'], 'right-handed', 'zero', '+Z',
+              'shortest rotation', 'Collinear shoots')
+        check(fields[LEAF]['twig_angle_deg'], 'cos(t) a + sin(t) r', 'sin(t) a - cos(t) r',
+              'upper side faces away from the climbing surface')
+        check(fields[VINE]['roots_m'], 'recheck stem_spacing_m after projecting')
+        wind_fields = fields[WIND]
+        check(wind_fields['direction_xz'], 'right-handed', 'normalized axis [dz, 0, -dx]')
+        check(wind_fields['trunk'], 'trunk tangent', 'height', 'fixed base')
+        check(wind_fields['branch'], 'sway and phase once per branch leaving the trunk', 'descendants inherit')
+        check(wind_fields['leaf'], 'Vines use only the leaf layer', 'standoff_m')
+        check(wind_fields['gusts']['items']['properties']['share'], 'Divide each share by the actual sum')
+        self.assertIn('stems, caps and all crown LODs together', guide)
+
     def test_generated_schemas(self):
         generated = generated_schemas()
         self.assertEqual(set(schemas()), {name + '.schema.json' for name in (
@@ -473,6 +497,43 @@ class CommandTests(unittest.TestCase):
         path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
         return path
 
+    def test_script_usage_and_help(self):
+        def run(*args):
+            return subprocess.run([sys.executable, 'scripts/botany.py', *args], cwd=ROOT,
+                                  capture_output=True, text=True, timeout=60)
+
+        result = run('capabilities')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual(json.loads(result.stdout), botany.capabilities())
+        for args in ((), (HOME,), ('validate', '--file'), ('validate', '--file', 'tree.json', HOME)):
+            with self.subTest(args=args):
+                result = run(*args)
+                self.assertEqual((result.returncode, result.stdout), (2, ''))
+                self.assertNotIn('alice', result.stderr)
+                report = json.loads(result.stderr)
+                self.assertFalse(report['ok'])
+                self.assertEqual(report['error']['code'], 'BOTANY_USAGE')
+        result = run('validate', '--help')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertIn('--file', result.stdout)
+
+    def test_stream_size_must_match_even_when_stat_and_digest_agree(self):
+        info = self.write(PAYLOAD, 'wall.obj').stat()
+        original = botany.open_payload
+
+        def opened(root, name):
+            if name == FILE['path']:
+                return contextlib.nullcontext((io.BytesIO(data), info))
+            return original(root, name)
+
+        for data in (PAYLOAD[:-1], PAYLOAD + b'x'):
+            # The digest matches everything the old bounded loop could read.
+            file = dict(FILE, sha256=hashlib.sha256(data[:info.st_size]).hexdigest())
+            record = self.write(vine(target=dict(type='mesh', file=file, collider_id=None), extensions=[]))
+            with self.subTest(data=data), mock.patch.object(botany, 'open_payload', opened):
+                error = self.fails(record, ['BOTANY_SIZE'], '/target/file')
+                self.assertEqual((error['expected'], error['observed']), (info.st_size, len(data)))
+
     def test_examples(self):
         answers = {}
         for path in sorted(EXAMPLES.glob('*.json')):
@@ -507,7 +568,9 @@ class CommandTests(unittest.TestCase):
                               (PAYLOAD[::-1], 'BOTANY_HASH')):
             with self.subTest(code=code, payload=payload):
                 wall.write_bytes(payload)
-                self.fails(record, [code], '/target/file', assets)
+                error = self.fails(record, [code], '/target/file', assets)
+                if code == 'BOTANY_SIZE':
+                    self.assertEqual((error['expected'], error['observed']), (len(PAYLOAD), len(payload)))
         # Every declared file counts, not only the surface.
         wall.write_bytes(PAYLOAD)
         second = dict(namespace='note', payload=dict(FILE, path='note.txt'))

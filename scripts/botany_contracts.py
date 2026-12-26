@@ -28,7 +28,8 @@ PHYLLOTAXIS = dict(alternate=dict(per_node=1, turn_deg=180.), opposite=dict(per_
 AXES = dict(up='+Y', forward='+Z', gravity='-Y', stem_origin='ground-center', leaf_length='+Y', leaf_width='X',
             leaf_upper_side='+Z', wind_direction='X-Z-toward-which-it-blows')
 TEXTURE_SIZES = (64, 128, 256, 512, 1024, 2048, 4096)
-# A tree and its crown together stay within the vertex and triangle limits of one Model3D file.
+# Validation limits uncapped stem vertices and crown triangles per detail level separately.
+# Before export the solver must budget stems, caps and all crown LODs together against Model3D limits.
 LIMITS = dict(recursion_depth=12, segments=25_000, vine_nodes=25_000, stem_vertices=500_000,
               leaf_triangles=250_000, vine_roots=64, harmonics=16, harmonic=64, keys_per_loop=7200, loop_s=120,
               height_m=150, length_m=1000, extensions=32,
@@ -104,7 +105,10 @@ def _definitions():
         gravitropism=number(-1, 1, 'Pull along gravity. Positive bends branches down, negative makes them rise.'),
         phototropism=phototropism, light_direction=light,
         phyllotaxis=dict(obj(dict(
-            mode=enum(PHYLLOTAXIS, 'How side buds, and the leaves of the crown, are arranged around a stem.'),
+            mode=enum(PHYLLOTAXIS, 'Bud and leaf angles are right-handed about growth. Zero starts at +Z on the '
+                                   'upright trunk. Carry it through bends and onto side shoots by the shortest '
+                                   'rotation between growth directions. Collinear shoots keep zero even on '
+                                   'reversal (turn about zero).'),
             whorl_size=_nullable(integer(3, 12, 'Buds at each node of a whorled plant. Null for the other modes.'))))),
         trunk_sides=sides('Corners of a ring of the trunk. Thinner branches may have fewer.'),
         bark_tile_m=number(SMALLEST_M, 100, 'Length of branch that one repeat of the bark texture covers.')))
@@ -127,8 +131,10 @@ def _definitions():
         blade_color=dict(color, description='sRGB color between the veins.'),
         vein_color=dict(color, description='sRGB color of the veins.'),
         texture_size_px=dict(type='integer', enum=list(TEXTURE_SIZES), description='Side of the square textures.'),
-        twig_angle_deg=number(0, 180, 'Angle between the direction in which the twig grows and the midrib at the '
-                                      'base.'),
+        twig_angle_deg=number(0, 180, 'Angle t in degrees from unit twig direction a toward outward radial unit '
+                                      'vector r at the leaf azimuth. At the base, midrib = cos(t) a + sin(t) r '
+                                      'and upper normal = sin(t) a - cos(t) r. On a vine the upper side faces '
+                                      'away from the climbing surface.'),
         leaves_per_twig=integer(1, 256, 'Leaves or needle clusters on the last piece of each branch.'),
         triangles_per_leaf=integer(2, 512, 'Most triangles of one leaf at full detail.'),
         max_leaves=integer(1, LIMITS['leaf_triangles'] // 2, 'Most leaves in one crown at full detail.'),
@@ -148,7 +154,8 @@ def _definitions():
             description='The surface to climb. The vine grows in the coordinates of this file. Null when the caller '
                         'supplies the surface.')),
         roots_m=_list(_list(coordinate, 3, 3), 1, LIMITS['vine_roots'],
-                      'Where stems start. Each point moves to the nearest place on the surface.'),
+                      'Validation checks stem_spacing_m between input roots. The solver must recheck '
+                      'stem_spacing_m after projecting each root to the nearest point on the surface.'),
         max_nodes=integer(2, LIMITS['vine_nodes'], 'Points of all stems together. Growth ends here.'),
         node_step_m=number(SMALLEST_M, 10, 'Distance between two points of a stem.'),
         stem_radius_m=number(SMALLEST_M, 1, 'Radius of a stem at its root, its greatest.'),
@@ -172,16 +179,23 @@ def _definitions():
         keys_per_loop=integer(KEYS_PER_CYCLE, LIMITS['keys_per_loop'], 'Equal time steps in one loop. The key at '
                                                                        'the end repeats the first.'),
         direction_xz=_list(dict(type='number', minimum=-1, maximum=1), 2, 2,
-                           'Horizontal unit vector, X then Z, toward which the wind blows.'),
+                           'Unit wind direction [dx, dz]. All layers turn right-handed about the normalized axis '
+                           '[dz, 0, -dx], moving +Y downwind.'),
         steady_share=number(0, 1, 'Share of the sway that is constant. The gusts have the rest.'),
         gusts=_list(obj(dict(
             harmonic=integer(1, LIMITS['harmonic'], 'Whole cycles in one loop.'),
-            share=dict(type='number', exclusiveMinimum=0, maximum=1, description='All shares add up to 1.'),
+            share=dict(type='number', exclusiveMinimum=0, maximum=1,
+                       description='Shares sum to 1 within 0.00001. Divide each share by the actual sum before '
+                                   'weighting the sine waves.'),
             phase_deg=dict(type='number', minimum=0, exclusiveMaximum=360))), 1, LIMITS['harmonics'],
             'Sine waves that add up to the gusts.'),
-        trunk=layer('Whole plant.', 'plants of one scene differ at most.'),
-        branch=layer('Branches, added to the trunk.', 'branches of one plant differ at most.'),
-        leaf=layer('Leaves, added to their branch.', 'leaves of one branch differ at most.')))
+        trunk=layer('Trees only. Rotate the trunk tangent by the layer angle times rest height above ground '
+                    'divided by the highest rest point of the trunk. Integrate from the fixed base.',
+                    'trees of one scene differ at most.'),
+        branch=layer('Trees only. Apply branch sway and phase once per branch leaving the trunk. All descendants '
+                     'inherit both without further branch turns or offsets.', 'branches of one plant differ at most.'),
+        leaf=layer('Add leaf sway and phase to the support motion. Vines use only the leaf layer. Stems stay at '
+                   'standoff_m.', 'leaves of one branch differ at most.')))
     return dict(file=file, documents={TREE: tree, LEAF: leaf, VINE: vine, WIND: wind})
 
 
@@ -203,7 +217,7 @@ def file_references(value):
 
 
 def phyllotaxis_angles_deg(phyllotaxis, node):
-    """Return the angles around the stem, in [0, 360), of the leaves or buds at a node counted from 0."""
+    """Return right-handed angles about growth in [0, 360) from the transported zero, for nodes starting at 0."""
     mode = PHYLLOTAXIS[phyllotaxis['mode']]
     count = mode['per_node'] or phyllotaxis['whorl_size']
     turn = 180 / count if mode['turn_deg'] is None else mode['turn_deg']

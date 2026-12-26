@@ -49,6 +49,11 @@ class SkillManifestTests(unittest.TestCase):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
+    def test_plant_validation_in_3d_foundations(self):
+        section = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('references/botany-contracts.md', local_links(section))
+        self.assertIn('python scripts/botany.py validate --file', section)
+
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in SPLIT_GUIDES)):
             links = local_links(read(document))

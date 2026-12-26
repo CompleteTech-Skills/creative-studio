@@ -81,10 +81,14 @@ def _verify(root, where, record):
     with _open(root, record['path'], where) as (stream, info):
         require(info.st_size == remaining, 'BOTANY_SIZE', 'File size does not match its declaration.', stage=STAGE,
                 asset=where, expected=remaining, observed=info.st_size)
-        # Stop at the declared size; open_payload then rejects a file that grew meanwhile.
+        # A regular file can report a stable size that differs from the readable stream.
         while remaining and (chunk := stream.read(min(1024**2, remaining))):
             remaining -= len(chunk)
             digest.update(chunk)
+        require(remaining == 0, 'BOTANY_SIZE', 'File ended before its declared size.', stage=STAGE,
+                asset=where, expected=record['bytes'], observed=record['bytes'] - remaining)
+        require(not stream.read(1), 'BOTANY_SIZE', 'File exceeds its declared size.', stage=STAGE,
+                asset=where, expected=record['bytes'], observed=record['bytes'] + 1)
     require(digest.hexdigest() == record['sha256'], 'BOTANY_HASH',
             'File content does not match its declared SHA-256.', stage=STAGE, asset=where)
 
@@ -102,15 +106,21 @@ def validate_file(path, root=None):
                 contract_valid=True, files_verified=len(files), plant_built=False, network_calls=False)
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse includes rejected arguments in its message, even for subcommands.
+        raise RigError('BOTANY_USAGE', 'Invalid arguments. See --help for usage.', stage=STAGE) from None
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _Parser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('capabilities', help='List the contracts, presets, axes and limits.')
     validate = commands.add_parser('validate', help='Validate one plant record and the files it declares.')
     validate.add_argument('--file', required=True, help='Tree, leaf, vine or wind JSON document.')
     validate.add_argument('--root', help='Folder that every declared path starts from (default: folder of --file).')
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         result = capabilities() if args.command == 'capabilities' else validate_file(args.file, args.root)
     except RigError as exc:
         print(json.dumps(dict(ok=False, error=exc.report), indent=2), file=sys.stderr)

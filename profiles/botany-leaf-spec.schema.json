@@ -135,7 +135,7 @@
       "type": "number",
       "minimum": 0,
       "maximum": 180,
-      "description": "Angle between the direction in which the twig grows and the midrib at the base."
+      "description": "Angle t in degrees from unit twig direction a toward outward radial unit vector r at the leaf azimuth. At the base, midrib = cos(t) a + sin(t) r and upper normal = sin(t) a - cos(t) r. On a vine the upper side faces away from the climbing surface."
     },
     "leaves_per_twig": {
       "type": "integer",

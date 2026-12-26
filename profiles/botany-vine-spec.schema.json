@@ -92,7 +92,7 @@
       "type": "array",
       "minItems": 1,
       "maxItems": 64,
-      "description": "Where stems start. Each point moves to the nearest place on the surface.",
+      "description": "Validation checks stem_spacing_m between input roots. The solver must recheck stem_spacing_m after projecting each root to the nearest point on the surface.",
       "items": {
         "type": "array",
         "minItems": 3,

@@ -71,7 +71,7 @@
       "type": "array",
       "minItems": 2,
       "maxItems": 2,
-      "description": "Horizontal unit vector, X then Z, toward which the wind blows.",
+      "description": "Unit wind direction [dx, dz]. All layers turn right-handed about the normalized axis [dz, 0, -dx], moving +Y downwind.",
       "items": {
         "type": "number",
         "minimum": -1,
@@ -103,7 +103,7 @@
             "type": "number",
             "exclusiveMinimum": 0,
             "maximum": 1,
-            "description": "All shares add up to 1."
+            "description": "Shares sum to 1 within 0.00001. Divide each share by the actual sum before weighting the sine waves."
           },
           "phase_deg": {
             "type": "number",
@@ -132,14 +132,14 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1,
-          "description": "Share of a loop by which plants of one scene differ at most."
+          "description": "Share of a loop by which trees of one scene differ at most."
         }
       },
       "required": [
         "sway_deg",
         "phase_weight"
       ],
-      "description": "Whole plant."
+      "description": "Trees only. Rotate the trunk tangent by the layer angle times rest height above ground divided by the highest rest point of the trunk. Integrate from the fixed base."
     },
     "branch": {
       "type": "object",
@@ -162,7 +162,7 @@
         "sway_deg",
         "phase_weight"
       ],
-      "description": "Branches, added to the trunk."
+      "description": "Trees only. Apply branch sway and phase once per branch leaving the trunk. All descendants inherit both without further branch turns or offsets."
     },
     "leaf": {
       "type": "object",
@@ -185,7 +185,7 @@
         "sway_deg",
         "phase_weight"
       ],
-      "description": "Leaves, added to their branch."
+      "description": "Add leaf sway and phase to the support motion. Vines use only the leaf layer. Stems stay at standoff_m."
     },
     "extensions": {
       "type": "array",

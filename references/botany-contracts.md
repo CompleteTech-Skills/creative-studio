@@ -57,9 +57,13 @@ the records limit the result, and a solver must stop while it grows, not count a
 - A crown has at most 250,000 triangles at full detail, and no simplified crown may allow more
   than the one before it.
 
-A tree and its crown therefore fit the vertex and triangle limits of one Model3D file. A valid
-record can still ask for more leaves than `max_leaves` allows; a crown then leaves out some
-everywhere, not all on the last branches. No record limits the time of a solver.
+Validation checks these limits separately. Before export the solver must count vertices and
+triangles for stems, caps and all crown LODs together against the Model3D limits. For example,
+125,000 full-detail quads and 125,000 cards with four vertices each already use all 1,000,000
+vertices. Reduce detail or refuse export if the combined meshes exceed a limit.
+
+When twigs request more than `max_leaves`, thin the crown evenly.
+No record limits the time of a solver.
 
 ## `botany-tree-spec`
 
@@ -92,7 +96,10 @@ are attached:
 | `fibonacci` | 1 | 137.50776405003785 degrees |
 
 `phyllotaxis_angles_deg(phyllotaxis, node)` returns the angles for one node. `whorl_size` is null
-for the other modes.
+for the other modes. Positive angles are right-handed about the direction of growth. Zero starts
+at +Z on the upright (+Y) trunk. Carry zero through each bend and onto each side shoot by the
+shortest rotation from the parent growth direction to the new one. Collinear shoots keep the
+same zero. For a reversal, turn 180 degrees about that zero direction.
 
 ## `botany-leaf-spec`
 
@@ -109,6 +116,11 @@ for the other modes.
   the solver.
 - `leaves_per_twig` leaves grow on the last segment of each branch. Their nodes follow the
   phyllotaxis of the tree record. A vine places its leaves with `leaf_probability` instead.
+- Before bending the blade, let `a` be the unit direction of twig growth and `r` the outward radial
+  unit vector perpendicular to it at the leaf's phyllotaxis angle. With `t = twig_angle_deg` in
+  degrees, the base midrib is `cos(t) a + sin(t) r` and the upper normal is `sin(t) a - cos(t) r`.
+  This fixes the roll even at 0 and 180 degrees. On a vine the upper side faces away from the
+  climbing surface.
 - `lod1_max_cards` and `lod2_max_cards` limit the flat cards of the simplified crowns.
 
 ## `botany-vine-spec`
@@ -118,8 +130,11 @@ coordinates are those of the vine. The record does not cover further files that 
 to. A null `target` means that the caller supplies the surface, such as a Scene3D heightfield.
 Validation does not open the mesh, so it cannot tell whether a root is near the surface.
 
-Stems start at the surface points nearest to `roots_m`, which must be at least `stem_spacing_m`
-apart. `standoff_m` is the distance from the surface to the middle of a stem. It is at least
+Validation checks that the input points in `roots_m` are at least `stem_spacing_m` apart.
+The solver must recheck `stem_spacing_m` after projecting the roots onto the nearest points on
+the surface. Refuse roots that land too close together, including coincident projections.
+
+`standoff_m` is the distance from the surface to the middle of a stem. It is at least
 `stem_radius_m`, so that no stem cuts into the wall, and `stem_spacing_m` is at least twice that
 radius. `phototropism` pulls stems toward the light along the surface: 1 leads straight there, 0
 lets them wander. At a fork, stems may be closer than `stem_spacing_m` until they have parted.
@@ -132,29 +147,38 @@ thin stem, so keep the target near it.
 
 ## `botany-wind-spec`
 
-With `u = t / loop_period_s`, the gusts are
+The gust shares must sum to 1 within 0.00001. Divide each share by the actual sum before
+weighting its sine wave. With `u = t / loop_period_s`, this keeps `g` between -1 and 1.
 
 ```text
-g(u) = sum of share * sin(2 pi * (harmonic * u + phase_deg / 360))
+weight = share / sum(shares)
+g(u) = sum of weight * sin(2 pi * (harmonic * u + phase_deg / 360))
 ```
 
-Every harmonic is a whole number of cycles in the loop and may appear once. So the motion repeats
-exactly, whatever the phases are. Reduce `harmonic * u` to its fraction first, and the last key
-equals the first. The shares add up to 1, within 0.00001, so `g` stays between -1 and 1.
+Every harmonic is a whole number of cycles in the loop and may appear once. Reduce
+`harmonic * u` to its fraction first so the last key equals the first for every phase.
 
-Each layer (`trunk`, `branch`, `leaf`) bends toward `direction_xz` by
+For `direction_xz = [dx, dz]`, all layers turn right-handed about the normalized axis
+`[dz, 0, -dx]`. A positive angle turns +Y downwind. Each layer's angle in degrees is
 
 ```text
 sway_deg * (steady_share + (1 - steady_share) * g(u - offset))
 ```
 
-`offset` adds up along the way from the plant to the leaf: `phase_weight` of the trunk times a
-random number from 0 to 1 for each plant, plus that of the branch times one for each branch, plus
-that of the leaf times one for each leaf. A single plant uses 0 for its own number. With a
-`steady_share` of 0.5 or more nothing ever bends against the wind.
+With `steady_share` of 0.5 or more the angle is always nonnegative. Each offset contribution
+is the layer's `phase_weight` times a random number from 0 to 1, drawn once per moving part.
 
-The trunk bends in proportion to the normalized height, from 0 at the ground to `sway_deg` at the
-top. Branches and leaves add their angle to what carries them.
+- **Trunk.** Use one offset per tree, zero for a single tree. At rest height `y` above ground,
+  rotate the trunk tangent by `h` times the trunk angle, where `h = y / max_trunk_y` and
+  `max_trunk_y` is the highest point of the resting trunk. Integrate the rotated tangents
+  along the trunk from its fixed base, preserving length. An upright trunk becomes an arc.
+- **Branch.** Apply branch sway and phase once per branch leaving the trunk. Add its offset
+  contribution to the trunk offset. Carry the branch with the trunk at its attachment and
+  rotate it as one piece about that joint by the branch angle. All descendants inherit both
+  the turn and offset. Nested forks add neither.
+- **Leaf.** Add one leaf contribution to its support's offset and rotate the blade about its
+  base relative to that moving support. Vines use only the leaf layer. Their stems stay at
+  `standoff_m` and the support offset is zero.
 
 `keys_per_loop` is the number of equal time steps, so an animation has one key more. The fastest
 gust needs at least 8 keys in each cycle; straight lines between them then miss the curve by at

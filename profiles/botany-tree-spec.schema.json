@@ -159,7 +159,7 @@
             "whorled",
             "fibonacci"
           ],
-          "description": "How side buds, and the leaves of the crown, are arranged around a stem."
+          "description": "Bud and leaf angles are right-handed about growth. Zero starts at +Z on the upright trunk. Carry it through bends and onto side shoots by the shortest rotation between growth directions. Collinear shoots keep zero even on reversal (turn about zero)."
         },
         "whorl_size": {
           "type": [
