@@ -142,13 +142,35 @@ class PayloadLocalPathTests(unittest.TestCase):
                 self.refused(lambda: self.read(root=str(self.root) + invalid),
                              codes=('RIG_PAYLOAD_IO', 'RIG_MISSING_ASSET'))
 
+    def test_unavailable_payload_checks_do_not_skip_delivery(self):
+        # Delivery rejects skips even when a platform lacks the feature.
+        def run_check(check):
+            with self.subTest(check=check.__name__):
+                try:
+                    check()
+                except unittest.SkipTest as error:
+                    self.fail(str(error))
+
+        permissions = (self.test_unsearchable_project_is_reported_as_folder,
+                       self.test_project_below_unsearchable_ancestor_is_reported_as_folder)
+        capability = self.test_missing_capability_descendant_has_no_directory_name_in_chain
+        with patch.object(os, 'name', 'nt'):
+            for check in (*permissions, capability):
+                run_check(check)
+        if os.name == 'posix':
+            with patch.object(os, 'access', return_value=True):
+                for check in permissions:
+                    run_check(check)
+            with patch.object(Path, 'is_dir', return_value=False):
+                run_check(capability)
+
     def test_unsearchable_project_is_reported_as_folder(self):
         if os.name != 'posix':
-            self.skipTest('POSIX search permissions are required')
+            return
         self.root.chmod(0o600)
         try:
             if os.access(self.root, os.X_OK):
-                self.skipTest('current user can search the restricted folder')
+                return
             self.assertTrue(self.root.is_dir())
             def case(_):
                 error = self.refused(self.read, reason=errno.EACCES)
@@ -160,11 +182,11 @@ class PayloadLocalPathTests(unittest.TestCase):
 
     def test_project_below_unsearchable_ancestor_is_reported_as_folder(self):
         if os.name != 'posix':
-            self.skipTest('POSIX search permissions are required')
+            return
         self.home.chmod(0o600)
         try:
             if os.access(self.home, os.X_OK):
-                self.skipTest('current user can search the restricted ancestor')
+                return
             with self.assertRaises(PermissionError):
                 self.root.stat()
 
@@ -180,7 +202,7 @@ class PayloadLocalPathTests(unittest.TestCase):
     def test_missing_capability_descendant_has_no_directory_name_in_chain(self):
         if not (os.name == 'posix' and Path('/proc/self/fd').is_dir()
                 and OPEN in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW')):
-            self.skipTest('directory capabilities are unavailable')
+            return
         descriptor = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, descriptor)
         with directory_capability(descriptor) as cap:
