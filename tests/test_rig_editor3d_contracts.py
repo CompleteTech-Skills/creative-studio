@@ -3,11 +3,13 @@
 The retained examples are engineering bindings. These tests never promote a
 valid binding or a parsed native manifest into scene execution or art approval.
 """
+from contextlib import redirect_stderr
 from copy import deepcopy
 import errno
 from fractions import Fraction
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -21,6 +23,7 @@ from unittest.mock import patch
 
 from jsonschema import Draft202012Validator, FormatChecker
 
+import editor3d_contracts
 from editor3d_contracts import (MAX_DOCUMENT_BYTES, READ_OPERATIONS,
     WRITE_OPERATIONS, contract_hash, generated_files, load_document, migrate_document, schemas,
     validate_contract, validate_project_bundle, validate_runtime_state)
@@ -786,12 +789,29 @@ class ReviewAdmissionRegressions(unittest.TestCase):
                         self.assert_document_failure(path, r'report\2026.json', reason=os.strerror(errno.ENOENT),
                                                      **options)
 
-    def test_document_path_style_overrides_native_rules(self):
+    @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
+    def test_document_path_style_overrides_posix_diagnostics(self):
         with patch('editor3d_contracts.Path.is_symlink', return_value=False), \
              patch('editor3d_contracts.os.open', side_effect=OSError(errno.ENOENT, 'missing')):
             path = r'//server/share/report\2026.json'
             self.assert_document_failure(path, r'report\2026.json', path_style='posix')
             self.assert_document_failure(path, '2026.json', path_style='windows')
+
+    def test_document_posix_override_still_strips_windows_directories(self):
+        # Emulate Windows path diagnostics while keeping pathlib on the test host.
+        with patch('editor3d_contracts.os', wraps=os) as host, \
+             patch('editor3d_contracts.Path.is_symlink', return_value=False):
+            host.name = 'nt'
+            host.open.side_effect = OSError(errno.ENOENT, 'missing')
+            for path in (r'Q:\private-folder\doc.json', r'private-folder\doc.json',
+                         r'//server/share/private-folder\doc.json'):
+                with self.subTest(path=path, entry='Python'):
+                    self.assert_document_failure(path, 'doc.json', path_style='posix')
+                with self.subTest(path=path, entry='CLI'):
+                    with self.assertRaises(RigError) as caught:
+                        editor3d_contracts.main(['--validate', path, '--path-style', 'posix'])
+                    self.assertEqual(caught.exception.report['code'], 'EDITOR3D_FILE')
+                    self.assertEqual(caught.exception.report['asset'], 'doc.json')
 
     def test_document_admission_errors_keep_their_own_diagnosis(self):
         # RigError also derives from ValueError and must retain its diagnosis.
@@ -866,6 +886,18 @@ class ReviewAdmissionRegressions(unittest.TestCase):
                                              r'report\2026.json', '--path-style', 'posix')
             self.assert_document_cli_failure(directory, r'private-folder/report\2026.json',
                                              '2026.json', '--path-style', 'windows')
+
+    def test_document_cli_requires_validate_for_path_style(self):
+        for style in ('auto', 'posix', 'windows'):
+            for mode in ([], ['--check']):
+                stderr = io.StringIO()
+                with self.subTest(style=style, mode=mode), redirect_stderr(stderr), \
+                     patch('editor3d_contracts.generated_files', return_value={}) as generate:
+                    with self.assertRaises(SystemExit) as caught:
+                        editor3d_contracts.main([*mode, '--path-style', style])
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn('--path-style requires --validate FILE', stderr.getvalue())
+                    generate.assert_not_called()
 
     def test_invalid_production_structure_is_structured(self):
         with tempfile.TemporaryDirectory() as directory:

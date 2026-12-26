@@ -543,12 +543,14 @@ def generated_files():
 
 
 def _document_error_name(path, path_style):
-    if path_style != 'posix':
+    if os.name == 'nt' or path_style == 'windows':
+        return PureWindowsPath(path).name
+    if path_style == 'auto':
         windows_path = PureWindowsPath(path)
         has_backslash = '\\' in path
         # A slash-rooted UNC spelling needs a backslash to distinguish it from
         # a POSIX double-slash path in auto mode.
-        if (path_style == 'windows' or os.name == 'nt' or path.startswith('\\')
+        if (path.startswith('\\')
                 or (windows_path.drive and (has_backslash or not path.startswith('/')))
                 or (has_backslash and '/' not in path)):
             return windows_path.name
@@ -559,8 +561,8 @@ def load_document(path, *, path_style='auto'):
     """Read a bounded regular descriptor; reject nonregular and symlink inputs.
 
     A host failure is reported by its reason and the document's own name.
-    Use ``path_style='posix'`` or ``'windows'`` to choose how the reported name
-    is parsed when the original spelling is ambiguous.
+    Windows hosts always strip native directory components. On POSIX hosts,
+    use ``path_style='posix'`` or ``'windows'`` for an ambiguous spelling.
     """
     return _load_document(path, os.fspath(path), path_style)
 
@@ -600,12 +602,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--validate', metavar='FILE')
-    parser.add_argument('--path-style', choices=_DOCUMENT_PATH_STYLES, default='auto',
-                        help='path syntax for the --validate error filename (default: auto)')
+    parser.add_argument('--path-style', choices=_DOCUMENT_PATH_STYLES,
+                        help='path syntax for the error filename (requires --validate, default: auto)')
     args = parser.parse_args(argv)
+    if args.path_style is not None and args.validate is None:
+        parser.error('--path-style requires --validate FILE')
     if args.validate is not None:
         # Use the host Path for I/O and keep prefixes such as ./ for diagnostics.
-        value = _load_document(Path(args.validate), args.validate, args.path_style)
+        value = _load_document(Path(args.validate), args.validate, args.path_style or 'auto')
         print(json.dumps(dict(status='valid-contract', sha256=contract_hash(value), native_resources_verified=False)))
         return
     for path, content in generated_files().items():
