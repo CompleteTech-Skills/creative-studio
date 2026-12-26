@@ -245,8 +245,12 @@ gate, real integration cases are reported as skips; they cannot establish readin
 By default every process of one user shares a single worker slot, and a second
 concurrent worker fails with `PHYSICS_BUSY`. Tests that run in parallel can set
 `HATCH_PHYSICS_SLOT_ROOT` to an absolute, private, user-owned directory of their
-own (created if only the last component is missing); an unsafe path fails with
-`PHYSICS_LOCK`. Leave it unset for production runs: separate slot roots do not
+own (created if only the last component is missing). On POSIX, the path and its
+resolved ancestors must be owned by the user or root, and writable shared
+ancestors must be sticky and protect the next entry. On Windows, arrange private
+ACLs on the directory and its ancestors; this check does not validate ACLs.
+Unsafe paths and lock files fail with `PHYSICS_LOCK`. Leave it unset for
+production runs: separate slot roots do not
 exclude each other.
 [The dedicated workflow](../.github/workflows/physics-backends.yml) installs both
 real backends, enables those cases, executes fresh probes and both demonstrations,

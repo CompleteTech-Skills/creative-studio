@@ -205,8 +205,10 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         (self.root/'link').symlink_to(private,target_is_directory=True)
         (self.root/'file').write_bytes(b'')
         shared=self.root/'group-readable';shared.mkdir();shared.chmod(0o750)
-        for value in ('relative-slot',self.root/'missing'/'slot',private/'..'/'slot',
-                      self.root/'link',self.root/'file',shared):
+        values=['relative-slot',self.root/'missing'/'slot',private/'..'/'slot',
+                self.root/'link',self.root/'file']
+        if os.name == 'posix': values.append(shared)
+        for value in values:
             with self.subTest(value=Path(value).name):
                 error_code(self,'PHYSICS_LOCK',physics._slot(value).__enter__)
                 with patch.dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=str(value)):
@@ -214,6 +216,40 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                         [sys.executable,'-I','-c','raise RuntimeError("must not launch")'],self.root,
                         timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='unsafe'))
         self.assertFalse((self.root/'unsafe-stdout.log').exists())
+
+    def test_slot_rejects_redirects_and_unsafe_lock_files(self):
+        root=self.root/'slot-root';root.mkdir(mode=0o700)
+        outside=self.root/'outside';outside.mkdir()
+        (root/'slot').symlink_to(outside, target_is_directory=True)
+        error_code(self,'PHYSICS_LOCK',lambda:physics._run_process(
+            [sys.executable,'-I','-c','pass'],self.root,timeout=5,memory_bytes=1024**3,
+            output_bytes=16*1024**2,label='redirect',slot_root=root))
+        self.assertFalse((self.root/'redirect-stdout.log').exists())
+        self.assertFalse((outside.parent/('.'+outside.name+'.rig.lock')).exists())
+        (root/'slot').unlink()
+        lock=root/'.slot.rig.lock';target=outside/'target';target.write_bytes(b'keep')
+        lock.symlink_to(target)
+        error_code(self,'PHYSICS_LOCK',physics._slot(root).__enter__)
+        self.assertEqual(target.read_bytes(),b'keep')
+        lock.unlink()
+        os.link(target,lock)
+        error_code(self,'PHYSICS_LOCK',physics._slot(root).__enter__)
+        lock.unlink()
+        lock.mkdir()
+        error_code(self,'PHYSICS_LOCK',physics._slot(root).__enter__)
+
+    @unittest.skipUnless(os.name == 'posix','POSIX directory permissions')
+    def test_slot_rejects_replaceable_ancestors(self):
+        shared=self.root/'shared';shared.mkdir(mode=0o777);shared.chmod(0o777)
+        private=shared/'private';private.mkdir(mode=0o700)
+        for slot in (private, private/'nested'):
+            with self.subTest(slot=slot):
+                error_code(self,'PHYSICS_LOCK',physics._slot(slot).__enter__)
+        alias=shared/'alias';alias.symlink_to(self.root,target_is_directory=True)
+        error_code(self,'PHYSICS_LOCK',physics._slot(alias/'other-slot').__enter__)
+        shared.chmod(0o1777)
+        with physics._slot(private):
+            error_code(self,'PHYSICS_BUSY',physics._slot(private).__enter__)
 
     def test_fast_exit_worker_output_and_each_log_cap_are_enforced(self):
         sleep = time.sleep

@@ -32,7 +32,7 @@ from typing import Callable, Literal, Mapping
 import unicodedata
 import uuid
 
-from rig_errors import RigError, atomic_json, decode_json, finite_json, job_lock, object_hash, portable_name
+from rig_errors import RigError, atomic_json, decode_json, finite_json, object_hash, portable_name
 from physics_backend_evidence import (EvidenceError, records as evidence_records,
     native_report as evidence_native_report, direct_report as evidence_direct_report,
     module_identity as evidence_module_identity,blend_container)
@@ -457,30 +457,104 @@ def _slot_root(slot_root=None):
     require(path.is_absolute() and path.name and '..' not in path.parts and path.parent.is_dir(),
             'PHYSICS_LOCK', 'Worker slot root must be an absolute path in an existing directory.')
     # Keep the leaf unresolved so _slot still rejects a link in its place.
-    return path.parent.resolve() / path.name
+    resolved = path.parent.resolve() / path.name
+    if os.name == 'posix':
+        # Check the spelling as well as the target: a replaceable symlink in
+        # the spelling could otherwise redirect the next invocation.
+        for candidate in (path, resolved):
+            child = candidate
+            for parent in candidate.parents:
+                info = parent.stat()
+                require(info.st_uid in (0, os.getuid()), 'PHYSICS_LOCK',
+                        'Worker slot ancestor is owned by another user.')
+                if info.st_mode & 0o022:
+                    require(info.st_mode & stat.S_ISVTX, 'PHYSICS_LOCK',
+                            'Worker slot ancestor permits replacement.')
+                    try:
+                        child_info = child.lstat()
+                    except FileNotFoundError:
+                        # Only the slot leaf may be missing; it will be ours on creation.
+                        require(child == candidate, 'PHYSICS_LOCK', 'Worker slot ancestor is missing.')
+                    else:
+                        require(child_info.st_uid in (0, os.getuid()), 'PHYSICS_LOCK',
+                                'Worker slot ancestor permits replacement.')
+                child = parent
+    return resolved
 
 
 @contextmanager
 def _slot(slot_root=None):
     # One private slot across processes. Native OS locks release on crash.
-    root = _slot_root(slot_root)
     try:
-        root.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    info = root.lstat()
+        root = _slot_root(slot_root)
+        try:
+            root.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        info = root.lstat()
+    except OSError as exc:
+        raise BackendError('PHYSICS_LOCK', 'Cannot inspect the worker slot: ' + str(exc)) from exc
     require(stat.S_ISDIR(info.st_mode) and (not hasattr(os, 'getuid') or info.st_uid == os.getuid()) and
-            (os.name != 'posix' or info.st_mode & 0o077 == 0),
+            (os.name != 'posix' or info.st_mode & 0o077 == 0) and
+            not getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0),
             'PHYSICS_LOCK', 'Worker slot directory is not private and owned.')
-    manager=job_lock(root/'slot')
+    require(not (root / 'slot').is_symlink(), 'PHYSICS_LOCK', 'Worker slot child cannot be a link.')
+    directory = None
+    descriptor = None
+    acquired = False
     try:
-        manager.__enter__()
-    except RigError as exc:
-        raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
-    try:
-        yield
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, 'O_BINARY', 0)
+        flags |= getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        if os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'):
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            opened = os.fstat(directory)
+            require((opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
+                    'PHYSICS_LOCK', 'Worker slot directory changed.')
+            descriptor = os.open('.slot.rig.lock', flags, 0o600, dir_fd=directory)
+            named = os.stat('.slot.rig.lock', dir_fd=directory, follow_symlinks=False)
+        else:
+            lock = root / '.slot.rig.lock'
+            if lock.is_symlink():
+                raise BackendError('PHYSICS_LOCK', 'Worker lock cannot be a link.')
+            descriptor = os.open(lock, flags, 0o600)
+            named = lock.lstat()
+        opened = os.fstat(descriptor)
+        require(stat.S_ISREG(opened.st_mode) and stat.S_ISREG(named.st_mode) and
+                (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino) and
+                opened.st_nlink == 1 and
+                (not hasattr(os, 'getuid') or opened.st_uid == os.getuid()) and
+                (os.name != 'posix' or opened.st_mode & 0o022 == 0) and
+                not getattr(named, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0),
+                'PHYSICS_LOCK', 'Worker lock file is unsafe.')
+        if os.name == 'nt':
+            import msvcrt
+            try:
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
+        else:
+            import fcntl
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
+        acquired = True
+        try:
+            yield
+        finally:
+            if os.name == 'nt':
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+    except OSError as exc:
+        if acquired:
+            raise
+        raise BackendError('PHYSICS_LOCK', 'Cannot safely open the worker lock: ' + str(exc)) from exc
     finally:
-        manager.__exit__(None,None,None)
+        if descriptor is not None:
+            os.close(descriptor)
+        if directory is not None:
+            os.close(directory)
 
 
 def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_token=None, progress=None, label='simulation', slot_root=None):
