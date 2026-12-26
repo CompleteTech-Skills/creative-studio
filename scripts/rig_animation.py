@@ -199,21 +199,28 @@ def clip_from_poses(rig: RigAsset, identifier: str, times: list[float], poses: l
     return result
 
 
-def _check_baked_twist_interpolation(rig: RigAsset, poses: list[dict]) -> None:
+def _check_baked_twist_interpolation(rig: RigAsset, poses: list[dict], *, bone_id=None) -> None:
     # A SLERP projects onto the twist plane as a positive combination of its
     # endpoint projections. Track its unwrapped angle along that path; it must
     # fit in one copy of the allowed arc for the whole interval.
     bones = {b['id']: b for b in rig.skeleton['bones']}
     for c in rig.manifest.get('controllers', {}).get('constraints', []):
-        if c['type'] not in ('hinge', 'swing-twist') or c['maximum'] - c['minimum'] >= math.tau - 1e-14:
+        if (bone_id is not None and c['bone'] != bone_id) or c['type'] not in ('hinge', 'swing-twist') or c['maximum'] - c['minimum'] >= math.tau - 1e-14:
             continue
         bone = bones[c['bone']]; rest = bone['rest']['rotation']; axis = unit(c.get('axis', [0, 1, 0]))
-        rotations = [quaternion(qmul(qinverse(rest), p['bones'].get(c['bone'], {}).get('rotation', rest))) for p in poses]
-        for a, b in zip(rotations, rotations[1:]):
-            if np.dot(a, b) < 0:b = -b
+        keys = [np.asarray(p['bones'].get(c['bone'], {}).get('rotation', rest), dtype=float) for p in poses]
+        for qa, qb in zip(keys, keys[1:]):
+            # Match Three.js's component order before normalizing the keys.
+            dot = sum(float(qa[i]) * float(qb[i]) for i in range(4))
+            if dot < 0:qb = -qb
+            a = quaternion(qmul(qinverse(rest), qa))
+            b = quaternion(qmul(qinverse(rest), qb))
             av = np.array([a[3], np.dot(a[:3], axis)])
             bv = np.array([b[3], np.dot(b[:3], axis)])
-            require(np.linalg.norm(av) > 1e-9 and np.linalg.norm(bv) > 1e-9,
+            # Identical endpoints stay stationary, even close to the projection
+            # singularity, provided the native decomposition defines the twist.
+            cutoff = 1e-10 if np.array_equal(qa, qb) else 1e-9
+            require(np.linalg.norm(av) > cutoff and np.linalg.norm(bv) > cutoff,
                     'RIG_BAKE_TWIST', 'Cannot safely bake an ambiguous twist interpolation.')
             start = signed_twist(a, axis)
             delta = 2 * math.atan2(av[0]*bv[1]-av[1]*bv[0], float(np.dot(av, bv)))

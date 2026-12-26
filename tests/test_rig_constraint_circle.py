@@ -116,6 +116,71 @@ class CircularJointLimitsTests(unittest.TestCase):
                 middle = evaluate_animation(self.rig, baked, .5, constraints=False)['pose']
                 self.assert_rotation(middle, 0)
 
+    def test_export_checks_serialized_rotation_path(self):
+        import numpy as np
+        from pathlib import Path
+        from rig_animation import bake_clip
+        from rig_gltf import export_gltf, read_gltf
+        from rig_math import signed_twist, slerp
+
+        self.rest = [0, 0, 0, 1]
+        self.bone['rest']['rotation'] = self.rest
+        self.axis = [1, 1, 0]
+        self.rig.manifest['controllers']['constraints'] = [self.constraint('hinge', -100, 100)]
+        clip = clip_from_poses(self.rig, 'edge', [0., 1.],
+                               [self.pose(-89.9999999), self.pose(89.9999999)], fps=1)
+        self.rig.clips = {'edge': clip}
+        bake_clip(self.rig, clip)  # Native double-precision path is safe.
+        for ext in ('glb', 'gltf'):
+            with self.subTest(format=ext):
+                path = Path(self.temp.name) / ('edge.' + ext)
+                # Unbaked export exposes the serialized path for this regression.
+                export_gltf(self.rig, path, bake=False)
+                doc = read_gltf(path)
+                animation = doc.json['animations'][0]
+                channel = next(c for c in animation['channels'] if c['target']['path'] == 'rotation'
+                               and doc.json['nodes'][c['target']['node']]['name'] == 'b1')
+                keys = doc.accessor(animation['samplers'][channel['sampler']]['output']).astype(float)
+                self.assertLess(np.dot(keys[0], keys[1]), 0)
+                midpoint = slerp(keys[0], keys[1], .5)
+                self.assertGreater(abs(signed_twist(midpoint, self.axis)), math.radians(100))
+                path.unlink()
+                with self.assertRaises(RigError) as error:
+                    export_gltf(self.rig, path)
+                self.assertEqual(error.exception.report['code'], 'RIG_BAKE_TWIST')
+                self.assertFalse(path.exists())
+
+    def test_stationary_near_half_turn_bakes_and_exports(self):
+        from pathlib import Path
+        from rig_animation import bake_clip
+        from rig_gltf import export_gltf, read_gltf
+        from rig_math import signed_twist, slerp
+
+        self.rest = [0, 0, 0, 1]
+        self.bone['rest']['rotation'] = self.rest
+        self.rig.manifest['controllers']['constraints'] = [self.constraint('swing-twist', -30, 30)]
+        pose = neutral_pose(self.rig.skeleton)
+        pose['bones']['b1'] = {'rotation': axis_angle([0, 1, 0], math.radians(179.99999995)).tolist()}
+        clip = clip_from_poses(self.rig, 'held', [0., 1.], [pose, pose], fps=1)
+        self.rig.clips = {'held': clip}
+        for fps in (1, 24):
+            baked = bake_clip(self.rig, clip, fps=fps)
+            middle = evaluate_animation(self.rig, baked, .5, constraints=False)['pose']
+            self.assertAlmostEqual(signed_twist(middle['bones']['b1']['rotation'], self.axis), 0.)
+        for ext in ('glb', 'gltf'):
+            path = Path(self.temp.name) / ('held.' + ext)
+            export_gltf(self.rig, path)
+            doc = read_gltf(path)
+            anim = doc.json['animations'][0]
+            channel = next(c for c in anim['channels'] if c['target']['path'] == 'rotation'
+                           and doc.json['nodes'][c['target']['node']]['name'] == 'b1')
+            keys = doc.accessor(anim['samplers'][channel['sampler']]['output']).astype(float)
+            self.assertAlmostEqual(signed_twist(slerp(keys[0], keys[-1], .5), self.axis), 0.)
+
+    def test_circle_suite_is_in_animation_gate(self):
+        from test_rig_gate import GROUPS
+        self.assertIn('test_rig_constraint_circle.py', GROUPS['animation-ik'])
+
     def test_browser_hinge_matches_native_circular_limits(self):
         import json
         import shutil
