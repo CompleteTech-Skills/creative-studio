@@ -389,6 +389,7 @@ flowchart LR
 | `scripts/render_animation_previews.py` | Renders one GIF per row so motion can be judged |
 | `scripts/export_assets.py` | Frames, atlas, stills, GIF/WebP and bounded browser state-machine playback |
 | `scripts/asset_exporters.py` | Printable cards, flipbooks, boards, stimuli, Xcursor and craft grids |
+| `scripts/vfx2d_particles.py` | Draws seeded dust, spark, sparkle, smoke and speed-line [effect strips](references/vfx2d-particles.md) |
 | `scripts/demonstrate.py` | Original capability demonstrations plus selected character-state fixture workflows |
 | `scripts/demonstrate_states.py` | Five catalog-to-profile import, extraction, review and export demonstrations |
 | `scripts/production.py` | Project/cast validation, coverage, generation bindings, versioned imports, scoped reviews, impact, rendering and archive CLI |
