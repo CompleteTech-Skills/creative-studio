@@ -442,8 +442,10 @@ class HostileSourceTests(ExportCase):
         def test_looping_paths_are_refused(self):
             loop = self.home / 'loop'
             loop.symlink_to(loop.name)
-            self.rejects(('GAME2D_PATH', 'GAME2D_SOURCE'), source=loop)
-            self.rejects(('GAME2D_PATH', 'GAME2D_OUTPUT'), destination=loop / 'out')
+            with self.subTest(option='--run-dir'):
+                self.rejects(('GAME2D_PATH', 'GAME2D_SOURCE'), source=loop)
+            with self.subTest(option='--destination'):
+                self.rejects(('GAME2D_PATH', 'GAME2D_OUTPUT'), destination=loop / 'out')
 
         def test_looping_source_members_are_refused(self):
             for name in ('spritesheet.png', 'profile.json', 'export-receipt.json'):
@@ -458,9 +460,9 @@ class HostileSourceTests(ExportCase):
         def test_looping_run_artifact_is_refused(self):
             run = self.home / 'run'
             build_run(run)
-            settings = run / 'extraction-settings.json'
-            settings.unlink()
-            settings.symlink_to(settings.name)
+            decoded = run / 'decoded/base.png'
+            decoded.unlink()
+            decoded.symlink_to(decoded.name)
             self.rejects('GAME2D_RUN', source=run)
 
 
