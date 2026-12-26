@@ -125,10 +125,8 @@ def scan_bytes(data, depth=0):
                     raise ValueError("archive limit")
                 if member.isfile() and scan_bytes(archive.extractfile(member).read(), depth + 1):
                     return True
-            # A zero-filled prefix also looks like an empty TAR.
-            if archive.members:
-                return False
 
+    # A separate ZIP can follow the TAR end marker.
     stream.seek(0)
     is_zip = zipfile.is_zipfile(stream)
     stream.seek(0)

@@ -151,6 +151,19 @@ class EvidencePathGuard(unittest.TestCase):
         self.assertEqual(status, 1, errors)
         self.assertNotIn(name.decode(), errors)
 
+    def test_tracked_scan_checks_zip_after_nonempty_tar(self):
+        name = SYNTHETIC_NAMES[0]
+        path = self.repo / "evidence.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(tarfile.TarInfo("metadata.txt"))
+        with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("receipt.txt", b"path/" + name)
+        self.git("add", path.name)
+        self.assertNotIn(name, path.read_bytes())
+        status, errors = self.scan_tracked()
+        self.assertEqual(status, 1, errors)
+        self.assertNotIn(name.decode(), errors)
+
     def test_tracked_scan_checks_all_zips_in_tar(self):
         name = SYNTHETIC_NAMES[0]
         path = self.repo / "evidence.tar"
