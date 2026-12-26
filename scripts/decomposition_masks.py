@@ -50,7 +50,10 @@ def point(value, size, label='point'):
 
 def mask_to_runs(mask, max_runs=MAX_TOTAL_RUNS):
     """Return sorted horizontal [y, x0, x1) runs; no pixel-sized JSON arrays."""
-    data = mask.tobytes()
+    if mask.mode not in ('1', 'L'):
+        raise ValueError('mask must be single-channel 1/L, not ' + mask.mode)
+    # Mode 1 packs eight pixels per byte; the scan below needs one byte per pixel.
+    data = (mask.convert('L') if mask.mode == '1' else mask).tobytes()
     width, height = mask.size
     runs = []
     for y in range(height):
@@ -210,6 +213,10 @@ def identify_foreground(image, mode='auto', supplied=None, base=None, key=None, 
             method, confidence, needs_review = 'edge-connected-solid', fraction, True
             warnings.extend(detail['warnings'])
             warnings.append('Background membership is inferred; source RGB is never decontaminated or repainted.')
+            if mode == 'auto' and not count(mask):
+                mask = support
+                method, confidence, needs_review = 'unresolved-complex-background', 0.0, True
+                warnings.append('Automatic background removal found no foreground; source retained for manual review and selection.')
         else:
             mask = support
             method, confidence, needs_review = 'unresolved-complex-background', 0.0, True
