@@ -96,6 +96,8 @@ The 3D contracts are additive. Existing Codex atlas geometry/timing, 2D profiles
 
 The additive [Scene3D contract foundation](references/scene3d-contracts.md) defines strict project, scene, shot, asset and prefab documents, verifies actual dependency bytes, and evaluates static hierarchical transforms with explicit Blender/glTF conversions. It preserves production v1. The [Scene3D service](references/scene3d-service.md) adds transactional hierarchy editing, real GLB/glTF import, immutable nested prefabs and complete dependency snapshots through CLI/API. Interactive editing, scene geometry construction and scene rendering remain separate work; included geometry is an engineering fixture.
 
+The [crowd navigation planner](references/scene3d-crowd-navigation.md) walks several characters around static Scene3D obstacles and each other on one flat floor. It returns per-frame root paths, Animation3D node tracks and rig root clips.
+
 The [physics integration audit](references/physics-3d-audit.md) records current subsystem ownership, coordinate and timing decisions, and the executed compatibility baseline for future simulation work. No physics solver is implemented by that audit.
 
 <div align="center">
