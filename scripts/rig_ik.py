@@ -317,7 +317,7 @@ def _scale_diagnostics(asset: str | None):
     except RigError as exc:
         if exc.report['code'] != 'RIG_SHEAR' or asset is None:
             raise
-        raise RigError('RIG_IK_SCALE', 'Non-uniform bone scale shears a frame that this IK solve must orient.',
+        raise RigError('RIG_IK_SCALE', 'Non-uniform bone scale shears a frame that this IK solve needs to read.',
                        asset=asset, correction='Use uniform scale on this bone and its ancestors, or choose a pose their scale permits.') from exc
 
 
@@ -466,7 +466,29 @@ def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str)
 
 
 def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
-             constraints=(), orientation=None, _prefer_world=False) -> IKResult:
+             constraints=(), orientation=None) -> IKResult:
+    constraints = tuple(constraints)
+    try:
+        return _solve_ik(skeleton, pose, chain, target, pole=pole,
+                         constraints=constraints, orientation=orientation)
+    except RigError as exc:
+        if exc.report['code'] != 'RIG_IK_SCALE':
+            raise
+        # World swings can place the endpoint even when individual segments
+        # miss, and can keep frames readable by constraints and orientation.
+        try:
+            alternate = _solve_ik(skeleton, pose, chain, target, pole=pole,
+                                  constraints=constraints, orientation=orientation, prefer_world=True)
+        except RigError:
+            pass
+        else:
+            if alternate.converged:
+                return alternate
+        raise
+
+
+def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
+              constraints, orientation, prefer_world=False) -> IKResult:
     validate_chain(skeleton, chain)
     target = vector(target);pole = vector(pole if pole is not None else chain['pole'])
     result = deepcopy(pose)
@@ -581,7 +603,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
         bend = pole_delta if pole_length > 1e-9 else points[1]-origin
         points[1] = origin + unit(bend)*lengths[0]
         points[2] = target
-        result, scale_error = _orient_chain(skeleton, result, names, points, tolerance, _prefer_world)
+        result, scale_error = _orient_chain(skeleton, result, names, points, tolerance, prefer_world)
         result, changes = apply_pass(result)
         iterations = 1
     elif chain['solver'] == 'two-bone':
@@ -591,7 +613,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
         y = math.sqrt(max(0., a*a-x*x))
         points[1] = origin + direction*x + _pole_perpendicular(direction, origin, pole)*y
         points[2] = origin + direction*d
-        result, scale_error = _orient_chain(skeleton, result, names, points, tolerance, _prefer_world)
+        result, scale_error = _orient_chain(skeleton, result, names, points, tolerance, prefer_world)
         result, changes = apply_pass(result)
         iterations = 1
     else:
@@ -617,7 +639,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
                     points[i] = points[i-1]+projection+_pole_perpendicular(axis, points[i-1], pole)*radius
             # An unfinished pass can aim a segment where the scale does not fit
             # and still be corrected by a later one. Only the last error counts.
-            result, scale_error = _orient_chain(skeleton, result, names, points, tolerance, _prefer_world)
+            result, scale_error = _orient_chain(skeleton, result, names, points, tolerance, prefer_world)
             result, current = apply_pass(result)
             changes.extend(current)
             world = evaluate_fk(skeleton, result)
@@ -626,17 +648,6 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
     final = evaluate_fk(skeleton, result)[names[-1]]
     error = _ik_distance(final[:3, 3], target)
     if scale_error and error > tolerance:
-        if constrained and not _prefer_world:
-            # Constraints can turn the original world swing into a valid pose,
-            # even when its unconstrained segment placement was inaccurate.
-            try:
-                alternate = solve_ik(skeleton, pose, chain, target, pole=pole,
-                                     constraints=constrained, orientation=orientation,
-                                     _prefer_world=True)
-                if alternate.converged:
-                    return alternate
-            except RigError:
-                pass
         raise scale_error
     with _scale_diagnostics(names[-1]):
         orientation_error = (qangle(decompose(final)['rotation'], orientation)

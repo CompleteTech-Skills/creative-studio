@@ -27,6 +27,45 @@ def scaled_pose(skeleton, scales, bends=()):
 
 
 class RigIkScaleTests(unittest.TestCase):
+    def test_world_swing_segment_misses_can_cancel(self):
+        skeleton = chain_skeleton(4)
+        pose = scaled_pose(skeleton, dict(b0=[2, 1, 1]))
+        pose['bones'].update(b1=dict(translation=[0, 0, 0]), b2=dict(translation=[0, -.6, 0]))
+        chain = dict(ik_chain(), bones=['b1', 'b2', 'b3'])
+        target = [0, -.8, 0]
+        result = solve_ik(skeleton, pose, chain, target, pole=[1, 0, 0])
+        self.assertTrue(result.converged, result.report())
+        endpoint = evaluate_fk(skeleton, result.pose)['b3'][:3, 3]
+        self.assertLessEqual(math.dist(endpoint, target), chain['tolerance'])
+
+    def test_world_swing_avoids_shear_for_endpoint_copy_position_and_orientation(self):
+        specs = [dict(id=f'b{i}', parent=f'b{i-1}' if i else None,
+                      head=[0, i, 0], tail=[0, i+1, 0]) for i in range(3)]
+        specs.append(dict(id='marker', parent='b0', head=[-.5, 3, 0], tail=[-.5, 4, 0]))
+        skeleton = skeleton_from_heads([dict(spec, role=spec['id']) for spec in specs])
+        pose = scaled_pose(skeleton, dict(b0=[2, 1, 1]))
+        pose['bones']['b2'] = dict(translation=[1, 1, 0])
+        copy = dict(schema_version=1, id='copy', bone='b2', type='copy-position', target='marker')
+        chain = ik_chain()
+        target = [-1, 3, 0]
+        for orientation in (None, [0, 0, 0, 1]):
+            with self.subTest(orientation=orientation):
+                result = solve_ik(skeleton, pose, chain, target, pole=[0, 1, 0],
+                                  constraints=iter([copy]), orientation=orientation)
+                self.assertTrue(result.converged, result.report())
+                endpoint = evaluate_fk(skeleton, result.pose)['b2']
+                self.assertLessEqual(math.dist(endpoint[:3, 3], target), chain['tolerance'])
+                self.assertTrue(result.constraints_applied)
+                if orientation is not None:
+                    np.testing.assert_allclose(decompose(endpoint)['rotation'], orientation, atol=1e-7)
+
+        # The tilted goal also shears the endpoint on retry. Keep the first
+        # diagnosis, which identifies the parent read to set orientation.
+        tilted = axis_angle([0, 0, 1], math.pi / 4).tolist()
+        error = self.assert_scale_error(skeleton, pose, chain, target, pole=[0, 1, 0],
+                                        constraints=[copy], orientation=tilted)
+        self.assertEqual(error.report['asset'], 'b1')
+
     def test_constraints_can_correct_original_world_swing(self):
         skeleton = chain_skeleton()
         pose = scaled_pose(skeleton, dict(b0=[.25, 1, 1]))
