@@ -167,6 +167,10 @@ That check does not recreate generation provenance or prove current app integrat
 
 [Resumable decomposition analysis](references/decomposition-analysis.md) can run a local OpenCV human face/eye detector or validate externally supplied proposals. It preserves original pixels and pending review. The local detector produces coarse photographic regions, not complete semantic character segmentation; the existing offline manual route remains available.
 
+## Optics contracts
+
+The [optics contracts](references/optics-contracts.md) define records for optical glass and for lenses, stops and prisms. `python scripts/optics.py validate --file FILE` checks one, and eight glasses and plastics with published data are built in. No ray is traced and no lens is built yet.
+
 ## Character state library
 
 Build custom character profiles from **416 canonical states across 16 categories**, with 408 aliases, sixteen composable packs, fifteen archetype presets, nine animation recipes and nine event/transition recipes. Discover states by action, emotion, family or tags, inspect their key poses and generation requirements, then compile only the states you need. The fixed Codex atlas above remains byte-for-byte unchanged; additional states are for custom profiles and exported consumers.
