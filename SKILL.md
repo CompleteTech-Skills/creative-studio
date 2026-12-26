@@ -61,6 +61,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
 - [Character decomposition](references/character-decomposition.md): image-to-layers workflow, masks, correction, reconstruction and reuse.
 - [Portability and operations](references/portability-and-operations.md): limits, stale work, schema migration, archives and restore.
+- See the [local artifact cache](references/studio-artifact-cache.md) for storing and restoring finished build outputs from Python.
 - [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
 - [Character states](references/character-states.md): catalog, packs, anatomy rules, compilation and migration.
 - [Character state validation](references/character-state-validation.md): acceptance mapping, tested workflows and capability boundaries.
