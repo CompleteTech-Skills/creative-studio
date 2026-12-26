@@ -17,9 +17,9 @@ exist there. Only the rig's kind and IDs are read, so the result reports
 
 `capabilities` needs only the Python standard library. `validate` also needs `jsonschema`,
 from `requirements-delivery.txt` or `requirements-rig.txt`. No numeric, image or 3D package is
-used. Failures print a JSON error to stderr and exit with status 2. An error points at the
-problem with a JSON pointer and does not repeat unknown field names, repeated keys, rejected
-values or the local path.
+used. Failures print a JSON error to stderr and exit with status 2. When an error identifies a location,
+its `asset` is a JSON Pointer. The empty string identifies the document root. Errors omit
+unknown field names, repeated keys, rejected values and the local path.
 
 Definitions live in `scripts/vector_clip2d_contracts.py`. `python scripts/generate_schemas.py`
 writes `profiles/vector-puppet-clip.schema.json`, and CI runs it with `--check`. A clip may
@@ -34,9 +34,10 @@ field is required.
 | `fps` | A rational rate from 0.001 to 1000, such as 30000/1001, with both terms written as integers. |
 | `duration_frames` | A whole number of frames. The clip shows frames 0 to `duration_frames - 1`. |
 
-A key's `frame` may be fractional. Readers round it to the nearest tick, 1/1,000,000 frame,
-as the Animation3D clock does. After rounding, the keys of a track must be in increasing
-order.
+A key's `frame` may be fractional. To get Animation3D ticks, read the frame as an IEEE 754
+binary64 number and multiply by 1,000,000 in binary64. Round the product to the nearest
+integer with ties to even. For example, frames 0.0000005, 0.000001 and 0.0000015 map to
+ticks 0, 1 and 2. Each track's ticks must be strictly increasing.
 
 The end is exclusive, but a key may sit exactly on it. That key is never shown. It shapes the
 last segment, so a loop can end on the value it starts from.

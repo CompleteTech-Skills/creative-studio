@@ -106,6 +106,11 @@ class ShapeTests(ClipCase):
         self.assertEqual({item['easing'] for track in value['tracks'] for item in track['keyframes']},
                          {*EASING_MODES, None})
 
+    def test_skill_links_to_clip_validation(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        link = '](references/vector-clip2d-contracts.md)'
+        self.assertTrue(any(link in line and 'scripts/vector_clip2d.py' in line for line in skill.splitlines()))
+
     def test_generated_schema_matches_the_contract(self):
         path = ROOT / 'profiles' / SCHEMA
         self.assertEqual(list(schemas()), [SCHEMA])
@@ -115,9 +120,11 @@ class ShapeTests(ClipCase):
         self.assertTrue(schemas()[SCHEMA]['properties'])
 
     def test_every_field_is_required_and_unknown_fields_are_rejected(self):
+        self.rejects(edit(clip(), 'id', KeyError), 'SCHEMA', '')
+        self.rejects(clip(), 'RIG', '', edit(rig(), 'id', KeyError))
         for path, item in objects(clip()):
             prefix = path + '/' if path else ''
-            report = self.rejects(edit(clip(), prefix + HOME.replace('/', '\\'), 1), 'SCHEMA', '/' + path)
+            report = self.rejects(edit(clip(), prefix + HOME.replace('/', '\\'), 1), 'SCHEMA', '/' + path if path else '')
             self.assertNotIn('alice', json.dumps(report))
             for name in item:
                 with self.subTest(missing=prefix + name):
@@ -193,6 +200,17 @@ class KeyTests(ClipCase):
                               (10, 10 - TICK)):
             with self.subTest(first=first, second=second):
                 self.rejects(pair(first, second), 'KEY_ORDER', '/tracks/0/keyframes/1/frame')
+
+    def test_half_ticks_round_to_even_before_ordering(self):
+        guide = (ROOT / 'references/vector-clip2d-contracts.md').read_text(encoding='utf-8')
+        self.assertIn('binary64', guide)
+        self.assertIn('ties to even', guide)
+        self.assertEqual(frame_ticks(0.0000005), 0)
+        self.assertEqual(frame_ticks(0.0000015), 2)
+        validate_contract(single(key(0.0000005, 0, 'linear'), key(TICK, 1, 'linear'), key(0.0000015, 2)))
+        for first, second in ((0, 0.0000005), (0.0000015, 2 * TICK)):
+            self.rejects(single(key(first, 0, 'linear'), key(second, 1)),
+                         'KEY_ORDER', '/tracks/0/keyframes/1/frame')
 
     def test_keys_end_with_the_clip(self):
         # The end frame is never shown, but a key on it shapes the last segment.

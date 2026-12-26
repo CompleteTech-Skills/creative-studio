@@ -118,11 +118,11 @@ def _structure(value, schema, code):
     elif error.validator == 'additionalProperties':
         message, expected = 'This object has an unknown field.', list(error.schema['properties'])
     raise RigError(code, message, stage='vector-clip2d', expected=expected,
-                   asset='/' + '/'.join(map(str, error.absolute_path)))
+                   asset=''.join(f'/{part}' for part in error.absolute_path))
 
 
 def frame_ticks(frame):
-    """Return a key's frame on the animation clock, to the nearest of its 1,000,000 ticks per frame."""
+    """Return a key's frame on the animation clock, rounded to the nearest tick with ties to even."""
     return round(frame * TICKS_PER_FRAME)
 
 
