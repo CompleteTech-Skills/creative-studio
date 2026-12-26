@@ -277,7 +277,7 @@ def _played_feet(clip, placement):
     return _feet(item for item in clip['contacts'] if item['start_frame'] < played)
 
 
-def shot_events(bundle, shot_id):
+def shot_events(bundle, shot_id, *, remaining=None):
     """List the visible footfalls and prop handoffs of one shot, in frame order.
 
     A footfall starts with a visible contact during clip playback. At a clip
@@ -287,6 +287,14 @@ def shot_events(bundle, shot_id):
     """
     _, performance, render = _production()
     shot, result = bundle['shots'][shot_id], []
+
+    if remaining is None:
+        remaining = MAX_CUES
+
+    def add(event):
+        _fail_unless(len(result) < remaining, 'FOLEY_LIMIT', 'There are too many events for one cue sheet.',
+                     expected=MAX_CUES, observed=MAX_CUES + 1, correction='Choose one shot at a time.')
+        result.append(event)
 
     predecessors = _previous_actors(bundle, shot_id)
 
@@ -338,15 +346,15 @@ def shot_events(bundle, shot_id):
                         before = previous['components'][component]['anchors'][anchor]
                         if part['anchors'][anchor][1] - before[1] <= STILL_PIXELS:
                             continue
-                    result.append({'frame': frame, 'event': 'foot_contact', 'instance': instance['id'],
-                                   'component': component, 'anchor': anchor})
+                    add({'frame': frame, 'event': 'foot_contact', 'instance': instance['id'],
+                         'component': component, 'anchor': anchor})
             previous_end, outgoing = end, marked
     for prop in shot['props']:
         visibility = prop.get('tracks', {}).get('visible')
         for change in prop['ownership']:
             frame = change['frame']
             if performance.evaluate_track(visibility, frame, True):
-                result.append({'frame': frame, 'event': 'handoff', 'prop': prop['id'], 'interaction': change['event']})
+                add({'frame': frame, 'event': 'handoff', 'prop': prop['id'], 'interaction': change['event']})
     return sorted(result, key=lambda item: item['frame'])  # Stable: ties keep instance and prop order.
 
 
@@ -415,6 +423,35 @@ def _track(bundle, shot, events, footstep, seed, rate, *, scene_start):
     return {'audio': [record], 'cues': cues}, payload
 
 
+def _check_inventory(bundle, scene, result, files):
+    contracts, _, _ = _production()
+    inventory = bundle['inventory']
+    new_paths = files.keys() - inventory.keys()
+    required = len(inventory) + len(new_paths)
+    max_assets = bundle['project']['limits']['max_assets']
+    _fail_unless(required <= max_assets, 'FOLEY_LIMIT', 'The foley tracks would exceed the project asset limit.',
+                 expected=max_assets, observed=required,
+                 correction=f'Reduce the number of assets or raise max_assets to at least {required}.')
+
+    # Project the documented scene rewrite without editing the loaded shots.
+    shots = []
+    for shot in scene['shots']:
+        if shot['id'] in result:
+            shot = {**shot, 'audio': shot['audio'] + result[shot['id']]['audio']}
+        shots.append(shot)
+    scene_bytes = len(json.dumps({**scene, 'shots': shots}, indent=2).encode('utf-8')) + 1
+    _fail_unless(scene_bytes <= contracts.MAX_MANIFEST_BYTES, 'FOLEY_LIMIT',
+                 'The scene with foley would exceed the manifest size limit.',
+                 expected=contracts.MAX_MANIFEST_BYTES, observed=scene_bytes, correction='Split the scene.')
+    scene_path = bundle['paths']['scenes'][scene['id']]
+    projected = sum(item['bytes'] for item in inventory.values()) - inventory[scene_path]['bytes']
+    projected += scene_bytes + sum(len(files[path]) for path in new_paths)
+    _fail_unless(projected <= contracts.MAX_PROJECT_BYTES, 'FOLEY_LIMIT',
+                 'The foley tracks would exceed the project source size limit.',
+                 expected=contracts.MAX_PROJECT_BYTES, observed=projected,
+                 correction='Reduce the size of the project sources.')
+
+
 def cue_sheet(bundle, *, scene_id=None, shot_id=None, seed=0, footstep='footstep_soft', sample_rate=None):
     """Return the cue sheet and WAV payloads for one scene or shot of a loaded project.
 
@@ -436,13 +473,13 @@ def cue_sheet(bundle, *, scene_id=None, shot_id=None, seed=0, footstep='footstep
     rate = sample_rate or existing or 48000
     _fail_unless(existing in (None, rate), 'FOLEY_RATE', 'The sample rate differs from the audio already in the scene.',
                  expected=existing, observed=rate, correction='Leave the sample rate out to match that audio.')
-    events = {shot['id']: shot_events(bundle, shot['id']) for shot in shots}
-    total = sum(map(len, events.values()))
+    events, remaining = {}, MAX_CUES
+    for shot in shots:
+        events[shot['id']] = shot_events(bundle, shot['id'], remaining=remaining)
+        remaining -= len(events[shot['id']])
     # An empty cue sheet would look like finished foley.
-    _fail_unless(total > 0, 'FOLEY_EMPTY', 'There is no visible footfall or prop handoff to place a sound on.',
+    _fail_unless(remaining < MAX_CUES, 'FOLEY_EMPTY', 'There is no visible footfall or prop handoff to place a sound on.',
                  correction='Author foot contacts in the clips or ownership changes in the shot.')
-    _fail_unless(total <= MAX_CUES, 'FOLEY_LIMIT', 'There are too many events for one cue sheet.',
-                 expected=MAX_CUES, observed=total, correction='Choose one shot at a time.')
     tracks = sum(len(shot['audio']) for shot in scene['shots']) + sum(map(bool, events.values()))
     _fail_unless(tracks <= MAX_SCENE_TRACKS, 'FOLEY_LIMIT', 'The scene would have more audio tracks than a render mixes.',
                  expected=MAX_SCENE_TRACKS, observed=tracks, correction='Combine or remove tracks in the scene.')
@@ -454,11 +491,7 @@ def cue_sheet(bundle, *, scene_id=None, shot_id=None, seed=0, footstep='footstep
                                                  scene_start=scene_start)
             files[result[shot['id']]['audio'][0]['file']['path']] = payload
         scene_start += shot['duration_frames']
-    required = len(bundle['inventory'].keys() | files.keys())
-    max_assets = bundle['project']['limits']['max_assets']
-    _fail_unless(required <= max_assets, 'FOLEY_LIMIT', 'The foley tracks would exceed the project asset limit.',
-                 expected=max_assets, observed=required,
-                 correction=f'Reduce the number of assets or raise max_assets to at least {required}.')
+    _check_inventory(bundle, scene, result, files)
     return {'schema_version': 1, 'kind': 'foley-cue-sheet', 'version': VERSION, 'origin': ORIGIN,
             'project_id': bundle['project']['id'], 'scene_id': scene['id'], 'fixture': bundle['project']['fixture'],
             'fps': bundle['project']['render']['fps'], 'seed': seed, 'footstep': footstep, 'sample_rate': rate,

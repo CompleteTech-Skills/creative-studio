@@ -206,7 +206,7 @@ The sounds are `footstep_soft`, `footstep_stone`, `prop_handoff_tap`, `servo_whi
 To use the sheet, work on a copy of the project:
 
 1. Copy the sheet's `audio` folder into the project.
-2. Append `shots.<shot-id>.audio` from the sheet to the `audio` list of that shot in its scene file.
+2. Append `shots.<shot-id>.audio` from the sheet to the `audio` list of that shot in its scene file. To match the exporter's checks for the 16 MiB scene and 1 GiB project source limits, save the updated scene with `scene_path.write_bytes((json.dumps(scene, indent=2) + "\n").encode("utf-8"))`.
 3. Put the scene file's new SHA-256 in `project.json`, then run `production.py validate`.
 
 This changes the shot, so its reviews need renewal. Lower `gain` in a record to make its track quieter; run `cues` again with another seed for different steps. Nobody has listened to the result, so listen before approving it.

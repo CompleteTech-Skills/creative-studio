@@ -17,7 +17,9 @@ import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
+import production_contracts as contracts
 import production_foley as foley
+import production_performance as performance
 from production_contracts import load_project, validate_structure
 from production_fixture import build_fixture_project, refresh_project_hashes
 from production_render import audio_fixture, render_scene, sample_at_frame, validate_render
@@ -556,6 +558,57 @@ class CueTests(unittest.TestCase):
         self.second_shot()
         error = self.rejects('FOLEY_LIMIT', foley.cue_sheet, load_project(self.root), scene_id='first-scene')
         self.assertEqual(used + 2, error['observed'])
+
+    def test_source_budget_includes_rewritten_scene_and_only_new_wavs(self):
+        self.second_shot()
+        _, sheet, folder = self.export()
+        first = sheet['shots']['exchange']['audio'][0]
+        path = first['file']['path']
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).write_bytes((folder / path).read_bytes())
+        with self.edit('first-scene.json') as scene:
+            scene['shots'][0]['audio'].append({**first, 'id': 'tap'})
+
+        bundle = load_project(self.root)
+        used = bundle['resources']['source_bytes']
+        self.assertLess(len(bundle['inventory']), bundle['project']['limits']['max_assets'])
+        for shot in scene['shots']:
+            shot['audio'].extend(sheet['shots'][shot['id']]['audio'])
+        scene_bytes = len((json.dumps(scene, indent=2) + '\n').encode())
+        growth = scene_bytes - (self.root / 'first-scene.json').stat().st_size
+        new_path = sheet['shots']['answer']['audio'][0]['file']['path']
+        wav_bytes = (folder / new_path).stat().st_size
+        projected = used + growth + wav_bytes
+        for limit in (used + wav_bytes - 1, projected - 1):
+            target = self.home / f'cues-{limit}'
+            with self.subTest(limit=limit), mock.patch.object(contracts, 'MAX_PROJECT_BYTES', limit):
+                error = self.rejects('FOLEY_LIMIT', foley.export_cues, self.root, target, scene_id='first-scene')
+                self.assertEqual((limit, projected), (error['expected'], error['observed']))
+                self.assertFalse(target.exists())
+        with mock.patch.object(contracts, 'MAX_PROJECT_BYTES', projected):
+            self.export()
+        with mock.patch.object(contracts, 'MAX_MANIFEST_BYTES', scene_bytes - 1):
+            self.rejects('FOLEY_LIMIT', foley.cue_sheet, bundle, scene_id='first-scene')
+
+    def test_loop_stops_on_first_excess_footfall_across_shots(self):
+        self.feet((0, 1), mode='loop', duration=7)
+        self.second_shot()
+        bundle = load_project(self.root)
+        # Two steps and one handoff in exchange, then steps at 0 and 7 in answer.
+        with mock.patch.object(foley, 'MAX_CUES', 4), mock.patch.object(
+                performance, 'evaluate_instance_performance', wraps=performance.evaluate_instance_performance) as evaluate:
+            error = self.rejects('FOLEY_LIMIT', foley.cue_sheet, bundle, scene_id='first-scene')
+        self.assertEqual((4, 5), (error['expected'], error['observed']))
+        frames = [call.args[3] for call in evaluate.call_args_list if call.args[1]['id'] == 'answer']
+        self.assertEqual(7, max(frames))
+
+    def test_excess_handoff_stops_before_next_shot(self):
+        self.second_shot()
+        bundle = load_project(self.root)
+        with mock.patch.object(foley, 'MAX_CUES', 0), mock.patch.object(
+                foley, 'shot_events', wraps=foley.shot_events) as collect:
+            self.rejects('FOLEY_LIMIT', foley.cue_sheet, bundle, scene_id='first-scene')
+        self.assertEqual(1, collect.call_count)
 
     def test_limits_on_events_and_track_length(self):
         bundle = load_project(self.root)
