@@ -182,3 +182,8 @@ The earlier camera integration used verified main `b16a2268e8cb5a3a29042058a95a7
 ## Current Model3D main integration
 
 Verified main `dcba9123c4b70fc2caa7b56267920f239fb35c12` was merged normally, retaining its Model3D schema generator entry, optional-dependency gate exclusions and operations tests alongside the camera gate. Camera runtime, generated-schema, test and example bytes remain identical to the independently passed `5d8bc535` candidate. Fresh frozen validation passed 53 schema/math tests and 54 Model3D integration tests, both generators, exact camera registry closure, actual robotic geometry inspection, source-delivery verification and two actual camera CLI rejection probes. All 115 recorded source entries remained unchanged; all 14 protected inputs match current main. Thirteen also match the original a08569c baseline; the shared generator alone carries the explicitly inherited Model3D hook from PR #202. The earlier 51 renderer/contract and 4 actual Chromium results remain historical, not claimed as freshly rerun. Scratch files used the home cache via TMPDIR. No texture dependency is introduced.
+
+## Staging checks
+
+[Staging checks](camera3d-staging-qa.md) test evaluated cameras for blocked sight lines
+and crossed dialogue axes.
