@@ -18,6 +18,37 @@ def png(array):
 
 
 class TextureTests(unittest.TestCase):
+    def test_encode_png_binary_pixels_for_all_supported_dtypes(self):
+        for dtype in (np.float16, np.float32, np.float64, np.bool_,
+                      np.uint8, np.uint16, np.int64, np.int8):
+            for encoding in ('data', 'linear-srgb', 'srgb'):
+                for channels in (3, 4):
+                    for value in (0, 1):
+                        with self.subTest(dtype=dtype, encoding=encoding, channels=channels, value=value):
+                            pixels = np.full((2, 2, channels), value, dtype=dtype)
+                            original = pixels.copy()
+                            encoded = t.encode_png(pixels, encoding=encoding)
+                            with Image.open(io.BytesIO(encoded)) as image:
+                                np.testing.assert_array_equal(np.asarray(image), np.full(pixels.shape, value * 255, np.uint8))
+                            np.testing.assert_array_equal(pixels, original)
+
+    def test_encode_png_float_and_bool_bytes_remain_unchanged(self):
+        # Compare to the previous encoder's arithmetic, including float16 rounding.
+        for dtype in (np.float16, np.float32, np.float64, np.bool_):
+            for encoding in ('data', 'linear-srgb', 'srgb'):
+                for channels in (3, 4):
+                    with self.subTest(dtype=dtype, encoding=encoding, channels=channels):
+                        values = np.linspace(0, 1, 2 * 3 * channels).reshape(2, 3, channels)
+                        pixels = (values > .5 if dtype is np.bool_ else values).astype(dtype)
+                        original = pixels.copy()
+                        converted = pixels.copy()
+                        if encoding == 'srgb':
+                            converted[:, :, :3] = t.linear_to_srgb(converted[:, :, :3])
+                        output = io.BytesIO()
+                        Image.fromarray(np.rint(converted * 255).astype(np.uint8)).save(output, format='PNG', compress_level=9)
+                        self.assertEqual(t.encode_png(pixels, encoding=encoding), output.getvalue())
+                        np.testing.assert_array_equal(pixels, original)
+
     def test_srgb_is_decoded_once_and_alpha_is_linear(self):
         data=png(np.array([[[128,128,128,64]]],dtype=np.uint8))
         image=t.decode_texture(data,role='base-color',encoding='srgb')
