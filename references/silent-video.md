@@ -143,6 +143,20 @@ A failed CLI report has `verified:false`; when stream inspection succeeded it
 also includes the observed stream counts and raw proof. No failure is a valid
 success receipt.
 
+### Finished movie publication gap
+
+There is currently no final movie comparison after the input-frame recheck.
+A caller's leftover thread can replace or modify the staged movie after
+verification, so the published movie may differ from the verified receipt.
+Compare the published file with the receipt using `validate_receipt()`; this
+detects a mismatch after publication. The shared final check is pending #417.
+
+Even a future inode, size, timestamps and link-count comparison cannot rule out
+a write after the last comparison and before rename. A write through an open
+memory mapping may leave those attributes unchanged. A same-size write within
+one step of the file clock can also be invisible; clock resolution depends on
+the kernel and filesystem and can be as coarse as a second on older formats.
+
 ## Requirements and evidence
 
 [#223][foundation] owns the foundation audit, contracts, adapters and capability
