@@ -25,7 +25,7 @@ The rim light is drawn first, on the drawing alone. The shadow goes underneath, 
 | `--rim-azimuth` | off | Where the light stands in the picture, in degrees: 0 right, 90 above, 180 left, 270 below. |
 | `--rim-thickness`, `--rim-color`, `--rim-strength` | 3, `#ffffff`, 0.8 | Width of the band from 0.5 to 64 pixels, its color, and strength from 0 to 1. |
 | `--glow-mask` | off | An image of the same size as the drawing, bright and opaque where it glows. |
-| `--glow-radius`, `--glow-color`, `--glow-strength` | 6, the drawing's own colors, 1 | Standard deviation of the blur from 0.5 to 64 pixels, color, and strength from 0 to 4. |
+| `--glow-radius`, `--glow-color`, `--glow-strength` | 6, the drawing's own colors, 1 | Standard deviation of the blur from 0.5 to 64 pixels, color, and strength from 0 to 4. Below 1, strength scales the blurred light linearly. At 2, the light is screened on twice. |
 | `--padding` | 0 | Clear pixels added on every side, 0 to 1024. |
 
 Write a negative number with an equals sign, as in `--shadow-lean=-0.4`. The shadow and the rim light do not know of each other: a light from the right needs a shadow that leans left.

@@ -254,8 +254,12 @@ def cel_glow(image, mask, *, radius_px=6., color=None, strength=1.):
         bands = _tint(source, fill)
     else:
         bands = [ImageChops.multiply(band, source) for band in image.crop(box).convert('RGB').split()]
-    # A strength of 2 screens the light on twice, and so on, which never clips.
-    curve = [round(255 * (1 - (1 - value / 255) ** strength)) for value in range(256)]
+    if strength <= 1:
+        # Repeated screening leaves saturated channels at 255 even for tiny strengths.
+        curve = [round(value * strength) for value in range(256)]
+    else:
+        # A strength of 2 screens the light on twice, and so on, which never clips.
+        curve = [round(255 * (1 - (1 - value / 255) ** strength)) for value in range(256)]
     bands = [band.filter(ImageFilter.GaussianBlur(radius)).point(curve) for band in bands]
     # Light hides nothing, so it is no more opaque than it is bright.
     layer = Image.merge('RGBa', (*bands, ImageChops.lighter(ImageChops.lighter(*bands[:2]), bands[2])))

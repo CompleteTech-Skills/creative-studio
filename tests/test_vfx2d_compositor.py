@@ -345,6 +345,19 @@ class GlowTests(unittest.TestCase):
         one, two = (cel_glow(self.image, self.eye, color='#ff8000', strength=value)[0] for value in (1, 2))
         self.assertLessEqual(max(ImageChops.difference(ImageChops.screen(one, one), two).tobytes()), 2)
 
+    def test_weak_glow_scales_even_saturated_channels(self):
+        mask = spot((40, 40, 80, 80))
+        black = Image.new('RGBA', mask.size, 'black')
+        colored = Image.new('RGBA', mask.size, (255, 250, 100, 255))
+        for strength in (0, .001, .1, .5, 1):
+            with self.subTest(strength=strength):
+                glow = {'mask': mask, 'radius_px': 2, 'strength': strength}
+                result, _ = composite(black, glow={**glow, 'color': '#ffffff'})
+                self.assertEqual(result.getpixel((60, 60)), (round(255 * strength),) * 3 + (255,))
+                layer, (left, top), _ = cel_glow(colored, **glow)
+                expected = tuple(round(channel * strength) for channel in (255, 250, 100, 255))
+                self.assertEqual(layer.getpixel((60 - left, 60 - top)), expected)
+
     def test_dark_parts_make_no_haze(self):
         image = drawing('rectangle', (50, 50, 70, 70), color=BLACK)
         result, summary = composite(image, glow={'mask': spot((50, 50, 70, 70))})
@@ -467,6 +480,13 @@ class CompositeTests(unittest.TestCase):
         before = image.tobytes()
         composite(image, shadow={}, rim={}, glow={'mask': mask}, padding=64)
         self.assertEqual((image.tobytes(), mask.tobytes()), (before, before))
+
+
+class GuideTests(unittest.TestCase):
+    def test_skill_links_to_compositor_guide(self):
+        guide = 'references/vfx2d-compositor.md'
+        self.assertTrue((ROOT / guide).is_file())
+        self.assertIn(f']({guide})', (ROOT / 'SKILL.md').read_text(encoding='utf-8'))
 
 
 class CommandTests(unittest.TestCase):
