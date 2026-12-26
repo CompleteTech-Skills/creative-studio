@@ -238,12 +238,70 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                     release.set();thread.join(5)
                     backend.cleanup(prepared)
 
+    @staticmethod
+    def living(pid):
+        # A process reaped before the open raises FileNotFoundError; one reaped
+        # between the open and the read raises ProcessLookupError. Z and X are
+        # an exited process waiting for, or in the middle of, that reaping.
+        try:value=Path('/proc',str(pid),'status').read_text()
+        except (FileNotFoundError,ProcessLookupError):return False
+        return not any(line.startswith(('State:\tZ','State:\tX')) for line in value.splitlines())
+
+    @classmethod
+    def kill_survivor(cls,pid):
+        if cls.living(pid):
+            try:os.kill(pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+
+    @unittest.skipUnless(Path('/proc/self/status').is_file(),'Requires Linux procfs.')
+    def test_process_exit_during_status_check_is_not_a_survivor(self):
+        # Use a real procfs read race, and simulate the later cleanup race
+        # without signalling a PID after it has been released.
+        def start():
+            process=subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(30)'])
+            self.addCleanup(process.wait);self.addCleanup(process.kill)
+            return process
+        def between_open_and_read(path,*args,**kwargs):
+            with path.open() as stream:
+                process.kill();process.wait()
+                with self.assertRaises(ProcessLookupError) as raised:stream.read()
+                raise raised.exception
+        process=start()
+        with patch.object(Path,'read_text',between_open_and_read):self.assertFalse(self.living(process.pid))
+        self.assertFalse(self.living(process.pid))
+        process=start()
+        value=Path('/proc',str(process.pid),'status').read_text()
+        process.kill();process.wait()
+        with patch.object(Path,'read_text',return_value=value),patch.object(os,'kill',side_effect=ProcessLookupError) as kill:
+            self.kill_survivor(process.pid)
+            kill.assert_called_once_with(process.pid,signal.SIGKILL)
+        # A child that really survives is still reported, and still killed.
+        process=start()
+        self.assertTrue(self.living(process.pid))
+        self.kill_survivor(process.pid)
+        self.assertEqual(process.wait(5),-signal.SIGKILL)
+        for state,expected in (('S (sleeping)',True),('T (stopped)',True),('Z (zombie)',False),('X (dead)',False)):
+            with self.subTest(state=state),patch.object(Path,'read_text',return_value='Name:\tpython\nState:\t'+state+'\n'):
+                self.assertIs(self.living(1),expected)
+
+    @unittest.skipUnless(Path('/proc/self/status').is_file(),'Requires Linux procfs.')
+    def test_exit_race_test_never_signals_a_reaped_child(self):
+        reaped=set()
+        original_wait=subprocess.Popen.wait
+        original_kill=os.kill
+        def wait(process,*args,**kwargs):
+            result=original_wait(process,*args,**kwargs)
+            reaped.add(process.pid)
+            return result
+        def kill(pid,sig):
+            self.assertNotIn(pid,reaped,'The race test signalled a released PID.')
+            return original_kill(pid,sig)
+        case=type(self)('test_process_exit_during_status_check_is_not_a_survivor')
+        result=unittest.TestResult()
+        with patch.object(subprocess.Popen,'wait',wait),patch.object(os,'kill',kill):case.run(result)
+        self.assertTrue(result.wasSuccessful(),str(result.errors+result.failures))
+
     def test_owned_descendant_is_killed_even_when_leader_exits_on_term(self):
-        def living(pid):
-            try:
-                value=Path('/proc',str(pid),'status').read_text()
-                return not any(line.startswith('State:') and '\tZ' in line for line in value.splitlines())
-            except FileNotFoundError:return False
         for mode in ('timeout','cancel'):
             folder=self.root/mode;folder.mkdir()
             child='import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);open("child.pid","w").write(str(os.getpid()));time.sleep(30)'
@@ -258,12 +316,12 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                 pid=int((folder/'child.pid').read_text())
                 try:
                     deadline=time.monotonic()+1
-                    while living(pid) and time.monotonic()<deadline:time.sleep(.025)
-                    self.assertFalse(living(pid),'Owned descendant survived after its leader exited on TERM.')
+                    while self.living(pid) and time.monotonic()<deadline:time.sleep(.025)
+                    self.assertFalse(self.living(pid),'Owned descendant survived after its leader exited on TERM.')
                 finally:
                     # If regression control fails, terminate only this test's
                     # recorded child, never an unrelated PID or desktop service.
-                    if living(pid):os.kill(pid,signal.SIGKILL)
+                    self.kill_survivor(pid)
             finally:
                 if timer:timer.cancel()
 
