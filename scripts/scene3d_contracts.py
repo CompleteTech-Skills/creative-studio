@@ -19,7 +19,7 @@ import re
 import unicodedata
 
 from portable_paths import existing_relative
-from rig_errors import RigError, RoundedJsonInteger, decode_json, finite_json, normalize_root, open_payload, open_payload_at, owned_directory_fd
+from rig_errors import RigError, RoundedJsonInteger, decode_json, finite_json, normalize_root, open_payload, open_payload_at, owned_directory_fd, payload_io_error
 
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
 MAX_FILES = 4096
@@ -713,6 +713,13 @@ def load_project(root, name='project.json'):
     require(root.is_dir(), 'Project root must be a directory.')
 
     def file_size(path):
+        try:
+            return admitted_size(path)
+        except OSError as exc:  # Its text can hold the local project folder.
+            refused = payload_io_error(exc, path)
+        raise refused
+
+    def admitted_size(path):
         target = root
         for part in path.split('/'):
             target = target / part

@@ -267,6 +267,13 @@ class RigWorkflowTests(unittest.TestCase):
         restore_rig(first, restored)
         self.assertEqual(sha256(extra), sha256(restored / 'large.bin'))
 
+    def test_package_names_a_link_without_the_local_folder(self):
+        (self.rig.root / 'source' / 'linked.bin').symlink_to('../rig.json')
+        with self.assertRaises(RigError) as error:
+            package_rig(self.rig.root, Path(self.temp.name) / 'link.zip')
+        self.assertEqual((error.exception.report['code'], error.exception.report['asset']),
+                         ('RIG_ARCHIVE_SYMLINK', 'source/linked.bin'))
+
     def test_package_rejects_special_files_without_blocking(self):
         if not hasattr(os, 'mkfifo'):
             self.skipTest('POSIX named pipes are unavailable')
