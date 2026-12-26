@@ -184,13 +184,16 @@
               {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 128
+                "maxLength": 128,
+                "not": {
+                  "pattern": "[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ud800-\\udfff]"
+                }
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Free text for a person, or null."
+            "description": "One line of Unicode text without control characters, or null."
           },
           "notes": {
             "type": "array",

@@ -20,8 +20,8 @@
       "channel": null,
       "patch": {
         "path": "bell.json",
-        "sha256": "abe1c3a59dbb26fb48ca20f0b7ef92b9163244e39121dc2c35635b04225d6bf4",
-        "bytes": 708
+        "sha256": "a66cf0b31402de26f283f4f4233fcd26cfd1d01643350010511f38660bbaa0bd",
+        "bytes": 713
       },
       "gain_db": -8,
       "pan": 0.25
@@ -31,8 +31,8 @@
       "channel": null,
       "patch": {
         "path": "pluck.json",
-        "sha256": "dbc5df2b3b87797765663a3c7c65fbabc23f5288272b95eb7ef98c3332d2721e",
-        "bytes": 703
+        "sha256": "d359efe1d5069ff9413e011431d642a9885175f00afdde05536de1dba4ebb0da",
+        "bytes": 708
       },
       "gain_db": -10,
       "pan": -0.4
@@ -42,8 +42,8 @@
       "channel": null,
       "patch": {
         "path": "organ.json",
-        "sha256": "7a4fe13537abb5f3e46b1d7eb9cc1957ebd902e1360a57db130986f525c28aaf",
-        "bytes": 861
+        "sha256": "38aa391502ae5556ef45cdaf5af785ddb574c85c78543390c271cb5d4b41b2e1",
+        "bytes": 866
       },
       "gain_db": -16,
       "pan": 0
@@ -53,8 +53,8 @@
       "channel": null,
       "patch": {
         "path": "bass.json",
-        "sha256": "ec796915ef353619d8fd1c0cab170aff38627fd0345246aede6350419fe54ed5",
-        "bytes": 722
+        "sha256": "e6e85d1852265af7de569cf3adbebe22c1d10a8c3e9256e4302e08354fb047d4",
+        "bytes": 727
       },
       "gain_db": -9,
       "pan": 0
@@ -64,8 +64,8 @@
       "channel": null,
       "patch": {
         "path": "kit.json",
-        "sha256": "5f6588afd8a08235174a7e3d212d18db56a8b76e35bb5950866629d87c6b616a",
-        "bytes": 1054
+        "sha256": "e86d8a21add35643e6c60980e1d520ed996748369069a29cfd43f07cb4358a63",
+        "bytes": 1059
       },
       "gain_db": -6,
       "pan": 0

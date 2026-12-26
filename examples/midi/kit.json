@@ -7,7 +7,7 @@
     "pitch": "equal-temperament-with-a4-at-pitch-69",
     "velocity": "amplitude-is-(velocity/127)^(2*sensitivity)",
     "envelope": "straight-attack-then-60-dB-falls-that-end-on-time",
-    "voice_level": "at-most-1-before-the-filter"
+    "voice_level": "ideal-wave-between-minus-1-and-1"
   },
   "engine": "drum_kit",
   "max_voices": 16,

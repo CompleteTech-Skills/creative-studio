@@ -163,7 +163,7 @@
         "loop",
         "ring_out"
       ],
-      "description": "loop adds what rings past the end to the start. ring_out lets it end."
+      "description": "loop wraps tails to the start. ring_out keeps the whole sequence and every selected note\u2019s full release or drum decay, even after voice stealing."
     },
     "peak_dbfs": {
       "anyOf": [

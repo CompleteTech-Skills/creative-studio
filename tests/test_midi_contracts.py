@@ -499,6 +499,25 @@ class ContractTests(unittest.TestCase):
             self.assertAlmostEqual(note_frequency_hz(pitch), hertz, delta=1e-3)
         self.assertEqual(note_frequency_hz(81, 432), 864)
 
+    def test_ideal_wave_level_allows_band_limited_overshoot(self):
+        # Sample 1 of a 1 kHz square at 48 kHz, keeping only harmonics below Nyquist.
+        sample = 4 / math.pi * sum(math.sin(math.tau * k / 48) / k for k in range(1, 24, 2))
+        self.assertGreater(sample, 1.17)
+        self.assertEqual(patch()['conventions']['voice_level'], 'ideal-wave-between-minus-1-and-1')
+        self.rejects(edit(patch(), 'conventions/voice_level', 'at-most-1-before-the-filter'),
+                     'MIDI_SCHEMA', '/conventions')
+
+    def test_fm_ratio_one_in_the_guide(self):
+        rows = re.findall(r'^\| (1\.\d+) \| (0\.\d+) \| (0\.\d+) \|$', GUIDE.read_text(encoding='utf-8'), re.M)
+        self.assertEqual([float(row[0]) for row in rows], [1.18, 1.19, 1.3])
+        # Project one period onto the first two harmonics, including coincident sidebands.
+        phases = [math.tau * i / 1024 for i in range(1024)]
+        for index, fundamental, octave in rows:
+            wave = [math.sin(t + float(index) * math.sin(t)) for t in phases]
+            for k, expected in enumerate((fundamental, octave), 1):
+                amplitude = 2 * sum(y * math.sin(k * t) for t, y in zip(phases, wave)) / len(wave)
+                self.assertAlmostEqual(amplitude, float(expected), delta=.0005)
+
     def test_velocity(self):
         self.assertEqual([velocity_gain(127, 1), velocity_gain(1, 0)], [1, 1])
         self.assertAlmostEqual(20 * math.log10(velocity_gain(63.5, 1)), -12.0412, places=4)
@@ -593,6 +612,17 @@ class ContractTests(unittest.TestCase):
             song = sequence(track('lead', note(tick, duration, pitch)))
             found = check_arrangement(arrangement(), song, [patch('drum_kit')])
             self.assertEqual(found['samples'], round(seconds * 48000))
+
+    def test_ring_out_counts_stolen_notes_in_full(self):
+        instrument = patch(max_voices=1)
+        instrument['envelope']['release_s'] = 2
+        for tick in (0, 480):
+            song = sequence(track('lead', note(0, 3840), note(tick, 480, 64)))
+            self.assertEqual(check_arrangement(arrangement(), song, [instrument])['samples'], 288000)
+        kit = patch('drum_kit', max_voices=1)
+        song = sequence(track('lead', note(3600, 1, 36), note(3610, 1, 42)))
+        self.assertEqual(check_arrangement(arrangement(), song, [kit])['samples'], 204000)
+        self.assertIn('288000 samples at 48000 Hz', GUIDE.read_text(encoding='utf-8'))
 
     def test_parts_choose_their_notes(self):
         song = sequence(track('lead', note(), note(channel=1), note(480)), track('bass', note(3360)))
@@ -844,6 +874,15 @@ class CommandTests(unittest.TestCase):
         value = self.project()
         self.assertEqual(self.passes(value, 'takes/record.json', root=self.root)['files'], 2)
         self.fails(None, 'RIG_MISSING_ASSET', '/sequence', name='takes/record.json')
+
+    def test_escaped_track_names(self):
+        # write() escapes non-ASCII text, including the surrogate pair for a musical note.
+        self.passes(edit(sequence(), 'tracks/0/name', 'Flûte \U0001f3b5'))
+        for char in '\0\t\n\r\x1f\x7f\x85\x9f\u2028\u2029\ud800\udfff':
+            with self.subTest(codepoint=ord(char)):
+                self.fails(edit(sequence(), 'tracks/0/name', 'alice' + char), 'MIDI_SCHEMA', '/tracks/0/name')
+        self.fails(self.project(edit(sequence(), 'tracks/0/name', 'a\0b')),
+                   'MIDI_SCHEMA', '/sequence#/tracks/0/name')
 
     def test_hostile_json(self):
         for payload, code in ((b'{"alice": 1, "alice": 2}', 'RIG_JSON_DUPLICATE'), (b'\xff', 'RIG_JSON'),

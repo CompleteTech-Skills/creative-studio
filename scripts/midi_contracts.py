@@ -53,7 +53,7 @@ CONVENTIONS = {
                    middle_c=MIDDLE_C, channels='0-to-15', programs='0-to-127', note_end='first-tick-after-the-note'),
     PATCH: dict(pitch='equal-temperament-with-a4-at-pitch-69', velocity='amplitude-is-(velocity/127)^(2*sensitivity)',
                 envelope='straight-attack-then-60-dB-falls-that-end-on-time',
-                voice_level='at-most-1-before-the-filter'),
+                voice_level='ideal-wave-between-minus-1-and-1'),
     ARRANGEMENT: dict(time_zero='sample-0-is-tick-0', level='1-is-full-scale',
                       pan='left-squared-plus-right-squared-is-the-voice-squared',
                       controllers_and_programs='not-applied-unless-a-field-says-otherwise')}
@@ -92,9 +92,10 @@ def _definitions():
     def seconds(low, high, meaning):
         return number(low, high, meaning + ' In seconds.')
 
+    name = {'type': 'string', 'minLength': 1, 'maxLength': LIMITS['name_characters'],
+            'not': {'pattern': r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\ud800-\udfff]'}}
     track = obj(dict(
-        id=ID, name=described(nullable(dict(type='string', minLength=1, maxLength=LIMITS['name_characters'])),
-                              'Free text for a person, or null.'),
+        id=ID, name=described(nullable(name), 'One line of Unicode text without control characters, or null.'),
         notes=events('Notes in the order of tick, then channel, then pitch.',
                      duration_ticks=whole(1, LIMITS['length_ticks'], 'Length of the note until it is released.'),
                      channel=channel, pitch=pitch,
@@ -171,7 +172,8 @@ def _definitions():
             parts=arr(part, 1, LIMITS['parts']),
             sample_rate=dict(type='integer', enum=list(SAMPLE_RATES)), sample_format=enum(*SAMPLE_FORMATS),
             output_mode=enum(*OUTPUT_MODES),
-            ending=described(enum(*ENDINGS), 'loop adds what rings past the end to the start. ring_out lets it end.'),
+            ending=described(enum(*ENDINGS), 'loop wraps tails to the start. ring_out keeps the whole sequence '
+                             'and every selected note’s full release or drum decay, even after voice stealing.'),
             peak_dbfs=described(nullable(dict(type='number', minimum=-60, maximum=0)),
                                 'Level of the largest sample of both channels. Null leaves the level alone.'),
             seed=whole(0, 2 ** 32 - 1, 'The only source of randomness.')))}

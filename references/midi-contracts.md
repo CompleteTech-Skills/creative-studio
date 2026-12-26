@@ -69,6 +69,11 @@ field that was added later means "not stated", not zero or a default. Anything e
 All lists of a sequence together hold at most 50000 entries. A note is one entry, although a MIDI
 file needs two events for it.
 
+A track's `name` is null or 1 to 128 Unicode code points. A MIDI reader replaces each control
+character (U+0000–001F and U+007F–009F), line or paragraph separator (U+2028 and U+2029) and
+unpaired surrogate (U+D800–DFFF) with a space. Trim surrounding spaces, keep the first 128 code
+points and use null if nothing remains. Report changes to the name.
+
 ### Numbers
 
 - **Channels** count from 0 to 15, as in the bytes of a MIDI file. Devices and programs usually show
@@ -203,13 +208,17 @@ For a drum kit, `a4_hz` and `envelope` are null too.
   `(1000 ^ (1 - x) - 1) / 999`. `envelope_gain(envelope, held_s, time_s)` gives the whole envelope.
 - **Order:** wave, filter, envelope, velocity, then the gain and pan of the part.
 - **Too many notes:** when a note needs a voice and none is free, the voice that was released first
-  gives way. If none is released, it is the one that started first, and of those the lowest pitch. It
-  fades out with the same fall within 0.005 s. The fade does not count as a voice.
+  gives way. If none is released, take the earliest start. A drum stays active until its decay
+  ends. Break ties by earliest start, then lowest pitch, then lowest channel. The stolen voice
+  fades with the same fall within 0.005 s, ending no later than it would have without stealing.
+  The fade does not count as a voice.
 
 ### Engines
 
-`f` is the frequency of the note and `t` the time since its start. Each wave runs from -1 to 1, so a
-voice at velocity 127 never exceeds 1 before the filter.
+`f` is the frequency of the note and `t` the time since its start. The ideal wave at
+velocity 127 stays between -1 and 1. Removing high harmonics can push a saw or square beyond
+that range even before filtering. Preserve overshoot through mixing. Do not clip individual
+voices, parts or the mix before applying the final level.
 
 | Engine | Settings | Wave |
 | --- | --- | --- |
@@ -232,9 +241,17 @@ voice at velocity 127 never exceeds 1 before the filter.
     2.8 s and C7 for 0.35 s. Such a string rings shorter than `ring_s`.
   - **Start:** the noise has no constant part, and holds enough of the fundamental to make it the
     strongest partial. How is a choice of the synthesizer.
-- **Frequency modulation:** up to an index of 1.43 the note itself is the strongest partial. Above that,
-  the partials at `f * (1 + ratio)` and `f * (1 - ratio)` are stronger, and a pitch meter can read them
-  instead.
+- **Frequency modulation** can make a pitch meter read the octave. The crossover depends on the
+  modulator ratio. At ratio 1, negative frequencies reflect onto positive harmonics with reversed
+  sine sign. Add coincident sidebands with their signs before taking the magnitude. The octave
+  overtakes the fundamental between indices 1.18 and 1.19 in this case.
+
+| Index at ratio 1 | Amplitude at `f` | Amplitude at `2f` |
+| --- | --- | --- |
+| 1.18 | 0.526 | 0.524 |
+| 1.19 | 0.519 | 0.528 |
+| 1.30 | 0.437 | 0.563 |
+
 - **Aliases:** leave out every partial at or above half the sample rate. How to keep a saw, a square
   and frequency modulation clean is a choice of the synthesizer.
 
@@ -269,7 +286,12 @@ of the synthesizer.
 - **Start:** sample 0 is tick 0. A note starts at the sample of its tick, with the attack at zero.
 - **End:** a note is released at the sample of its end, and is silent after the whole number of
   samples nearest to `release_s`. A drum is silent `decay_s` after its hit.
-- **`ring_out`:** the sound lasts until the last voice is silent, but at least for the whole sequence.
+- **`ring_out`** counts every selected note in full, even after voice stealing. Take the latest
+  of the sequence end, each pitched note's end sample plus its full release, and each drum's
+  start sample plus its full decay. Round each tail separately to the nearest sample, halves up.
+  Simultaneous notes all count. Keep any resulting silence. For example, a note held to 4 s
+  with a 2 s release requires 288000 samples at 48000 Hz even if another note steals its voice
+  at 0.5 s.
 - **`loop`:** the sound is exactly as long as the sequence, to the nearest sample. What rings past the
   end is added to the start, more than once if it is longer than the loop. Voices are counted before
   that. A loop that should sound whole ends at a bar line, but nothing checks this.
