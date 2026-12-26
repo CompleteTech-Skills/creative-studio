@@ -428,6 +428,22 @@ class ContractTests(unittest.TestCase):
         validate_contract(pattern(strip('a', 20, .02), strip('b', 20, .02002),
                                   seams=[seam('s', 'a', 0, 'b', 0, 20, ease=0)]))
 
+    def test_seam_allowance_includes_the_limit_for_edges_and_totals(self):
+        def rectangle(name, left, middle, right):
+            bottom = [[left, 0], [right, 0]]
+            if middle is not None:
+                bottom.insert(1, [middle, 0])
+            return panel(name, bottom + [[right, .2], [left, .2]])
+
+        for count, mid_a, mid_b in ((1, None, None), (2, .05, .12125)):
+            with self.subTest(count=count):
+                a = rectangle('a', 0, mid_a, .1)
+                seams = [seam('s', 'a', 0, 'b', 0, count)]
+                # The split edges each use only half the allowance.
+                validate_contract(pattern(a, rectangle('b', .071, mid_b, .1715), seams=seams))
+                over = pattern(a, rectangle('b', .071, mid_b, .171500001), seams=seams)
+                self.rejects(over, 'SEAM_LENGTH', '/seam_pairs/0')
+
     def test_a_garment_has_an_outer_side(self):
         # A tube of one panel: its left side meets its right side.
         validate_contract(pattern(panel('a', SQUARE), seams=[seam('s', 'a', 1, 'a', 3)]))
@@ -692,15 +708,21 @@ class CommandTests(CommandCase):
             (self.root / 'swatch.png').write_bytes(content)
             self.rejects('CLOTH_PATTERN_SIZE', where)
 
+    def test_validate_locates_bad_kinds_without_repeating_them(self):
+        for value, where in ((dict(cotton(), kind=SECRET), '/kind'), ({}, '/kind'), (SECRET, '/')):
+            with self.subTest(where=where):
+                self.write(value)
+                self.rejects('CLOTH_PATTERN_KIND', where)
+
     def test_validate_reports_bad_documents(self):
         name = SECRET.encode()
         for bad, code in ((b'{"a": NaN}', 'RIG_NONFINITE'), (b'{"a": 1e999}', 'RIG_NONFINITE'), (b'{', 'RIG_JSON'),
                           (b'{"%s": 1, "%s": 2}' % (name, name), 'RIG_JSON_DUPLICATE'), (b'\xff\xfe\xff', 'RIG_JSON'),
                           (b'[' * 100000, 'RIG_JSON'), (b'9' * 5000, 'RIG_JSON'),
-                          (b'[' * 70 + b']' * 70, 'RIG_JSON_DEPTH'), (b'"' + name + b'"', 'CLOTH_PATTERN_KIND')):
+                          (b'[' * 70 + b']' * 70, 'RIG_JSON_DEPTH')):
             with self.subTest(code=code, start=bad[:20]):
                 self.write(bad)
-                self.rejects(code, '--file' if code.startswith('RIG') else None)
+                self.rejects(code, '--file')
         self.write(self.value)
         with mock.patch.object(cloth_pattern, 'MAX_RECORD_BYTES', self.manifest.stat().st_size):
             self.assertEqual(self.run_cli('validate', '--file', self.manifest, '--root', self.root)[0], 0)

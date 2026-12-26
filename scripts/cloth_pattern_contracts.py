@@ -282,17 +282,21 @@ def _unique(items, where):
 
 
 def _same_length(points_a, points_b, pairs, ease, where):
+    def within_allowance(lengths):
+        limit = min(lengths) * (1 + ease) + LENGTH_TOLERANCE_M
+        return max(lengths) <= limit + _BOUNDARY_EPS
+
     side_a, side_b = [], []
     for a, b in pairs:
         lengths = [math.dist(points[edge], points[(edge + 1) % len(points)])
                    for points, edge in ((points_a, a), (points_b, b))]
-        _check(max(lengths) <= min(lengths) * (1 + ease) + LENGTH_TOLERANCE_M, 'SEAM_LENGTH',
+        _check(within_allowance(lengths), 'SEAM_LENGTH',
                f'Edge {a} is sewn to edge {b}, but their lengths differ too much.', where,
                expected=dict(max_ease_fraction=ease), observed=lengths)
         side_a.append(lengths[0])
         side_b.append(lengths[1])
     totals = [math.fsum(side_a), math.fsum(side_b)]
-    _check(max(totals) <= min(totals) * (1 + ease) + LENGTH_TOLERANCE_M, 'SEAM_LENGTH',
+    _check(within_allowance(totals), 'SEAM_LENGTH',
            'The two sides differ too much in total length.', where,
            expected=dict(max_ease_fraction=ease), observed=totals)
 
@@ -412,8 +416,9 @@ def validate_contract(value):
     """Validate strict shape and internal consistency; never read files or start a tool."""
     finite_json(value)
     kind = value.get('kind') if isinstance(value, dict) else None
-    require(isinstance(kind, str) and kind in KINDS, 'CLOTH_PATTERN_KIND',
-            'Expected a versioned sewing pattern or cloth material.', stage=STAGE, expected=list(KINDS))
+    _check(isinstance(kind, str) and kind in KINDS, 'KIND',
+           'Expected a versioned sewing pattern or cloth material.',
+           '/kind' if isinstance(value, dict) else '/', expected=list(KINDS))
     _schema_check(value, schemas()[kind + '.schema.json'])
     if kind == PATTERN:
         _pattern(value)
