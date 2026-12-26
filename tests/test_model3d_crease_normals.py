@@ -478,6 +478,25 @@ class CreaseNormals(unittest.TestCase):
                 source, 0, limits=dict(memory_bytes=10_000_000)))
             self.assertEqual(select.call_count, 0)
 
+    def test_isolated_vertices_with_wide_positions_stay_within_memory_budget(self):
+        # Just past a dictionary resize on CPython. Only one triangle uses
+        # the positions, but every isolated vertex survives selection.
+        positions = np.zeros((87_382, 3), dtype=np.longdouble)
+        positions[:, 0] = np.arange(len(positions))
+        positions[2, 1] = 1
+        source = Mesh('isolated', positions, np.array([[0, 1, 2]]))
+        budget = 40_000_000
+        tracemalloc.start()
+        try:
+            result = split_normals_by_angle(source, limits=dict(memory_bytes=budget))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLessEqual(peak, budget)
+        np.testing.assert_array_equal(result.positions, positions)
+        self.assertFalse(np.shares_memory(result.positions, positions))
+        np.testing.assert_array_equal(result.attributes['NORMAL'][-1], [0, 1, 0])
+
     def test_rejected_disconnected_fans_stay_within_memory_budget(self):
         # Any two indices determine the third, so no edge repeats. On the
         # moment curve every fan at a shared vertex has a distinct normal.

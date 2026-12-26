@@ -327,13 +327,13 @@ def topology_report(mesh: Mesh, limits=None) -> dict:
 
 
 def _select(mesh, vertex_ids, triangles):
-    result = copy.deepcopy(mesh)
-    result.positions = mesh.positions[vertex_ids].copy()
-    result.triangles = np.asarray(triangles, dtype=np.int64).copy()
-    result.attributes = {key: values[vertex_ids].copy() for key, values in mesh.attributes.items()}
-    result.morphs = {name: {key: values[vertex_ids].copy() for key, values in target.items()}
-                     for name, target in mesh.morphs.items()}
-    return result
+    # Integer array indexing already copies the selected rows.
+    return replace(mesh, positions=mesh.positions[vertex_ids],
+                   triangles=np.array(triangles, dtype=np.int64, copy=True),
+                   attributes={key: values[vertex_ids] for key, values in mesh.attributes.items()},
+                   morphs={name: {key: values[vertex_ids] for key, values in target.items()}
+                           for name, target in mesh.morphs.items()},
+                   morph_defaults=mesh.morph_defaults.copy())
 
 
 def clean_mesh(mesh: Mesh, *, remove_degenerate=False, remove_duplicate_faces=False,
@@ -646,6 +646,15 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
     require('TANGENT' not in mesh.attributes and not any(
             set(target) - {'POSITION'} for target in mesh.morphs.values()),
             'MODEL3D_TOPOLOGY_ATTRIBUTE', 'Splitting authored tangent/directional morph frames is unsupported.')
+    # Let the fan and weld tables go out of scope before allocating the mesh.
+    vertex_ids, triangles, normals = _crease_selection(mesh, crease_angle_deg, limits, admit_output)
+    result = _select(mesh, vertex_ids, triangles)
+    result.attributes['NORMAL'] = normals
+    _check(result, limits)
+    return result
+
+
+def _crease_selection(mesh, crease_angle_deg, limits, admit_output):
     cross, logs, error = _crease_face_vectors(mesh)
     first_at_position, position, counts = np.unique(mesh.positions, axis=0, return_index=True,
                                                    return_inverse=True, return_counts=True)[1:]
@@ -709,12 +718,15 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
         admit_output(vertices, vertices * (position_bytes + other_bytes + normal_bytes) + triangle_bytes)
 
     output = sorted(representatives, key=lambda key: (representatives[key], key[1]))
-    index, first = {}, {}
+    vertex_ids = np.empty(vertices, dtype=np.intp)
+    first = np.full(len(mesh.positions), vertices, dtype=np.intp)
+    index = {}
     result_normals = np.empty((vertices, 3))
     for i, key in enumerate(output):
         vertex, root = representatives[key], key[1]
-        index[key] = i
+        vertex_ids[i] = vertex
         if root >= 0:
+            index[key] = i
             result_normals[i] = normals[root]
             continue
         first[vertex] = i
@@ -728,13 +740,10 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
         vertex = source[corner]
         selected = index[identical[vertex], _root(parent, corner)]
         triangles[corner] = selected
-        first[vertex] = min(selected, first.get(vertex, selected))
+        first[vertex] = min(selected, first[vertex])
     for corner in np.flatnonzero(~measurable_corners).tolist():
         triangles[corner] = first[source[corner]]
-    result = _select(mesh, [representatives[key] for key in output], triangles.reshape(-1, 3))
-    result.attributes['NORMAL'] = result_normals
-    _check(result, limits)
-    return result
+    return vertex_ids, triangles.reshape(-1, 3), result_normals
 
 
 def split_geometry_normals(geometry: Geometry, crease_angle_deg=30.0, *, limits=None) -> Geometry:
