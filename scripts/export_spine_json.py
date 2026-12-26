@@ -20,12 +20,11 @@ import tempfile
 import warnings
 
 from rig_errors import RigError, portable_name, require
-from spine_contracts import (FORMAT, MAX_PARTS, REPORT, SPINE_VERSION, VERSION, skeleton_hash,
+from spine_contracts import (FORMAT, MAX_CLIPS, MAX_PARTS, REPORT, SPINE_VERSION, VERSION, skeleton_hash,
                              validate_report, validate_skeleton)
 
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
-MAX_CLIPS = 256
 # The same bound a production project puts on its rendered frames.
 MAX_CLIP_FRAMES = 18000
 TOLERANCE = 1e-6

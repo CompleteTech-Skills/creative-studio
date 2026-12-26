@@ -335,7 +335,7 @@ Each part in the production character must have a matching component ID, parent 
 - Decomposition-only parts keep their local setup pose. They follow their ancestors' motion and visibility and hide when a clip exits.
 - Each animation lasts exactly the clip's frame count. A `once` clip ends in its completion state: held, back at the start, or hidden.
 - The format does not store whether an animation loops. `production.clips` in the loss report lists each clip's mode and completion so that the game can set it.
-- Shot placement, camera and shot-level overrides belong to a scene, not to a clip, and are not read.
+- The entire project must pass validation, even with `--clip`. The exporter checks every scene and its referenced assets. It reads shot placement, camera settings and shot-level overrides during validation but leaves them out of the exported animation.
 
 ### Read the loss report
 

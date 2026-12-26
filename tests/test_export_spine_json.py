@@ -592,6 +592,31 @@ class AnimationTests(SpineCase):
                     self.assertIs(report['production']['fixture'], project_flag)
                     self.assertIn('mouth/open', document['skins'][0]['attachments']['mouth'])
 
+    def test_event_declarations_span_all_clips(self):
+        schema = spine_contracts.schemas()['spine-skeleton.schema.json']
+        self.assertEqual(schema['properties']['events']['maxProperties'], 256 * 2048)
+        records = [clip(name, 1500, 'once', 'hold', {}, events=[
+            {'frame': frame, 'id': f'{name}-{frame}', 'type': 'marker'} for frame in range(1500)])
+            for name in ('first', 'second', 'third')]
+        project = build_project(self.home / 'project', self.run_dir, records)
+        code, _, stderr = self.command('--project', project, '--character', CHARACTER)
+        self.assertEqual(code, 0, stderr)
+        document, report = self.read()
+        self.assertEqual(set(document['events']), {event['id'] for record in records for event in record['events']})
+        self.assertEqual(self.features(report)[('event', 'preserved')], 4500)
+        for record in records:
+            timeline = document['animations'][record['id']]['events']
+            self.assertEqual([key['name'] for key in timeline], [event['id'] for event in record['events']])
+
+    def test_clip_selection_requires_valid_scenes(self):
+        project = build_project(self.home / 'project', self.run_dir)
+        scene = json.loads((project / 'scene.json').read_bytes())
+        scene['shots'][0]['camera']['bounds']['min_zoom'] = 2
+        manifest = json.loads((project / 'project.json').read_bytes())
+        manifest['scenes'] = [write_json(project / 'scene.json', scene)]
+        write_json(project / 'project.json', manifest)
+        self.rejects('SPINE_PROJECT', '--project', project, '--character', CHARACTER, '--clip', 'walk@1.0.0')
+
     def test_clip_choice_and_two_versions_of_one_clip(self):
         records = [*clips()[:2], clip('idle', 3, 'hold', 'hold', {}, version='2.0.0')]
         project = build_project(self.home / 'project', self.run_dir, records)

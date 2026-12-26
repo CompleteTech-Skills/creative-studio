@@ -17,6 +17,9 @@ SPINE_VERSION = '4.2.0'
 FORMAT = 'spine-json-4.2'
 SKELETON, REPORT = 'spine-skeleton', 'spine-loss-report'
 MAX_PARTS = 256
+MAX_CLIPS = 256
+# Production allows 2,048 events per clip, all potentially distinct across clips.
+MAX_EVENT_NAMES = MAX_CLIPS * 2048
 MAX_KEYS = 18001
 
 
@@ -63,7 +66,7 @@ def _definitions():
         'slots': _arr(_obj({'name': NAME, 'bone': NAME, 'attachment': NAME}), 1, MAX_PARTS),
         'skins': _arr(_obj({'name': {'const': 'default'}, 'attachments': _map(_map(_obj(
             {'x': NUMBER, 'y': NUMBER, 'width': SIZE, 'height': SIZE})), MAX_PARTS)}), 1, 1),
-        'events': _map(_obj({})), 'animations': _map(animation)})
+        'events': _map(_obj({}), MAX_EVENT_NAMES), 'animations': _map(animation)})
 
     kept = {'feature': NAME, 'disposition': {'const': 'preserved'}, 'count': COUNT}
     # A changed or dropped feature has to say why; silence is not a report.

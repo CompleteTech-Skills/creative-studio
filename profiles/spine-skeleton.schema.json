@@ -191,7 +191,7 @@
         "properties": {},
         "required": []
       },
-      "maxProperties": 4096
+      "maxProperties": 524288
     },
     "animations": {
       "type": "object",
