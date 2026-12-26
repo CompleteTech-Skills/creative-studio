@@ -90,7 +90,7 @@ class AssetLibraryUriTests(unittest.TestCase):
             with patch('asset_library.sqlite3.connect', side_effect=sqlite3.OperationalError('server share')):
                 with self.assertRaises(RigError) as failure:
                     AssetLibrary(root, create=True)
-            self.assertEqual(failure.exception.report['code'], 'LIBRARY_STORAGE')
+            self.assertEqual(failure.exception.report['code'], 'LIBRARY_DATABASE')
             self.assertNotIn('server', str(failure.exception))
             self.assertNotIn('share', str(failure.exception.report))
             self.assertFalse(root.exists())
@@ -118,3 +118,30 @@ class AssetLibraryUriTests(unittest.TestCase):
                 with self.assertRaises(RigError):
                     AssetLibrary(root, create=True)
             self.assertFalse(root.exists())
+
+    def test_cleanup_failure_preserves_redacted_database_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'library'
+            with patch('asset_library.sqlite3.connect', side_effect=sqlite3.OperationalError('private share')), \
+                 patch('asset_library.shutil.rmtree', side_effect=PermissionError('private cleanup')) as cleanup:
+                with self.assertRaises(RigError) as failure:
+                    AssetLibrary(root, create=True)
+            cleanup.assert_called_once_with(root)
+            self.assertEqual(failure.exception.report['code'], 'LIBRARY_DATABASE')
+            self.assertNotIn('private', str(failure.exception.report))
+
+    def test_schema_failure_removes_new_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'library'
+            with patch('asset_library.INDEX_SCHEMA', 'invalid SQL'):
+                with self.assertRaises(RigError) as failure:
+                    AssetLibrary(root, create=True)
+            self.assertEqual(failure.exception.report['code'], 'LIBRARY_STORAGE')
+            self.assertFalse(root.exists())
+
+    def test_device_path_keeps_path_error_before_creation(self):
+        with patch.object(Path, 'absolute') as absolute:
+            absolute.return_value = PureWindowsPath(r'\\.\C:\library')
+            with self.assertRaises(RigError) as failure:
+                AssetLibrary('library', create=True)
+        self.assertEqual(failure.exception.report['code'], 'LIBRARY_PATH')
