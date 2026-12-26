@@ -764,6 +764,34 @@ class ReviewAdmissionRegressions(unittest.TestCase):
 
     def test_foreign_document_path_separators_do_not_show_folder(self):
         self.assert_document_failure('Q:\\private-folder\\doc.json','doc.json')
+        self.assert_document_failure('\\\\private-folder\\share\\doc.json','doc.json')
+
+    @unittest.skipIf(os.name == 'nt', 'double slash is a UNC path on Windows')
+    def test_double_slash_posix_document_keeps_basename(self):
+        with patch('editor3d_contracts.os.open', side_effect=OSError(errno.ENOENT, 'missing')):
+            for path in ('//private-folder/doc.json', Path('//private-folder/doc.json')):
+                with self.subTest(path=path):
+                    self.assert_document_failure(path, 'doc.json', reason=os.strerror(errno.ENOENT))
+
+    def test_document_admission_errors_keep_their_own_diagnosis(self):
+        # RigError also derives from ValueError and must retain its diagnosis.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'doc.json'
+            for payload in (b'', b' ' * (MAX_DOCUMENT_BYTES + 1)):
+                with self.subTest(size=len(payload)):
+                    path.write_bytes(payload)
+                    with self.assertRaises(RigError) as caught:
+                        load_document(path)
+                    self.assertEqual(caught.exception.report['code'], 'EDITOR3D_LIMIT')
+            path.write_bytes(b'{}')
+            for target, value, message in (
+                ('editor3d_contracts.Path.is_symlink', True, 'Editor document input must not be a symbolic link.'),
+                ('editor3d_contracts.stat.S_ISREG', False, 'Editor documents must be regular files.'),
+            ):
+                with self.subTest(target=target), patch(target, return_value=value):
+                    with self.assertRaises(RigError) as caught:
+                        load_document(path)
+                    self.assertEqual((caught.exception.report['code'], str(caught.exception)), ('EDITOR3D_FILE', message))
 
     def test_undecodable_document_bytes_do_not_show_folder(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -571,8 +571,10 @@ def load_document(path):
         reason = 'Invalid file path'
     else:
         return decode_json(payload)
-    # Windows rules split on both separators, so a foreign path is shortened too.
-    _error('FILE', 'Cannot open editor document: ' + reason, PureWindowsPath(path).name)
+    # Backslashes identify Windows-style paths even on a POSIX host. Otherwise
+    # use native rules, which preserve POSIX paths starting with two slashes.
+    name = PureWindowsPath(path).name if '\\' in os.fspath(path) else Path(path).name
+    _error('FILE', 'Cannot open editor document: ' + reason, name)
 
 
 def main(argv=None):
