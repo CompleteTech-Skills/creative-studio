@@ -206,15 +206,13 @@ class ParticleTests(unittest.TestCase):
         destination=self.root/'manifest-budget-cache'
         try:
             backend.bake(backend.simulate(prepared),destination)
-            target=destination/'particle-cache.json';manifest=core.parse(target.read_bytes())
-            manifest['usage']['padding']=''
-            remaining=40000-len(core.canonical(manifest))
+            target=destination/'particle-cache.json';base=target.read_bytes()
+            remaining=40000-len(base)
             self.assertGreater(remaining,0)
-            manifest['usage']['padding']='x'*remaining
-            target.write_bytes(core.canonical(manifest))
+            target.write_bytes(base+b' '*remaining)
             self.assertEqual(target.stat().st_size,40000)
             self.assertEqual(verify(destination)['status'],'hash-and-state-verified')
-            manifest['usage']['padding']+='x';target.write_bytes(core.canonical(manifest))
+            target.write_bytes(base+b' '*(remaining+1))
             reads=[];original_read=core._Reader.read
             def record_read(reader,name,*args,**kwargs):
                 reads.append(name)
@@ -443,7 +441,7 @@ class ParticleTests(unittest.TestCase):
             contacts=1,pairs=[['ball:9','floor']])
         events=core.parse((cache/'events.json').read_bytes())
         contact=dict(type='collision',component='ball',particle='ball:9',body='floor',
-            normal=[0.,1.,0.],penetration=0.,time=dict(numerator=2,denominator=1))
+            pass_index=0,normal=[0.,1.,0.],penetration=0.,time=dict(numerator=2,denominator=1))
         events['events'].insert(-1,contact)
         self._rewrite(cache,**{'physics_collision_native.py':helper,'report.json':report,'events.json':events})
         self.assertEqual(verify(cache)['status'],'hash-and-state-verified')
@@ -499,6 +497,296 @@ class ParticleTests(unittest.TestCase):
             with patch.object(sys,'argv',['particles','run',*map(str,paths),str(source),str(self.root/'out')]):
                 with self.assertRaisesRegex(core.BackendError,'bounded regular file'):main()
 
+    def _fake_pybullet(self,planes):
+        """Minimal PyBullet 3.2.7 stub returning exact plane contacts by body position."""
+        import types
+        binary=self.root/'fake_pybullet.so';binary.write_bytes(b'fake-pybullet')
+        module=types.SimpleNamespace(__file__=str(binary),DIRECT=2,GEOM_SPHERE=2,GEOM_BOX=3,
+            GEOM_CAPSULE=7,GEOM_CYLINDER=4,GEOM_MESH=5,GEOM_FORCE_CONCAVE_TRIMESH=1,
+            getAPIVersion=lambda:202010061,connect=lambda mode:0,disconnect=lambda **kw:None)
+        radii={};positions={};body_planes={};counter=[0]
+        def create_shape(kind,radius=1.,**kw):
+            counter[0]+=1;radii[counter[0]]=radius;return counter[0]
+        def create_array(**kw):
+            counter[0]+=1;return counter[0]
+        def create_body(baseMass=0,baseCollisionShapeIndex=0,basePosition=(0,0,0),**kw):
+            counter[0]+=1;bid=counter[0]
+            positions[bid]=list(basePosition)
+            if baseCollisionShapeIndex in radii:
+                radii[bid]=radii[baseCollisionShapeIndex]
+            else:
+                body_planes[bid]=planes[len(body_planes)]
+            return bid
+        def reset_pos(bid,pos,orn,**kw):positions[bid]=list(pos)
+        def closest(sphere,body,distance=0,**kw):
+            plane_y=body_planes[body];pos=positions[sphere];r=radii[sphere]
+            gap=pos[1]-r-plane_y
+            if gap<=distance:
+                return [(0,sphere,body,-1,-1,pos,[pos[0],plane_y,pos[2]],[0.,1.,0.],gap)]
+            return []
+        module.createCollisionShape=create_shape
+        module.createCollisionShapeArray=create_array
+        module.createMultiBody=create_body
+        module.resetBasePositionAndOrientation=reset_pos
+        module.getClosestPoints=closest
+        return module
+
+    def test_bounce_uses_collider_material_restitution_product(self):
+        from unittest.mock import patch
+        from physics_particle_example import build_inputs as example_inputs
+        from physics_particles import _check_history
+        from physics_particle_worker import ParticleError
+        demo_world,_,_=example_inputs('sparks',collision='bounce')
+        self.assertGreater(demo_world['materials'][0]['restitution'],0)
+        for floor_restitution,expected_vy in [(0.,0.),(.5,1.5),(.8,2.4)]:
+            with self.subTest(floor_restitution=floor_restitution):
+                world,settings,payloads=fixture()
+                world['gravity']=[0,0,0]
+                world['materials'][0]['restitution']=floor_restitution
+                world['components'][0].update(count=1,lifetime_seconds=3.,initial_velocity=[1.,-5.,0.],colliders=['floor'])
+                settings['emitters'][0].update(rate=dict(numerator=0,denominator=1),burst=1,restitution=.6,collision='bounce')
+                settings['world_sha256']=core.digest(core.canonical(world))
+                backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
+                self.addCleanup(backend.cleanup,prepared)
+                job=core.parse((prepared.root/'worker-job.json').read_bytes())
+                fake=self._fake_pybullet([0.])
+                with patch.dict(sys.modules,{'pybullet':fake}),patch('importlib.metadata.version',return_value='3.2.7'):
+                    result=run(job)
+                collisions=[e for e in result['events']['events'] if e['type']=='collision']
+                self.assertGreaterEqual(len(collisions),1)
+                self.assertEqual(collisions[0]['pass_index'],0)
+                final=result['particles']['samples'][-1]['particles'][0]
+                self.assertAlmostEqual(final['velocity'][0],1.,places=12)
+                self.assertAlmostEqual(final['velocity'][1],expected_vy,places=12)
+                _check_history(world,settings,result['particles']['samples'],result['events']['events'],result['report'])
+        # Two static colliders with distinct materials: worker must read the hit collider's material.
+        for target_restitution,other_restitution,expected_vy in [(0.,.5,0.),(.5,0.,1.5)]:
+            with self.subTest(target=target_restitution,other=other_restitution):
+                world,settings,payloads=fixture()
+                world['gravity']=[0,0,0]
+                second=deepcopy(world['bodies'][0])
+                second['id']='lower';second['colliders'][0]['id']='lower-collider';second['colliders'][0]['material']='other'
+                world['bodies'].append(second)
+                world['materials'][0]['restitution']=target_restitution
+                world['materials'].append(dict(world['materials'][0],id='other',restitution=other_restitution))
+                world['components'][0].update(count=1,lifetime_seconds=3.,initial_velocity=[0.,-5.,0.],colliders=['floor','lower'])
+                settings['emitters'][0].update(rate=dict(numerator=0,denominator=1),burst=1,restitution=.6,collision='bounce')
+                settings['world_sha256']=core.digest(core.canonical(world))
+                job=dict(world=world,settings=settings,
+                    emitters={'ball':dict(origin=[0.,3.,0.],vertices=[[0.,3.,0.]],triangles=[])},
+                    colliders=world['bodies'])
+                fake=self._fake_pybullet([0.,-5.])
+                with patch.dict(sys.modules,{'pybullet':fake}),patch('importlib.metadata.version',return_value='3.2.7'):
+                    result=run(job)
+                final=result['particles']['samples'][-1]['particles'][0]
+                self.assertAlmostEqual(final['velocity'][1],expected_vy,places=12)
+                _check_history(world,settings,result['particles']['samples'],result['events']['events'],result['report'])
+        # Missing or non-bullet-product material rejects in the worker.
+        job['world']['materials'][0]['combination']='average'
+        fake=self._fake_pybullet([0.,-5.])
+        with patch.dict(sys.modules,{'pybullet':fake}),patch('importlib.metadata.version',return_value='3.2.7'):
+            with self.assertRaises(ParticleError):run(job)
+        # Sparks bounce demo rebounds with its nonzero floor restitution, not when floor restitution is zero.
+        for override,expect_upward in ((None,True),(0.,False)):
+            with self.subTest(sparks_floor_restitution=override):
+                w,s,p=example_inputs('sparks',collision='bounce')
+                if override is not None:
+                    w['materials'][0]['restitution']=override
+                    s['world_sha256']=core.digest(core.canonical(w))
+                b=ParticleBackend();prep=b.prepare(w,s,p);self.addCleanup(b.cleanup,prep)
+                j=core.parse((prep.root/'worker-job.json').read_bytes())
+                fake=self._fake_pybullet([0.])
+                with patch.dict(sys.modules,{'pybullet':fake}),patch('importlib.metadata.version',return_value='3.2.7'):
+                    res=run(j)
+                self.assertGreater(res['report']['collision']['contacts'],0)
+                upward_late=any(pt['velocity'][1]>0 and pt['age']>1 for smp in res['particles']['samples'] for pt in smp['particles'])
+                self.assertEqual(upward_late,expect_upward)
+                _check_history(w,s,res['particles']['samples'],res['events']['events'],res['report'])
+
+    def test_manifest_usage_validation_rejects_failed_or_over_budget_process(self):
+        cache=self._cache()
+        manifest_path=cache/'particle-cache.json'
+        pristine=manifest_path.read_bytes()
+        world=core.parse((cache/'world.json').read_bytes())
+        mem_cap=world['budgets']['memory_bytes']
+        time_cap=world['budgets']['timeout_seconds']
+        for label,mutate,expected_code in [
+            ('nonzero_exit',lambda u:u.update(exit_code=2),'PARTICLE_CACHE'),
+            ('negative_exit',lambda u:u.update(exit_code=-1),'PARTICLE_CACHE'),
+            ('float_exit',lambda u:u.update(exit_code=0.0),'PARTICLE_CACHE'),
+            ('bool_exit',lambda u:u.update(exit_code=False),'PARTICLE_CACHE'),
+            ('memory_over_budget',lambda u:u.update(peak_memory_bytes=mem_cap+1),'PARTICLE_LIMIT'),
+            ('negative_memory',lambda u:u.update(peak_memory_bytes=-1),'PARTICLE_CACHE'),
+            ('float_memory',lambda u:u.update(peak_memory_bytes=1.0),'PARTICLE_CACHE'),
+            ('bool_memory',lambda u:u.update(peak_memory_bytes=True),'PARTICLE_CACHE'),
+            ('time_over_budget',lambda u:u.update(elapsed_seconds=time_cap+1),'PARTICLE_LIMIT'),
+            ('negative_time',lambda u:u.update(elapsed_seconds=-0.1),'PARTICLE_CACHE'),
+            ('bool_time',lambda u:u.update(elapsed_seconds=False),'PARTICLE_CACHE'),
+            ('unsupported_rss_with_nonzero_peak',lambda u:u.update(rss_monitor_supported=False,peak_memory_bytes=1024),'PARTICLE_CACHE'),
+            ('non_bool_rss_flag',lambda u:u.update(rss_monitor_supported=1),'PARTICLE_CACHE'),
+            ('extra_usage_key',lambda u:u.update(padding=''),'PARTICLE_CACHE'),
+            ('missing_exit_code',lambda u:u.pop('exit_code'),'PARTICLE_CACHE'),
+        ]:
+            with self.subTest(case=label):
+                manifest=core.parse(pristine)
+                mutate(manifest['usage'])
+                manifest_path.write_bytes(core.canonical(manifest))
+                with self.assertRaises(core.BackendError) as caught:verify(cache)
+                self.assertEqual(caught.exception.report['code'],expected_code)
+        # Non-Linux/macOS platforms report rss_monitor_supported=False with peak_memory_bytes=0.
+        manifest=core.parse(pristine)
+        manifest['usage'].update(rss_monitor_supported=False,peak_memory_bytes=0)
+        manifest_path.write_bytes(core.canonical(manifest))
+        self.assertEqual(verify(cache)['status'],'hash-and-state-verified')
+        manifest_path.write_bytes(pristine)
+        self.assertEqual(verify(cache)['status'],'hash-and-state-verified')
+
+    def test_contact_query_total_requires_exact_pass_reconstruction(self):
+        from physics_particles import _check_history
+        world,settings,payloads=fixture()
+        world['components'][0].update(count=1,colliders=['floor','floor'])
+        settings['emitters'][0].update(rate=dict(numerator=0,denominator=1),burst=1,collision='bounce')
+        settings['world_sha256']=core.digest(core.canonical(world))
+        with self.assertRaises(core.BackendError):admit(world,settings)
+
+        # Build a two-collider bounce history with one particle and two deep hits on the final tick.
+        world,settings,payloads=fixture()
+        second=deepcopy(world['bodies'][0])
+        second['id']='wall';second['colliders'][0]['id']='wall-collider'
+        world['bodies'].append(second)
+        world['components'][0].update(count=1,lifetime_seconds=3.,colliders=['floor','wall'])
+        settings['emitters'][0].update(rate=dict(numerator=0,denominator=1),burst=1,collision='bounce')
+        settings['world_sha256']=core.digest(core.canonical(world))
+        backend=ParticleBackend();prepared=backend.prepare(*fixture())
+        self.addCleanup(backend.cleanup,prepared)
+        cpu_world,cpu_settings,_=fixture()
+        cpu_world['components'][0].update(count=1,lifetime_seconds=3.)
+        cpu_settings['emitters'][0].update(rate=dict(numerator=0,denominator=1),burst=1)
+        cpu_settings['world_sha256']=core.digest(core.canonical(cpu_world))
+        job=core.parse((prepared.root/'worker-job.json').read_bytes())
+        job['world']=cpu_world;job['settings']=cpu_settings
+        base=run(job)
+        samples=base['particles']['samples']
+        helper=(Path(__file__).resolve().parents[1]/'scripts/physics_collision_native.py').read_bytes()
+        identity=dict(distribution='pybullet',version='3.2.7',mode='DIRECT',device='cpu',api_version=202010061,
+            binary_sha256='a'*64,helper_sha256=core.digest(helper))
+        # Every tick without contacts queries both colliders once; final tick replaces 2 queries with passes*2.
+        base_queries=(base['report']['particle_updates']+base['report']['births']-1)*2
+        stamp=dict(numerator=2,denominator=1)
+
+        def check_contacts(contacts_list,total_queries,mode='bounce'):
+            s=deepcopy(settings);s['emitters'][0]['collision']=mode
+            ev=deepcopy(base['events']['events'])+contacts_list
+            rep=deepcopy(base['report'])
+            rep['collision']=dict(method='discrete sphere/static overlap projection; no CCD',
+                backend=identity,queries=total_queries,contacts=len(contacts_list),
+                pairs=sorted({(c['particle'],c['body']) for c in contacts_list}))
+            rep['collision']['pairs']=[list(pair) for pair in rep['collision']['pairs']]
+            _check_history(world,s,samples,ev,rep)
+
+        same_pass=[
+            dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp),
+            dict(type='collision',component='ball',particle='ball:0',body='wall',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp),
+        ]
+        # Two deep hits in pass 0 -> pass 0 + clear pass 1 = 4 queries; 5 (odd) and 6 must fail.
+        check_contacts(same_pass,base_queries+4)
+        for bad_queries in (base_queries+2,base_queries+3,base_queries+5,base_queries+6):
+            with self.subTest(case='same_pass',queries=bad_queries):
+                with self.assertRaises(core.BackendError):check_contacts(same_pass,bad_queries)
+
+        two_passes=[
+            dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp),
+            dict(type='collision',component='ball',particle='ball:0',body='wall',pass_index=1,normal=[0.,1.,0.],penetration=.01,time=stamp),
+        ]
+        # Deep hit in pass 0 and deep hit in pass 1 -> passes 0, 1, clear pass 2 = 6 queries; 4 and 5 must fail.
+        check_contacts(two_passes,base_queries+6)
+        for bad_queries in (base_queries+4,base_queries+5,base_queries+7,base_queries+8):
+            with self.subTest(case='two_passes',queries=bad_queries):
+                with self.assertRaises(core.BackendError):check_contacts(two_passes,bad_queries)
+
+        # Invalid pass transitions, orderings, residuals, and non-settling pass 3.
+        for label,bad_events,bad_q in [
+            ('pass_3_unresolved',[
+                dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp),
+                dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=1,normal=[0.,1.,0.],penetration=.01,time=stamp),
+                dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=2,normal=[0.,1.,0.],penetration=.01,time=stamp),
+                dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=3,normal=[0.,1.,0.],penetration=.01,time=stamp),
+            ],base_queries+8),
+            ('pass_1_without_pass_0',[
+                dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=1,normal=[0.,1.,0.],penetration=.01,time=stamp),
+            ],base_queries+4),
+            ('skipped_pass_1',[
+                dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp),
+                dict(type='collision',component='ball',particle='ball:0',body='wall',pass_index=2,normal=[0.,1.,0.],penetration=.01,time=stamp),
+            ],base_queries+6),
+            ('residual_in_pass_1',[
+                dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp),
+                dict(type='collision',component='ball',particle='ball:0',body='wall',pass_index=1,normal=[0.,1.,0.],penetration=0.,time=stamp),
+            ],base_queries+4),
+            ('wrong_order_same_pass',[
+                dict(type='collision',component='ball',particle='ball:0',body='wall',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp),
+                dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp),
+            ],base_queries+4),
+            ('duplicate_body_same_pass',[
+                dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp),
+                dict(type='collision',component='ball',particle='ball:0',body='floor',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp),
+            ],base_queries+4),
+        ]:
+            with self.subTest(case=label):
+                with self.assertRaises(core.BackendError):check_contacts(bad_events,bad_q)
+        # Removal contact must occur on pass 0 and query exactly index+1 bodies on the final tick.
+        remove_contact=dict(type='collision',component='ball',particle='ball:0',body='wall',pass_index=0,normal=[0.,1.,0.],penetration=.01,time=stamp)
+        remove_death=dict(type='death',id='ball:0',component='ball',time=stamp,reason='collision')
+        rem_settings=deepcopy(settings);rem_settings['emitters'][0]['collision']='remove'
+        rem_samples=deepcopy(samples);rem_samples[-1]['particles']=[]
+        rem_events=deepcopy(base['events']['events'])+[remove_contact,remove_death]
+        rem_report=deepcopy(base['report']);rem_report['deaths']=1
+        rem_report['collision']=dict(method='discrete sphere/static overlap projection; no CCD',
+            backend=identity,queries=base_queries+2,contacts=1,pairs=[['ball:0','wall']])
+        _check_history(world,rem_settings,rem_samples,rem_events,rem_report)
+        bad_remove_pass=deepcopy(rem_events);bad_remove_pass[-2]['pass_index']=1
+        with self.assertRaises(core.BackendError):
+            _check_history(world,rem_settings,rem_samples,bad_remove_pass,rem_report)
+
+    def test_emission_capped_reports_suppressed_rate_births_after_full_burst(self):
+        cases=[
+            ('full_burst_with_rate_births',49,1,1,dict(numerator=10,denominator=1),dict(numerator=0,denominator=1),dict(numerator=1,denominator=1),['ball']),
+            ('full_burst_with_rate_birth_at_terminal',25,1,1,dict(numerator=1,denominator=1),dict(numerator=0,denominator=1),dict(numerator=2,denominator=1),['ball']),
+            ('full_burst_zero_rate',49,1,1,dict(numerator=0,denominator=1),dict(numerator=0,denominator=1),dict(numerator=1,denominator=1),[]),
+            ('full_burst_rate_hits_excluded_end',49,1,1,dict(numerator=1,denominator=1),dict(numerator=0,denominator=1),dict(numerator=1,denominator=1),[]),
+            ('full_burst_rate_after_terminal',25,1,1,dict(numerator=1,denominator=2),dict(numerator=0,denominator=1),dict(numerator=2,denominator=1),[]),
+            ('full_burst_starts_at_terminal',49,1,1,dict(numerator=10,denominator=1),dict(numerator=2,denominator=1),dict(numerator=3,denominator=1),[]),
+        ]
+        for label,frames,count,burst,rate,start,end,expected_capped in cases:
+            with self.subTest(case=label):
+                world,settings,payloads=fixture()
+                world['frame_range']['end']=frames
+                world['components'][0]['count']=count
+                settings['emitters'][0].update(burst=burst,rate=rate,start=start,end=end)
+                settings['world_sha256']=core.digest(core.canonical(world))
+                backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
+                self.addCleanup(backend.cleanup,prepared)
+                job=core.parse((prepared.root/'worker-job.json').read_bytes())
+                result=run(job)
+                self.assertEqual(result['report']['births'],1)
+                self.assertEqual(result['report']['emission_capped'],expected_capped)
+        # End-to-end bake and detached verification agree on full-burst rate capping.
+        world,settings,payloads=fixture()
+        world['components'][0]['count']=1
+        settings['emitters'][0].update(burst=1,rate=dict(numerator=10,denominator=1),
+            start=dict(numerator=0,denominator=1),end=dict(numerator=1,denominator=1))
+        settings['world_sha256']=core.digest(core.canonical(world))
+        backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
+        self.addCleanup(backend.cleanup,prepared)
+        cache=self.root/'capped-cache'
+        backend.bake(backend.simulate(prepared),cache)
+        report=core.parse((cache/'report.json').read_bytes())
+        self.assertEqual(report['emission_capped'],['ball'])
+        self.assertEqual(verify(cache)['status'],'hash-and-state-verified')
+        report['emission_capped']=[]
+        self._rewrite(cache,**{'report.json':report})
+        with self.assertRaises(core.BackendError):verify(cache)
+
     @unittest.skipUnless(__import__('os').environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1', 'real optional native tests opt in')
     def test_native_bounce_and_removal_use_real_bullet_contacts(self):
         import os
@@ -524,3 +812,22 @@ class ParticleTests(unittest.TestCase):
                     self.assertEqual(states['samples'][-1]['particles'],[])
                 self.assertEqual(backend.bake(prepared,self.root/mode)['status'],'hash-and-state-verified')
             finally:backend.cleanup(prepared)
+        # Measure rebound speed against zero and nonzero floor restitution under bullet-product.
+        for floor_restitution,expected_vy in ((0.,0.),(.5,1.5)):
+            with self.subTest(floor_restitution=floor_restitution):
+                world,settings,payloads=build_inputs('fountain',collision='bounce',frames=49)
+                world['gravity']=[0,0,0]
+                world['materials'][0]['restitution']=floor_restitution
+                world['components'][0].update(count=1,initial_velocity=[0.,-5.,0.])
+                settings['emitters'][0].update(shape='point',rate=dict(numerator=0,denominator=1),burst=1,spread=0.,drag=0.,restitution=.6)
+                settings['world_sha256']=core.digest(core.canonical(world))
+                backend=ParticleBackend(interpreter);prepared=backend.prepare(world,settings,payloads)
+                try:
+                    backend.simulate(prepared)
+                    states=core.parse((prepared.root/'particles.json').read_bytes())
+                    events=core.parse((prepared.root/'events.json').read_bytes())['events']
+                    self.assertTrue(any(e['type']=='collision' for e in events))
+                    final=states['samples'][-1]['particles'][0]
+                    self.assertAlmostEqual(final['velocity'][1],expected_vy,places=6)
+                    self.assertEqual(backend.bake(prepared,self.root/('rebound-'+str(floor_restitution)))['status'],'hash-and-state-verified')
+                finally:backend.cleanup(prepared)

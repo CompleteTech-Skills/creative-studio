@@ -69,7 +69,8 @@ def admit(world,settings):
     for c in components.values():
         core.require(c['radius']<=100 and c['mass']<=1e6 and max(map(abs,c['initial_velocity']))<=10000,
             'PARTICLE_LIMIT','Particle radius, mass or velocity exceeds the admitted bound.')
-        core.require(set(c['colliders'])<= {b['id'] for b in world['bodies']},'PARTICLE_COLLISION_UNSUPPORTED','Collider reference is outside the admitted bodies.')
+        core.require(len(set(c['colliders']))==len(c['colliders']) and set(c['colliders'])<= {b['id'] for b in world['bodies']},
+            'PARTICLE_COLLISION_UNSUPPORTED','Collider references must be distinct admitted bodies.')
     for emitter in settings['emitters']:
         for field in ('rate','start','end'):
             emitter[field]={k:int(v) for k,v in emitter[field].items()}
@@ -280,13 +281,13 @@ def _check_sample(sample,frame,at,active,components):
             'Particle numerical state is invalid.')
 
 
-def _check_collision(collision,enabled,pairs,contacts,min_queries,max_queries):
+def _check_collision(collision,enabled,pairs,contacts,queries):
     from physics_particle_worker import MAX_CONTACT_QUERIES
     _output(type(collision) is dict and set(collision)=={'backend','method','contacts','queries','pairs'} and
         collision['method']=='discrete sphere/static overlap projection; no CCD' and
         type(collision['contacts']) is int and collision['contacts']==contacts and
         collision['pairs']==[list(pair) for pair in sorted(pairs)] and
-        type(collision['queries']) is int and min_queries<=collision['queries']<=min(max_queries,MAX_CONTACT_QUERIES),
+        type(collision['queries']) is int and collision['queries']==queries and queries<=MAX_CONTACT_QUERIES,
         'Collision totals or pairs differ from events.')
     backend=collision['backend']
     if not enabled:
@@ -300,6 +301,18 @@ def _check_collision(collision,enabled,pairs,contacts,min_queries,max_queries):
         'Missing or invalid PyBullet DIRECT identity.')
 
 
+def _check_usage(usage,budget):
+    core.require(type(usage) is dict and set(usage)=={'elapsed_seconds','peak_memory_bytes','exit_code','rss_monitor_supported'} and
+        type(usage['exit_code']) is int and usage['exit_code']==0 and
+        type(usage['peak_memory_bytes']) is int and usage['peak_memory_bytes']>=0 and
+        type(usage['elapsed_seconds']) in (int,float) and math.isfinite(usage['elapsed_seconds']) and usage['elapsed_seconds']>=0 and
+        type(usage['rss_monitor_supported']) is bool and
+        (usage['rss_monitor_supported'] or usage['peak_memory_bytes']==0),
+        'PARTICLE_CACHE','Invalid or failed worker process usage record.')
+    core.require(usage['peak_memory_bytes']<=budget['memory_bytes'] and usage['elapsed_seconds']<=budget['timeout_seconds'],
+        'PARTICLE_LIMIT','Recorded worker usage exceeds world memory or time budget.')
+
+
 def _check_history(world,settings,samples,events,report):
     """Walk the worker clock in order, consuming contacts before expiry and after birth."""
     from physics_particle_worker import timeline,rational,ParticleError,REPORT_IDENTITY
@@ -311,7 +324,7 @@ def _check_history(world,settings,samples,events,report):
     modes={e['component']:e['collision'] for e in settings['emitters']}
     active={}
     pairs=set()
-    cursor=contacts=min_queries=max_queries=peak=updates=0
+    cursor=contacts=queries=peak=updates=0
 
     def consume(expected):
         nonlocal cursor
@@ -324,20 +337,23 @@ def _check_history(world,settings,samples,events,report):
         consume(dict(type='death',id=identifier,component=component,time=stamp,reason=reason))
 
     def resolve(identifier):
-        nonlocal cursor,contacts,min_queries,max_queries
+        nonlocal cursor,contacts,queries
         component,_=active[identifier]
         bodies=components[component]['colliders']
         if not bodies:return
         # Only penetrations deeper than the worker tolerance cause another pass.
-        last=-1
-        passes=deep=0
+        expected_pass=0
+        last_body=-1
+        pass_deep=False
+        deep_passes=0
         while cursor<len(events):
             event=events[cursor]
             if event.get('type')!='collision' or event.get('particle')!=identifier or event.get('time')!=stamp:
                 break
-            _output(set(event)=={'type','particle','component','body','time','normal','penetration'}
+            _output(set(event)=={'type','particle','component','body','time','pass_index','normal','penetration'}
                 and event['component']==component and event['body'] in bodies
                 and core.canonical(event['time'])==core.canonical(stamp)
+                and type(event['pass_index']) is int and 0<=event['pass_index']<=2
                 and _vector(event['normal']) and abs(sum(x*x for x in event['normal'])-1)<=1e-5
                 and type(event['penetration']) in (float,int) and event['penetration']>=0,
                 'Invalid particle contact.')
@@ -345,24 +361,29 @@ def _check_history(world,settings,samples,events,report):
             contacts+=1
             pairs.add((identifier,event['body']))
             index=bodies.index(event['body'])
+            pass_index=event['pass_index']
             if modes[component]=='remove':
-                min_queries+=index+1
-                max_queries+=index+1
+                _output(pass_index==0,'Removal contact must occur on the initial pass.')
+                queries+=index+1
                 die(identifier,'collision')
                 return
-            if index<=last:
-                passes+=1
-                _output(deep>=passes,'Repeated contact without projection.')
-            last=index
-            if event['penetration']>1e-7:
-                deep+=1
+            if pass_index==expected_pass:
+                _output(index>last_body,'Contacts within a pass must follow collider order.')
             else:
-                _output(passes==0,'Residual contact after projection.')
-        # Multiple colliders can generate several deep contacts on one pass.
-        minimum=passes+1+bool(deep)
-        _output(minimum<=4,'Too many contact passes.')
-        min_queries+=minimum*len(bodies)
-        max_queries+=min(4,deep+1)*len(bodies)
+                _output(pass_index==expected_pass+1 and pass_deep,'Invalid contact pass transition.')
+                expected_pass=pass_index
+                pass_deep=False
+            last_body=index
+            if event['penetration']>1e-7:
+                if not pass_deep:
+                    deep_passes+=1
+                pass_deep=True
+            else:
+                _output(pass_index==0,'Residual contact after projection.')
+        # Each deep pass triggers a following pass; a completed tick ends with a clear pass.
+        passes=deep_passes+1
+        _output(passes<=4,'Too many contact passes.')
+        queries+=passes*len(bodies)
 
     for at in ordered:
         stamp=rational(at)
@@ -388,7 +409,7 @@ def _check_history(world,settings,samples,events,report):
         type(report['elapsed_seconds']) in (float,int) and report['elapsed_seconds']>=0 and
         core.canonical({k:report[k] for k in expected})==core.canonical(expected),
         'Solver identity or totals differ from the particle timeline.')
-    _check_collision(report.get('collision'),any(m!='none' for m in modes.values()),pairs,contacts,min_queries,max_queries)
+    _check_collision(report.get('collision'),any(m!='none' for m in modes.values()),pairs,contacts,queries)
 
 
 def _read_results(root,world,settings):
@@ -437,6 +458,7 @@ def _verify_snapshot(root):
             len(manifest_bytes)<=budget['bake_file_bytes'] and
             all(item['bytes']<=budget['bake_file_bytes'] for item in manifest['files']),
             'PARTICLE_LIMIT','Published particle cache exceeds retained world file or aggregate budgets.')
+        _check_usage(manifest['usage'],budget)
     sources={name[7:] for name in names if name.startswith('inputs/')}
     job,fixture=_admit_sources(root/'inputs',world,settings,manifest['project_manifest'],sources)
     core.require(fixture is manifest['fixture'],'PARTICLE_CACHE','Fixture provenance differs.')
@@ -498,6 +520,7 @@ def verify(root):
             len(manifest_bytes)<=budget['bake_file_bytes'] and
             all(item['bytes']<=budget['bake_file_bytes'] for item in manifest['files']),
             'PARTICLE_LIMIT','Published particle cache exceeds retained world file or aggregate budgets.')
+        _check_usage(manifest.get('usage'),budget)
         sources={n[7:]:e['bytes'] for n,e in entries.items() if n.startswith('inputs/')}
         _source_limits(sources)
         expected={'world.json','settings.json','worker.py','worker-job.json'}|OUTPUTS

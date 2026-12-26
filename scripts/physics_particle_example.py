@@ -13,6 +13,7 @@ def build_inputs(kind='fountain', *, collision='bounce', frames=73):
         raise ValueError('Select fountain or sparks.')
     world,payloads=native_inputs(frames=frames)
     world['bodies']=[world['bodies'][1]]
+    world['materials'][0]['restitution']=.8
     world['solver'].update(backend='particles-native',adapter_version=VERSION,required_categories=['particles','rigid-body'])
     world['components']=[dict(id='ball',category='particles',geometry='ball-asset',count=64,lifetime_seconds=2.5,
         seed=917,mass=.01,radius=.025,initial_velocity=[0.,4. if kind=='fountain' else 1.,0.],

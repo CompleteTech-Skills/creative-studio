@@ -220,6 +220,7 @@ class _Contacts:
         self.p = None
         self.client = None
         self.bodies = {}
+        self.restitutions = {}
         self.spheres = {}
         self.queries = 0
         self.count = 0
@@ -248,9 +249,17 @@ class _Contacts:
             body_records = job.get('colliders', [])
             require(type(body_records) is list and 1 <= len(body_records) <= 32,
                     'PARTICLE_COLLISION_BODIES', 'Collision jobs require 1..32 admitted static bodies.')
+            raw_materials = job['world'].get('materials')
+            require(type(raw_materials) is list, 'PARTICLE_COLLISION_MATERIAL',
+                    'Collision jobs require declared physical materials.')
+            materials = {}
+            for material in raw_materials:
+                require(type(material) is dict and type(material.get('id')) is str and material['id'] not in materials,
+                        'PARTICLE_COLLISION_MATERIAL', 'Invalid or duplicate physical material.')
+                materials[material['id']] = material
             root = Path(__file__).resolve().parent
             with tempfile.TemporaryDirectory(dir=root) as scratch:
-                self._build_bodies(body_records, helper, Path(scratch))
+                self._build_bodies(body_records, materials, helper, Path(scratch))
             requested = {body for key,setting in settings.items() if setting['collision'] != 'none'
                          for body in components[key]['colliders']}
             require(requested == set(self.bodies), 'PARTICLE_COLLISION_BODIES',
@@ -267,7 +276,7 @@ class _Contacts:
             self.close()
             raise
 
-    def _build_bodies(self, body_records, helper, root):
+    def _build_bodies(self, body_records, materials, helper, root):
         p = self.p
         for body in body_records:
             identifier = body['id']
@@ -278,6 +287,11 @@ class _Contacts:
             collider = body['colliders'][0]
             require(collider['group'] == 1 and collider['mask'] == 0xffffffff and not collider['sensor'],
                     'PARTICLE_COLLISION_FILTER', 'Particle contacts currently require default nonsensor filters.')
+            material = materials.get(collider.get('material'))
+            require(type(material) is dict and material.get('combination') == 'bullet-product',
+                    'PARTICLE_COLLISION_MATERIAL', 'Collider requires an admitted bullet-product physical material.')
+            restitution = _positive(material.get('restitution'), 'collider restitution', zero=True)
+            require(restitution <= 1, 'PARTICLE_COLLISION_MATERIAL', 'Collider restitution exceeds one.')
             shape = helper.collision_build_shape(p, self.client, collider, root)
             translation = vector(body['transform']['translation'])
             rotation = body['transform']['rotation']
@@ -290,6 +304,7 @@ class _Contacts:
             require(type(native) is int and native >= 0, 'PARTICLE_COLLISION_BACKEND',
                     'Bullet rejected a static collision body.')
             self.bodies[identifier] = native
+            self.restitutions[identifier] = restitution
 
     def close(self):
         if self.p is not None and self.client is not None:
@@ -343,13 +358,14 @@ class _Contacts:
                 self.count += 1
                 self.pairs.add((particle['id'],identifier))
                 events.append({'type':'collision','particle':particle['id'],'component':particle['component'],
-                    'body':identifier,'time':rational(at),'normal':normal,'penetration':max(0.,-distance)})
+                    'body':identifier,'time':rational(at),'pass_index':pass_index,'normal':normal,'penetration':max(0.,-distance)})
                 if setting['collision'] == 'remove':
                     return events, True
                 particle['position'] = [particle['position'][i]+normal[i]*(-distance+1e-9) for i in range(3)]
                 inward = sum(particle['velocity'][i]*normal[i] for i in range(3))
                 if inward < 0:
-                    particle['velocity'] = [particle['velocity'][i]-(1+setting['restitution'])*inward*normal[i]
+                    restitution = setting['restitution'] * self.restitutions[identifier]
+                    particle['velocity'] = [particle['velocity'][i]-(1+restitution)*inward*normal[i]
                                             for i in range(3)]
             if not penetrated:
                 break
@@ -388,14 +404,13 @@ def timeline(world, settings):
         limit = _integer(component['count'], 'component count', MAX_PARTICLES)
         birth_times = [start]*min(burst, limit) if start <= terminal else []
         remaining = limit-len(birth_times)
-        if rate and remaining and start < terminal:
+        if rate and start < terminal:
             # End is half-open; rate emissions start one period after start.
-            possible = max(0, math.ceil((min(end, terminal+step)-start)*rate)-1)
-            possible = min(possible, math.floor((terminal-start)*rate))
-            birth_times.extend(start+Fraction(i,1)/rate for i in range(1, min(remaining,possible)+1))
+            possible = max(0, min(math.ceil((end-start)*rate)-1, math.floor((terminal-start)*rate)))
+            birth_times.extend(start+Fraction(i,1)/rate for i in range(1, min(remaining, possible)+1))
             if possible > remaining:
                 capped.append(identifier)
-        if burst > limit:
+        if start <= terminal and burst > limit:
             capped.append(identifier)
         for index, born in enumerate(birth_times):
             if born >= end or born > terminal:
@@ -458,17 +473,19 @@ def run(job, *, cancel=None):
         component = components[identifier]
         require(component['category'] == 'particles', 'PARTICLE_CAPABILITY', 'Only particle components are supported.')
         require(setting['collision'] in ('none', 'bounce', 'remove') and
+                type(component['colliders']) is list and all(type(b) is str for b in component['colliders']) and
+                len(set(component['colliders'])) == len(component['colliders']) and
                 ((setting['collision'] == 'none') == (not component['colliders'])),
-                'PARTICLE_COLLISION_UNSUPPORTED', 'Collision mode and explicit body references must agree.')
+                'PARTICLE_COLLISION_UNSUPPORTED', 'Collision mode and distinct explicit body references must agree.')
         component['mass'] = _positive(component['mass'], 'particle mass')
         component['radius'] = _positive(component['radius'], 'particle radius')
         component['initial_velocity'] = vector(component['initial_velocity'])
         _integer(component['seed'], 'emitter seed', 2**31-1, zero=True)
         spread = _positive(setting['spread'], 'spread', zero=True)
         require(spread <= math.pi, 'PARTICLE_SETTING', 'Spread must not exceed pi radians.')
-        setting = dict(setting, spread=spread, drag=_positive(setting['drag'], 'drag', zero=True))
-        _positive(setting['restitution'], 'restitution', zero=True)
-        require(setting['restitution'] <= 1, 'PARTICLE_SETTING', 'Restitution exceeds one.')
+        restitution = _positive(setting['restitution'], 'restitution', zero=True)
+        require(restitution <= 1, 'PARTICLE_SETTING', 'Restitution exceeds one.')
+        setting = dict(setting, spread=spread, drag=_positive(setting['drag'], 'drag', zero=True), restitution=restitution)
         mesh = _mesh(job['emitters'][identifier])
         require(setting['shape'] in ('point', 'box', 'sphere', 'mesh-surface'), 'PARTICLE_SHAPE',
                 'Unknown emitter shape.')
