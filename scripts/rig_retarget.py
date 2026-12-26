@@ -11,6 +11,12 @@ from rig_math import decompose, qinverse, qmul, quaternion
 from rig_skeleton import evaluate_fk, hierarchy_order, neutral_pose
 
 
+def _height(geometry) -> float:
+    """Vertical extent across the meshes that have vertices; zero when none do."""
+    levels = [mesh.positions[:, 1] for mesh in geometry.meshes if len(mesh.positions)]
+    return max(y.max() for y in levels)-min(y.min() for y in levels) if levels else 0.
+
+
 def _roles(rig):
     result = {}
     for bone in rig.skeleton['bones']:
@@ -30,8 +36,7 @@ def build_retarget_profile(source, target, *, partial=False, morph_mapping=None)
             'RIG_RETARGET_ROOT', 'Retarget requires a semantic root correspondence.')
     sw, tw = evaluate_fk(source.skeleton), evaluate_fk(target.skeleton)
     offsets = {a: quaternion(qmul(qinverse(decompose(sw[a])['rotation']), decompose(tw[b])['rotation'])).tolist() for a, b in mapping.items()}
-    source_height = max(m.positions[:, 1].max() for m in source.geometry.meshes)-min(m.positions[:, 1].min() for m in source.geometry.meshes)
-    target_height = max(m.positions[:, 1].max() for m in target.geometry.meshes)-min(m.positions[:, 1].min() for m in target.geometry.meshes)
+    source_height, target_height = _height(source.geometry), _height(target.geometry)
     require(source_height > 1e-6 and target_height > 1e-6, 'RIG_RETARGET_SCALE', 'Retarget requires measurable character height.')
     result = dict(schema_version=1, kind='hatch-3d-retarget-profile', id=source.manifest['id']+'-to-'+target.manifest['id'],
         source_rig=source.manifest['id'], target_rig=target.manifest['id'],
