@@ -12,7 +12,7 @@ permissions:
 jobs:
   silent-media:
     name: Actual silent media and legacy review movie
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, cs-linux]
     timeout-minutes: 15
     defaults:
       run:
