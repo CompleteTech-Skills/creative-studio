@@ -39,9 +39,13 @@ Hard edges and facial semantics are not inferred from an unannotated mesh.
 
 The remesher checks consistent manifold edges, vertex links, duplicate/degenerate
 faces, component count, Euler characteristic per component and surviving-face
-orientation. `repair_mesh` delegates the selected cleanup and orientation
-flags to the existing native copy-based topology operations. Hole filling
-remains the explicitly selected native
+orientation. Local clustering faults (duplicate, degenerate or flipped faces,
+non-manifold edges or links, boundary mismatches or leftover isolated vertices)
+are repaired by splitting only the offending multi-vertex clusters while keeping
+protected vertices fixed; grids that collapse a component or change its Euler
+characteristic are still rejected. `repair_mesh` delegates the selected cleanup
+and orientation flags to the existing native copy-based topology operations.
+Hole filling remains the explicitly selected native
 `fill_planar_hole` workflow. Robust self-intersection detection is unavailable.
 
 Quality reports retain the selected distance/silhouette thresholds, normal

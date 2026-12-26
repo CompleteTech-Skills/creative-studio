@@ -164,4 +164,93 @@ class Remesh(unittest.TestCase):
         np.testing.assert_allclose(fine.mesh.positions,mesh.positions,atol=1e-15)
         np.testing.assert_array_equal(fine.mesh.triangles,mesh.triangles)
 
+    def test_dense_pinned_sphere_repairs_local_faults_across_cells(self):
+        from model3d_geometry import sphere
+        mesh=sphere(.5,segments=128,rings=64,name='dense')
+        mesh.attributes={}
+        rng=np.random.default_rng(42)
+        pins2=[int(i) for i in rng.choice(len(mesh.positions),size=2,replace=False)]
+        pins10=[int(i) for i in rng.choice(len(mesh.positions),size=10,replace=False)]
+        # Clean dense sphere previously failed at 0.04 (duplicate faces) and 0.20 (leftover vertex).
+        for cell in (.04,.20):
+            clean=vertex_cluster_remesh(mesh,cell_size=cell,source_version='v1')
+            self.assertLess(len(clean.mesh.triangles),len(mesh.triangles))
+            self.assertEqual(clean.report['components'],1)
+        for pins in (pins2,pins10):
+            counts=[]
+            for cell in (.04,.08,.16):
+                result=vertex_cluster_remesh(mesh,cell_size=cell,source_version='v1',protected_vertices=pins)
+                counts.append(len(result.mesh.triangles))
+                self.assertEqual(result.report['components'],1)
+                self.assertLessEqual(result.report['max_vertex_displacement'],np.sqrt(3)*cell+1e-12)
+                for p in pins:
+                    self.assertTrue(np.any(np.all(result.mesh.positions==mesh.positions[p],axis=1)))
+            self.assertGreater(len(mesh.triangles),counts[0])
+            self.assertGreater(counts[0],counts[1])
+            self.assertGreater(counts[1],counts[2])
+        # Determinism on a mesh that requires local cluster splitting.
+        first=vertex_cluster_remesh(mesh,cell_size=.08,source_version='v1',protected_vertices=pins10)
+        second=vertex_cluster_remesh(mesh,cell_size=.08,source_version='v1',protected_vertices=pins10)
+        np.testing.assert_array_equal(first.mesh.positions,second.mesh.positions)
+        np.testing.assert_array_equal(first.mesh.triangles,second.mesh.triangles)
+
+    def test_dense_noisy_and_rotated_spheres_repair_locally(self):
+        from model3d_geometry import sphere
+        base=sphere(.5,segments=128,rings=64,name='dense')
+        base.attributes={}
+        rng=np.random.default_rng(7)
+        noisy=copy.deepcopy(base)
+        noisy.positions=noisy.positions*(1.+rng.uniform(-.005,.005,size=(len(noisy.positions),1)))
+        a,b,g=.37,.51,.23
+        rx=np.array([[1.,0.,0.],[0.,np.cos(a),-np.sin(a)],[0.,np.sin(a),np.cos(a)]])
+        ry=np.array([[np.cos(b),0.,np.sin(b)],[0.,1.,0.],[-np.sin(b),0.,np.cos(b)]])
+        rz=np.array([[np.cos(g),-np.sin(g),0.],[np.sin(g),np.cos(g),0.],[0.,0.,1.]])
+        rotated=copy.deepcopy(base)
+        rotated.positions=rotated.positions@(rx@ry@rz).T
+        for label,mesh in (('noisy',noisy),('rotated',rotated)):
+            with self.subTest(case=label):
+                counts=[]
+                for cell in (.04,.08,.16):
+                    result=vertex_cluster_remesh(mesh,cell_size=cell,source_version='v1')
+                    counts.append(len(result.mesh.triangles))
+                    self.assertEqual(result.report['components'],1)
+                    self.assertEqual(result.report['protected_boundary_vertices'],0)
+                    self.assertLessEqual(result.report['max_vertex_displacement'],np.sqrt(3)*cell+1e-12)
+                self.assertGreater(len(mesh.triangles),counts[0])
+                self.assertGreater(counts[0],counts[1])
+                self.assertGreater(counts[1],counts[2])
+
+    def test_dense_open_bowl_with_pins_preserves_boundary_and_pins(self):
+        from model3d_geometry import sphere
+        base=sphere(.5,segments=96,rings=48,name='bowl')
+        keep=np.all(base.positions[base.triangles,1]<=.05,axis=1)
+        used,inverse=np.unique(base.triangles[keep],return_inverse=True)
+        a,b=.41,.29
+        rx=np.array([[1.,0.,0.],[0.,np.cos(a),-np.sin(a)],[0.,np.sin(a),np.cos(a)]])
+        ry=np.array([[np.cos(b),0.,np.sin(b)],[0.,1.,0.],[-np.sin(b),0.,np.cos(b)]])
+        bowl=Mesh('bowl',base.positions[used]@(rx@ry).T,inverse.reshape(-1,3))
+        rng=np.random.default_rng(11)
+        pins=[int(i) for i in rng.choice(len(bowl.positions),size=5,replace=False)]
+        counts=[]
+        for cell in (.08,.16):
+            result=vertex_cluster_remesh(bowl,cell_size=cell,source_version='v1',protected_vertices=pins)
+            counts.append(len(result.mesh.triangles))
+            self.assertEqual(result.report['components'],1)
+            self.assertGreater(result.report['protected_boundary_vertices'],0)
+            for p in pins:
+                self.assertTrue(np.any(np.all(result.mesh.positions==bowl.positions[p],axis=1)))
+        self.assertGreater(len(bowl.triangles),counts[0])
+        self.assertGreater(counts[0],counts[1])
+
+    def test_collapsed_component_still_rejected(self):
+        from model3d_geometry import sphere
+        large=sphere(.5,segments=24,rings=12,name='large');large.attributes={}
+        small=sphere(.02,segments=8,rings=4,name='small');small.attributes={}
+        small.positions=small.positions+np.array([2.,0.,0.])
+        combined=Mesh('two',np.vstack([large.positions,small.positions]),
+                      np.vstack([large.triangles,small.triangles+len(large.positions)]))
+        with self.assertRaises(RigError) as error:
+            vertex_cluster_remesh(combined,cell_size=.1,source_version='v1')
+        self.assertEqual(error.exception.report['code'],'MODEL3D_REMESH_TOPOLOGY')
+
 if __name__=='__main__':unittest.main()

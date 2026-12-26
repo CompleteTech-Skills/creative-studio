@@ -36,31 +36,128 @@ def _edges(faces):
 
 
 
-def _vertex_links(faces):
+def _bad_link_vertices(faces):
     links={}
     for a,b,c in faces:
-        for vertex,left,right in [(a,b,c),(b,c,a),(c,a,b)]:
-            graph=links.setdefault(int(vertex),{})
-            graph.setdefault(int(left),set()).add(int(right))
-            graph.setdefault(int(right),set()).add(int(left))
-    for graph in links.values():
+        a,b,c=int(a),int(b),int(c)
+        for vertex,left,right in ((a,b,c),(b,c,a),(c,a,b)):
+            graph=links.setdefault(vertex,{})
+            graph.setdefault(left,set()).add(right)
+            graph.setdefault(right,set()).add(left)
+    bad=[]
+    for vertex,graph in links.items():
         degrees=[len(neighbors) for neighbors in graph.values()]
-        require(max(degrees)<=2 and sum(d==1 for d in degrees) in (0,2),
-                'MODEL3D_REMESH_TOPOLOGY','Vertex links must be simple manifold cycles or boundary paths.')
+        if max(degrees)>2 or sum(d==1 for d in degrees) not in (0,2):
+            bad.append((vertex,'Vertex links must be simple manifold cycles or boundary paths.'))
+            continue
         pending=[next(iter(graph))];seen=set()
         while pending:
-            vertex=pending.pop()
-            if vertex not in seen:seen.add(vertex);pending.extend(graph[vertex]-seen)
-        require(len(seen)==len(graph),'MODEL3D_REMESH_TOPOLOGY','Pinched/disconnected vertex fans are unsupported.')
+            current=pending.pop()
+            if current not in seen:seen.add(current);pending.extend(graph[current]-seen)
+        if len(seen)!=len(graph):
+            bad.append((vertex,'Pinched/disconnected vertex fans are unsupported.'))
+    return bad
+
+
+def _vertex_links(faces):
+    bad=_bad_link_vertices(faces)
+    if bad:
+        require(False,'MODEL3D_REMESH_TOPOLOGY',bad[0][1])
+
+
+def _cluster_position(v, indices):
+    if len(indices)==1:
+        return v[indices[0]].copy()
+    anchor=v[indices[0]]
+    with np.errstate(over='ignore',invalid='ignore'):
+        offsets=v[indices]-anchor
+    require(np.isfinite(offsets).all(),'MODEL3D_REMESH_PARAMETER','Cluster extent exceeds finite precision.')
+    # Divide before summing so a large finite cluster cannot overflow.
+    center=anchor+np.sum(offsets/len(indices),axis=0)
+    require(np.isfinite(center).all(),'MODEL3D_REMESH_PARAMETER','Cluster positions overflowed.')
+    return center
+
+
+def _vertex_neighbors(vertex_count, faces):
+    neighbors=[set() for _ in range(vertex_count)]
+    for a,b,c in faces:
+        a,b,c=int(a),int(b),int(c)
+        neighbors[a].add(b);neighbors[a].add(c)
+        neighbors[b].add(a);neighbors[b].add(c)
+        neighbors[c].add(a);neighbors[c].add(b)
+    return neighbors
+
+
+def _split_cluster(indices, v, neighbors):
+    if len(indices)<=2:
+        return [[i] for i in indices]
+    # Separate disconnected surface patches inside the same cell first.
+    member_set=set(indices)
+    seen=set()
+    groups=[]
+    for start in indices:
+        if start in seen:
+            continue
+        stack=[start];seen.add(start);group=[]
+        while stack:
+            current=stack.pop();group.append(current)
+            for nb in neighbors[current]:
+                if nb in member_set and nb not in seen:
+                    seen.add(nb);stack.append(nb)
+        group.sort()
+        groups.append(group)
+    if len(groups)>1:
+        return groups
+    # Bisect a connected cluster along its longest local bounding-box axis.
+    points=v[indices]
+    anchor=points[0]
+    with np.errstate(over='ignore',invalid='ignore'):
+        local=points-anchor
+        lo=local.min(axis=0)
+        hi=local.max(axis=0)
+        span=hi-lo
+    if not np.isfinite(span).all():
+        local=local*0.5
+        lo=local.min(axis=0)
+        hi=local.max(axis=0)
+        span=hi-lo
+    if not np.any(span>0):
+        half=len(indices)//2
+        return [indices[:half],indices[half:]]
+    axis=int(np.argmax(span))
+    half=span[axis]*0.5
+    mask=(local[:,axis]-lo[axis])>=half if half>0 else local[:,axis]>lo[axis]
+    left=[idx for idx,flag in zip(indices,mask) if not flag]
+    right=[idx for idx,flag in zip(indices,mask) if flag]
+    if not left or not right:
+        half_n=len(indices)//2
+        return [indices[:half_n],indices[half_n:]]
+    return [left,right]
+
+
+def _flag_incident_clusters(triangles, edge_set, members, bad):
+    mask=np.zeros(len(members),dtype=bool)
+    for a,b in edge_set:
+        mask[a]=True;mask[b]=True
+    for idx in np.flatnonzero(mask[triangles].sum(axis=1)>=2):
+        a,b,c=int(triangles[idx,0]),int(triangles[idx,1]),int(triangles[idx,2])
+        if ((min(a,b),max(a,b)) in edge_set
+                or (min(b,c),max(b,c)) in edge_set
+                or (min(c,a),max(c,a)) in edge_set):
+            for cluster in (a,b,c):
+                if len(members[cluster])>1:
+                    bad.add(cluster)
 
 
 def vertex_cluster_remesh(mesh: Mesh, *, cell_size, source_version, limits=None, protected_vertices=()) -> RemeshResult:
     """Cluster vertices into explicit Cartesian cells within each source component.
 
-    All open-boundary vertices remain fixed and distinct. Rejects component loss,
-    topology defects, flipped surviving faces and changed boundary edges. Reports
+    All open-boundary and explicitly protected vertices remain fixed and distinct.
+    Local clustering defects (duplicate, degenerate or flipped faces, non-manifold
+    edges or links, boundary changes or leftover isolated vertices) are repaired
+    by splitting only the offending multi-vertex clusters. Global topology loss
+    (component collapse or Euler characteristic change) is still rejected. Reports
     vertex correspondence displacement, not Hausdorff or silhouette certification.
-    A coarse grid may be rejected; retrying with a smaller explicit cell is safe.
     """
     budget=dict(DEFAULT_LIMITS)
     require(limits is None or isinstance(limits,dict),'MODEL3D_REMESH_LIMIT','Limits must be a mapping.')
@@ -127,40 +224,133 @@ def vertex_cluster_remesh(mesh: Mesh, *, cell_size, source_version, limits=None,
         j=buckets[key];mapping[i]=j;members[j].append(i)
     # Singletons (including protected boundaries) are copied bit-for-bit. Other
     # centroids use local offsets, retaining precision far from the world origin.
-    positions=[]
-    for indices in members:
-        if len(indices)==1:
-            positions.append(v[indices[0]].copy())
-        else:
-            anchor=v[indices[0]]
-            with np.errstate(over='ignore',invalid='ignore'):
-                offsets=v[indices]-anchor
-            require(np.isfinite(offsets).all(),'MODEL3D_REMESH_PARAMETER','Cluster extent exceeds finite precision.')
-            # Divide before summing so a large finite cluster cannot overflow.
-            center=anchor+np.sum(offsets/len(indices),axis=0)
-            positions.append(center)
-    positions=np.array(positions)
-    require(np.isfinite(positions).all(),'MODEL3D_REMESH_PARAMETER','Cluster positions overflowed.')
-    remapped=mapping[f]
-    surviving=np.array([len(set(map(int,row)))==3 for row in remapped])
-    triangles=remapped[surviving]
-    require(len(triangles)>0,'MODEL3D_REMESH_TOPOLOGY','Grid would remove all triangles.')
-    require(len(np.unique(np.sort(triangles,axis=1),axis=0))==len(triangles),
-            'MODEL3D_REMESH_TOPOLOGY','Grid would create overlapping duplicate triangles.')
-    candidate=Mesh(mesh.id,positions,triangles)
-    new_cross,_=_face_vectors(candidate)
-    new_scale=np.max(np.abs(new_cross),axis=1)
-    require(not _degenerate(candidate).any() and np.all(new_scale>0),
-            'MODEL3D_REMESH_TOPOLOGY','Grid would create degenerate or numerically undefined triangles.')
-    new_cross/=new_scale[:,None]
-    require(np.all(np.sum(new_cross*face_cross[surviving],axis=1)>0),
-            'MODEL3D_REMESH_TOPOLOGY','Grid would flip surviving triangles.')
-    boundary=_edges(triangles)
-    _vertex_links(triangles)
-    expected={tuple(sorted(map(int,e))) for e in mapping[original_boundary]}
-    require({tuple(map(int,e)) for e in boundary}==expected,'MODEL3D_REMESH_TOPOLOGY','Grid would change intentional open boundaries.')
+    comp_has_faces=np.bincount(component_id[f[:,0]],minlength=len(components))>0
+    pos_list=[_cluster_position(v,indices) for indices in members]
+    neighbors=None
+    orig_edges=None
+    first_pass=True
+    while True:
+        positions=np.asarray(pos_list,dtype=np.float64)
+        remapped=mapping[f]
+        surviving=(remapped[:,0]!=remapped[:,1])&(remapped[:,1]!=remapped[:,2])&(remapped[:,2]!=remapped[:,0])
+        triangles=remapped[surviving]
+        require(len(triangles)>0,'MODEL3D_REMESH_TOPOLOGY','Grid would remove all triangles.')
+        if first_pass:
+            surv_comp=np.bincount(component_id[f[surviving,0]],minlength=len(components))>0
+            require(np.array_equal(comp_has_faces,surv_comp),
+                    'MODEL3D_REMESH_TOPOLOGY','Grid would remove all triangles in a component.')
+            first_pass=False
+        bad=set()
+        _,inv_t,cnt_t=np.unique(np.sort(triangles,axis=1),axis=0,return_inverse=True,return_counts=True)
+        dup_mask=cnt_t[inv_t]>1
+        if dup_mask.any():
+            for cluster in np.unique(triangles[dup_mask]):
+                if len(members[int(cluster)])>1:
+                    bad.add(int(cluster))
+        candidate=Mesh(mesh.id,positions,triangles)
+        new_cross,_=_face_vectors(candidate)
+        new_scale=np.max(np.abs(new_cross),axis=1)
+        bad_deg=_degenerate(candidate)|(new_scale<=0)
+        if bad_deg.any():
+            for cluster in np.unique(triangles[bad_deg]):
+                if len(members[int(cluster)])>1:
+                    bad.add(int(cluster))
+        valid_scale=~bad_deg
+        flipped=np.zeros(0,dtype=bool)
+        if valid_scale.any():
+            unit_cross=new_cross[valid_scale]/new_scale[valid_scale,None]
+            flipped=np.sum(unit_cross*face_cross[surviving][valid_scale],axis=1)<=0
+            if flipped.any():
+                for cluster in np.unique(triangles[valid_scale][flipped]):
+                    if len(members[int(cluster)])>1:
+                        bad.add(int(cluster))
+        edges=np.concatenate([triangles[:,[0,1]],triangles[:,[1,2]],triangles[:,[2,0]]])
+        unique_e,inv_e,cnt_e=np.unique(np.sort(edges,axis=1),axis=0,return_inverse=True,return_counts=True)
+        signs=np.where(edges[:,0]<edges[:,1],1,-1)
+        sums=np.bincount(inv_e,weights=signs,minlength=len(unique_e))
+        bad_e_mask=(cnt_e>2)|((cnt_e==2)&(sums!=0))
+        if bad_e_mask.any():
+            need_incident=set()
+            for a,b in unique_e[bad_e_mask]:
+                a,b=int(a),int(b)
+                flagged=False
+                if len(members[a])>1:bad.add(a);flagged=True
+                if len(members[b])>1:bad.add(b);flagged=True
+                if not flagged:need_incident.add((a,b))
+            if need_incident:
+                _flag_incident_clusters(triangles,need_incident,members,bad)
+        expected={tuple(sorted(map(int,e))) for e in mapping[original_boundary]}
+        actual_bdy={tuple(map(int,e)) for e in unique_e[cnt_e==1]}
+        if actual_bdy!=expected:
+            need_incident=set(expected-actual_bdy)
+            for a,b in actual_bdy-expected:
+                flagged=False
+                if len(members[a])>1:bad.add(a);flagged=True
+                if len(members[b])>1:bad.add(b);flagged=True
+                if not flagged:need_incident.add((a,b))
+            if need_incident:
+                _flag_incident_clusters(triangles,need_incident,members,bad)
+        used=np.zeros(len(members),dtype=bool)
+        used[triangles.ravel()]=True
+        expected_isolated={int(mapping[i]) for i in isolated}
+        leftover=[j for j in range(len(members)) if not used[j] and j not in expected_isolated]
+        if leftover:
+            if neighbors is None:neighbors=_vertex_neighbors(len(v),f)
+            for j in leftover:
+                if len(members[j])>1:
+                    bad.add(j)
+                else:
+                    for nb in neighbors[members[j][0]]:
+                        cluster=int(mapping[nb])
+                        if len(members[cluster])>1:bad.add(cluster)
+        bad_links=[]
+        if not bad:
+            bad_links=_bad_link_vertices(triangles)
+            if bad_links:
+                for vertex,_ in bad_links:
+                    if len(members[vertex])>1:
+                        bad.add(vertex)
+                    else:
+                        if neighbors is None:neighbors=_vertex_neighbors(len(v),f)
+                        for nb in neighbors[members[vertex][0]]:
+                            cluster=int(mapping[nb])
+                            if len(members[cluster])>1:bad.add(cluster)
+        out_components=None
+        if not bad:
+            out_components=connected_components(candidate)
+            if len(out_components)!=len(components):
+                out_cid=np.empty(len(positions),dtype=np.int64)
+                for idx_c,grp in enumerate(out_components):out_cid[grp]=idx_c
+                if orig_edges is None:
+                    orig_edges=np.unique(np.sort(np.concatenate([f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]]),axis=1),axis=0)
+                edge_clusters=mapping[orig_edges]
+                cross=out_cid[edge_clusters[:,0]]!=out_cid[edge_clusters[:,1]]
+                for cluster in np.unique(edge_clusters[cross]):
+                    if len(members[int(cluster)])>1:bad.add(int(cluster))
+        if not bad:
+            break
+        if neighbors is None:neighbors=_vertex_neighbors(len(v),f)
+        new_members=[];new_pos=[]
+        for j,indices in enumerate(members):
+            if j in bad:
+                for sub in _split_cluster(indices,v,neighbors):
+                    new_members.append(sub)
+                    new_pos.append(_cluster_position(v,sub))
+            else:
+                new_members.append(indices)
+                new_pos.append(pos_list[j])
+        members=new_members;pos_list=new_pos
+        for j,indices in enumerate(members):
+            mapping[indices]=j
+    require(not dup_mask.any(),'MODEL3D_REMESH_TOPOLOGY','Grid would create overlapping duplicate triangles.')
+    require(not bad_deg.any(),'MODEL3D_REMESH_TOPOLOGY','Grid would create degenerate or numerically undefined triangles.')
+    require(not flipped.any(),'MODEL3D_REMESH_TOPOLOGY','Grid would flip surviving triangles.')
+    require(not bad_e_mask.any(),'MODEL3D_REMESH_TOPOLOGY','Remeshing requires manifold consistently wound input/output.')
+    if bad_links:
+        require(False,'MODEL3D_REMESH_TOPOLOGY',bad_links[0][1])
+    require(actual_bdy==expected,'MODEL3D_REMESH_TOPOLOGY','Grid would change intentional open boundaries.')
     output=copy.deepcopy(mesh);output.positions=positions;output.triangles=triangles
-    require(len(connected_components(output))==len(components),'MODEL3D_REMESH_TOPOLOGY','Grid would change disconnected component count.')
+    require(len(out_components)==len(components),'MODEL3D_REMESH_TOPOLOGY','Grid would change disconnected component count.')
     # For a triangulated manifold, 2*Euler = 2V - F - boundary edge count.
     # Boundary edges are unchanged and clusters never span source components.
     output_ids=np.empty(len(positions),dtype=np.int64)

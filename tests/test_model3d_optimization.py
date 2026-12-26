@@ -60,6 +60,31 @@ class OptimizationTests(unittest.TestCase):
             self.generate(samples=129,pair_budget=129*16128-1)
         self.assertEqual(error.exception.report['code'],'MODEL3D_LOD_METRIC_BUDGET')
 
+    def test_dense_pinned_and_irregular_lods_succeed(self):
+        base=sphere(.5,segments=128,rings=64,name='face')
+        rng=np.random.default_rng(19)
+        pins=[int(i) for i in rng.choice(len(base.positions),size=10,replace=False)]
+        self.geometry.meshes[0]=copy.deepcopy(base)
+        pinned=self.generate(samples=32,pair_budget=32*16128,protected_vertices={'face':pins})
+        pinned_counts=[level.triangle_count for level in pinned.levels]
+        self.assertEqual(pinned_counts[0],16128)
+        self.assertGreater(pinned_counts[0],pinned_counts[1])
+        self.assertGreater(pinned_counts[1],pinned_counts[2])
+        for level in pinned.levels:
+            for vertex in pins:
+                self.assertTrue(np.any(np.all(level.meshes[0].positions==base.positions[vertex],axis=1)))
+        irregular=copy.deepcopy(base)
+        a,b=.37,.51
+        rx=np.array([[1.,0.,0.],[0.,np.cos(a),-np.sin(a)],[0.,np.sin(a),np.cos(a)]])
+        ry=np.array([[np.cos(b),0.,np.sin(b)],[0.,1.,0.],[-np.sin(b),0.,np.cos(b)]])
+        irregular.positions=(irregular.positions*(1.+rng.uniform(-.005,.005,size=(len(irregular.positions),1))))@(rx@ry).T
+        self.geometry.meshes[0]=irregular
+        noisy_rot=self.generate(samples=32,pair_budget=32*16128)
+        irregular_counts=[level.triangle_count for level in noisy_rot.levels]
+        self.assertEqual(irregular_counts[0],16128)
+        self.assertGreater(irregular_counts[0],irregular_counts[1])
+        self.assertGreater(irregular_counts[1],irregular_counts[2])
+
     def test_cli_distance_policy(self):
         from contextlib import redirect_stdout
         from io import StringIO
