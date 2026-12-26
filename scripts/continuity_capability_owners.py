@@ -218,8 +218,11 @@ class RigOwner(OwnerAdapter):
         else:
             if not rig.skeleton:
                 raise ValueError('CONTINUITY_CAPABILITY_RIG: renderer needs actual rig data')
-            # The parsed rig stays live throughout texture decoding and rasterization.
-            memory_bytes = self._remaining_memory(rig.resource_usage['estimated_memory_bytes'])
+            # The loaded rig retains encoded images. LoadBudget reserves four
+            # RGBA buffers for decoding, which the renderer budgets separately.
+            usage = rig.resource_usage
+            retained = usage['estimated_memory_bytes'] - 4 * usage['texture_rgba_bytes']
+            memory_bytes = self._remaining_memory(retained)
             image = render_rig_preview(rig, width=64, height=64, camera='three-quarter',
                                        memory_bytes=memory_bytes)
             stream = io.BytesIO(); image.save(stream, format='PNG')

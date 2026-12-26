@@ -446,7 +446,7 @@ class RigTextureRenderTests(unittest.TestCase):
             rig.manifest['skeleton']=chain_skeleton(2)
             rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
             save_rig(rig,operation='test-blend-reservation')
-            retained=load_rig(root/'cards').resource_usage['estimated_memory_bytes']
+            retained=load_rig(root/'cards').resource_usage['estimated_memory_bytes']-16  # One texel
             # A busy process can still load this small rig but has only 4 MiB
             # left to render once the retained rig and evidence workspace are charged.
             peak=(512-32-4)*1024**2-retained
@@ -468,6 +468,29 @@ class RigTextureRenderTests(unittest.TestCase):
             self.assertEqual(list((root/'evidence').iterdir()),[])
             self.check_render_refusal(root,'cards',retained,4,'RIG_RENDER_BUDGET')
 
+    def test_continuity_probe_counts_texture_decoding_once(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root=Path(parent).resolve()
+            (root/'evidence').mkdir()
+            cards=[]
+            for i,color in enumerate((RED,GREEN,BLUE)):
+                stream=io.BytesIO()
+                Image.new('RGBA',(2048,2048),color).save(stream,format='PNG')
+                cards.append((i*.1,stream.getvalue(),{}))
+            source=root/'cards.glb'
+            export_geometry(card_rig(*cards).geometry,source,provenance={'fixture':True})
+            rig=create_run(source,root/'cards',identifier='cards')
+            rig.manifest['skeleton']=chain_skeleton(2)
+            rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+            save_rig(rig,operation='test-texture-reservation')
+            # The three images need 192 MiB of decode workspace. Both native
+            # loads fit, and the renderer has over 384 MiB before decoding.
+            with patch('continuity_capabilities._peak_memory_bytes',return_value=60*1024**2), \
+                    patch.object(rig_render,'_decode_rgba',wraps=rig_render._decode_rgba) as decode:
+                owner=RigOwner(root,'cards/rig.json','evidence','visual-reference')
+            self.assertEqual(decode.call_count,3)
+            self.assertEqual(owner.snapshot()['status'],'available')
+
     def test_continuity_probe_caps_textures_before_decoding(self):
         with tempfile.TemporaryDirectory() as parent:
             root=Path(parent).resolve()
@@ -480,7 +503,7 @@ class RigTextureRenderTests(unittest.TestCase):
             rig.manifest['skeleton']=chain_skeleton(2)
             rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
             save_rig(rig,operation='test-texture-reservation')
-            retained=load_rig(root/'card').resource_usage['estimated_memory_bytes']
+            retained=load_rig(root/'card').resource_usage['estimated_memory_bytes']-4*1024**2
             # Native load fits. The 4 MiB decoding estimate exceeds half of the
             # remaining 6 MiB render budget.
             peak=(512-32-6)*1024**2-retained
