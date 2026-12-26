@@ -141,13 +141,69 @@ class SimplifyTests(LodCase):
         corners = corners + np.random.default_rng(4).uniform(-2e-7, 2e-7, corners.shape)
         facets = Geometry([Mesh('facets', corners, np.arange(len(corners)).reshape(-1, 3))], [MATERIAL])
         chain = generate_lods(facets, ratios=(.3,))
-        self.assertEqual(chain.record['levels'][0]['meshes'][0]['boundary_edges'], 0)
+        before, after = (level['meshes'][0] for level in chain.record['levels'])
+        self.assertEqual(before['boundary_edges'], len(corners))
+        self.assertEqual(after['boundary_edges'], 0)
+        self.assertFalse(after['open_boundary_preserved'])
         self.assertEqual(chain.levels[1].triangle_count, len(welded.triangles))
         self.assert_closed(chain.levels[1].meshes[0])
         # Without welding every facet is its own open boundary, so nothing may move.
         locked = generate_lods(facets, ratios=(.3,), weld_tolerance_m=0.)
         self.assertEqual(locked.levels[1].triangle_count, facets.triangle_count)
         self.assertFalse(locked.record['levels'][1]['target_met'])
+
+    def test_weld_keeps_a_short_material_border(self):
+        points = np.array([[0., 0, 0], [0, 0, 5e-7], [1, 0, 1], [1, 0, 0]])
+        left = Mesh('left', points, np.array([[0, 1, 2], [0, 2, 3]]))
+        right = Mesh('right', np.array([points[2], points[1], [0., 0, 1]]), np.array([[0, 1, 2]]), material=1)
+        chain = generate_lods(Geometry([left, right], [MATERIAL, MATERIAL]))
+        for geometry, record in zip(chain.levels, chain.record['levels']):
+            for source, mesh, part in zip((left, right), geometry.meshes, record['meshes']):
+                self.assertEqual(open_edges(mesh), open_edges(source))
+                self.assertTrue(part['open_boundary_preserved'])
+        changed = Mesh('left', points, left.triangles[1:])
+        self.assertFalse(lod._measure(lod._prepare(left, 1e-6), changed, .05)['open_boundary_preserved'])
+
+    def test_close_shells_do_not_share_a_tip(self):
+        points = np.vstack([np.zeros(3), np.eye(3)])
+        faces = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+        mesh = Mesh('shells', np.vstack([points, -points - [5e-7, 0, 0]]),
+                    np.vstack([faces, faces[:, ::-1] + 4]))
+        chain = generate_lods(Geometry([mesh], [MATERIAL]))
+        for geometry, level in zip(chain.levels, chain.record['levels']):
+            self.assertTrue(level['meshes'][0]['two_manifold'])
+            self.assertEqual(len(np.unique(geometry.meshes[0].positions, axis=0)), 8)
+
+    def test_only_matching_fans_join(self):
+        # One split corner on a tetrahedron, plus two unrelated nearby sheet tips.
+        points = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [5e-7, 0, 0],
+                           [2, 0, 0], [2, 1, 0], [2, 0, 1], [2.0000005, 0, 0], [2, -1, 0], [2, 0, -1]])
+        faces = np.array([[4, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2], [5, 6, 7], [8, 9, 10]])
+        mesh = Mesh('mixed', points, faces)
+        chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.9,))
+        record = chain.record['levels'][1]['meshes'][0]
+        self.assertEqual(record['boundary_edges'], 6)
+        self.assertEqual(record['pinch_vertices'], 0)
+        self.assertFalse(record['open_boundary_preserved'])
+        self.assertEqual(open_edges(chain.levels[1].meshes[0]), open_edges(Mesh('tips', points, faces[-2:])))
+
+    def test_collapse_cannot_merge_color_wedges(self):
+        points = np.array([[0., 0, 0], [0, 0, 1], [1, 0, 1], [1, 0, 0], [.1, 0, .1], [.1, 0, .1]])
+        faces = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 5], [3, 0, 5]])
+        color = np.array([[1., 0, 0, 1]] * 4 + [[0., 1, 0, 1], [1., 0, 0, 1]])
+        mesh = Mesh('fan', points, faces, attributes={'COLOR_0': color})
+        chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), seam_weight=0.)
+        reduced = chain.levels[1].meshes[0]
+        self.assertEqual(len(reduced.triangles), 4)
+        self.assertEqual(sum(reduced.attributes['COLOR_0'][reduced.triangles, 1].ravel()), 2)
+
+    def test_retry_uses_the_bound_even_when_sampled_error_fits(self):
+        data = lod._prepare(grid(3), 0.)
+        high = dict(max_error_m=.01, error_bound_m=.2)
+        low = dict(max_error_m=.01, error_bound_m=.02)
+        with mock.patch.object(lod, '_measure', side_effect=[high, low]):
+            _, result = lod._qem_level(data, .5, dict(max_error_ratio=.05, seam_weight=1., crease_angle_rad=.5))
+        self.assertEqual(result, low)
 
     def test_welding_never_erases_a_tiny_part(self):
         tiny = sphere()
@@ -171,11 +227,13 @@ class SimplifyTests(LodCase):
 
     def test_uv_seams_stay_closed_and_keep_exact_values(self):
         mesh = seamed_sphere()
+        mesh.attributes['TEXCOORD_1'] = 1 - mesh.attributes['TEXCOORD_0']
         chain = generate_lods(Geometry([mesh], [MATERIAL]))
         known = set(map(tuple, np.concatenate([mesh.positions + 0., mesh.attributes['TEXCOORD_0']], axis=1).tolist()))
         for level in chain.levels[1:]:
             reduced = level.meshes[0]
             chart = reduced.attributes['TEXCOORD_0']
+            np.testing.assert_array_equal(reduced.attributes['TEXCOORD_1'], 1 - chart)
             self.assert_closed(reduced)
             pairs = np.concatenate([reduced.positions + 0., chart], axis=1).tolist()
             self.assertLessEqual(set(map(tuple, pairs)), known)
@@ -333,6 +391,7 @@ class MeasurementTests(LodCase):
         extra = Mesh('grid', np.concatenate([source.positions, [[1., 2., 1.]]]),
                      np.concatenate([source.triangles, [[5, 6, 16]]]))
         self.assertAlmostEqual(lod._measure(data, extra, .05)['max_error_m'], 2)
+        self.assertAlmostEqual(lod._measure(lod._prepare(extra, 0.), source, .05)['max_error_m'], 2)
 
     def test_bound_holds_for_random_surface_points(self):
         geometry = Geometry([seamed_sphere(24, 12)], [MATERIAL])
@@ -470,9 +529,57 @@ class PublishTests(LodCase):
             self.fails('MODEL3D_LOD_RECORD', '--file', source, '--destination', self.root / 'out')
         self.assertEqual(sorted(item.name for item in self.root.iterdir()), ['damaged.glb', 'first'])
 
+    def test_source_import_diagnostics_hide_worker_output_and_semantics(self):
+        source = self.root / 'broken.blend'
+        source.write_bytes(b'invalid')
+        failure = subprocess.CompletedProcess([], 1, 'private-output', str(self.root))
+        with mock.patch.object(subprocess, 'run', return_value=failure):
+            error = self.fails('RIG_BLENDER_FAILED', '--file', source, '--blender', sys.executable,
+                               '--destination', self.root / 'out')
+        self.assertIsNone(error['preserved'])
+        self.assertNotIn('private-output', json.dumps(error))
+        export_lods(self.chain, self.root / 'first', name='ball', format='gltf')
+        source = self.root / 'first/lod0/model.gltf'
+        document = json.loads(source.read_text(encoding='utf-8'))
+        document['meshes'][0]['primitives'][0]['attributes']['_PRIVATE_FIELD'] = 0
+        source.write_text(json.dumps(document), encoding='utf-8')
+        error = self.fails('RIG_ATTRIBUTE', '--file', source, '--destination', self.root / 'out')
+        self.assertNotIn('_PRIVATE_FIELD', json.dumps(error))
+
     def test_skinned_models_are_refused(self):
-        rigged = next(iter(sorted((ROOT / 'examples/rig-3d').rglob('*.glb'))))
-        self.fails('MODEL3D_LOD_ATTRIBUTE', '--file', rigged, '--destination', self.root / 'out')
+        rigged = ROOT / 'examples/rig-3d/humanoid/exports/character.glb'
+        with mock.patch.object(lod, 'generate_lods', side_effect=AssertionError('started before checking')):
+            self.fails('MODEL3D_LOD_ATTRIBUTE', '--file', rigged, '--destination', self.root / 'out')
+            for field in ('skeleton', 'clips', 'weights'):
+                model = mock.Mock(skeleton=None, clips={}, weights={})
+                setattr(model, field, {'item': 1})
+                with mock.patch('rig_source_snapshot.import_snapshot') as snapshot:
+                    snapshot.return_value.__enter__.return_value.model = model
+                    self.fails('MODEL3D_LOD_ATTRIBUTE', '--file', rigged, '--destination', self.root / 'out')
+
+    def test_coarser_levels_never_gain_triangles_per_mesh(self):
+        for segments in (12, 16):
+            geometry = primitive('torus', {'segments': segments, 'rings': 6}).geometry()
+            if segments == 16:
+                geometry.meshes.append(grid(16))
+            chain = generate_lods(geometry)
+            self.assertEqual([len(level.meshes[0].triangles) for level in chain.levels],
+                             [12 * segments, 6 * segments, 6 * segments])
+            fine, coarse = chain.record['levels'][1:]
+            self.assertEqual(coarse['meshes'][0], dict(fine['meshes'][0], target_met=False))
+            self.assertFalse(coarse['target_met'])
+        self.assertLess(coarse['meshes'][1]['triangles'], fine['meshes'][1]['triangles'])
+        record = export_lods(chain, self.root / 'out', name='pair')
+        duplicate = copy.deepcopy(record)
+        for level in duplicate['levels']:
+            level['meshes'][1]['mesh'] = level['meshes'][0]['mesh']
+        self.refuses('MODEL3D_LOD_RECORD', lambda: validate_lods(duplicate))
+        last = record['levels'][-1]
+        last['meshes'][0]['triangles'] += 1
+        last['triangles'] += 1
+        last['triangle_ratio'] = last['triangles'] / geometry.triangle_count
+        self.assertLess(last['triangles'], fine['triangles'])
+        self.refuses('MODEL3D_LOD_RECORD', lambda: validate_lods(record))
 
     def test_missing_numpy_is_reported_as_a_dependency(self):
         (self.root / 'numpy.py').write_text("raise ModuleNotFoundError('numpy')\n", encoding='utf-8')

@@ -283,6 +283,39 @@ class _Welded:
     locked: np.ndarray
 
 
+def _join_facets(points, tolerance, exact, faces, boundary, locked):
+    """Only stitch split corners that together form a single closed fan."""
+    if not tolerance or not len(boundary):
+        return exact, locked
+    candidate = _weld(points, tolerance)
+    if np.array_equal(candidate, exact):
+        return exact, locked
+
+    # Only simple border vertices can participate. Never close a short edge
+    # of a triangle or attach a loose corner to an existing interior vertex.
+    degree = np.bincount(boundary.ravel(), minlength=len(points))
+    rejected = degree != 2
+    proposed = candidate[faces]
+    repeated = proposed == np.roll(proposed, -1, axis=1)
+    rejected[faces[repeated]] = True
+    blocked = np.zeros(len(points), dtype=bool)
+    blocked[candidate[rejected[exact]]] = True
+
+    # Reject whole groups that would move a border or create a pinch,
+    # winding conflict or nonmanifold edge. Undoing a join can expose
+    # another border, so recheck once and fall back to exact joins if needed.
+    for _ in range(2):
+        owner = np.where(blocked[candidate], exact, candidate)
+        moved = owner[owner != exact]
+        if not len(moved):
+            break
+        _, _, unsafe = _topology(owner[faces])
+        if not np.isin(moved, unsafe).any():
+            return owner, unsafe
+        blocked[unsafe] = True
+    return exact, locked
+
+
 def _prepare(mesh, weld_tolerance):
     require(not mesh.morphs and not mesh.morph_defaults and 'TANGENT' not in mesh.attributes, 'MODEL3D_LOD_ATTRIBUTE',
             'Morph targets and tangents cannot be carried through simplification.', asset=mesh.id, stage='lod',
@@ -296,20 +329,22 @@ def _prepare(mesh, weld_tolerance):
             and np.abs(points).max() < 1e12 * scale and 1e-9 <= scale <= 1e9, 'MODEL3D_LOD_NUMERIC',
             'A mesh must be between 1e-9 and 1e9 meters across and not far smaller than its distance from the origin.',
             asset=mesh.id, stage='lod')
-    # A tiny part keeps its shape: never merge more than a hundred-thousandth of its size.
-    owner = _weld(local, min(weld_tolerance / scale, 1e-5))
-    faces = owner[mesh.triangles]
+    # LOD0 and the reference outline describe the actual source before stitching.
+    exact = _weld(points, 0)
+    faces = exact[mesh.triangles]
     valid = (faces != np.roll(faces, -1, axis=1)).all(axis=1)
     require(valid.any(), 'MODEL3D_LOD_EMPTY', 'Every triangle of the mesh is closed at the weld tolerance.',
             asset=mesh.id, stage='lod')
+    faces = faces[valid]
+    topology, boundary, locked = _topology(faces)
+    owner, locked = _join_facets(local, min(weld_tolerance / scale, 1e-5), exact, faces, boundary, locked)
     names = [name for name in CARRIED if name in mesh.attributes]
     keys = np.concatenate([owner[:, None].astype(np.float64),
                            *(np.asarray(mesh.attributes[name], dtype=np.float64) + 0. for name in names)], axis=1)
     _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
     wedge = first[inverse.reshape(-1)]
-    topology, boundary, locked = _topology(faces[valid])
     source = local[mesh.triangles]
-    return _Welded(mesh, low, scale, local, owner, faces[valid], wedge[mesh.triangles][valid], source,
+    return _Welded(mesh, low, scale, local, owner, owner[faces], wedge[mesh.triangles][valid], source,
                    _Surface(source), topology, boundary, locked)
 
 
@@ -364,8 +399,9 @@ def _collapse(data, target, limit, seam_weight):
     movable = [bool(item) for item in incident]
     for vertex in data.locked.tolist():
         movable[vertex] = False
-    charts = [np.asarray(data.mesh.attributes[name], dtype=np.float64).tolist()
-              for name in ('TEXCOORD_0', 'TEXCOORD_1') if name in data.mesh.attributes]
+    attributes = {name: np.asarray(data.mesh.attributes[name], dtype=np.float64).tolist()
+                  for name in CARRIED if name in data.mesh.attributes}
+    charts = [values for name, values in attributes.items() if name.startswith('TEXCOORD_')]
     stamp = [0] * len(points)
     limit *= limit
     remaining, heap = len(faces), []
@@ -411,6 +447,12 @@ def _collapse(data, target, limit, seam_weight):
             face, wedge = faces[f], wedges[f]
             here, there = wedge[face.index(u)], wedge[face.index(v)]
             if moves.setdefault(here, there) != there:
+                return None
+        if len(moves) == 2:
+            # Preserve the split in each channel, even if another channel
+            # still distinguishes the two destination wedges.
+            (p, q), (r, s) = moves.items()
+            if any((values[p] == values[r]) != (values[q] == values[s]) for values in attributes.values()):
                 return None
         result = []
         for f in around_u:
@@ -483,7 +525,7 @@ def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
     points = np.asarray(mesh.positions, dtype=np.float64)
     low = points.min(axis=0)
     points = (points - low) / (np.abs(points - low).max() or 1)
-    faces = _weld(points, 0)[mesh.triangles]
+    faces = _weld(np.asarray(mesh.positions), 0)[mesh.triangles]
     corners = points[faces]
     cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
     size = np.sqrt((cross * cross).sum(axis=1))
@@ -532,7 +574,7 @@ def _rebuild(data, faces, wedges, crease):
 def _measure(data, mesh, limit):
     """Compare one reduced mesh with its source: topology, boundary and surface distance."""
     points = (np.asarray(mesh.positions, dtype=np.float64) - data.origin) / data.scale
-    faces = _weld(points, 0)[mesh.triangles]
+    faces = _weld(np.asarray(mesh.positions), 0)[mesh.triangles]
     topology, boundary, _ = _topology(faces)
     corners = points[mesh.triangles]
     floor = min(_FLOOR, limit / 4)
@@ -644,8 +686,8 @@ def generate_lods(geometry, *, ratios=RATIOS, crease_angle_rad=CREASE_ANGLE, sea
     """Return LOD0, which is the given geometry, and one measured reduced level per ratio.
 
     A ratio is the share of each mesh's triangles to keep. A level stops early, with
-    target_met false, when no collapse is left that keeps the surface valid and its proven
-    distance within max_error_ratio of that mesh's bounding-box diagonal.
+    target_met false, when the candidate queue runs out before reaching the target.
+    The error bound must fit within max_error_ratio of each mesh diagonal.
     """
     limits = _limits(limits)
     require(isinstance(geometry, Geometry), 'MODEL3D_LOD_INPUT', 'Expected native geometry.', stage='lod')
@@ -684,14 +726,19 @@ def generate_lods(geometry, *, ratios=RATIOS, crease_angle_rad=CREASE_ANGLE, sea
                             max_error_m=max(item['max_error_m'] for item in entries),
                             error_bound_m=max(item['error_bound_m'] for item in entries), meshes=entries))
 
-    record(1, [(data.mesh, dict(data.topology, open_boundary_preserved=True, max_error_m=0., error_bound_m=0.))
-               for data in meshes])
+    previous = [(data.mesh, dict(data.topology, open_boundary_preserved=True, max_error_m=0., error_bound_m=0.))
+                for data in meshes]
+    record(1, previous)
     for ratio in ratios:
         if backend == 'qem':
             parts = [_qem_level(data, ratio, settings) for data in meshes]
         else:
             parts, version = _blender_level(meshes, ratio, settings, blender, limits['timeout_seconds'])
             tool = dict(name='blender', version=version)
+        # Independent retries can stop earlier at a coarser target.
+        parts = [old if len(new[0].triangles) > len(old[0].triangles) else new
+                 for old, new in zip(previous, parts)]
+        previous = parts
         record(ratio, parts)
         level = copy.copy(geometry)
         level.meshes = [mesh for mesh, _ in parts]
@@ -763,11 +810,14 @@ def main(argv=None):
     parser.add_argument('--backend', choices=['qem', 'blender'], default='qem')
     parser.add_argument('--blender', help='Blender file; default HATCH_BLENDER, then PATH.')
     args = parser.parse_args(argv)
+    operation = 'prepare'
     try:
         from rig_source_snapshot import import_snapshot
         name = slug(Path(args.file).stem) if args.id is None else args.id
         _new_directory(args.destination, name)  # Fail before the slow part.
+        operation = 'import'
         with import_snapshot(args.file, scale=args.scale, blender=args.blender) as snapshot:
+            operation = 'generate'
             model = snapshot.model
             require(model.skeleton is None and not model.weights and not model.clips, 'MODEL3D_LOD_ATTRIBUTE',
                     'Skinned or animated models need a skin-aware simplifier.', stage='lod')
@@ -775,11 +825,19 @@ def main(argv=None):
                                   crease_angle_rad=math.radians(args.crease_angle_deg), seam_weight=args.seam_weight,
                                   weld_tolerance_m=args.weld_tolerance, max_error_ratio=args.max_error_ratio,
                                   backend=args.backend, blender=args.blender)
+            operation = 'export'
             record = export_lods(chain, args.destination, name=name, format=args.format, source_snapshot=snapshot)
         print(json.dumps(record, indent=2, allow_nan=False))
         return 0
     except RigError as exc:
         report = exc.report
+        # Shared adapters can include paths, attribute names and worker output
+        # in any detail field, including the human-readable message.
+        if operation == 'import' or report['stage'] != 'lod':
+            report = RigError(report['code'], f'Could not {operation} the model.', stage='lod',
+                              retryable=report['retryable']).report
+        else:
+            report = dict(report, asset=None)
     except ImportError:
         report = RigError('MODEL3D_DEPENDENCY', 'Install requirements-rig.txt, and Pillow for textured models.',
                           stage='lod').report

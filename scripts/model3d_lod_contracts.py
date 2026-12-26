@@ -100,6 +100,7 @@ def validate_lods(value):
     for path in [*paths, *([value['source']['path']] if value['source'] else []),
                  *(item['payload']['path'] for item in value.get('extensions', []))]:
         portable_name(path)
+    previous = base
     for item in levels:
         check([part['mesh'] for part in item['meshes']] == names, 'Every level must measure the same meshes in order.')
         for name in ('vertices', 'triangles'):
@@ -112,8 +113,8 @@ def validate_lods(value):
               'Triangle ratio must follow from the triangle counts.')
         check(item['target_met'] == all(part['target_met'] for part in item['meshes']),
               'A level meets its target exactly when all its meshes do.')
-        for part, source in zip(item['meshes'], base['meshes']):
-            check(part['triangles'] <= source['triangles'], 'A level cannot have more triangles than LOD0.')
+        for part, source, prior in zip(item['meshes'], base['meshes'], previous['meshes']):
+            check(part['triangles'] <= prior['triangles'], 'A mesh cannot gain triangles at a coarser level.')
             target = triangle_target(source['triangles'], item['target_ratio'])
             check(part['target_met'] == (part['triangles'] <= target),
                   'target_met must follow from the triangle counts.')
@@ -121,4 +122,5 @@ def validate_lods(value):
             check(part['watertight'] == (part['boundary_edges'] == 0), 'Watertight means exactly zero boundary edges.')
             check(part['two_manifold'] == (part['nonmanifold_edges'] == part['pinch_vertices'] == 0),
                   'Two-manifold means no nonmanifold edge and no pinch vertex.')
+        previous = item
     return value

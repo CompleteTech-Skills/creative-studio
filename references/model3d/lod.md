@@ -1,7 +1,7 @@
 # LOD tiers
 
 `scripts/model3d_lod.py` writes a model at several levels of detail and measures how far
-each reduced level lies from the source. LOD0 is the source geometry. By default LOD1 keeps
+each reduced level lies from the source. LOD0 is the source geometry. By default LOD1 targets
 50% of the triangles and LOD2 20%.
 
 ```sh
@@ -19,9 +19,11 @@ rebuilds normals on its own.
 
 ## How a level is made
 
-1. Vertices within `--weld-tolerance` (one micrometer) are merged, so STL-style facets with
-   separate corners can simplify. A part never merges over more than a hundred-thousandth of
-   its size. Different UV or color values at one position stay separate.
+1. Exactly coincident corners share a position. For STL-style facets, nearby corners
+   can also join if they form one closed fan without closing a triangle or moving a
+   remaining border. The distance limit is the smaller of `--weld-tolerance` (one
+   micrometer by default) and a hundred-thousandth of the mesh diagonal. Different
+   UV or color values at one position stay separate.
 2. Quadric-error edge collapse removes the cheapest vertex next. A vertex always moves onto
    an existing neighbor, so every position, UV and color in a level also occurs in the source.
 3. Normals are rebuilt last, and split where faces meet at more than `--crease-angle-deg`
@@ -29,7 +31,7 @@ rebuilds normals on its own.
 
 These never change:
 
-- Open boundaries. Meshes with different materials therefore still meet without cracks.
+- Open boundaries after facet stitching. The collapse step keeps material borders fixed.
 - Nonmanifold edges, vertices that join separate fans of triangles, and edges with
   conflicting winding. They are counted, not repaired.
 - The layout of UV and color seams. Vertices can slide along a seam but not leave it.
@@ -42,10 +44,18 @@ input gives the same result on one platform.
 
 ## When a level stops early
 
-A level stops when no valid collapse is left, or when the next one would pass the error
-limit: `--max-error-ratio`, 5% of each mesh's bounding-box diagonal by default. The level is
-still written, with `target_met: false`. A 12-triangle box, for example, stays a box at
-every level. Simple parts and meshes with many open edges often miss their target.
+The search stops at the target or when its queue runs out of candidates. A rejected
+edge gets another chance only if a later collapse queues it again. A change to its
+surroundings alone can leave a valid edge untried.
+
+The quadric cost estimates error. After each attempt the simplifier measures the whole
+mesh against the source. If the bound exceeds `--max-error-ratio` (5% of that mesh's
+bounding-box diagonal by default), it retries from the source with a tighter estimate.
+If even the final attempt exceeds the limit, generation fails.
+
+If a retry would give a mesh more triangles than the preceding level, the previous mesh
+and its measurements carry forward. Each mesh can still miss its new target. The record
+then shows `target_met: false`. A 12-triangle box, for example, stays a box at every level.
 
 ## Record
 
@@ -59,10 +69,11 @@ same measurements for every mesh:
   distance. It is usually higher by up to 0.4% of the mesh diagonal, or 1% of the error,
   because the search stops there. The error limit is applied to `error_bound_m`.
 - `watertight` means zero `boundary_edges`. `two_manifold` means zero `nonmanifold_edges`
-  and `pinch_vertices`. All are measured after welding, so splits for UVs or normals do not
-  count as open edges.
+  and `pinch_vertices`. Each level is measured with exactly coincident corners
+  joined, so splits for UVs or normals do not count as open edges.
 - `open_boundary_preserved` compares the open edges with those of the source, position by
-  position.
+  position. Stitching gaps between nearly coincident facets can make this false even
+  when all remaining borders stay fixed.
 - `target_met` means that a mesh has at most its share of triangles, rounded up.
 
 `source` is null when the geometry did not come from a file, and `settings.seam_weight` is
@@ -79,9 +90,13 @@ error limit is refused.
 ## Limits
 
 - Morph targets, tangents, skins and animation are refused, not dropped silently.
-- At most 500,000 triangles. Edge collapse runs in Python: a 200,000-triangle sphere takes
-  about a minute.
-- Self-intersections are not checked, and the error measures shape only. It says nothing
-  about texture stretching or how a level looks.
+- At most 500,000 source triangles. The default vertex limit is 1,000,000 per level,
+  so a source with three separate vertices per triangle fits at most 333,333 triangles.
+  The source estimate of 3,500 bytes per triangle plus 600 bytes per vertex must also
+  fit the default 2 GiB memory budget. For example, 500,000 triangles and 900,000
+  vertices exceed it.
+- Self-intersections are not checked. When the surface error exceeds a thin wall's
+  thickness, its sides can cross while `watertight` and `two_manifold` remain true.
+  These flags measure connectivity. The error measures shape, excluding texture stretching.
 - Measurements are taken before the file is written. The exporter then allows a relative
   coordinate change of up to 1e-3 of an edge, as for every Model3D export.
