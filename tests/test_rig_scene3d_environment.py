@@ -164,13 +164,22 @@ class GeometryTests(unittest.TestCase):
 
     def test_thin_cylinder_keeps_both_cap_centers_and_volume(self):
         radius=1000; height=1e-9; segments=24
-        mesh=primitive('cylinder',radius=radius,height=height,segments=segments)
-        centers=[v for v in mesh.vertices if v[0]==0 and v[2]==0]
-        self.assertEqual(centers,[[0,-height/2,0],[0,height/2,0]])
-        v=np.array(mesh.vertices); f=np.array(mesh.triangles)
-        volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
+        profile=[(0,-height/2),(radius,-height/2),(radius,height/2),(0,height/2)]
         expected=segments/2*math.sin(2*math.pi/segments)*radius**2*height
-        self.assertTrue(math.isclose(volume,expected,rel_tol=1e-12))
+        for source, mesh in (('primitive',primitive('cylinder',radius=radius,height=height,segments=segments)),
+                             ('profile',revolve(profile,segments))):
+            with self.subTest(source=source):
+                centers=[v for v in mesh.vertices if v[0]==0 and v[2]==0]
+                self.assertEqual(centers,[[0,-height/2,0],[0,height/2,0]])
+                v=np.array(mesh.vertices); f=np.array(mesh.triangles)
+                volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
+                self.assertTrue(math.isclose(volume,expected,rel_tol=1e-12))
+
+    def test_numpy_integer_profile_gap_keeps_every_ring(self):
+        profile=[[1,-64],[2,-64],[2,64],[1,64]]
+        mesh=revolve(np.array(profile,dtype=np.int8),8)
+        self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(32,48))
+        self.assertEqual(mesh,revolve(profile,8))
 
     def test_profile_gap_is_translation_invariant_and_can_be_forced_open(self):
         elevated=[(1,500000),(2,500000),(2,500000.000001),(1,500000.00000025)]

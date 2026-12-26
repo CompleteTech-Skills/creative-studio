@@ -106,22 +106,29 @@ def revolve(profile, segments=24, *, closed=None):
     profile=list(profile)
     require(len(profile) >= 2 and all(math.isfinite(r) and math.isfinite(y) and r >= 0 for r,y in profile), 'Invalid revolution profile.')
     require(closed is None or closed is False, 'Closure must be automatic or explicitly open.')
-    # Repeating the first point closes the profile: the last band joins the first
-    # ring instead of a coincident copy that would leave an open seam. The tolerance
-    # only absorbs rounding; two distinct points enclose nothing and stay open.
-    tolerance = 1e-12*max(max(r for r,y in profile)-min(r for r,y in profile),
-                          max(y for r,y in profile)-min(y for r,y in profile))
-    closed = (closed is None and len(profile) >= 4 and len({tuple(p) for p in profile[:-1]}) >= 3
-              and (profile[0][0] == 0) == (profile[-1][0] == 0)
-              and all(abs(a-b) <= tolerance for a,b in zip(profile[0],profile[-1])))
+    # A repeated endpoint closes a profile with at least three distinct points.
+    weld_seam = False
+    if closed is None and len(profile) >= 4 and len({tuple(p) for p in profile[:-1]}) >= 3:
+        first_radius, first_height = profile[0]
+        last_radius, last_height = profile[-1]
+        if first_radius == 0 or last_radius == 0:
+            # Each distinct point on the axis is its own cap center.
+            weld_seam = first_radius == last_radius == 0 and first_height == last_height
+        else:
+            # Cast before subtracting so fixed-width scalars cannot wrap.
+            radii = [float(radius) for radius, _ in profile]
+            heights = [float(height) for _, height in profile]
+            tolerance = 1e-12 * max(max(radii) - min(radii), max(heights) - min(heights))
+            weld_seam = (abs(radii[0] - radii[-1]) <= tolerance
+                         and abs(heights[0] - heights[-1]) <= tolerance)
     vertices, rings, faces = [], [], []
-    for radius,y in profile[:-1] if closed else profile:
+    for radius,y in profile[:-1] if weld_seam else profile:
         if radius == 0:
             rings.append([len(vertices)]); vertices.append([0,y,0])
         else:
             rings.append(list(range(len(vertices),len(vertices)+segments)))
             vertices += [[radius*math.cos(2*math.pi*i/segments), y, radius*math.sin(2*math.pi*i/segments)] for i in range(segments)]
-    for a,b in zip(rings,rings[1:]+rings[:1] if closed else rings[1:]):
+    for a,b in zip(rings,rings[1:]+rings[:1] if weld_seam else rings[1:]):
         require(len(a)>1 or len(b)>1, 'Adjacent axis points make no surface.')
         for i in range(segments):
             j=(i+1)%segments
