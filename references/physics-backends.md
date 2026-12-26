@@ -128,7 +128,10 @@ than the world schema.
   gravity, drop, initial velocity, forces and impulses. Kinematic motion, spin and
   speed passed on by collisions are not predicted. Dynamic pairs use a time-based
   bound independent of fixed colliders, so long resting stacks can be refused
-  conservatively. In measured drops nothing passed
+  conservatively. In a world without fixed colliders, gravity cancels for pairs
+  with equal linear damping and sleeping disabled on both bodies. PyBullet checks
+  its velocity limit after each step. Admission estimates travel independently of
+  that limit. In measured drops nothing passed
   through at or below1/2; between1/2 and2/3 about one drop in six still did.
   Requested angular velocity is also excluded; PyBullet does not check for missed
   contacts after the run.

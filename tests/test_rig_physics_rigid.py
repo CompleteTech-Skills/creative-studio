@@ -294,10 +294,13 @@ class NativeRigidTests(unittest.TestCase):
         self.assertEqual(report['actual_bodies'][0]['native_margin'],0)
         self.assertEqual(report['rigid_controls']['bodies'][0]['collision']['dimensions'],[.5,.5,.5])
         world,payloads=build_inputs(backend='pybullet');world['gravity']=[0,0,0]
+        # Keep the impulse's first-step travel within admission so it reaches the native check.
+        world['solver']['substeps']=2
         world['forces']=[force('impulse',[200,0,0],end=1)]
         with self.assertRaises(physics.BackendError) as raised:self.run_world('pybullet',world,payloads)
         self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
         self.assertEqual(raised.exception.report['limit'],50)
+        self.assertEqual(raised.exception.report['solver_step'],1)
         world,payloads=build_inputs(backend='pybullet');world['bodies'][0]['linear_velocity']=[.1,0,0]
         world['solver']['stability']=dict(max_linear_velocity=.001)
         with self.assertRaises(physics.BackendError) as raised:self.run_world('pybullet',world,payloads)

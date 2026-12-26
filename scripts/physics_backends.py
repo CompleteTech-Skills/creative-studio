@@ -47,7 +47,7 @@ MAX_LOG_BYTES = 8 * 1024 * 1024
 MAX_FILES = 256
 MAX_BODIES = 32
 MAX_FRAMES = 1024
-MAX_DYNAMIC_MASS_RATIO = 20.
+MAX_DYNAMIC_MASS_RATIO = 20
 # Bullet tests for contact once per step. Above 1/2 of the two bodies' combined
 # thickness, a fall can tunnel or not depending on where its last step lands.
 MAX_STEP_TRAVEL = 2/3
@@ -589,17 +589,17 @@ def _half_extent(body, direction):
     return sum(abs(sum(a*d for a, d in zip(axis, direction)))*size/2 for axis, size in zip(axes, shape['size']))
 
 
-def _step_travel_pairs(world, backend):
+def _step_travel_pairs(world):
     """Conservative linear travel bounds; spin and collision transfer are excluded."""
     step = float(_ratio(world['solver']['fixed_step']) / world['solver']['substeps'])
     fps = float(_ratio(world['fps']))
     duration = (world['frame_range']['end']-1)/fps + step
     gravity = world['gravity']
     gravity_size = math.hypot(*gravity)
-    ceiling = world['solver'].get('stability', {}).get('max_linear_velocity', 50) if backend == 'pybullet' else math.inf
+    gravity_gain = gravity_size*duration
     dynamic = [body for body in world['bodies'] if body['mode'] == 'dynamic']
     fixed = [body for body in world['bodies'] if body['mode'] != 'dynamic']
-    driven, timed_speed, reached = {}, {}, {}
+    driven, reached = {}, {}
     for body in dynamic:
         mass = body['mass']['kilograms']
         extra = 0.
@@ -612,8 +612,7 @@ def _step_travel_pairs(world, backend):
                 change *= min(duration, frames/fps + step)
             extra += change
         driven[body['id']] = math.hypot(*body['linear_velocity']) + extra
-        timed = driven[body['id']] + gravity_size*duration
-        timed_speed[body['id']] = min(ceiling, timed)
+        timed = driven[body['id']] + gravity_gain
         size = body['colliders'][0]['shape'].get('size')
         radius = math.hypot(*size)/2 if size else body['colliders'][0]['shape']['radius']
         for other in fixed:
@@ -621,7 +620,7 @@ def _step_travel_pairs(world, backend):
             work = max(0., sum(a*b for a, b in zip(gravity, offset)) + _half_extent(other, gravity) + radius*gravity_size)
             # Forces and impulses may act after a fall or launch an excursion.
             energy = math.sqrt(2*work) + driven[body['id']] + step*gravity_size
-            reached[body['id'], other['id']] = min(ceiling, timed, energy)
+            reached[body['id'], other['id']] = min(timed, energy)
     pairs = [(body, other, reached[body['id'], other['id']]) for body in dynamic for other in fixed]
     materials = {m['id']: m for m in world['materials']}
     for index, body in enumerate(dynamic):
@@ -629,20 +628,21 @@ def _step_travel_pairs(world, backend):
             a, b = body['id'], other['id']
             # A fixed collider's distance cannot bound a collision elsewhere
             # between dynamic bodies. Use the clip duration for this pair.
-            speed = max(timed_speed[a]+driven[b], timed_speed[b]+driven[a])
-            # Equal damping and identical free-flight dynamics cancel common gravity.
+            speed = driven[a] + driven[b] + gravity_gain
+            # Cancel gravity only when neither body can change its sleep state.
             ma = materials[body['colliders'][0]['material']]['linear_damping']
             mb = materials[other['colliders'][0]['material']]['linear_damping']
-            if not fixed and ma == mb and body.get('sleep') == other.get('sleep'):
+            can_sleep = body.get('sleep', {}).get('enabled', False) or other.get('sleep', {}).get('enabled', False)
+            if not fixed and ma == mb and not can_sleep:
                 relative = math.hypot(*(x-y for x, y in zip(body['linear_velocity'], other['linear_velocity'])))
                 extra = driven[a]+driven[b]-math.hypot(*body['linear_velocity'])-math.hypot(*other['linear_velocity'])
                 speed = min(speed, relative+extra)
-            pairs.append((body, other, min(2*ceiling, speed)))
+            pairs.append((body, other, speed))
     return step, pairs
 
 
 def _admit_step_travel(world, backend):
-    step, pairs = _step_travel_pairs(world, backend)
+    step, pairs = _step_travel_pairs(world)
     failures = [(body, other, speed) for body, other, speed in pairs
                 if speed*step > (_thickness(body)+_thickness(other))*MAX_STEP_TRAVEL]
     if not failures:
@@ -675,7 +675,7 @@ def _admit_step_travel(world, backend):
         budget = candidate['budgets']
         if 512*1024**2+allocation > budget['memory_bytes'] or 8*1024**2+allocation > min(budget['cache_bytes'], budget['temporary_bytes'], budget['bake_file_bytes']):
             continue
-        new_step, new_pairs = _step_travel_pairs(candidate, backend)
+        new_step, new_pairs = _step_travel_pairs(candidate)
         if all(v*new_step <= (_thickness(a)+_thickness(b))*MAX_STEP_TRAVEL for a,b,v in new_pairs):
             suggestion = count
             break
@@ -761,7 +761,10 @@ def _admit_world(value, backend, *, simulation_limits=True):
     _admit_rigid_controls(world, backend)
     if simulation_limits:
         masses = [body['mass']['kilograms'] for body in world['bodies'] if body['mode'] == 'dynamic']
-        require(max(masses) <= min(masses)*MAX_DYNAMIC_MASS_RATIO, 'PHYSICS_MASS_UNSUPPORTED',
+        # Compare the decimal values exactly at the inclusive cutoff.
+        lightest = Fraction(str(min(masses)))
+        heaviest = Fraction(str(max(masses)))
+        require(heaviest <= lightest*MAX_DYNAMIC_MASS_RATIO, 'PHYSICS_MASS_UNSUPPORTED',
                 'The heaviest dynamic body may weigh at most 20 times the lightest; larger ratios can cause unrealistic rebounds or penetration.', category='capability-gap')
         _admit_step_travel(world, backend)
     return world, math.ceil(steps_per_frame)

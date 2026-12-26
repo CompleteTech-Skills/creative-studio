@@ -141,6 +141,15 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         # Only dynamic masses are compared: a static or single body has no ratio.
         self.backend.validate_scene(self.drop(.5,.2,3,mass=1e6))
 
+    def test_decimal_mass_ratio_cutoff_is_inclusive(self):
+        for backend in (self.backend, physics.PyBulletBackend('/missing')):
+            with self.subTest(backend=backend.backend_id):
+                at_limit = self.stack(.57, 11.4)
+                over_limit = self.stack(.57, 11.400000000000002)
+                at_limit['solver']['backend'] = over_limit['solver']['backend'] = backend.backend_id
+                backend.validate_scene(at_limit)
+                error_code(self, 'PHYSICS_MASS_UNSUPPORTED', lambda: backend.validate_scene(over_limit))
+
     def test_step_that_can_cross_thin_colliders_is_refused_until_substeps_resolve_it(self):
         for backend in (self.backend,physics.PyBulletBackend('/missing')):
             with self.subTest(backend=backend.backend_id):
@@ -195,6 +204,7 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         world['bodies']=[ball,self.body('other',ball,dict(type='sphere',radius=.01),[3.2,0,0],1)]
         world['frame_range']['end']=49
         physics.PyBulletBackend('/missing').validate_scene(world)
+        ball['sleep'] = dict(enabled=False, initially_sleeping=False)
         world['bodies'][0]['linear_velocity']=[.1,0,0]
         physics.PyBulletBackend('/missing').validate_scene(world)
         world['bodies'][0]['linear_velocity']=[0,0,0]
@@ -204,6 +214,25 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                 frame_range=dict(start=0,end=24),strength=5,seed=0,categories=['rigid-body'])
         world['forces']=[force('left','ball',[1,0,0]),force('right','other',[-1,0,0])]
         error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:physics.PyBulletBackend('/missing').validate_scene(world))
+
+    def test_matching_sleep_settings_can_allow_different_activation(self):
+        backend = physics.PyBulletBackend('/missing')
+        world = self.drop(.01, .01, 3)
+        world['solver']['backend'] = backend.backend_id
+        world['frame_range']['end'] = 24
+        world['gravity'] = [0, -24, 0]
+        upper = world['bodies'][0]
+        lower = self.body('lower', upper, dict(type='sphere', radius=.01), [0, 0, 0], 1)
+        world['bodies'] = [upper, lower]
+        world['forces'] = [dict(id='wake', type='impulse', bodies=['ball'], vector=[0, -1, 0], point=[0, 0, 0],
+                                application='center', frame_range=dict(start=0, end=1), strength=.01,
+                                seed=0, categories=['rigid-body'])]
+        for initially_sleeping in (True, False):
+            with self.subTest(initially_sleeping=initially_sleeping):
+                for body in world['bodies']:
+                    body['sleep'] = dict(enabled=True, initially_sleeping=initially_sleeping)
+                error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                self.assertIn('against lower', str(error))
 
     def test_off_path_fixed_collider_does_not_hide_dynamic_fall(self):
         for backend in (self.backend, physics.PyBulletBackend('/missing')):
@@ -246,20 +275,35 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         self.assertIn('no legal substep count',str(error))
         self.assertNotIn('Use 131 substeps',str(error))
 
-    def test_force_duration_mass_speed_cap_and_kinematic_collider(self):
+    def test_force_duration_mass_and_kinematic_collider(self):
         world=self.drop(.01,.01,.01,mass=2);world['solver']['backend']='pybullet'
         world['gravity']=[0,0,0]
         world['bodies'][1]['mode']='kinematic'
         world['forces']=[dict(id='push',type='force',bodies=['ball'],vector=[0,1,0],point=[0,0,0],application='center',
             frame_range=dict(start=0,end=2),strength=100,seed=0,categories=['rigid-body'])]
-        _,pairs=physics._step_travel_pairs(world,'pybullet')
+        _,pairs=physics._step_travel_pairs(world)
         self.assertEqual(pairs[0][1]['mode'],'kinematic')
         self.assertAlmostEqual(pairs[0][2],50*(2/24+1/240))
-        world['forces']=[];world['gravity']=[0,-1000,0]
-        world['bodies'][0]['transform']['translation'][1]=100
-        world['solver']['stability']={'max_linear_velocity':3}
-        self.assertEqual(physics._step_travel_pairs(world,'pybullet')[1][0][2],3)
-        self.assertGreater(physics._step_travel_pairs(world,'blender')[1][0][2],50)
+
+    def test_pybullet_observed_velocity_limit_does_not_cap_step_travel(self):
+        backend = physics.PyBulletBackend('/missing')
+        for collider, thickness, impulse, stability in (
+                ('fixed', .01, 12, {'max_linear_velocity': 1}),
+                ('dynamic', .01, 12, {'max_linear_velocity': 1}),
+                ('fixed', .355, 72, {})):
+            with self.subTest(collider=collider, impulse=impulse):
+                world = self.drop(.01, thickness, .5)
+                world['solver'].update(backend=backend.backend_id, stability=stability)
+                world['gravity'] = [0, 0, 0]
+                ball = world['bodies'][0]
+                if collider == 'dynamic':
+                    world['bodies'][1] = self.body('other', ball, dict(type='sphere', radius=.01), [0, 0, 0], 1)
+                world['forces'] = [dict(id='tap', type='impulse', bodies=['ball'], vector=[0, -1, 0], point=[0, 0, 0],
+                                        application='center', frame_range=dict(start=0, end=1), strength=impulse,
+                                        seed=0, categories=['rigid-body'])]
+                with patch.object(backend, '_discover', side_effect=AssertionError('Travel must be checked before discovery')):
+                    error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.prepare(world, self.payloads))
+                self.assertIn('too coarse', str(error))
 
     def test_recommendation_respects_impulse_alignment_and_budget(self):
         import re
