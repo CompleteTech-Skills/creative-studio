@@ -62,6 +62,15 @@ def _family(kind):
             'lookdev' if kind in lookdev_contracts.KINDS else None)
 
 
+def _decode_manifest(payload):
+    """Decode JSON normally; re-decode Scene3D manifests with rounding markers."""
+    value = decode_json(payload)
+    family = _family(value.get('kind')) if isinstance(value, dict) else None
+    if family == 'scene3d':
+        value = decode_json(payload, mark_rounded_integers=True)
+    return value, family
+
+
 def _opencad():
     """The OpenCAD contracts are a separate addition; a checkout may lack them."""
     try:
@@ -251,8 +260,7 @@ class _Graph:
         digest, payload = self.read(path)
         require(payload is not None, 'STUDIO_GRAPH_INPUT', 'Manifests must be .json files of at most 32 MiB.',
                 asset=path, stage='studio-graph')
-        value = decode_json(payload, mark_rounded_integers=True)
-        family = _family(value.get('kind')) if isinstance(value, dict) else None
+        value, family = _decode_manifest(payload)
         require(family is not None, 'STUDIO_GRAPH_KIND', 'Expected a Model3D, Scene3D, Director, OpenCAD, '
                 'asset-library or look-development manifest.', asset=path, stage='studio-graph')
         require(family != 'opencad' or _opencad() is not None, 'STUDIO_GRAPH_KIND',
@@ -271,8 +279,7 @@ class _Graph:
         try:
             node['sha256'], payload = self.read(key[1], profile)
             node['status'] = 'verified'
-            value = None if payload is None else decode_json(payload, mark_rounded_integers=True)
-            family = _family(value.get('kind')) if isinstance(value, dict) else None
+            value, family = (None, None) if payload is None else _decode_manifest(payload)
             if family is not None and (family != 'opencad' or _opencad() is not None):
                 self.expand(key, value)
         except (OSError, ValueError, ArithmeticError, RecursionError) as exc:

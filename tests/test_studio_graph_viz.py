@@ -192,6 +192,32 @@ class StudioGraphTests(unittest.TestCase):
         self.assertEqual(statuses, {'one.json': 'stale', 'two.json': 'stale'})
         self.assertEqual(edges, {('one.json', 'two.json'): True, ('two.json', 'one.json'): True})
 
+    def test_lookdev_graph_accepts_floats_that_round_to_integers(self):
+        raw = (LOOKDEV / 'graph.json').read_bytes()
+        for value in (b'1e-400', b'0.99999999999999999'):
+            payload = raw.replace(b'"metallic","inputs":{},"type":"constant-float","value":0',
+                                  b'"metallic","inputs":{},"type":"constant-float","value":' + value)
+            self.assertNotEqual(payload, raw)
+            digest = self.write('graph.json', payload)
+            with self.subTest(value=value.decode(), mode='supplied'):
+                statuses, edges = self.summary(self.graph('graph.json'))
+                self.assertEqual((statuses, edges), ({'graph.json': 'verified'}, {}))
+            with self.subTest(value=value.decode(), mode='followed'):
+                self.look()
+                ref = dict(id='graph', version='1.0.0', kind='material-graph3d', path='graph.json', sha256=digest)
+                ceramic = dict(lookdev('ceramic.json'), graph=ref, dependencies=[ref])
+                ceramic_digest = self.write('ceramic.json', ceramic)
+                look = json.loads((self.root / 'ceramic-look.json').read_text(encoding='utf-8'))
+                for item in (*look['dependencies'], *look['materials'].values()):
+                    if item['path'] == 'ceramic.json':
+                        item['sha256'] = ceramic_digest
+                self.write('ceramic-look.json', look)
+                statuses, edges = self.summary(self.graph('ceramic-look.json'))
+                self.assertEqual(statuses['graph.json'], 'verified')
+                self.assertEqual(statuses['ceramic.json'], 'verified')
+                self.assertEqual(statuses['ceramic-look.json'], 'verified')
+                self.assertFalse(edges['graph.json', 'ceramic.json'])
+
     # One test for each kind of owner
 
     def test_scene3d_project(self):
@@ -221,6 +247,25 @@ class StudioGraphTests(unittest.TestCase):
         _, edges = self.summary(self.graph('project.json'))
         self.assertTrue(edges['triangle.json', 'project.json'])
         self.assertFalse(edges['triangle.json', 'example-scene.json'])
+
+    def test_scene3d_shot_rejects_rounded_integer_fps(self):
+        source = ROOT / 'examples/scene3d-contracts'
+        for path in source.iterdir():
+            if path.name != 'README.md':
+                self.write(path.name, path.read_bytes().replace(b'\r\n', b'\n'))
+        raw = (self.root / 'example-shot.json').read_bytes()
+        payload = raw.replace(b'"numerator":24', b'"numerator":24.0000000000000001')
+        self.assertNotEqual(payload, raw)
+        digest = self.write('example-shot.json', payload)
+        self.assertEqual(self.code('example-shot.json'), 'SCENE3D_CONTRACT')
+        project = json.loads((self.root / 'project.json').read_text(encoding='utf-8'))
+        for item in (*project['shots'], *project['dependency_lock']):
+            if item['path'] == 'example-shot.json':
+                item['sha256'] = digest
+        self.write('project.json', project)
+        statuses, _ = self.summary(self.graph('project.json'))
+        self.assertEqual(statuses['example-shot.json'], 'invalid')
+        self.assertEqual(statuses['project.json'], 'affected')
 
     def test_scene3d_path_profile_for_mesh_and_lock(self):
         source = ROOT / 'examples/scene3d-contracts'
