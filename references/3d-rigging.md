@@ -513,6 +513,19 @@ one-sided pose does not automatically mirror to the other side. Finger spread an
 tail phase follow parent-to-child hierarchy, so reordering the serialized bone
 array does not change those authored motions.
 
+For the humanoid template, finger controls assume a rest hand in the XY plane,
+with the finger row along Z and palms facing inward toward the body (and down in
+the A-pose). Curl bends toward that palm normal; positive spread separates the
+fingertips and negative spread brings them closer. The existing template places
+the thumb at the rear (-Z) and the pinky at the front (+Z) on both hands; this
+is a stylized ordering, not an anatomical thumb placement for an inward palm.
+The template geometry and stored poses and clips are unchanged. Newly evaluated
+humanoid finger controls use the corrected axes, so procedural callers that
+recreate poses will see different finger motion. Other archetypes and humanoid bones outside this rest-plane convention retain
+the previous control axes. Imported or custom humanoid hands with a different
+rest plane or finger ordering need individually authored controls; this
+convention is not a general anatomical inference.
+
 For imported wing joints, the twist axis follows the authored head-to-tail
 direction in the space where rotation acts after local rest scale. The full
 parent transform is removed before restoring that local scale. Pure twist

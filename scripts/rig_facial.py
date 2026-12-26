@@ -201,13 +201,28 @@ def finger_controls(rig, pose: dict, *, side: str, curl=0., spread=0., fingers=N
     result = deepcopy(pose)
     found = 0
     order = {name:i for i,name in enumerate(hierarchy_order(rig.skeleton))}
+    rest = evaluate_fk(rig.skeleton) if rig.manifest.get('archetype') == 'humanoid' else None
     for i, finger in enumerate(fingers):
         bones = [b for b in rig.skeleton['bones'] if b['role'].startswith(finger+'.') and b['role'].endswith('.'+side)]
         bones.sort(key=lambda bone:order[bone['id']])
         require(bones, 'RIG_FINGER_UNAVAILABLE', 'This rig has no articulated '+finger+' on '+side+'.')
         for j, bone in enumerate(bones):
-            rotation = axis_angle([1, 0, 0], curl*1.35)
-            if j == 0:rotation = qmul(rotation, axis_angle([0, 0, 1], spread*(i-(len(fingers)-1)/2)*.10))
+            direction = unit(np.asarray(bone['tail']) - np.asarray(bone['head'])) if rest is not None else None
+            if direction is not None and abs(direction[2]) < 1e-6 and abs(direction[0]) > 1e-6:
+                # The humanoid template has fingers along the XY plane and a
+                # row along Z. Derive the inward palm normal from each finger.
+                handed = 1 if direction[0] >= 0 else -1
+                curl_axis = np.array([0., 0., -handed])
+                palm = unit(np.cross(curl_axis, direction))
+                frame = rest[bone['id']][:3, :3]
+                local_curl = np.linalg.solve(frame, curl_axis)
+                local_spread = np.linalg.solve(frame, palm)
+                rotation = axis_angle(local_curl, curl*1.35)
+                if j == 0:
+                    rotation = qmul(rotation, axis_angle(local_spread, handed*spread*(i-(len(fingers)-1)/2)*.10))
+            else:
+                rotation = axis_angle([1, 0, 0], curl*1.35)
+                if j == 0:rotation = qmul(rotation, axis_angle([0, 0, 1], spread*(i-(len(fingers)-1)/2)*.10))
             result = rotate_bone(rig.skeleton, result, bone['id'], rotation);found += 1
     return apply_constraints(rig.skeleton, result, rig.manifest['controllers']['constraints'])[0]
 

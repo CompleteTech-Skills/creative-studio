@@ -7,7 +7,7 @@ from rig_test_helpers import fixture
 from rig_demo import create_demo
 from rig_facial import apply_expressions,gaze_at,finger_controls,appendage_controls,validate_eyelid_bindings
 from rig_attachments import socket_world,attach_prop,detach_prop,transfer_prop,prop_world,solve_grasp
-from rig_skeleton import neutral_pose,evaluate_fk,mirror_pose
+from rig_skeleton import neutral_pose,evaluate_fk,mirror_pose,bone_tail
 from rig_skinning import evaluate_deformation
 from rig_math import decompose,axis_angle,compose,qmatrix
 from rig_errors import RigError
@@ -211,6 +211,33 @@ class RigSpecializationTests(unittest.TestCase):
         cls.creature,_=create_demo(Path(cls.temp.name)/'creature','winged-creature',animate=False)
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
+    def test_finger_joint_positions_curl_and_spread_on_both_hands(self):
+        rig = self.humanoid
+        neutral = neutral_pose(rig.skeleton)
+        rest = evaluate_fk(rig.skeleton, neutral)
+        names = ['thumb', 'index', 'middle', 'ring', 'pinky']
+        displacements = {}
+        for side, sign in (('left', -1), ('right', 1)):
+            def tips(pose):
+                world = evaluate_fk(rig.skeleton, pose)
+                return np.array([bone_tail(rig.skeleton, f'{name}.3.{side}', world, rest)
+                                 for name in names])
+            base = tips(neutral)
+            curled = tips(finger_controls(rig, neutral, side=side, curl=.5))
+            wide = tips(finger_controls(rig, neutral, side=side, spread=1))
+            narrow = tips(finger_controls(rig, neutral, side=side, spread=-1))
+            # Inward palm normal is perpendicular to the sloping fingers in XY.
+            axis = base[2] - rest[f'middle.1.{side}'][:3, 3]
+            palm = np.array([-abs(axis[1])*sign, -abs(axis[0]), 0.])
+            self.assertTrue(np.all((curled-base) @ palm > 0))
+            for a, b in zip(range(4), range(1, 5)):
+                gap = lambda points: np.linalg.norm(points[a]-points[b])
+                self.assertGreater(gap(wide), gap(base))
+                self.assertLess(gap(narrow), gap(base))
+            displacements[side] = curled-base
+        np.testing.assert_allclose(displacements['left'] * [-1, 1, 1],
+                                   displacements['right'], atol=1e-10)
+
     def test_fingers_gaze_and_morphs_change_actual_vertices(self):
         r=self.humanoid;neutral=neutral_pose(r.skeleton);before=evaluate_deformation(r,neutral)
         pose=finger_controls(r,neutral,side='right',curl=.7,spread=.4)
