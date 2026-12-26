@@ -185,6 +185,42 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(_oriented_area2(a,c,b), step**2)
         self.assertEqual(_oriented_area2(a,b,(2*b[0],2*b[1])), 0)
 
+    def test_exactly_collinear_ring_corner_is_rejected_despite_roundoff(self):
+        outer = [[-1000,-1000],[4000,-1000],[4000,9500],[-1000,9500]]
+        # The first three vertices lie on z = 3*x. The rounded cross product
+        # at the middle vertex can exceed the corner limit in magnitude.
+        ring = [[-15*2.0**-44,-45*2.0**-44],[1000,3000],[3000,9000],[0,1000]]
+        for kind in ('polygon', 'extrude'):
+            for points, holes in ((outer, [ring]), (ring, [])):
+                with self.subTest(kind=kind, has_hole=bool(holes)):
+                    with self.assertRaises(RigError) as caught:
+                        primitive(kind, points=points, holes=holes)
+                    self.assertEqual(caught.exception.report['code'], 'SCENE3D_EDIT')
+                    self.assertEqual(str(caught.exception), 'Polygon has a collinear or repeated corner.')
+
+    def test_polygon_profile_limits_fail_at_corner_cap_and_wall_validation(self):
+        points = [[0,0],[1,0],[1,1],[0,1]]
+        short_edge = [[0.25,0.25],[0.250000005,0.25],[0.75,0.75],[0.25,0.75]]
+        small_turn = [[0.499996,0.499996],[0.500004,0.499996],
+                      [0.500004,0.500004],[0.499996,0.500004]]
+        narrow_gap = [[0.25,1e-13],[0.75,1e-13],[0.75,0.5],[0.25,0.5]]
+        for kind in ('polygon', 'extrude'):
+            cases = ((short_edge, 'Polygon has a collinear or repeated corner.'),
+                     (small_turn, 'Polygon has a collinear or repeated corner.'),
+                     (narrow_gap, 'Polygon cannot be triangulated without degeneracy.'))
+            for hole, message in cases:
+                with self.subTest(kind=kind, first_corner=hole[0]):
+                    with self.assertRaises(RigError) as caught:
+                        primitive(kind, points=points, holes=[hole])
+                    self.assertEqual(caught.exception.report['code'], 'SCENE3D_EDIT')
+                    self.assertEqual(str(caught.exception), message)
+
+        hole = [[0.25,0.25],[0.75,0.25],[0.75,0.75],[0.25,0.75]]
+        with self.assertRaises(RigError) as caught:
+            primitive('extrude', points=points, holes=[hole], height=1.5e-12)
+        self.assertEqual(caught.exception.report['code'], 'SCENE3D_GEOMETRY')
+        self.assertEqual(str(caught.exception), 'Degenerate geometry.')
+
     def test_polygon_hole_validation_and_shared_vertex_budget(self):
         outer = [[0,0],[8,0],[8,8],[0,8]]
         hole = [[2,2],[5,2],[5,5],[2,5]]

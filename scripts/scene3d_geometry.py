@@ -278,7 +278,7 @@ def _profile_rings(points, holes):
         ring = p.tolist()
         edges = list(_edges(ring))
         for i,(a,b) in enumerate(edges):
-            require(math.dist(a,b) > 1e-8 and abs(_turn(ring[i-1],a,b)) > _POLYGON_EPS,
+            require(math.dist(a,b) > 1e-8 and abs(_oriented_area2(ring[i-1],a,b)) > _POLYGON_EPS,
                     'Polygon has a collinear or repeated corner.')
             for j in range(i+2, len(edges)):
                 if i or j != len(edges)-1:

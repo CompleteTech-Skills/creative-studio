@@ -26,15 +26,38 @@ dimensions extrude a 4 m square floor with a 2 m square through-opening.
 
 Each ring has at least three corners, implicit closure and either winding.
 Convex and concave rings share a limit of 256 corners in total. Coordinates
-must be finite and between -10000 m and 10000 m. Repeated and collinear corners are
-rejected. Holes must lie strictly inside the outline. Touching, crossing,
-self-intersecting or nested rings fail validation. The planar polygon faces
-point up. Extrusion produces two caps and walls along every outline and hole
-edge. An empty hole list is equivalent to omitting it. Winding is computed
-relative to the first corner to reduce rounding error for small outlines far
-from the origin. If the old winding calculation gave the wrong result,
-regenerating a hole-free recipe can change its OBJ bytes and generated asset ID.
-Saved snapshots retain their original meshes and asset IDs.
+must be finite and between -10000 m and 10000 m. Holes must lie strictly inside
+the outline. Touching, crossing, self-intersecting or nested rings fail
+validation. The planar polygon faces point up. Extrusion produces two caps and
+walls along every outline and hole edge. An empty hole list is equivalent to
+omitting it.
+
+The outline and each hole have these numerical limits.
+
+| Quantity | Must exceed | Error (`SCENE3D_EDIT`) |
+| --- | --- | --- |
+| Length of each edge, including the closing edge | `1e-8` m | `Polygon has a collinear or repeated corner.` |
+| Absolute XZ cross product of the two edges at each corner (twice the corner triangle area) | `1e-10` m² | `Polygon has a collinear or repeated corner.` |
+| Absolute doubled area of each ring | `1e-10` m² | `Polygon ring has no area.` |
+
+Every emitted mesh triangle, including extrusion walls, must have doubled
+area greater than `1e-12` m² (triangle area greater than `5e-13` m²).
+An extrusion wall triangle's doubled area is the profile edge length times
+the extrusion height. Mesh validation reports `SCENE3D_GEOMETRY` and
+`Degenerate geometry.` for triangles at or below the floor.
+
+Even with disjoint rings that meet the limits above, a narrow gap can leave a
+cap the triangulator cannot emit above the triangle area floor. When clipping
+hole-free outlines, candidate ears must also exceed `1e-10` m² in doubled
+area. Cap clipping failures produce `SCENE3D_EDIT` with `Polygon cannot be
+triangulated without degeneracy.` or `Polygon cap has a degenerate final
+triangle.` If a hole cannot be connected to the boundary for clipping, the
+same code reports `Polygon hole cannot be connected without degeneracy.`
+
+Winding is computed relative to the first corner to reduce rounding error for
+small outlines far from the origin. If the old winding calculation gave the
+wrong result, regenerating a hole-free recipe can change its OBJ bytes and
+generated asset ID. Saved snapshots retain their original meshes and asset IDs.
 
 The issue #61 tests in `test_rig_scene3d_environment` measure cap area, signed
 volume, opening clearance and manifold edge incidence, including a 40 µm square
