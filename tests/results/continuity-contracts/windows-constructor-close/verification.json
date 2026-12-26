@@ -15,7 +15,8 @@
     "errors": 1,
     "skips": 2,
     "failure": "WinError32 in unchanged original teardown: failed unknown-version constructor retains its native SQLite connection",
-    "logs_original_bytes": true,
+    "logs_original_bytes": false,
+    "path_scrub": "On 2026-12-25 traceback paths were redacted in the retained report and test log. For original and retained hashes see tests/results/local-path-scrub-20261225/receipt.json.",
     "matching_published_runtime_and_test_hashes": true
   },
   "confirmed_owner": "second failed IdentityRegistry initialization after application-ID check; legitimate fixture connection closes explicitly",

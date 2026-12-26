@@ -17,8 +17,13 @@ HUNK_START = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 SAFE_FILENAME = re.compile(rb"[A-Za-z0-9._ /-]+")
 # Text that looks like a local path but is not one. Only the whole-tree scan
 # accepts it: reviewer IDs under a role label, and Blender's own build path.
-REVIEWER_LABEL = re.compile(rb"(?:assistant:|Reviewer: `)\Z")
-BLENDER_BUILD = b"/home/" + b"blender/git/"
+REVIEWER_FIELDS = {
+    b'"executed_by": "assistant:': b"/root" + b'/final_validation_current"',
+    b'"id": "assistant:': b"/root" + b'/persistence"',
+    b"Reviewer: `": b"/root" + b"/native_texture_integrity/review_texture`",
+}
+BUILD_FLAG = b"build link flags:  -Wl,--version-script='"
+BLENDER_BUILD = b"/home/" + b"blender/git/blender-v450/blender.git/source/creator/symbols_unix.map'"
 
 
 def git_output(*args):
@@ -73,9 +78,13 @@ def report_paths(merge_base, head):
 
 
 def is_known_text(line, start):
-    return line.startswith(BLENDER_BUILD, start) or bool(
-        line.startswith(b"/root", start) and REVIEWER_LABEL.search(line[:start])
-    )
+    prefix = line[:start].lstrip()
+    if prefix == BUILD_FLAG:
+        return line[start:].rstrip() == BLENDER_BUILD
+    if prefix.startswith(b'"stdout": "Blender 4.5.3 LTS') and prefix.endswith(rb"\n\t" + BUILD_FLAG):
+        return line.startswith(BLENDER_BUILD + rb"\n\tbuild system:", start)
+    reviewer = REVIEWER_FIELDS.get(prefix)
+    return reviewer is not None and line.startswith(reviewer, start)
 
 
 def report_tracked(commit):

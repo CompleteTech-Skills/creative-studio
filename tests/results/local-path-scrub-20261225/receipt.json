@@ -3,7 +3,7 @@
   "issue": 1158,
   "base_commit": "aa8a755f4df798e0e0c8a66270d74383c4ea1c6d",
   "date": "2026-12-25",
-  "summary": "Local home and cache paths in tracked evidence were replaced with placeholders. Only path text, and the checksums and sizes that point at a changed file, are different. No measured result, picture, .blend file or archive changed, and nothing was run again.",
+  "summary": "Local home and cache paths were redacted in tracked evidence. Related checksums, sizes and preservation claims were updated. No measured result, picture, .blend file or archive changed. No evidence was rerun.",
   "placeholders": {
     "<cache-dir>/": "the cache folder in a contributor's or container's home folder",
     "<local-work-dir>/": "any other local folder: the rest of a home folder, a CI runner's work folder or its temporary folder",
@@ -20,6 +20,16 @@
       "path": "tests/results/physics-backends-20261024/historical-index.json",
       "field": "original_bytes_unchanged",
       "change": "false, because eight of the archived files are listed below"
+    },
+    {
+      "path": "tests/results/asset-library-baseline-20261022/evidence-index.json",
+      "field": "raw_reports_and_logs_preserved_byte_for_byte",
+      "change": "false because two indexed files changed"
+    },
+    {
+      "path": "tests/results/continuity-contracts/windows-constructor-close/verification.json",
+      "field": "logs_original_bytes",
+      "change": "false because the Windows report and log changed"
     }
   ],
   "kept_matches": [
@@ -41,7 +51,7 @@
     }
   ],
   "records_with_earlier_checksums": {
-    "reason": "These records list the files of one older commit. They stay as they are. Look up an earlier checksum under before in changed_files.",
+    "reason": "Use the digest recorded in each historical record for its tested revision. The before values in changed_files describe base_commit only. The Windows report at de8a7d0 records an earlier asset-library audit.",
     "files": {
       "tests/results/asset-library-baseline-20261022/baseline-source-hashes.json": [
         "tests/results/public-delivery-ci.json",
@@ -74,72 +84,6 @@
         "tests/results/public-delivery-linux.json",
         "tests/results/public-delivery-macos.json"
       ],
-      "tests/results/local-path-scrub-20261225/receipt.json": [
-        "references/asset-library-audit.md",
-        "tests/results/asset-library-baseline-20261022/browser-recovery-report.json",
-        "tests/results/asset-library-baseline-20261022/evidence-index.json",
-        "tests/results/asset-library-baseline-20261022/test-runtime-versions.json",
-        "tests/results/camera3d-contracts/main-model3d-integration/verification.json",
-        "tests/results/cinematics3d-contracts/receipt.json",
-        "tests/results/continuity-baseline.json",
-        "tests/results/continuity-contracts/windows-constructor-close/native-windows-report.json",
-        "tests/results/continuity-contracts/windows-constructor-close/native-windows-tests.log",
-        "tests/results/continuity-contracts/windows-constructor-close/verification.json",
-        "tests/results/director-baseline.json",
-        "tests/results/director-graph-20261113/verification.json",
-        "tests/results/director-planner-20261113/verification.json",
-        "tests/results/media-core-release-20261114/receipt.json",
-        "tests/results/media-foundations-integration/receipt-capability-20261113.json",
-        "tests/results/media-foundations-integration/receipt-stdlib-20261113.json",
-        "tests/results/native-material-safety-verification.json",
-        "tests/results/native-texture-integrity-20261024/png-corrected-frozen-inputs.json",
-        "tests/results/native-texture-integrity-20261024/png-corrected-verification.json",
-        "tests/results/native-texture-integrity-20261024/verification.json",
-        "tests/results/native-texture-integrity-ci-correction-20261024/review-16c8cea-changes-required.md",
-        "tests/results/physics-backends-20261024/blender-probe.log",
-        "tests/results/physics-backends-20261024/historical-acf0531/blender-probe.log",
-        "tests/results/physics-backends-20261024/historical-acf0531/pybullet-demo/acceptance.json",
-        "tests/results/physics-backends-20261024/historical-acf0531/pybullet-demo/cache/cache.json",
-        "tests/results/physics-backends-20261024/historical-acf0531/pybullet-demo/cache/verification.json",
-        "tests/results/physics-backends-20261024/historical-acf0531/pybullet-demo/cache/worker-report.json",
-        "tests/results/physics-backends-20261024/historical-acf0531/pybullet-probe.log",
-        "tests/results/physics-backends-20261024/historical-acf0531/validation.json",
-        "tests/results/physics-backends-20261024/historical-index.json",
-        "tests/results/physics-backends-20261024/integrated-final/lifecycle-contention.log",
-        "tests/results/physics-backends-20261024/integrated-final/validation.json",
-        "tests/results/physics-backends-20261024/pybullet-demo/acceptance.json",
-        "tests/results/physics-backends-20261024/pybullet-demo/cache/cache.json",
-        "tests/results/physics-backends-20261024/pybullet-demo/cache/verification.json",
-        "tests/results/physics-backends-20261024/pybullet-demo/cache/worker-report.json",
-        "tests/results/physics-backends-20261024/pybullet-probe.log",
-        "tests/results/physics-backends-20261024/validation.json",
-        "tests/results/physics-timing-20261024/README.md",
-        "tests/results/physics-timing-20261024/executed/artifacts/24-1-0/cache.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/24-1-1/cache.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/24-1-1/verification.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/24-1-1/worker-report.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-0/cache.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-1/cache.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-1/verification.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-1/worker-report.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/47-2-0/cache.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/47-2-1/cache.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/47-2-1/verification.json",
-        "tests/results/physics-timing-20261024/executed/artifacts/47-2-1/worker-report.json",
-        "tests/results/physics-timing-20261024/executed/contact-0.05/cache.json",
-        "tests/results/physics-timing-20261024/executed/contact-0.05/verification.json",
-        "tests/results/physics-timing-20261024/executed/contact-0/cache.json",
-        "tests/results/physics-timing-20261024/executed/contact-0/verification.json",
-        "tests/results/physics-timing-20261024/executed/contact-0/worker-report.json",
-        "tests/results/public-delivery-ci.json",
-        "tests/results/public-delivery-linux.json",
-        "tests/results/public-delivery-macos.json",
-        "tests/results/scene3d-service-20261024/final-integration-823/astra-verification.json",
-        "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence-relocation.json",
-        "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/blender-reopen/blender.json",
-        "tests/results/scene3d-service-20261024/final-integration-823/receipt.json",
-        "tests/results/silent-video-foundations.json"
-      ],
       "tests/results/media-core-release-20261114/integration.json": [
         "tests/results/cinematics3d-contracts/receipt.json",
         "tests/results/media-foundations-integration/receipt-capability-20261113.json",
@@ -167,7 +111,18 @@
         "tests/results/public-delivery-ci.json",
         "tests/results/public-delivery-linux.json",
         "tests/results/public-delivery-macos.json"
+      ],
+      "tests/results/scene3d-service-20261024/final-integration-823/astra-verification.json": [
+        "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/blender-reopen/blender.json"
+      ],
+      "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence-relocation.json": [
+        "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/blender-reopen/blender.json"
       ]
+    },
+    "older_than_base": {
+      "tests/results/continuity-contracts/windows-constructor-close/native-windows-report.json": {
+        "references/asset-library-audit.md": "7c662e313bd463d7e8f77b078a4771c68332672769f478d1d16394e7bc442327"
+      }
     }
   },
   "changed_files": [
@@ -179,8 +134,20 @@
         "bytes": 31936
       },
       "after": {
-        "sha256": "e762efee2e7fb39175d91a612b8cbbb6771b4e1266db6730030f5a923c2d93af",
-        "bytes": 32133
+        "sha256": "852f815d4938f7df7f22fa417dfc7e73b89223e09ac6207e869d88e269a10e81",
+        "bytes": 32162
+      }
+    },
+    {
+      "path": "references/production-public-validation.md",
+      "change": "dated provenance note",
+      "before": {
+        "sha256": "63a432d67e779720af544ecadb75d9a2d7dd4de33d29f8d38f1bfb2be37bc16c",
+        "bytes": 11116
+      },
+      "after": {
+        "sha256": "c26033d6c0f110939e1566bfd442484a1ee973414ffb96b5f0d96f5056c73c45",
+        "bytes": 11342
       }
     },
     {
@@ -197,14 +164,14 @@
     },
     {
       "path": "tests/results/asset-library-baseline-20261022/evidence-index.json",
-      "change": "path-text and checksum-reference",
+      "change": "path-text and checksum-reference and provenance correction",
       "before": {
         "sha256": "3514fa55e5f25b766d732050b6255f03474ad91fc52b4179bcd9e416e6d02131",
         "bytes": 32227
       },
       "after": {
-        "sha256": "ed627cc71ca6a52aa2cc6f3d6e59be7b6ecdf86ae77de8baef934d7b61d1ce6b",
-        "bytes": 32226
+        "sha256": "d3b01e876874e98b9ad4aa1ebf6dcbae5ee02fc7126937683875fab071b5ad21",
+        "bytes": 32414
       }
     },
     {
@@ -256,6 +223,18 @@
       }
     },
     {
+      "path": "tests/results/continuity-contracts/windows-constructor-close/README.md",
+      "change": "dated provenance note",
+      "before": {
+        "sha256": "75d2d51daa67bc8beafadd3aebf64d4fde1bb85b6fcbbf9737f99b3e8dd6de8e",
+        "bytes": 2222
+      },
+      "after": {
+        "sha256": "7243763389d6bdae50962d153f15d05354e1b111122d0cd3eab5ac018ba41d4a",
+        "bytes": 2492
+      }
+    },
+    {
       "path": "tests/results/continuity-contracts/windows-constructor-close/native-windows-report.json",
       "change": "path-text and checksum-reference",
       "before": {
@@ -281,14 +260,14 @@
     },
     {
       "path": "tests/results/continuity-contracts/windows-constructor-close/verification.json",
-      "change": "checksum-reference",
+      "change": "checksum-reference and provenance correction",
       "before": {
         "sha256": "aff61534f3d48ada7205855e34ced87ed21ec443405b975f86174e9a458fafab",
         "bytes": 15150
       },
       "after": {
-        "sha256": "b939e934b5c52a2ac703c83bede1978ab8c980e1c81d199e61dab604f348e2e6",
-        "bytes": 15150
+        "sha256": "e7a567ea571a9ddd7672f5cbe880a5f1f9180486bf84c67024f2772c539ad6e9",
+        "bytes": 15344
       }
     },
     {
@@ -328,15 +307,27 @@
       }
     },
     {
+      "path": "tests/results/media-core-release-20261114/README.md",
+      "change": "dated provenance note",
+      "before": {
+        "sha256": "28872285b98a3b864534052bf7c4e273746390ce32d786a45e97801d0f056c19",
+        "bytes": 2675
+      },
+      "after": {
+        "sha256": "ede626b4c71e1f0deb2af814c4acc70d0ea592eee1a391acdfd33d6774f39ad3",
+        "bytes": 2944
+      }
+    },
+    {
       "path": "tests/results/media-core-release-20261114/receipt.json",
-      "change": "path-text",
+      "change": "path-text and provenance correction",
       "before": {
         "sha256": "82cc7cc8c6f228afbd8e447e858baa9f0d7c255b95e819343d6d762871908ed2",
         "bytes": 4427
       },
       "after": {
-        "sha256": "2d8f43562048a64c6a52e45062be9bc8401a3a51b84403e54ea9a8cff4afeff9",
-        "bytes": 4407
+        "sha256": "9c29018d4346443c2a9b882d4d8accaf5013da196bd40312858175a6d1cf87e0",
+        "bytes": 4603
       }
     },
     {
@@ -421,6 +412,18 @@
       "after": {
         "sha256": "79fe9143ad72a9c5c2cafca737f5d22d592ca823d1fa186e68241b9f17cb3183",
         "bytes": 6211
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/README.md",
+      "change": "dated provenance note",
+      "before": {
+        "sha256": "41121f38f2502b21fab9bb01a0b1aff46c3fe1adacf001d3cbdb7d4514926ba8",
+        "bytes": 977
+      },
+      "after": {
+        "sha256": "83d2f5b7636d5455b4b0512def38dec84ffdb6fe3d5704d9768314e82a28789f",
+        "bytes": 1114
       }
     },
     {
@@ -533,14 +536,14 @@
     },
     {
       "path": "tests/results/physics-backends-20261024/historical-index.json",
-      "change": "checksum-reference",
+      "change": "checksum-reference and provenance correction",
       "before": {
         "sha256": "034b7e3fe1c6f022cd939a951c41f03f016471a9a3acd89c45240c7c41dd75f9",
         "bytes": 13102
       },
       "after": {
-        "sha256": "d968a898be51049a5736efddb634ed528631a8d604222d9c8e163c43b6b87d55",
-        "bytes": 13103
+        "sha256": "dbd11f97f64fbe6ffbb9a916c8ff82fabe4095b05b05f807a9a943a257f1b0e6",
+        "bytes": 13261
       }
     },
     {
@@ -1049,14 +1052,14 @@
     },
     {
       "path": "tests/results/public-delivery-ci.json",
-      "change": "checksum-reference",
+      "change": "checksum-reference and provenance correction",
       "before": {
         "sha256": "50e5132f9bcce4311b8e15072f0aff26d4fe1b58c3677d56f8d4289f901a2f80",
         "bytes": 4738
       },
       "after": {
-        "sha256": "6a0201ad89abff96abfa738d2272454ae962e4ef312cf3b6dff7ab5260c51298",
-        "bytes": 4738
+        "sha256": "2bc7d0060ee46a2be37b6577c42a537278eabafc9cd0757792fc49f126f01fdc",
+        "bytes": 5023
       }
     },
     {
@@ -1084,27 +1087,15 @@
       }
     },
     {
-      "path": "tests/results/scene3d-service-20261024/final-integration-823/astra-verification.json",
-      "change": "checksum-reference",
-      "before": {
-        "sha256": "b7e06639aaa103fe27161def541ab94ba968165894920a7e5e91462eab68f4b3",
-        "bytes": 7278
-      },
-      "after": {
-        "sha256": "c9bac302b6615dd2e5f2091bf5702b3299bdaf7308843b247a6cca64c5a9fd31",
-        "bytes": 7278
-      }
-    },
-    {
       "path": "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence-relocation.json",
-      "change": "checksum-reference",
+      "change": "dated note and separate scrubbed checksum",
       "before": {
         "sha256": "20c93fef443d700b4dd97720f772274ec152adadf2c989b5ed77c2aae3b5cdcb",
         "bytes": 1656
       },
       "after": {
-        "sha256": "bc9f36b5ded7e93a146e1e5dd9bdd84f7a52eeb247cde34dfa44ac2fa844d492",
-        "bytes": 1656
+        "sha256": "3101391e286e00b169b99b730501cfd37b1801038a2e30b595326a4f4d85993f",
+        "bytes": 1880
       }
     },
     {
@@ -1121,14 +1112,14 @@
     },
     {
       "path": "tests/results/scene3d-service-20261024/final-integration-823/receipt.json",
-      "change": "checksum-reference",
+      "change": "checksum-reference and provenance correction",
       "before": {
         "sha256": "b795c2dec6b2ee5026dcdfb18eb1ecc569419a3a2f3b1450c5a1cf17f0b240f9",
         "bytes": 12351
       },
       "after": {
-        "sha256": "4b76940ee82fef66d17f9429af395411a9d94a30863d60a3544173007dbf5489",
-        "bytes": 12351
+        "sha256": "4002ac6581b380ced4c40bb6bc4ef020c9b8e3591b63e354ac25c8daf5e1719e",
+        "bytes": 12578
       }
     },
     {

@@ -5,6 +5,7 @@
   "archive_prefix": "tests/results/physics-backends-20261024/historical-acf0531/",
   "scope": "Original successful pre-review execution evidence. Superseded by stricter evidence validation and descendant cleanup fixes; no current-head PASS claim.",
   "original_bytes_unchanged": false,
+  "path_scrub": "On 2026-12-25 local paths and related checksums changed in eight archived files. See tests/results/local-path-scrub-20261225/receipt.json.",
   "files": {
     "authored-whitespace.log": {
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",

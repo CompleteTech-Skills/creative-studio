@@ -493,10 +493,11 @@
     ],
     "index_excluded_from_own_inventory": true,
     "indexed_file_count": 35,
-    "indexed_total_bytes": 1114592,
+    "indexed_total_bytes": 1114588,
     "path_policy": "Original absolute paths are provenance from this execution. Retained relative paths resolve within this directory; they do not require the original workspace.",
-    "raw_reports_and_logs_preserved_byte_for_byte": true,
-    "scope": "Additive evidence only. Existing repository runtime, tests, schemas, source assets and historical records are unchanged."
+    "raw_reports_and_logs_preserved_byte_for_byte": false,
+    "path_scrub": "On 2026-12-25 cache paths were redacted in this index and the two entries marked false. See tests/results/local-path-scrub-20261225/receipt.json.",
+    "scope": "At baseline capture, evidence was additive. Existing repository runtime, tests, schemas, source assets and historical records are unchanged."
   },
   "schema_version": 1,
   "source": {

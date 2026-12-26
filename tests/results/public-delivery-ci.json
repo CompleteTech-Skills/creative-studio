@@ -6,6 +6,7 @@
   "tested_tree": "109884f147b92e7ab9e11b4b4a797c33485d2624",
   "pull_request_merge_revision": "c6de0f6c8e0ad1de6ea2f06cf5ca17606a8aee13",
   "same_tree_confirmed": true,
+  "path_scrub": "Linux and macOS report_sha256 values identify the retained copies after local path redaction on 2026-12-25. For the original CI reports see before for public-delivery-linux.json and public-delivery-macos.json in tests/results/local-path-scrub-20261225/receipt.json.",
   "platforms": [
     {
       "platform": "linux",

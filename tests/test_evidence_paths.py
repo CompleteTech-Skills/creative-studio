@@ -109,10 +109,13 @@ class EvidencePathGuard(unittest.TestCase):
         self.assertNotIn("synthetic-", result.stderr)
 
     def test_tracked_scan_accepts_known_text_but_not_beside_a_local_path(self):
-        reviewer = "/root" + "/review_task"
-        blender = "/home" + "/blender/git/blender.git/source"
+        reviewer = "/root" + "/persistence"
+        native = "/root" + "/native_texture_integrity/review_texture"
+        blender = "/home" + "/blender/git/blender-v450/blender.git/source/creator/symbols_unix.map"
+        flag = "build link flags:  -Wl,--version-script="
         allowed = [
-            f'"id": "assistant:{reviewer}"', f"Reviewer: `{reviewer}`", f"map='{blender}'",
+            f'"id": "assistant:{reviewer}"', f"Reviewer: `{native}`", f"{flag}'{blender}'",
+            '"executed_by": "assistant:' + "/root" + '/final_validation_current"',
             "<cache-dir>/tool", "<local-work-dir>/tool", "examples" + LINUX, "~/.cache/tool", "home/page",
         ]
         self.write(RECEIPT, "\n".join(allowed) + "\n")
@@ -120,15 +123,56 @@ class EvidencePathGuard(unittest.TestCase):
         result = self.scan("--tracked", self.commit("Add allowed text"))
         self.assertEqual((result.returncode, result.stderr), (0, ""))
 
-        self.write(RECEIPT, f"assistant:{reviewer} {LINUX}\nReviewer: {reviewer}\nassistant:{LINUX}\n")
+        rejected = [
+            f"Reviewer: `{native}` {LINUX}", f"Reviewer: `{ROOT_PATH}`",
+            f'"id": "assistant:{ROOT_PATH}"', f'"id": "assistant:{reviewer}/work"',
+            f'"path": "assistant:{reviewer}"', f"map='{blender}'",
+            f"{flag}'{blender}/work'", f"{flag}'{blender.split('blender-v450')[0]}work'",
+        ]
+        self.write(RECEIPT, "\n".join(rejected))
         result = self.scan("--tracked", self.commit("Add local paths"))
-        self.assertEqual(result.stderr.count("absolute local path"), 3)
+        self.assertEqual(result.stderr.count("absolute local path"), len(rejected))
 
     def test_tracked_scan_needs_one_commit(self):
         self.assertEqual(self.scan("--tracked", "synthetic-missing-ref").returncode, 2)
         self.assertEqual(self.scan("--tracked", "HEAD", self.base).returncode, 2)
         self.assertEqual(self.scan(self.base).returncode, 2)
 
+    def assert_clean_checkout(self, root):
+        if not (root / ".git").exists():
+            self.skipTest("Tracked evidence scan requires a Git checkout")
+        result = self.scan("--tracked", "HEAD", repo=root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+
     def test_this_repository_has_no_local_paths(self):
-        result = self.scan("--tracked", "HEAD", repo=ROOT)
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assert_clean_checkout(ROOT)
+
+    def test_archive_inside_another_checkout_skips_only_the_repository_scan(self):
+        archive = self.repo / "archive"
+        archive.mkdir()
+        with self.assertRaises(unittest.SkipTest):
+            self.assert_clean_checkout(archive)
+
+    def test_scan_runs_in_normal_shallow_and_linked_checkouts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shallow = Path(directory) / "shallow"
+            linked = Path(directory) / "linked"
+            self.git("clone", "--depth=1", self.repo.as_uri(), str(shallow))
+            self.git("worktree", "add", "--detach", str(linked), "HEAD")
+            for root in (self.repo, shallow, linked):
+                with self.subTest(root=root.name), self.assertRaisesRegex(AssertionError, RECEIPT):
+                    self.assert_clean_checkout(root)
+
+    def test_checkout_failure_shows_all_locations_and_advice(self):
+        names = [f"record-{i}.txt" for i in range(30)]
+        for name in names:
+            self.write(name, f"result\n{LINUX}\n")
+        self.commit("Add many findings")
+        with self.assertRaises(AssertionError) as failure:
+            self.assert_clean_checkout(self.repo)
+        message = str(failure.exception)
+        for name in names:
+            self.assertIn(f"{name}:2:", message)
+        self.assertIn("Use <local-work-dir>/ or a repository-relative path.", message)
+        self.assertNotIn(ACCOUNT, message)
