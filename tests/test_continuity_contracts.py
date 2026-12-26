@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from unittest.mock import patch
 
@@ -885,6 +886,67 @@ with tempfile.TemporaryDirectory() as temp:
                 self.assertIs(registry.db,captured[0])
                 self.assertEqual(registry.db.execute('SELECT version FROM meta').fetchone()[0],'1.0.0')
             self.assert_native_connection_closed(captured[0])
+
+    def assert_path_rejected(self, path, asset_root, message='CONTINUITY_PATH: '):
+        """The rejection is typed and nothing in it, chained errors included, names a host path."""
+        with self.assertRaises(ValueError) as rejection:
+            IdentityRegistry(path,asset_root=asset_root)
+        error=rejection.exception
+        self.assertTrue(str(error).startswith(message),str(error))
+        self.assertIsNone(error.__cause__);self.assertIsNone(error.__context__)
+        # The random directory name survives separator escaping on every platform.
+        self.assertNotIn(self.root.name,''.join(traceback.format_exception(error)))
+
+    def test_missing_registry_parent_or_asset_root_is_typed_and_creates_nothing(self):
+        before=sorted(self.root.rglob('*'))
+        self.assert_path_rejected(self.root/'missing'/'db.sqlite',self.assets,'CONTINUITY_PATH: registry parent')
+        self.assert_path_rejected(self.root/'db.sqlite',self.root/'missing','CONTINUITY_PATH: asset root')
+        self.assertEqual(sorted(self.root.rglob('*')),before)
+
+    def test_files_in_place_of_directories_and_the_reverse_are_rejected(self):
+        plain=self.root/'plain';plain.write_bytes(b'owner data');occupied=self.root/'occupied';occupied.mkdir()
+        self.assert_path_rejected(plain/'db.sqlite',self.assets,'CONTINUITY_PATH: registry parent')
+        self.assert_path_rejected(self.root/'db.sqlite',plain,'CONTINUITY_PATH: asset root')
+        self.assertFalse((self.root/'db.sqlite').exists());self.assertEqual(plain.read_bytes(),b'owner data')
+        self.assert_path_rejected(occupied,self.assets,'CONTINUITY_LIMIT: ')
+        self.assertTrue(occupied.is_dir())
+
+    def test_native_resolution_failures_are_typed_without_host_paths(self):
+        native=Path.resolve
+        for failure in (PermissionError(errno.EACCES,'Permission denied',str(self.assets)),
+                        OSError(errno.ELOOP,'Too many levels of symbolic links',str(self.assets)),
+                        RuntimeError(f'Symlink loop from {str(self.assets)!r}')):
+            for blocked,message in ((self.root,'registry parent'),(self.assets,'asset root')):
+                def resolve(path,strict=False,*,blocked=blocked,failure=failure):
+                    if path==blocked:raise failure
+                    return native(path,strict=strict)
+                with self.subTest(failure=type(failure).__name__,blocked=message),patch.object(Path,'resolve',resolve):
+                    self.assert_path_rejected(self.root/'db.sqlite',self.assets,'CONTINUITY_PATH: '+message)
+        self.assertFalse((self.root/'db.sqlite').exists())
+
+    def test_native_database_file_failures_are_typed_without_host_paths(self):
+        import sqlite3
+        path=self.root/'db.sqlite'
+        denied=PermissionError(errno.EACCES,'Permission denied',str(path))
+        raced=FileExistsError(errno.EEXIST,'File exists',str(path))
+        for target,failure,reason in (('pathlib.Path.is_symlink',denied,'Permission denied'),
+                                      ('continuity_registry.os.open',denied,'Permission denied'),
+                                      ('continuity_registry.os.open',raced,'File exists'),
+                                      ('continuity_registry.os.open',OSError(str(path)),'operating system error')):
+            with self.subTest(target=target,reason=reason),patch(target,side_effect=failure):
+                self.assert_path_rejected(path,self.assets,
+                    'CONTINUITY_PATH: registry database cannot be accessed or created: '+reason)
+        self.assertFalse(path.exists())
+        with patch('continuity_registry.sqlite3.connect',side_effect=sqlite3.OperationalError('unable to open database file')):
+            self.assert_path_rejected(self.root/'identity.sqlite',self.assets,'CONTINUITY_PATH: registry database cannot be opened')
+
+    if os.name=='posix':
+        def test_symlink_loops_in_place_of_directories_are_rejected(self):
+            loop=self.root/'loop';loop.symlink_to(loop)
+            self.assert_path_rejected(loop/'db.sqlite',self.assets,'CONTINUITY_PATH: registry parent')
+            self.assert_path_rejected(self.root/'db.sqlite',loop,'CONTINUITY_PATH: asset root')
+            self.assert_path_rejected(loop,self.assets,'CONTINUITY_PATH: registry paths')
+            self.assertTrue(loop.is_symlink());self.assertFalse((self.root/'db.sqlite').exists())
 
     def test_existing_unrelated_database_and_unknown_versions_preserved(self):
         import sqlite3
