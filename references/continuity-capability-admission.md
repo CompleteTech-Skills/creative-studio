@@ -115,4 +115,5 @@ typed integrity, GPU, resource, and permission outcomes. These checks hold the
 measured peak at a fixed value, because a process peak includes everything that
 ran earlier. One test starts `tests/continuity_memory_probe.py` in a process of
 its own. The probe measures the real peak, runs every built-in owner within one
-256 MiB reservation, and confirms that wasted memory is refused.
+256 MiB reservation, repeats rig and image admissions and an integrity refusal
+to detect retained memory, and confirms that wasted memory is refused.

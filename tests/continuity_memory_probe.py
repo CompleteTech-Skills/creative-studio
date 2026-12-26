@@ -41,13 +41,22 @@ def main():
     case.setUp()
     try:
         native = admit(case, *[case.bound(name) for name in RigOwner.SUPPORTED], case.image_owner_and_request())
+        rig, image = case.bound('geometry-inspection'), case.image_owner_and_request()
+        changed = dict(rig[1], project_revision=dict(case.project, sha256='0'*64))
+        repeated = []
+        for _ in range(20):
+            for owner, request in ((rig[0], changed), rig, image):
+                result = case.engine(owner).run(request)
+                row = result['checks'][0]
+                repeated.append(dict(outcome=result['outcome'], gates=row['unsatisfied_gates'],
+                                     peak=((row['measurements'] or {}).get('admission_resources') or {}).get('process_peak_rss_bytes')))
         during, = admit(case, case.image_owner_and_request(), waste_bytes=256*1024*1024)
         # The memory is free again, but the peak stays.
         after, = admit(case, case.bound('geometry-inspection'))
     finally:
         case.tearDown()
     ordinary = CapabilityTest('test_actual_rig_geometry_probe_and_source_preservation').run()
-    print(json.dumps(dict(native=native, waste_during_work=during, work_after_waste=after,
+    print(json.dumps(dict(native=native, repeated=repeated, waste_during_work=during, work_after_waste=after,
                           other_tests_unaffected=ordinary.wasSuccessful())))
 
 
