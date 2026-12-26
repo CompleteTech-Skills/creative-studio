@@ -5,7 +5,8 @@ snapshot_root=None)` verifies and stages a complete delivery before publishing
 a new ZIP exclusively. Supply the request and snapshot root when packaging a
 JobStore materialization. Creation preserves an existing `request.json` byte for
 byte when its canonical hash matches the supplied request. An existing
-`snapshot/` cannot be replaced. The output belongs outside both source trees.
+`snapshot/` cannot be replaced, even when empty. The output belongs outside
+both source trees.
 Payloads preserve the exact bytes of the request, result, source closure, images,
 materialized logs, manifest and historical verification evidence. Creation
 returns the size and SHA-256 of the ZIP it published.
@@ -18,12 +19,15 @@ the central directory without gaps or overlaps. It verifies the restored source
 and decoded images before exclusive publication. Existing and racing
 destinations survive. Each member must be a regular stored file with a portable
 name, consistent sizes and only the optional UTF-8 flag. Windows device names
-are reserved on every platform. Limits are 500,000 payload files and directory
-entries combined, 1 GiB per payload file, 8 GiB aggregate payload and 128 MiB
-inventory.
+are reserved on every platform. Payload paths may use up to 1,024 UTF-8 bytes
+and each component may use up to 255 UTF-8 bytes. Limits are 500,000 payload
+files and directory entries combined, 1 GiB per payload file, 8 GiB aggregate
+payload and 128 MiB each for the inventory and central directory.
 
 Both operations publish from private stages to held destination directories.
-On POSIX, the verifier uses protected local temporary storage and restoration
+On POSIX, publication uses owner-only permissions (0600 for the ZIP and restored
+files, 0700 for restored directories), subject to the process umask.
+The POSIX verifier uses protected local temporary storage and restoration
 copies the verified bytes into the destination stage with hash checks. A rename
 of the destination parent during publication can move the published payload with
 that parent. On Windows local drives, native handles hold the directory names

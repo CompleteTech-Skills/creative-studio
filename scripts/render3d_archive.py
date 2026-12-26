@@ -100,7 +100,10 @@ def _archive_name(name):
     name = portable_name(name)
     require(len(name.encode('utf-8')) <= MAX_PATH_BYTES,
             'invalid-input', 'Archive filename exceeds portable budget.')
-    require(not any(is_windows_device_name(part) for part in name.split('/')),
+    parts = name.split('/')
+    require(all(len(part.encode('utf-8')) <= 255 for part in parts),
+            'invalid-input', 'Archive path component exceeds 255 UTF-8 bytes.')
+    require(not any(is_windows_device_name(part) for part in parts),
             'invalid-input', 'Windows device path is unsupported.')
     return name
 
@@ -125,7 +128,7 @@ class _ArchivePaths:
         return number
 
 
-def _inventory(root, root_identity):
+def _inventory(root, root_identity, *, reserve_snapshot=False):
     result = []
     total = 0
     aliases = _ArchivePaths()
@@ -135,6 +138,9 @@ def _inventory(root, root_identity):
         with _scan_directory(root / relative) as entries:
             for entry in entries:
                 info = _no_links(entry.stat(follow_symlinks=False))
+                if reserve_snapshot and parent == 0:
+                    require(entry.name.casefold() != 'snapshot', 'ownership',
+                            'Delivery already contains its snapshot.')
                 path = relative / entry.name
                 name = _archive_name(path.as_posix())
                 is_directory = stat.S_ISDIR(info.st_mode)
@@ -168,9 +174,9 @@ def _copy_file(root, target, record, root_identity):
         _copy_payload(root, output, record, root_identity)
 
 
-def _stage_payload(source, target):
+def _stage_payload(source, target, *, reserve_snapshot=False):
     root_identity = _identity(_no_links(source.lstat()))
-    for record in _inventory(source, root_identity):
+    for record in _inventory(source, root_identity, reserve_snapshot=reserve_snapshot):
         _copy_file(source, safe_path(target, record['path']), record, root_identity)
 
 
@@ -264,7 +270,7 @@ def _archive_output(parent, name):
     else:
         with private_stage_fd(parent, prefix='.render-archive-') as stage:
             descriptor = os.open('archive.zip', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                 0o666, dir_fd=stage)
+                                 0o600, dir_fd=stage)
             with os.fdopen(descriptor, 'w+b') as stream:
                 yield stream, partial(_rename_no_replace, 'archive.zip', name,
                                       source_dir_fd=stage, destination_dir_fd=parent)
@@ -288,7 +294,7 @@ def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
             'ownership', 'Archive cannot be inside either source tree.')
     parent.mkdir(parents=True, exist_ok=True)
     with _pin_parent(parent) as held_parent, _archive_workspace(held_parent) as payload:
-        _stage_payload(source, payload)
+        _stage_payload(source, payload, reserve_snapshot=snapshot is not None)
         if request is not None:
             validate(request, 'RenderRequest')
             request_path = payload / 'request.json'
@@ -298,7 +304,6 @@ def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
             else:
                 atomic_json(request_path, request)
         if snapshot is not None:
-            require(not (payload/'snapshot').exists(),'ownership','Delivery already contains its snapshot.')
             _stage_payload(snapshot, payload/'snapshot')
         payload_identity = _identity(payload.stat())
         inventory = _inventory(payload, payload_identity)
@@ -330,7 +335,12 @@ def _hash(path):
 
 
 def _archive_limit():
-    return MAX_TOTAL + MAX_INDEX + 256 * MAX_FILES
+    # Each local header repeats its central name. Our writer adds at most
+    # a ZIP64 field (tag, length and two sizes) to the fixed local header.
+    local_size = LOCAL_HEADER.size + struct.calcsize('<HHQQ')
+    local_headers = MAX_INDEX + (MAX_FILES + 1) * max(0, local_size - zipfile.sizeCentralDir)
+    end_records = zipfile.sizeEndCentDir + zipfile.sizeEndCentDir64 + zipfile.sizeEndCentDir64Locator
+    return MAX_TOTAL + MAX_INDEX + local_headers + MAX_INDEX + end_records
 
 
 @contextmanager
@@ -510,7 +520,7 @@ def _restore_output(root, name):
     try:
         for part in parts:
             try:
-                os.mkdir(part, dir_fd=directory)
+                os.mkdir(part, 0o700, dir_fd=directory)
             except FileExistsError:
                 pass
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
@@ -518,7 +528,7 @@ def _restore_output(root, name):
             if previous != root:
                 os.close(previous)
         descriptor = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                             0o666, dir_fd=directory)
+                             0o600, dir_fd=directory)
         with os.fdopen(descriptor, 'wb') as stream:
             yield stream
     finally:
@@ -528,7 +538,7 @@ def _restore_output(root, name):
 
 def _publish_restored(payload, identity, records, parent, name):
     with private_stage_fd(parent, prefix='.render-restore-') as stage:
-        os.mkdir('payload', dir_fd=stage)
+        os.mkdir('payload', 0o700, dir_fd=stage)
         root = os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
         try:
             for item in records:

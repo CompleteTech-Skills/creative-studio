@@ -187,6 +187,47 @@ class ArchiveProvenance(DeliveryFixture):
             entry.unlink()
             entry.parent.rmdir()
 
+    def test_creation_limits_component_bytes_before_opening_source(self):
+        # Simulate a name that NTFS can store but ext4 cannot.
+        entry = SimpleNamespace(name='界' * 84 + '.log',
+                                stat=lambda **_: SimpleNamespace(st_mode=stat.S_IFREG, st_size=0))
+
+        @contextmanager
+        def scan(directory):
+            yield [entry]
+
+        with patch.object(module, '_scan_directory', scan):
+            with self.assertRaisesRegex(Render3DError, 'component'):
+                self.archive_delivery()
+        self.assertFalse(self.archive.exists())
+        boundary = 'logs/' + '界' * 85
+        self.assertEqual(module._archive_name(boundary), boundary)
+
+    def test_separate_snapshot_cannot_replace_empty_directory(self):
+        for number, name in enumerate(('snapshot', 'Snapshot')):
+            self.archive = self.root / f'film-{number}.zip'
+            directory = self.delivery_root / name
+            directory.mkdir()
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(Render3DError, 'already contains its snapshot'):
+                    self.archive_delivery()
+                self.assertFalse(self.archive.exists())
+            directory.rmdir()
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX permission bits')
+    def test_publication_is_owner_only(self):
+        destination = self.root / 'restored'
+        previous = os.umask(0o022)
+        try:
+            self.archive_delivery()
+            restore_render(self.archive, destination)
+        finally:
+            os.umask(previous)
+        for path, mode in ((self.archive, 0o600), (destination, 0o700),
+                           (destination / 'snapshot', 0o700), (destination / 'request.json', 0o600)):
+            with self.subTest(path=path.name):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+
     def test_reparse_points_are_rejected_at_both_source_roots(self):
         lstat = Path.lstat
         reparse = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
@@ -515,6 +556,28 @@ class ArchiveMemberAdmission(unittest.TestCase):
                 self.member = 'payload/' + first
                 self.make_archive(extra=[('payload/' + second, self.payload)])
                 self.assert_rejected('Archive paths alias or conflict')
+
+    def test_restore_limits_component_bytes_in_files_and_directories(self):
+        component = '界' * 84 + '.log'
+        for name in ('logs/' + component, component + '/frame'):
+            with self.subTest(name=name):
+                self.files[0]['path'] = name
+                self.member = 'payload/' + name
+                self.make_archive()
+                self.assert_rejected('component')
+
+    def test_full_payload_with_long_names_fits_encoded_budget(self):
+        source = self.root / 'delivery'
+        source.mkdir()
+        for number in range(16):
+            (source / ('a' * 178 + f'{number:02}')).write_bytes(b'x')
+        # Both the inventory and central directory fit independently.
+        with patch.multiple(module, MAX_FILES=16, MAX_TOTAL=16, MAX_INDEX=5000), \
+                patch.object(module, 'verify_delivery'):
+            archive_render(source, self.archive)
+            restore_render(self.archive, self.destination)
+        self.assertEqual(sorted(p.name for p in self.destination.iterdir()),
+                         sorted(p.name for p in source.iterdir()))
 
     def test_windows_device_members_are_rejected(self):
         cases = (('logs/COM¹.txt', 'Windows device path'), ('lPt²/log.txt', 'Windows device path'),
