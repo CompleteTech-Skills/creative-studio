@@ -81,6 +81,7 @@ def record(path, content=b'fixture'):
 def surface(faces=CUBE, level=2, **changes):
     return dict(dict(schema_version=1, kind=SURFACE, id='crate', version='1.0.0',
                      cage=dict(file=record('cage.obj'), **cage_counts(faces)), level=level,
+                     limit_surface=True, boundary='edge_only',
                      edge_creases=[dict(vertices=[0, 1], weight=1), dict(vertices=[0, 2], weight=.5)],
                      vertex_creases=[dict(vertex=0, weight=.25)], uv_boundary='edge_and_corner',
                      limits=dict(faces=10_000, vertices=10_000, memory_bytes=1 << 28)), **changes)
@@ -177,6 +178,7 @@ class ContractTests(unittest.TestCase):
                          'edge_creases/0/vertices/0': (-1, .5, None, True, huge),
                          'vertex_creases/0/vertex': (-1, .5, None, huge),
                          'edge_creases': (None, {}), 'vertex_creases': (None,),
+                         'limit_surface': (0, 1, 'false', None), 'boundary': ('none', 'ALL', None, 1),
                          'uv_boundary': ('all', 'EDGE_ONLY', None, 1),
                          'cage/vertices': (0, -1, huge), 'cage/faces': (0, -1, LIMITS['faces'] + 1),
                          'cage/face_corners': (LIMITS['faces'] + 1, huge), 'cage/file/sha256': ('0' * 63, 'G' * 64)}),
@@ -195,6 +197,12 @@ class ContractTests(unittest.TestCase):
                     with self.subTest(path=path, value=str(number)[:40]):
                         self.rejects(edit(value, path, number), 'SCHEMA', '/' + path)
 
+    def test_position_and_uv_rules_are_independent(self):
+        for limit in (False, True):
+            for boundary in ('edge_only', 'edge_and_corner'):
+                for uv in ('none', 'edge_only', 'edge_and_corner'):
+                    validate_contract(surface(grid(1, 1), limit_surface=limit, boundary=boundary, uv_boundary=uv))
+
     def test_polygon_budgets_are_required_and_bounded(self):
         for name in ('faces', 'vertices', 'memory_bytes'):
             for number in (0, -1, -10**400, LIMITS[name] + 1, 10**400, 1.5, None, '100', True):
@@ -212,7 +220,8 @@ class ContractTests(unittest.TestCase):
                 with self.subTest(faces=len(faces), level=level):
                     self.assertEqual(counts, cage_counts(refined))
                     budget = {name: counts[name] for name in ('faces', 'vertices')}
-                    value = surface(faces, level, limits=dict(budget, memory_bytes=1))
+                    budget['memory_bytes'] = 4 * (3 * counts['vertices'] + counts['face_corners'])
+                    value = surface(faces, level, limits=budget)
                     validate_contract(value)
                     for name in budget:
                         error = self.rejects(edit(value, 'limits/' + name, budget[name] - 1), 'MODEL3D_TOPOLOGY_LIMIT',
@@ -259,6 +268,21 @@ class ContractTests(unittest.TestCase):
         self.assertEqual([crease_sharpness(weight) for weight in (0, .5, 1)], [0, 2.5, 10])
         # The sharpest crease must outlast the deepest level, because each level lowers it by one.
         self.assertGreaterEqual(crease_sharpness(1) - LIMITS['levels'], 1)
+
+    def test_helpers_check_inputs_without_a_record(self):
+        cage = cage_counts(CUBE)
+        invalid = (None, True, '1', math.inf, -math.inf, math.nan, -1, 10**400)
+        for weight in (*invalid, -.5, 1.01):
+            with self.subTest(weight=weight), self.assertRaises(RigError):
+                crease_sharpness(weight)
+        for level in (*invalid, 0, 2.9, 6):
+            with self.subTest(level=level), self.assertRaises(RigError):
+                subdivided_counts(cage, level)
+        for bad in (None, {}, dict(cage, edges=11), dict(cage, faces=0),
+                    *(dict(cage, vertices=v) for v in (*invalid, 8.5))):
+            with self.subTest(cage=bad), self.assertRaises(RigError):
+                subdivided_counts(bad, 2)
+        self.assertEqual(subdivided_counts(cage, 5.0)['faces'], 6144)
 
     def test_reports_accept_measured_meshes(self):
         dented = subdivide(CUBE)
@@ -339,12 +363,24 @@ class ContractTests(unittest.TestCase):
         self.rejects(displacement(channels='height', space='object'), 'ENCODING', '/space')
         self.rejects(displacement(bit_depth='float32_exr'), 'ENCODING', '/midlevel')
 
+    def test_uncompressed_pixel_budget(self):
+        for depth, width, stride in (('float32_exr', 2730, 12), ('uint16_png', 5461, 6)):
+            image = dict(width=width, height=8192, margin_px=0)
+            value = displacement(bit_depth=depth, midlevel=0, image=image)
+            validate_contract(value)
+            error = self.rejects(edit(value, 'image/width', width + 1), 'LIMIT', '/image')
+            self.assertEqual(error['observed'], (width + 1) * 8192 * stride)
+            self.assertEqual(error['expected'], 256 * 1024**2)
+            image['width'] = 8192
+            validate_contract(dict(value, channels='height'))
+
     def test_a_displacement_and_its_subdivision_spec_share_one_cage(self):
         check_surface(displacement(), surface())
         # The cage may have been copied, so its path does not matter.
         check_surface(displacement(), edit(surface(), 'cage/file/path', 'other/cage.obj'))
-        other_cage = edit(surface(), 'cage/file', record('cage.obj', b'other'))
+        other_cage = edit(surface(), 'cage/file', record('cage.obj', b'changed'))
         for value, other, code in ((displacement(), other_cage, 'SURFACE'),
+                                   (displacement(), edit(surface(), 'cage/file/bytes', 8), 'SURFACE'),
                                    (displacement(), report(), 'KIND'), (surface(), surface(), 'KIND'),
                                    (displacement(), edit(surface(), 'level', 6), 'SCHEMA')):
             with self.subTest(code=code), self.assertRaises(RigError) as caught:
@@ -368,7 +404,7 @@ class ContractTests(unittest.TestCase):
         self.rejects(displacement(sculpt=record('cage.obj')), 'PATH')
         self.rejects(displacement(surface=record('cage.obj')), 'PATH')
         self.rejects(report(source=record('cafe\u0301.glb')), 'PATH')
-        self.rejects(edit(extended, 'extensions/0/payload', record('cage.obj', b'other')), 'HASH_CONFLICT')
+        self.rejects(edit(extended, 'extensions/0/payload', record('cage.obj', b'changed')), 'HASH_CONFLICT')
         large = [dict(namespace='a', payload=dict(record(f'{index}.bin'), bytes=256 * 1024**2)) for index in range(4)]
         validate_contract(dict(surface(), extensions=large[:3]))
         self.rejects(dict(surface(), extensions=large), 'LIMIT')
@@ -456,7 +492,7 @@ class CommandTests(unittest.TestCase):
         self.rejects('RIG_MISSING_ASSET')
 
     def test_validate_reads_the_subdivision_spec_of_a_displacement(self):
-        for content, code in ((edit(surface(), 'cage/file', record('cage.obj', b'other')), 'SUBD_RETOPO_SURFACE'),
+        for content, code in ((edit(surface(), 'cage/file', record('cage.obj', b'changed')), 'SUBD_RETOPO_SURFACE'),
                               (report(), 'SUBD_RETOPO_KIND'), (b'{', 'RIG_JSON'), (b'\xff\xfe', 'RIG_JSON'),
                               (edit(surface(), 'limits/faces', 95), 'MODEL3D_TOPOLOGY_LIMIT'),
                               (edit(surface(), 'level', 9), 'SUBD_RETOPO_SCHEMA')):

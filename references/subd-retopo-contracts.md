@@ -32,15 +32,32 @@ in the Model3D records. `validate` checks those files but does not interpret the
 - `cage` names the cage file and its `vertices`, `edges`, `faces` and `face_corners`, the
   sum of the corners of all faces. The cage must be manifold, may be open, and uses every
   vertex. Creases refer to its vertices by index from 0.
-- `level` is 1 to 5.
+- `level` is 1 to 5 and sets the number of refinement steps.
+- `limit_surface` selects positions at that level. With `false`, use the refined vertices.
+  With `true`, evaluate their exact Catmull-Clark limit positions. The connectivity stays
+  the same. Blender approximates the limit, so state the modifier's `quality` setting
+  when comparing results, especially for creased edges.
+- `boundary` controls the positions of vertices on open borders. `edge_only` smooths
+  along the border, including corners. `edge_and_corner` holds corners with a single
+  incident face in place. These map to OpenUSD `interpolateBoundary` values `edgeOnly`
+  and `edgeAndCorner`, respectively, and Blender `boundary_smooth` values `ALL` and
+  `PRESERVE_CORNERS`.
 - `edge_creases` lists `vertices`, the two ends with the lower index first, and `weight`.
   `vertex_creases` lists `vertex` and `weight`. Neither list may repeat an item. An edge or
   vertex that is not listed is smooth.
-- `uv_boundary` uses the OpenSubdiv names for the edge of a UV island. `edge_only` keeps
-  the outline on its own curve, `edge_and_corner` also keeps the corners of the outline in
-  place, and `none` applies neither rule.
-- `limits` caps the `faces`, `vertices` and `memory_bytes` of the result. No value may
-  exceed the ceilings that `capabilities` prints.
+- `limits` caps the output `faces` and `vertices` and the operation's `memory_bytes`.
+  No value may exceed the ceilings that `capabilities` prints.
+- `uv_boundary` controls UV interpolation separately on each island. The following
+  table gives the equivalent OpenUSD and Blender settings.
+
+| `uv_boundary` | UV interpolation | OpenUSD `faceVaryingLinearInterpolation` | Blender `uv_smooth` |
+| --- | --- | --- | --- |
+| `none` | Keep cage UVs fixed and linearly average new edge and face UVs | `all` | `NONE` |
+| `edge_only` | Smooth along the island outline, including corners | `none` | `ALL` |
+| `edge_and_corner` | Smooth along the outline and keep island corners fixed | `cornersOnly` | `PRESERVE_CORNERS` |
+
+OpenUSD's `none` allows full smoothing. Here `none` disables UV smoothing.
+In both smoothing modes, UVs stay sharp wherever a crease or `boundary` keeps the mesh sharp.
 
 A `weight` runs from 0, smooth, to 1, sharp at every level. It is Blender's crease scale,
 not the sharpness of OpenSubdiv and OpenUSD, which runs from 0 to 10 and drops by 1 at
@@ -51,8 +68,11 @@ Blender 4.5.3 the weight is the value of the mesh attribute `crease_edge` or
 
 `subdivided_counts` gives the exact result size. The first level makes one quad for each
 face corner, and each later level multiplies the faces by four. A cube at level 2 has 96
-faces and 98 vertices. A spec that exceeds its budget fails with `MODEL3D_TOPOLOGY_LIMIT`
-before anything is allocated.
+faces and 98 vertices. Its minimum storage is 2,712 bytes, allowing 12 bytes per vertex
+(three float32 coordinates) and 16 per quad (four uint32 indices). If these counts or
+minimum storage exceed the budget, validation fails with `MODEL3D_TOPOLOGY_LIMIT` before
+mesh allocation. The operation must enforce `memory_bytes` throughout the run, including
+temporary storage and attributes.
 
 ## Retopology report
 
@@ -82,16 +102,22 @@ The record sets no quality threshold. A caller decides which ratios are good eno
 ## Displacement spec
 
 - `base_cage` and `sculpt` are the two meshes. `surface` is the subdivision spec that sets
-  the level and creases of the base. `validate` reads it and refuses one made for another
+  the shape and refinement of the base. `validate` reads it and refuses one made for another
   cage.
 - `channels` is `height`, one value along the surface normal, or `vector`, three values.
 - `space` is `tangent` or `object`. A height is always `tangent`.
+  For a `tangent` vector, read RGB in Blender Vector Displacement order using the cage's
+  first UV set. Red follows the tangent (+U), green the surface normal and blue the
+  bitangent toward increasing V (up in the image). For an `object` vector, RGB follows
+  the X, Y and Z axes of the cage file, respectively.
 - `bit_depth` is `float32_exr` or `uint16_png`. PNG values are divided by 65535.
 - `scale_m` and `midlevel` turn a stored value into meters:
   `displacement = (value - midlevel) * scale_m`. Float maps store signed values, so their
   `midlevel` is 0. Use 0.5 in a PNG that needs both directions.
 - `image` sets the `width` and `height` in pixels and `margin_px`, the dilation around each
-  UV island.
+  UV island. Uncompressed pixels must fit within 256 MiB regardless of compression.
+  Multiply width by height, by one channel for height or three for vectors, and by
+  four bytes per value for EXR or two for PNG.
 
 A valid record is a consistent claim. It does not prove that an operation ran or that a
 count is correct.

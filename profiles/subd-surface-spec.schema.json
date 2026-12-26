@@ -89,6 +89,15 @@
       "minimum": 1,
       "maximum": 5
     },
+    "limit_surface": {
+      "type": "boolean"
+    },
+    "boundary": {
+      "enum": [
+        "edge_only",
+        "edge_and_corner"
+      ]
+    },
     "edge_creases": {
       "type": "array",
       "items": {
@@ -207,6 +216,8 @@
     "version",
     "cage",
     "level",
+    "limit_surface",
+    "boundary",
     "edge_creases",
     "vertex_creases",
     "uv_boundary",

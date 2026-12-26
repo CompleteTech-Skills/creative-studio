@@ -7,8 +7,10 @@ internal consistency. It never reads a mesh, and a declared count is a claim.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from functools import lru_cache
+from numbers import Real
 import unicodedata
 
 from model3d_contracts import IDENTIFIER_PATTERN, LIMITS as MODEL3D_LIMITS, schemas as model3d_schemas
@@ -18,7 +20,8 @@ from rig_errors import RigError, finite_json, portable_name, require
 VERSION = '1.0.0'
 SURFACE, REPORT, DISPLACEMENT = KINDS = ('subd-surface-spec', 'quad-retopo-report', 'multires-displacement-spec')
 OPERATIONS = ('catmull-clark-subdivision', 'quad-retopology', 'multires-displacement-bake')
-UV_BOUNDARIES = ('none', 'edge_only', 'edge_and_corner')
+BOUNDARIES = ('edge_only', 'edge_and_corner')
+UV_BOUNDARIES = ('none', *BOUNDARIES)
 BIT_DEPTHS = ('float32_exr', 'uint16_png')
 # A quad renders as two triangles, so the Model3D triangle ceiling allows half as many faces.
 LIMITS = dict(levels=5, faces=MODEL3D_LIMITS['triangles'] // 2, vertices=MODEL3D_LIMITS['vertices'],
@@ -63,6 +66,7 @@ def _definitions():
         cage=obj(dict(file=ref('file'), vertices=whole(LIMITS['vertices'], 3), edges=whole(LIMITS['faces'], 3),
                       faces=whole(LIMITS['faces'], 1), face_corners=whole(LIMITS['faces'], 3))),
         level=whole(LIMITS['levels'], 1),
+        limit_surface=dict(type='boolean'), boundary={'enum': list(BOUNDARIES)},
         edge_creases=arr(obj(dict(vertices=arr(vertex, 2, 2), weight=unit)), 0, LIMITS['creases']),
         vertex_creases=arr(obj(dict(vertex=vertex, weight=unit)), 0, LIMITS['creases']),
         uv_boundary={'enum': list(UV_BOUNDARIES)},
@@ -115,7 +119,15 @@ def crease_sharpness(weight):
 
     This is Blender's mapping for its crease_edge and crease_vert attributes.
     """
+    _need(isinstance(weight, Real) and not isinstance(weight, bool) and 0 <= weight <= 1,
+          'CREASE', 'A crease weight must be a finite number from 0 to 1.')
+    weight = float(weight)
     return 10 * weight * weight
+
+
+def _whole(value, minimum, maximum):
+    return (isinstance(value, Real) and not isinstance(value, bool) and
+            minimum <= value <= maximum and value == int(value))
 
 
 def subdivided_counts(cage, level):
@@ -123,7 +135,18 @@ def subdivided_counts(cage, level):
 
     Every face corner becomes one quad, so only the first level depends on the face sizes.
     """
-    vertices, edges, faces, corners = (int(cage[name]) for name in ('vertices', 'edges', 'faces', 'face_corners'))
+    _need(_whole(level, 1, LIMITS['levels']), 'LEVEL', 'Expected a whole subdivision level from 1 to 5.',
+          asset='/level')
+    fields = _definitions()['documents'][SURFACE]['properties']['cage']['properties']
+    names = ('vertices', 'edges', 'faces', 'face_corners')
+    _need(isinstance(cage, Mapping) and all(
+        _whole(cage.get(name), fields[name]['minimum'], fields[name]['maximum']) for name in names),
+        'CAGE', 'Expected bounded whole counts for the cage.', asset='/cage')
+    vertices, edges, faces, corners = (int(cage[name]) for name in names)
+    # A manifold edge has one or two sides. Every vertex is used, and so has at least two edges.
+    _need(3 * faces <= corners and vertices <= edges <= corners <= 2 * edges and
+          2 * edges <= vertices * (vertices - 1), 'CAGE', 'The counts cannot belong to one manifold cage.',
+          asset='/cage')
     for _ in range(int(level)):
         vertices, edges, faces, corners = vertices + edges + faces, 2 * edges + corners, corners, 4 * corners
     return dict(vertices=vertices, edges=edges, faces=faces, face_corners=corners)
@@ -131,11 +154,8 @@ def subdivided_counts(cage, level):
 
 def _surface(value):
     cage = value['cage']
-    vertices, edges, faces, corners = (cage[name] for name in ('vertices', 'edges', 'faces', 'face_corners'))
-    # A manifold edge has one or two sides. Every vertex is used, and so has at least two edges.
-    _need(3 * faces <= corners and vertices <= edges <= corners <= 2 * edges and
-          2 * edges <= vertices * (vertices - 1), 'CAGE', 'The counts cannot belong to one manifold cage.',
-          asset='/cage')
+    counts = subdivided_counts(cage, value['level'])
+    vertices, edges = cage['vertices'], cage['edges']
     pairs, corner_ids = set(), set()
     for index, crease in enumerate(value['edge_creases']):
         first, second = crease['vertices']
@@ -150,8 +170,9 @@ def _surface(value):
         _need(vertex < vertices, 'CREASE', 'Name a vertex of the cage.', asset=f'/vertex_creases/{index}/vertex')
         _need(vertex not in corner_ids, 'CREASE', 'Each vertex may have one crease.', asset=f'/vertex_creases/{index}')
         corner_ids.add(vertex)
-    counts = subdivided_counts(cage, value['level'])
-    for name in ('faces', 'vertices'):
+    # Three float32 coordinates per vertex and four uint32 indices per quad.
+    counts['memory_bytes'] = 12 * counts['vertices'] + 16 * counts['faces']
+    for name in BUDGET:
         limit = value['limits'][name]
         _need(counts[name] <= limit, 'MODEL3D_TOPOLOGY_LIMIT', f'The subdivided surface exceeds its {name} budget.',
               asset='/limits/' + name, expected=limit, observed=counts[name])
@@ -211,6 +232,12 @@ def _displacement(value):
           'A height is measured along the surface normal, so its space is tangent.', asset='/space')
     _need(value['bit_depth'] != 'float32_exr' or value['midlevel'] == 0, 'ENCODING',
           'Float pixels hold signed values, so their midlevel is 0.', asset='/midlevel')
+
+    image = value['image']
+    channels = 3 if value['channels'] == 'vector' else 1
+    size = int(image['width']) * int(image['height']) * channels * (4 if value['bit_depth'] == 'float32_exr' else 2)
+    _need(size <= MODEL3D_LIMITS['file_bytes'], 'LIMIT', 'Uncompressed pixels exceed the file limit.',
+          asset='/image', expected=MODEL3D_LIMITS['file_bytes'], observed=size)
 
 
 _SEMANTICS = dict(zip(KINDS, (_surface, _report, _displacement)))
