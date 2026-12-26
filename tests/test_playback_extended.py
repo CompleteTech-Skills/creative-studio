@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, call, patch
 from fixture_workflow import hatch, build_run, small_profile
 from demonstrate import ROOT, demonstrate
 from browser_runtime import launch_chromium
@@ -228,8 +229,11 @@ class ExtendedBrowser(unittest.TestCase):
     def test_board_configurator_and_cursor_adapters_locally(self):
         for name in ('communication','configurator','cursor'):demonstrate(name,self.home)
         self.open(self.home/'communication/export/board.html')
+        preview=self.page.frame_locator('iframe')
+        preview.locator('#character[data-state=drink]').wait_for(state='attached')
         self.page.locator('button[data-state=help]').click()
         self.assertEqual(self.page.locator('#static').get_attribute('src'),'static/help.png')
+        preview.locator('#character[data-state=help]').wait_for(state='attached')
         self.open(self.home/'configurator/export/preview.html')
         self.page.locator('#state').select_option('blue-glaze')
         self.assertEqual(self.page.locator('#character').get_attribute('data-state'),'blue-glaze')
@@ -242,6 +246,33 @@ class ExtendedBrowser(unittest.TestCase):
         before=self.page.locator('#cursor').get_attribute('src');self.page.evaluate('testAdvance(80)')
         self.assertNotEqual(self.page.locator('#cursor').get_attribute('src'),before)
         self.assertEqual(self.errors,[])
+
+
+class BoardWaitOrder(unittest.TestCase):
+    def test_board_waits_for_both_preview_states_before_leaving(self):
+        test=ExtendedBrowser('test_board_configurator_and_cursor_adapters_locally')
+        test.home=Path('fixture')
+        events=Mock()
+        test.page=events.page
+        test.page.locator.return_value.get_attribute.return_value='static/help.png'
+        events.attach_mock(Mock(), 'initial')
+        events.attach_mock(Mock(), 'selected')
+        test.page.frame_locator.return_value.locator.side_effect={
+            '#character[data-state=drink]':events.initial,
+            '#character[data-state=help]':events.selected,
+        }.get
+        test.open=events.open
+        test.open.side_effect=[None, StopIteration]
+        with patch(__name__+'.demonstrate'), self.assertRaises(StopIteration):
+            test.test_board_configurator_and_cursor_adapters_locally()
+        calls=events.mock_calls
+        initial=calls.index(call.initial.wait_for(state='attached'))
+        click=calls.index(call.page.locator('button[data-state=help]').click())
+        selected=calls.index(call.selected.wait_for(state='attached'))
+        leave=calls.index(call.open(test.home/'configurator/export/preview.html'))
+        self.assertLess(initial,click)
+        self.assertLess(click,selected)
+        self.assertLess(selected,leave)
 
 
 if __name__=='__main__':unittest.main()
