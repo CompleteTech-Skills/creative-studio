@@ -1,15 +1,42 @@
 """SQLite URI and failure behavior independent of the host OS."""
+import os
 from pathlib import Path, PureWindowsPath
 import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from asset_library import AssetLibrary, sqlite_file_uri
+from asset_library import AssetLibrary, read_source_bytes, sqlite_file_uri
 from rig_errors import RigError
 
 
 class AssetLibraryUriTests(unittest.TestCase):
+    def test_guide_preserves_share_and_search_prerequisites(self):
+        guide = (Path(__file__).resolve().parents[1] /
+                 'references' / 'asset-library-foundation.md').read_text(encoding='utf-8')
+        self.assertIn('empty-authority SQLite URI', guide)
+        self.assertIn('asset search command proposed in #1216 is not available', guide)
+
+    def test_reopened_library_keeps_reader_descriptor_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'library # percent%'
+            AssetLibrary(root, create=True)
+            AssetLibrary(root)
+            source = Path(tmp) / 'source'
+            source.write_bytes(b'payload')
+            descriptors = []
+
+            def refuse_stream(fd, *args, **kwargs):
+                descriptors.append(fd)
+                raise OSError('stream refused')
+
+            with patch('asset_library.os.fdopen', side_effect=refuse_stream):
+                with self.assertRaises(RigError):
+                    read_source_bytes(source)
+            self.assertEqual(len(descriptors), 1)
+            with self.assertRaises(OSError):
+                os.fstat(descriptors[0])
+
     def test_windows_paths_are_encoded_without_a_uri_host(self):
         cases = [
             (PureWindowsPath(r'\\server\share\space #?%\library.sqlite3'),
