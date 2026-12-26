@@ -1,6 +1,6 @@
 """Executable contract/lifecycle gates, explicitly synthetic and nonvisual."""
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import errno
 import json
@@ -358,31 +358,42 @@ class RegistryTests(unittest.TestCase):
         expected_history = self.registry.history()
         expected_identity = self.registry.identity('robot')
         expected_revision = self.registry.revision('robot-r1')
-        self.registry.db.execute('VACUUM')
-        self.assertEqual(self.registry.db.execute('PRAGMA freelist_count').fetchone()[0], 0)
-        self.registry.close()
-        path = self.root/'identity.sqlite'
+        # Freeze the pre-replay schema independently of the constructor under test.
+        # Copy only its original tables, even if setup gains new tables in future.
+        schema = (
+            'CREATE TABLE meta (version TEXT NOT NULL)',
+            'CREATE TABLE identities (id TEXT PRIMARY KEY, document BLOB NOT NULL, hash TEXT NOT NULL, selected TEXT)',
+            'CREATE TABLE drafts (id TEXT PRIMARY KEY, identity_id TEXT NOT NULL REFERENCES identities(id), document BLOB NOT NULL, hash TEXT NOT NULL)',
+            'CREATE TABLE contents (hash TEXT PRIMARY KEY, document BLOB NOT NULL)',
+            'CREATE TABLE revisions (id TEXT PRIMARY KEY, identity_id TEXT NOT NULL REFERENCES identities(id), version TEXT NOT NULL, hash TEXT NOT NULL REFERENCES contents(hash), review BLOB NOT NULL, deprecated INTEGER NOT NULL DEFAULT 0, UNIQUE(identity_id, version))',
+            'CREATE TABLE projects (id TEXT PRIMARY KEY, document BLOB NOT NULL, hash TEXT NOT NULL)',
+            'CREATE TABLE history (sequence INTEGER PRIMARY KEY, action TEXT NOT NULL, subject TEXT NOT NULL, details BLOB NOT NULL)',
+        )
+        path = self.root/'legacy.sqlite'
+        with closing(sqlite3.connect(path)) as legacy:
+            legacy.execute('PRAGMA application_id=1212372017')
+            for statement in schema:
+                legacy.execute(statement)
+            for table in ('meta', 'identities', 'drafts', 'contents', 'revisions', 'projects', 'history'):
+                rows = self.registry.db.execute('SELECT * FROM ' + table).fetchall()
+                if rows:
+                    legacy.executemany('INSERT INTO ' + table + ' VALUES (' + ','.join('?' * len(rows[0])) + ')', rows)
+            legacy.commit()
+            legacy.execute('VACUUM')
+            self.assertEqual(legacy.execute('PRAGMA freelist_count').fetchone()[0], 0)
         original = path.read_bytes()
-        try:
-            with patch('continuity_registry.MAX_DB_BYTES', len(original)):
-                self.registry = IdentityRegistry(path, asset_root=self.assets)
-                self.assertEqual(self.registry.history(), expected_history)
-                self.assertEqual(self.registry.identity('robot'), expected_identity)
-                self.assertEqual(self.registry.revision('robot-r1'), expected_revision)
+        with patch('continuity_registry.MAX_DB_BYTES', len(original)):
+            with IdentityRegistry(path, asset_root=self.assets) as registry:
+                self.assertEqual(registry.history(), expected_history)
+                self.assertEqual(registry.identity('robot'), expected_identity)
+                self.assertEqual(registry.revision('robot-r1'), expected_revision)
                 # Control: the page limit really prevents adding a table.
                 with self.assertRaises(sqlite3.OperationalError) as error:
-                    with self.registry._transaction():
-                        self.registry.db.execute('CREATE TABLE capacity_probe (value TEXT)')
+                    with registry._transaction():
+                        registry.db.execute('CREATE TABLE capacity_probe (value TEXT)')
                 self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
-                self.assertFalse(self.registry.db.in_transaction)
-                self.assertEqual(path.read_bytes(), original)
-        finally:
-            # Keep tearDown valid even if reopening the full registry failed.
-            try:
-                self.registry.close()
-            except sqlite3.ProgrammingError:
-                pass
-            self.registry = IdentityRegistry(path, asset_root=self.assets)
+                self.assertFalse(registry.db.in_transaction)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_repeated_pins_verify_each_revision_once_per_operation(self):
         revision, checksum = self.promote()
