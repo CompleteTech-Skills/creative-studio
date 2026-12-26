@@ -36,7 +36,7 @@ from rig_errors import RigError, atomic_json, decode_json, finite_json, job_lock
 from physics_backend_evidence import (EvidenceError, records as evidence_records,
     native_report as evidence_native_report, direct_report as evidence_direct_report,
     module_identity as evidence_module_identity,blend_container)
-from physics_worker_guard import drop_worker_lock, end_on_signals, guarded_worker, hold_worker_lock
+from physics_worker_guard import command_lock, drop_worker_lock, end_on_signals, guarded_worker, hold_worker_lock
 
 
 ADAPTER_VERSION = '1.0.0'
@@ -461,10 +461,11 @@ def _slot():
     require(stat.S_ISDIR(info.st_mode) and (not hasattr(os, 'getuid') or info.st_uid == os.getuid()) and
             (os.name != 'posix' or info.st_mode & 0o077 == 0),
             'PHYSICS_LOCK', 'Worker slot directory is not private and owned.')
-    manager=job_lock(root/'slot')
+    # Use the same slot file on POSIX, with fork cleanup for the command's descriptor.
+    manager=command_lock(root/'.slot.rig.lock') if os.name=='posix' else job_lock(root/'slot')
     try:
         manager.__enter__()
-    except RigError as exc:
+    except (BlockingIOError,RigError) as exc:
         raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
     try:
         # The slot ends with its command. This lock ends with the last worker process.
@@ -486,16 +487,21 @@ def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_t
     start = time.monotonic()
     peak = 0
     process = None
+
+    def check_deadline():
+        if cancel_token is not None and cancel_token.is_set():
+            raise BackendError('PHYSICS_CANCELLED', 'The user cancelled this owned worker.', category='timeout')
+        if time.monotonic() - start > timeout:
+            raise BackendError('PHYSICS_TIMEOUT', 'Physics worker exceeded its wall-clock deadline.', category='timeout')
+
     try:
         with _slot() as lock, stdout.open('wb') as out, stderr.open('wb') as err, \
-                guarded_worker(command, lock=lock, stop=_stop, cwd=root, stdin=subprocess.DEVNULL,
+                guarded_worker(command, lock=lock, stop=_stop, check_launch=check_deadline,
+                               cwd=root, stdin=subprocess.DEVNULL,
                                stdout=out, stderr=err, env=_environment(root)) as process:
             start = time.monotonic()  # The worker's own time, without its launch.
             while process.poll() is None:
-                if cancel_token is not None and cancel_token.is_set():
-                    raise BackendError('PHYSICS_CANCELLED', 'The user cancelled this owned worker.', category='timeout')
-                if time.monotonic() - start > timeout:
-                    raise BackendError('PHYSICS_TIMEOUT', 'Physics worker exceeded its wall-clock deadline.', category='timeout')
+                check_deadline()
                 peak = max(peak, _rss(process.pid))
                 require(peak <= memory_bytes, 'PHYSICS_RESOURCE_LIMIT', 'Worker RSS exceeded the configured memory cap.', category='resource-exhaustion')
                 require(_tree_size(root) <= output_bytes and stdout.stat().st_size <= MAX_LOG_BYTES and stderr.stat().st_size <= MAX_LOG_BYTES,

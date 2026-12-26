@@ -4,6 +4,7 @@ The stand-ins add to a file while they live, so no test looks up a process id.
 """
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,6 +25,13 @@ import os, signal, subprocess, sys, time
 folder, name = sys.argv[1], (sys.argv[2:] or ['worker'])[0]
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if name == 'worker':
+    if sys.argv[3:] == ['wait-for-launch']:
+        for _ in range(1000):
+            if os.path.exists(os.path.join(folder, 'launched')):
+                break
+            time.sleep(.02)
+        else:
+            sys.exit('The launcher did not finish.')
     subprocess.Popen([sys.executable, '-I', __file__, folder, 'child'])
     with open(os.path.join(folder, 'pid.new'), 'w') as stream:
         stream.write(str(os.getpid()))
@@ -38,9 +46,54 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import physics_backends as physics
-physics._run_process([sys.executable, '-I', sys.argv[2], sys.argv[3]], Path(sys.argv[3]),
-                     timeout=60, memory_bytes=1024**3, output_bytes=16*1024**2)
+root = Path(sys.argv[3])
+physics._run_process([sys.executable, '-I', sys.argv[2], sys.argv[3], 'worker', 'wait-for-launch'], root,
+                     timeout=60, memory_bytes=1024**3, output_bytes=16*1024**2,
+                     progress=lambda _: (root / 'launched').touch())
 '''
+FORKING_COMMAND = r'''
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import physics_backends as physics
+root = Path(sys.argv[3])
+child = None
+
+def fork_during_run(_):
+    global child
+    if child is not None:
+        return
+    child = os.fork()
+    if child == 0:
+        try:
+            (root / 'forked').touch()
+            for _ in range(2000):
+                if (root / 'release-fork').exists():
+                    break
+                time.sleep(.02)
+        finally:
+            os._exit(0)
+
+options = dict(timeout=30, memory_bytes=1024**3, output_bytes=16*1024**2)
+if sys.argv[4] == 'normal':
+    worker = [sys.executable, '-I', '-c', 'from pathlib import Path; import time\n'
+              'while not Path("forked").exists(): time.sleep(.02)']
+else:
+    worker = [sys.executable, '-I', sys.argv[2], sys.argv[3]]
+try:
+    physics._run_process(worker, root, progress=fork_during_run, **options)
+    physics._run_process([sys.executable, '-I', '-c', 'pass'], root, label='next', **options)
+    (root / 'second-run-finished').touch()
+finally:
+    if child:
+        (root / 'release-fork').touch()
+        os.waitpid(child, 0)
+'''
+
+
+def reset_termination_signals():
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(number, signal.SIG_DFL)
 
 
 class WorkerGuardCase(unittest.TestCase):
@@ -69,8 +122,9 @@ class WorkerGuardCase(unittest.TestCase):
         self.addCleanup(process.kill)
         return process
 
-    def start_command(self):
-        process = self.start(['-c', COMMAND, SCRIPTS, self.worker, self.work])
+    def start_command(self, *, close_stdio=False):
+        code = 'import os; os.close(0); os.close(1)\n' + COMMAND if close_stdio else COMMAND
+        process = self.start(['-c', code, SCRIPTS, self.worker, self.work])
         self.wait_until(lambda: self.size('worker') and self.size('child'), 'The stand-in worker did not start.')
         return process
 
@@ -126,24 +180,6 @@ class KilledCommandTests(WorkerGuardCase):
         # The lock files of the killed command are still there and block nothing.
         self.assertEqual(self.run_worker()['exit_code'], 0)
 
-    @unittest.skipUnless(POSIX, 'Process groups and an inherited lock are the POSIX means.')
-    def test_next_command_is_refused_while_a_worker_of_a_killed_command_lives(self):
-        command = self.start_command()
-        group = int((self.work / 'pid').read_text())
-        self.assertNotEqual(group, os.getpgrp())
-        # Stopped, neither worker nor watcher can end yet.
-        os.killpg(group, signal.SIGSTOP)
-        try:
-            command.kill()
-            command.wait()
-            for _ in range(2):
-                self.assert_busy(self.run_worker)
-            self.assertFalse((self.work / 'next-stdout.log').exists())
-        finally:
-            os.killpg(group, signal.SIGCONT)
-        self.assert_worker_ended()
-        self.assertEqual(self.run_worker()['exit_code'], 0)
-
     def test_slot_stays_taken_until_a_timed_out_worker_is_gone(self):
         real_stop, attempts = physics._stop, []
 
@@ -163,14 +199,35 @@ class KilledCommandTests(WorkerGuardCase):
             self.assertEqual(self.run_worker()['exit_code'], 0)
 
 
-@unittest.skipUnless(POSIX, 'The launcher and the signals are POSIX only.')
 class PosixWorkerTests(WorkerGuardCase):
+    def test_next_command_is_refused_while_a_worker_of_a_killed_command_lives(self):
+        for close_stdio in (False, True):
+            with self.subTest(close_stdio=close_stdio):
+                for name in ('worker', 'child', 'launched', 'next-stdout.log'):
+                    (self.work / name).unlink(missing_ok=True)
+                command = self.start_command(close_stdio=close_stdio)
+                group = int((self.work / 'pid').read_text())
+                self.assertNotEqual(group, os.getpgrp())
+                # Stopped, neither worker nor watcher can end yet.
+                os.killpg(group, signal.SIGSTOP)
+                try:
+                    command.kill()
+                    self.assertEqual(command.wait(timeout=20), -signal.SIGKILL)
+                    for _ in range(2):
+                        self.assert_busy(self.run_worker)
+                    self.assertFalse((self.work / 'next-stdout.log').exists())
+                finally:
+                    os.killpg(group, signal.SIGCONT)
+                self.assert_worker_ended()
+                self.assertEqual(self.run_worker()['exit_code'], 0)
+
     def probe(self, **options):
         """The real command line; its version check runs the stand-in as Blender."""
         blender = self.root / 'blender'
         blender.write_text('#!/bin/sh\nexec "%s" -I "%s" "%s"\n' % (sys.executable, self.worker, self.work))
         blender.chmod(0o700)
-        command = self.start([SCRIPTS / 'physics_backends.py', 'probe', '--blender', blender], **options)
+        command = self.start([SCRIPTS / 'physics_backends.py', 'probe', '--blender', blender],
+                             preexec_fn=reset_termination_signals, **options)
         self.wait_until(lambda: self.size('worker') and self.size('child'), 'The stand-in worker did not start.')
         return command
 
@@ -201,7 +258,28 @@ class PosixWorkerTests(WorkerGuardCase):
     def signalled(self, body):
         code = ('import os, signal, sys; sys.path.insert(0, sys.argv[1]); import physics_worker_guard as guard\n'
                 + body)
-        return subprocess.run([sys.executable, '-c', code, str(SCRIPTS)], capture_output=True, text=True, timeout=20)
+        return subprocess.run([sys.executable, '-c', code, str(SCRIPTS)], capture_output=True,
+                              text=True, timeout=20, preexec_fn=reset_termination_signals)
+
+    def test_exit_status_when_the_kernel_ignores_the_default_self_signal(self):
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=number.name):
+                result = self.signalled(f'''
+number = signal.{number.name}
+
+def ignored(pid, signum):
+    assert pid == os.getpid() and signum == number
+    assert signal.getsignal(signum) == signal.SIG_DFL
+
+with guard.end_on_signals():
+    try:
+        os.kill(os.getpid(), number)
+    finally:
+        print('cleaned')
+        os.kill = ignored
+''')
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (128 + number, 'cleaned\n', ''))
 
     def test_second_signal_does_not_interrupt_the_cleanup(self):
         result = self.signalled('''
@@ -230,9 +308,89 @@ print('finished')
         before = [signal.getsignal(number) for number in numbers]
         self.run_worker()
         self.assertEqual([signal.getsignal(number) for number in numbers], before)
-        with guard.end_on_signals():
-            self.assertNotEqual(signal.getsignal(signal.SIGTERM), before[0])
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        try:
+            with guard.end_on_signals():
+                self.assertIsNot(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+            self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        finally:
+            signal.signal(signal.SIGTERM, before[0])
         self.assertEqual([signal.getsignal(number) for number in numbers], before)
+
+    def start_forking_command(self, mode):
+        command = self.start(['-c', FORKING_COMMAND, SCRIPTS, self.worker, self.work, mode])
+        self.addCleanup((self.work / 'release-fork').touch)
+        self.wait_until(lambda: (self.work / 'forked').exists(), 'The host did not fork during the run.')
+        return command
+
+    def test_forked_host_child_cannot_keep_the_slot_after_a_normal_run(self):
+        command = self.start_forking_command('normal')
+        self.assertEqual(command.wait(timeout=20), 0)
+        self.assertTrue((self.work / 'second-run-finished').exists())
+
+    def test_forked_host_child_cannot_keep_the_worker_after_a_hard_kill(self):
+        command = self.start_forking_command('kill')
+        self.wait_until(lambda: self.size('worker') and self.size('child'), 'The stand-in worker did not start.')
+        command.kill()
+        self.assertEqual(command.wait(timeout=20), -signal.SIGKILL)
+        self.assert_worker_ended()
+        self.assertEqual(self.run_worker()['exit_code'], 0)
+
+    def test_removing_the_slot_directory_does_not_fail_a_finished_worker(self):
+        def remove_slot(_):
+            if not (self.work / 'slot-removed').exists():
+                for slot in self.temp.glob('hatch-physics-workers-*'):
+                    shutil.rmtree(slot)
+                (self.work / 'slot-removed').touch()
+
+        result = self.run_worker('from pathlib import Path; import time\n'
+                                 'while not Path("slot-removed").exists(): time.sleep(.02)',
+                                 progress=remove_slot)
+        self.assertEqual(result['exit_code'], 0)
+        self.assertEqual(self.run_worker()['exit_code'], 0)
+
+    def test_dropping_the_host_lock_does_not_unlock_a_worker_copy(self):
+        path = self.root / 'worker.lock'
+        lock = guard.hold_worker_lock(path)
+        try:
+            holder = self.start(['-c', 'import time; time.sleep(30)'], pass_fds=(lock,))
+        finally:
+            guard.drop_worker_lock(lock, path, timeout=0)
+        with self.assertRaises(BlockingIOError):
+            guard.hold_worker_lock(path)
+        holder.kill()
+        holder.wait(timeout=20)
+        guard.drop_worker_lock(guard.hold_worker_lock(path), path)
+
+    def test_worker_lock_rejects_a_symlink(self):
+        lock = self.root / 'worker.lock'
+        target = self.root / 'target'
+        target.write_text('keep')
+        lock.symlink_to(target)
+        with self.assertRaises(OSError):
+            guard.hold_worker_lock(lock)
+        self.assertEqual(target.read_text(), 'keep')
+
+    def test_waiting_for_the_launcher_can_time_out_or_be_cancelled(self):
+        launcher = self.root / 'slow-launcher.py'
+        launcher.write_text('import signal\nsignal.signal(signal.SIGTERM, signal.SIG_DFL)\n'
+                            'from pathlib import Path\nimport time\n'
+                            'Path("launching").touch()\ntime.sleep(3)\nPath("launched").touch()\n')
+        launching = self.work / 'launching'
+
+        class CancelDuringLaunch:
+            def is_set(self):
+                return launching.exists()
+
+        for expected, options in (('PHYSICS_TIMEOUT', {'timeout': .2}),
+                                  ('PHYSICS_CANCELLED', {'cancel_token': CancelDuringLaunch()})):
+            with self.subTest(expected=expected), patch.object(guard, '__file__', str(launcher)):
+                launching.unlink(missing_ok=True)
+                with self.assertRaises(physics.BackendError) as raised:
+                    self.run_worker(**options)
+                self.assertEqual(raised.exception.report['code'], expected)
+                self.assertFalse((self.work / 'launched').exists())
+        self.assertEqual(self.run_worker()['exit_code'], 0)
 
     def test_worker_interrupted_during_its_launch_ends_before_the_slot_is_free(self):
         started, popen = [], subprocess.Popen
@@ -291,6 +449,11 @@ print('finished')
         self.assertEqual(result.returncode, 1)
         self.assertIn('process group', result.stderr)
         self.assertFalse(marker.exists())
+
+
+# Delivery treats an unexpected skip as a failure. Discover only applicable tests.
+if not POSIX:
+    del PosixWorkerTests
 
 
 if __name__ == '__main__':

@@ -539,13 +539,18 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
         finally:self.backend.cleanup(prepared)
 
     def test_ended_command_takes_its_real_worker_along(self):
+        def reset_termination_signals():
+            for number in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):
+                signal.signal(number,signal.SIG_DFL)
+
         selection=['--blender',self.backend.executable] if self.backend.backend_id=='blender' else ['--backend','pybullet','--python',self.backend.executable]
         for number in (signal.SIGTERM,signal.SIGKILL):
             with self.subTest(signal=number.name):
                 temporary=self.path/number.name;temporary.mkdir(mode=0o700)
                 environment=dict(os.environ,TMPDIR=str(temporary));environment.pop('HATCH_PHYSICS_SLOT_ROOT',None)
                 command=subprocess.Popen([sys.executable,physics.__file__,'demo',*selection,str(self.path/('demo-'+number.name))],
-                    env=environment,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    env=environment,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                    preexec_fn=reset_termination_signals)
                 try:
                     deadline=time.monotonic()+60
                     # The solver has just started: its log exists.

@@ -148,14 +148,22 @@ The actual typed records are `CapabilityReport`, `ResourceEstimate`,
 runtime contracts. There is no competing scene, asset or durable job scheduler.
 The existing native OS job lock supplies bounded cross-process ownership.
 
-A worker does not outlive its command. `SIGTERM` and `SIGHUP` on the command line
-stop the worker and remove its workspace, like Ctrl+C, and the exit code keeps the
-signal. When the command gets no chance to act, as after `SIGKILL`, a watcher in the
-worker's process group ends that group; the workspace then stays on disk. The worker
-also holds a lock of its own, so until it is gone a new command fails with
-`PHYSICS_BUSY`. The system frees both locks, and no lock file ever needs deleting.
-Importing the adapters changes no signal handling: a program that uses them decides
-itself what a signal does. See `scripts/physics_worker_guard.py`.
+On POSIX, `SIGTERM` and `SIGHUP` on the command line stop the worker and remove
+its workspace, like Ctrl+C. The exit status reflects the signal. After a hard
+kill, a watcher ends the worker's process group and the workspace stays on disk.
+The worker and watcher hold their own lock, so new commands fail with
+`PHYSICS_BUSY` until they release it. The system releases both locks on exit.
+The launcher wait checks the timeout and cancellation, and the worker gets its
+own time budget once the launcher finishes. Importing the adapters leaves signal
+handling to the caller. See `scripts/physics_worker_guard.py`.
+
+A child that creates a new session is outside the worker's process group and
+will hold the slot for as long as it retains the worker lock. A container that
+doesn't reap orphaned processes can accumulate defunct watchers. On Windows the
+slot is per process, and the job object ends the Blender version-check worker
+and any children that joined the job. A command or worker can still exit during
+the brief interval between process creation and job assignment, leaving a
+process outside the job.
 
 ```python
 from physics_backends import BlenderBackend

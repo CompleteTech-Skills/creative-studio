@@ -12,10 +12,9 @@ session leaves the group and is not reached.
 
 Worker and watcher also hold the worker lock. The system frees it when the last of
 them is gone, so a lock never needs clearing, and until then it refuses a second
-worker. On Windows a job object that ends with the command does the same work.
-
-A process that the command forks without starting a program shares its open files.
-While one lives, the watcher cannot tell that the command ended, but the lock holds.
+worker. On Windows a job object ends the worker and its children once the worker
+has been assigned to it. A watcher can remain defunct if the system's orphan
+reaper doesn't collect it.
 
 Imports are standard-library-only: the POSIX launcher runs in isolated mode.
 """
@@ -24,10 +23,30 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 import os
+import selectors
 import signal
 import subprocess
 import sys
+import threading
 import time
+
+if os.name == 'posix':
+    import fcntl
+
+    # Fork must see both the descriptor and its registration, or neither. The
+    # host tracks both slot locks and the liveness writer. The launcher gets
+    # the worker lock via pass_fds and has its own registry when it forks.
+    _fork_lock = threading.Lock()
+    _host_fds = set()
+
+    def _close_forked_fds():
+        for fd in _host_fds:
+            os.close(fd)
+        _host_fds.clear()
+        _fork_lock.release()
+
+    os.register_at_fork(before=_fork_lock.acquire, after_in_parent=_fork_lock.release,
+                        after_in_child=_close_forked_fds)
 
 
 class _Ended(BaseException):
@@ -61,25 +80,72 @@ def end_on_signals():
             signal.signal(number, signal.SIG_DFL)
         if received:
             for stream in (sys.stdout, sys.stderr):
+                if stream is None:
+                    continue
                 try:
                     stream.flush()
                 except (OSError, ValueError):
                     pass
             os.kill(os.getpid(), received[0])
+            # PID 1 on Linux can ignore a self-signal with the default action.
+            os._exit(128 + received[0])
+
+
+def _above_stdio(fd):
+    if fd >= 3:
+        return fd
+    moved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+    os.close(fd)
+    return moved
+
+
+def _close_host_fd(fd):
+    with _fork_lock:
+        _host_fds.remove(fd)
+        os.close(fd)
+
+
+def _launcher_pipe(*, liveness=False):
+    with _fork_lock:
+        read, write = os.pipe()
+        try:
+            read = _above_stdio(read)
+            write = _above_stdio(write)
+            if liveness:
+                _host_fds.add(write)
+        except BaseException:
+            os.close(read)
+            os.close(write)
+            raise
+    return read, write
+
+
+def _take_lock(path):
+    with _fork_lock:
+        lock = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            lock = _above_stdio(lock)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _host_fds.add(lock)
+        except BaseException:
+            os.close(lock)
+            raise
+    return lock
+
+
+@contextmanager
+def command_lock(path):
+    """Keep the POSIX command slot through worker teardown."""
+    lock = _take_lock(path)
+    try:
+        yield
+    finally:
+        _close_host_fd(lock)
 
 
 def hold_worker_lock(path):
     """Take the lock that the worker inherits; BlockingIOError means one still runs."""
-    if os.name != 'posix':
-        return None
-    import fcntl
-    lock = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BaseException:
-        os.close(lock)
-        raise
-    return lock
+    return _take_lock(path) if os.name == 'posix' else None
 
 
 def drop_worker_lock(lock, path, *, timeout=2):
@@ -90,23 +156,27 @@ def drop_worker_lock(lock, path, *, timeout=2):
     """
     if lock is None:
         return
-    os.close(lock)
+    _close_host_fd(lock)
     deadline = time.monotonic() + timeout
     while True:
         try:
-            os.close(hold_worker_lock(path))
-            return
+            probe = hold_worker_lock(path)
+        except FileNotFoundError:
+            return  # The private slot directory was removed during the run.
         except BlockingIOError:
             if time.monotonic() >= deadline:
                 return
             time.sleep(.002)
+        else:
+            _close_host_fd(probe)
+            return
 
 
 @contextmanager
-def guarded_worker(command, *, lock, stop, **options):
+def guarded_worker(command, *, lock, stop, check_launch=None, **options):
     """Run command as an owned worker; stop(process) ends it on the way out."""
     if os.name == 'posix':
-        with _posix_worker(command, lock, stop, options) as process:
+        with _posix_worker(command, lock, stop, check_launch, options) as process:
             yield process
     else:
         with _windows_worker(command, stop, options) as process:
@@ -114,19 +184,29 @@ def guarded_worker(command, *, lock, stop, **options):
 
 
 @contextmanager
-def _posix_worker(command, lock, stop, options):
+def _posix_worker(command, lock, stop, check_launch, options):
     process = None
-    watched, alive = os.pipe()
-    failure, failed = os.pipe()
+    failure = None
+    watched, alive = _launcher_pipe(liveness=True)
     try:
         try:
-            process = subprocess.Popen(
-                [sys.executable, '-I', '-S', os.path.abspath(__file__), str(watched), str(failed),
-                 str(int('LC_CTYPE' in (options.get('env') or os.environ))), *command],
-                pass_fds=(watched, failed, lock), start_new_session=True, **options)
+            failure, failed = _launcher_pipe()
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, '-I', '-S', os.path.abspath(__file__), str(watched), str(failed),
+                     str(int('LC_CTYPE' in (options.get('env') or os.environ))), *command],
+                    pass_fds=(watched, failed, lock), start_new_session=True, **options)
+            finally:
+                os.close(failed)
         finally:
             os.close(watched)
-            os.close(failed)
+        if check_launch is not None:
+            with selectors.DefaultSelector() as ready:
+                ready.register(failure, selectors.EVENT_READ)
+                check_launch()
+                while not ready.select(.025):
+                    check_launch()
+                check_launch()
         # Closed without a word once the launcher has become the worker.
         report = os.read(failure, 32)
         if report:
@@ -134,13 +214,14 @@ def _posix_worker(command, lock, stop, options):
             raise OSError(number, os.strerror(number), command[0])
         yield process
     finally:
-        os.close(failure)
         try:
+            if failure is not None:
+                os.close(failure)
             if process is not None:
                 stop(process)
         finally:
             # Also ends a worker whose Popen was interrupted before it returned.
-            os.close(alive)
+            _close_host_fd(alive)
 
 
 def _become_worker(watched, failed, has_ctype, command):
@@ -148,8 +229,8 @@ def _become_worker(watched, failed, has_ctype, command):
     if os.getpgrp() != os.getpid():
         raise SystemExit('physics_worker_guard only runs as the leader of its own process group.')
     if os.fork() == 0:
-        for descriptor in (0, 1, 2, failed):
-            os.close(descriptor)
+        os.closerange(0, 3)
+        os.close(failed)
         for name in ('SIGTERM', 'SIGHUP', 'SIGINT', 'SIGQUIT'):
             signal.signal(getattr(signal, name), signal.SIG_IGN)
         while os.read(watched, 1):
@@ -177,7 +258,7 @@ def _windows_worker(command, stop, options):
     try:
         process = subprocess.Popen(command, **options)
         try:
-            # Children of the worker join the job by themselves.
+            # Children started after assignment join the job by themselves.
             if not _kernel32().AssignProcessToJobObject(job, int(process._handle)) and process.poll() is None:
                 raise ctypes.WinError(ctypes.get_last_error())
             yield process
