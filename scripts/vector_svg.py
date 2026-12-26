@@ -29,11 +29,11 @@ from rig_errors import RigError, open_payload
 SVG_NS = 'http://www.w3.org/2000/svg'
 INKSCAPE_NS = 'http://www.inkscape.org/namespaces/inkscape'
 CSS_DPI = 96.0
-LIMITS = dict(file_bytes=16 * 1024**2, elements=100_000, depth=64, segments=200_000, name_characters=1024,
-              css_selectors=50_000, css_declarations=200_000, property_characters=2048,
+LIMITS = dict(file_bytes=16 * 1024**2, report_bytes=64 * 1024**2, elements=100_000, depth=64, segments=200_000,
+              name_characters=1024, css_selectors=50_000, css_declarations=200_000, property_characters=2048,
               coordinate=1e6, pixels=2**24, pixels_per_side=16384, buffer_pixels=2**26,
               # Work budgets for one render, so a small hostile file cannot run for hours.
-              edges=4_000_000, shape_edges=1_000_000, crossings=60_000_000, painted_pixels=2**31)
+              edges=4_000_000, shape_edges=1_000_000, rows=4_000_000, crossings=60_000_000, painted_pixels=2**31)
 # What a rendered element can use and this module cannot draw.
 UNSUPPORTED_FEATURES = ('blend-mode', 'clip-path', 'conditional', 'dash-pattern', 'filter', 'gradient', 'image',
                         'marker', 'mask', 'nested-svg', 'paint-order', 'pattern', 'root-transform', 'switch',
@@ -67,7 +67,8 @@ _number_token = re.compile(_SEPARATOR + '(' + _NUMBER + ')')
 _flag_token = re.compile(_SEPARATOR + '([01])')
 _command_token = re.compile(r'[ \t\r\n\f]*([MmZzLlHhVvCcSsQqTtAa])')
 _length = re.compile('(' + _NUMBER + ')([A-Za-z]*|%)')
-_url = re.compile(r'url\(\s*["\']?\s*([^)"\']*)', re.I)
+_ASCII_SPACE = ' \t\r\n\f'
+_url = re.compile(r'url\([ \t\r\n\f]*["\']?([^)"\']*)', re.I)
 _transform_token = re.compile(_SEPARATOR + r'([A-Za-z]+)[ \t\r\n\f]*\(([^()]*)\)')
 
 
@@ -178,7 +179,7 @@ def _check_css(text, line):
     if '@import' in text.lower():
         _external(line)
     for match in _url.finditer(text):
-        if not match[1].strip().startswith('#'):
+        if not match[1].lstrip(_ASCII_SPACE).startswith('#'):
             _external(line)
 
 
@@ -214,9 +215,9 @@ def _without_comments(text, line):
 def _check_attributes(attributes, line):
     for (namespace, name), value in attributes.items():
         name = name.lower()
-        if name in ('href', 'src') and value.strip() and not value.strip().startswith('#'):
+        if name in ('href', 'src') and value.strip(_ASCII_SPACE) and not value.lstrip(_ASCII_SPACE).startswith('#'):
             _external(line)
-        if namespace == 'http://www.w3.org/XML/1998/namespace' and name == 'base' and value.strip():
+        if namespace == 'http://www.w3.org/XML/1998/namespace' and name == 'base' and value.strip(_ASCII_SPACE):
             _external(line)
         if namespace:
             continue
@@ -438,9 +439,38 @@ def _known(name, root):
     return name in INHERITED or name in OWN or name in ALIASES or name == 'marker' or (root and name in ROOT_SIZE)
 
 
+def _declaration_parts(text, line):
+    """Only semicolons outside strings and functions separate declarations."""
+    start = depth = 0
+    quote = None
+    for match in re.finditer(r"""["'();{}\[\]\r\n\f]""", text):
+        token = match[0]
+        if token in '\r\n\f':
+            if quote:
+                _fail('SVG_STYLE', 'A CSS string contains a line break.', line)
+        elif quote:
+            if token == quote:
+                quote = None
+        elif token in ("'", '"'):
+            quote = token
+        elif token == '(':
+            depth += 1
+        elif token == ')' and depth:
+            depth -= 1
+        elif token == ';':
+            if not depth:
+                yield text[start:match.start()]
+                start = match.end()
+        else:
+            _fail('SVG_STYLE', 'Unexpected CSS bracket.', line)
+    if quote or depth:
+        _fail('SVG_STYLE', 'A CSS string or function is not closed.', line)
+    yield text[start:]
+
+
 def _declarations(text, line, root=False):
     result = {}
-    for index, part in enumerate(_parts(text, ';'), 1):
+    for index, part in enumerate(_declaration_parts(text, line), 1):
         if index > LIMITS['css_declarations']:
             _fail('SVG_LIMIT', 'The artwork has too many CSS declarations.', line)
         name, colon, value = part.partition(':')
@@ -555,6 +585,9 @@ def _style(element, parent, rules, root=False):
             _fail('SVG_STYLE', 'This property cannot be inherited here.', element.line)
         elif keyword not in ('initial', 'unset'):
             own[name] = value
+    inherited['visibility'] = inherited['visibility'].lower()
+    if inherited['visibility'] not in ('visible', 'hidden', 'collapse'):
+        _fail('SVG_STYLE', 'Expected visible, hidden or collapse for visibility.', element.line)
     own['display'] = own['display'].lower()
     if own['display'] not in ('none', 'inline', 'block', 'inline-block', 'contents', 'list-item',
                               'flow-root', 'flex', 'inline-flex', 'grid', 'inline-grid', 'table', 'inline-table',
@@ -785,10 +818,19 @@ def _basic_shape(element, size, remaining):
 
 # ---------------------------------------------------------------- document
 
+def _escaped_size(value):
+    # Match ensure_ascii=True without allocating a whole escaped label or nested id.
+    if value is None:
+        return 4
+    return 2 + sum(len(json.dumps(value[i:i + 4096])) - 2 for i in range(0, len(value), 4096))
+
+
 class _Builder:
     def __init__(self, root):
         self.root, self.rules = root, _rules(root)
         self.unsupported, self.segments, self.layer = [], 0, None
+        self.report_bytes = 1024  # Header, canvas, hashes and outer JSON structure.
+        self.layer_bytes = _escaped_size(None)
         self.servers = {}
         self.dash_patterns = {}
         pending = [root]
@@ -798,8 +840,17 @@ class _Builder:
             if element.tag == 'pattern' and 'id' in element.attributes:
                 self.servers['#' + element.attributes['id']] = 'pattern'
 
+    def charge_report(self, size, line):
+        # Reserve fixed space for indented keys, numbers and bounded fields in
+        # each record. The inspect report also bounds every render subset.
+        self.report_bytes += size
+        if self.report_bytes > LIMITS['report_bytes']:
+            _fail('SVG_LIMIT', 'The SVG report is too large.', line)
+
     def omit(self, feature, element):
-        self.unsupported.append(Unsupported(feature, self.layer, element.attributes.get('id'), element.line))
+        name = element.attributes.get('id')
+        self.charge_report(160 + self.layer_bytes + _escaped_size(name), element.line)
+        self.unsupported.append(Unsupported(feature, self.layer, name, element.line))
 
     def document(self, digest):
         root = self.root
@@ -856,6 +907,9 @@ class _Builder:
             while name is None and self.layer in used:
                 self.layer += '_'
             used.add(self.layer)
+            self.layer_bytes = _escaped_size(self.layer)
+            self.charge_report(640 + self.layer_bytes + _escaped_size(name) + _escaped_size(element.label),
+                               element.line)
             # A hidden layer is still read, so that it can be drawn by name.
             style = _style(element, inherited, self.rules)
             visible = style[1]['display'] != 'none'
@@ -910,7 +964,7 @@ class _Builder:
             self.effects(element, own)
             children = (self.node(child, inherited) for child in element.children)
             return Group(name, element.label, matrix, origin, opacity, tuple(child for child in children if child))
-        if inherited['visibility'].lower() != 'visible':
+        if inherited['visibility'] != 'visible':
             return None
         self.effects(element, own)
         subpaths = _basic_shape(element, self.size, LIMITS['segments'] - self.segments)
@@ -931,7 +985,7 @@ class _Builder:
         if value.lower() == 'none':
             return None
         if value.lower().startswith('url('):
-            target = _url.match(value)[1].strip()
+            target = _url.match(value)[1].strip(_ASCII_SPACE)
             self.omit(self.servers.get(target, 'gradient'), element)
             return None
         color, alpha = _color(style['color'] if value.lower() == 'currentcolor' else value, element.line)
@@ -1134,7 +1188,7 @@ SAMPLES = 16   # Scanlines per output row. Along a scanline the coverage is exac
 class _Canvas:
     def __init__(self, width, height):
         self.width, self.height = width, height
-        self.spent = dict(edges=0, crossings=0, painted_pixels=0)
+        self.spent = dict(edges=0, rows=0, crossings=0, painted_pixels=0)
         self.buffers = 0
 
     def spend(self, name, amount):
@@ -1184,7 +1238,9 @@ class _Canvas:
         low_bits = (1 << shift - 1) - 1
         top, rows, active, following = edges[0][0] // SAMPLES, [], [], 0
         low, high = self.width, 0
-        for row in range(top, (max(edge[1] for edge in edges) - 1) // SAMPLES + 1):
+        bottom = (max(edge[1] for edge in edges) - 1) // SAMPLES + 1
+        self.spend('rows', bottom - top)  # Includes gaps and contours with zero coverage.
+        for row in range(top, bottom):
             begin, stop = row * SAMPLES, (row + 1) * SAMPLES
             while following < len(edges) and edges[following][0] < stop:
                 active.append(edges[following])

@@ -51,6 +51,60 @@ class VectorSvgTests(unittest.TestCase):
         self.assertEqual(first.size, second.size)
         self.assertIsNone(ImageChops.difference(first, second).getbbox(alpha_only=False))
 
+    # ---- CSS, references and work limits
+
+    def test_unresolved_visibility_is_refused(self):
+        rect = '<rect width="10" height="10"/>'
+        for body in ('<rect width="10" height="10" style="visibility:var(--state, visible)"/>',
+                     f'<g visibility="var(--state, visible)">{rect}</g>',
+                     '<style>g{visibility:unknown}</style><g>' + rect + '</g>'):
+            with self.subTest(body=body):
+                self.refuses('SVG_STYLE', parse_svg, svg(body))
+        self.assertEqual(draw('<g visibility="hidden"><rect width="10" height="10" '
+                              'visibility="ViSiBlE"/></g>').getbbox(), (0, 0, 10, 10))
+
+    def test_css_declaration_boundaries(self):
+        for value in ("'a;display:none;b:c'", '"a;display:none;b:c"', 'f(g(a);display:none;b:c)'):
+            rule = f'--note:{value};fill:red'
+            inline = rule.replace('"', '&quot;')
+            for body in (f'<rect width="10" height="10" style="{inline}"/>',
+                         f'<style>.a{{{rule}}}</style><rect class="a" width="10" height="10"/>'):
+                with self.subTest(body=body):
+                    self.assertEqual(draw(body).getpixel((2, 2)), (255, 0, 0, 255))
+        for value in ("'a;display:none", "'a&#10;b'", 'f(a;display:none', 'a);display:none'):
+            self.refuses('SVG_STYLE', parse_svg, svg(f'<rect style="--note:{value}"/>'))
+
+    def test_url_whitespace_is_ascii_only(self):
+        for body in ('<a href="&#160;#part"/>', '<image xlink:href="&#8195;#part"/>',
+                     '<image src="&#160;"/>', '<g xml:base="&#160;"/>',
+                     '<rect fill="url(&#160;#part)"/>', """<rect style="fill:url('&#160;#part')"/>""",
+                     '<style>rect{mask:url( "&#160;#part" )}</style>'):
+            with self.subTest(body=body):
+                self.refuses('SVG_EXTERNAL_REFERENCE', parse_svg, svg(body))
+        parse_svg(svg("""<a href=" #part "><rect fill="url( '#part' )"/></a>"""))
+
+    def test_empty_contours_charge_the_full_row_span(self):
+        path = '<path d="M0 0v1 M0 99v1"/>'
+        with patch.dict(vector_svg.LIMITS, rows=150):
+            self.assertIsNone(draw(path, 'width="1" height="100"').getbbox())
+            self.refuses('SVG_LIMIT', draw, path * 2, 'width="1" height="100"')
+
+    def test_report_budget_counts_escaped_shared_ids_before_output(self):
+        def artwork(name):
+            return svg('<style>path{mask:url(#m);filter:blur(1px)}</style>'
+                       f'<g id="{name}">' + '<path d="M0 0h1"/>' * 10 + '</g>')
+
+        with patch.dict(vector_svg.LIMITS, report_bytes=12000), tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(len(parse_svg(artwork('x' * 100)).unsupported), 20)
+            data = artwork('画' * 100)
+            source, output = Path(folder, 'in.svg'), Path(folder, 'out.png')
+            source.write_bytes(data)
+            self.refuses('SVG_LIMIT', vector_svg.render_file, source, output, allow_unsupported=True)
+            self.assertFalse(output.exists())
+            self.refuses('SVG_LIMIT', parse_svg, data)
+            self.refuses('SVG_LIMIT', parse_svg, svg('<g><text id="' + '画' * 2100 + '"/></g>'))
+            self.refuses('SVG_LIMIT', parse_svg, svg(f'<g {INKSCAPE} inkscape:label="' + '画' * 2100 + '"/>'))
+
     # ---- layers
 
     def test_layers_keep_their_ids_order_labels_and_visibility(self):
