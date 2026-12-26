@@ -319,12 +319,13 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
 # Minimum FK-to-IK matching pole distance, far above the 1e-8 m pole-degeneracy
 # cutoff in _pole_perpendicular. Ordinary matches keep their reach distance.
 MIN_MATCHING_POLE_DISTANCE = 1e-6
+POLE_PROJECTION_CUTOFF = 1e-8
 
 
 def _pole_perpendicular(direction, origin, pole):
     delta = pole-origin
     perpendicular = delta-direction*np.dot(delta, direction)
-    if np.linalg.norm(perpendicular) < 1e-8:
+    if np.linalg.norm(perpendicular) < POLE_PROJECTION_CUTOFF:
         perpendicular = np.cross(direction, np.eye(3)[np.argmin(np.abs(direction))])
     return unit(perpendicular)
 
@@ -399,7 +400,7 @@ def _matched_nested_fold(points, target, pole):
         joint -= axis * np.dot(joint, axis)
         toward -= axis * np.dot(toward, axis)
         jlen, plen = np.linalg.norm(joint), np.linalg.norm(toward)
-        if jlen == 0 or plen == 0 or np.dot(joint, toward) <= 0:
+        if jlen == 0 or plen < POLE_PROJECTION_CUTOFF or np.dot(joint, toward) <= 0:
             return False
         sine = np.linalg.norm(np.cross(joint, toward)) / (jlen * plen)
         uncertainty = triple_error / (jlen * plen)
@@ -458,12 +459,18 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
     matched_nested = (chain['solver'] == 'fabrik' and
                       _matched_nested_fold(points, target, pole))
     if matched_nested and not matched_fold:
-        candidate, candidate_changes = apply_pass(deepcopy(result))
-        endpoint = evaluate_fk(skeleton, candidate)[names[-1]][:3, 3]
-        if np.linalg.norm(endpoint - target) <= tolerance:
-            result, changes = candidate, candidate_changes
-        else:
+        try:
+            candidate, candidate_changes = apply_pass(deepcopy(result))
+            endpoint = evaluate_fk(skeleton, candidate)[names[-1]][:3, 3]
+        except RigError:
+            # A constraint can fail only for the seed pose. Let the ordinary
+            # solver move it and propagate any error from that path.
             matched_nested = False
+        else:
+            if np.linalg.norm(endpoint - target) <= tolerance:
+                result, changes = candidate, candidate_changes
+            else:
+                matched_nested = False
     if matched_fold or matched_nested:
         # Keep the already matched seed, then run the same
         # constraint/orientation pass and residual checks as every other solve.

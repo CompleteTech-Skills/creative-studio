@@ -113,3 +113,48 @@ class NestedFoldTests(unittest.TestCase):
         self.assertGreaterEqual(result.iterations, 2)
         self.assertLessEqual(result.iterations, declaration['iterations'])
         self.assertLessEqual(result.residual_m, declaration['tolerance'])
+
+    def test_sub_cutoff_pole_projection_uses_fabrik_fallback(self):
+        skeleton = chain_skeleton(4)
+        pose = neutral_pose(skeleton)
+        pose['bones']['b1'] = dict(translation=[0, -1.000000001, 0])
+        pose['bones']['b2'] = dict(translation=[.001, 1.000000001, 0])
+        pose['bones']['b3'] = dict(translation=[.999, 0, 0])
+        declaration = chain(4)
+        controls = match_fk_to_ik(skeleton, pose, declaration)
+        world = evaluate_fk(skeleton, pose)
+        before = world['b2'][:3, 3]
+        origin = world['b1'][:3, 3]
+        axis = world['b3'][:3, 3] - origin
+        axis /= np.linalg.norm(axis)
+        pole_delta = np.array(controls['pole']) - origin
+        pole_projection = pole_delta - axis * np.dot(pole_delta, axis)
+        self.assertGreater(np.linalg.norm(pole_projection), 0.)
+        self.assertLess(np.linalg.norm(pole_projection), 1e-8)
+        result = solve_ik(skeleton, pose, declaration, **controls)
+        after = evaluate_fk(skeleton, result.pose)['b2'][:3, 3]
+        self.assertGreater(result.iterations, 0)
+        self.assertGreater(np.linalg.norm(after - before), 1.)
+        self.assertLess(np.dot(after - origin, pole_projection), 0.)
+
+    def test_trial_aim_failure_retries_and_normal_failure_propagates(self):
+        from rig_errors import RigError
+        skeleton = chain_skeleton(5)
+        skeleton['bones'][4]['parent'] = 'b2'
+        pose = neutral_pose(skeleton)
+        pose['bones']['b1'] = dict(translation=[0, -2**28, 0])
+        pose['bones']['b2'] = dict(translation=[2**17, 2**28, 2**-20])
+        pose['bones']['b3'] = dict(translation=[2**27-2**17, 0, -2**-20])
+        declaration = chain(4)
+        controls = match_fk_to_ik(skeleton, pose, declaration)
+        aim = dict(schema_version=1, id='aim', bone='b4', type='aim',
+                   axis=[0, 1, 0], point=[2**17, 1, 2**-20])
+        result = solve_ik(skeleton, pose, declaration, **controls, constraints=[aim])
+        self.assertGreater(result.iterations, 0)
+        self.assertGreater(np.linalg.norm(evaluate_fk(skeleton, result.pose)['b4'][:3, 3]
+                                          - aim['point']), 1e-8)
+        aim['bone'] = 'b0'
+        aim['point'] = [0, 0, 0]
+        with self.assertRaises(RigError) as error:
+            solve_ik(skeleton, pose, declaration, **controls, constraints=[aim])
+        self.assertEqual(error.exception.report['code'], 'RIG_AIM_TARGET')
