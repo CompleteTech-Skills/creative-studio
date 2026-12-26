@@ -6,12 +6,45 @@ import tempfile
 import unittest
 
 from rig_errors import RigError
+from scene3d_contracts import canonical_bytes
 from scene3d_example import build_example
 from scene3d_graph import SceneGraph
 from scene3d_snapshot import snapshot_project
 
 
 class SnapshotPaths(unittest.TestCase):
+    def test_aliased_referenced_source_paths_fail_during_loading(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'source'
+            bundle = build_example(source)
+            upper = source / 'Textures' / 'Albedo.png'
+            lower = source / 'textures' / 'albedo.png'
+            upper.parent.mkdir()
+            lower.parent.mkdir(exist_ok=True)
+            upper.write_bytes(b'texture')
+            if lower.exists():
+                self.skipTest('Requires a case-sensitive filesystem')
+            lower.write_bytes(b'texture')
+            asset = bundle['documents']['triangle.json']
+            digest = hashlib.sha256(b'texture').hexdigest()
+            asset['content'] = {'path': 'Textures/Albedo.png', 'sha256': digest}
+            asset['source'] = {'path': 'textures/albedo.png', 'sha256': digest}
+            asset_bytes = canonical_bytes(asset)
+            (source / 'triangle.json').write_bytes(asset_bytes)
+            asset_digest = hashlib.sha256(asset_bytes).hexdigest()
+            project = bundle['project']
+            for ref in [*project['assets'], *project['dependency_lock']]:
+                if ref['path'] == 'triangle.json':
+                    ref['sha256'] = asset_digest
+            (source / 'project.json').write_bytes(canonical_bytes(project))
+
+            with self.assertRaises(RigError) as caught:
+                snapshot_project(source, root / 'rejected')
+            self.assertEqual(caught.exception.report['code'], 'SCENE3D_CONTRACT')
+            self.assertIn('Portable path alias collision', str(caught.exception.report))
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ['source'])
+
     def test_invalid_new_paths_are_rejected_before_staging(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
