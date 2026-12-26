@@ -140,6 +140,11 @@ def _verify(path, geometry, part, delta, color, material_name, fixture):
             and all('mesh' in n and type(n.get('extras', {}).get('hatchFixture')) is bool
                     and n['extras']['hatchFixture'] == fixture for n in nodes),
             'MODEL3D_BLENDER_VERIFY', 'Exported node identity or fixture provenance changed.')
+    # The reader stores morph deltas separately from the base faces we compare.
+    require(all('weights' not in node for node in nodes)
+            and all('weights' not in mesh and all('targets' not in primitive for primitive in mesh['primitives'])
+                    for mesh in document['meshes']),
+            'MODEL3D_BLENDER_VERIFY', 'Static exports cannot contain morph targets or weights.')
     imported = load_character_model(path)
     require(imported.report['fixture'] is fixture, 'MODEL3D_BLENDER_VERIFY',
             'The independent reader found different fixture provenance.')

@@ -34,7 +34,9 @@ receipt = roundtrip_named_part(
 Set `fixture` from the geometry's actual provenance. All three GLBs carry the
 boolean in `asset.extras.hatchSource.fixture` for the rig reader and AssetLibrary
 intake. The Blender objects and reopened GLB nodes also carry it as the
-`hatchFixture` custom property.
+`hatchFixture` custom property. Direct rig import of either Blender project
+classifies it as a fixture if any object carries a true marker or the derived
+GLB identifies it as a fixture.
 
 | Artifact | How it is produced and checked |
 | --- | --- |
@@ -57,7 +59,8 @@ The geometry check uses the float32 interchange positions. Both the source and
 edited scene must span more than 1e-7 meters on at least one axis. Admission
 rejects faces that collapse or reverse during conversion or the translated edit.
 Verification permits exporter vertex renumbering and normal splits while
-checking every oriented triangle and its owning part. The color and scalar
+checking every oriented triangle and its owning part. Both reopened exports
+must omit morph targets and mesh or node weights. The color and scalar
 material tolerance is 1e-6.
 The raw output material check rejects vertex colors, textures, double-sided
 rendering, non-opaque alpha modes, emission and shader extensions, even when

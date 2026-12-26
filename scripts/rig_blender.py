@@ -77,6 +77,7 @@ def import_blend(path,*,scale=1.,limits=None,executable=None):
         report=_run(dict(mode='import',input=str(path),export=str(output),report=str(root/'report.json'),samples=[]),executable=executable,timeout=limits['timeout_seconds'])
         imported=_gltf_model(output,scale=scale,limits=limits)
         imported.source_files=[path];imported.report.update(import_format='.blend',source_sha256=sha256(path),blender=report,
+            fixture=imported.report['fixture'] or report.get('fixture') is True,
             warnings=imported.report.get('warnings',[])+['External Blender linked libraries must be made local and textures packed before portable import.'])
         return imported
 

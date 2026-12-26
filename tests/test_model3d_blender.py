@@ -200,12 +200,30 @@ class NamedBlenderPartTests(unittest.TestCase):
                                  **{**self.args, 'offset_m': [float(above), 0, 0]})
 
     def assert_fixture_exports(self, fixture):
+        for filename in ('source.blend', 'edited.blend'):
+            with self.subTest(filename=filename, fixture=fixture):
+                imported = load_character_model(self.dest / filename)
+                self.assertIs(imported.report['fixture'], fixture)
+                self.assertIs(imported.report['blender']['fixture'], fixture)
         for filename in ('source.glb', 'reopened-source.glb', 'edited.glb'):
             with self.subTest(filename=filename, fixture=fixture):
                 path = self.dest / filename
                 asset = read_gltf(path).json['asset']
                 self.assertIs(asset.get('extras', {}).get('hatchSource', {}).get('fixture'), fixture)
                 self.assertIs(load_character_model(path).report['fixture'], fixture)
+
+    def test_blend_import_preserves_asset_fixture_without_object_marker(self):
+        from rig_gltf import export_geometry
+
+        project = self.dest.with_suffix('.blend')
+        project.write_bytes(b'placeholder')
+
+        def fake_import(job, **kwargs):
+            export_geometry(self.geometry, Path(job['export']), provenance={'fixture': True})
+            return {'fixture': False}
+
+        with mock.patch('rig_blender._run', fake_import):
+            self.assertIs(load_character_model(project).report['fixture'], True)
 
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
     def test_native_shared_material_and_mesh_coordinates_survive_both_reopens(self):
@@ -255,6 +273,44 @@ class NamedBlenderPartTests(unittest.TestCase):
         with self.assertRaisesRegex(RigError, 'fixture provenance'):
             _verify(changed, self.geometry, 'fin', np.array(self.args['offset_m']),
                     self.args['base_color'], 'Clay', False)
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
+    def test_native_exports_reject_morph_targets_and_weights(self):
+        roundtrip_named_part(self.geometry, self.dest, **self.args)
+        changed = self.dest.parent / 'changed.glb'
+        for filename, edited_part in [('reopened-source.glb', None), ('edited.glb', 'fin')]:
+            for mutation in ('mesh', 'node', 'target-only', 'mesh-weights-only', 'node-weights-only'):
+                with self.subTest(export=filename, mutation=mutation):
+                    def add_morph(document, binary):
+                        node, = (n for n in document['nodes'] if n['name'] == 'body')
+                        mesh = document['meshes'][node['mesh']]
+                        primitive, = mesh['primitives']
+                        if mutation != 'target-only':
+                            owner = node if mutation.startswith('node') else mesh
+                            owner['weights'] = [1]
+                        if mutation.endswith('weights-only'):
+                            return
+                        count = document['accessors'][primitive['attributes']['POSITION']]['count']
+                        binary.extend(bytes(-len(binary) % 4))
+                        view = len(document['bufferViews'])
+                        document['bufferViews'].append(dict(buffer=0, byteOffset=len(binary),
+                                                            byteLength=count * 12, target=34962))
+                        binary.extend(struct.pack('<3f', 1, 0, 0) * count)
+                        primitive['targets'] = [{'POSITION': len(document['accessors'])}]
+                        document['accessors'].append(dict(bufferView=view, componentType=5126, count=count,
+                                                          type='VEC3', min=[1, 0, 0], max=[1, 0, 0]))
+
+                    mutate_glb(self.dest / filename, changed, add_morph)
+                    if mutation in ('mesh', 'node'):
+                        body = load_character_model(changed).geometry.by_id()['body']
+                        name, = body.morphs
+                        self.assertEqual(body.morph_defaults[name], 1)
+                        np.testing.assert_array_equal(body.morphs[name]['POSITION'],
+                                                      np.tile([1, 0, 0], (len(body.positions), 1)))
+                    with self.assertRaisesRegex(RigError, 'morph') as caught:
+                        _verify(changed, self.geometry, edited_part, np.array(self.args['offset_m']),
+                                self.args['base_color'], 'edited.fin', True)
+                    self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_VERIFY')
 
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
     def test_native_output_material_and_fixture_negative_controls(self):

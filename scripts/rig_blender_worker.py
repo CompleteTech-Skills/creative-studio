@@ -182,7 +182,9 @@ def main():
                     for track in owner.animation_data.nla_tracks:track.mute=False;track.is_solo=False
         export_glb(job['export'])
     report['ok']=report['armatures']>0 and report['armature_modifiers']>0 and report['vertex_groups']>0
-    if mode=='import':report['ok']=report['meshes']>0
+    if mode=='import':
+        report['ok']=report['meshes']>0
+        report['fixture']=any(obj.get('hatchFixture') is True for obj in bpy.data.objects)
     Path(job['report']).write_text(json.dumps(report,indent=2))
 
 
