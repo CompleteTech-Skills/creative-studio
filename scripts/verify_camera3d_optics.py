@@ -57,6 +57,9 @@ def check_limits(bpy, apply_camera, limits, scene, optics, render, world):
         for expected, actual in ((low, rna.hard_min), (high, rna.hard_max)):
             if expected is not None and abs(expected - actual) > abs(expected) * 1e-7:
                 raise AssertionError(f'{setting} limit {expected} is {actual} in this Blender')
+    ortho_min = probe.bl_rna.properties['ortho_scale'].hard_min
+    if ortho_min != 0.0:
+        raise AssertionError(f'ortho_scale RNA minimum is {ortho_min}, expected 0')
     bpy.data.cameras.remove(probe)
 
     def attempt(section, field, value):
@@ -90,24 +93,26 @@ def check_limits(bpy, apply_camera, limits, scene, optics, render, world):
                     raise
             else:
                 raise AssertionError(f'{field} {value} was applied')
-    minimum = 2.0 ** -126
     portrait = dict(render, width=4, height=16, overscan=2,
                     pixel_aspect=dict(numerator=1, denominator=1))
     orthographic = dict(optics, projection=dict(type='orthographic',
-                        orthographic_height_m=2 * minimum, shift_x=0, shift_y=0,
+                        orthographic_height_m=1, shift_x=0, shift_y=0,
                         near_clip_m=.1, far_clip_m=100))
-    camera = apply_camera(scene, orthographic, portrait, world_matrix=world)
-    if camera.data.ortho_scale != minimum:
-        raise AssertionError(f'orthographic scale {minimum} became {camera.data.ortho_scale}')
-    discard(camera)
-    orthographic['projection']['orthographic_height_m'] = math.nextafter(2 * minimum, 0)
+    smallest_normal = 2.0 ** -126
+    for scale in (smallest_normal, .75 * smallest_normal):
+        orthographic['projection']['orthographic_height_m'] = 2 * scale
+        camera = apply_camera(scene, orthographic, portrait, world_matrix=world)
+        if camera.data.ortho_scale != scale:
+            raise AssertionError(f'orthographic scale {scale} became {camera.data.ortho_scale}')
+        discard(camera)
+    orthographic['projection']['orthographic_height_m'] = 1e-300
     try:
         apply_camera(scene, orthographic, portrait, world_matrix=world)
     except ValueError as exc:
-        if str(exc) != f'camera3d Blender supports ortho_scale after overscan of at least {minimum}':
+        if str(exc) != 'camera3d Blender cannot represent ortho_scale after overscan in single precision':
             raise
     else:
-        raise AssertionError('An orthographic scale below the minimum was applied')
+        raise AssertionError('An orthographic scale that rounds to zero was applied')
     for angle in (0, 4.0, -4.0, math.pi, -math.pi, 2 * math.pi, 3 * math.pi, math.nextafter(math.pi, 4), 1e9, -1e9):
         camera = attempt(dof, 'aperture_rotation_rad', angle)
         observed = camera.data.dof.aperture_rotation

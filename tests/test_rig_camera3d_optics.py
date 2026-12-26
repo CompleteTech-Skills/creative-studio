@@ -91,25 +91,32 @@ class CameraOptics(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'orthographic'):
             optical_plan(self.optics, self.render)
 
-    def test_blender_orthographic_scale_minimum_applies_after_aspect_and_overscan(self):
-        minimum = 2.0 ** -126
-        self.optics['projection'] = dict(type='orthographic', orthographic_height_m=minimum,
+    def test_orthographic_scale_must_survive_blender_storage_after_overscan(self):
+        smallest_normal = 2.0 ** -126
+        self.optics['projection'] = dict(type='orthographic', orthographic_height_m=smallest_normal,
                                         shift_x=0, shift_y=0, near_clip_m=.1, far_clip_m=100)
         self.render.update(width=4, height=16, overscan=4,
                            pixel_aspect=dict(numerator=1, denominator=1))
-        for scale in (minimum, math.nextafter(minimum, math.inf)):
+        for scale in (smallest_normal, .75 * smallest_normal):
             with self.subTest(accepted=scale):
                 self.optics['projection']['orthographic_height_m'] = scale
                 self.assertEqual(optical_plan(self.optics, self.render)['ortho_scale'], scale)
-        for overscan, height in ((1, 5e-324), (1, 1e-300), (1, minimum),
-                                 (4, math.nextafter(minimum, 0))):
+        # Multiplying this height by the 1:4 aspect and then by 4x overscan
+        # yields an exactly representable subnormal. At 1x it rounds to zero.
+        smallest_subnormal = 2.0 ** -149
+        self.optics['projection']['orthographic_height_m'] = smallest_subnormal
+        self.assertEqual(optical_plan(self.optics, self.render)['ortho_scale'], smallest_subnormal)
+        for overscan, height in ((1, 1e-300), (1, smallest_subnormal),
+                                 (4, 1.5 * smallest_subnormal)):
             with self.subTest(refused_height=height, overscan=overscan):
                 self.render['overscan'] = overscan
                 self.optics['projection']['orthographic_height_m'] = height
-                with self.assertRaises(ValueError) as caught:
+                with self.assertRaisesRegex(ValueError, 'cannot represent ortho_scale after overscan in single precision$'):
                     optical_plan(self.optics, self.render)
-                self.assertEqual(str(caught.exception),
-                                 f'camera3d Blender supports ortho_scale after overscan of at least {minimum}')
+        self.render['overscan'] = 1
+        self.optics['projection']['orthographic_height_m'] = 5e-324
+        with self.assertRaisesRegex(ValueError, 'orthographic gate width must be positive$'):
+            optical_plan(self.optics, self.render)
 
     def test_native_scene_camera_keeps_vertical_projection(self):
         source = dict(projection='perspective', near=.1, far=100,

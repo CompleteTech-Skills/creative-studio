@@ -7,16 +7,16 @@ module never imports bpy; apply_camera requires actual Blender execution.
 from __future__ import annotations
 
 import math
+import struct
 
 from camera3d_contracts import validate
 from camera3d_math import optical_gate, world_transform, blender_camera_transform, _matrix
 
 # Blender 4.5.3 RNA hard limits that an admitted Camera3D document can exceed:
-# plan key -> (setting, lowest, highest). Blender would silently clamp.
+# plan key -> (authored setting, lowest, highest). Blender would silently clamp.
 BLENDER_LIMITS = {
-    'lens': ('focal_length_mm', 1, None),
-    'sensor_width': ('sensor_width_mm after fit and overscan', 1, None),
-    'ortho_scale': ('ortho_scale after overscan', 2.0 ** -126, None),  # FLT_MIN
+    'lens': ('focal_length_mm', 1.0, None),
+    'sensor_width': ('sensor_width_mm after fit and overscan', 1.0, None),
     'clip_start': ('near_clip_m', 1e-6, None),
     'aperture_blades': ('aperture_blades', None, 16),
     'aperture_ratio': ('anamorphic_ratio', 0.01, None),
@@ -59,6 +59,11 @@ def _wrap_rotation(radians):
     return math.atan2(math.sin(radians), math.cos(radians))
 
 
+def _matches_blender_number(observed, value):
+    return math.isclose(float(observed), float(value), rel_tol=2e-6,
+                        abs_tol=min(1e-7, abs(float(value)) * 2e-6))
+
+
 def optical_plan(optics, render, *, exposure=0.0, motion_blur=False, shutter_frames=0.5):
     """Validate and derive Blender's optical controls without importing bpy."""
     width, _ = optical_gate(optics, render)
@@ -70,6 +75,8 @@ def optical_plan(optics, render, *, exposure=0.0, motion_blur=False, shutter_fra
         raise ValueError('camera3d motion_blur must be boolean')
     p, dof = optics['projection'], optics['depth_of_field']
     perspective = p['type'] == 'perspective'
+    if not perspective and width <= 0:
+        raise ValueError('camera3d orthographic gate width must be positive')
     if not perspective and dof['enabled']:
         raise ValueError('camera3d Blender orthographic physical DOF is unsupported')
     if dof['aperture_blades'] in (1, 2):
@@ -78,12 +85,18 @@ def optical_plan(optics, render, *, exposure=0.0, motion_blur=False, shutter_fra
     pixel = render['pixel_aspect']
     aspect = render['width'] * pixel['numerator'] / (render['height'] * pixel['denominator'])
     scaled_width = width * render['overscan']
+    if not perspective:
+        # RNA allows zero and subnormals, but a small enough positive scale
+        # rounds to zero or loses more precision than the adapter allows.
+        stored_scale, = struct.unpack('<f', struct.pack('<f', scaled_width))
+        if not _matches_blender_number(stored_scale, scaled_width):
+            raise ValueError('camera3d Blender cannot represent ortho_scale after overscan in single precision')
     plan = dict(type='PERSP' if perspective else 'ORTHO',
                 lens=p.get('focal_length_mm'),
                 # Blender's sensor width is always millimeters, even when its
                 # orthographic scale expresses world-space meter coverage.
                 sensor_width=scaled_width if perspective else 36.0,
-                ortho_scale=None if perspective else scaled_width,
+                ortho_scale=scaled_width,
                 shift_x=-p['shift_x'] / render['overscan'],
                 shift_y=-p['shift_y'] / (render['overscan'] * aspect),
                 clip_start=p['near_clip_m'], clip_end=p['far_clip_m'],
@@ -93,10 +106,10 @@ def optical_plan(optics, render, *, exposure=0.0, motion_blur=False, shutter_fra
                 exposure=float(exposure), motion_blur=motion_blur, shutter_frames=float(shutter_frames))
     for key, (setting, low, high) in BLENDER_LIMITS.items():
         value = plan[key]
-        if value is None:  # Lens and orthographic scale apply to different projections.
+        if value is None:  # An orthographic camera has no lens.
             continue
         if low is not None and value < low:
-            raise ValueError(f'camera3d Blender supports {setting} of at least {low}')
+            raise ValueError(f'camera3d Blender supports {setting} of at least {low:g}')
         if high is not None and value > high:
             raise ValueError(f'camera3d Blender supports {setting} of at most {high:g}')
     return plan
@@ -107,8 +120,7 @@ def _set_exact(owner, attribute, value):
     setattr(owner, attribute, value)
     observed = getattr(owner, attribute)
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if not math.isclose(float(observed), float(value), rel_tol=2e-6,
-                            abs_tol=min(1e-7, abs(float(value)) * 2e-6)):
+        if not _matches_blender_number(observed, value):
             raise ValueError(f'camera3d Blender cannot represent {attribute}={value}')
     elif observed != value:
         raise ValueError(f'camera3d Blender cannot represent {attribute}={value}')

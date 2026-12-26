@@ -111,15 +111,15 @@ of full image width/height (+X right,+Y up); an eventual Blender optical adapter
 must explicitly convert that sign/scale rather than blindly copying shift fields.
 DOF is stored as intent, not simulated by pinhole math.
 
-Some admitted values lie outside what Blender stores. The Blender adapter refuses
-these with a `camera3d Blender supports ...` error instead of clamping them. The
-limits are the hard limits reported by Blender 4.5.3:
+Some admitted values fall outside Blender's RNA ranges. The Blender adapter
+refuses out-of-range values with a `camera3d Blender supports ...` error. These
+are the hard limits reported by Blender 4.5.3.
 
 | Setting | Blender supports |
 | --- | --- |
 | `focal_length_mm` | 1 mm or more |
 | `sensor_width_mm`, after sensor fit and overscan | 1 mm or more |
-| `ortho_scale`, the horizontal orthographic gate width after raster aspect and overscan | 2⁻¹²⁶ m (about 1.17549435e-38 m) or more |
+| `ortho_scale`, the horizontal orthographic gate width after raster aspect and overscan | 0 m or more in RNA |
 | `near_clip_m` | 0.000001 m or more |
 | `anamorphic_ratio` | 0.01 or more |
 | `aperture_blades` | 16 or fewer, and not 1 or 2 |
@@ -128,6 +128,9 @@ limits are the hard limits reported by Blender 4.5.3:
 
 Focal length and sensor width do not apply to orthographic cameras. Blender's
 other upper limits are above what a Camera3D document can hold.
+The adapter requires a positive `ortho_scale`. Planning checks that the derived
+scale survives Blender's single-precision conversion within the same numeric
+tolerance used when applying the camera.
 
 `aperture_rotation_rad` has no such limit, because a full turn changes nothing. The
 adapter wraps it into Blender's -π to +π and leaves the document unchanged. Apply the
