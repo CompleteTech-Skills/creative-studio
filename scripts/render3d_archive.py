@@ -4,6 +4,7 @@ Restoration rechecks source closure and decodes images against the recorded
 backend identity. This is integrity/provenance verification, not a new render.
 """
 from pathlib import Path
+import errno
 import hashlib
 import json
 import struct
@@ -29,11 +30,43 @@ UTF8_FLAG = 1 << 11
 LOCAL_HEADER = struct.Struct('<4s5H3I2H')
 
 
+class RenderPublicationCleanupError(OSError):
+    """Publication succeeded. The receipt holds the operation's normal return value."""
+    committed = True
+
+    def __init__(self, receipt):
+        super().__init__(errno.EIO, 'Render publication committed but cleanup failed.')
+        self.receipt = receipt
+
+
+@contextmanager
+def _publication():
+    committed = None
+
+    def commit(receipt, rename, windows_payload=None):
+        nonlocal committed
+        try:
+            rename()
+        except BaseException:
+            # Windows may fail while releasing its inner parent pin after rename.
+            if windows_payload is not None and windows_payload.published:
+                committed = receipt
+            raise
+        committed = receipt
+
+    try:
+        yield commit
+    except BaseException as exc:
+        if committed is not None:
+            raise RenderPublicationCleanupError(committed) from exc
+        raise
+
+
 def _translate(function):
     @wraps(function)
     def call(*args,**kwargs):
         try:return function(*args,**kwargs)
-        except Render3DError:raise
+        except (Render3DError, RenderPublicationCleanupError):raise
         except (OSError,ValueError,RigError,zipfile.BadZipFile,NotImplementedError,struct.error) as exc:
             raise Render3DError('invalid-input',str(exc)) from exc
     return call
@@ -211,15 +244,31 @@ def _recorded_backend(root, request, result):
     return evidence['backend']
 
 
-def verify_delivery(root):
+def verify_delivery(root, inventory):
     from render3d_verify import RenderArtifactVerifier
     root=Path(root)
     require(not root.is_symlink() and root.is_dir(),'invalid-input','Delivery root must be a regular directory.')
-    request=load(safe_path(root,'request.json',exists=True),'RenderRequest')
-    result=load(safe_path(root,'result.json',exists=True),'RenderResult')
+    names = {item['path'] for item in inventory}
+
+    def check_name(name):
+        require(name in names, 'invalid-input', 'Delivery path lacks an exact inventory match.', path=name)
+
+    for name in ('request.json', 'result.json', 'snapshot/snapshot.json'):
+        check_name(name)
+    request = load(safe_path(root, 'request.json', exists=True), 'RenderRequest')
+    result = load(safe_path(root, 'result.json', exists=True), 'RenderResult')
     require(result['status']=='complete','incomplete-output','Only completed deliveries can be archived.')
+    require(request['snapshot']['path'] in ('snapshot.json', 'snapshot/snapshot.json'),
+            'invalid-input', 'Request must reference the archived snapshot.json.')
+    snapshot = load(safe_path(root, 'snapshot/snapshot.json', exists=True), 'RenderSnapshot')
+    for item in snapshot['files']:
+        check_name('snapshot/' + item['path'])
+    for image in result['images']:
+        check_name(image['file']['path'])
+    check_name(result['verification']['evidence']['path'])
     for reference in [*result['logs'], result['manifest']]:
         require(reference is not None,'incomplete-output','Completed delivery lacks provenance.')
+        check_name(reference['path'])
         path=safe_path(root,reference['path'],exists=True)
         require(path.stat().st_size==reference['bytes'] and _hash(path)==reference['sha256'],
                 'corrupt-output','Delivery provenance bytes differ from the result.')
@@ -266,14 +315,14 @@ def _archive_output(parent, name):
     if os.name == 'nt':
         from atomic_windows import private_file
         with private_file(parent.path) as payload, os.fdopen(payload.fd, 'w+b', closefd=False) as stream:
-            yield stream, partial(payload.publish_to, parent.path / name)
+            yield stream, partial(payload.publish_to, parent.path / name), payload
     else:
         with private_stage_fd(parent, prefix='.render-archive-') as stage:
             descriptor = os.open('archive.zip', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                  0o600, dir_fd=stage)
             with os.fdopen(descriptor, 'w+b') as stream:
                 yield stream, partial(_rename_no_replace, 'archive.zip', name,
-                                      source_dir_fd=stage, destination_dir_fd=parent)
+                                      source_dir_fd=stage, destination_dir_fd=parent), None
 
 
 @_translate
@@ -293,7 +342,7 @@ def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
             and (snapshot is None or not publication.is_relative_to(snapshot.resolve())),
             'ownership', 'Archive cannot be inside either source tree.')
     parent.mkdir(parents=True, exist_ok=True)
-    with _pin_parent(parent) as held_parent, _archive_workspace(held_parent) as payload:
+    with _publication() as commit, _pin_parent(parent) as held_parent, _archive_workspace(held_parent) as payload:
         _stage_payload(source, payload, reserve_snapshot=snapshot is not None)
         if request is not None:
             validate(request, 'RenderRequest')
@@ -307,10 +356,10 @@ def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
             _stage_payload(snapshot, payload/'snapshot')
         payload_identity = _identity(payload.stat())
         inventory = _inventory(payload, payload_identity)
-        verify_delivery(payload)
+        verify_delivery(payload, inventory)
         index=json.dumps(dict(schema_version=1,kind='render3d-archive',files=inventory),sort_keys=True,separators=(',',':')).encode()
         require(len(index)<=MAX_INDEX,'storage-exhaustion','Archive inventory too large.')
-        with _archive_output(held_parent, destination.name) as (stream, publish):
+        with _archive_output(held_parent, destination.name) as (stream, publish, windows_payload):
             with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
                 archive.writestr('inventory.json', index)
                 for item in inventory:
@@ -323,8 +372,9 @@ def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
             require(size <= _archive_limit(), 'storage-exhaustion', 'Archive exceeds byte budget.')
             _preflight_archive(stream)
             digest = _stream_payload(stream, size)
-            publish()
-    return dict(path=str(destination), sha256=digest, bytes=size, files=len(inventory))
+            receipt = dict(path=str(destination), sha256=digest, bytes=size, files=len(inventory))
+            commit(receipt, publish, windows_payload)
+    return receipt
 
 
 def _hash(path):
@@ -536,7 +586,7 @@ def _restore_output(root, name):
             os.close(directory)
 
 
-def _publish_restored(payload, identity, records, parent, name):
+def _publish_restored(payload, identity, records, parent, name, commit, report):
     with private_stage_fd(parent, prefix='.render-restore-') as stage:
         os.mkdir('payload', 0o700, dir_fd=stage)
         root = os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
@@ -544,7 +594,7 @@ def _publish_restored(payload, identity, records, parent, name):
             for item in records:
                 with _restore_output(root, item['path']) as output:
                     _copy_payload(payload, output, item, identity)
-            _rename_no_replace('payload', name, source_dir_fd=stage, destination_dir_fd=parent)
+            commit(report, partial(_rename_no_replace, 'payload', name, source_dir_fd=stage, destination_dir_fd=parent))
         finally:
             os.close(root)
 
@@ -552,7 +602,7 @@ def _publish_restored(payload, identity, records, parent, name):
 def _verified_restore(archive_path, payload):
     with _capture_archive(archive_path) as stream:
         records = _extract_archive(stream, payload)
-    return verify_delivery(payload), records
+    return verify_delivery(payload, records), records
 
 
 @_translate
@@ -566,15 +616,15 @@ def restore_render(archive_path, destination):
     require(not destination.exists() and not destination.is_symlink(), 'ownership', 'Restore destination exists.')
     parent = destination.parent.resolve()
     parent.mkdir(parents=True, exist_ok=True)
-    with _pin_parent(parent) as held_parent:
+    with _publication() as commit, _pin_parent(parent) as held_parent:
         if os.name == 'nt':
             with windows_private_stage(held_parent.path, prefix='.render-restore-', cleanup_max_entries=MAX_FILES,
                                        cleanup_max_depth=MAX_PATH_BYTES // 2) as stage:
                 report, _ = _verified_restore(archive_path, stage.path)
-                stage.publish_to(held_parent.path / destination.name)
+                commit(report, partial(stage.publish_to, held_parent.path / destination.name), stage)
         else:
             with _verification_workspace() as payload:
                 identity = _identity(payload.stat())
                 report, records = _verified_restore(archive_path, payload)
-                _publish_restored(payload, identity, records, held_parent, destination.name)
+                _publish_restored(payload, identity, records, held_parent, destination.name, commit, report)
     return report

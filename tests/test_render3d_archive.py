@@ -50,6 +50,106 @@ class ArchiveProvenance(DeliveryFixture):
     def archive_delivery(self):
         archive_render(self.delivery_root, self.archive, request=self.request, snapshot_root=self.snapshot)
 
+    def test_single_misspelling_cannot_use_case_insensitive_lookup(self):
+        # Keep canonical files readable on every host, as on a case-insensitive
+        # volume, but return only the alternate spelling in each inventory.
+        self.result['logs'] = [dict(self.result['manifest'], path='run.log')]
+        (self.delivery_root/'run.log').write_bytes((self.delivery_root/'manifest.json').read_bytes())
+        atomic_json(self.result_path, self.result)
+        self.archive_delivery()
+        snapshot = json.loads((self.snapshot/'snapshot.json').read_bytes())
+        paths = ['request.json', 'result.json', 'manifest.json', 'run.log',
+                 'verification.json', self.result['images'][0]['file']['path'],
+                 'snapshot/snapshot.json', 'snapshot/' + snapshot['entrypoint']]
+        inventory, extract = module._inventory, module._extract_archive
+
+        def misspell(records):
+            return [dict(item, path=name.upper()) if item['path'] == name else item
+                    for item in records]
+
+        def scan(root, *args, **kwargs):
+            records = inventory(root, *args, **kwargs)
+            return records if root in (self.delivery_root, self.snapshot) else misspell(records)
+
+        for name in paths:
+            with self.subTest(path=name, operation='create'), patch.object(module, '_inventory', scan):
+                target = self.root/'bad.zip'
+                with self.assertRaisesRegex(Render3DError, 'exact inventory'):
+                    archive_render(self.delivery_root, target, request=self.request, snapshot_root=self.snapshot)
+                self.assertFalse(target.exists())
+            with self.subTest(path=name, operation='restore'), patch.object(
+                    module, '_extract_archive', lambda *args: misspell(extract(*args))):
+                target = self.root/'bad'
+                with self.assertRaisesRegex(Render3DError, 'exact inventory'):
+                    restore_render(self.archive, target)
+                self.assertFalse(target.exists())
+
+    def test_request_snapshot_reference_requires_exact_spelling(self):
+        self.request['snapshot']['path'] = 'Snapshot.json'
+        report = json.loads(self.evidence.read_bytes())
+        report['request_sha256'] = self.result['request_sha256'] = object_hash(self.request)
+        self.replace_evidence(report)
+        with self.assertRaisesRegex(Render3DError, 'archived snapshot'):
+            self.archive_delivery()
+        self.assertFalse(self.archive.exists())
+        with patch.object(module, 'verify_delivery'):
+            self.archive_delivery()
+        with self.assertRaisesRegex(Render3DError, 'archived snapshot'):
+            restore_render(self.archive, self.root/'restored')
+        self.assertFalse((self.root/'restored').exists())
+
+    def test_windows_parent_release_failure_uses_handle_publication_state(self):
+        payload = SimpleNamespace(published=False)
+        receipt = {'decoded_frames': 2}
+
+        def fail_release():
+            payload.published = True
+            raise OSError('parent release failed')
+
+        with self.assertRaises(module.RenderPublicationCleanupError) as caught:
+            with module._publication() as commit:
+                commit(receipt, fail_release, payload)
+        self.assertIs(caught.exception.receipt, receipt)
+        self.assertEqual(str(caught.exception.__cause__), 'parent release failed')
+
+    def test_archive_cleanup_failure_preserves_published_receipt(self):
+        workspace = module._archive_workspace
+
+        @contextmanager
+        def fail_cleanup(parent):
+            with workspace(parent) as path:
+                yield path
+            raise OSError('workspace cleanup failed')
+
+        with patch.object(module, '_archive_workspace', fail_cleanup):
+            with self.assertRaises(module.RenderPublicationCleanupError) as caught:
+                self.archive_delivery()
+        self.assertTrue(caught.exception.committed)
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+        with zipfile.ZipFile(self.archive) as archive:
+            self.assertEqual(caught.exception.receipt, dict(path=str(self.archive), sha256=sha256(self.archive),
+                             bytes=self.archive.stat().st_size, files=len(archive.namelist()) - 1))
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX directory descriptor publication')
+    def test_restore_close_failure_preserves_published_report(self):
+        self.archive_delivery()
+        destination = self.root/'restored'
+        close = os.close
+
+        def fail_close(fd):
+            published = destination.exists() and os.path.samestat(os.fstat(fd), destination.stat())
+            close(fd)
+            if published:
+                raise OSError('payload close failed')
+
+        with patch.object(os, 'close', fail_close):
+            with self.assertRaises(module.RenderPublicationCleanupError) as caught:
+                restore_render(self.archive, destination)
+        self.assertTrue(caught.exception.committed)
+        self.assertEqual(str(caught.exception.__cause__), 'payload close failed')
+        self.assertEqual(caught.exception.receipt['decoded_frames'], 2)
+        self.assertEqual((destination/'result.json').read_bytes(), self.result_path.read_bytes())
+
     def test_changed_result_backend_fails_creation_and_restore(self):
         self.result['backend']['device'] = 'different-device'
         atomic_json(self.result_path, self.result)
@@ -627,8 +727,8 @@ class Archives(DeliveryFixture):
             destination = root / 'race'
             verify = module.verify_delivery
 
-            def race(stage):
-                report = verify(stage)
+            def race(stage, inventory):
+                report = verify(stage, inventory)
                 destination.mkdir()
                 (destination/'user').write_text('retain')
                 return report

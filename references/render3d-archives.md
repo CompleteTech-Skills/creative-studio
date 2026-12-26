@@ -11,6 +11,12 @@ Payloads preserve the exact bytes of the request, result, source closure, images
 materialized logs, manifest and historical verification evidence. Creation
 returns the size and SHA-256 of the ZIP it published.
 
+Both operations require exact inventory spelling for the request, result,
+logs, manifest, verification evidence, images and all snapshot files, even
+when the filesystem ignores case. The request may name the snapshot metadata
+as `snapshot.json` relative to the snapshot root or `snapshot/snapshot.json`
+relative to the delivery.
+
 `restore_render(archive_path, new_destination)` captures the ZIP into bounded
 temporary storage before checking its directory and reading its entries. It
 checks the archive's own inventory and hashes, rejects unlisted or missing
@@ -33,6 +39,12 @@ of the destination parent during publication can move the published payload with
 that parent. On Windows local drives, native handles hold the directory names
 in place through publication. Empty private wrappers can remain in destination
 parents.
+
+If cleanup fails after publication, both operations raise
+`RenderPublicationCleanupError` with `committed=True`. Its `receipt` holds
+the normal return value, either the ZIP receipt or the fresh restore report.
+The original cleanup exception is available as `__cause__`. The destination
+has already been published, so avoid retrying at the same path.
 
 Creation and restoration use the #534 verifier. They check that the original
 passing report matches the recorded backend, verifier, request, snapshot and
