@@ -438,6 +438,12 @@ class InputTests(unittest.TestCase):
             with contextlib.suppress(ValueError):
                 self.assertGreater(squash(speck, factor, padding=40)[1]['area_px'][1], 0)
 
+    def test_identity_at_the_pixel_limit(self):
+        image = Image.new('RGBA', (1000, 2000), (*RED, 255))
+        result, summary = squash(image, 1)
+        self.assertEqual(result.tobytes(), image.tobytes())
+        self.assertEqual(summary['warnings'], [])
+
     def test_rejects_oversized_work_before_doing_it(self):
         image = drawing('rectangle', (10, 10, 1100, 20), size=(1200, 40), scale=1)
         with mock.patch.object(vfx2d_squash, '_draw', side_effect=AssertionError('drawn')):
@@ -585,6 +591,7 @@ class CommandTests(unittest.TestCase):
         cases = (b'', b'\xff\xfe', b'[' * 60_000, b'9' * 60_000, b'[]', b'{}', json.dumps({'schema_version': 1}).encode(),
                  *(json.dumps({'schema_version': version, 'offsets': still}).encode() for version in (0, 2, True, 1., '1', None)),
                  json.dumps({'schema_version': 1, 'offsets': still, 'other': 1}).encode(),
+                 b'{"schema_version": 1, "offsets": null}',
                  b'{"schema_version": 1, "offsets": [[[NaN, 0], [0, 0]], [[0, 0], [0, 0]]]}',
                  b'{"schema_version": 1, "offsets": [[[1e999, 0], [0, 0]], [[0, 0], [0, 0]]]}', b' ' * 65_537)
         for data in cases:

@@ -294,10 +294,16 @@ def squash(image, squash_factor=1., *, shear_x=0., pivot_xy=None, lattice=None, 
 
     corners = [grid[row + down][column + right] for row, column in inked for down in (0, 1) for right in (0, 1)]
     extent = [pick(corner[i] for corner in corners) for pick in (min, max) for i in (0, 1)]
-    extent = [math.floor(side) - 1 for side in extent[:2]] + [math.ceil(side) + 1 for side in extent[2:]]
-    pixels = (extent[2] - extent[0]) * (extent[3] - extent[1])
-    if pixels > MAX_SOURCE_PIXELS:
+    left, top = map(math.floor, extent[:2])
+    right, bottom = map(math.ceil, extent[2:])
+    width, height = right - left, bottom - top
+    if width * height > MAX_SOURCE_PIXELS:
         raise ValueError(f'the result would cover more than {MAX_SOURCE_PIXELS} pixels')
+    # Keep the rounding margin only when it fits the render budget. The rounded
+    # bounds already contain every triangle, even on a one-pixel-wide canvas.
+    margin = 1 if (width + 2) * (height + 2) <= MAX_SOURCE_PIXELS else 0
+    extent = (left - margin, top - margin, right + margin, bottom + margin)
+    pixels = (width + 2 * margin) * (height + 2 * margin)
     hard = not any(alpha.histogram()[1:255])
     drawn = _draw(image.crop(box).convert('RGBa'), box, xs, ys, grid, inked, extent,
                   1 if hard else 8 if pixels <= MAX_SOURCE_PIXELS // 4 else 4, bent=offsets is not None)
@@ -369,6 +375,8 @@ def load_lattice(path):
         raise ValueError(f'{name}: a lattice file holds schema_version and offsets, nothing else')
     if type(value['schema_version']) is not int or value['schema_version'] != 1:
         raise ValueError(f'{name}: schema_version must be 1')
+    if not isinstance(value['offsets'], list):
+        raise ValueError(f'{name}: offsets must be an array of lattice rows')
     return value['offsets']
 
 
