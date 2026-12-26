@@ -10,9 +10,11 @@ import tempfile
 
 
 def capabilities():
+    from asset_library_operations import capabilities as asset_library_capabilities
     from rig_doctor import rig_capability_description
     return {'interface_version': 1,
         'rig_3d': rig_capability_description(),
+        'asset_library': asset_library_capabilities(),
         'model3d_contracts': {'schema_version': 1, 'command': 'python scripts/model3d.py',
             'operations': ['capabilities', 'validate'],
             'payload_validation': 'Hash-verified snapshot and existing GLB/glTF/OBJ inspection.',
