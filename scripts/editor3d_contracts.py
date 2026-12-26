@@ -571,9 +571,14 @@ def load_document(path):
         reason = 'Invalid file path'
     else:
         return decode_json(payload)
-    # Backslashes identify Windows-style paths even on a POSIX host. Otherwise
-    # use native rules, which preserve POSIX paths starting with two slashes.
-    name = PureWindowsPath(path).name if '\\' in os.fspath(path) else Path(path).name
+    raw_path = os.fspath(path)
+    windows_path = PureWindowsPath(path)
+    # A POSIX path with forward slashes can contain backslashes in its name.
+    # Drive and backslash-rooted paths remain recognizable as Windows paths.
+    foreign_windows = (os.name != 'nt' and not raw_path.startswith('/') and
+                       (bool(windows_path.drive) or raw_path.startswith('\\') or
+                        ('\\' in raw_path and '/' not in raw_path)))
+    name = windows_path.name if foreign_windows else Path(path).name
     _error('FILE', 'Cannot open editor document: ' + reason, name)
 
 

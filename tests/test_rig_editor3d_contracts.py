@@ -773,6 +773,15 @@ class ReviewAdmissionRegressions(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assert_document_failure(path, 'doc.json', reason=os.strerror(errno.ENOENT))
 
+    @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
+    def test_posix_document_keeps_backslash_in_basename(self):
+        with patch('editor3d_contracts.os.open', side_effect=OSError(errno.ENOENT, 'missing')):
+            for raw in ('/private-folder/report\\2026.json', '//private-folder/report\\2026.json',
+                        'private-folder/report\\2026.json'):
+                for path in (raw, Path(raw)):
+                    with self.subTest(path=path):
+                        self.assert_document_failure(path, 'report\\2026.json', reason=os.strerror(errno.ENOENT))
+
     def test_document_admission_errors_keep_their_own_diagnosis(self):
         # RigError also derives from ValueError and must retain its diagnosis.
         with tempfile.TemporaryDirectory() as directory:
