@@ -52,7 +52,8 @@ OWN = {'opacity': '1', 'display': 'inline', 'clip-path': 'none', 'mask': 'none',
        'mix-blend-mode': 'normal', 'vector-effect': 'none', 'transform-origin': '0 0', 'transform-box': 'view-box'}
 # Resolve aliases into the same cascade as their unprefixed properties.
 ALIASES = {'mask-image': 'mask', '-webkit-mask': 'mask', '-webkit-mask-image': 'mask',
-           '-webkit-clip-path': 'clip-path', '-webkit-filter': 'filter'}
+           '-webkit-clip-path': 'clip-path', '-webkit-filter': 'filter',
+           '-webkit-transform': 'transform', '-webkit-transform-origin': 'transform-origin'}
 ROOT_SIZE = {'width': 'auto', 'height': 'auto'}
 # Geometry is read from SVG attributes, with inline width and height also allowed on the root.
 CSS_GEOMETRY = frozenset(('transform', 'translate', 'rotate', 'scale', 'zoom', 'd', 'x', 'y', 'cx', 'cy', 'r', 'rx',
@@ -176,7 +177,9 @@ def _external(line):
 def _check_css(text, line):
     if '\\' in text:
         _fail('SVG_STYLE', 'CSS escapes are not supported.', line)
-    if '@import' in text.lower():
+    # Both image-set() spellings allow string sources without url().
+    lower = text.lower()
+    if '@import' in lower or 'image-set(' in lower:
         _external(line)
     for match in _url.finditer(text):
         if not match[1].lstrip(_ASCII_SPACE).startswith('#'):
@@ -481,6 +484,9 @@ def _declarations(text, line, root=False):
             _fail('SVG_STYLE', 'A CSS declaration has no value.', line)
         if not value:
             continue
+        name = ALIASES.get(name, name)
+        if name == 'all':
+            _fail('SVG_STYLE', 'The CSS all shorthand is not supported.', line)
         if name in CSS_GEOMETRY and not (root and name in ROOT_SIZE):
             _fail('SVG_STYLE', 'CSS may not move or resize artwork here.', line,
                   'Write the geometry and transform as SVG attributes.')
@@ -622,7 +628,7 @@ def _arc(center, radii, rotation, start, sweep, end):
     return segments
 
 
-def _endpoint_arc(start, end, rx, ry, rotation, large, sweep):
+def _endpoint_arc(start, end, rx, ry, rotation, large, sweep, line):
     """SVG's endpoint form of an arc, from the implementation notes of the specification."""
     if start == end:
         return []
@@ -632,21 +638,33 @@ def _endpoint_arc(start, end, rx, ry, rotation, large, sweep):
     cosine, sine = _turn(rotation)
     dx, dy = (start[0] - end[0]) / 2, (start[1] - end[1]) / 2
     x, y = (cosine * dx + sine * dy) / rx, (cosine * dy - sine * dx) / ry
-    size = x * x + y * y
-    if not 0 < size < math.inf:
-        return [(end,)]
-    if size > 1:
-        grow = math.sqrt(size)
-        rx, ry, x, y, size = rx * grow, ry * grow, x / grow, y / grow, 1.0
-    root = math.sqrt(max(0.0, 1 / size - 1)) * (1 if large != sweep else -1)
-    cx, cy = root * y, -root * x
-    first = math.atan2(y - cy, x - cx)
-    turn = (math.atan2(-y - cy, -x - cx) - first) % (2 * math.pi)
+    # In unit-circle space the half-chord and center offset are perpendicular.
+    # Normalize before scaling the offset, even for nearly coincident endpoints.
+    half = math.hypot(x, y)
+    if not 0 < half < math.inf:
+        _fail('SVG_NUMBER', 'The arc chord is outside the supported range.', line)
+    ux, uy = x / half, y / half
+    if half > 1:
+        rx, ry, half = rx * half, ry * half, 1.0
+    offset = math.sqrt((1 - half) * (1 + half))
+    if large == sweep:
+        offset = -offset
+    cx, cy = offset * uy, -offset * ux
+    first = math.atan2(half * uy - cy, half * ux - cx)
+    turn = 2 * math.asin(half)
+    if large:
+        turn = math.tau - turn
     if not sweep:
-        turn -= 2 * math.pi
+        turn = -turn
     center = (cosine * cx * rx - sine * cy * ry + (start[0] + end[0]) / 2,
               sine * cx * rx + cosine * cy * ry + (start[1] + end[1]) / 2)
-    return _arc(center, (rx, ry), rotation, first, turn, end)
+    segments = _arc(center, (rx, ry), rotation, first, turn, end)
+    # Radius correction can magnify one axis enormously. Leave room for
+    # differences and products of control points when stroking the curve.
+    limit = math.sqrt(sys.float_info.max) / 4
+    if not all(abs(v) <= limit for segment in segments for point in segment for v in point):
+        _fail('SVG_NUMBER', 'The arc geometry is outside the supported range.', line)
+    return segments
 
 
 def _check_segments(count, remaining, line):
@@ -740,7 +758,7 @@ def _path(text, line, remaining):
             rx, ry, rotation = number(), number(), number()
             large, sweep = flag(), flag()
             last = point()
-            added = _endpoint_arc(current, last, rx, ry, rotation, large, sweep)
+            added = _endpoint_arc(current, last, rx, ry, rotation, large, sweep, line)
         control = family
         if added:
             _check_segments(len(segments) + len(added) + 1, remaining, line)

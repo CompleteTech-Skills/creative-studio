@@ -74,6 +74,27 @@ class VectorSvgTests(unittest.TestCase):
         for value in ("'a;display:none", "'a&#10;b'", 'f(a;display:none', 'a);display:none'):
             self.refuses('SVG_STYLE', parse_svg, svg(f'<rect style="--note:{value}"/>'))
 
+    def test_image_sets_are_checked_before_property_filtering(self):
+        for body in ('<rect style="background-image:image-set(&quot;other.png&quot; 1x)"/>',
+                     "<style>.a{mask-image:-WEBKIT-image-set('other.png' 2x)}</style><rect class='a'/>",
+                     "<rect mask-image=\"image-set('other.png' 1x)\"/>",
+                     "<style media='print'>rect{background:image-set('other.png')}</style>"):
+            with self.subTest(body=body):
+                self.refuses('SVG_EXTERNAL_REFERENCE', parse_svg, svg(body))
+
+    def test_css_resets_and_prefixed_transforms_are_refused(self):
+        for rule in ('display:none;all:initial', 'fill:red;ALL:unset', '-webkit-transform:translateX(10px)'):
+            for body in (f'<rect style="{rule}"/>', f'<style>.a{{{rule}}}</style><rect class="a"/>'):
+                with self.subTest(body=body):
+                    self.refuses('SVG_STYLE', parse_svg, svg(body))
+
+    def test_prefixed_transform_origin_uses_the_same_cascade(self):
+        rect = '<rect class="a" width="4" height="2" transform="rotate(180)"'
+        rule = 'transform-origin:0 0;-webkit-transform-origin:center'
+        for body in (f'{rect} style="{rule}"/>', f'<style>.a{{{rule}}}</style>{rect}/>'):
+            with self.subTest(body=body):
+                self.assertEqual(draw(body).getbbox(), (16, 18, 20, 20))
+
     def test_url_whitespace_is_ascii_only(self):
         for body in ('<a href="&#160;#part"/>', '<image xlink:href="&#8195;#part"/>',
                      '<image src="&#160;"/>', '<g xml:base="&#160;"/>',
@@ -486,6 +507,30 @@ class VectorSvgTests(unittest.TestCase):
                 self.assertGreater(sum(first.getchannel('A').histogram()[1:]), 10)
                 # An arc may be split at other places, so allow the last rounding step.
                 self.assertLessEqual(max(high for _, high in ImageChops.difference(first, second).getextrema()), 1)
+
+    def test_tiny_rotated_arc_renders_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source, target = Path(folder) / 'art.svg', Path(folder) / 'art.png'
+            source.write_bytes(svg('<path d="M0 0 A1 1 45 0 1 2e-155 0"/>'))
+            status, output, errors = self.run_main('render', '--file', source, '--output', target)
+            self.assertEqual((status, errors), (0, ''))
+            with Image.open(target) as image:
+                self.assertIsNone(image.getbbox())
+
+    def test_extreme_arc_geometry_reports_the_source_line(self):
+        for radius in ('1e-310', '1e-305', '1e-300'):
+            with self.subTest(radius=radius):
+                error = self.refuses('SVG_NUMBER', parse_svg, svg(
+                    f'\n<path d="M0 0 A{radius} 1000000 0 0 1 10 0"/>'))
+                self.assertIn('(line 2)', str(error))
+
+    def test_nearly_coincident_arc_endpoints_respect_both_flags(self):
+        for distance in ('1e-18', '1e-180'):
+            for sweep, y in ((0, 5), (1, 15)):
+                for large in (0, 1):
+                    with self.subTest(distance=distance, sweep=sweep, large=large):
+                        body = f'<path transform="translate(10 {y})" d="M0 0 A5 5 0 {large} {sweep} {distance} 0"/>'
+                        self.assertEqual(draw(body).getbbox(), (5, 5, 15, 15) if large else None)
 
     def test_arc_flags_choose_the_right_arc(self):
         for flags, box in {'01': (6, 8, 14, 10), '11': (5, 2, 15, 10), '00': (6, 10, 14, 12), '10': (5, 10, 15, 18)}.items():

@@ -48,7 +48,8 @@ lengths, `auto` or `100%`. With `auto` or `100%`, the size follows the viewBox.
 - DOCTYPE and ENTITY declarations. Some older Illustrator exports have a DOCTYPE line: delete it.
 - `script`, `foreignObject` and event handler attributes, anywhere in the file.
 - Every reference that is not a `#name` in the same file: links, images, `data:` content, CSS
-  `url()`, `@import`, `xml:base` and stylesheets.
+  `url()`, `@import`, `xml:base` and stylesheets. Both `image-set()` and `-webkit-image-set()`
+  are refused because they can load images from strings.
 - Files over 16 MiB, 100,000 elements, 64 levels or 200,000 path segments, and drawings that exceed
   a fixed work budget. Each applied style property value is limited to 2,048 characters, including
   values from SVG presentation attributes. Stylesheets have a budget of 50,000 selectors and
@@ -58,6 +59,8 @@ lengths, `auto` or `100%`. With `auto` or `100%`, the size follows the viewBox.
 - CSS beyond `*`, element, `.class` and `#id` selectors. Geometry uses SVG attributes, with inline
   root dimensions also supported. Use a single supported keyword such as `inline`, `block` or
   `none` for `display`. Use `visible`, `hidden` or `collapse` for `visibility`.
+  The `all` shorthand and CSS transforms (including `-webkit-transform`) are refused.
+  Use an SVG `transform` attribute. Both `transform-origin` and `-webkit-transform-origin` work.
   Expressions such as `var(--state)` are refused.
 - Media queries on CSS stylesheets. Plain `all`, `screen` and `print` media types can be listed together.
   A sheet applies if the list includes `all` or `screen`, or if no media type is specified.
