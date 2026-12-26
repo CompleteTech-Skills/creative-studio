@@ -514,14 +514,18 @@ class HatchInputBoundsTests(unittest.TestCase):
         with in_process_scripts():
             data = build_run(root, validate=False)
         (root / 'prompts/base-pet.md').write_text('changed prompt', encoding='utf-8')
+        wrong_shape = self.home / 'stale-run-wrong-shape.json'
+        hatch.atomic(wrong_shape, [])
         before = snapshot(root)
         for command, expected, options in (('import-source', 'source descriptor', ['--job', 'rest', '--note', 'Fixture']),
                                            ('review', 'review receipt', [])):
-            with self.subTest(command=command):
-                code, _, errors = self.cli(command, '--run-dir', root, '--receipt', self.oversized, *options)
-                self.assertEqual(code, 1)
-                self.assertIn(expected + ' must be a regular file of at most', errors)
-                self.assertEqual(snapshot(root), before)
+            for path, reason in ((self.oversized, ' must be a regular file of at most'),
+                                 (wrong_shape, ': expected object')):
+                with self.subTest(command=command, receipt=path.name):
+                    code, _, errors = self.cli(command, '--run-dir', root, '--receipt', path, *options)
+                    self.assertEqual(code, 1)
+                    self.assertIn(expected + reason, errors)
+                    self.assertEqual(snapshot(root), before)
         hatch.reconcile(root, data)
         self.assertEqual(hatch.job_for(data, 'base')['status'], 'pending')
 
