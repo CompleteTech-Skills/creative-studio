@@ -65,7 +65,7 @@ For OBS, use `examples/obs-mascot.json` and point a browser source at the export
 python scripts/export_assets.py export-aseprite --run-dir <local-work-dir>/run --destination <local-work-dir>/engine
 ```
 
-`python scripts/export_game_2d.py export-aseprite` is the same command. `--run-dir` accepts a validated run, an export or package folder, or a pet package that holds only `pet.json` and its atlas, which uses the `codex-v1` timing. The command decodes the atlas, checks its size against the profile, and checks an export's own receipt when there is one. The destination must be new and outside the source. It receives:
+`python scripts/export_game_2d.py export-aseprite` is the same command. `--run-dir` accepts a validated run, an export or package folder, or a pet package that holds only `pet.json` and its atlas, which uses the `codex-v1` timing. The command checks run freshness without rewriting the run and decodes the atlas to check its size against the profile. For an export with a receipt, it requires receipt schema version 1 and verifies the canonical profile hash and the file hashes of `profile.json` and the selected atlas. The destination must be new and outside the source. It receives:
 
 | File | Content |
 | --- | --- |

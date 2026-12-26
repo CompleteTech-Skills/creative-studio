@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import struct
 import subprocess
@@ -16,6 +17,7 @@ import zlib
 
 from PIL import Image
 
+from compose_atlas import save_outputs
 from fixture_workflow import build_run, small_profile
 import export_assets
 import export_game_2d
@@ -196,6 +198,54 @@ class MetadataTests(ExportCase):
             self.check_against_profile(load_profile(profile), out)
         self.assertEqual(tree(self.source), before)
 
+    def test_opaque_webp_atlas_round_trips_through_raster_export(self):
+        profile = load_profile({
+            'schema_version': 2, 'id': 'opaque-tiles',
+            'layout': {'columns': 2, 'cell_width': 32, 'cell_height': 32},
+            'states': [{'id': 'idle', 'purpose': 'Opaque tiles', 'frames': 2, 'durations': [60, 90]}],
+            'export': {'formats': ['atlas'], 'static_state': 'idle'},
+        })
+        frames = self.home / 'frames'
+        (frames / 'idle').mkdir(parents=True)
+        for column in range(2):
+            Image.new('RGBA', (32, 32), cell_color(0, column)).save(frames / 'idle' / f'{column:02d}.png')
+        export_assets.export_assets(frames, self.source, profile)
+        original = self.source / 'spritesheet.webp'
+        with Image.open(original) as sheet:
+            self.assertEqual(sheet.mode, 'RGB')
+
+        code, stdout, stderr = self.command('--image', 'webp')
+        self.assertEqual(code, 0, stderr)
+        self.assertIs(json.loads(stdout)['source_verified'], True)
+        self.assertEqual((self.out / 'spritesheet.webp').read_bytes(), original.read_bytes())
+        self.check_against_profile(profile)
+
+    def test_large_png_atlas_round_trips_with_receipt(self):
+        profile = load_profile({
+            'schema_version': 2, 'id': 'large-tiles',
+            'layout': {'columns': 4, 'cell_width': 512, 'cell_height': 512},
+            'states': [{'id': f'row-{row}', 'purpose': 'Detailed tiles', 'frames': 4, 'durations': [60] * 4}
+                       for row in range(18)],
+        })
+        width, height = (profile['layout'][key] for key in ('width', 'height'))
+        self.source.mkdir()
+        (self.source / 'profile.json').write_text(json.dumps(profile), encoding='utf-8')
+        original = self.source / 'spritesheet.png'
+        # Repeat a band larger than zlib's window to get reproducible high entropy.
+        band_size = (width, 32)
+        with Image.frombytes('RGBA', band_size, random.Random(0).randbytes(width * 32 * 4)) as band:
+            with Image.new('RGBA', (width, height)) as sheet:
+                for y in range(0, height, band.height):
+                    sheet.paste(band, (0, y))
+                save_outputs(sheet, original, None)
+        self.assertGreater(original.stat().st_size, 64 * 1024 * 1024)
+        receipt = export_assets.write_export_receipt(self.source, profile)
+
+        code, stdout, stderr = self.command()
+        self.assertEqual(code, 0, stderr)
+        self.assertIs(json.loads(stdout)['source_verified'], True)
+        self.assertEqual(digest(self.out / original.name), receipt['files'][original.name])
+
     def test_playback_modes_and_pivots(self):
         profile = custom_profile()
         self.folder(profile)
@@ -264,6 +314,22 @@ class MetadataTests(ExportCase):
         changed.putpixel((0, 0), (1, 2, 3, 255))
         changed.save(atlas_path)
         self.rejects('GAME2D_RUN', source=run)
+
+    def test_stale_generation_rejection_leaves_run_intact(self):
+        for name in ('decoded/jump.png', 'prompts/rows/jump.md'):
+            with self.subTest(name=name):
+                run = self.home / Path(name).parent.name
+                build_run(run)
+                artifact = run / name
+                moved = self.home / artifact.name
+                artifact.rename(moved)
+                try:
+                    before = tree(run)
+                    self.rejects('GAME2D_RUN', source=run)
+                    self.assertEqual(tree(run), before)
+                finally:
+                    moved.rename(artifact)
+                self.assertTrue(export_game_2d.load_source(run).verified)
 
 
 class CommandTests(ExportCase):
@@ -368,14 +434,29 @@ class HostileSourceTests(ExportCase):
         for files in ({}, dict(receipt['files'], **{'spritesheet.png': '0' * 64}),
                       dict(receipt['files'], **{'profile.json': None}), ['spritesheet.png']):
             with self.subTest(files=files):
-                (self.source / 'export-receipt.json').write_text(json.dumps({'files': files}), encoding='utf-8')
+                (self.source / 'export-receipt.json').write_text(json.dumps(dict(receipt, files=files)),
+                                                                encoding='utf-8')
+                self.rejects('GAME2D_RECEIPT')
+
+    def test_receipt_binds_the_canonical_profile(self):
+        receipt = export_assets.write_export_receipt(self.source, self.profile)
+        other_profile = dict(self.profile, id='different-profile')
+        other_receipt = export_assets.write_export_receipt(self.source, other_profile)
+        self.assertEqual(other_receipt['files'], receipt['files'])
+        with self.subTest('wrong profile binding'):
+            self.rejects('GAME2D_RECEIPT')
+        for version in (None, 2, True, 1.0, '1'):
+            with self.subTest(version=version):
+                invalid = dict(receipt, schema_version=version)
+                (self.source / 'export-receipt.json').write_text(json.dumps(invalid), encoding='utf-8')
                 self.rejects('GAME2D_RECEIPT')
 
     def test_missing_sources_and_limits(self):
         self.rejects('GAME2D_ATLAS_MISSING', '--image', 'webp')
         self.rejects('GAME2D_SOURCE', source=self.home / 'absent')
-        with mock.patch.object(export_game_2d, 'MAX_IMAGE_BYTES', len(self.good) - 1):
-            self.rejects('GAME2D_LIMIT')
+        with self.atlas.open('r+b') as stream:
+            stream.truncate(64 * 1024 * 1024 + 1)
+        self.rejects('GAME2D_LIMIT')
         self.atlas.unlink()
         self.rejects('GAME2D_ATLAS_MISSING')
         self.atlas.mkdir()

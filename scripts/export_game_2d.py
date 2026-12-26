@@ -23,7 +23,6 @@ from rig_errors import RigError, decode_json, open_payload, require
 VERSION = '1.0.0'
 APP = 'creative-studio export_game_2d'
 IMAGES = {'png': 'spritesheet.png', 'webp': 'spritesheet.webp'}
-MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 
 
@@ -66,7 +65,9 @@ def _read(root, name, limit):
         with open_payload(root, name) as (stream, info):
             _need(info.st_size <= limit, 'GAME2D_LIMIT', 'Source file exceeds its size limit.',
                   asset=name, expected=limit, observed=info.st_size)
-            return stream.read(limit)
+            payload = stream.read(info.st_size)
+            _need(len(payload) == info.st_size, 'GAME2D_INPUT', 'Source file changed during reading.', asset=name)
+            return payload
     except (RigError, OSError, RuntimeError) as exc:
         if isinstance(exc, RigError) and exc.report['code'].startswith('GAME2D_'):
             raise
@@ -105,10 +106,20 @@ def _png_headers(payload):
     return count
 
 
-def _check_atlas(payload, name, layout):
+def _read_atlas(root, name, layout):
+    # Keep the existing allowance for small atlases. For larger admitted layouts,
+    # allow twice the RGBA scanline size, including filter bytes, for encoding overhead.
+    scanline_bytes = 4 * layout['width'] + 1
+    limit = max(64 * 1024 * 1024, 2 * scanline_bytes * layout['height'])
+    return _read(root, name, limit)
+
+
+def _check_atlas(payload, name, layout, *, profile_backed):
     """Decode the whole atlas once, after its size is known to match the profile."""
     Image, _ = _dependencies()
     kind = 'PNG' if name.endswith('.png') else 'WEBP'
+    # The lossless WebP encoder omits alpha when every pixel is opaque.
+    modes = ('RGBA', 'RGB') if kind == 'WEBP' and profile_backed else ('RGBA',)
     expected = [layout['width'], layout['height']]
     try:
         with warnings.catch_warnings():
@@ -118,8 +129,8 @@ def _check_atlas(payload, name, layout):
                 size, mode, frames = list(image.size), image.mode, getattr(image, 'n_frames', 1)
                 _need(size == expected, 'GAME2D_ATLAS_SIZE', 'Atlas size differs from the profile layout.',
                       asset=name, expected=expected, observed=size)
-                _need(mode == 'RGBA' and frames == 1, 'GAME2D_ATLAS_FORMAT',
-                      'The atlas must be one still RGBA image.', asset=name)
+                _need(mode in modes and frames == 1, 'GAME2D_ATLAS_FORMAT',
+                      'The atlas must be one still ' + ' or '.join(modes) + ' image.', asset=name)
                 image.verify()
             with Image.open(io.BytesIO(payload), formats=[kind]) as image:
                 image.load()
@@ -141,11 +152,18 @@ def _choose(root, folder, image, available):
     return present[0]
 
 
-def _verify_receipt(root, consumed):
-    """Bind the consumed bytes to the export's own receipt, if it has one."""
+def _verify_receipt(root, profile, consumed):
+    """Bind the admitted profile and consumed bytes to the export's receipt, if present."""
     if not os.path.lexists(root / 'export-receipt.json'):
         return False
-    files = _document(_read(root, 'export-receipt.json', MAX_DOCUMENT_BYTES), 'export-receipt.json').get('files')
+    from profile_spec import profile_hash
+    receipt = _document(_read(root, 'export-receipt.json', MAX_DOCUMENT_BYTES), 'export-receipt.json')
+    version = receipt.get('schema_version')
+    _need(type(version) is int and version == 1, 'GAME2D_RECEIPT',
+          'The export receipt has an unsupported schema version.', asset='export-receipt.json')
+    _need(receipt.get('profile_sha256') == profile_hash(profile), 'GAME2D_RECEIPT',
+          'The profile differs from the export receipt.', asset='profile.json')
+    files = receipt.get('files')
     _need(isinstance(files, dict), 'GAME2D_RECEIPT', 'The export receipt has no file list.',
           asset='export-receipt.json')
     for name, payload in consumed.items():
@@ -159,10 +177,10 @@ def _load_run(root, image):
     import hatch
     try:
         with hatch.ownership(root):
-            hatch.require_valid(root, hatch.manifest(root))
+            hatch.require_valid(root, hatch.manifest(root), read_only=True)
             profile = _profile(_read(root, 'profile.json', MAX_DOCUMENT_BYTES))
             name = _choose(root, 'final', image, IMAGES.values())
-            payload = _read(root, 'final/' + name, MAX_IMAGE_BYTES)
+            payload = _read_atlas(root, 'final/' + name, profile['layout'])
     except RigError as exc:
         if exc.report['code'].startswith('GAME2D_'):
             raise
@@ -194,20 +212,21 @@ def load_source(directory, image=None):
         document = _read(root, 'profile.json', MAX_DOCUMENT_BYTES)
         profile = _profile(document)
         name = _choose(root, '', image, IMAGES.values())
-        payload = _read(root, name, MAX_IMAGE_BYTES)
+        payload = _read_atlas(root, name, profile['layout'])
         source = SpriteSource('export', profile, name, payload,
-                              _verify_receipt(root, {'profile.json': document, name: payload}))
+                              _verify_receipt(root, profile, {'profile.json': document, name: payload}))
     elif os.path.lexists(root / 'pet.json'):
         pet = _document(_read(root, 'pet.json', MAX_DOCUMENT_BYTES), 'pet.json')
         declared = pet.get('spritesheetPath')
         _need(isinstance(declared, str) and declared in IMAGES.values(), 'GAME2D_PET',
               'spritesheetPath must be spritesheet.webp or spritesheet.png.', asset='pet.json')
         name = _choose(root, '', image, [declared])
-        source = SpriteSource('pet', profile_spec.load_profile(), name, _read(root, name, MAX_IMAGE_BYTES), False)
+        profile = profile_spec.load_profile()
+        source = SpriteSource('pet', profile, name, _read_atlas(root, name, profile['layout']), False)
     else:
         raise RigError('GAME2D_SOURCE', 'The source has no imagegen-jobs.json, profile.json or pet.json.',
                        stage='game-export')
-    _check_atlas(source.payload, source.image, source.profile['layout'])
+    _check_atlas(source.payload, source.image, source.profile['layout'], profile_backed=source.kind != 'pet')
     return source
 
 
