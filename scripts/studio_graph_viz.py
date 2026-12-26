@@ -99,7 +99,9 @@ class _Graph:
     """File, step, library version and look snapshot nodes use separate keys.
 
     An edge runs from a dependency to its user and keeps the hashes the record
-    states, as (node, sha256). The node is the target for a file the record made.
+    states, as (node, sha256, target_revision). The node is the target
+    for a file the record made. Only nested Director evidence has a target
+    revision, the hash of the artifact that declares the evidence.
     """
 
     def __init__(self, root, check_files):
@@ -127,32 +129,32 @@ class _Graph:
         self.incoming.setdefault(target, set()).add(source)
         self.limit('edges', len(self.edges))
 
-    def file(self, record, base=''):
+    def file(self, record, base='', profile='default'):
         key = ('file', posixpath.join(base, record['path']))
         if key not in self.nodes:
-            self.pending.append(self.node(key))
+            self.pending.append((self.node(key), profile))
         return key
 
-    def uses(self, user, record, base=''):
-        source = self.file(record, base)
-        self.edge(source, user, (source, record['sha256']))
+    def uses(self, user, record, base='', *, profile='default', revision=None):
+        source = self.file(record, base, profile)
+        self.edge(source, user, (source, record['sha256'], revision))
         return source
 
     def makes(self, maker, record):
         target = self.file(record)
-        self.edge(maker, target, (target, record['sha256']))
+        self.edge(maker, target, (target, record['sha256'], None))
 
-    def artifact(self, user, record):
-        source = self.uses(user, record)
+    def artifact(self, user, record, revision=None):
+        source = self.uses(user, record, revision=revision)
         for child in [*record['dependencies'], record['provenance_ref']]:
             if child is not None:
-                self.artifact(source, child)
+                self.artifact(source, child, record['sha256'])
 
-    def read(self, path):
+    def read(self, path, profile='default'):
         """Hash one file inside the root; keep the bytes of JSON documents."""
         digest, size = hashlib.sha256(), 0
         kept = [] if path.casefold().endswith('.json') else None
-        with _path_errors(), open_payload(self.root, path) as (stream, _):
+        with _path_errors(), open_payload(self.root, path, profile=profile) as (stream, _):
             while chunk := stream.read(1024 * 1024):
                 size += len(chunk)
                 self.read_bytes += len(chunk)
@@ -176,7 +178,7 @@ class _Graph:
             # A lock repeats references that other records make, so it only fills gaps later.
             self.locks.extend((key, item) for item in value.pop('dependency_lock', []))
             for item in scene3d_contracts.all_refs(value):
-                self.uses(key, item)
+                self.uses(key, item, profile='scene3d')
         elif family == 'lookdev':
             lookdev_contracts.validate_resource(value)
             for item in value['dependencies'] + ([value['file']] if kind == 'texture3d' else []):
@@ -218,7 +220,7 @@ class _Graph:
         for item in references:
             source = self.node(('library', item['id'], item['version']), title=item['id'] + ' ' + item['version'],
                                kind='asset-library-version', status='unchecked')
-            self.edge(source, key, (source, item['sha256']))
+            self.edge(source, key, (source, item['sha256'], None))
 
     def director(self, key, value):
         if value['kind'] == 'execution-plan':
@@ -258,7 +260,7 @@ class _Graph:
         self.node(key, sha256=digest, status='verified')
         self.expand(key, value)
 
-    def follow(self, key):
+    def follow(self, key, profile):
         """Check a referenced file, and expand it when it is a manifest itself."""
         node = self.nodes[key]
         if node['status'] is not None:
@@ -267,7 +269,7 @@ class _Graph:
             node['status'] = 'unchecked'
             return
         try:
-            node['sha256'], payload = self.read(key[1])
+            node['sha256'], payload = self.read(key[1], profile)
             node['status'] = 'verified'
             value = None if payload is None else decode_json(payload, mark_rounded_integers=True)
             family = _family(value.get('kind')) if isinstance(value, dict) else None
@@ -281,7 +283,7 @@ class _Graph:
 
     def drain(self):
         while self.pending:
-            self.follow(self.pending.pop())
+            self.follow(*self.pending.pop())
 
     def already_depends_on(self, user, file, digest):
         """Find an exact input pin anywhere upstream of this project."""
@@ -293,10 +295,15 @@ class _Graph:
             if target in seen:
                 continue
             seen.add(target)
-            # Only an input pin can report stale bytes to its user.
-            if file != target and (file, digest) in self.edges.get((file, target), ()):
-                return True
-            pending.extend(self.incoming.get(target, ()))
+            revision = self.nodes[target]['sha256']
+            for source in self.incoming.get(target, ()):
+                pins = self.edges[source, target]
+                # Historical evidence cannot report a stale lock to this project.
+                if source == file and file != target and (
+                        (file, digest, None) in pins or (file, digest, revision) in pins):
+                    return True
+                if not pins or any(parent in (None, revision) for _, _, parent in pins):
+                    pending.append(source)
         return False
 
     def finish(self):
@@ -305,7 +312,7 @@ class _Graph:
         while self.locks:
             user, item = self.locks.popleft()
             if not self.already_depends_on(user, ('file', item['path']), item['sha256']):
-                self.uses(user, item)
+                self.uses(user, item, profile='scene3d')
                 self.drain()
         # Draw an exact library reference from the manifest that was read for it.
         for (source, target), pins in list(self.edges.items()):
@@ -314,14 +321,27 @@ class _Graph:
                 self.incoming[target].remove(source)
                 self.edge(self.library[source][0], target, *pins)
         stale, recorded = set(), {}
+        users, reached = {}, []
         for edge, pins in self.edges.items():
-            for key, digest in pins:
+            source, target = edge
+            active = not pins
+            for key, digest, revision in pins:
+                # Keep historical evidence visible. Its consumer already has a
+                # stale input, so only current evidence can affect other users.
+                applies = revision is None or revision == self.nodes[target]['sha256']
+                active |= applies
                 owner, actual = self.library.get(key) or (key, self.nodes[key]['sha256'])
                 recorded.setdefault(owner, set()).add(digest)
                 if actual is not None and actual != digest:
                     stale.add(edge)
+                    if applies and key != target:
+                        reached.append(target)
                     if self.nodes[owner]['status'] != 'invalid':
                         self.nodes[owner]['status'] = 'stale'
+            if active:
+                users.setdefault(source, []).append(target)
+                if self.nodes[source]['status'] in ('missing', 'invalid'):
+                    reached.append(target)
         for key in self.library:
             self.nodes.pop(key, None)
         for key, digests in recorded.items():
@@ -330,16 +350,10 @@ class _Graph:
                 node['sha256'] = next(iter(digests))
             elif node['sha256'] is None and node['status'] == 'unchecked':
                 node['status'] = 'stale'  # Different hashes for one file cannot all be right.
-        self.propagate(stale)
+        self.propagate(users, reached)
         return stale
 
-    def propagate(self, stale):
-        users = {}
-        for source, target in self.edges:
-            users.setdefault(source, []).append(target)
-        # A changed file affects the records that pin its old bytes, not those that pin the new ones.
-        reached = [target for source, target in self.edges if self.nodes[source]['status'] in ('missing', 'invalid') or
-                   ((source, target) in stale and any(key != target for key, _ in self.edges[source, target]))]
+    def propagate(self, users, reached):
         seen = set()
         while reached:
             key = reached.pop()

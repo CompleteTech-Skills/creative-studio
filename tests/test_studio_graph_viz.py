@@ -222,6 +222,25 @@ class StudioGraphTests(unittest.TestCase):
         self.assertTrue(edges['triangle.json', 'project.json'])
         self.assertFalse(edges['triangle.json', 'example-scene.json'])
 
+    def test_scene3d_path_profile_for_mesh_and_lock(self):
+        source = ROOT / 'examples/scene3d-contracts'
+        mesh, locked = 'triangle\x7f.obj', 'extra\x7f.png'
+        triangle = json.loads((source / 'triangle.json').read_text(encoding='utf-8'))
+        digest = self.write(mesh, (source / 'triangle.obj').read_bytes())
+        for ref in [triangle['content'], triangle['source'], *triangle['meshes']]:
+            ref.update(path=mesh, sha256=digest)
+        self.write('triangle.json', triangle)
+        project = json.loads((source / 'project.json').read_text(encoding='utf-8'))
+        project['dependency_lock'].append(dict(id='extra', version='1.0.0', kind='texture',
+                                               path=locked, sha256=self.write(locked, b'rgba')))
+        self.write('project.json', project)
+        statuses, edges = self.summary(self.graph('triangle.json'))
+        self.assertEqual(statuses, {mesh: 'verified', 'triangle.json': 'verified'})
+        self.assertFalse(edges[mesh, 'triangle.json'])
+        statuses, edges = self.summary(self.graph('project.json'))
+        self.assertEqual(statuses[locked], 'verified')
+        self.assertFalse(edges[locked, 'project.json'])
+
     def test_each_project_keeps_its_own_lock_only_dependencies(self):
         source = ROOT / 'examples/scene3d-contracts'
         project = json.loads((source / 'project.json').read_text(encoding='utf-8'))
@@ -297,6 +316,41 @@ class StudioGraphTests(unittest.TestCase):
         plan['edges'].append(dict(source='b', target='a', artifact=source))
         self.write('plan.json', plan)
         self.assertEqual(self.code('plan.json'), 'DIRECTOR_GRAPH_CYCLE')
+
+    def test_director_evidence_follows_the_pinned_revision(self):
+        def plan(name, source):
+            step = dict(id=name, operation='FrameEvaluator.evaluate', inputs=[source], output_schema='evaluated-frame',
+                        resource_class='cpu', native_owner='FrameEvaluator', required_capabilities=['native-cpu'],
+                        estimated_seconds=1, requirement_ids=['produce'])
+            self.write(name + '.json', dict(schema_version=1, kind='execution-plan', state='planned',
+                                             requirements=[dict(id='produce', test='test', evidence=[])],
+                                             nodes=[step], edges=[]))
+
+        proof = self.artifact('proof.txt', '0' * 64)
+        old = self.artifact('source.txt', '1' * 64, provenance_ref=proof)
+        current = self.artifact('source.txt', self.write('source.txt', b'data'))
+        plan('old', old)
+        plan('current', current)
+        alone, _ = self.summary(self.graph('current.json'))
+        self.assertEqual(alone['current'], 'step')
+        for payload in (None, b'edit'):
+            with self.subTest(payload=payload):
+                if payload:
+                    self.write('proof.txt', payload)
+                statuses, edges = self.summary(self.graph('old.json', 'current.json'))
+                self.assertEqual(statuses['old'], 'affected')
+                self.assertTrue(edges['source.txt', 'old'])
+                self.assertEqual(statuses['current'], alone['current'])
+                self.assertFalse(edges['source.txt', 'current'])
+        # The same arrow can pin different proof bytes for each revision.
+        matching = self.artifact('proof.txt', self.write('proof.txt', b'good'))
+        plan('current', dict(current, dependencies=[matching]))
+        statuses, edges = self.summary(self.graph('old.json', 'current.json'))
+        self.assertTrue(edges['proof.txt', 'source.txt'])
+        self.assertEqual(statuses['current'], 'step')
+        (self.root / 'proof.txt').unlink()
+        statuses, _ = self.summary(self.graph('old.json', 'current.json'))
+        self.assertEqual(statuses['current'], 'affected')
 
     def compiled_result(self):
         documents = json.loads((ROOT / 'examples/director-contracts/contracts.json').read_text(encoding='utf-8'))
