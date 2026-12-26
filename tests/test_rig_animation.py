@@ -84,6 +84,24 @@ class RigAnimationTests(unittest.TestCase):
                 clip=clip_from_poses(rig,'moving',[0.,1.],[off,on])
                 self.assertEqual(evaluate_animation(rig,clip,1.)['pose']['morphs'],on['morphs'])
 
+    def test_zero_morph_hold_fits_keyframe_budget(self):
+        rig = self.rig
+        rig.geometry.meshes[0].morph_defaults = {'blink': .5}
+        rig.manifest['limits']['keyframes'] = 5
+        poses = []
+        for x in (0., 1., 2.):
+            pose = neutral_pose(rig.skeleton)
+            pose['bones']['b0'] = {'translation': [x, 0., 0.]}
+            pose['morphs'] = {'strip': {'blink': 0.}}
+            poses.append(pose)
+        clip = clip_from_poses(rig, 'budget', [0., .25, 1.], poses)
+        self.assertEqual(validate_animation(rig, clip)['keyframes'], 5)
+        weights = next(t for t in clip['tracks'] if t['path'] == 'weights')
+        self.assertEqual(weights['times'], [0., 1.])
+        self.assertEqual(weights['values'], [[0.], [0.]])
+        for time in (0., .25, .6, 1.):
+            self.assertEqual(evaluate_animation(rig, clip, time)['pose']['morphs']['strip']['blink'], 0.)
+
     def test_bake_and_retarget_keep_a_morph_held_at_zero(self):
         rig=self.rig;rig.geometry.meshes[0].morph_defaults={'blink':.5}
         clip=deepcopy(rig.clips['neutral'])

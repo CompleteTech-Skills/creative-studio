@@ -182,8 +182,12 @@ def clip_from_poses(rig: RigAsset, identifier: str, times: list[float], poses: l
     for mesh in rig.geometry.meshes:
         if not mesh.morphs:continue
         values = [[pose.get('morphs', {}).get(mesh.id, {}).get(name, mesh.morph_defaults.get(name, 0.)) for name in mesh.morphs] for pose in poses]
-        if not np.any(values) and not any(mesh.morph_defaults.values()):continue
-        tracks.append(dict(schema_version=1, target=mesh.id, path='weights', interpolation='LINEAR', times=list(times), values=values))
+        track_times = list(times)
+        if not np.any(values):
+            if not any(mesh.morph_defaults.values()):continue
+            track_times = [times[0], times[-1]]
+            values = [values[0], values[-1]]
+        tracks.append(dict(schema_version=1, target=mesh.id, path='weights', interpolation='LINEAR', times=track_times, values=values))
     if not tracks:
         bone = rig.skeleton['bones'][0]
         tracks = [dict(schema_version=1, target=bone['id'], path='rotation', interpolation='LINEAR',
