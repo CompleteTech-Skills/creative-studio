@@ -16,8 +16,9 @@ file cannot be opened, the `EDITOR3D_FILE` report gives the system's reason and
 a filename when one can be safely identified. On Windows, all path styles use
 Windows basename rules. On POSIX, the default `auto` mode uses Windows rules
 for drive-letter paths and POSIX rules for other forward-slash-only paths.
-For other paths containing backslashes, it reports only a filename suffix
-shared by both interpretations. For example, `assets/folder\doc.json` reports
+It also uses Windows rules for paths containing backslashes. On POSIX, both
+`auto` and `windows` report a Windows name only if it is a suffix of the
+final POSIX component. For example, `assets/folder\doc.json` reports
 `doc.json`, and the `asset` is empty when the interpretations have no shared
 filename suffix.
 

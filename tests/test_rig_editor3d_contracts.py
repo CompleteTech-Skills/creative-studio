@@ -789,6 +789,21 @@ class ReviewAdmissionRegressions(unittest.TestCase):
         path = 'assets/private-folder\\doc\0name.json'
         self.assert_document_failure(path, 'doc\0name.json', reason='Invalid file path')
 
+    @unittest.skipIf(os.name == 'nt', 'exercise Windows diagnostics on a POSIX host')
+    def test_document_windows_name_must_end_posix_filename(self):
+        cases = ((r'C:/private-folder/\.', ''), (r'assets/private-folder/\.', ''),
+                 ('C:doc.json', 'doc.json'), (r'C:/private-folder\doc.json', 'doc.json'))
+        with tempfile.TemporaryDirectory() as directory:
+            for style in ('auto', 'windows'):
+                for raw, name in cases:
+                    for path in (raw, Path(raw)):
+                        with self.subTest(style=style, path=path), \
+                             patch('editor3d_contracts.Path.is_symlink', return_value=False), \
+                             patch('editor3d_contracts.os.open', side_effect=FileNotFoundError):
+                            self.assert_document_failure(path, name, path_style=style)
+                    with self.subTest(style=style, cli=raw):
+                        self.assert_document_cli_failure(directory, raw, name, '--path-style', style)
+
     @unittest.skipIf(os.name == 'nt', 'double slash is a UNC path on Windows')
     def test_double_slash_posix_document_keeps_basename(self):
         with patch('editor3d_contracts.os.open', side_effect=OSError(errno.ENOENT, 'missing')):

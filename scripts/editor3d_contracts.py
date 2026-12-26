@@ -543,18 +543,17 @@ def generated_files():
 
 
 def _document_error_name(path, path_style):
-    if os.name == 'nt' or path_style == 'windows':
+    if os.name == 'nt':
         return PureWindowsPath(path).name
-    if path_style == 'auto':
-        windows_path = PureWindowsPath(path)
-        if windows_path.drive and not path.startswith(('/', '\\')):
-            return windows_path.name
-        if '\\' in path:
-            # A trailing backslash-dot can resolve to a Windows directory.
-            # Keep only a filename suffix shared by both interpretations.
-            suffix = PurePosixPath(path).name.rsplit('\\', 1)[-1]
-            return windows_path.name if windows_path.name == suffix else ''
-    return PurePosixPath(path).name
+    posix_name = PurePosixPath(path).name
+    if path_style == 'posix':
+        return posix_name
+    windows_path = PureWindowsPath(path)
+    if path_style == 'auto' and '\\' not in path and (path.startswith('/') or not windows_path.drive):
+        return posix_name
+    # Windows normalization can drop the last POSIX component (e.g. /\.)
+    # and expose its parent. A suffix also permits drive-relative C:doc.json.
+    return windows_path.name if posix_name.endswith(windows_path.name) else ''
 
 
 def load_document(path, *, path_style='auto'):
