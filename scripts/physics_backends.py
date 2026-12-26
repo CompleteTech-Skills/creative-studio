@@ -8,10 +8,12 @@ production approval are different evidence classes.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from fractions import Fraction
+from physics_rigid import blender_initial_overlap, initial_overlap_message
 from physics_timing import clock as timing_clock, interpolate as interpolate_state, rational
 import hashlib
 import json
@@ -32,7 +34,7 @@ from typing import Callable, Literal, Mapping
 import unicodedata
 import uuid
 
-from rig_errors import RigError, atomic_json, decode_json, finite_json, job_lock, object_hash, portable_name
+from rig_errors import RigError, atomic_json, decode_json, finite_json, object_hash, portable_name
 from physics_backend_evidence import (EvidenceError, records as evidence_records,
     native_report as evidence_native_report, direct_report as evidence_direct_report,
     module_identity as evidence_module_identity,blend_container)
@@ -363,6 +365,14 @@ def _worker_bytes(backend):
     source = Path(__file__).with_name(filename)
     require(source.is_file() and not source.is_symlink(), 'PHYSICS_WORKER_TRUST', 'Package worker must be a regular source file.')
     payload = source.read_bytes()
+    if backend == 'blender':
+        # The isolated worker cannot import package files; include the trusted
+        # geometry helper in its hashed, privately copied source snapshot.
+        helper = Path(__file__).with_name('physics_rigid.py')
+        require(helper.is_file() and not helper.is_symlink(), 'PHYSICS_WORKER_TRUST', 'Package geometry helper must be a regular source file.')
+        marker = b"if __name__ == '__main__':"
+        require(payload.count(marker) == 1, 'PHYSICS_WORKER_TRUST', 'Worker entry point is invalid.')
+        payload = payload.replace(marker, helper.read_bytes() + b'\n\n' + marker)
     require(0 < len(payload) <= 1024 * 1024, 'PHYSICS_WORKER_TRUST', 'Package worker size is invalid.')
     return payload
 
@@ -447,39 +457,162 @@ def _stop(process):
         process._physics_group_stopped=True
 
 
+def _resolve_posix_slot(path):
+    parent = Path(path.anchor)
+    pending = deque(path.parts[1:])
+    trusted_owners = (0, os.getuid())
+    symlinks = 0
+    # Keep the slot leaf last in the queue and never follow a link there.
+    while True:
+        part = pending.popleft()
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid in trusted_owners,
+                'PHYSICS_LOCK', 'Worker slot ancestor must be a directory owned by the user or root.')
+        shared = info.st_mode & 0o022
+        require(not shared or info.st_mode & stat.S_ISVTX, 'PHYSICS_LOCK',
+                'Worker slot ancestor permits replacement.')
+        entry = parent / part
+        if not pending and not shared:
+            return entry
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            if not pending:
+                return entry  # The slot may be created in this directory.
+            raise
+        require(not shared or info.st_uid in trusted_owners, 'PHYSICS_LOCK',
+                'Worker slot ancestor permits replacement.')
+        if not pending:
+            return entry
+        if stat.S_ISLNK(info.st_mode):
+            symlinks += 1
+            require(symlinks <= 40, 'PHYSICS_LOCK', 'Too many worker slot ancestor symlinks.')
+            target = entry.readlink()
+            parts = target.parts
+            if target.is_absolute():
+                parent = Path(target.anchor)
+                parts = parts[1:]
+            pending.extendleft(reversed(parts))
+        else:
+            parent = parent.parent if part == '..' else entry
+
+
+def _slot_root(slot_root=None):
+    # Isolation is opt-in: an explicit argument wins over the environment, and
+    # without either the default slot stays in the system temporary directory.
+    value = slot_root if slot_root is not None else os.environ.get('HATCH_PHYSICS_SLOT_ROOT')
+    if not value:
+        name = 'hatch-physics-workers-' + str(os.getuid() if hasattr(os, 'getuid') else os.getpid())
+        return Path(tempfile.gettempdir()).resolve() / name
+    path = Path(value)
+    message = 'Worker slot root must be an absolute path in an existing directory.'
+    require(path.is_absolute() and path.name and '..' not in path.parts and '\0' not in str(path),
+            'PHYSICS_LOCK', message)
+    if os.name == 'posix':
+        return _resolve_posix_slot(path)
+    require(path.parent.is_dir(), 'PHYSICS_LOCK', message)
+    # Keep the leaf unresolved so _slot still rejects a link in its place.
+    return path.parent.resolve() / path.name
+
+
 @contextmanager
-def _slot():
-    # One private global slot across processes. Native OS locks release on crash.
-    parent = Path(tempfile.gettempdir()).resolve()
-    name = 'hatch-physics-workers-' + str(os.getuid() if hasattr(os, 'getuid') else os.getpid())
-    root = parent / name
+def _slot(slot_root=None):
+    # One private slot across processes. Native OS locks release on crash.
     try:
-        root.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    info = root.lstat()
+        root = _slot_root(slot_root)
+        try:
+            root.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        info = root.lstat()
+    except OSError as exc:
+        raise BackendError('PHYSICS_LOCK', 'Cannot inspect the worker slot: ' + str(exc)) from exc
     require(stat.S_ISDIR(info.st_mode) and (not hasattr(os, 'getuid') or info.st_uid == os.getuid()) and
-            (os.name != 'posix' or info.st_mode & 0o077 == 0),
+            (os.name != 'posix' or info.st_mode & 0o077 == 0) and
+            not getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0),
             'PHYSICS_LOCK', 'Worker slot directory is not private and owned.')
-    manager=job_lock(root/'slot')
+    directory = None
+    descriptor = None
+    acquired = False
     try:
-        manager.__enter__()
-    except RigError as exc:
-        raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
-    try:
-        yield
+        require(not (root / 'slot').is_symlink(), 'PHYSICS_LOCK', 'Worker slot child cannot be a link.')
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, 'O_BINARY', 0)
+        flags |= getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        if os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'):
+            search_flag = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', None))
+            access = os.O_RDONLY if search_flag is None else search_flag
+            try:
+                directory = os.open(root, access | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except PermissionError:
+                if search_flag is not None:
+                    raise
+                # A searchable legacy directory may deny a read-only open.
+                # The fixed sidecar can still be opened by name with O_NOFOLLOW.
+        if directory is not None:
+            opened = os.fstat(directory)
+            require((opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
+                    'PHYSICS_LOCK', 'Worker slot directory changed.')
+            descriptor = os.open('.slot.rig.lock', flags, 0o600, dir_fd=directory)
+            named = os.stat('.slot.rig.lock', dir_fd=directory, follow_symlinks=False)
+        else:
+            lock = root / '.slot.rig.lock'
+            if lock.is_symlink():
+                raise BackendError('PHYSICS_LOCK', 'Worker lock cannot be a link.')
+            descriptor = os.open(lock, flags, 0o600)
+            named = lock.lstat()
+            current = root.lstat()
+            require((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino),
+                    'PHYSICS_LOCK', 'Worker slot directory changed.')
+        opened = os.fstat(descriptor)
+        require(stat.S_ISREG(opened.st_mode) and stat.S_ISREG(named.st_mode) and
+                (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino) and
+                opened.st_nlink == 1 and
+                (not hasattr(os, 'getuid') or opened.st_uid == os.getuid()) and
+                not getattr(named, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0),
+                'PHYSICS_LOCK', 'Worker lock file is unsafe.')
+        # Older versions create this persistent file according to the umask.
+        # Its directory is private, so secure the validated file in place.
+        if os.name == 'posix' and stat.S_IMODE(opened.st_mode) != 0o600:
+            os.fchmod(descriptor, 0o600)
+        if os.name == 'nt':
+            import msvcrt
+            try:
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
+        else:
+            import fcntl
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
+        acquired = True
+        try:
+            yield
+        finally:
+            if os.name == 'nt':
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+    except OSError as exc:
+        if acquired:
+            raise
+        raise BackendError('PHYSICS_LOCK', 'Cannot safely open the worker lock: ' + str(exc)) from exc
     finally:
-        manager.__exit__(None,None,None)
+        if descriptor is not None:
+            os.close(descriptor)
+        if directory is not None:
+            os.close(directory)
 
 
-def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_token=None, progress=None, label='simulation'):
+def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_token=None, progress=None, label='simulation', slot_root=None):
     stdout = root / (label + '-stdout.log')
     stderr = root / (label + '-stderr.log')
     start = time.monotonic()
     peak = 0
     process = None
     try:
-        with _slot(), stdout.open('wb') as out, stderr.open('wb') as err:
+        with _slot(slot_root), stdout.open('wb') as out, stderr.open('wb') as err:
             process = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                        env=_environment(root), shell=False, start_new_session=os.name == 'posix')
             while process.poll() is None:
@@ -505,6 +638,8 @@ def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_t
                 failure=parse((root/'worker-report.json').read_bytes())
                 if isinstance(failure,dict) and failure.get('ok') is False and isinstance(failure.get('error'),dict):
                     detail=failure['error']
+                    if detail.get('code')=='PHYSICS_INITIAL_OVERLAP':
+                        raise BackendError('PHYSICS_INITIAL_OVERLAP', str(detail.get('message', 'Native initial overlap exceeds the limit.'))[:2048], category='invalid-input')
                     if detail.get('code')=='PHYSICS_NUMERICAL_INSTABILITY':
                         frame=detail.get('last_valid_frame')
                         error=BackendError('PHYSICS_NUMERICAL_INSTABILITY',str(detail.get('message','Native numerical state failed.'))[:2048],
@@ -646,6 +781,9 @@ def _admit_world(value, backend):
                     target = expected[i] if i == j else 0.
                     require(abs(observed-target) <= max(expected)*1e-6,
                             'PHYSICS_INERTIA_UNSUPPORTED', 'Requested inertia differs from the native uniform primitive.', category='capability-gap')
+    failure = initial_overlap_message(world)
+    if failure is not None:
+        raise BackendError('PHYSICS_INITIAL_OVERLAP', failure, category='invalid-input')
     _admit_rigid_controls(world, backend)
     return world, math.ceil(steps_per_frame)
 
@@ -1663,6 +1801,9 @@ def _read_cache_impl(root, *, expected_world_sha256=None):
             require(receipt['native_reopen'].get('reversed_samples') == len(states['samples']) and
                     receipt['native_reopen'].get('maximum_replay_error', math.inf) <= 1e-5,
                     'PHYSICS_CACHE_CORRUPT', 'Cache lacks independent full native replay evidence.', category='cache-corruption')
+            failure = blender_initial_overlap(world, states['samples'][0]['bodies'], meshes)
+            if failure is not None:
+                raise BackendError('PHYSICS_INITIAL_OVERLAP', failure, category='invalid-input')
         else:
             _check_pybullet_report(receipt.get('solver_report'),world,receipt.get('backend_module',{}),legacy=digest(payloads['worker.py'])==LEGACY_WORKERS['pybullet'])
             _validate_contacts(parse(payloads['contacts.json']),world,world_hash,legacy=digest(payloads['worker.py'])==LEGACY_WORKERS['pybullet'])
