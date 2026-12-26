@@ -256,7 +256,8 @@ def apply_cube(lut, pixels, *, pixel_encoding='linear-srgb', lut_encoding=None):
     np = _np()
     require(isinstance(lut, CubeLUT), 'CUBE_INPUT', 'Expected a CubeLUT.')
     lut_encoding = pixel_encoding if lut_encoding is None else lut_encoding
-    require(pixel_encoding in ENCODINGS and lut_encoding in ENCODINGS, 'CUBE_ENCODING',
+    require(isinstance(pixel_encoding, str) and isinstance(lut_encoding, str)
+            and pixel_encoding in ENCODINGS and lut_encoding in ENCODINGS, 'CUBE_ENCODING',
             'Encodings must be one of ' + ', '.join(ENCODINGS) + '.')
     require(isinstance(pixels, np.ndarray) and pixels.dtype in (np.float32, np.float64)
             and pixels.ndim >= 1 and pixels.shape[-1] in (3, 4), 'CUBE_PIXELS',

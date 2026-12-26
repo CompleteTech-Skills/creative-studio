@@ -337,6 +337,14 @@ class LookupTests(CubeTests):
         self.rejects('CUBE_INPUT', cube.apply_cube, 'identity', np.zeros((1, 3)))
         self.rejects('CUBE_INPUT', cube.serialize_cube, lut.table)
 
+    def test_rejects_arrays_as_encodings(self):
+        lut = cube.generate_cube('identity', size=17)
+        pixels = np.zeros((1, 3))
+        for key in ('pixel_encoding', 'lut_encoding'):
+            for value in (np.array(['linear-srgb', 'srgb']), np.array(['linear-srgb']), np.array('linear-srgb')):
+                with self.subTest(parameter=key, value=value):
+                    self.rejects('CUBE_ENCODING', cube.apply_cube, lut, pixels, **{key: value})
+
 
 class GeneratorTests(CubeTests):
     def test_generated_files_round_trip_at_every_size(self):
