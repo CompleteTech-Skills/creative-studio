@@ -784,6 +784,7 @@ class RejectionTests(SpineCase):
             decomposition_package._write_zip(archive, package, receipt['files'], receipt)
             for source in (package, archive):
                 with self.subTest(field=field, source=source.name):
+                    self.out = self.home / f'out-{field}-{source.name}'
                     self.assertEqual(decomposition_package.verify_package(source), receipt)
                     self.rejects('SPINE_DECOMPOSITION', source=source)
 
