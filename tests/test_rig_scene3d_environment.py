@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import numpy as np
 from rig_errors import RigError
 from scene3d_geometry import Mesh, primitive, wall, extrude, curve, polygon
@@ -101,6 +102,52 @@ class GeometryTests(unittest.TestCase):
                         self.assertEqual((uses, edges[b,a]), (1,1))
                     volume = np.einsum('ij,ij->i', triangles[:,0], normals).sum()/6
                     self.assertTrue(math.isclose(volume, area*height, rel_tol=1e-12))
+
+    def test_holes_strictly_inside_diagonal_edges_at_small_clearance(self):
+        small_outline = [[0,0], [80e-6,0], [0,80e-6]]
+        small_hole = [[20e-6,59e-6], [20e-6,30e-6], [40e-6,30e-6]]
+        distant_outline = [[9900,9900], [9924,9900], [9900,9909]]
+        # At z=9902 the exact crossing rounds down to this interior x.
+        distant_hole = [[9918 + 2/3,9902], [9914,9901], [9915,9903]]
+        for outline, hole, height, area in (
+            (small_outline, small_hole, 20e-6, 2.91e-9),
+            (distant_outline, distant_hole, 2, 103 + 5/6),
+        ):
+            for kind in ('polygon', 'extrude'):
+                with self.subTest(kind=kind, origin=outline[0]):
+                    dimensions = {'height': height} if kind == 'extrude' else {}
+                    mesh = primitive(kind, points=outline, holes=[hole], **dimensions)
+                    vertices = np.asarray(mesh.vertices) - [outline[0][0], 0, outline[0][1]]
+                    triangles = vertices[mesh.triangles]
+                    normals = np.cross(triangles[:,1]-triangles[:,0], triangles[:,2]-triangles[:,0])
+                    caps = [(0,1)] if kind == 'polygon' else [(0,-1), (height,1)]
+                    for y, sign in caps:
+                        cap = sign*normals[(triangles[:,:,1] == y).all(axis=1),1]
+                        self.assertEqual(len(cap), 6)
+                        self.assertTrue((cap > 1e-12).all())
+                        self.assertTrue(math.isclose(sum(cap)/2, area, rel_tol=1e-12))
+                    if kind == 'extrude':
+                        edges = Counter((a,b) for face in mesh.triangles
+                                        for a,b in zip(face, face[1:]+face[:1]))
+                        self.assertTrue(all(n == edges[b,a] == 1 for (a,b),n in edges.items()))
+                        volume = np.einsum('ij,ij->i', triangles[:,0], normals).sum()/6
+                        self.assertTrue(math.isclose(volume, area*height, rel_tol=1e-12))
+
+        for kind in ('polygon', 'extrude'):
+            for tip in ([9916,9903], [math.nextafter(distant_hole[0][0], math.inf),9902]):
+                with self.subTest(kind=kind, tip=tip), self.assertRaisesRegex(
+                    RigError, 'Polygon rings touch or intersect'
+                ):
+                    primitive(kind, points=distant_outline, holes=[[tip, *distant_hole[1:]]])
+
+    def test_hole_bridge_can_pass_close_to_an_adjacent_corner(self):
+        from scene3d_geometry import _bridge_holes
+        outline = [[0,0], [80e-6,0], [80e-6,80e-6], [0,80e-6]]
+        hole = [[39e-6,39e-6], [34e-6,35e-6], [8e-6,39e-6]]
+        # The closest bridge runs along x=z. The next hole corner is above
+        # that line by a micrometre in z and does not overlap the bridge.
+        boundary = _bridge_holes(outline+hole, [[0,1,2,3], [4,5,6]])
+        self.assertEqual(boundary, [0,4,5,6,4,0,1,2,3])
 
     def test_float_scaled_holes_keep_nondegenerate_caps(self):
         rings = ([[0,0],[5,0],[5,4],[0,4]], [[2,3],[4,3],[4,2]], [[3,2],[2,1],[3,1]])
@@ -386,6 +433,41 @@ class EnvironmentTests(unittest.TestCase):
                 apply_recipe(root, destination, path, invalid)
             self.assertFalse(destination.exists())
             self.assertEqual(load_project(root)['inventory'], bundle['inventory'])
+
+    def test_regenerating_distant_hole_free_profiles_corrects_legacy_winding(self):
+        points = [[9900,9900], [9899.999975,9899.999998], [9899.999999,9899.999975]]
+        # Face orders and asset IDs captured from the previous generator.
+        fixtures = (
+            ('polygon', (0,), [[2,0,1]], 'mesh-714bf9f96bc08c0154b86dea467213e7',
+             'mesh-fa7771a7a714c97ea684f1b40d9d6b66'),
+            ('extrude', (0,1), [[2,1,0],[5,3,4],[4,3,0],[1,4,0],[5,4,1],[2,5,1],[3,5,2],[0,3,2]],
+             'mesh-3266db3d2e1cc751ccb234896243f97c', 'mesh-e837876e27b79ffd56504ab7b2e70df6'),
+        )
+        for kind, levels, legacy_faces, legacy_id, corrected_id in fixtures:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                source = Path(temp) / 'legacy'
+                output = Path(temp) / 'regenerated'
+                r = recipe('primitive', kind=kind, dimensions={'points': points})
+                legacy_mesh = Mesh([[x,y,z] for y in levels for x,z in points], legacy_faces)
+                with patch('scene3d_environment.primitive', return_value=legacy_mesh):
+                    create_environment(source, r)
+
+                original = load_project(source)
+                source_path = original['project']['scenes'][-1]['path']
+                apply_recipe(source, output, source_path, r)
+                updated = load_project(output)
+                for bundle, expected_id in ((original, legacy_id), (updated, corrected_id)):
+                    path = bundle['project']['scenes'][-1]['path']
+                    node = next(n for n in bundle['documents'][path]['nodes'] if n['id'] == 'test-mesh')
+                    self.assertEqual(node['asset']['id'], expected_id)
+                self.assertEqual(load_project(source)['inventory'], original['inventory'])
+
+                output_path = updated['project']['scenes'][-1]['path']
+                reopened = load_meshes(output, output_path)['test-mesh']
+                triangles = np.asarray(reopened['vertices'])[reopened['triangles']]
+                top = triangles[(triangles[:,:,1] == levels[-1]).all(axis=1)]
+                self.assertEqual(len(top), 1)
+                self.assertGreater(np.cross(top[0,1]-top[0,0], top[0,2]-top[0,0])[1], 0)
 
     def test_publication_requires_recipe_ids_that_fit_scene_metadata_and_nodes(self):
         r=recipe('primitive',kind='box',dimensions={})

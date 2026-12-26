@@ -10,7 +10,8 @@ A recipe contains exactly `id`, `version` (currently integer 1), `seed`
 (unsigned 32-bit integer), `generator`, `parameters`, and `budget` (maximum
 emitted nodes). Published recipe IDs start with a lowercase letter, contain
 only lowercase ASCII letters, digits, and hyphens, and fit within 46 characters.
-Individual generators can impose shorter limits. The same recipe produces the same geometry and node IDs.
+Individual generators can impose shorter limits. Within a generator implementation,
+the same recipe produces the same geometry and node IDs.
 `primitive` accepts `kind` and `dimensions`; the available kinds are box, plane,
 cylinder, cone, sphere, capsule, torus, stairs, ramp, pipe, beam, platform, door,
 window, polygon, extrude, and curve (capped straight spans).
@@ -29,7 +30,11 @@ must be finite and between -10000 m and 10000 m. Repeated and collinear corners 
 rejected. Holes must lie strictly inside the outline. Touching, crossing,
 self-intersecting or nested rings fail validation. The planar polygon faces
 point up. Extrusion produces two caps and walls along every outline and hole
-edge. An empty or omitted hole list preserves legacy simple-outline OBJ bytes.
+edge. An empty hole list is equivalent to omitting it. Winding is computed
+relative to the first corner to reduce rounding error for small outlines far
+from the origin. If the old winding calculation gave the wrong result,
+regenerating a hole-free recipe can change its OBJ bytes and generated asset ID.
+Saved snapshots retain their original meshes and asset IDs.
 
 The issue #61 tests in `test_rig_scene3d_environment` measure cap area, signed
 volume, opening clearance and manifold edge incidence, including a 40 µm square

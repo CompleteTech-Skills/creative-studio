@@ -211,7 +211,7 @@ def _turn(a, b, c):
 
 
 def _oriented_area2(a, b, c):
-    """Signed double area for triangulation decisions on validated float coordinates."""
+    """Signed double area for geometric predicates on validated float coordinates."""
     left = (b[0]-a[0])*(c[1]-a[1])
     right = (b[1]-a[1])*(c[0]-a[0])
     det = left-right
@@ -226,23 +226,28 @@ def _edges(ring):
     return zip(ring, ring[1:]+ring[:1])
 
 
-def _on_segment(a, b, point):
-    return (abs(_turn(a, b, point)) <= _POLYGON_EPS
-            and all(min(x,y)-_POLYGON_EPS <= z <= max(x,y)+_POLYGON_EPS
-                    for x,y,z in zip(a,b,point)))
+def _within_segment_bounds(a, b, point):
+    return all(min(x,y) <= z <= max(x,y) for x,y,z in zip(a,b,point))
 
 
 def _intersects(a, b, c, d):
-    return ((_turn(a,b,c)*_turn(a,b,d) < 0 and _turn(c,d,a)*_turn(c,d,b) < 0)
-            or _on_segment(a,b,c) or _on_segment(a,b,d)
-            or _on_segment(c,d,a) or _on_segment(c,d,b))
+    if any(max(x,y) < min(z,w) or max(z,w) < min(x,y) for x,y,z,w in zip(a,b,c,d)):
+        return False
+    abc, abd = _oriented_area2(a,b,c), _oriented_area2(a,b,d)
+    cda, cdb = _oriented_area2(c,d,a), _oriented_area2(c,d,b)
+    return (((abc < 0 < abd or abd < 0 < abc) and (cda < 0 < cdb or cdb < 0 < cda))
+            or (abc == 0 and _within_segment_bounds(a,b,c))
+            or (abd == 0 and _within_segment_bounds(a,b,d))
+            or (cda == 0 and _within_segment_bounds(c,d,a))
+            or (cdb == 0 and _within_segment_bounds(c,d,b)))
 
 
 def _contains(ring, point):
     # Boundaries are already disjoint. Half-open crossings count vertices once.
-    x, z = point
+    z = point[1]
+    # On an upward edge a point left of the edge has the crossing to its right.
     return sum((a[1] > z) != (b[1] > z)
-               and x < a[0] + (z-a[1])*(b[0]-a[0])/(b[1]-a[1])
+               and ((_oriented_area2(a,b,point) > 0) == (b[1] > a[1]))
                for a,b in _edges(ring)) % 2 == 1
 
 
@@ -323,7 +328,7 @@ def _bridge_holes(vertices, boundaries):
                 if u in (tip,end) or v in (tip,end):
                     # A shared endpoint is valid, an overlapping edge is not.
                     other = vertices[v if u in (tip,end) else u]
-                    if _on_segment(a,b,other):
+                    if _within_segment_bounds(a,b,other) and _oriented_area2(a,b,other) == 0:
                         break
                 elif _intersects(a,b,vertices[u],vertices[v]):
                     break
@@ -421,7 +426,7 @@ def extrude(points, height=1, holes=()):
     faces = []
     for a,b,c in cap:
         faces.extend([[a,b,c], [n+a,n+c,n+b]])
-    # Keep the original edge order and triangle diagonal for legacy OBJ hashes.
+    # Keep the original edge order and triangle diagonal for simple outlines.
     for ring in boundaries:
         forward = ring[0] < ring[-1]
         ordered = ring if forward else ring[::-1]
