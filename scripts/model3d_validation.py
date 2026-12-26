@@ -134,7 +134,10 @@ class _Snapshot:
                     image.load()
             except ImportError as exc:
                 raise RigError('MODEL3D_DEPENDENCY', 'Pillow is required to inspect source images.') from exc
-            except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
+            except RigError:
+                raise  # A ValueError too; keep its specific code.
+            except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError,
+                    IndexError) as exc:  # Pillow raises the last three for damaged optional PNG chunks.
                 raise RigError('MODEL3D_IMAGE', 'Image payload cannot be decoded safely.', asset=name) from exc
         self.files[name] = dict(record)
         self.aliases[alias] = name

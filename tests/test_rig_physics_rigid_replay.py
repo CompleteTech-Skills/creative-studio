@@ -6,11 +6,13 @@ import ast
 import math
 import os
 import shutil
+import struct
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as p
 from physics_rigid_render import render_direct_cache, _check_report, _unchanged, _renderer_identity, _png
@@ -92,6 +94,21 @@ class ReplayAdmissionTests(unittest.TestCase):
         valid = stream.getvalue(); _png(valid)
         with self.assertRaises(p.BackendError): _png(valid[:24])
         with self.assertRaises(p.BackendError): _png(valid[:50]+b'corrupted')
+
+    def test_damaged_png_color_profile_is_a_structured_replay_failure(self):
+        from PIL import Image
+        stream = BytesIO(); Image.new('RGBA', (128, 128), (0, 0, 0, 0)).save(stream, format='PNG')
+        good = stream.getvalue()
+        def with_profile(data, after_pixels):
+            chunk = struct.pack('>I', len(data))+b'iCCP'+data+struct.pack('>I', zlib.crc32(b'iCCP'+data))
+            return good[:-12]+chunk+good[-12:] if after_pixels else good[:33]+chunk+good[33:]
+        for after_pixels in (False, True):
+            _png(with_profile(b'n\0\0'+zlib.compress(b'profile'*20), after_pixels))
+            for data in (b'', b'n\0', b'n\0\1'):
+                with self.subTest(data=data, after_pixels=after_pixels):
+                    with self.assertRaises(p.BackendError) as caught: _png(with_profile(data, after_pixels))
+                    self.assertEqual(caught.exception.report['code'], 'PHYSICS_REPLAY_FAILED')
+        with patch.object(Image, 'open', side_effect=MemoryError), self.assertRaises(MemoryError): _png(good)
 
     def test_worker_read_sizes_accept_integral_floats_only_within_bounds(self):
         # Extract only the pure size guard; importing the real worker requires bpy.
