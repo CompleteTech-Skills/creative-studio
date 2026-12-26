@@ -43,13 +43,15 @@ before that replacement, the previous index still describes the cache. The next 
 clears abandoned files in `staging/` and blobs absent from the committed index.
 
 Use one spelling for each directory within an artifact. Directory spellings that differ
-only by case or Unicode normalization collide.
+only by case or Unicode normalization collide. Windows device names such as
+`COM¹.txt` and `LPT²` are reserved in every directory.
 
 `fetch` hashes each file while copying it, then publishes the whole directory at once. A
 process killed during `fetch` can leave a `.artifact-*` directory beside the destination.
 Remove that directory manually after the process has stopped. If a blob is missing or
-differs, the result is a miss and every entry that uses the blob is evicted. An unreadable
-index empties the cache. Resource exhaustion during a read raises `CACHE_IO`.
+differs, the result is a miss and every entry that uses the blob is evicted. The cache removes
+an unreadable index before clearing its blobs. If removal fails or a read exhausts
+system resources, the operation raises `CACHE_IO` and preserves the blobs.
 
 Hashes detect damage. Anyone who can write to the directory can also recompute them. On
 POSIX, the cache refuses a directory that other users own or can write to. Each published

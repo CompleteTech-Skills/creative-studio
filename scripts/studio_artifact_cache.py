@@ -37,6 +37,8 @@ TAG = (b'Signature: 8a477f597d28d172789f06886806bc55\n'
 LOCK_NAME = '.cache.rig.lock'  # The sidecar that job_lock creates for root/cache.
 _HASH = re.compile(r'[0-9a-f]{64}')
 _OPERATION = re.compile(r'[a-z0-9][a-z0-9._-]{0,127}')
+# Windows treats superscript digits as device numbers too.
+_NUMBERED_DEVICE = re.compile(r'(?:com|lpt)[0-9¹²³] *(?:[.]|$)', re.IGNORECASE)
 _RESOURCE_ERRORS = {errno.EMFILE, errno.ENFILE, errno.ENOMEM}
 
 
@@ -98,6 +100,8 @@ def _check_names(names):
         path = PurePosixPath(portable_name(name))
         require(len(name) <= 1024 and all(len(part.encode('utf-8')) <= 255 for part in path.parts),
                 'CACHE_FILES', 'An artifact name is too long.', stage=STAGE)
+        require(not any(_NUMBERED_DEVICE.match(part) for part in path.parts),
+                'CACHE_FILES', 'Windows device names cannot be artifacts.', asset=name, stage=STAGE)
         alias = PurePosixPath(unicodedata.normalize('NFC', name).casefold())
         require(alias not in files, 'CACHE_FILES', 'Artifact names collide.', asset=name, stage=STAGE)
         files.add(alias)
@@ -319,7 +323,12 @@ class ArtifactCache:
                 payload = _read(stream, MAX_INDEX_BYTES + 1)
             clock, entries = _decode(payload)
         except (_Damaged, RigError):
-            # Without a trustworthy index nothing can be verified, so start empty.
+            # A transient read failure must not revive references after the sweep.
+            # Invalidation errors propagate to _transaction before any blob is lost.
+            if self._index.is_dir() and not self._index.is_symlink():
+                self._index.rename(self._staging / 'damaged-index')
+            else:
+                self._index.unlink(missing_ok=True)
             clock, entries = 0, {}
         referenced = {record['sha256'] for entry in entries.values() for record in entry['files'].values()}
         self._sweep_blobs(referenced)

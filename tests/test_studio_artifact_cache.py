@@ -221,6 +221,47 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.fetch('b'), {'mesh.glb': b'new'})
         self.assert_consistent()
 
+    def test_directory_in_place_of_index_can_be_rebuilt(self):
+        self.put('a', mesh=b'mesh')
+        index = self.root / 'index.json'
+        index.unlink()
+        index.mkdir()
+        (index / 'debris').touch()
+        self.assertEqual(self.cache.stats()['entries'], 0)
+        self.assertFalse(index.exists())
+        self.assertTrue(self.put('b', mesh=b'new'))
+        self.assert_consistent()
+
+    def test_transient_index_read_error_cannot_revive_swept_entries(self):
+        self.put('a', mesh=b'mesh')
+        empty = dict(entries=0, files=0, bytes=0)
+        with self.fail_read(self.root / 'index.json', errno.EIO):
+            self.assertEqual(self.cache.stats(), empty)
+        self.assertEqual(list((self.root / 'blobs').iterdir()), [])
+        self.assertEqual(self.open().stats(), empty)
+
+    def test_failed_index_invalidation_preserves_blobs(self):
+        self.put('a', mesh=b'mesh')
+        index = self.root / 'index.json'
+        with self.fail_read(index, errno.EIO), mock.patch.object(Path, 'unlink', side_effect=PermissionError):
+            with self.assertRaises(RigError) as caught:
+                self.cache.stats()
+        self.assertEqual(caught.exception.report['code'], 'CACHE_IO')
+        self.assertEqual(self.fetch('a'), {'mesh': b'mesh'})
+
+    def test_windows_devices_are_refused_in_put_and_index(self):
+        source = self.source(b'mesh')
+        record = dict(sha256=self.blob(b'mesh').name, bytes=4)
+        for name in ('COM¹.txt', 'com²', 'maps/CoM³.bin', 'lpt¹', 'LPT².png/base', 'maps/LpT³', 'COM0', 'lpt1 .txt'):
+            with self.subTest(name=name, operation='put'), self.assertRaises(RigError):
+                self.cache.put(key('a'), {name: source})
+            with self.subTest(name=name, operation='load'):
+                self.cache.put(key('a'), {'mesh': source})
+                entry = dict(used=1, files={name: record})
+                (self.root / 'index.json').write_bytes(module._encode(1, {key('a'): entry}))
+                self.assertEqual(self.cache.stats(), dict(entries=0, files=0, bytes=0))
+                self.assertFalse(self.blob(b'mesh').exists())
+
     def test_index_with_a_valid_digest_still_cannot_escape_or_mislead(self):
         self.put('a', mesh_glb=b'mesh')
         record = dict(sha256=hashlib.sha256(b'mesh').hexdigest(), bytes=4)
