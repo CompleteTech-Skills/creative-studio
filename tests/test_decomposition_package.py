@@ -33,6 +33,18 @@ class DecompositionRoundTripTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name)
 
+    def test_manual_run_with_unrelated_foreground_notes(self):
+        _, run, manifest = approved_fixture(self.home)
+        notes = Path('foreground-analysis/notes.txt')
+        (run / notes).parent.mkdir()
+        self.assertEqual(load_decomposition(run), manifest)
+        (run / notes).write_text('Reviewer notes', encoding='utf-8')
+        self.assertEqual(load_decomposition(run), manifest)
+        archive = self.home / 'manual.zip'
+        export_decomposition(run, archive)
+        with zipfile.ZipFile(archive) as package:
+            self.assertEqual(package.read(notes.as_posix()), b'Reviewer notes')
+
     def test_directory_and_zip_preserve_approved_metadata_placements_and_source_bytes(self):
         fixture, run, manifest = approved_fixture(self.home)
         expected_manifest = (run / 'decomposition.json').read_bytes()

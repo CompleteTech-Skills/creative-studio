@@ -534,13 +534,30 @@ SELECTION = obj({'receipt': {'const': RETAINED_RECEIPT}, 'receipt_sha256': HASH,
 SELECTION['properties']['identity_method'] = {'const': SELECTION_IDENTITY}
 
 
+def _has_retained_proposal(retained):
+    # Manual runs may store unrelated files here. Check canonical roles even
+    # when the receipt itself has been removed.
+    if retained.is_symlink():
+        return True
+    if not retained.is_dir():
+        return False
+    masks = retained / 'masks'
+    source = retained / 'source'
+    if masks.is_symlink() or source.is_symlink():
+        return True
+    paths = [retained / RECEIPT_NAME, retained / 'overlay.png', masks / 'overlap.png']
+    paths.extend(masks / f'candidate-{i}.png' for i in range(1, MAX_CANDIDATES + 1))
+    paths.extend(source / ('original' + suffix) for suffix in IMAGE_SUFFIXES)
+    return any(path.exists() or path.is_symlink() for path in paths)
+
+
 def verify_selection(root, manifest, annotation):
     """Verify the retained instance decision separately from current semantic review."""
     missing = object()
     record = annotation.get('extensions', {}).get('foreground_analysis', missing)
     manifest_record = manifest.get('extensions', {}).get('foreground_analysis', missing)
     retained = root / RETAINED_DIRECTORY
-    if record is missing and manifest_record is missing and not (retained.exists() or retained.is_symlink()):
+    if record is missing and manifest_record is missing and not _has_retained_proposal(retained):
         return
     validate_structure(record, SELECTION, 'foreground selection')
     validate_structure(manifest_record, SELECTION, 'manifest foreground selection')

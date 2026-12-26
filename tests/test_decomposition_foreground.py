@@ -15,6 +15,8 @@ from unittest.mock import Mock, patch
 import zlib
 from PIL import Image, ImageCms, ImageDraw, ImageFont, PngImagePlugin
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import decomposition_analysis as analysis
+from decomposition_fixtures import analysis_response
 import decomposition_foreground as fg
 import decomposition_review as review
 from asset_contracts import sha
@@ -463,6 +465,38 @@ class ForegroundContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'review.*32 MiB'):
                     fg.select(self.root, ['candidate-1'], destination)
                 self.assertFalse(destination.exists())
+
+        # Scale the default analysis record limit below the striped annotation.
+        read_bytes = analysis._record_bytes
+        def scaled_read(path, maximum=analysis.MAX_RESPONSE_BYTES):
+            if maximum == analysis.MAX_RESPONSE_BYTES:
+                maximum = annotation_size // 2
+            return read_bytes(path, maximum)
+
+        with patch.object(analysis, '_record_bytes', scaled_read):
+            job = analysis.prepare(run, 'external', enabled=True)
+            response = home / 'response.json'
+            fg.atomic_json(response, analysis_response(job))
+            analysis.ingest(run, job['job'], response)
+            self.assertEqual(analysis.apply(run, job['job'])['status'], 'applied')
+            self.assertEqual(analysis.prepare(run, 'external', enabled=True)['job'], job['job'])
+        self.assertEqual(load_decomposition(run)['extensions']['foreground_analysis']['ambiguous_overlap'],
+                         overlap)
+
+    @requires_foreground_publication
+    def test_stripped_selection_records_rejected(self):
+        run = Path(self.temp.name) / 'selected'
+        manifest = fg.select(self.root, ['candidate-1'], run)
+        path = run / manifest['annotation']['path']
+        annotation = json.loads(path.read_bytes())
+        for item in (manifest, annotation):
+            del item['extensions']['foreground_analysis']
+        fg.atomic_json(path, annotation)
+        manifest['annotation']['sha256'] = sha(path)
+        save_manifest(run, manifest, transactional=False)
+        self.assert_load_and_export_reject(run, 'foreground selection')
+        (run / fg.RETAINED_RECEIPT).unlink()
+        self.assert_load_and_export_reject(run, 'foreground selection')
 
     @requires_foreground_publication
     def test_selected_lineage_survives_package_round_trip_and_manual_correction(self):
