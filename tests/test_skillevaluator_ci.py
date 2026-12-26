@@ -24,29 +24,45 @@ class GateTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.reports = self.root / 'reports'
         self.reports.mkdir()
+        self.skill = self.root / 'skill'
+        self.skill.mkdir()
+        (self.skill / 'SKILL.md').touch()
+        (self.skill / 'sample file.txt').touch()
+        (self.skill / 'other.txt').touch()
+        for args in (('init', '--quiet'), ('add', '.'),
+                     ('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                      '-c', 'commit.gpgsign=false',
+                      'commit', '--quiet', '-m', 'Fixture')):
+            subprocess.run(['git', *args], cwd=self.skill, capture_output=True, check=True)
 
     def write(self, *, status='passed', incomplete=(), successful=None, base=BASE,
-              finding_message='Check this line'):
+              finding_message='Check this line', score=None, finding_path='sample file.txt',
+              finding_uri='sample%20file.txt', finding_line=3, category='SECURITY', check='check: example',
+              independent_errors=0, independent_warnings=0):
         passed = status == 'passed'
         quality_passed = status != 'failed'
-        quality = dict(overall_score=80 if quality_passed else 77.5, grade='B' if quality_passed else 'C')
+        if score is None:
+            score = 80 if quality_passed else 77.5
+        quality = dict(overall_score=score, grade='B' if quality_passed else 'C', skill_name='hatch-pet')
         findings, sarif_results, rules = [], [], []
         if status == 'failed':
             # Two distinct findings share an ID. The last descriptor wins, and
             # INFO is emitted in SARIF even though the severity totals exclude it.
-            check = 'check: example'
-            rule_id = 'SECURITY/check-example'
-            for severity, level, path in (('high', 'error', 'sample file.txt'), ('info', 'note', '')):
-                metadata = {'detail': finding_message} if path else None
-                findings.append(dict(category='SECURITY', check_name=check, severity=severity,
-                                     message=finding_message, file_path=path, line_number=3 if path else None,
+            rule_id = 'SECURITY/' + re.sub(r'[^A-Za-z0-9._/-]+', '-', check).strip('-')
+            for severity, level in (('high', 'error'), ('info', 'note')):
+                located = severity == 'high'
+                metadata = {'detail': finding_message} if located else None
+                findings.append(dict(category=category, check_name=check, severity=severity,
+                                     message=finding_message, file_path=finding_path if located else '',
+                                     line_number=finding_line if located else None,
                                      line_content=None, metadata=metadata))
-                properties = dict(category='SECURITY', validator='SECURITY', checkName=check, severity=severity)
+                properties = dict(category=category, validator='SECURITY', checkName=check, severity=severity)
                 if metadata:
                     properties['metadata'] = metadata
-                message = finding_message if path else f'{finding_message} {SKILL_WIDE_NOTE}'
-                location = dict(artifactLocation=dict(uri='sample%20file.txt' if path else 'SKILL.md'),
-                                region=dict(startLine=3 if path else 1))
+                message = finding_message if located else f'{finding_message} {SKILL_WIDE_NOTE}'
+                location = dict(artifactLocation=dict(uri=finding_uri if located else 'SKILL.md'))
+                if not located or finding_line is not None:
+                    location['region'] = dict(startLine=int(finding_line) if located else 1)
                 sarif_results.append(dict(ruleId=rule_id, level=level, message=dict(text=message),
                                           properties=properties, locations=[dict(physicalLocation=location)]))
             rules.append(dict(id=rule_id, name=check, shortDescription=dict(text=check),
@@ -59,6 +75,11 @@ class GateTests(unittest.TestCase):
                    dict(validator='DEPENDENCY', status='skipped', skipped=True, incomplete_scans=[], findings=[])]
         report = dict(overall_passed=passed, overall_status=status, incomplete_scans=list(incomplete),
                       severity_counts=dict(critical=0, high=int(bool(findings)), medium=0, low=0),
+                      finding_counts=dict(unique_findings=int(bool(findings)), distinct_occurrences=len(findings),
+                                          raw_occurrences=len(findings), duplicates_removed=0,
+                                          unique_by_severity=dict(critical=0, high=int(bool(findings)), medium=0)),
+                      message_counts=dict(independent_errors=independent_errors,
+                                          independent_warnings=independent_warnings),
                       quality_summary=[quality], total_validators=len(results), results=results)
         successful = not incomplete if successful is None else successful
         sarif = {'version': '2.1.0', '$schema': SCHEMA, 'runs': [
@@ -71,9 +92,23 @@ class GateTests(unittest.TestCase):
         scanners = '**Incomplete scanners:** ' + ', '.join(incomplete) + '\n' if incomplete else ''
         security_heading = {'failed': '❌', 'incomplete': '⚠️ INCOMPLETE', 'passed': '✅'}[security_status]
         quality_heading = '❌' if status == 'failed' else '✅'
+        issues = '1 unique finding (1 high) / 2 occurrences / 2 raw records' if findings else (
+            '0 unique findings / 0 occurrences / 0 raw records')
+        if independent_errors or independent_warnings:
+            independent = ' and '.join(f'{count} {noun}' + ('s' if count != 1 else '')
+                                       for count, noun in ((independent_errors, 'error'),
+                                                           (independent_warnings, 'warning')) if count)
+            issues = (f'{issues}; ' if findings else '') + independent + ' without a finding'
+        reconciliation = '## Finding Reconciliation\n\n| Finding ID | Severity |\n\n' if findings else ''
         markdown = ('# SkillEvaluator Validation Report\n\n'
                     f'**Status:** {label}\n\n## Summary\n\n| Validator Results | {len(results)} |\n'
-                    f'| ⚠️ Incomplete | {int(bool(incomplete))} |\n\n## Results\n\n'
+                    f'| ⚠️ Incomplete | {int(bool(incomplete))} |\n| Total Issues | {issues} |\n'
+                    '| Duplicate Occurrences Reconciled | 0 |\n\n'
+                    f'{reconciliation}## Quality Score\n\n'
+                    '| Skill | Score | Grade | Type | Correctness | Discoverability | Reliability | Efficiency |\n'
+                    '|-------|-------|-------|------|-------------|-----------------|-------------|------------|\n'
+                    f'| hatch-pet | {score:.1f} | {quality["grade"]} | — | 0.0 | 0.0 | 0.0 | 0.0 |\n\n'
+                    '## Results\n\n'
                     f'### {security_heading} SECURITY\n\n{scanners}\n'
                     f'### {quality_heading} {quality["grade"]} QUALITY\n\n- Quality check finished\n\n'
                     '### ⏭️ SKIPPED DEPENDENCY\n\n- Skip reason: No dependencies\n\n'
@@ -89,9 +124,12 @@ class GateTests(unittest.TestCase):
     def gate(self, status, mode='advisory', *, minimum='80'):
         summary = self.root / 'summary'
         summary.write_text('', encoding='utf-8')
+        output = self.root / 'output'
+        output.write_text('', encoding='utf-8')
         result = subprocess.run([sys.executable, '-I', str(GATE), str(self.reports), status, mode, str(self.root / 'public')],
-                                env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary), 'TIER1_MIN_SCORE': minimum},
-                                capture_output=True, text=True, timeout=60)
+                                env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary),
+                                     'GITHUB_OUTPUT': str(output), 'TIER1_MIN_SCORE': minimum},
+                                cwd=self.skill, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.stderr, '')
         return result.returncode, summary.read_text(encoding='utf-8')
 
@@ -238,6 +276,36 @@ class GateTests(unittest.TestCase):
                 with self.subTest(mode=mode, status=status, changed=changed):
                     self.assertEqual(self.gate('0' if status == 'passed' else '1', mode), (2, ''))
 
+    def test_markdown_score_agrees_at_export_precision(self):
+        self.write(score=80.04)
+        self.assertEqual(self.gate('0', 'enforce')[0], 0)
+        path = self.reports / (BASE + '.md')
+        markdown = path.read_text(encoding='utf-8')
+        for row in ('| hatch-pet | 89.0 | B |', '| hatch-pet | 80.04 | B |', '| hatch-pet | N/A | B |'):
+            path.write_text(markdown.replace('| hatch-pet | 80.0 | B |', row), encoding='utf-8')
+            for mode in ('advisory', 'enforce'):
+                with self.subTest(mode=mode, row=row):
+                    self.assertEqual(self.gate('0', mode), (2, ''))
+
+    def test_markdown_finding_totals_agree_with_json(self):
+        self.write(status='failed', independent_errors=1, independent_warnings=2)
+        self.assertEqual(self.gate('1')[0], 0)
+        path = self.reports / (BASE + '.md')
+        markdown = path.read_text(encoding='utf-8')
+        for original, changed in (('1 unique finding', '2 unique findings'),
+                                  ('1 high', '1 medium'),
+                                  ('2 occurrences', '3 occurrences'),
+                                  ('2 raw records', '1 raw record'),
+                                  ('2 warnings', '1 warning'),
+                                  ('Reconciled | 0', 'Reconciled | 1'),
+                                  ('| Total Issues |', '| Other |')):
+            path.write_text(markdown.replace(original, changed), encoding='utf-8')
+            for mode in ('advisory', 'enforce'):
+                with self.subTest(mode=mode, changed=changed):
+                    self.assertEqual(self.gate('1', mode), (2, ''))
+        self.write(status='incomplete', incomplete=['skillspector'], independent_warnings=1)
+        self.assertEqual(self.gate('1')[0], 0)
+
     def test_sarif_rules_and_results_agree_with_json_findings(self):
         cases = {
             'empty results': lambda run: run['results'].clear(),
@@ -257,6 +325,62 @@ class GateTests(unittest.TestCase):
                 with self.subTest(mode=mode, case=name):
                     self.assertEqual(self.gate('1', mode), (2, ''))
 
+    def test_sarif_locations_agree_with_json_even_when_messages_match(self):
+        cases = {
+            'wrong file': [{'physicalLocation': {'artifactLocation': {'uri': 'other.txt'},
+                                                 'region': {'startLine': 3}}}],
+            'wrong line': [{'physicalLocation': {'artifactLocation': {'uri': 'sample%20file.txt'},
+                                                 'region': {'startLine': 99}}}],
+            'missing region': [{'physicalLocation': {'artifactLocation': {'uri': 'sample%20file.txt'}}}],
+            'malformed location': [{'physicalLocation': None}],
+            'empty locations': [],
+        }
+        for name, locations in cases.items():
+            self.write(status='failed')
+            self.edit_json('.sarif.json', lambda document: document['runs'][0]['results'][0].update(locations=locations))
+            for mode in ('advisory', 'enforce'):
+                with self.subTest(mode=mode, case=name):
+                    self.assertEqual(self.gate('1', mode), (2, ''))
+
+    def test_sarif_uses_exporter_path_and_line_encoding(self):
+        for path, uri, line in (('nested\\café #%.md', 'nested/caf%C3%A9%20%23%25.md', '3'),
+                                ('notes:v2.md', './notes:v2.md', None),
+                                (str(self.skill / 'sample file.txt'), 'sample%20file.txt', 3),
+                                (str(self.root / 'outside file.txt'), (self.root / 'outside file.txt').as_uri(), 2)):
+            with self.subTest(path=path, line=line):
+                self.write(status='failed', finding_path=path, finding_uri=uri, finding_line=line)
+                self.assertEqual(self.gate('1')[0], 0)
+
+    def test_sarif_manifest_anchor_is_required_only_for_skill_wide_findings(self):
+        self.write(status='failed')
+        self.edit_json('.json', lambda report: report['results'][0]['findings'][1].update(file_path='.'))
+        self.assertEqual(self.gate('1')[0], 0)
+
+        def edit_anchor(document, **fields):
+            location = document['runs'][0]['results'][1]['locations'][0]['physicalLocation']
+            location.update(fields)
+
+        self.edit_json('.sarif.json', lambda document: edit_anchor(document, artifactLocation={'uri': 'other/SKILL.md'}))
+        self.assertEqual(self.gate('1'), (2, ''))
+        self.write(status='failed')
+        self.edit_json('.sarif.json', lambda document: edit_anchor(document, region={'startLine': True}))
+        self.assertEqual(self.gate('1'), (2, ''))
+        self.edit_json('.json', lambda report: report['results'][0]['findings'][1].update(file_path='other.txt'))
+        self.edit_json('.sarif.json', lambda document: edit_anchor(document, region={'startLine': 1}))
+        self.assertEqual(self.gate('1'), (2, ''))
+
+    def test_skill_wide_location_falls_back_to_the_root_without_a_manifest(self):
+        (self.skill / 'SKILL.md').unlink()
+        self.write(status='failed')
+
+        def use_root(document):
+            result = document['runs'][0]['results'][1]
+            result['message']['text'] = 'Check this line'
+            result['locations'] = [{'physicalLocation': {'artifactLocation': {'uri': '.'}}}]
+
+        self.edit_json('.sarif.json', use_root)
+        self.assertEqual(self.gate('1')[0], 0)
+
     def test_json_finding_totals_agree_with_the_finding_records(self):
         self.write(status='failed')
         self.edit_json('.json', lambda report: report['results'][0]['findings'].clear())
@@ -271,21 +395,81 @@ class GateTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual(self.gate('1', mode), (2, ''))
 
-    def test_public_bundle_excludes_finding_text_and_log(self):
+    def test_raw_finding_total_includes_informational_records(self):
+        self.write(status='failed')
+        self.edit_json('.json', lambda report: report['finding_counts'].update(raw_occurrences=1))
+        path = self.reports / (BASE + '.md')
+        path.write_text(path.read_text(encoding='utf-8').replace('2 raw records', '1 raw record'), encoding='utf-8')
+        self.assertEqual(self.gate('1'), (2, ''))
+
+    def test_public_bundle_excludes_finding_text_private_locations_and_log(self):
         email = 'person@example.invalid'
-        self.write(status='failed', finding_message=email)
+        self.write(status='failed', finding_message=email, finding_path=email + '.txt',
+                   finding_uri=email + '.txt', check=email, category=email)
         for suffix in ('.json', '.sarif.json'):
             self.edit_json(suffix, lambda data: data.update(finding_metadata={'message': email, 'nested': [email]}))
+        self.edit_json('.json', lambda data: data['results'][0]['findings'][0].update(line_content=email))
+        self.edit_json('.sarif.json', lambda data: data['runs'][0]['results'][0]['locations'][0]
+                       ['physicalLocation']['region'].update(snippet={'text': email}))
         path = self.reports / (BASE + '.md')
         path.write_text(path.read_text(encoding='utf-8').replace('\n---\n', '\nFinding: ' + email + '\n\n---\n'), encoding='utf-8')
         (self.reports / 'console.log').write_text(email, encoding='utf-8')
         code, summary = self.gate('1')
         self.assertEqual(code, 0)
         public = self.root / 'public'
-        self.assertEqual({p.name for p in public.iterdir()}, {'summary.json', 'summary.md'})
+        self.assertEqual({p.name for p in public.iterdir()}, {'summary.json', 'summary.md', 'findings.json'})
         self.assertNotIn(email, summary)
         for path in public.iterdir():
             self.assertNotIn(email, path.read_text(encoding='utf-8'))
+        index = json.loads((public / 'findings.json').read_text(encoding='utf-8'))
+        self.assertEqual(index['findings'], [{'category': 'other', 'severity': severity}
+                                            for severity in ('high', 'info')])
+
+    def test_public_index_distinguishes_equal_severity_findings_at_different_sources(self):
+        self.write(status='failed')
+        self.assertEqual(self.gate('1')[0], 0)
+        public = self.root / 'public'
+        index = public / 'findings.json'
+        first = json.loads(index.read_text(encoding='utf-8'))
+        summary = (public / 'summary.json').read_bytes()
+        self.write(status='failed', finding_path='other.txt', finding_uri='other.txt')
+        self.assertEqual(self.gate('1')[0], 0)
+        second = json.loads(index.read_text(encoding='utf-8'))
+        self.assertEqual((public / 'summary.json').read_bytes(), summary)
+        tree = subprocess.check_output(['git', 'ls-tree', '-rz', '--name-only', first['revision']],
+                                       cwd=self.skill).split(b'\0')
+        for report, name in ((first, b'sample file.txt'), (second, b'other.txt')):
+            high, info = report['findings']
+            self.assertEqual((high['severity'], tree[high['file_index']], high['line']), ('high', name, 3))
+            self.assertEqual(info, {'category': 'SECURITY', 'severity': 'info'})
+
+    def test_public_index_uses_reviewed_check_names_and_hides_sensitive_coordinates(self):
+        public = self.root / 'public'
+        cases = (('PII', 'emails', 'emails'), ('SECRET', 'example-credential', None),
+                 ('SCRIPT_LINT', 'magic_numbers', 'magic_numbers'))
+        for category, check, public_check in cases:
+            with self.subTest(category=category):
+                self.write(status='failed', category=category, check=check)
+                self.assertEqual(self.gate('1')[0], 0)
+                high = json.loads((public / 'findings.json').read_text(encoding='utf-8'))['findings'][0]
+                self.assertEqual(high.get('check'), public_check)
+                self.assertEqual('file_index' in high, category == 'SCRIPT_LINT')
+                self.assertEqual('line' in high, category == 'SCRIPT_LINT')
+        self.write(status='failed', category='SCRIPT_LINT', check='magic_numbers',
+                   finding_path='untracked.py', finding_uri='untracked.py')
+        self.assertEqual(self.gate('1')[0], 0)
+        high = json.loads((public / 'findings.json').read_text(encoding='utf-8'))['findings'][0]
+        self.assertEqual(high, {'category': 'SCRIPT_LINT', 'severity': 'high', 'check': 'magic_numbers'})
+
+    def test_public_bundle_is_ready_only_after_an_accepted_report(self):
+        output = self.root / 'output'
+        self.write(status='failed')
+        self.assertEqual(self.gate('1', 'enforce')[0], 1)
+        self.assertEqual(output.read_text(encoding='utf-8'), 'bundle_ready=true\n')
+        for status in ('137', 'unavailable'):
+            with self.subTest(status=status):
+                self.gate(status)
+                self.assertEqual(output.read_text(encoding='utf-8'), '')
 
     def test_unknown_mode_fails(self):
         self.write()
@@ -332,7 +516,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(re.findall(r'(?m)^ *permissions:\n((?: +\S.*\n)+?)(?=\S)', self.text), ['  contents: read\n'])
         self.assertNotIn(': write', self.text)
         self.assertNotIn('github.token', self.text)
-        self.assertIn('path: ${{ runner.temp }}/skillevaluator-public/\n', self.text)
+        paths = re.findall(r'(?m)^ {10,12}(\$\{\{ runner\.temp \}\}/skillevaluator-public/[^\n]+)$', self.text)
+        self.assertEqual(paths, [f'${{{{ runner.temp }}}}/skillevaluator-public/{name}'
+                                 for name in ('summary.json', 'summary.md', 'findings.json')])
+        self.assertIn("if: ${{ !cancelled() && steps.verdict.outputs.bundle_ready == 'true' }}", self.text)
         self.assertIn('if: ${{ always() }}', self.text)
         self.assertIn('rm -rf "$RUNNER_TEMP/skillevaluator"', self.text)
 

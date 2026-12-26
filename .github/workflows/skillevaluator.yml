@@ -85,15 +85,18 @@ jobs:
           SCAN_STATUS: ${{ steps.scan.outputs.status }}
         working-directory: ${{ env.SKILL_NAME }}
         run: python -I .github/scripts/skillevaluator_gate.py "$RUNNER_TEMP/skillevaluator" "$SCAN_STATUS" "$TIER1_MODE" "$RUNNER_TEMP/skillevaluator-public"
-      # Raw reports and logs can contain personal information. Only the allowlisted
-      # aggregate summary is published; raw evidence stays on the runner temporarily.
-      - name: Retain the aggregate summary
-        if: ${{ !cancelled() && steps.verdict.outcome != 'skipped' && steps.scan.outputs.status != 'unavailable' }}
+      # Publish the aggregate summary and privacy-filtered finding index.
+      # Raw reports and logs stay in the job's private temporary directory.
+      - name: Retain the summary and finding index
+        if: ${{ !cancelled() && steps.verdict.outputs.bundle_ready == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: skillevaluator-tier1-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/skillevaluator-public/
-          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/skillevaluator-public/summary.json
+            ${{ runner.temp }}/skillevaluator-public/summary.md
+            ${{ runner.temp }}/skillevaluator-public/findings.json
+          if-no-files-found: error
           retention-days: 30
       - name: Remove raw scan evidence
         if: ${{ always() }}
