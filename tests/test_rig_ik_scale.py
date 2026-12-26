@@ -1,14 +1,15 @@
 """Non-uniform bone scale must never surface from IK as a mesh defect (#662)."""
 from copy import deepcopy
+import math
 import unittest
 
 import numpy as np
 
 from test_rig_math import chain_skeleton
 from rig_errors import RigError
-from rig_ik import match_fk_to_ik, solve_ik
+from rig_ik import _scaled_segment_rotation, _scales_uniformly, match_fk_to_ik, solve_ik
 from rig_math import axis_angle, decompose
-from rig_skeleton import evaluate_fk, neutral_pose
+from rig_skeleton import evaluate_fk, neutral_pose, skeleton_from_heads
 from test_rig_controls import ik_chain
 
 SOLVERS = ('two-bone', 'fabrik')
@@ -24,6 +25,68 @@ def scaled_pose(skeleton, scales, bends=()):
 
 
 class RigIkScaleTests(unittest.TestCase):
+    def test_fold_preserves_half_turn_allowed_by_hinge(self):
+        skeleton = chain_skeleton()
+        pose = scaled_pose(skeleton, dict(b0=[1., 2., 1.]), dict(b0=([0, 1, 0], math.pi / 2)))
+        hinge = dict(schema_version=1, id='hinge', bone='b1', type='hinge',
+                     axis=[1, 0, 0], minimum=-math.pi, maximum=math.pi)
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                result = solve_ik(skeleton, pose, ik_chain(solver=solver), [0, 0, 0],
+                                  pole=[0, 1, 0], constraints=[hinge])
+                self.assertTrue(result.converged, result.report())
+                np.testing.assert_allclose(evaluate_fk(skeleton, result.pose)['b2'][:3, 3], [0, 0, 0], atol=1e-5)
+
+    def test_large_finite_parent_frame_has_structured_result(self):
+        skeleton = chain_skeleton(4)
+        pose = scaled_pose(skeleton, dict(b0=[1e155, 1, 1]), dict(b1=([0, 1, 0], math.pi / 4)))
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                chain = dict(ik_chain(solver=solver), bones=['b1', 'b2', 'b3'])
+                try:
+                    result = solve_ik(skeleton, pose, chain, [0, 2, 1])
+                    self.assertTrue(math.isfinite(result.residual_m))
+                except RigError as exc:
+                    self.assertIn(exc.report['code'], ('RIG_SHEAR', 'RIG_IK_SCALE', 'RIG_SINGULAR_TRANSFORM'))
+
+        for frame in (np.zeros((3, 3)), np.full((3, 3), np.inf)):
+            with self.subTest(frame=frame):
+                with self.assertRaises(RigError) as caught:
+                    _scales_uniformly(frame)
+                self.assertEqual(caught.exception.report['code'], 'RIG_SINGULAR_TRANSFORM')
+        with self.assertRaises(RigError) as caught:
+            _scaled_segment_rotation(np.diag([1., 1., 0.]), skeleton['bones'][1], {},
+                                     np.array([0., 1., 0.]), np.array([0., 1., 0.]), 1e-5)
+        self.assertEqual(caught.exception.report['code'], 'RIG_SINGULAR_TRANSFORM')
+
+    def test_rounded_scale_miss_reports_segment(self):
+        skeleton = chain_skeleton()
+        pose = scaled_pose(skeleton, dict(b0=[1, 1.0000005, 1]))
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                declaration = dict(ik_chain(solver=solver), tolerance=1e-7)
+                error = self.assert_scale_error(skeleton, pose, declaration, [1, 1, 0], pole=[1, 0, 0])
+                self.assertEqual(error.report['asset'], 'b1')
+
+    def test_constraint_shear_identifies_separate_branch(self):
+        specs = [dict(id=f'b{i}', parent=f'b{i-1}' if i else None,
+                      head=[0, i, 0], tail=[0, i+1, 0]) for i in range(3)]
+        specs += [dict(id='other', parent='b0', head=[3, 0, 0], tail=[3, 1, 0]),
+                  dict(id='child', parent='other', head=[3, 1, 0], tail=[3, 2, 0])]
+        for spec in specs:
+            spec.update(role=spec['id'], deform=True)
+        skeleton = skeleton_from_heads(specs, source='procedural-fixture', reference='branch', confidence=1.)
+        pose = scaled_pose(skeleton, dict(other=[1, 2, 1]), dict(child=([0, 0, 1], .6)))
+        aim = dict(schema_version=1, id='aim', bone='child', type='aim', axis=[0, 1, 0], point=[4, 3, 0])
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                error = self.assert_scale_error(skeleton, pose, ik_chain(solver=solver), [1, 1, 0], constraints=[aim])
+                self.assertEqual(error.report['asset'], 'child')
+                self.assertIn('ancestors', error.report['correction'])
+                copy = dict(schema_version=1, id='copy', bone='b2', type='copy-rotation', target='child')
+                error = self.assert_scale_error(skeleton, pose, ik_chain(solver=solver), [1, 1, 0], constraints=[copy])
+                self.assertEqual(error.report['asset'], 'child')
+
     def assert_scale_error(self, *args, **options):
         with self.assertRaises(RigError) as caught:
             solve_ik(*args, **options)

@@ -306,7 +306,7 @@ SCALE_CORRECTION = 'Use uniform scale on the IK chain bones and their ancestors,
 
 
 @contextmanager
-def _scale_diagnostics(chain: dict):
+def _scale_diagnostics(asset: str | None):
     """Report frames sheared by a rotated non-uniform scale as a scale limit.
 
     decompose() describes shear as a mesh defect. While solving IK the mesh is
@@ -315,10 +315,10 @@ def _scale_diagnostics(chain: dict):
     try:
         yield
     except RigError as exc:
-        if exc.report['code'] != 'RIG_SHEAR':
+        if exc.report['code'] != 'RIG_SHEAR' or asset is None:
             raise
         raise RigError('RIG_IK_SCALE', 'Non-uniform bone scale shears a frame that this IK solve must orient.',
-                       asset=chain['id'], correction=SCALE_CORRECTION) from exc
+                       asset=asset, correction='Use uniform scale on this bone and its ancestors, or choose a pose their scale permits.') from exc
 
 
 def _scales_uniformly(frame: np.ndarray) -> bool:
@@ -328,7 +328,14 @@ def _scales_uniformly(frame: np.ndarray) -> bool:
     this squared-stretch spread. The bound stays inside the 1e-6 that decompose()
     accepts, so imported single-precision scales keep the rigid solution.
     """
-    stretches = np.linalg.eigvalsh(frame.T @ frame)
+    bound = float(np.max(np.abs(frame)))
+    require(math.isfinite(bound) and bound > 0, 'RIG_SINGULAR_TRANSFORM',
+            'IK needs a finite, invertible parent transform.')
+    frame = frame / bound
+    try:
+        stretches = np.linalg.eigvalsh(frame.T @ frame)
+    except np.linalg.LinAlgError as exc:
+        raise RigError('RIG_SINGULAR_TRANSFORM', 'IK needs a usable parent transform.') from exc
     return bool(stretches[2] - stretches[0] <= 1.5e-6 * stretches[1])
 
 
@@ -343,7 +350,12 @@ def _scaled_segment_rotation(frame, bone, override, offset, desired, tolerance):
     """
     seed = {**bone['rest'], **override}
     source = np.asarray(seed['scale']) * offset
-    wanted = np.linalg.solve(frame, desired)
+    try:
+        wanted = np.linalg.solve(frame, desired)
+    except np.linalg.LinAlgError as exc:
+        raise RigError('RIG_SINGULAR_TRANSFORM', 'IK needs an invertible parent transform.') from exc
+    require(np.isfinite(wanted).all() and np.max(np.abs(wanted)) > 0,
+            'RIG_SINGULAR_TRANSFORM', 'IK needs a usable parent transform.')
     swing = qbetween(qmatrix(seed['rotation']) @ (source / np.max(np.abs(source))),
                      wanted / np.max(np.abs(wanted)))
     rotation = quaternion(qmul(swing, seed['rotation']))
@@ -370,6 +382,20 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
             child = names[i+1]
             offset = vector({**bones[child]['rest'], **result['bones'].get(child, {})}['translation'])
             override = result['bones'].setdefault(name, {})
+            # Preserve the original world-space swing when it really places the
+            # segment. In a half turn, its twist can be essential to a hinge.
+            try:
+                world_q = qmul(qbetween(current, desired), decompose(world[name])['rotation'])
+                parent_q = decompose(world[parent])['rotation']
+                candidate = quaternion(qmul(qinverse(parent_q), world_q))
+                seed = {**bones[name]['rest'], **override}
+                placed = world[parent][:3, :3] @ qmatrix(candidate) @ (np.asarray(seed['scale']) * offset)
+                if np.linalg.norm(placed - desired) <= tolerance:
+                    override['rotation'] = candidate.tolist()
+                    continue
+            except RigError as exc:
+                if exc.report['code'] not in ('RIG_SHEAR', 'RIG_SINGULAR_TRANSFORM'):
+                    raise
             rotation, error = _scaled_segment_rotation(
                 world[parent][:3, :3], bones[name], override, offset, desired, tolerance)
             override['rotation'] = rotation.tolist()
@@ -378,6 +404,20 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
         world_q = qmul(qbetween(current, desired), decompose(world[name])['rotation'])
         parent_q = decompose(world[parent])['rotation'] if parent else [0, 0, 0, 1]
         result['bones'].setdefault(name, {})['rotation'] = quaternion(qmul(qinverse(parent_q), world_q)).tolist()
+        if parent:
+            # Keep the rigid path for rounded scales, but remember a real
+            # segment placement error if the final endpoint also misses.
+            frame = world[parent][:3, :3]
+            normalized = frame / np.max(np.abs(frame))
+            gram = normalized.T @ normalized
+            if np.max(np.abs(gram - np.eye(3) * np.trace(gram) / 3)) > 32 * np.finfo(float).eps:
+                placed_world = evaluate_fk(skeleton, result)
+                placed = placed_world[names[i+1]][:3, 3] - placed_world[name][:3, 3]
+                if np.linalg.norm(placed - desired) > tolerance:
+                    scale_error = scale_error or RigError(
+                        'RIG_IK_SCALE', 'Non-uniform bone scale changes the length of a rotated IK segment.',
+                        asset=name, expected=float(np.linalg.norm(desired)),
+                        observed=float(np.linalg.norm(placed)), correction=SCALE_CORRECTION)
     return result, scale_error
 
 
@@ -433,21 +473,47 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
                if orientation is not None else len(constrained))
     prefix, suffix = constrained[:barrier], constrained[barrier:]
 
-    @_scale_diagnostics(chain)
     def apply_pass(current):
         applied = []
+        def apply_ordered(current, constraints):
+            changes = []
+            for constraint in constraints:
+                try:
+                    current, found = apply_constraints(skeleton, current, [constraint], ordered=True)
+                    changes.extend(found)
+                except RigError as exc:
+                    if exc.report['code'] != 'RIG_SHEAR':
+                        raise
+                    world = evaluate_fk(skeleton, current)
+                    bone = next(b for b in skeleton['bones'] if b['id'] == constraint['bone'])
+                    candidates = [bone['id']]
+                    if constraint['type'] == 'copy-rotation':
+                        candidates.append(constraint['target'])
+                    if constraint['type'] in ('aim', 'copy-rotation') and bone['parent']:
+                        candidates.append(bone['parent'])
+                    for name in candidates:
+                        try:
+                            with _scale_diagnostics(name):
+                                decompose(world[name])
+                        except RigError as identified:
+                            if identified.report['code'] == 'RIG_IK_SCALE':
+                                raise identified from exc
+                            raise
+                    raise
+            return current, changes
         if prefix:
-            current, applied = apply_constraints(skeleton, current, prefix, ordered=True)
+            current, applied = apply_ordered(current, prefix)
         if orientation is not None:
             # All endpoint ancestors/targets precede the barrier. Convert the
             # world goal using their finalized FK before limits and followers.
             world = evaluate_fk(skeleton, current)
             parent = next(b['parent'] for b in skeleton['bones'] if b['id'] == names[-1])
-            parent_q = decompose(world[parent])['rotation'] if parent else [0, 0, 0, 1]
+            with _scale_diagnostics(parent):
+                parent_q = decompose(world[parent])['rotation'] if parent else [0, 0, 0, 1]
             current['bones'].setdefault(names[-1], {})['rotation'] = quaternion(
                 qmul(qinverse(parent_q), quaternion(orientation))).tolist()
         if suffix:
-            current, following = apply_constraints(skeleton, current, suffix, ordered=True)
+            current, following = apply_ordered(current, suffix)
             applied.extend(following)
         return current, applied
 
@@ -550,7 +616,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
     final = evaluate_fk(skeleton, result)[names[-1]]
     error = float(np.linalg.norm(final[:3, 3]-target))
     if scale_error and error > tolerance:raise scale_error
-    with _scale_diagnostics(chain):
+    with _scale_diagnostics(names[-1]):
         orientation_error = (qangle(decompose(final)['rotation'], orientation)
                              if orientation is not None else None)
     converged = reachable and error <= tolerance and (orientation_error is None or orientation_error <= 1e-5)
