@@ -104,13 +104,15 @@ def _obj_payloads(geometry, limits):
     return payloads
 
 
-def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', limits=None, editable=None, source_snapshot=None):
+def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', limits=None, editable=None, source_snapshot=None,
+                variants=None):
     """Publish standalone native geometry as model.glb/.gltf or model.obj+MTL.
 
     No skin, animation, hierarchy or source polygon topology is implied by a
     Geometry value. Callers with those records must use their owning exporter.
     Native identities are additionally recorded in the hash-bound manifest;
     OBJ itself has object/material names rather than native mesh identifiers.
+    ``variants`` (lookdev_gltf_variants.MaterialVariants) adds looks to GLB/glTF.
     """
     require(limits is None or isinstance(limits, dict), 'MODEL3D_EXPORT_LIMIT', 'Limits must be a mapping.')
     overrides = limits or {}
@@ -123,6 +125,7 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
         limits[key] = int(value)
     validate_geometry(geometry, limits)
     require(format in ('obj', 'glb', 'gltf'), 'MODEL3D_EXPORT_FORMAT', 'Choose obj, glb or gltf.')
+    require(variants is None or format != 'obj', 'MODEL3D_EXPORT_LOSS', 'OBJ cannot preserve material variants.')
     require(geometry.vertex_count*2000 + geometry.triangle_count*500
             + sum(len(i.data)*2 for i in geometry.images) <= limits['memory_bytes'],
             'RIG_LIMIT_MEMORY', 'Export text/binary working estimate exceeds memory budget.')
@@ -148,14 +151,20 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
     try:
         if payloads is None:
             from rig_gltf import export_geometry
-            export_geometry(geometry, stage/('model.'+format))
+            export_geometry(geometry, stage/('model.'+format), variants=variants)
             payloads = {p.name:p.read_bytes() for p in stage.iterdir()}
         else:
             for name, data in payloads.items():(stage/name).write_bytes(data)
         # Verify the encoded artifact, not merely its higher precision source.
         # Float32 GLB conversion can collapse otherwise finite small triangles.
-        from rig_import import load_character_model
-        encoded = load_character_model(stage/('model.'+format), limits=limits).geometry
+        if variants is None:
+            from rig_import import load_character_model
+            encoded = load_character_model(stage/('model.'+format), limits=limits).geometry
+        else:
+            from lookdev_gltf_variants import import_variants
+            model, looks = import_variants(stage/('model.'+format), limits=limits)
+            encoded = model.geometry
+            require(looks == variants, 'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed the material variants.')
         require(encoded.triangle_count == geometry.triangle_count,
                 'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed triangle topology.')
         require(len(encoded.meshes) == len(geometry.meshes), 'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed mesh partitioning.')
@@ -237,6 +246,7 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
                       limitations=['Standalone Geometry has no scene hierarchy, skin or animation authority.']
                       +(['OBJ retains diffuse color/opacity/UV0 only; native IDs remain in this manifest.',
                          'Unreferenced material slots and images are not emitted to OBJ/MTL; source slot names remain in this manifest.'] if format=='obj' else []))
+        if variants is not None:manifest['material_variants'] = list(variants.names)
         from model3d_mesh_contracts import validate_export
         manifest = validate_export(manifest)
         (stage/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False,allow_nan=False)+'\n', encoding='utf-8')

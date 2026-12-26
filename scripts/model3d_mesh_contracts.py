@@ -61,6 +61,8 @@ def schemas():
         material_names=_array(dict(anyOf=[text,dict(type='null')]),1,65536),
         exported_material_slots=_array(_object(dict(slot=_integer(0,65535),name=line)),1,4096),
         limitations=_array(dict(type='string',minLength=1,maxLength=4096),1,128)))
+    # Optional, so records written before material variants existed stay valid.
+    export['properties']['material_variants'] = _array(text,1,1024)
     editable = _object(dict(**header,kind=dict(const='hatch-model3d-editable-topology'),
         mesh=identifier,positions=_array(_array(dict(type='number',minimum=-1e100,maximum=1e100),3,3),3,MAX_VERTICES),
         faces=_array(_array(_integer(0,MAX_VERTICES-1),3,256),1,MAX_TRIANGLES),
@@ -122,6 +124,7 @@ def validate_export(record):
         require(slot['name']==expected and slot['name']==slot['name'].strip(),
                 'MODEL3D_MESH_REFERENCE','Exported slot name must preserve its source material name or explicit fallback.')
     if result['format']=='obj':
+        require('material_variants' not in result, 'MODEL3D_MESH_REFERENCE','OBJ cannot carry material variants.')
         names=[m['name'] or m['id'] for m in result['mesh_identity']]
         material_names=[s['name'] for s in slots]
         require(all(name==name.strip() and all(ord(c)>=32 and ord(c)!=127 for c in name) for name in names)

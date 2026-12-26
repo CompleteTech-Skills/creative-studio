@@ -302,8 +302,10 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
     return clips
 
 
-def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_targets=None) -> ImportedModel:
+def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_targets=None,
+                _variant_source=None) -> ImportedModel:
     document = read_gltf(path, limits, source_reader=source_reader)
+    if _variant_source is not None:_variant_source.update(document=document.json, primitives={})
     require(np.isfinite(scale) and 0 < scale <= 10000, 'RIG_SCALE', 'Import scale must be finite and positive.')
     parents, world, order = scene_graph(document, import_scale=scale)
     skeleton, ids, normalized = _import_skeleton(document, parents, world, order, scale)
@@ -320,7 +322,10 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
         source_mesh = document.json.get('meshes', [])[_index(node['mesh'], len(document.json.get('meshes', [])), 'mesh')]
         for primitive_index, primitive in enumerate(source_mesh.get('primitives', [])):
             require(primitive.get('mode', 4) == 4, 'RIG_PRIMITIVE_MODE', 'Triangulate non-triangle primitives before rigging.')
-            require(not primitive.get('extensions'), 'RIG_GLTF_EXTENSION', 'Decode compressed/extended primitives before rigging.')
+            extensions = primitive.get('extensions')
+            require(not extensions or _variant_source is not None and isinstance(extensions, dict)
+                    and set(extensions) == {'KHR_materials_variants'}, 'RIG_GLTF_EXTENSION',
+                    'Decode compressed/extended primitives before rigging.')
             attributes = primitive['attributes']
             positions = document.accessor(attributes['POSITION']).astype(float)
             require(positions.shape[1] == 3, 'RIG_VERTICES', 'Positions must have VEC3 components.')
@@ -405,6 +410,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                         primitive.get('material', default_material), decoded_attributes, morphs,
                         source_mesh.get('name', name), region, node_id, dict(zip(morphs, defaults)))
             geometry.meshes.append(mesh);node_meshes.setdefault(node_id, []).append(name)
+            if _variant_source is not None:_variant_source['primitives'][name] = primitive
             if skin:weights[name] = skin
     validate_geometry(geometry, document.limits)
     if weights:
@@ -423,8 +429,12 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
 
 
 def load_character_model(path: str | Path, *, scale=1., limits=None, blender=None,
-                         source_reader=None, _animation_targets=None) -> ImportedModel:
-    """Load a model, optionally exposing the glTF target ID maps to the verifier."""
+                         source_reader=None, _animation_targets=None, _variant_source=None) -> ImportedModel:
+    """Load a model, optionally exposing the glTF target ID maps to the verifier.
+
+    ``_variant_source`` admits primitives with material variants and hands their
+    source records to lookdev_gltf_variants; without it such files are refused.
+    """
     path = Path(path)
     require(path.is_file() and not path.is_symlink(), 'RIG_SOURCE', 'Choose a regular model file.')
     suffix = path.suffix.lower()
@@ -437,4 +447,4 @@ def load_character_model(path: str | Path, *, scale=1., limits=None, blender=Non
         return import_blend(path, scale=scale, limits=limits, executable=blender)
     require(suffix in ('.gltf', '.glb'), 'RIG_FORMAT', 'Supported model inputs are GLB, glTF, OBJ and Blender.')
     return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
-                       _animation_targets=_animation_targets)
+                       _animation_targets=_animation_targets, _variant_source=_variant_source)
