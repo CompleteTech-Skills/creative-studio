@@ -64,6 +64,9 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
                     require(renamed==target or renamed not in index, 'RIG_BONE_EDIT', 'Renamed bone ID already exists.')
                     index[target].update(value)
                     if renamed!=target:
+                        for uncertainty in result.manifest['uncertainties']:
+                            if uncertainty['code']=='RIG_ANATOMY_UNCERTAIN' and uncertainty['element']==target:
+                                uncertainty['element']=renamed
                         for bone in specs:
                             for field in ('parent','mirror'):
                                 if bone.get(field)==target:bone[field]=renamed

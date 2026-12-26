@@ -52,9 +52,10 @@ def inspect_scene(job):
         sample=dict(clip=request['clip'],time=request['time'],matched=matched,meshes={},bones={})
         for obj in meshes:
             evaluated=obj.evaluated_get(depsgraph);mesh=evaluated.to_mesh()
-            indices=request.get('vertices',{}).get(obj.name)
+            mesh_id=obj.data.get('hatchMeshId',obj.name)
+            indices=request.get('vertices',{}).get(mesh_id)
             if indices is not None:
-                sample['meshes'][obj.name]=[canonical(evaluated.matrix_world @ mesh.vertices[i].co) for i in indices]
+                sample['meshes'][mesh_id]=[canonical(evaluated.matrix_world @ mesh.vertices[i].co) for i in indices]
             evaluated.to_mesh_clear()
         for arm in armatures:
             for name in request.get('bones',[]):
