@@ -35,6 +35,25 @@ def mp4_box(kind, payload=b'', *, extended=False, to_eof=False):
         return struct.pack('>I4sQ', 1, kind, 16 + len(payload)) + payload
     return struct.pack('>I4s', 0 if to_eof else 8 + len(payload), kind) + payload
 
+
+def ebml_element(element, payload):
+    for width in range(1, 9):
+        marker = 1 << (7 * width)
+        if len(payload) < marker - 1:
+            return element + (marker | len(payload)).to_bytes(width, 'big') + payload
+    raise ValueError('EBML test payload is too large')
+
+
+class ObservedReads(io.BytesIO):
+    def __init__(self, data):
+        super().__init__(data)
+        self.reads = []
+
+    def read(self, length=-1):
+        self.reads.append((self.tell(), length))
+        return super().read(length)
+
+
 MEDIA_AVAILABLE = bool(shutil.which('ffmpeg') and shutil.which('ffprobe') and video.secure_publication_supported())
 if os.environ.get('HATCH_SILENT_MEDIA_TEST') == '1' and not MEDIA_AVAILABLE:
     raise RuntimeError('HATCH_SILENT_MEDIA_TEST requires real FFmpeg and ffprobe')
@@ -72,7 +91,62 @@ class SilentContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'encoded container mismatch'):
                     video._check_container_header(artifact, container)
 
-    def test_nonfragmented_mp4_requires_a_version_brand_and_matching_major_type(self):
+    def test_webm_identity_skips_padded_ebml_elements_and_checks_extents(self):
+        artifact = self.root / 'padded.webm'
+        ebml = b'\x1a\x45\xdf\xa3'
+        doc_type = ebml_element(b'\x42\x82', b'webm')
+        void = ebml_element(b'\xec', b'\0' * (64 * 1024))
+        padded = ebml_element(ebml, doc_type + void)
+        for label, data, expected in (
+                ('padding-after-type', padded, True),
+                ('padding-before-type', ebml_element(ebml, void + doc_type), True),
+                ('truncated-padding', padded[:-1], False),
+                ('padding-crosses-parent', ebml_element(ebml, doc_type + void[:-1]) + b'\0', False),
+                ('unknown-element-size', ebml_element(ebml, doc_type + b'\xec\xff'), False),
+                ('duplicate-type-after-padding', ebml_element(ebml, doc_type + void + doc_type), False),
+                ('type-outside-header', ebml_element(ebml, void) + doc_type, False),
+                ('matroska', ebml_element(ebml, ebml_element(b'\x42\x82', b'matroska') + void), False),
+                ('terminated-type', ebml_element(ebml, ebml_element(b'\x42\x82', b'webm\0x')), True)):
+            with self.subTest(case=label):
+                artifact.write_bytes(data)
+                if expected:
+                    video._check_container_header(artifact, 'webm')
+                else:
+                    with self.assertRaisesRegex(ValueError, 'encoded container mismatch'):
+                        video._check_container_header(artifact, 'webm')
+        stream = ObservedReads(padded)
+        self.assertTrue(video._webm_file_matches(stream, len(padded)))
+        self.assertEqual(sum(length for _, length in stream.reads), 18)
+
+    def test_webm_identity_caps_ebml_element_count_and_bytes_read(self):
+        ebml = b'\x1a\x45\xdf\xa3'
+        doc_type = ebml_element(b'\x42\x82', b'webm')
+        max_elements = 4096
+        max_bytes = video.MAX_CONTAINER_HEADER_BYTES
+        void = ebml_element(b'\xec', b'')
+        # Four ID bytes and a three-byte size for the header, then two ID
+        # bytes and a three-byte size for the DocType.
+        exact_doc_type = ebml_element(b'\x42\x82', b'webm' + b'\0' * (max_bytes - 16))
+        oversized_doc_type = ebml_element(b'\x42\x82', b'webm' + b'\0' * (max_bytes - 15))
+        for label, children, expected in (
+                ('element-limit', doc_type + void * (max_elements - 1), True),
+                ('over-element-limit', doc_type + void * max_elements, False),
+                ('byte-limit', exact_doc_type, True),
+                ('over-byte-limit', oversized_doc_type, False)):
+            with self.subTest(case=label):
+                data = ebml_element(ebml, children)
+                stream = ObservedReads(data)
+                if expected:
+                    self.assertTrue(video._webm_file_matches(stream, len(data)))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'encoded container mismatch'):
+                        video._webm_file_matches(stream, len(data))
+                bytes_read = sum(length for _, length in stream.reads)
+                self.assertLessEqual(bytes_read, max_bytes)
+                if label == 'byte-limit':
+                    self.assertEqual(bytes_read, max_bytes)
+
+    def test_mp4_version_brand_requires_a_matching_major_type(self):
         cases = (
             (b'isom', (b'iso2', b'avc1', b'mp41'), True),
             (b'mp42', (b'avc1',), True),
@@ -111,6 +185,62 @@ class SilentContracts(unittest.TestCase):
             with self.subTest(case=label):
                 ftyp = mp4_box(b'ftyp', major + b'\0' * 4 + compatible)
                 self.assertIs(video._mp4_header_matches(ftyp + layout), expected)
+
+    def test_mp4_accepts_finalized_iso_layout_with_populated_sample_tables(self):
+        def track(tables):
+            for kind in (b'stbl', b'minf', b'mdia', b'trak'):
+                tables = mp4_box(kind, tables, extended=kind == b'trak')
+            return tables
+
+        def movie(tables):
+            return mp4_box(b'moov', track(tables))
+
+        def table(kind, count=1):
+            prefix = b'\0' * (8 if kind in (b'stsz', b'stz2') else 4)
+            return mp4_box(kind, prefix + struct.pack('>I', count) + b'\0' * 12)
+
+        tables = b''.join(map(table, (b'stsd', b'stts', b'stsc')))
+        chunks = table(b'stco')
+        ordinary = tables + table(b'stsz') + chunks
+        media = mp4_box(b'mdat', mp4_box(b'moov') + mp4_box(b'moof') + b'\0' * 65536)
+        for label, major, brands, body, expected in (
+                ('finalized-hybrid', b'iso5', b'iso5iso6', media + movie(ordinary), True),
+                ('compact-tables', b'avc1', b'iso6', movie(tables + table(b'stz2') + table(b'co64')) + media, True),
+                ('no-media', b'iso5', b'iso6', movie(ordinary), False),
+                ('empty-media', b'iso5', b'iso6', movie(ordinary) + mp4_box(b'mdat'), False),
+                ('empty-tables', b'iso5', b'iso6', media + movie(tables + table(b'stsz', 0) + chunks), False),
+                ('split-tables', b'iso5', b'iso6',
+                 media + mp4_box(b'moov', track(tables) + track(table(b'stsz') + chunks)), False),
+                ('misplaced-table', b'iso5', b'iso6', media + mp4_box(b'moov', mp4_box(b'stbl', ordinary)), False),
+                ('table-crosses-parent', b'iso5', b'iso6', media + movie(ordinary[:-1]), False),
+                ('table-count-missing', b'iso5', b'iso6', media + movie(tables + mp4_box(b'stsz') + chunks), False),
+                ('no-later-iso-brand', b'isom', b'isomiso2avc1', media + movie(ordinary), False),
+                ('quicktime', b'qt  ', b'iso6', media + movie(ordinary), False),
+                ('3gp', b'3gp6', b'iso6', media + movie(ordinary), False),
+                ('3g2', b'3g2b', b'iso6', media + movie(ordinary), False)):
+            with self.subTest(case=label):
+                ftyp = mp4_box(b'ftyp', major + b'\0' * 4 + brands)
+                self.assertIs(video._mp4_header_matches(ftyp + body), expected)
+
+        ftyp = mp4_box(b'ftyp', b'iso5' + b'\0' * 4 + b'iso6')
+        padding = mp4_box(b'free') * (video.MAX_CONTAINER_BOXES - 12)
+        for extra, expected in ((b'', True), (mp4_box(b'free'), False)):
+            data = ftyp + media + movie(padding + extra + ordinary)
+            stream = ObservedReads(data)
+            self.assertIs(video._mp4_file_matches(stream, len(data)), expected)
+            self.assertLessEqual(sum(length for _, length in stream.reads), video.MAX_CONTAINER_HEADER_BYTES)
+
+        final_movie = media + movie(ordinary)
+        stream = ObservedReads(ftyp + final_movie)
+        self.assertTrue(video._mp4_file_matches(stream, len(ftyp + final_movie)))
+        bytes_read = sum(length for _, length in stream.reads)
+        available = video.MAX_CONTAINER_HEADER_BYTES - bytes_read
+        for extra, expected in ((0, True), (4, False)):
+            padded_type = mp4_box(b'ftyp', ftyp[8:] + b'iso6' * ((available + extra) // 4))
+            data = padded_type + final_movie
+            stream = ObservedReads(data)
+            self.assertIs(video._mp4_file_matches(stream, len(data)), expected)
+            self.assertEqual(sum(length for _, length in stream.reads), video.MAX_CONTAINER_HEADER_BYTES)
 
     def test_simulated_verifier_accepts_avc_major_with_mp41_compatibility(self):
         artifact = self.root / 'avc-major.mp4'
@@ -153,15 +283,6 @@ class SilentContracts(unittest.TestCase):
                         video._check_container_header(artifact, 'mp4')
 
     def test_mp4_identity_has_independent_header_count_and_read_byte_budgets(self):
-        class ObservedReads(io.BytesIO):
-            def __init__(self, data):
-                super().__init__(data)
-                self.reads = []
-
-            def read(self, length=-1):
-                self.reads.append((self.tell(), length))
-                return super().read(length)
-
         max_bytes = video.MAX_CONTAINER_HEADER_BYTES
         max_boxes = video.MAX_CONTAINER_BOXES
         exact_type = mp4_box(b'ftyp', b'mp41' + b'\0' * (max_bytes - 12))

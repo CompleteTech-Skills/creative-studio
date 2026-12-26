@@ -98,6 +98,58 @@ class SilentMedia(core.SilentContracts):
         self.assert_receipt(video.verify_export(output, request, root=self.root), output)
         self.independent_decode(output)
 
+    def test_actual_webm_with_ebml_void_passes_silent_verifier(self):
+        request = video.make_request(self.source, profile='vp9-webm')
+        original = self.root / 'unpadded.webm'
+        output = self.root / 'padded.webm'
+        video.encode(request, self.root, original)
+        data = original.read_bytes()
+        # FFmpeg writes a one-byte size for the EBML header of this fixture.
+        ebml = b'\x1a\x45\xdf\xa3'
+        self.assertEqual(data[:4], ebml)
+        self.assertGreaterEqual(data[4], 0x80)
+        header_end = 5 + (data[4] & 0x7f)
+        void = core.ebml_element(b'\xec', b'\0' * (64 * 1024))
+        output.write_bytes(core.ebml_element(ebml, data[5:header_end] + void) + data[header_end:])
+        self.assertEqual(self.independent_probe(output)['streams'], self.independent_probe(original)['streams'])
+        self.independent_decode(output)
+        self.assert_receipt(video.verify_export(output, request, root=self.root), output)
+
+    def test_finalized_hybrid_mp4_without_version_brand_verifies_and_revalidates(self):
+        output = self.root / 'finalized.mp4'
+        muxer_help = subprocess.check_output(
+            [shutil.which('ffmpeg'), '-hide_banner', '-h', 'muxer=mp4'], timeout=30)
+        if b'hybrid_fragmented' in muxer_help:
+            muxer_options = ('-movflags', '+hybrid_fragmented+default_base_moof', '-frag_duration', '83000')
+        else:
+            # Older FFmpeg can produce the same finalized top-level layout
+            # with a populated movie box after the media box.
+            muxer_options = ('-brand', 'iso5')
+        self.ffmpeg('-framerate', '24', '-i', self.root / '%06d.png',
+                    '-an', '-vf', 'setsar=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                    '-bf', '0', *muxer_options, output)
+        data = bytearray(output.read_bytes())
+        size, kind = struct.unpack_from('>I4s', data)
+        self.assertEqual(kind, b'ftyp')
+        self.assertEqual(data[8:12], b'iso5')
+        # Older muxers also declare mp41. Preserve the file's absolute chunk
+        # offsets by replacing the version brand in place.
+        for index in range(16, size, 4):
+            if data[index:index + 4] in (b'mp41', b'mp42'):
+                data[index:index + 4] = b'iso6'
+        output.write_bytes(data)
+        kinds = self.mp4_top_level_kinds(output)
+        self.assertNotIn(b'moof', kinds)
+        self.assertLess(kinds.index(b'mdat'), kinds.index(b'moov'))
+        probe = self.independent_probe(output)
+        self.assertNotIn('mp41', probe['format']['tags']['compatible_brands'])
+        self.assertNotIn('mp42', probe['format']['tags']['compatible_brands'])
+        self.assertEqual(int(probe['streams'][0]['nb_read_frames']), len(self.paths))
+        self.independent_decode(output)
+        receipt = video.verify_export(output, self.request, root=self.root)
+        self.assert_receipt(receipt, output)
+        self.assert_receipt(video.validate_receipt(receipt, output, self.request, root=self.root), output)
+
     def test_actual_fragmented_mp4_without_version_brand_passes_silent_verifier(self):
         source = video.build_source(self.root, self.paths[:1], fps=self.source['fps'], origin='synthetic')
         request = video.make_request(source)
