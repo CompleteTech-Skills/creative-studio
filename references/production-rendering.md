@@ -205,7 +205,7 @@ The sounds are `footstep_soft`, `footstep_stone`, `prop_handoff_tap`, `servo_whi
 
 To use the sheet, work on a copy of the project:
 
-1. Copy the sheet's `audio` folder into the project.
+1. Copy only missing WAVs to the paths listed in the sheet, creating missing directories under `audio/foley`. Never replace files or follow links. Skip an existing regular file only if its SHA-256 matches the sheet. Stop if a file differs or a directory is blocked.
 2. Append `shots.<shot-id>.audio` from the sheet to the `audio` list of that shot in its scene file. To match the exporter's checks for the 16 MiB scene and 1 GiB project source limits, save the updated scene with `scene_path.write_bytes((json.dumps(scene, indent=2) + "\n").encode("utf-8"))`.
 3. Put the scene file's new SHA-256 in `project.json`, then run `production.py validate`.
 

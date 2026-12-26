@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path
 from random import Random
+import stat
 import sys
 import tempfile
 import wave
@@ -423,16 +424,39 @@ def _track(bundle, shot, events, footstep, seed, rate, *, scene_start):
     return {'audio': [record], 'cues': cues}, payload
 
 
+def _can_place_wav(root, source, size):
+    """The inventory omits unreferenced files, including edited takes."""
+    contracts, _, _ = _production()
+    current = Path(root)
+    parts = Path(source['path']).parts
+    try:
+        for index, part in enumerate(parts, start=1):
+            current /= part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                return True
+            # Windows directory junctions can look like ordinary directories.
+            if getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return False
+            if index < len(parts) and not stat.S_ISDIR(info.st_mode):
+                return False
+        return (stat.S_ISREG(info.st_mode) and info.st_size == size and
+                contracts.file_sha(current) == source['sha256'])
+    except OSError:
+        return False
+
+
 def _check_inventory(bundle, scene, result, files):
     contracts, _, _ = _production()
     inventory = bundle['inventory']
     for track in result.values():
         source = track['audio'][0]['file']
         path = source['path']
-        if path in inventory:
-            _fail_unless(inventory[path]['sha256'] == source['sha256'], 'FOLEY_EXISTS',
-                         'The project already uses this foley path for different content.', asset=path,
-                         correction='Move the existing asset and update its references, or choose another seed.')
+        _fail_unless((path not in inventory or inventory[path]['sha256'] == source['sha256']) and
+                     _can_place_wav(bundle['root'], source, len(files[path])), 'FOLEY_EXISTS',
+                     'The project path is blocked, linked, unreadable or contains different content.', asset=path,
+                     correction='Check the path and its parent folders. Preserve existing takes before moving them.')
     new_paths = files.keys() - inventory.keys()
     required = len(inventory) + len(new_paths)
     max_assets = bundle['project']['limits']['max_assets']

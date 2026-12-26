@@ -533,6 +533,51 @@ class CueTests(unittest.TestCase):
             scene['shots'][1]['audio'] = [{**scene['shots'][1]['audio'][0], 'id': 'foley'}]
         self.rejects('FOLEY_EXISTS', foley.cue_sheet, load_project(self.root), scene_id='first-scene')
 
+    def test_dialogue_file_blocks_foley_directory(self):
+        self.speak()
+        blocked = self.root / 'audio' / 'foley'
+        (self.root / 'audio' / 'line.wav').rename(blocked)
+        with self.edit('first-scene.json') as scene:
+            scene['shots'][0]['audio'][0]['file']['path'] = 'audio/foley'
+        target = self.home / 'cues'
+        self.rejects('FOLEY_EXISTS', foley.export_cues, self.root, target, shot_id='exchange')
+        self.assertFalse(target.exists())
+        self.assertTrue(blocked.is_file())
+
+    def test_unreferenced_take_must_match_before_reuse(self):
+        _, sheet, folder = self.export()
+        path = sheet['shots']['exchange']['audio'][0]['file']['path']
+        take = self.root / path
+        take.parent.mkdir(parents=True, exist_ok=True)
+        take.write_bytes((folder / path).read_bytes())
+        self.export()
+        edited = bytearray(take.read_bytes())
+        edited[46] ^= 1
+        take.write_bytes(edited)
+        target = self.home / 'cues'
+        error = self.rejects('FOLEY_EXISTS', foley.export_cues, self.root, target, scene_id='first-scene')
+        self.assertEqual(path, error['asset'])
+        self.assertFalse(target.exists())
+        self.assertEqual(edited, take.read_bytes())
+
+    if os.name == 'posix':
+        def test_project_foley_paths_cannot_follow_links(self):
+            _, sheet, folder = self.export()
+            path = sheet['shots']['exchange']['audio'][0]['file']['path']
+            take = self.root / path
+            take.parent.parent.mkdir(exist_ok=True)
+            for link, source in ((take.parent, (folder / path).parent),
+                                 (take, folder / path), (take, self.home / 'missing')):
+                with self.subTest(link=link.name, source=source.name):
+                    target = self.home / ('cues-' + source.name)
+                    link.parent.mkdir(exist_ok=True)
+                    link.symlink_to(source)
+                    try:
+                        self.rejects('FOLEY_EXISTS', foley.export_cues, self.root, target, shot_id='exchange')
+                        self.assertFalse(target.exists())
+                    finally:
+                        link.unlink()
+
     def test_project_asset_budget_counts_only_new_wav_paths(self):
         used = load_project(self.root)['resources']['assets']
         with self.edit('project.json') as project:
