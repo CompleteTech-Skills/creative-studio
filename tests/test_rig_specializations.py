@@ -15,6 +15,8 @@ from rig_states import rig_capabilities,map_states
 from rig_models import Geometry,Mesh,RigAsset,SkinWeights,validate_geometry
 from rig_skeleton import skeleton_from_heads,validate_skeleton
 
+RIG_GATE = 'animation-ik'
+
 
 def eyelid_fixture():
     skeleton=skeleton_from_heads([

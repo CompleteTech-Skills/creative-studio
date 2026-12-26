@@ -19,6 +19,8 @@ from rig_gltf import GltfBuilder, export_geometry, node_matrix
 from rig_import import load_character_model
 from rig_errors import sha256
 
+RIG_GATE = 'schema-math'
+
 
 def chain_skeleton(count=3):
     return skeleton_from_heads([dict(id=f'b{i}', role=f'joint-{i}', parent=f'b{i-1}' if i else None,

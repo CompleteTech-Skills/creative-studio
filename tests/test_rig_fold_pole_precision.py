@@ -9,6 +9,8 @@ from test_rig_math import chain_skeleton
 from rig_ik import solve_ik, validate_chain
 from rig_skeleton import evaluate_fk, neutral_pose
 
+RIG_GATE = 'animation-ik'
+
 
 class FoldPolePrecisionTests(unittest.TestCase):
     def assert_pole_steers_elbow(self, angle):

@@ -27,6 +27,8 @@ from editor3d_adapters import (euler_to_quaternion, frame_time,
     verify_native_reference)
 from rig_errors import RigError
 
+RIG_GATE = 'schema-math'
+
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / 'examples/editor3d-contracts'
 TOKEN = 'editor-regression-token-0123456789'

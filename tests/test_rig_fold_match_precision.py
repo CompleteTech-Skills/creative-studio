@@ -17,6 +17,8 @@ from rig_models import Geometry, Mesh, RigAsset, SkinWeights
 from rig_skeleton import evaluate_fk, neutral_pose, skeleton_from_heads
 from rig_skinning import evaluate_deformation, validate_skin
 
+RIG_GATE = 'animation-ik'
+
 
 def closed_fixture(length=1.):
     """Four equal alternating segments with a genuine two-influence skin."""

@@ -20,6 +20,8 @@ from rig_errors import RigError
 from rig_gltf import read_gltf
 from rig_import import load_character_model
 
+RIG_GATE = 'interoperability'
+
 ROOT = Path(__file__).resolve().parents[1]
 VALIDATOR = Path(os.environ.get('HATCH_GLTF_VALIDATOR_ROOT',
                                ROOT / 'tools/rig/node_modules/gltf-validator'))

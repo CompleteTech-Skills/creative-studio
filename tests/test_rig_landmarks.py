@@ -16,6 +16,8 @@ from rig_operations import mutate
 from rig_skeleton import validate_skeleton
 from rig_templates import generate_skeleton, load_rig_template, MAX_TEMPLATE_DEPTH
 
+RIG_GATE = 'schema-math'
+
 
 class LandmarkAdmissionTests(unittest.TestCase):
     @classmethod

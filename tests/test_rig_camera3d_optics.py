@@ -14,6 +14,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from camera3d_blender import camera_world, optical_plan
 from camera3d_math import field_of_view, projection_matrix, project, world_transform, scene_camera_optics, with_field_of_view
 
+RIG_GATE = 'schema-math'
+
 
 class CameraOptics(unittest.TestCase):
     def setUp(self):

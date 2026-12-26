@@ -14,6 +14,8 @@ from rig_skinning import copy_weights, edit_weights, evaluate_deformation, smoot
 from rig_skeleton import neutral_pose, rotate_bone
 from test_rig_skinning import bound_fixture
 
+RIG_GATE = 'skinning'
+
 
 class RigWeightInputBoundaryTests(unittest.TestCase):
     def test_omitted_influence_limit_adapts_to_narrow_valid_skins(self):

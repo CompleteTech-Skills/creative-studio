@@ -11,6 +11,8 @@ from rig_gltf import GltfBuilder,read_gltf,preflight_gltf
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError
 
+RIG_GATE = 'interoperability'
+
 
 class GltfPreflightTests(unittest.TestCase):
     def setUp(self):

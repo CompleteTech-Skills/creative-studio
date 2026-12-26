@@ -16,6 +16,8 @@ from physics_backend_example import build_inputs
 from physics_contracts import validate_contract
 from physics_rigid import density_mass, sample_translation
 
+RIG_GATE = 'workflow:physics-backends.yml'
+
 
 def force(kind='force',vector=None,*,point=None,start=0,end=12,application='center'):
     return dict(id='physical-input',type=kind,bodies=['ball'],vector=vector or [2,0,0],point=point or [0,0,0],

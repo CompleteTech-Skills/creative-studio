@@ -9,6 +9,8 @@ from rig_import import load_character_model
 from rig_jobs import create_run
 from rig_errors import RigError, sha256
 
+RIG_GATE = 'interoperability'
+
 
 class RigImportTransformTests(unittest.TestCase):
     def setUp(self):

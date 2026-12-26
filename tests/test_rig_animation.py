@@ -13,6 +13,8 @@ from rig_retarget import build_retarget_profile,retarget_animation,retarget_pose
 from rig_skinning import evaluate_deformation
 from rig_errors import RigError
 
+RIG_GATE = 'animation-ik'
+
 
 class RigAnimationTests(unittest.TestCase):
     def setUp(self):self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.rig=fixture(self.temp.name)

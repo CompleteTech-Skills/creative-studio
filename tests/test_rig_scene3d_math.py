@@ -12,6 +12,8 @@ from scene3d_math import (evaluate_transforms, from_blender, from_gltf, local_ma
                           overlay_point, overlay_rotation, to_blender, to_gltf)
 from pathlib import Path
 
+RIG_GATE = 'schema-math'
+
 ROOT = Path(__file__).resolve().parents[1]
 
 

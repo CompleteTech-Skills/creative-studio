@@ -12,6 +12,8 @@ from director_budget import BudgetLedger, NativeBudget
 from rig_errors import RigError
 import test_director_budget_native as native_fixture
 
+RIG_GATE = 'operations-archive'
+
 
 class BudgetRecoveryTests(unittest.TestCase):
     # Reuse builders without importing/subclassing the original collected TestCase.

@@ -13,6 +13,8 @@ sys.path.insert(0,str(SCRIPTS))
 import rig_errors
 from rig_errors import (RigError,directory_capability,normalize_root,open_payload,safe_path,scoped_directory_descriptor,job_lock)
 
+RIG_GATE = 'operations-archive'
+
 
 SUPPORTED = (os.name == 'posix' and Path('/proc/self/fd').is_dir()
              and os.open in os.supports_dir_fd and hasattr(os,'O_NOFOLLOW'))

@@ -9,6 +9,8 @@ from rig_errors import RigError,timestamp
 from rig_corrections import apply_rig_corrections
 from rig_models import rig_signature,load_rig
 
+RIG_GATE = 'animation-ik'
+
 
 class RigMorphAuthoringTests(unittest.TestCase):
     def setUp(self):self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.rig=fixture(self.temp.name)

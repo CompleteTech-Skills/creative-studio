@@ -14,6 +14,8 @@ from fixture_workflow import small_profile
 from production_fixture import build_fixture_project
 from rig_errors import RigError
 
+RIG_GATE = 'operations-archive'
+
 
 def quantities(**values):
     return {key: values.get(key, 0) for key in METRICS}

@@ -21,6 +21,8 @@ from rig_interop import validate_gltf
 import test_asset_library as library_fixture
 import test_rig_asset_library_import as import_fixture
 
+RIG_GATE = 'interoperability'
+
 
 def _stage_record(payload):
     record = dict(path='normalized.glb', bytes=len(payload),

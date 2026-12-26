@@ -8,6 +8,8 @@ from rig_skeleton import evaluate_fk,neutral_pose
 from test_rig_math import chain_skeleton
 from test_rig_fold_matching_boundaries import chain
 
+RIG_GATE = 'animation-ik'
+
 
 def closed(solver, *, parent_scale, first, origin=(0.,0.,0.), root_scale=(1.,1.,1.)):
     count = 3 if solver == 'two-bone' else 5

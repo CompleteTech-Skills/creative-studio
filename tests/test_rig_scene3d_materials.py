@@ -11,6 +11,8 @@ from scene3d_contracts import validate_document
 from scene3d_import import import_gltf, _json
 from scene3d_materials import project_material_slots, obj_material_bindings
 
+RIG_GATE = 'interoperability'
+
 
 class SceneMaterialProjectionTests(unittest.TestCase):
     def setUp(self):

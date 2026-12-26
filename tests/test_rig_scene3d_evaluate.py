@@ -11,6 +11,8 @@ from scene3d_example import build_example, node
 from scene3d_evaluate import evaluate_scene
 from rig_math import axis_angle
 
+RIG_GATE = 'interoperability'
+
 
 class SceneEvaluationTests(unittest.TestCase):
     def setUp(self):

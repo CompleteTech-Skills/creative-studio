@@ -12,6 +12,8 @@ from scene3d_contracts import canonical_bytes, load_project
 from scene3d_graph import SceneGraph
 import scene3d_snapshot
 
+RIG_GATE = 'workflow:scene3d-service.yml'
+
 class SourceRevisionSnapshots(unittest.TestCase):
     def test_expected_raw_root_hash_admits_exact_source_and_preserves_original(self):
         with tempfile.TemporaryDirectory() as tmp:

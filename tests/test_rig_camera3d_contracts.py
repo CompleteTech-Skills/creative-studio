@@ -15,6 +15,8 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 import camera3d_contracts as contracts
 
+RIG_GATE = 'schema-math'
+
 
 def pointer(kind, name=None):
     name=name or kind

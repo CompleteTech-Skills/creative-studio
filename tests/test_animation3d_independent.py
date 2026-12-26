@@ -19,6 +19,8 @@ from rig_test_helpers import fixture
 from rig_skeleton import neutral_pose
 from rig_skinning import evaluate_deformation
 
+RIG_GATE = 'schema-math'
+
 
 class AnimationIndependentClockTests(unittest.TestCase):
     def test_required_rates_large_index_and_exact_subframe_roundtrip(self):

@@ -24,6 +24,8 @@ from rig_models import rig_signature
 from rig_skeleton import evaluate_fk
 from rig_validation import contact_metrics, validate_rig
 
+RIG_GATE = 'animation-ik'
+
 
 # Native solve_ik uses this angular bound; IKChain.tolerance is positional.
 NATIVE_ANGULAR_TOLERANCE = 1e-5

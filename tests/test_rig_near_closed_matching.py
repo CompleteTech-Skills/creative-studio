@@ -23,6 +23,8 @@ from test_rig_math import chain_skeleton
 from rig_ik import MIN_MATCHING_POLE_DISTANCE, match_fk_to_ik, solve_ik
 from rig_skeleton import evaluate_fk, neutral_pose
 
+RIG_GATE = 'animation-ik'
+
 quaternion = boundaries.quaternion
 # Conditioning bound for nanometer reach; 7 orders below the defect it guards.
 NEAR_CLOSED_ATOL = 1e-7

@@ -15,6 +15,8 @@ from rig_models import load_rig
 from rig_test_helpers import fixture
 from scene3d_capture import capture_verified_files, capture_verified_native
 
+RIG_GATE = 'interoperability'
+
 
 class VerifiedCaptureTests(unittest.TestCase):
     def setUp(self):

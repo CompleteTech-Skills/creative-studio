@@ -13,6 +13,8 @@ from cinematics3d_contracts import (Registry, admission, default_effect, effect_
                                    schemas, validate_document, migrate, canonical_bytes)
 from rig_errors import RigError, decode_json
 
+RIG_GATE = 'schema-math'
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
