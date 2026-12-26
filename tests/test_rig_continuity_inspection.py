@@ -162,6 +162,22 @@ class ContinuityInspectionTests(unittest.TestCase):
         self.assertEqual(json.loads(cli.stdout), comparison['right'])
         self.assertFalse((self.root / '.restored.rig.lock').exists())
 
+    def test_saved_rigid_method_can_come_from_post_import_weights(self):
+        from rig_jobs import save_rig
+        from rig_skinning import generate_skin_weights
+        from rig_test_helpers import fixture
+
+        rig = fixture(self.root)
+        rig.weights = generate_skin_weights(rig.geometry, rig.skeleton, method='rigid')
+        save_rig(rig, operation='test-rigid-binding')
+        inspection = inspect_asset(self.root, **self.native_request(rig.root))['inspection']
+        self.assertEqual(inspection['skins']['mesh-0']['method'], 'rigid')
+
+        guide = (ROOT / 'references/continuity-inspection.md').read_text(encoding='utf-8')
+        summary = ' '.join(guide.split('## What the receipts measure')[1].split('##')[0].split())
+        self.assertRegex(summary, r'direct GLB/glTF inspection.*?`rigid`.*?unskinned instance')
+        self.assertRegex(summary, r'Saved rigs report the stored skin method.*?`rigid` alone cannot')
+
     def test_saved_clip_inventory_discloses_unverified_targets_and_playback(self):
         from rig_animation import validate_animation
         from rig_errors import RigError

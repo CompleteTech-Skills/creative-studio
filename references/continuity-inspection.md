@@ -68,12 +68,19 @@ before returning. Production artwork approval requires a separate review.
 ## What the receipts measure
 
 Receipts retain selected scene hierarchy and transforms, geometry measurements,
-array fingerprints, imported skin joints and bind data, material inputs,
+array fingerprints, skin joints and bind data, material inputs,
 texture hashes, sampler and UV bindings, morphs, and source extension and
-animation-channel inventories. Skin records carry the canonical importer's
-method. `imported` identifies a source skin carried into the normalized model.
-`rigid` identifies a binding synthesized by the importer for an unskinned
-instance in a scene with a skeleton. Each skin record's `inverse_bind_space`
+animation-channel inventories.
+
+For direct GLB/glTF inspection, `imported` means the importer carried a source
+skin into the normalized model. `rigid` means the importer synthesized a
+binding for an unskinned instance in a scene with a skeleton.
+
+Saved rigs report the stored skin method. Weights can be generated after
+import, as in the robotic example, so `rigid` alone cannot tell you whether
+the importer created the binding.
+
+Each skin record's `inverse_bind_space`
 identifies the space used by its inverse bind matrices. GLB/glTF matrices use
 normalized importer rest space. Saved-rig matrices use saved native rest space.
 Software hashes identify selected on-disk implementations, including the
