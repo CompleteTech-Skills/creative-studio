@@ -13,13 +13,14 @@ import math
 import os
 import re
 import stat
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from rig_contracts import COORDINATES, obj, arr, ref
 from rig_errors import RigError, decode_json, finite_json, object_hash, portable_name, require
 
 VERSION = '1.0.0'
 MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
+_DOCUMENT_PATH_STYLES = ('auto', 'posix', 'windows')
 KINDS = ('project', 'scene', 'node', 'asset', 'animation', 'command', 'revision',
          'session', 'derived', 'request', 'response')
 # The server implementing these contracts remains a separate work package.
@@ -541,13 +542,32 @@ def generated_files():
             root / 'assets/editor3d/contracts.ts': typescript()}
 
 
-def load_document(path):
+def _document_error_name(path, path_style):
+    if path_style != 'posix':
+        windows_path = PureWindowsPath(path)
+        has_backslash = '\\' in path
+        # A slash-rooted UNC spelling needs a backslash to distinguish it from
+        # a POSIX double-slash path in auto mode.
+        if (path_style == 'windows' or os.name == 'nt' or path.startswith('\\')
+                or (windows_path.drive and (has_backslash or not path.startswith('/')))
+                or (has_backslash and '/' not in path)):
+            return windows_path.name
+    return PurePosixPath(path).name
+
+
+def load_document(path, *, path_style='auto'):
     """Read a bounded regular descriptor; reject nonregular and symlink inputs.
 
-    A host failure is reported by its reason and the document's own name. It is
-    raised after the handler, not inside it, so that the native exception and
-    the host path it carries stay out of ``__context__`` as well.
+    A host failure is reported by its reason and the document's own name.
+    Use ``path_style='posix'`` or ``'windows'`` to choose how the reported name
+    is parsed when the original spelling is ambiguous.
     """
+    return _load_document(path, os.fspath(path), path_style)
+
+
+def _load_document(path, diagnostic_path, path_style):
+    if path_style not in _DOCUMENT_PATH_STYLES:
+        raise ValueError('Document path style must be auto, posix or windows.')
     flags = (os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
              | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
     try:
@@ -571,24 +591,21 @@ def load_document(path):
         reason = 'Invalid file path'
     else:
         return decode_json(payload)
-    raw_path = os.fspath(path)
-    windows_path = PureWindowsPath(path)
-    # A POSIX path with forward slashes can contain backslashes in its name.
-    # Drive and backslash-rooted paths remain recognizable as Windows paths.
-    foreign_windows = (os.name != 'nt' and not raw_path.startswith('/') and
-                       (bool(windows_path.drive) or raw_path.startswith('\\') or
-                        ('\\' in raw_path and '/' not in raw_path)))
-    name = windows_path.name if foreign_windows else Path(path).name
+    # Raise outside the handler to keep the host path out of the exception chain.
+    name = _document_error_name(diagnostic_path, path_style)
     _error('FILE', 'Cannot open editor document: ' + reason, name)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true')
-    parser.add_argument('--validate', type=Path)
+    parser.add_argument('--validate', metavar='FILE')
+    parser.add_argument('--path-style', choices=_DOCUMENT_PATH_STYLES, default='auto',
+                        help='path syntax for the --validate error filename (default: auto)')
     args = parser.parse_args(argv)
-    if args.validate:
-        value = load_document(args.validate)
+    if args.validate is not None:
+        # Use the host Path for I/O and keep prefixes such as ./ for diagnostics.
+        value = _load_document(Path(args.validate), args.validate, args.path_style)
         print(json.dumps(dict(status='valid-contract', sha256=contract_hash(value), native_resources_verified=False)))
         return
     for path, content in generated_files().items():

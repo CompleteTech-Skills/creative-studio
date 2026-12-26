@@ -722,9 +722,9 @@ class ReviewAdmissionRegressions(unittest.TestCase):
             with self.assertRaises(RigError) as caught:verify_native_reference(reference,ROOT)
         self.assertEqual(caught.exception.report['code'],'EDITOR3D_FILE')
 
-    def assert_document_failure(self, path, name, *, reason=None):
+    def assert_document_failure(self, path, name, *, reason=None, **options):
         """The file cannot be opened, and nothing raised shows its folder."""
-        with self.assertRaises(RigError) as caught:load_document(path)
+        with self.assertRaises(RigError) as caught:load_document(path, **options)
         error=caught.exception
         self.assertEqual((error.report['code'],error.report['stage'],error.report['asset']),('EDITOR3D_FILE','editor3d',name))
         self.assertTrue(str(error).startswith('Cannot open editor document: '))
@@ -776,11 +776,22 @@ class ReviewAdmissionRegressions(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
     def test_posix_document_keeps_backslash_in_basename(self):
         with patch('editor3d_contracts.os.open', side_effect=OSError(errno.ENOENT, 'missing')):
-            for raw in ('/private-folder/report\\2026.json', '//private-folder/report\\2026.json',
-                        'private-folder/report\\2026.json'):
+            for raw, options in (
+                (r'/private-folder/report\2026.json', {}),
+                (r'//private-folder/report\2026.json', {'path_style': 'posix'}),
+                (r'private-folder/report\2026.json', {}),
+            ):
                 for path in (raw, Path(raw)):
                     with self.subTest(path=path):
-                        self.assert_document_failure(path, 'report\\2026.json', reason=os.strerror(errno.ENOENT))
+                        self.assert_document_failure(path, r'report\2026.json', reason=os.strerror(errno.ENOENT),
+                                                     **options)
+
+    def test_document_path_style_overrides_native_rules(self):
+        with patch('editor3d_contracts.Path.is_symlink', return_value=False), \
+             patch('editor3d_contracts.os.open', side_effect=OSError(errno.ENOENT, 'missing')):
+            path = r'//server/share/report\2026.json'
+            self.assert_document_failure(path, r'report\2026.json', path_style='posix')
+            self.assert_document_failure(path, '2026.json', path_style='windows')
 
     def test_document_admission_errors_keep_their_own_diagnosis(self):
         # RigError also derives from ValueError and must retain its diagnosis.
@@ -819,6 +830,42 @@ class ReviewAdmissionRegressions(unittest.TestCase):
         self.assertEqual(result.returncode,1);self.assertEqual(result.stderr,'')
         self.assertNotIn('private-folder',result.stdout);self.assertNotIn(Path(directory).name,result.stdout)
         report=json.loads(result.stdout);self.assertEqual((report['code'],report['asset']),('EDITOR3D_FILE','doc.json'))
+
+    def assert_document_cli_failure(self, directory, path, name, *options):
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/editor3d_contracts.py'),
+                                 '--validate', path, *options], cwd=directory,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, '')
+        report = json.loads(result.stdout)
+        self.assertEqual((report['code'], report['asset']), ('EDITOR3D_FILE', name))
+
+    @unittest.skipIf(os.name == 'nt', 'exercise foreign UNC paths on a POSIX host')
+    def test_document_cli_mixed_unc_path_does_not_show_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for path in (r'//server/share/private-folder\doc.json',
+                         r'//server/share\private-folder\doc.json',
+                         r'//server\share\private-folder\doc.json',
+                         r'/\server/share/private-folder\doc.json'):
+                with self.subTest(path=path):
+                    self.assert_document_cli_failure(directory, path, 'doc.json')
+
+    @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
+    def test_document_cli_preserves_posix_relative_basename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child = Path(directory) / 'child'
+            child.mkdir()
+            for path in (r'./report\2026.json', r'../report\2026.json'):
+                with self.subTest(path=path):
+                    self.assert_document_cli_failure(child, path, r'report\2026.json')
+
+    @unittest.skipIf(os.name == 'nt', 'exercise ambiguous paths on a POSIX host')
+    def test_document_cli_accepts_explicit_path_styles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assert_document_cli_failure(directory, r'//server/share/report\2026.json',
+                                             r'report\2026.json', '--path-style', 'posix')
+            self.assert_document_cli_failure(directory, r'private-folder/report\2026.json',
+                                             '2026.json', '--path-style', 'windows')
 
     def test_invalid_production_structure_is_structured(self):
         with tempfile.TemporaryDirectory() as directory:

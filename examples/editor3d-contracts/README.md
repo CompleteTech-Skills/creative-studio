@@ -13,8 +13,21 @@ The other roots illustrate intent/revision/session/derived/service records;
 
 Run `python scripts/editor3d_contracts.py --validate FILE` for one root. If the
 file cannot be opened, the `EDITOR3D_FILE` report gives the system's reason and
-the file's own name, never its folder. Run
-`test_rig_editor3d_contracts` for relational closure and negative controls. Structural
+the basename under the selected path rules. On Windows, the default `auto`
+mode uses Windows rules. On POSIX, it recognizes drive-prefixed paths,
+backslash-rooted paths, mixed-separator UNC paths, and paths containing
+backslashes with no forward slashes as Windows spellings. Other spellings use
+POSIX rules, including `./` and `../` relative paths and double-slash paths
+that use only forward slashes.
+
+For an ambiguous spelling, pass `--path-style posix` or `--path-style windows`
+with `--validate`. Python callers can pass the same value as the `path_style`
+keyword to `load_document`. The setting controls the reported name only.
+For example, `//server/share/report\2026.json` gives `report\2026.json` with
+POSIX rules and `2026.json` with Windows rules. Pass the original spelling as
+a string to preserve prefixes such as `./` that `Path` removes.
+
+Run `test_rig_editor3d_contracts` for relational closure and negative controls. Structural
 admission and exact JSON hashes cannot establish native resource truth, actual
 persistence, rendering, browser behavior, source licensing or visual approval.
 See `docs/scene-editor/architecture.md` for authority and operation boundaries.
