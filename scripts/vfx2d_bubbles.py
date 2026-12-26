@@ -372,20 +372,32 @@ def _tail(style, body, side, speaker, frame, outline):
 
     # The outline is painted around the body, so the tail starts where the painted outline ends.
     paint = _inset(body.edge[0], -outline), body.edge[1] + outline
-    leave, outer = 0., reach
-    if not _inside(*paint, *target):
+
+    def exposed(end):
+        if _inside(*paint, *end):
+            return 0.
+        low, high = 0., 1.
         for _ in range(40):
-            between = (leave + outer) / 2
-            leave, outer = (between, outer) if _inside(*paint, *at(between)) else (leave, between)
-    room = reach - outer
-    if room < max(3, 2 * outline):
-        raise ValueError('no room for a tail: speaker_xy must lie outside the bubble, not right beside it, '
-                         'and the bubble must not touch the frame edge on that side')
+            between = (low + high) / 2
+            low, high = ((between, high) if _inside(*paint, root[0] + (end[0] - root[0]) * between,
+                                                    root[1] + (end[1] - root[1]) * between)
+                         else (low, between))
+        return (1 - high) * math.dist(root, end)
+
+    min_room = max(3, 2 * outline)
+    room = exposed(target)
+    no_room = ('no room for a tail: speaker_xy must lie outside the bubble, not right beside it, '
+               'and the bubble must not touch the frame edge on that side')
+    if room < min_room:
+        raise ValueError(no_room)
     if style != 'thought':
         across = way[1] * half, -way[0] * half
         point = within_frame(at(reach - outline), outline)
+        tip = tip_from(point, outline)
+        if exposed(point) + outline < min_room or exposed(tip) < min_room:
+            raise ValueError(no_room)
         ends = [(root[0] + across[0], root[1] + across[1]), point, (root[0] - across[0], root[1] - across[1])]
-        return [Ring(ends[-1], tuple(ends))], tip_from(point, outline)
+        return [Ring(ends[-1], tuple(ends))], tip
     # The three radii include their outlines. Far smaller than this, a dot would be a speck of ink.
     radii = [outline + max(fraction * side, minimum * outline)
              for fraction, minimum in ((.085, 1.2), (.06, .9), (.04, .6))]

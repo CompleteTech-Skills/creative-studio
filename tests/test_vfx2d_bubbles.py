@@ -161,15 +161,17 @@ class TailTests(unittest.TestCase):
                               speaker_xy=speaker, outline=3)
         self.assertEqual(record['tail_tip'], list(speaker))
         stroke = ElementTree.fromstring(svg).find('{http://www.w3.org/2000/svg}path')
-        last_dot = paths(svg)[0][-1]
-        self.assertAlmostEqual(gap(edges([last_dot]), *speaker), float(stroke.get('stroke-width')) / 2, delta=.05)
+        all_edges = edges(paths(svg)[0])
+        self.assertFalse(inside(all_edges, *speaker))
+        self.assertAlmostEqual(gap(all_edges, *speaker), float(stroke.get('stroke-width')) / 2, delta=.05)
 
     def test_thought_tail_uses_the_clearance_of_its_last_dot(self):
         frame, rect = (1280, 720), (900, 350, 1240, 700)
         for speaker in ((60, 700), (24, 711)):
             with self.subTest(speaker=speaker):
                 svg, _, record = draw('Hm', style='thought', frame=frame, bubble_rect=rect, speaker_xy=speaker)
-                dots = paths(svg)[1][-3:]
+                rings = paths(svg)[1]
+                dots = rings[-3:]
                 # The earlier dots are full size, with their own room for the outline.
                 for dot, fraction in zip(dots, (.085, .06, .04)):
                     xs, ys = zip(*dot)
@@ -177,17 +179,22 @@ class TailTests(unittest.TestCase):
                     self.assertGreaterEqual(min(*xs, *ys), 3 - .01)
                     self.assertLessEqual(max(xs), frame[0] - 3 + .01)
                     self.assertLessEqual(max(ys), frame[1] - 3 + .01)
-                self.assertLessEqual(math.dist(record['tail_tip'], speaker), 6)
+                tip = record['tail_tip']
+                self.assertLessEqual(math.dist(tip, speaker), 6)
                 if speaker == (60, 700):
-                    self.assertEqual(record['tail_tip'], list(speaker))
+                    self.assertEqual(tip, list(speaker))
+                all_edges = edges(rings)
+                self.assertFalse(inside(all_edges, *tip))
+                self.assertAlmostEqual(gap(all_edges, *tip), record['outline'], delta=.05)
 
     def test_thought_tail_preserves_the_speaker_at_the_corner(self):
         speaker = (319, 199)
         svg, _, record = draw('Hm', style='thought', speaker_xy=speaker)
         tip = record['tail_tip']
         self.assertLess(math.dist(tip, speaker), 3)
-        last_dot = paths(svg)[1][-1]
-        self.assertAlmostEqual(gap(edges([last_dot]), *tip), record['outline'], delta=.05)
+        all_edges = edges(paths(svg)[1])
+        self.assertFalse(inside(all_edges, *tip))
+        self.assertAlmostEqual(gap(all_edges, *tip), record['outline'], delta=.05)
 
     def test_in_frame_tails_near_each_edge_and_corner(self):
         frame, rect, outline = (720, 560), (270, 130, 570, 415), 12
@@ -207,7 +214,9 @@ class TailTests(unittest.TestCase):
                     last = rings[-1]
                     radius = (max(x for x, _ in last) - min(x for x, _ in last)) / 2 if style == 'thought' else 0
                     self.assertLessEqual(math.dist(tip, speaker), outline + radius + .01)
-                    self.assertAlmostEqual(gap(edges([last]), *tip), outline, delta=.12)
+                    all_edges = edges(rings)
+                    self.assertFalse(inside(all_edges, *tip))
+                    self.assertAlmostEqual(gap(all_edges, *tip), outline, delta=.12)
 
     def test_pointed_tails_grazing_a_frame_edge_reach_the_speaker(self):
         frame, rect, speaker = (1280, 720), (900, 350, 1240, 700), (24, 719)
@@ -216,23 +225,63 @@ class TailTests(unittest.TestCase):
                 svg, _, record = draw('Hm', style=style, frame=frame, bubble_rect=rect, speaker_xy=speaker)
                 tip = record['tail_tip']
                 self.assertLessEqual(math.dist(tip, speaker), record['outline'])
-                tail = paths(svg)[1][-1]
-                self.assertLessEqual(max(y for _, y in tail), frame[1] - record['outline'])
-                self.assertAlmostEqual(gap(edges([tail]), *tip), record['outline'], delta=.05)
+                rings = paths(svg)[1]
+                self.assertLessEqual(max(y for _, y in rings[-1]), frame[1] - record['outline'])
+                all_edges = edges(rings)
+                self.assertFalse(inside(all_edges, *tip))
+                self.assertAlmostEqual(gap(all_edges, *tip), record['outline'], delta=.05)
+
+    def test_frame_clearance_does_not_bury_a_pointed_tail(self):
+        # Shifting the cap center inward from a frame edge can leave no exposed tail or bury tail_tip in the body stroke.
+        refused = (
+            ((4096, 64), (0, 0, 4096, 63), (3900, 63.9), 6),
+            ((4096, 64), (0, 0, 4096, 63), (4096, 64.5), 6),
+            ((1600, 64), (0, 0, 1600, 62), (1500, 63.9), 3),
+            ((1600, 64), (0, 2, 1600, 64), (1500, 0.1), 3),
+            ((64, 1600), (0, 0, 62, 1600), (63.9, 1500), 3),
+            ((64, 1600), (2, 0, 64, 1600), (0.1, 1500), 3),
+        )
+        for style in ('speech', 'shout'):
+            for frame, rect, speaker, outline in refused:
+                with self.subTest(style=style, frame=frame, rect=rect, speaker=speaker, outline=outline):
+                    with self.assertRaisesRegex(ValueError, 'no room for'):
+                        draw('Hi', style=style, frame=frame, bubble_rect=rect, speaker_xy=speaker, outline=outline)
+        accepted = (
+            ((1600, 64), (0, 0, 1600, 59), (1500, 63.9), 3),
+            ((1600, 64), (0, 5, 1600, 64), (1500, 0.1), 3),
+            ((64, 1600), (0, 0, 59, 1600), (63.9, 1500), 3),
+            ((64, 1600), (5, 0, 64, 1600), (0.1, 1500), 3),
+        )
+        for style in ('speech', 'shout'):
+            for frame, rect, speaker, outline in accepted:
+                with self.subTest(style=style, frame=frame, rect=rect, speaker=speaker, outline=outline):
+                    svg, _, record = draw('Hi', style=style, frame=frame, bubble_rect=rect, speaker_xy=speaker, outline=outline)
+                    tip = record['tail_tip']
+                    rings = paths(svg)[1]
+                    all_edges = edges(rings)
+                    self.assertLessEqual(math.dist(tip, speaker), outline + .01)
+                    self.assertFalse(inside(all_edges, *tip))
+                    self.assertAlmostEqual(gap(all_edges, *tip), outline, delta=.05)
+                    self.assertGreater(gap(edges(rings[:-1]), *tip), outline)
 
     def test_corner_clearance_keeps_the_thought_dots_separate(self):
         svg, _, record = draw('Hm', style='thought', frame=(900, 700), bubble_rect=(300, 300, 860, 660),
                               speaker_xy=(2, 2), outline=31)
+        rings = paths(svg)[1]
         dots = []
-        for ring in paths(svg)[1][-3:]:
+        for ring in rings[-3:]:
             xs, ys = zip(*ring)
             center = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
             dots.append((center, (max(xs) - min(xs)) / 2 + record['outline']))
         for (a, radius_a), (b, radius_b) in zip(dots, dots[1:]):
             self.assertGreater(math.dist(a, b), radius_a + radius_b)
         last, radius = dots[-1]
-        self.assertLessEqual(math.dist(record['tail_tip'], (2, 2)), radius)
-        self.assertAlmostEqual(math.dist(last, record['tail_tip']), radius, delta=.02)
+        tip = record['tail_tip']
+        self.assertLessEqual(math.dist(tip, (2, 2)), radius)
+        self.assertAlmostEqual(math.dist(last, tip), radius, delta=.02)
+        all_edges = edges(rings)
+        self.assertFalse(inside(all_edges, *tip))
+        self.assertAlmostEqual(gap(all_edges, *tip), record['outline'], delta=.05)
 
     def test_a_pointed_tail_is_joined_and_a_thought_has_three_shrinking_dots(self):
         for style in STYLES:
@@ -257,12 +306,16 @@ class TailTests(unittest.TestCase):
                     svg, _, record = draw('Hm', style=style, outline=outline, bubble_rect=(80, 60, 240, 140),
                                           speaker_xy=(160 + far * math.cos(angle), 100 + far * math.sin(angle)))
                     with self.subTest(style=style, index=index, outline=outline):
-                        xs, ys = zip(*(point for polygon in paths(svg)[0] for point in polygon))
+                        rings = paths(svg)[0]
+                        xs, ys = zip(*(point for polygon in rings for point in polygon))
                         self.assertGreaterEqual(min(*xs, *ys), outline - .01)
                         self.assertLessEqual(max(xs), 320 - outline + .01)
                         self.assertLessEqual(max(ys), 200 - outline + .01)
                         x, y = record['tail_tip']
                         self.assertLess(min(x, y, 320 - x, 200 - y), 10)
+                        all_edges = edges(rings)
+                        self.assertFalse(inside(all_edges, x, y))
+                        self.assertAlmostEqual(gap(all_edges, x, y), outline, delta=.05)
 
     def test_no_room_for_a_tail_is_refused(self):
         for style in STYLES:
