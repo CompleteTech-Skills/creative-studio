@@ -36,15 +36,14 @@ def resolve_input_parent(path, label):
 
 
 def read_input_at(path, label, limit=MAX_SOURCE_BYTES):
-    """Return the admitted file's parent and bytes from a single bounded read."""
+    """Return the admitted file's verified path and bytes from a single bounded read."""
     # Lazy imports keep these contracts independent of the library modules.
-    from asset_library import read_source_bytes
+    from asset_library import read_source_at
     from rig_errors import RigError
     path = Path(path)
     parent = resolve_input_parent(path, label)
     try:
-        return parent, read_source_bytes(parent / path.name, limit, allow_empty=True,
-                                         allow_windows_leaf_alias=True)
+        return read_source_at(parent / path.name, limit, allow_empty=True, allow_windows_leaf_alias=True)
     except RigError as exc:
         code = exc.report['code']
         system = exc.report.get('observed') if code == 'LIBRARY_SOURCE' else None

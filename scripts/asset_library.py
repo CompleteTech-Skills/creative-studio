@@ -93,8 +93,8 @@ def _windows_long_leaf_path(path: str) -> str:
     return path
 
 
-def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
-                       *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> bytes:
+def _read_source_at(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
+                    *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> tuple[Path, bytes]:
     """Reject symlink/reparse components, bound allocation, detect changed files."""
     if type(allow_empty) is not bool:
         _fail('LIMIT', 'Empty-file admission must be an explicit boolean.')
@@ -157,18 +157,32 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
         (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
         (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
         _fail('CHANGED', 'Source changed during bounded reading.', path)
-    return payload
+    if windows and allow_windows_leaf_alias:
+        path = path.with_name(ntpath.basename(expected_path))
+    return path, payload
+
+
+def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
+                       *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> bytes:
+    return _read_source_at(path, limit, allow_empty=allow_empty,
+                           allow_windows_leaf_alias=allow_windows_leaf_alias)[1]
+
+
+def read_source_at(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
+                   *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> tuple[Path, bytes]:
+    """Return the verified path and bounded bytes from the same open file."""
+    try:
+        return _read_source_at(path, limit, allow_empty=allow_empty,
+                               allow_windows_leaf_alias=allow_windows_leaf_alias)
+    except (OSError, TypeError) as exc:
+        raise RigError('LIBRARY_SOURCE', 'Cannot safely read the source file: ' + str(exc),
+                       asset=str(path), observed=getattr(exc, 'strerror', None)) from exc
 
 
 def read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
                       *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> bytes:
-    """Read bounded regular bytes, with optional empty files and Windows leaf aliases."""
-    try:
-        return _read_source_bytes(path, limit, allow_empty=allow_empty,
-                                  allow_windows_leaf_alias=allow_windows_leaf_alias)
-    except (OSError, TypeError) as exc:
-        raise RigError('LIBRARY_SOURCE', 'Cannot safely read the source file: ' + str(exc),
-                       asset=str(path), observed=getattr(exc, 'strerror', None)) from exc
+    return read_source_at(path, limit, allow_empty=allow_empty,
+                          allow_windows_leaf_alias=allow_windows_leaf_alias)[1]
 
 
 def detect_format(payload: bytes) -> tuple[AssetFormat, str]:

@@ -9,7 +9,7 @@ from asset_contracts import (MAX_SOURCE_PIXELS, check_image, parse_input_json, r
 def import_source(root, data, name, descriptor_path, note):
     import hatch
     label = 'source descriptor'
-    parent, payload = read_input_at(descriptor_path, label)
+    descriptor, payload = read_input_at(descriptor_path, label)
     spec = require_input_object(parse_input_json(payload, label), label)
     hatch.reconcile(root, data)
     job = hatch.job_for(data, name)
@@ -38,7 +38,7 @@ def import_source(root, data, name, descriptor_path, note):
         raise ValueError('source file count does not match layout and profile frame count')
     if name != 'base' and not hatch.base_review_current(root, data):
         raise ValueError('inspect and record base-review before importing state artwork')
-    paths = [(parent / p).resolve() for p in files]
+    paths = [(descriptor.parent / p).resolve() for p in files]
     for path in paths:
         if path == root or path.is_relative_to(root):
             raise ValueError('import originals must be outside the run; internal outputs are not original sources')

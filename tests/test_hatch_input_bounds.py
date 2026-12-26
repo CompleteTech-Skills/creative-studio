@@ -282,7 +282,7 @@ class HatchInputBoundsTests(unittest.TestCase):
         self.assertEqual(hatch.load_profile(run / 'profile.json'), small_profile())
 
     def test_files_are_read_through_the_shared_bounded_reader(self):
-        with patch('asset_library.read_source_bytes', return_value=b'{"a": 1}') as reader:
+        with patch('asset_library.read_source_at', return_value=(self.regular, b'{"a": 1}')) as reader:
             self.assertEqual(read_input_json(self.regular, 'sample', 64), {'a': 1})
         reader.assert_called_once_with(self.regular.resolve(), 64, allow_empty=True,
                                        allow_windows_leaf_alias=True)
@@ -312,7 +312,7 @@ class HatchInputBoundsTests(unittest.TestCase):
                 self.assertFalse(out.exists())
         from rig_errors import RigError
         refusal = RigError('LIBRARY_SOURCE', str(missing), observed=os.strerror(2))
-        with patch('asset_library.read_source_bytes', side_effect=refusal):
+        with patch('asset_library.read_source_at', side_effect=refusal):
             with self.assertRaisesRegex(InputFileError, os.strerror(2)) as caught:
                 read_input_json(missing, 'profile')
         self.assertIsNone(caught.exception.__cause__)
@@ -448,19 +448,19 @@ class HatchInputBoundsTests(unittest.TestCase):
         self.assertEqual(code, 0, errors)
         self.assertEqual(self.cli('styles', '--profile', requested), (0, output, ''))
 
-    def test_windows_leaf_alias_still_requires_the_expected_handle_path(self):
-        alias = self.home / 'PROFIL~1.JSO'
-        shutil.copyfile(self.profile, alias)
-        long_name = self.home / 'long-profile-name.json'
-        final_path = long_name
+    @contextlib.contextmanager
+    def windows_alias(self, alias, long_name, redirected=None):
+        final_path = None
 
         def expand(path, buffer, size):
-            self.assertEqual(path, str(alias))
-            buffer.value = str(long_name)
+            nonlocal final_path
+            is_alias = Path(path) == alias
+            buffer.value = str(long_name) if is_alias else path
+            final_path = str(redirected) if is_alias and redirected else buffer.value
             return len(buffer.value)
 
         def opened(handle, buffer, size, flags):
-            buffer.value = str(final_path)
+            buffer.value = final_path
             return len(buffer.value)
 
         kernel = SimpleNamespace(GetLongPathNameW=Mock(side_effect=expand),
@@ -468,12 +468,50 @@ class HatchInputBoundsTests(unittest.TestCase):
         with (patch('asset_library.sys', SimpleNamespace(platform='win32')),
               patch('ctypes.WinDLL', return_value=kernel, create=True),
               patch.dict(sys.modules, {'msvcrt': SimpleNamespace(get_osfhandle=lambda fd: fd)})):
+            yield
+
+    def test_windows_leaf_alias_still_requires_the_expected_handle_path(self):
+        folder = self.home / 'mock-alias'
+        folder.mkdir()
+        alias = folder / 'PROFIL~1.JSO'
+        self.assertFalse(alias.with_name(self.profile.name).exists())
+        self.assertFalse(alias.exists())
+        shutil.copyfile(self.profile, alias)
+        long_name = folder / 'long-profile-name.json'
+        with self.windows_alias(alias, long_name):
             code, _, errors = self.cli('styles', '--profile', alias)
             self.assertEqual(code, 0, errors)
-            final_path = self.home / 'elsewhere' / long_name.name
+        with self.windows_alias(alias, long_name, self.home / 'elsewhere' / long_name.name):
             code, _, errors = self.cli('styles', '--profile', alias)
             self.assertEqual(code, 2)
             self.assertIn('LIBRARY_PATH', errors)
+
+    def test_prepare_uses_verified_windows_leaf_for_companion_selection(self):
+        import prepare_pet_run
+        from state_catalog import compile_profile
+
+        folder = self.home / 'alias-selection'
+        folder.mkdir()
+        alias = folder / 'CAT-PR~1.JSO'
+        long_name = folder / 'cat-profile.json'
+        props = ['writing-tool', 'writing-surface']
+        compiled = compile_profile(states=['writing'], archetype='humanoid', approved_props=props,
+                                   cell_width=96, cell_height=96)
+        hatch.atomic(alias, compiled['profile'])
+        hatch.atomic(long_name.with_suffix('.selection.json'), compiled['manifest'])
+        identity = folder / 'identity.json'
+        run = folder / 'run'
+        args = ['prepare_pet_run.py', '--output-dir', str(run), '--pet-name', 'Fixture',
+                '--profile', str(alias), '--identity', str(identity)]
+        with (patch.object(sys, 'argv', args), contextlib.redirect_stdout(io.StringIO()),
+              self.windows_alias(alias, long_name)):
+            hatch.atomic(identity, {'schema_version': 1})
+            with self.assertRaisesRegex(ValueError, 'identity.approved_props'):
+                prepare_pet_run.main()
+            self.assertFalse(run.exists())
+            hatch.atomic(identity, {'schema_version': 1, 'approved_props': props})
+            prepare_pet_run.main()
+        self.assertEqual(hatch.read(run / 'state-selection.json'), compiled['manifest'])
 
     if os.name == 'nt':
         def test_styles_accepts_a_native_windows_short_leaf_name(self):
@@ -565,15 +603,15 @@ class HatchInputBoundsTests(unittest.TestCase):
         catalog.write_bytes(extension.encode())
         duplicate.write_bytes((extension + '\r\n').encode())
         originals = {path: path.read_bytes() for path in (library / 'packs.json', pack, catalog, duplicate)}
-        from asset_library import read_source_bytes
+        from asset_library import read_source_at
 
         def replace_after_read(path, *args, **kwargs):
-            value = read_source_bytes(path, *args, **kwargs)
+            value = read_source_at(path, *args, **kwargs)
             if path in originals:
                 path.write_bytes(b'{}')
             return value
 
-        with patch('asset_library.read_source_bytes', side_effect=replace_after_read):
+        with patch('asset_library.read_source_at', side_effect=replace_after_read):
             loaded = state_catalog.load_library(library, pack_files=[pack], catalog_files=[catalog, duplicate])
         self.assertIn('quiet-companion', loaded.packs)
         recorded = {entry['name']: entry['sha256'] for entry in loaded.source_files}
@@ -582,7 +620,7 @@ class HatchInputBoundsTests(unittest.TestCase):
         self.assertNotEqual(recorded[catalog.name], recorded[duplicate.name])
 
     def test_import_binds_relative_artwork_and_hash_to_admitted_descriptor(self):
-        from asset_library import read_source_bytes
+        from asset_library import read_source_at
 
         run = self.home / 'import-bound-run'
         with in_process_scripts():
@@ -605,13 +643,13 @@ class HatchInputBoundsTests(unittest.TestCase):
         alias.symlink_to(admitted, target_is_directory=True)
 
         def replace_after_read(path, *args, **kwargs):
-            value = read_source_bytes(path, *args, **kwargs)
+            value = read_source_at(path, *args, **kwargs)
             if path == primary:
                 alias.unlink()
                 alias.symlink_to(replaced, target_is_directory=True)
             return value
 
-        with patch('asset_library.read_source_bytes', side_effect=replace_after_read):
+        with patch('asset_library.read_source_at', side_effect=replace_after_read):
             code, _, errors = self.cli('import-source', '--run-dir', run, '--job', 'base', '--note', 'Fixture',
                                        '--receipt', alias / primary.name)
         self.assertEqual(code, 0, errors)
@@ -686,7 +724,7 @@ class HatchInputBoundsTests(unittest.TestCase):
         self.assertEqual(hatch.read(reuse / 'pet_request.json')['identity']['markings'], ['test marking'])
 
     def test_install_bounds_receipt_before_hash_and_copies_checked_bytes(self):
-        from asset_library import read_source_bytes
+        from asset_library import read_source_at
 
         run = self.home / 'install-run'
         package = self.home / 'install-source'
@@ -710,13 +748,13 @@ class HatchInputBoundsTests(unittest.TestCase):
         source_reads = []
 
         def replace_after_read(source, *args, **kwargs):
-            value = read_source_bytes(source, *args, **kwargs)
+            value = read_source_at(source, *args, **kwargs)
             if source == path:
                 source_reads.append(source)
                 path.write_bytes(b'{}')
             return value
 
-        with patch('asset_library.read_source_bytes', side_effect=replace_after_read):
+        with patch('asset_library.read_source_at', side_effect=replace_after_read):
             code, output, errors = self.cli(*args)
         self.assertEqual(code, 0, errors)
         self.assertEqual(source_reads, [path])
@@ -775,7 +813,7 @@ class HatchInputBoundsTests(unittest.TestCase):
         self.assertEqual((Path(record['backup']) / 'pet.json').read_bytes(), original)
 
     def test_install_strictly_parses_the_manifest_in_an_existing_package(self):
-        from asset_library import read_source_bytes
+        from asset_library import read_source_at
 
         run = self.home / 'existing-package-run'
         package = self.home / 'existing-package-source'
@@ -814,12 +852,12 @@ class HatchInputBoundsTests(unittest.TestCase):
         write_receipt(valid)
 
         def replace_after_read(path, *args, **kwargs):
-            payload = read_source_bytes(path, *args, **kwargs)
+            payload = read_source_at(path, *args, **kwargs)
             if path == manifest:
                 manifest.write_bytes(valid)
             return payload
 
-        with patch('asset_library.read_source_bytes', side_effect=replace_after_read):
+        with patch('asset_library.read_source_at', side_effect=replace_after_read):
             code, output, errors = self.cli(*args)
         self.assertEqual((code, output), (1, ''))
         self.assertIn('file hashes/contents differ', errors)

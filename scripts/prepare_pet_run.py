@@ -658,10 +658,9 @@ def main() -> None:
     global ATLAS, ROWS
     companion = None
     if args.profile:
-        profile_path = Path(args.profile)
-        profile_parent, profile_bytes = read_input_at(profile_path, 'profile')
+        profile_path, profile_bytes = read_input_at(args.profile, 'profile')
         profile = validate_profile(parse_input_json(profile_bytes, 'profile'))
-        companion = (profile_parent / profile_path.name).with_suffix('.selection.json')
+        companion = profile_path.with_suffix('.selection.json')
     else:
         profile = load_profile()
     args.profile_data = profile

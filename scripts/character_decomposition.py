@@ -86,7 +86,8 @@ def _content_image(root, folder, identifier, image):
 def _supplied_annotation(value, base):
     if isinstance(value, (str, Path)):
         label = 'decomposition annotation'
-        base, payload = read_input_at(value, label, MAX_JSON_BYTES)
+        path, payload = read_input_at(value, label, MAX_JSON_BYTES)
+        base = path.parent
         value = require_input_object(parse_input_json(payload, label, MAX_JSON_BYTES), label)
     return value, base
 
