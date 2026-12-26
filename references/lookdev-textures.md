@@ -78,9 +78,21 @@ no-follow directory descriptors and exclusive native rename; a racing path is
 not replaced. Every ancestor of the destination must be a real directory:
 symlinked components reject with `TEXTURE_PATH`, so pass an already resolved
 path (on macOS the default temporary directory sits below the `/var` ->
-`/private/var` symlink; use `Path(...).resolve()`). CI exercises publication on
+`/private/var` symlink; use `Path(...).resolve()`). A name or parent that is too
+long or cannot be encoded both in the filesystem encoding and as strict UTF-8
+raises `TEXTURE_PATH`. Both checks apply to the decoded path string. On POSIX,
+raw bytes that decode to lone surrogates cause rejection, including in existing
+parent names. A name taken in the meantime raises `TEXTURE_EXISTS`. Other
+rename failures raise `TEXTURE_PUBLISH`, with the length and encoding errors
+above still reported as `TEXTURE_PATH`. These errors omit the local path.
+If the filesystem refuses staging cleanup after a failure, the typed error
+reports incomplete cleanup. A staging directory or files may remain and need
+removal by an owner with sufficient permissions. If final descriptor cleanup
+fails after rename, publication raises `TEXTURE_PUBLISH` and the published
+package remains at the destination.
+CI exercises publication on
 Linux (Ubuntu) only; the macOS `renameatx_np` path is implemented but not
-CI-verified. Windows publication explicitly rejects with `TEXTURE_PLATFORM`
+CI-verified. Windows publication to a valid new destination raises `TEXTURE_PLATFORM`
 until equivalent anchored publication is provided by the asset-store owner. Decode/transform operations
 are portable independently of this publication restriction.
 
