@@ -22,6 +22,19 @@ class FailedOperation:
 
 
 class UnsupportedRenameTests(unittest.TestCase):
+    def test_unsupported_rename_reports_the_validated_destination(self):
+        destination = mock.MagicMock(spec=os.PathLike)
+        destination.__fspath__.side_effect = ['target', 'different']
+        library = mock.Mock(renameat2=FailedOperation(errno.EOPNOTSUPP))
+        with (mock.patch.object(atomic.os, 'name', 'posix'),
+              mock.patch.object(atomic.sys, 'platform', 'linux'),
+              mock.patch.object(atomic.ctypes, 'CDLL', return_value=library)):
+            with self.assertRaises(OSError) as caught:
+                atomic._rename_no_replace('source', destination)
+        destination.__fspath__.assert_called_once_with()
+        self.assertEqual(caught.exception.filename, 'target')
+        self.assertIn('another drive', caught.exception.strerror)
+
     def test_unsupported_operations_preserve_source_for_paths_and_descriptors(self):
         if not sys.platform.startswith('linux'):
             return

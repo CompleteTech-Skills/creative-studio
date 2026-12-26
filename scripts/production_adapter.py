@@ -131,6 +131,9 @@ def read_openraster(source):
     Integer offsets, visibility, opacity and isolated groups remain editable.
     Unsupported blending/effects fail instead of being silently approximated.
     """
+    from defusedxml import ElementTree as SafeET
+    from defusedxml.common import DefusedXmlException
+
     source = Path(source)
     if source.stat().st_size > MAX_ARCHIVE_BYTES:
         raise ValueError("OpenRaster file exceeds 1 GiB bound")
@@ -158,12 +161,10 @@ def read_openraster(source):
         if archive.getinfo("stack.xml").file_size > 1024*1024:
             raise ValueError("OpenRaster XML exceeds 1 MiB bound")
         xml = archive.read("stack.xml")
-        if b"<!DOCTYPE" in xml.upper() or b"<!ENTITY" in xml.upper():
-            raise ValueError("OpenRaster XML entities are unsupported")
         try:
-            root = ET.fromstring(xml)
+            root = SafeET.fromstring(xml, forbid_dtd=True, forbid_entities=True, forbid_external=True)
             width, height = int(root.attrib["w"]), int(root.attrib["h"])
-        except (ET.ParseError, KeyError, ValueError) as exc:
+        except (ET.ParseError, DefusedXmlException, KeyError, ValueError) as exc:
             raise ValueError("OpenRaster stack XML or dimensions are invalid") from exc
         if root.tag != "image" or min(width, height) < 1 or width*height > MAX_FRAME_PIXELS:
             raise ValueError("OpenRaster image dimensions exceed raster budget")
