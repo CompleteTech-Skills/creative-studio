@@ -157,6 +157,11 @@ def blend_poses(rig: RigAsset, base: dict, overlay: dict, weight: float, *, mask
 def crossfade(rig: RigAsset, source: dict | str, target: dict | str, source_time: float,
               target_time: float, weight: float, *, mask=None, align_root=True) -> dict:
     a = evaluate_animation(rig, source, source_time)['pose'];b = evaluate_animation(rig, target, target_time)['pose']
+    for mesh_id, weights in a.get('morphs', {}).items():
+        defaults = rig.geometry.by_id()[mesh_id].morph_defaults
+        destination = b['morphs'].setdefault(mesh_id, {})
+        for name in weights:
+            destination.setdefault(name, defaults.get(name, 0.))
     if align_root:
         root = rig.skeleton['root'];rest = next(x['rest']['translation'] for x in rig.skeleton['bones'] if x['id'] == root)
         start = evaluate_animation(rig, target, 0)['pose']

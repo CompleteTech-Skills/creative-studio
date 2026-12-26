@@ -84,6 +84,21 @@ class RigAnimationTests(unittest.TestCase):
                 clip=clip_from_poses(rig,'moving',[0.,1.],[off,on])
                 self.assertEqual(evaluate_animation(rig,clip,1.)['pose']['morphs'],on['morphs'])
 
+    def test_crossfade_to_omitted_morph_uses_default(self):
+        rig = self.rig
+        mesh = rig.geometry.meshes[0]
+        mesh.morph_defaults = {'blink': .5}
+        off = neutral_pose(rig.skeleton)
+        off['morphs'] = {mesh.id: {'blink': 0.}}
+        held = clip_from_poses(rig, 'held', [0., 1.], [off, off])
+        omitted = deepcopy(rig.clips['neutral'])
+        for weight, expected in ((0., 0.), (.5, .25), (1., .5)):
+            with self.subTest(weight=weight):
+                pose = crossfade(rig, held, omitted, .5, .5, weight)
+                self.assertAlmostEqual(pose['morphs'][mesh.id]['blink'], expected)
+        pose = crossfade(rig, omitted, held, .5, .5, .5)
+        self.assertAlmostEqual(pose['morphs'][mesh.id]['blink'], .25)
+
     def test_zero_morph_hold_fits_keyframe_budget(self):
         rig = self.rig
         rig.geometry.meshes[0].morph_defaults = {'blink': .5}
