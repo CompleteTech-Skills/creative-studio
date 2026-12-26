@@ -86,6 +86,16 @@ When static glTF node transforms are baked into canonical geometry, normals use 
 
 OBJ import handles groups, materials, per-corner attributes, negative indices and planar concave polygons through deterministic ear clipping. It converts bottom-left OBJ UVs to glTF texture coordinates. Self-crossing/nonplanar polygons and partial per-face UV/normal data need explicit source repair. MTL support covers diffuse color, opacity and local PNG/JPEG diffuse textures; bake advanced MTL shader/texture options in an editor. OBJ has no skin or animation data to recover.
 
+COLLADA 1.4/1.5 `.dae` files are converted to canonical GLB first; the result then imports like any other GLB:
+
+```bash
+python scripts/interop_dae.py --input input/legacy.dae --output input/legacy.glb --report output/legacy-import.json
+```
+
+The declared `<unit>` and `Y_UP`/`Z_UP` axis are applied to positions, so bones carry no hidden unit scale. Triangles, polylists, polygons, strips and fans, node instances, normals, two UV sets, vertex colors, diffuse colors with local PNG/JPEG textures, joints and skin weights are read. Everything else, such as animation, morph targets, cameras, lines or specular shading, is counted in the report's `loss.features` list as `approximated` or `unsupported`. Document type declarations, entities, references to other documents and texture paths outside the document's folder are refused and never opened. A skeleton that the scene shows away from its bind pose is refused; `--geometry-only` imports its mesh in bind pose without bones.
+
+The file's own declarations are trusted. Blender's COLLADA exporter writes the wrong bind shape when a skinned mesh is parented to a moved, rotated or scaled armature: apply the armature's transform before exporting. This command never writes `.dae` files.
+
 Blender input uses a trusted fixed worker with `--background --factory-startup --disable-autoexec`. Make linked libraries local and pack external images before portable import. The original `.blend` remains the source; decoded geometry is derived data. A manifest never supplies executable Python.
 
 Templates are versioned JSON under `rig-templates/`: humanoid, quadruped, winged-creature, robotic and custom. The winged fixture has six legs, a tail and two articulated wings. Templates compose through validated inheritance; duplicate IDs/roles and inheritance cycles fail. Inheritance is bounded to 32 levels and 256 document visits, and the combined result must satisfy the same array limits as a standalone template (including 256 bones). Dictionary inputs to `generate_skeleton` receive the same strict contract validation as template files; preserving an existing skeleton validates it before returning it. The custom template provides a root for explicitly authored anatomy, not a guessed complete animal.
