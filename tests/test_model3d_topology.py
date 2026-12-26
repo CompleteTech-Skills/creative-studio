@@ -152,6 +152,24 @@ class TopologyTests(unittest.TestCase):
                                side_effect=lambda p: scaling(p).astype(np.float64)):
             np.testing.assert_array_equal(orient_mesh(mesh, outward=True).triangles, outward)
 
+    def test_outward_resolves_large_thin_shell_with_binary64(self):
+        mesh = tetra()
+        # The positive determinant is width**2, from cancellation between
+        # terms of order one. Dyadic coordinates keep subdivision exact.
+        width = 2.0**-24
+        mesh.positions[1:] = [[1, 1, 1], [1, 1 + width, 1], [1, 1, 1 + width]]
+        mesh = subdivide_mesh(mesh, levels=3)
+        outward = mesh.triangles.copy()
+        inward = outward[:, [0, 2, 1]]
+        self.assertEqual(len(outward), 256)
+
+        with mock.patch.object(np, 'longdouble', np.float64):
+            for winding in (outward, inward):
+                mesh.triangles = winding.copy()
+                result = orient_mesh(mesh, outward=True)
+                np.testing.assert_array_equal(result.triangles, outward)
+                np.testing.assert_array_equal(mesh.triangles, winding)
+
     def test_open_or_nonmanifold_orientation_rejected(self):
         mesh=tetra();mesh.triangles=mesh.triangles[:3]
         self.assertCode('MODEL3D_TOPOLOGY_ORIENTATION', lambda: orient_mesh(mesh,outward=True))
