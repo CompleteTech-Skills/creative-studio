@@ -29,6 +29,8 @@ the supported resource budgets, while unavailable measurements remain null.
 
 `RenderBackend` declares capability, probe, validation, prepare, render, cancel and version operations. `ArtifactVerifier` remains independent of the worker and must decode actual files and check snapshot/settings/backend correspondence. The stable error taxonomy distinguishes invalid input, missing/stale assets, unsupported features/backends/devices, device initialization, GPU/system memory, storage, timeout, crash, cancellation, corrupt/incomplete output, stale cache, verification, external-tool and ownership failures. No implementation returns success for a missing renderer.
 
+[Comparing CPU and GPU renders](render3d-determinism.md) describes the separate exact-hash and bounded-perceptual image comparison.
+
 ## Executable snapshot behavior
 
 ```bash
