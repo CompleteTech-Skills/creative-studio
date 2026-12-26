@@ -1,6 +1,7 @@
 """Deterministic local joint limits and world-space aim/copy constraints."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 import math
 import numpy as np
@@ -44,7 +45,9 @@ def constraint_order(skeleton: dict, constraints: list[dict]) -> list[dict]:
     return sorted(constraints, key=lambda c: (priority[c['bone']], c['type'] in ('hinge', 'ball', 'swing-twist', 'locked'), c['id']))
 
 
-def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, ordered=False) -> tuple[dict, list[dict]]:
+def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, ordered=False,
+                      frame_diagnostics=nullcontext) -> tuple[dict, list[dict]]:
+    """Apply a batch, with optional diagnostic contexts for world frame reads."""
     result = deepcopy(pose)
     bones = {b['id']: b for b in skeleton['bones']}
     changes = []
@@ -81,14 +84,17 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
         else:
             world = evaluate_fk(skeleton, result)
             parent_world = world[bone['parent']] if bone['parent'] else np.eye(4)
-            current = decompose(world[bone['id']])
+            with frame_diagnostics(bone['id']):
+                current = decompose(world[bone['id']])
             factor = c.get('influence', 1.)
             if kind == 'copy-position':
                 target = world[c['target']][:3, 3]
                 location = current['translation']*(1-factor) + target*factor if isinstance(current['translation'], np.ndarray) else np.array(current['translation'])*(1-factor)+target*factor
                 values['translation'] = transform_points(np.linalg.inv(parent_world), np.array([location]))[0].tolist()
             else:
-                if kind == 'copy-rotation':desired = decompose(world[c['target']])['rotation']
+                if kind == 'copy-rotation':
+                    with frame_diagnostics(c['target']):
+                        desired = decompose(world[c['target']])['rotation']
                 else:
                     target = world[c['target']][:3, 3] if 'target' in c else vector(c['point'])
                     direction = target-world[bone['id']][:3, 3]
@@ -96,7 +102,8 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
                     current_axis = world[bone['id']][:3, :3] @ unit(axis)
                     desired = qmul(qbetween(current_axis, direction), current['rotation'])
                 desired = slerp(current['rotation'], desired, factor)
-                parent_q = decompose(parent_world)['rotation']
+                with frame_diagnostics(bone['parent']):
+                    parent_q = decompose(parent_world)['rotation']
                 values['rotation'] = quaternion(qmul(qinverse(parent_q), desired)).tolist()
         changed = any(not np.allclose(value, before.get(key, bone['rest'][key]), atol=1e-8)
                       for key, value in values.items())

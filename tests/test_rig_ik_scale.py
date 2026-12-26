@@ -3,6 +3,7 @@ from copy import deepcopy
 import math
 import json
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -27,6 +28,52 @@ def scaled_pose(skeleton, scales, bends=()):
 
 
 class RigIkScaleTests(unittest.TestCase):
+    def test_world_swing_recovers_endpoint_after_translation_limits(self):
+        segment = 3e-5
+        skeleton = skeleton_from_heads([
+            dict(id=f'b{i}', role=f'b{i}', parent=f'b{i-1}' if i else None,
+                 head=[0, i * segment, 0], tail=[0, (i + 1) * segment, 0])
+            for i in range(3)
+        ])
+        pose = scaled_pose(skeleton, dict(b0=[2, 1, 1]))
+        original = deepcopy(pose)
+        constraints = [dict(schema_version=1, id=f'limit-{axis}', bone='b2', type='translation',
+                            axes=[axis], minimum=offset, maximum=offset)
+                       for axis, offset in enumerate([7.5e-6, -7.5e-6])]
+        chain = ik_chain()
+        target = [0, 5.54327719506772e-5, 0]
+
+        result = solve_ik(skeleton, pose, chain, target, pole=[1, 0, 0], constraints=constraints)
+
+        self.assertTrue(result.converged, result.report())
+        endpoint = evaluate_fk(skeleton, result.pose)['b2'][:3, 3]
+        self.assertLessEqual(math.dist(endpoint, target), chain['tolerance'])
+        self.assertEqual([change['constraint'] for change in result.constraints_applied], ['limit-0', 'limit-1'])
+        self.assertEqual(pose, original)
+
+    def test_fabrik_copies_pose_once_per_ordered_constraint_batch(self):
+        skeleton = chain_skeleton()
+        pose = neutral_pose(skeleton)
+        pose['morphs']['smile'] = .5
+        chain = dict(ik_chain(solver='fabrik'), iterations=3)
+        constraints = [dict(schema_version=1, id=f'lock-{i}', bone=f'b{i}', type='locked')
+                       for i in range(3)]
+        constraints.append(dict(schema_version=1, id='pin', bone='b2', type='translation',
+                                minimum=0, maximum=0))
+
+        for orientation, batches in ((None, 1), ([0, 0, 0, 1], 2)):
+            with self.subTest(orientation=orientation):
+                with patch('rig_constraints.deepcopy', wraps=deepcopy) as copy_pose:
+                    result = solve_ik(skeleton, pose, chain, [1, 1, 0], constraints=constraints,
+                                      orientation=orientation)
+
+                self.assertTrue(result.reachable)
+                self.assertFalse(result.converged)
+                self.assertEqual(result.iterations, chain['iterations'])
+                self.assertEqual(copy_pose.call_count, batches * result.iterations)
+                self.assertEqual(result.pose['morphs'], pose['morphs'])
+                self.assertIsNot(result.pose['morphs'], pose['morphs'])
+
     def test_world_swing_segment_misses_can_cancel(self):
         skeleton = chain_skeleton(4)
         pose = scaled_pose(skeleton, dict(b0=[2, 1, 1]))
@@ -145,11 +192,13 @@ class RigIkScaleTests(unittest.TestCase):
         specs = [dict(id=f'b{i}', parent=f'b{i-1}' if i else None,
                       head=[0, i, 0], tail=[0, i+1, 0]) for i in range(3)]
         specs += [dict(id='other', parent='b0', head=[3, 0, 0], tail=[3, 1, 0]),
-                  dict(id='child', parent='other', head=[3, 1, 0], tail=[3, 2, 0])]
+                  dict(id='child', parent='other', head=[3, 1, 0], tail=[3, 2, 0]),
+                  dict(id='tip', parent='child', head=[3, 2, 0], tail=[3, 3, 0])]
         for spec in specs:
             spec.update(role=spec['id'], deform=True)
         skeleton = skeleton_from_heads(specs, source='procedural-fixture', reference='branch', confidence=1.)
-        pose = scaled_pose(skeleton, dict(other=[1, 2, 1]), dict(child=([0, 0, 1], .6)))
+        pose = scaled_pose(skeleton, dict(other=[1, 2, 1]),
+                           dict(child=([0, 0, 1], .6), tip=([0, 0, 1], -.6)))
         aim = dict(schema_version=1, id='aim', bone='child', type='aim', axis=[0, 1, 0], point=[4, 3, 0])
         for solver in SOLVERS:
             with self.subTest(solver=solver):
@@ -159,6 +208,15 @@ class RigIkScaleTests(unittest.TestCase):
                 copy = dict(schema_version=1, id='copy', bone='b2', type='copy-rotation', target='child')
                 error = self.assert_scale_error(skeleton, pose, ik_chain(solver=solver), [1, 1, 0], constraints=[copy])
                 self.assertEqual(error.report['asset'], 'child')
+                # The counter-rotated tip is readable, but its parent is sheared.
+                tip_aim = dict(aim, bone='tip')
+                error = self.assert_scale_error(skeleton, pose, ik_chain(solver=solver), [1, 1, 0], constraints=[tip_aim])
+                self.assertEqual(error.report['asset'], 'child')
+                # The preceding lock changes which frame fails in the same batch.
+                lock = dict(schema_version=1, id='lock', bone='child', type='locked')
+                error = self.assert_scale_error(skeleton, pose, ik_chain(solver=solver), [1, 1, 0],
+                                                constraints=[tip_aim, lock])
+                self.assertEqual(error.report['asset'], 'tip')
 
     def assert_scale_error(self, *args, **options):
         with self.assertRaises(RigError) as caught:
