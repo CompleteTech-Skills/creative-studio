@@ -11,7 +11,7 @@ on:
     branches: [main]
   workflow_dispatch:
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -57,6 +57,8 @@ jobs:
         run: |
           reports="$RUNNER_TEMP/skillevaluator"
           scanner="$RUNNER_TEMP/skillevaluator-venv"
+          umask 077
+          rm -rf "$reports" "$RUNNER_TEMP/skillevaluator-public" "$RUNNER_TEMP/skillevaluator-runtime" "$scanner"
           mkdir -p "$reports"
           if ! { python -m venv "$scanner" &&
                  "$scanner/bin/python" -m pip install --only-binary :all: "$SKILLEVALUATOR"
@@ -76,18 +78,22 @@ jobs:
             -r json,markdown,sarif -o "$reports" --min-score 80 "${waivers[@]}" \
             >> "$reports/console.log" 2>&1 || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
-      # Repository policy allows only listed actions/* actions, so SARIF is kept here
-      # and not sent to Code Scanning.
-      - name: Retain the JSON, Markdown and SARIF reports
-        if: ${{ !cancelled() && steps.scan.outputs.status != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: skillevaluator-tier1-${{ github.sha }}
-          path: ${{ runner.temp }}/skillevaluator/
-          if-no-files-found: error
-          retention-days: 30
       - name: Check the evidence and apply the verdict
+        id: verdict
         env:
           SCAN_STATUS: ${{ steps.scan.outputs.status }}
         working-directory: ${{ env.SKILL_NAME }}
-        run: python -I .github/scripts/skillevaluator_gate.py "$RUNNER_TEMP/skillevaluator" "$SCAN_STATUS" "$TIER1_MODE"
+        run: python -I .github/scripts/skillevaluator_gate.py "$RUNNER_TEMP/skillevaluator" "$SCAN_STATUS" "$TIER1_MODE" "$RUNNER_TEMP/skillevaluator-public"
+      # Raw reports and logs can contain personal information. Only the allowlisted
+      # aggregate summary is published; raw evidence stays on the runner temporarily.
+      - name: Retain the aggregate summary
+        if: ${{ !cancelled() && steps.verdict.outcome != 'skipped' && steps.scan.outputs.status != 'unavailable' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: skillevaluator-tier1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/skillevaluator-public/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove raw scan evidence
+        if: ${{ always() }}
+        run: rm -rf "$RUNNER_TEMP/skillevaluator" "$RUNNER_TEMP/skillevaluator-public" "$RUNNER_TEMP/skillevaluator-runtime" "$RUNNER_TEMP/skillevaluator-venv"
