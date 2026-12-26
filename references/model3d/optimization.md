@@ -58,7 +58,9 @@ silhouette guarantee or artistic approval. Metric inputs require nonflat stable
 canonical geometry; unsupported numerical ranges fail with a structured code.
 
 `export_lods` checks the report against the immutable receipt captured at
-generation and verifies retained mesh and material hashes. It applies the
+generation and verifies retained mesh and material hashes. Before staging, it
+rejects images or textures on any level or the optional source snapshot,
+even if no material references them. It applies the
 recorded native limits to every GLB/glTF/OBJ export. The staged native source
 is reloaded with the same limits (including `archive_bytes` and `archive_files`)
 and its mesh hashes are compared before anything is published, so a source

@@ -140,6 +140,10 @@ def _receipt(report):
     return (json.dumps(report,sort_keys=True,indent=2,allow_nan=False)+'\n').encode()
 
 
+def _untextured(geometry):
+    return not geometry.images and not geometry.textures
+
+
 def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,max_distance=.1,min_silhouette_iou=.85,
                   samples=DEFAULT_SAMPLES,pair_budget=DEFAULT_PAIR_BUDGET,
                   budgets=None,per_part=None,protected_vertices=None,limits=None):
@@ -147,7 +151,7 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
 
     Each distance direction per mesh allows up to samples vertices and pair_budget
     vertex-triangle comparisons.
-    Mesh/material identities, independent parts and all texture payloads remain.
+    Mesh/material identities and independent parts remain.
     Simplification supports smooth untextured position-only geometry; NORMAL may
     be replaced only under regenerate_normals=True. UV/hard-edge/morph data reject.
     """
@@ -166,7 +170,7 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
     require(set(per_part)<=set(geometry.by_id()) and all(isinstance(v,dict) and set(v)<={'vertices','triangles'} for v in per_part.values()),'MODEL3D_LOD_BUDGET','Invalid per-part budget.')
     for value in [*budgets.values(),*(v for p in per_part.values() for v in p.values())]:
         require(type(value) is int and 0<value<=2**53-1,'MODEL3D_LOD_BUDGET','Budgets must be bounded positive integers.')
-    require(not geometry.images and not geometry.textures,'MODEL3D_LOD_ATTRIBUTE','Textured simplification needs a UV-aware backend; retain source and choose another policy.')
+    require(_untextured(geometry),'MODEL3D_LOD_ATTRIBUTE','Textured simplification needs a UV-aware backend; retain source and choose another policy.')
     require(len(geometry.materials)<=budgets.get('materials',4096),'MODEL3D_LOD_BUDGET','Material budget exceeded.')
     estimated=sum(m.positions.nbytes+m.triangles.nbytes+sum(a.nbytes for a in m.attributes.values())
                   for m in geometry.meshes)*(len(cell_sizes)+2)*4
@@ -206,13 +210,15 @@ def export_lods(result,destination,*,format='glb',source_snapshot=None):
     for level,record in zip(result.levels[1:],report['levels']):
         require({p['mesh']:p['sha256'] for p in record['parts']}=={m.id:mesh_hash(m) for m in level.meshes},'MODEL3D_LOD_CHANGED','Measured LOD changed before export.')
     for level in result.levels:
+        require(_untextured(level),'MODEL3D_LOD_CHANGED','Images or textures added after measurement.')
         require(hashlib.sha256(json.dumps(level.materials,sort_keys=True,allow_nan=False).encode()).hexdigest()==report['materials_sha256'],'MODEL3D_LOD_CHANGED','Measured materials changed before export.')
+    if source_snapshot is not None:
+        source=source_snapshot.model.geometry
+        require(_untextured(source) and report['source_meshes']=={m.id:mesh_hash(m) for m in source.meshes}
+                and source.materials==result.levels[0].materials,'MODEL3D_LOD_CHANGED','Original snapshot differs from measured source.')
     destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix='.model3d-lod-',dir=destination.parent))
     try:
-        if source_snapshot is not None:
-            require(report['source_meshes']=={m.id:mesh_hash(m) for m in source_snapshot.model.geometry.meshes}
-                    and source_snapshot.model.geometry.materials==result.levels[0].materials,'MODEL3D_LOD_CHANGED','Original snapshot differs from measured source.')
         for i,g in enumerate(result.levels):
             original=source_snapshot if i==0 else None
             export_mesh(original.model.geometry if original else g,stage/f'lod{i}',format=format,source_snapshot=original,limits=limits)

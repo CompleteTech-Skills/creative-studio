@@ -182,6 +182,36 @@ class OptimizationTests(unittest.TestCase):
             source=load_geometry(root,json.loads((root/'source.json').read_text()),result.report['policy']['native_limits'])
             self.assertEqual([mesh_hash(m) for m in source.meshes],[mesh_hash(m) for m in result.levels[0].meshes])
 
+    def test_export_rejects_added_images_and_textures_before_staging(self):
+        from io import BytesIO
+        from PIL import Image
+        from model3d_interchange import export_mesh
+        from rig_models import TextureImage
+        from rig_source_snapshot import import_snapshot
+
+        png=BytesIO()
+        Image.new('RGB',(2,2)).save(png,format='PNG')
+        image=TextureImage('added','image/png',png.getvalue())
+        with tempfile.TemporaryDirectory() as temp:
+            source=Path(temp)/'source'
+            export_mesh(self.geometry,source)
+            with import_snapshot(source/'model.glb') as snapshot:
+                self.geometry=snapshot.model.geometry
+                result=self.generate(budgets={'texture_pixels':1})
+                for index,geometry in enumerate((*result.levels,self.geometry)):
+                    for field,value in [('images',image),('textures',{'source':0})]:
+                        with self.subTest(index=index,field=field):
+                            destination=Path(temp)/f'output-{index}-{field}'/'lods'
+                            resources=getattr(geometry,field)
+                            resources.append(value)
+                            try:
+                                with self.assertRaises(RigError) as error:
+                                    export_lods(result,destination,source_snapshot=snapshot)
+                                self.assertEqual(error.exception.report['code'],'MODEL3D_LOD_CHANGED')
+                                self.assertFalse(destination.parent.exists())
+                            finally:
+                                resources.pop()
+
     def test_export_rejects_edited_policy_and_measurements(self):
         result=self.generate(budgets={'triangles':500})
         comparison=result.report['levels'][0]['parts'][0]['comparison']
