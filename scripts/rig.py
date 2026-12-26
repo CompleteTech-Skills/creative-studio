@@ -5,8 +5,35 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from rig_errors import RigError, atomic_json, read_json, require, timestamp
+from rig_errors import MAX_JSON_BYTES, RigError, atomic_json, decode_json, require, timestamp
 
+
+
+def read_input_json(path):
+    """Read caller-supplied JSON without exposing source paths in errors."""
+    from asset_library import read_source_bytes
+    try:
+        payload = read_source_bytes(path, MAX_JSON_BYTES, allow_empty=True)
+    except (RigError, OSError, ValueError, TypeError):
+        # Raise outside the handler: the source exception itself may contain a path.
+        pass
+    else:
+        return decode_json(payload)
+    raise RigError('RIG_INPUT_OR_DEPENDENCY', 'Cannot safely read the JSON input.',
+                   correction='Provide a bounded regular JSON file and retry.')
+
+
+def pose_is_path(value):
+    """Existing filesystem entries are paths; missing names remain clip names."""
+    try:
+        Path(value).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    else:
+        return True
+    raise RigError('RIG_INPUT_OR_DEPENDENCY', 'Cannot inspect the pose input.')
 
 def parser():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='command',required=True)
@@ -86,11 +113,11 @@ def dispatch(args):
     if name in ('analyze','validate','test-motion'):return mutate(args.run_dir,name,dict(require_animation=getattr(args,'require_animation',False)))
     if name=='auto':
         parameters=dict(template=args.template,replace=args.replace)
-        if args.landmarks is not None:parameters['landmarks']=read_json(args.landmarks)
+        if args.landmarks is not None:parameters['landmarks']=read_input_json(args.landmarks)
         return mutate(args.run_dir,'auto',parameters)
-    if name=='weights':return mutate(args.run_dir,'weights',dict(method=args.method,iterations=args.iterations,regions=read_json(args.regions) if args.regions else None))
+    if name=='weights':return mutate(args.run_dir,'weights',dict(method=args.method,iterations=args.iterations,regions=read_input_json(args.regions) if args.regions else None))
     if name=='configure':
-        require(args.file,'RIG_ARGUMENT','--file must contain limit overrides.');return mutate(args.run_dir,name,dict(limits=read_json(args.file)))
+        require(args.file,'RIG_ARGUMENT','--file must contain limit overrides.');return mutate(args.run_dir,name,dict(limits=read_input_json(args.file)))
     if name=='inspect':
         from rig_skeleton import inspect_skeleton
         return dict(skeleton=inspect_skeleton(rig.skeleton),controllers=rig.manifest['controllers'],attachments=rig.manifest['attachments'])
@@ -103,19 +130,19 @@ def dispatch(args):
         require(args.file,'RIG_ARGUMENT','--file must contain corrected bone fields.')
         correction=dict(schema_version=1,kind='hatch-3d-rig-correction',rig_id=rig.manifest['id'],rig_version=rig.manifest['version'],
             expected_sha256=rig_signature(rig.manifest),author=args.author,reason=args.reason,created_at=timestamp(),
-            edits=[dict(operation='bone-update',target=args.bone,value=read_json(args.file))])
+            edits=[dict(operation='bone-update',target=args.bone,value=read_input_json(args.file))])
         return mutate(args.run_dir,'correct',dict(correction=correction))
     if name in ('correct','review-apply'):
-        receipt=read_json(args.receipt);operation='correct' if receipt.get('kind')=='hatch-3d-rig-correction' else 'review'
+        receipt=read_input_json(args.receipt);operation='correct' if receipt.get('kind')=='hatch-3d-rig-correction' else 'review'
         return mutate(args.run_dir,operation,{('correction' if operation=='correct' else 'receipt'):receipt})
     if name=='review-ui':
         from rig_viewer import create_review_ui
         require(args.destination,'RIG_ARGUMENT','--destination is required.');return create_review_ui(rig,args.destination)
     if name in ('pose','solve-ik','render'):
         params=dict(clip=args.clip,time=args.time)
-        if args.file:params.update(read_json(args.file))
+        if args.file:params.update(read_input_json(args.file))
         if args.pose:
-            if Path(args.pose).is_file():params['pose']=read_json(args.pose)
+            if pose_is_path(args.pose):params['pose']=read_input_json(args.pose)
             elif args.pose!='neutral':params['clip']=args.pose
         if name=='solve-ik':params.update(chain=args.chain,target=args.target);result=solve_operation(rig,params)
         else:result=pose_operation(rig,params)
@@ -133,7 +160,7 @@ def dispatch(args):
         return result
     if name=='animate':
         require(args.file,'RIG_ARGUMENT','--file must contain a clip or keyframe authoring document.')
-        data=read_json(args.file);return mutate(args.run_dir,'animate',dict(clip=data) if data.get('kind')=='hatch-3d-animation' else data)
+        data=read_input_json(args.file);return mutate(args.run_dir,'animate',dict(clip=data) if data.get('kind')=='hatch-3d-animation' else data)
     if name=='animation-import':
         from rig_import import load_character_model
         value=load_character_model(args.source,blender=args.blender,limits=rig.manifest['limits'])
@@ -148,8 +175,8 @@ def dispatch(args):
         require(args.clip in rig.clips,'RIG_CLIP','Clip is missing.')
         return mutate(args.run_dir,'animate',dict(clip=bake_clip(rig,rig.clips[args.clip],fps=args.fps)))
     if name=='retarget':return mutate(args.run_dir,'retarget',dict(source=str(Path(args.source).absolute()),clip=args.clip,
-        profile=read_json(args.profile) if args.profile else None,partial=args.partial))
-    if name=='state-map':return mutate(args.run_dir,name,dict(recipes=read_json(args.recipes) if args.recipes else None,selected=args.state,pack=args.pack,approved_props=args.approved_prop))
+        profile=read_input_json(args.profile) if args.profile else None,partial=args.partial))
+    if name=='state-map':return mutate(args.run_dir,name,dict(recipes=read_input_json(args.recipes) if args.recipes else None,selected=args.state,pack=args.pack,approved_props=args.approved_prop))
     if name=='export':
         require(args.destination,'RIG_ARGUMENT','--destination is required.')
         return export_operation(rig,dict(destination=args.destination,format=args.format,clip=args.clip,fps=args.fps,blender=args.blender))
