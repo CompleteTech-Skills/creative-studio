@@ -907,7 +907,10 @@ class HatchInputBoundsTests(unittest.TestCase):
 
     def test_guide_declares_reader_and_recovery_scope(self):
         guide = (ROOT / 'references/portability-and-operations.md').read_text(encoding='utf-8')
-        self.assertIn('`hatch.py rig` uses a separate JSON reader.', guide)
+        scope = next(paragraph for paragraph in guide.split('\n\n') if 'nonfinite numbers' in paragraph)
+        self.assertIn('JSON files supplied to `hatch.py`', scope)
+        self.assertIn('`--profile` files supplied to helper scripts', scope)
+        self.assertIn('These checks do not apply to `hatch.py rig` or `scripts/production.py`.', scope)
         self.assertIn('Save generation receipts previously written in UTF-16 as UTF-8.', guide)
         self.assertIn('recover an earlier interrupted prepare or decomposition transaction before validating', guide)
 
