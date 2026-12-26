@@ -229,20 +229,22 @@ def can_reach_slab_side(start, end, half, axis, travel):
     return False
 
 
-def trajectory_motion(world, tracks, colliders, overlapping):
+def trajectory_motion(world, tracks, half_extents, overlapping):
     """Bound interval travel, including energy transferred by passive impacts."""
     dt = world['fps']['denominator']/world['fps']['numerator']
     mass = {b['id']: b['mass']['kilograms'] for b in world['bodies'] if b['mode'] == 'dynamic'}
-    radius = {name: math.hypot(*half) for name, (_, half, _) in colliders.items()}
+    radius = {name: math.hypot(*half) for name, half in half_extents.items()}
     gravity = math.hypot(*world['gravity'])
     force = sum(math.hypot(*f['vector'])*abs(f['strength']) for f in world['forces'])
     acceleration = {name: gravity+force/kg for name, kg in mass.items()}
     travel = {}
+    chords = {}
     for name in mass:
         track = tracks[name]
-        chords = [math.dist(a, b) for a, b in zip(track, track[1:])]
-        # Keep observed motion as a floor even for an unstable simulation.
-        travel[name] = [max(chords[max(0, k-1):k+2])+acceleration[name]*dt*dt for k in range(len(chords))]
+        chords[name] = [math.dist(a, b) for a, b in zip(track, track[1:])]
+        # Contact groups must depend only on motion up to this interval.
+        travel[name] = [max(distance, chords[name][max(0, k-1)]) + acceleration[name]*dt*dt
+                        for k, distance in enumerate(chords[name])]
 
     # From rest, sqrt(2 * total kinetic energy) grows at most at the
     # mass-weighted norm of the accelerations. Passive contacts can redirect
@@ -286,6 +288,12 @@ def trajectory_motion(world, tracks, colliders, overlapping):
     for root in sorted(set(group.values())):
         close_group(root, intervals)
 
+    # A fast departure can still suggest a detour around a slab. Use that
+    # evidence only for crossings, after fixing the energy groups.
+    for name, distances in chords.items():
+        for k, following in enumerate(distances[1:]):
+            travel[name][k] = max(travel[name][k], following + acceleration[name]*dt*dt)
+
     # With a single Bullet step the center travels along the observed
     # segment. Otherwise an impulse can hide a detour and be relayed to
     # other bodies before the next output. Keep the overlap exemption for
@@ -311,12 +319,12 @@ def first_possible_push(world, tracks, radius, travel):
             # Bullet substeps. Test the whole sweep against each body's reach.
             start, end = tracks[pusher][k:k+2]
             delta = tuple(b-a for a, b in zip(start, end))
-            squared = dot(delta, delta)
+            squared = _dot(delta, delta)
             if not squared:
                 continue
             for name, bounds in travel.items():
                 offset = tuple(a-b for a, b in zip(tracks[name][k], start))
-                t = min(1., max(0., dot(offset, delta)/squared))
+                t = min(1., max(0., _dot(offset, delta)/squared))
                 distance = math.hypot(*(a-t*b for a, b in zip(offset, delta)))
                 if distance <= radius[name]+radius[pusher]+bounds[k]:
                     return k
@@ -327,6 +335,7 @@ def box_crossing_frame(track, half, inner, travel):
     """Return the first crossing interval, once the center is beyond an opposite face."""
     entered, pending = [], []
     pending_frame = None
+    from_inside = False
     for k, (start, end) in enumerate(zip(track, track[1:])):
         if pending:
             pending = [(axis, side) for axis, side in pending
@@ -345,9 +354,15 @@ def box_crossing_frame(track, half, inner, travel):
                 pending = [(axis, side) for axis, side in pending if side*end[axis] == half[axis]]
             else:
                 entered, pending = [], []
+                from_inside = False
             continue
 
         entry, leave = faces
+        # Turning on a face is not an entry from outside, even when a
+        # possible side detour has invalidated the original approach.
+        if from_inside:
+            entry = []
+        from_inside = in_closed_box
         # An interval through the interior cancels the previous pending exit,
         # but the original entry still applies if the center only turned back.
         pending = []
@@ -373,7 +388,7 @@ def box_crossing_frame(track, half, inner, travel):
     return None
 
 
-def static_box_crossing(world, colliders, tracks, travel):
+def static_box_crossing(bodies, half_extents, tracks, travel):
     """First dynamic center that went through a static box to its opposite face.
 
     Rolling off an edge or falling through a gap can also put two successive
@@ -381,95 +396,37 @@ def static_box_crossing(world, colliders, tracks, travel):
     when the body could not have gone around the box in that time.
     """
     found = None
-    for body in world['bodies']:
+    slabs = [(b['id'], b['transform']['translation'], _axes(b['transform']['rotation']))
+             for b in bodies if b['mode'] == 'static' and b['colliders'][0]['shape']['type'] == 'box']
+    for body in bodies:
         if body['mode'] != 'dynamic':
             continue
-        inner = min(colliders[body['id']][1])
-        for slab in world['bodies']:
-            origin, half, axes = colliders[slab['id']]
-            if slab['mode'] != 'static' or not axes:
-                continue
+        inner = min(half_extents[body['id']])
+        for slab, origin, axes in slabs:
+            half = half_extents[slab]
             relative = [tuple(a-b for a, b in zip(point, origin)) for point in tracks[body['id']]]
-            local = [tuple(dot(point, axis) for axis in axes) for point in relative]
+            local = [tuple(_dot(point, axis) for axis in axes) for point in relative]
             frame = box_crossing_frame(local, half, inner, travel[body['id']])
             if frame is not None and (found is None or frame < found[0]):
-                found = (frame, 'Dynamic body '+body['id']+' passed through static box '+slab['id'],
-                         'use a smaller solver step or thicker geometry', [body['id'], slab['id']])
+                found = (frame, 'Dynamic body '+body['id']+' passed through static box '+slab,
+                         'use a smaller solver step or thicker geometry', [body['id'], slab])
     return found
 
 
-def dot(a, b):
-    return sum(x*y for x, y in zip(a, b))
-
-
-def cross(a, b):
-    x, y, z = a
-    u, v, w = b
-    return (y*w-z*v, z*u-x*w, x*v-y*u)
-
-
-def rotate(rotation, vector):
-    """Rotate a canonical vector by an XYZW quaternion."""
-    x, y, z, w = rotation
-    imaginary = (x, y, z)
-    # Sampled quaternions may carry rounding.
-    scale = 2/dot(rotation, rotation)
-    t = cross(imaginary, vector)
-    return tuple(value+scale*(w*term+correction)
-                 for value, term, correction in zip(vector, t, cross(imaginary, t)))
-
-
-def native_half_extents(obj):
-    """Match Blender's rigid-body primitive dimensions from its local mesh bounds."""
-    # Blender takes the object bounding box's max minus min in float32 and
-    # centers the shape at the object origin, even for asymmetric bounds.
-    size = Vector(obj.bound_box[6])-Vector(obj.bound_box[0])
-    half = tuple(map(abs, BASIS.to_3x3().transposed() @ (size*.5)))
-    return (max(half),) if obj.rigid_body.collision_shape == 'SPHERE' else half
-
-
-def initial_collider(pose, half):
-    axes = () if len(half) == 1 else tuple(rotate(pose['rotation'], axis)
-                                          for axis in ((1,0,0), (0,1,0), (0,0,1)))
-    return pose['translation'], half, axes
-
-
-def colliders_overlap(left, right):
-    """Positive penetration at the initial native pose, in canonical coordinates."""
-    origin_a, half_a, axes_a = left
-    origin_b, half_b, axes_b = right
-    offset = tuple(b-a for a, b in zip(origin_a, origin_b))
-    # Native centers and half extents round independently to float32.
-    # Allow for that rounding before treating contact as penetration.
-    epsilon = 2.**-22*max(1., *map(abs, origin_a), *map(abs, origin_b), *half_a, *half_b)
-    if not axes_a and not axes_b:
-        return math.hypot(*offset) < half_a[0]+half_b[0]-epsilon
-    if not axes_a or not axes_b:
-        radius, box_half, axes = (half_b[0], half_a, axes_a) if axes_a else (half_a[0], half_b, axes_b)
-        gap = math.hypot(*(max(0., abs(dot(offset, axis))-half) for axis, half in zip(axes, box_half)))
-        return gap < radius-epsilon
-    # The face normals and the cross products of the edges are all the
-    # separating axes for two oriented boxes. Parallel edges add no axis.
-    axes = axes_a+axes_b+tuple(cross(a, b) for a in axes_a for b in axes_b)
-    for axis in axes:
-        length = math.hypot(*axis)
-        if length <= 1e-12:
-            continue
-        extent_a = sum(half*abs(dot(axis, edge)) for half, edge in zip(half_a, axes_a))
-        extent_b = sum(half*abs(dot(axis, edge)) for half, edge in zip(half_b, axes_b))
-        if abs(dot(offset, axis)) >= extent_a+extent_b-epsilon*length:
-            return False
-    return True
-
-
-def initial_overlaps(bodies, colliders):
+def initial_overlaps(bodies):
+    """Find admitted penetrations that could supply separation energy."""
     overlapping = set()
-    for index, left in enumerate(bodies):
-        for other in range(index+1, len(bodies)):
-            right = bodies[other]
-            dynamic = [body['id'] for body in (left, right) if body['mode'] == 'dynamic']
-            if dynamic and colliders_overlap(colliders[left['id']], colliders[right['id']]):
-                overlapping.update(dynamic)
+    for left, right in combinations(bodies, 2):
+        dynamic = [body['id'] for body in (left, right) if body['mode'] == 'dynamic']
+        if not dynamic:
+            continue
+        # Native centers and half extents round independently to float32.
+        # Use the same penetration depth as admission, but ignore contact
+        # within rounding error when deciding whether to exempt a group.
+        scale = max(1., *map(abs, left['transform']['translation']), *map(abs, right['transform']['translation']),
+                    max(_dimensions(left))/2, max(_dimensions(right))/2)
+        if overlap(left, right) > 2.**-22*scale:
+            overlapping.update(dynamic)
     return overlapping
 
 
@@ -504,12 +461,15 @@ def energy_gain(world, tracks, dt, periods, overlapping):
         sampled_release = -min(potential[:start+1])
         magnitude = max(1., max(abs(v) for track, _ in weights for point in track[:start+1] for v in point))
         for k in range(start, stop):
-            # Native poses are single precision. Bound chord errors using
-            # only coordinates seen through the interval being checked.
+            # An unchanged coordinate contributes zero to the measured
+            # chord. Its float32 spacing cannot inflate kinetic energy on
+            # another axis. Potential still includes the full pose error.
             magnitude = max(magnitude, max(abs(v) for track, _ in weights for v in track[k+1]))
             rounding = 2.**-22*magnitude
+            moving = max((max(abs(a), abs(b)) for track, _ in weights
+                          for a, b in zip(track[k], track[k+1]) if a != b), default=0.)
             # Squaring a speed with error dv adds speed*dv and dv**2/2.
-            speed_rounding = rounding/dt
+            speed_rounding = 2.**-22*max(1., moving)/dt
             step_allowance = pull*step+speed_rounding
             rounding_energy = pull*rounding+speed_rounding**2/2
             speed_padding = step_allowance/speed_scale+math.sqrt(2*rounding_energy)
@@ -533,17 +493,17 @@ def energy_gain(world, tracks, dt, periods, overlapping):
     return found
 
 
-def check_trajectories(world, states, half_extents):
+def check_trajectories(world, states, native):
     """Refuse a completed bake whose samples cannot be a rigid-body motion."""
     global LAST_VALID_FRAME
-    colliders = {pose['id']: initial_collider(pose, half_extents[pose['id']]) for pose in states[0]['bodies']}
+    half_extents = {b['id']: tuple(size/2 for size in _dimensions(b)) for b in native}
     tracks = {body['id']: [] for body in world['bodies']}
     for sample in states:
         for pose in sample['bodies']:
             tracks[pose['id']].append(pose['translation'])
-    overlapping = initial_overlaps(world['bodies'], colliders)
-    dt, travel, periods = trajectory_motion(world, tracks, colliders, overlapping)
-    faults = [fault for fault in (static_box_crossing(world, colliders, tracks, travel),
+    overlapping = initial_overlaps(native)
+    dt, travel, periods = trajectory_motion(world, tracks, half_extents, overlapping)
+    faults = [fault for fault in (static_box_crossing(native, half_extents, tracks, travel),
                                   energy_gain(world, tracks, dt, periods, overlapping)) if fault is not None]
     if faults:
         frame, message, advice, body_ids = min(faults, key=lambda fault: fault[0])
@@ -698,19 +658,18 @@ def create(root, job):
     scene.frame_set(1)
     bpy.context.view_layer.update()
     starting_poses = sample_bodies(world['bodies'], initial=True)
-    failure = blender_initial_overlap(world, starting_poses, job['meshes'])
+    # The adapter packages physics_rigid's geometry helpers with this worker.
+    native = blender_collision_bodies(world, starting_poses, job['meshes'])
+    failure = initial_overlap_message(world, blender_bodies=native)
     if failure is not None:
         raise NativeFailure('PHYSICS_INITIAL_OVERLAP', failure)
-    graph = bpy.context.evaluated_depsgraph_get()
-    half_extents = {body['id']: native_half_extents(bpy.data.objects[body['id']].evaluated_get(graph))
-                    for body in world['bodies']}
     bpy.ops.wm.save_as_mainfile(filepath=str(root / 'scene.blend'))
     with bpy.context.temp_override(scene=scene, point_cache=cache):
         outcome = bpy.ops.ptcache.bake(bake=True)
     if outcome != {'FINISHED'} or not cache.is_baked:
         raise ValueError('Native rigid-body point cache bake did not complete.')
     values = samples(scene, world['bodies'], range(scene.frame_end))
-    check_trajectories(world, values, half_extents)
+    check_trajectories(world, values, native)
     (root / 'states.json').write_bytes(canonical(dict(schema_version=1,
         kind='hatch-physics-samples', world_sha256=job['world_sha256'],
         frame_range=world['frame_range'], fps=world['fps'],

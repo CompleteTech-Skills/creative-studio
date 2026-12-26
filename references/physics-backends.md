@@ -244,8 +244,12 @@ bake, the Blender worker reads its own samples and fails the run with
 `PHYSICS_NUMERICAL_INSTABILITY` in these two cases. The error report includes
 the last valid frame and the complete list of involved `body_ids`. The adapter
 publishes no samples or cache from a refused bake.
-The check uses the starting native poses and the primitive dimensions Blender
-derives from the mesh bounds.
+
+The worker uses the same native starting poses and mesh dimensions for both
+the initial overlap test and the trajectory checks. Excessive overlaps fail
+before baking with `PHYSICS_INITIAL_OVERLAP`. For smaller overlaps that pass
+admission, the trajectory checks treat penetration within float32 rounding
+error of the positions and half extents as contact.
 
 - **Static box crossing:** the center of a dynamic body entered a static box by one
   face and left by the opposite face, in any direction. When that happened between
@@ -261,17 +265,16 @@ derives from the mesh bounds.
   overlap. With multiple solver steps per output frame, the check stops ruling
   out detours for all bodies from the first possible push or from an initial
   overlap. Further impacts can relay that energy before the next sample.
-  Both checks ignore initial penetration within the float32 rounding tolerance
-  for the bodies' positions and half extents.
 - **Energy gain:** in a world with gravity and no force, joint or kinematic body, a group
   of bodies that can touch each other gained more than 3% of the energy gravity
-  could have released, with an allowance for one solver step of travel. The
-  budget includes drops that can occur between samples. Groups merge from the
-  first interval when contact is possible. A later merger cannot change an
-  earlier result. The travel bound grows with elapsed time, so long runs can
-  eventually group distant bodies even at rest. If any member starts
-  with its native collider overlapping another collider, the group is exempt
-  because the solver can add energy when it pushes the bodies apart.
+  could have released. The budget allows for one solver step of travel,
+  rounding of the sampled positions and drops that can occur between samples.
+  Groups merge from the first interval when contact is possible, using only
+  motion observed through that interval. The travel bound grows with elapsed
+  time, so long runs can eventually group distant bodies even at rest.
+  If a member starts with its native collider overlapping another collider,
+  the group is exempt because the solver can add energy when it pushes the
+  bodies apart.
 
 For a crossing, use a smaller solver step by raising `substeps`, or make the
 slab thicker. For an energy-gain refusal, lower `restitution`. Bullet multiplies

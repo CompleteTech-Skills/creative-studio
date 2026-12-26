@@ -137,13 +137,14 @@ class RigidContractTests(unittest.TestCase):
 
 def worker_trajectory_checks():
     """Load only the pure trajectory checks; importing the worker needs bpy."""
+    import physics_rigid
     source=(Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text(encoding='utf-8')
-    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','rotate','slab_faces','slab_detour','can_reach_slab_side',
-           'trajectory_motion','first_possible_push','box_crossing_frame','static_box_crossing','dot','cross','initial_collider','colliders_overlap','initial_overlaps',
+    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','slab_faces','slab_detour','can_reach_slab_side',
+           'trajectory_motion','first_possible_push','box_crossing_frame','static_box_crossing','initial_overlaps',
            'energy_gain','check_trajectories'}
     body=[node for node in ast.parse(source).body if getattr(node,'name',None) in names or
           isinstance(node,ast.Assign) and node.targets[0].id in names]
-    namespace={'math':math}
+    namespace=vars(physics_rigid).copy()
     exec(compile(ast.Module(body=body,type_ignores=[]),'<real-worker-trajectory-checks>','exec'),namespace)
     return namespace
 
@@ -183,8 +184,7 @@ class TrajectoryCheckTests(unittest.TestCase):
         return (shape['radius'],) if shape['type']=='sphere' else tuple(size/2 for size in shape['size'])
 
     def overlaps(self,bodies):
-        colliders={body['id']:self.worker['initial_collider'](body['transform'],self.half_extent(body)) for body in bodies}
-        return self.worker['initial_overlaps'](bodies,colliders)
+        return self.worker['initial_overlaps'](bodies)
 
     def trajectory_failure(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240,substeps=1,
                            half_extents=None):
@@ -193,11 +193,17 @@ class TrajectoryCheckTests(unittest.TestCase):
         count=len(next(iter(paths.values())))
         states=[dict(frame=k,bodies=[dict(id=b['id'],translation=list(paths[b['id']][k]) if b['id'] in paths else b['transform']['translation'],
             rotation=b['transform']['rotation']) for b in bodies]) for k in range(count)]
-        extents={body['id']:self.half_extent(body) for body in bodies}
-        extents.update(half_extents or {})
+        native=deepcopy(bodies)
+        for body,pose in zip(native,states[0]['bodies']):
+            body['transform']=pose
+            if half_extents and body['id'] in half_extents:
+                half=half_extents[body['id']]
+                shape=body['colliders'][0]['shape']
+                if shape['type']=='sphere':shape['radius']=half[0]
+                else:shape['size']=[2*value for value in half]
         self.worker['LAST_VALID_FRAME']=count-1
         try:
-            self.worker['check_trajectories'](world,states,extents)
+            self.worker['check_trajectories'](world,states,native)
         except self.worker['NativeFailure'] as failure:
             self.assertEqual(failure.code,'PHYSICS_NUMERICAL_INSTABILITY')
             return failure
@@ -294,7 +300,8 @@ class TrajectoryCheckTests(unittest.TestCase):
         half=math.sqrt(.5)
         for rotation,point in [((0,half,0,half),(3,2,-1)),((half,half,0,0),(2,1,-3)),
                                ((0,half*1.000004,0,half*1.000004),(3,2,-1))]:
-            for value,expected in zip(self.worker['rotate'](rotation,(1,2,3)),point):self.assertAlmostEqual(value,expected)
+            for row,expected in zip(zip(*self.worker['_axes'](rotation)),point):
+                self.assertAlmostEqual(self.worker['_dot'](row,(1,2,3)),expected)
         # A force does not excuse a crossing, here sideways through a wall.
         bodies=[self.body('ball','dynamic',.1,(-1,0,0)),self.body('wall','static',(.1,4,4),(0,0,0))]
         push=dict(vector=[1,0,0],strength=5)
@@ -455,6 +462,16 @@ class TrajectoryCheckTests(unittest.TestCase):
         ball=self.body('ball','dynamic',.001,path[0])
         self.assertIsNone(self.check([ball,slab],dict(ball=path),gravity=(0,0,0)))
 
+    def test_unconfirmed_face_touch_cannot_start_a_reverse_crossing(self):
+        slab=self.body('slab','static',(4,.25,4),(0,-.125,0))
+        # The long first chord puts the side within reach during the turn.
+        # No sample was ever below the slab, so returning through the top
+        # cannot be evidence of an upward crossing.
+        for sign in (-1,1):
+            path=[(1.75,sign*y-.125,0) for y in (.5,-.125,0,.25)]
+            ball=self.body('ball','dynamic',.001,path[0])
+            self.assertIsNone(self.check([ball,slab],dict(ball=path),gravity=(0,0,0)))
+
     def test_far_face_exit_requires_the_side_to_be_out_of_reach(self):
         slab=self.body('slab','static',(4,.25,4),(0,-.125,0))
         prefix=[(1.625,.5,0),(1.625,-.125,0)]
@@ -528,6 +545,17 @@ class TrajectoryCheckTests(unittest.TestCase):
                     point=[x+g*(k/fps)**2/2 for x,g in zip(start,gravity)]
                     path.append(struct.unpack('3f',struct.pack('3f',*point)))
                 self.assertIsNone(self.check([ball],dict(ball=path),fps=fps,step=fps,gravity=gravity))
+
+    def test_stationary_offset_cannot_hide_a_bounce(self):
+        for x in (-10000,10000):
+            with self.subTest(x=x):
+                path=[(x,f32(y),0) for y in self.BOUNCE_1]
+                ball=self.body('ball','dynamic',.25,path[0])
+                floor=self.body('floor','static',(4,.2,4),(x,-.1,0))
+                failure=self.trajectory_failure([ball,floor],dict(ball=path))
+                self.assertIsNotNone(failure)
+                self.assertEqual(failure.body_ids,['ball'])
+                self.assertEqual(self.worker['LAST_VALID_FRAME'],15)
 
     def test_later_fall_cannot_increase_rounding_allowance_for_a_bounce(self):
         heights=self.elastic(4.9543,.25,24,60,1.04)
@@ -623,6 +651,22 @@ class TrajectoryCheckTests(unittest.TestCase):
         near=[(1,max(2.5-9.81*(k/24)**2/2,.5),0) for k in range(count)]
         bodies[1]=self.body('crate','dynamic',(1,1,1),near[0],mass=100)
         self.assertIsNone(self.check(bodies,dict(ball=ball,crate=near)))
+
+    def test_contact_after_a_gain_cannot_change_the_first_failure(self):
+        ball=[(0,y,0) for y in self.BOUNCE_1[:17]]
+        crate=[(3,.5,0)]*len(ball)
+        bodies=[self.body('ball','dynamic',.25,ball[0]),
+                self.body('crate','dynamic',(1,1,1),crate[0],mass=100)]
+        # The crate moves into contact in interval 16. Its next chord
+        # cannot supply energy to the ball in interval 15.
+        for extra in (False,True):
+            with self.subTest(extra=extra):
+                paths=dict(ball=ball+([(0,.5,0)] if extra else []),
+                           crate=crate+([(.75,.5,0)] if extra else []))
+                failure=self.trajectory_failure(bodies,paths)
+                self.assertIsNotNone(failure)
+                self.assertEqual(failure.body_ids,['ball'])
+                self.assertEqual(self.worker['LAST_VALID_FRAME'],15)
 
     def test_energy_groups_merge_transitively(self):
         ball=[(0,y,0) for y in self.BOUNCE_1]

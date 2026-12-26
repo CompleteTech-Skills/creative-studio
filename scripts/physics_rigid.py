@@ -166,8 +166,8 @@ def _float32(value):
     return _FLOAT32.unpack(_FLOAT32.pack(value))[0]
 
 
-def blender_initial_overlap(world, poses, meshes):
-    """Check Blender's origin-centered shapes using the first native poses."""
+def blender_collision_bodies(world, poses, meshes):
+    """Build Blender's origin-centered collision primitives at the first native poses."""
     native = []
     for body, pose in zip(world['bodies'], poses):
         # Mesh coordinates and bounds differences are single precision in
@@ -179,7 +179,11 @@ def blender_initial_overlap(world, poses, meshes):
         actual = dict(type='box', size=size) if shape['type'] == 'box' else dict(type='sphere', radius=max(size)/2)
         native.append(dict(id=body['id'], mode=body['mode'], transform=pose,
                            colliders=[dict(shape=actual)]))
-    return initial_overlap_message(world, blender_bodies=native)
+    return native
+
+
+def blender_initial_overlap(world, poses, meshes):
+    return initial_overlap_message(world, blender_bodies=blender_collision_bodies(world, poses, meshes))
 
 
 def sleep_settings(body):
