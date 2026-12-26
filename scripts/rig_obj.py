@@ -242,11 +242,16 @@ def triangulate_polygon(points):
     def cross(a,b,c):return float((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]))
     area=sum(planar[i,0]*planar[(i+1)%len(points),1]-planar[(i+1)%len(points),0]*planar[i,1] for i in range(len(points)))
     orientation=1 if area>0 else -1;remaining=list(range(len(points)));triangles=[];epsilon=extent*extent*1e-12
+    def straddles(a, b, c, d):
+        # Each signed double area has the same units as epsilon.
+        first, second = cross(a, b, c), cross(a, b, d)
+        return (first > epsilon and second < -epsilon) or (first < -epsilon and second > epsilon)
+
     for i in range(len(points)):
         for j in range(i+1,len(points)):
             if j==i+1 or (i==0 and j==len(points)-1):continue
             a,b=planar[i],planar[(i+1)%len(points)];c,d=planar[j],planar[(j+1)%len(points)]
-            require(not (cross(a,b,c)*cross(a,b,d)<-epsilon and cross(c,d,a)*cross(c,d,b)<-epsilon),
+            require(not (straddles(a, b, c, d) and straddles(c, d, a, b)),
                     'RIG_OBJ_POLYGON','Self-crossing polygons cannot be imported.')
     while len(remaining)>3:
         found=False
@@ -261,4 +266,6 @@ def triangulate_polygon(points):
             if inside:continue
             triangles.append([previous,current,following]);remaining.pop(i);found=True;break
         require(found,'RIG_OBJ_POLYGON','Polygon is degenerate or cannot be triangulated safely.')
+    require(cross(*planar[remaining]) * orientation > epsilon,
+            'RIG_OBJ_POLYGON', 'Polygon is degenerate or cannot be triangulated safely.')
     triangles.append(remaining);return triangles

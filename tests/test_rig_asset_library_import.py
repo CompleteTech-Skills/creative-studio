@@ -39,6 +39,17 @@ STATIC_OBJ = (b'# exact source with CRLF and tab indentation\r\n'
               b'f 1/1/1 2/2/1 3/3/1\r\nf -4/5/1 -2/3/1 -1/4/1\r\n')
 
 
+class ObjTriangulationTests(unittest.TestCase):
+    def test_rejects_collinear_final_ear(self):
+        from rig_obj import triangulate_polygon
+
+        # Clipping vertex 1 leaves vertex 2 on the edge from 3 to 4.
+        points = np.array([[0, 0, 0], [1, 0, 0], [2, -1, 0], [0, 1, 0]], dtype=float)
+        with self.assertRaises(RigError) as error:
+            triangulate_polygon(points)
+        self.assertEqual(error.exception.report['code'], 'RIG_OBJ_POLYGON')
+
+
 @unittest.skipUnless(shutil.which('node') and (VALIDATOR / 'package.json').is_file(),
                      'Requires the pinned offline Khronos glTF validator')
 class NativeImportTests(unittest.TestCase):
@@ -227,6 +238,29 @@ class NativeImportTests(unittest.TestCase):
         self.assertNotIn('material', primitive)
         self.assertEqual(document.accessor(primitive['attributes']['POSITION']).shape, (4, 3))
         self.assertEqual(document.accessor(primitive['indices']).size, 6)
+
+    def test_static_obj_rejects_thin_crossing_before_publication(self):
+        source = self.root / 'thin.obj'
+        source.write_bytes(b'v 0 0 0\nv 8388608 1 0\nv 0 1 0\nv 4194304 0 0\nf 1 2 3 4\n')
+
+        def stored_files():
+            return {p.relative_to(self.library_path): p.read_bytes()
+                    for p in self.library_path.rglob('*') if p.is_file()}
+
+        before = stored_files()
+        for operation in (self.pipeline.probe, self.import_source):
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaises(RigError) as error:
+                    operation(source)
+                self.assertEqual(error.exception.report['code'], 'RIG_OBJ_POLYGON')
+                self.assertEqual(stored_files(), before)
+
+    def test_static_obj_accepts_thin_rectangle(self):
+        source = self.root / 'rectangle.obj'
+        source.write_bytes(b'v 0 0 0\nv 8388608 0 0\nv 8388608 1 0\nv 0 1 0\nf 1 2 3 4\n')
+        self.assertEqual(self.pipeline.probe(source)['preflight']['triangles'], 2)
+        reference = self.import_source(source)
+        self.assertEqual(self.library.read_file(reference, 'source/model.obj'), source.read_bytes())
 
     def test_static_obj_small_quad_matches_explicit_triangles(self):
         vertices = b'v 0 0 0\nv 1e-7 0 0\nv 1e-7 1e-7 0\nv 0 1e-7 0\n'
