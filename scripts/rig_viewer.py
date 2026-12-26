@@ -5,8 +5,13 @@ from rig_errors import atomic_json, require
 from rig_gltf import export_gltf
 from rig_models import rig_signature
 
+# The same choices and default as assets/rig-viewer/renderer-backend.js.
+BACKENDS=('auto','webgpu','webgl2')
+DEFAULT_BACKEND='webgl2'
 
-def create_review_ui(rig,destination,*,clip_aliases=None,reduced_motion_clip=None):
+
+def create_review_ui(rig,destination,*,clip_aliases=None,reduced_motion_clip=None,backend=DEFAULT_BACKEND):
+    require(isinstance(backend,str) and backend in BACKENDS,'RIG_VIEWER_BACKEND','Unknown renderer backend.',expected=list(BACKENDS))
     aliases={} if clip_aliases is None else clip_aliases
     require(isinstance(aliases,dict) and len(aliases)<=256 and all(
         isinstance(name,str) and 0<len(name)<=128 and isinstance(target,str) and target in rig.clips
@@ -31,6 +36,6 @@ def create_review_ui(rig,destination,*,clip_aliases=None,reduced_motion_clip=Non
     assets=Path(__file__).resolve().parents[1]/'assets/rig-viewer';shutil.copytree(assets,destination)
     export_gltf(rig,destination/'character.glb')
     atomic_json(destination/'review.json',dict(schema_version=1,rig_sha256=rig_signature(rig.manifest),rig=rig.manifest,clips=rig.clips,
-                                             clip_aliases=dict(aliases),reduced_motion_clip=reduced))
+                                             clip_aliases=dict(aliases),reduced_motion_clip=reduced,backend=backend))
     return dict(path=str(destination/'index.html'),serve=f'python -m http.server 8765 --bind 127.0.0.1 --directory {destination}',
                 url='http://127.0.0.1:8765/',offline=True,review_status=rig.manifest['review']['status'])

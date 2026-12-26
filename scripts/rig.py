@@ -24,6 +24,7 @@ def parser():
             q.add_argument('--method',choices=['auto','diffusion','distance','segmented','rigid'],default='auto');q.add_argument('--regions');q.add_argument('--iterations',type=int,default=16)
         if name=='validate':q.add_argument('--require-animation',action='store_true')
         if name in ('correct','review-apply'):q.add_argument('--receipt',required=True)
+        if name=='review-ui':q.add_argument('--backend',choices=['auto','webgpu','webgl2'],default='webgl2',help='viewer renderer; ?backend= in the address overrides it')
         if name=='bone-edit':q.add_argument('--bone',required=True);q.add_argument('--author',required=True);q.add_argument('--reason',required=True)
         if name=='weights-inspect':q.add_argument('--mesh',required=True);q.add_argument('--vertex',type=int,default=0)
         if name in ('pose','render','solve-ik'):
@@ -110,7 +111,7 @@ def dispatch(args):
         return mutate(args.run_dir,operation,{('correction' if operation=='correct' else 'receipt'):receipt})
     if name=='review-ui':
         from rig_viewer import create_review_ui
-        require(args.destination,'RIG_ARGUMENT','--destination is required.');return create_review_ui(rig,args.destination)
+        require(args.destination,'RIG_ARGUMENT','--destination is required.');return create_review_ui(rig,args.destination,backend=args.backend)
     if name in ('pose','solve-ik','render'):
         params=dict(clip=args.clip,time=args.time)
         if args.file:params.update(read_json(args.file))

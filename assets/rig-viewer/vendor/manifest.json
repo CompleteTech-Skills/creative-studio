@@ -11,6 +11,10 @@
       "sha256": "61ba0df005b05991361d040d8ff670e1aadfd0ce7aeebd1fdb0725957a8957de"
     },
     {
+      "path": "build/three.webgpu.min.js",
+      "sha256": "4164104213767dcf6933f86096a8f25d93b95723dab2cf420e2cb3209067698f"
+    },
+    {
       "path": "examples/jsm/loaders/GLTFLoader.js",
       "sha256": "67ac5551fdafa6e349bd80c8f8e5e39c136d6b2fb1ad647db9abb21dc86f9e4a"
     },
