@@ -72,6 +72,10 @@ source inventories; fixture checks do not grant production-art approval.
 
 The additive [cinematic authoring contracts](references/cinematics3d-contracts.md) define versioned effect stacks, immutable references and explicit capability admission. These are authoring contracts; effect execution and final silent cinematic delivery remain separate acceptance work.
 
+## Studio QA rubrics and provenance ledgers
+
+The [studio QA contracts](references/studio-qa-contracts.md) define a machine-readable rubric of 2D and 3D acceptance limits, and a hash-chained ledger that links briefs, seeds and reference assets to output files. `python scripts/studio_qa.py validate --file FILE` checks either document. It does not measure images or meshes yet, and a ledger is not signed.
+
 ## Explicit silent video exports
 
 The [silent-video API](references/silent-video.md) encodes exact opaque PNG inventories to independently verified video-only H.264 MP4 or VP9 WebM. It rejects every audio stream, checks actual decoded frames and timestamps, and publishes exclusively after verification. Existing H.264/AAC production review movies retain their audio behavior. This media layer does not claim completed 3D rendering or HDR/EXR delivery.

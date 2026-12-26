@@ -11,6 +11,8 @@ Read the selected profile and the exact source assets. Default Codex geometry is
 - Confirm extraction preserved source movement. `slot` alignment shares the source viewport; `center`/`baseline` can intentionally remove displacement. A wider pose must not cause the body to shrink.
 - Inspect chroma collision and edge warnings. Alpha preserves holes and antialiased edges. For chroma, enclosed matching pixels are retained unless `holes=key` was explicitly chosen; neither default can guess whether an enclosed key-colored region is a detail or a hole.
 
+The [studio QA contracts](studio-qa-contracts.md) can state measurable limits like these as a versioned `studio-qa-rubric` document. Validating that document does not run the checks.
+
 All deterministic checks must pass. Warnings need visual assessment and specific notes, not blanket dismissal.
 
 ## Required visual evidence

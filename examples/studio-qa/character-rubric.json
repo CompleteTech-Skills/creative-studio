@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "kind": "studio-qa-rubric",
+  "id": "character-fixture-rubric",
+  "version": "1.0.0",
+  "evidence_scope": "fixture_gate",
+  "rules": [
+    {
+      "id": "transparent_zero_rgb",
+      "severity": "error",
+      "limits": {
+        "max_pixels": 0
+      }
+    },
+    {
+      "id": "cell_margin_bleed",
+      "severity": "warning",
+      "limits": {
+        "margin_px": 2,
+        "max_pixels": 24
+      }
+    },
+    {
+      "id": "loop_diff_bounds",
+      "severity": "warning",
+      "limits": {
+        "max_median_ratio": 3,
+        "floor_delta": 0.002
+      }
+    },
+    {
+      "id": "core_component_count",
+      "severity": "error",
+      "limits": {
+        "core_alpha_threshold": 127,
+        "minimum": 1,
+        "maximum": 1
+      }
+    },
+    {
+      "id": "chroma_key_residue",
+      "severity": "warning",
+      "limits": {
+        "max_distance": 48,
+        "max_pixels": 0
+      }
+    },
+    {
+      "id": "foreground_coverage",
+      "severity": "error",
+      "limits": {
+        "minimum": 0.01,
+        "maximum": 0.9
+      }
+    },
+    {
+      "id": "luminance_clipping",
+      "severity": "error",
+      "limits": {
+        "clip_level": 0.98,
+        "max_clipped_pct": 2
+      }
+    },
+    {
+      "id": "manifold_watertight",
+      "severity": "error",
+      "limits": {
+        "max_boundary_edges": 0,
+        "max_nonmanifold_edges": 0,
+        "max_inconsistent_winding_edges": 0
+      }
+    },
+    {
+      "id": "texel_density",
+      "severity": "warning",
+      "limits": {
+        "minimum_px_per_m": 256,
+        "maximum_px_per_m": 4096
+      }
+    },
+    {
+      "id": "bone_weight_norm",
+      "severity": "error",
+      "limits": {
+        "max_sum_error": 0.0001
+      }
+    },
+    {
+      "id": "aabb_scale_m",
+      "severity": "error",
+      "limits": {
+        "minimum": [
+          0.1,
+          0.5,
+          0.1
+        ],
+        "maximum": [
+          3,
+          3,
+          3
+        ]
+      }
+    }
+  ]
+}
