@@ -55,6 +55,18 @@ class TopologyTests(unittest.TestCase):
                     np.array([[0,1,2],[0,3,4]]))
         self.assertEqual([x.tolist() for x in face_components(mesh)], [[0],[1]])
 
+    def test_crossing_at_shared_corner_is_not_a_topology_finding(self):
+        mesh = Mesh('corner', np.array([[0,0,0], [4,0,0], [0,4,0],
+                                        [2,2,1], [2,2,-1]], float),
+                    np.array([[0,1,2], [0,3,4]]))
+        result = topology_report(mesh)
+        self.assertEqual(result['nonmanifold_edges'], [])
+        self.assertEqual(result['inconsistent_edges'], [])
+        self.assertEqual(result['duplicate_faces'], 0)
+        self.assertEqual(result['duplicate_positions'], 0)
+        self.assertEqual(result['degenerate_faces'], [])
+        self.assertIn('unavailable', result['self_intersections'])
+
     def test_cleanup_requires_explicit_policy_and_keeps_semantics(self):
         mesh = tetra(); mesh.positions = np.concatenate((mesh.positions, [[4,5,6]]))
         mesh.triangles = np.concatenate((mesh.triangles, [[0,1,2],[0,0,1]]))
