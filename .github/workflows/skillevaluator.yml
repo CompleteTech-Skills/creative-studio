@@ -25,6 +25,7 @@ env:
   # checks on main.
   # A repository variable would not work: fork pull requests cannot read it.
   TIER1_MODE: advisory
+  TIER1_MIN_SCORE: '80'
   # The evaluator compares the folder name with the name in SKILL.md, so check out
   # into the documented installation name, not the repository name.
   SKILL_NAME: hatch-pet
@@ -75,7 +76,7 @@ jobs:
           status=0
           PATH="$scanner/bin:$PATH" skillevaluator \
             validate . --type skill --profile default --tiers 1 -c --no-llm \
-            -r json,markdown,sarif -o "$reports" --min-score 80 "${waivers[@]}" \
+            -r json,markdown,sarif -o "$reports" --min-score "$TIER1_MIN_SCORE" "${waivers[@]}" \
             >> "$reports/console.log" 2>&1 || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: Check the evidence and apply the verdict
