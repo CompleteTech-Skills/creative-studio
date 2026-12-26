@@ -21,7 +21,8 @@ def main(argv=None):
     for command in [primitive,imported]:
         command.add_argument('--destination',required=True,help='New export directory; never replaces a destination.')
         command.add_argument('--crease-angle-deg',type=float,
-            help='Split vertex normals where face normals differ by more than this angle (0-180); omitted, vertices are not split.')
+            help='Maximum angle (0-180) between face normals that link neighboring faces in a smooth fan. '
+                 'An isolated sharp edge can stay shared in a closed fan. Splitting is off by default.')
         command.add_argument('--format',choices=['glb','gltf','obj'],default='glb')
     args=parser.parse_args(argv)
     try:

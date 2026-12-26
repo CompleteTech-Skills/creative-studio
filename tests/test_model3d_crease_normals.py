@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
@@ -81,7 +82,7 @@ class CreaseNormals(unittest.TestCase):
                 np.testing.assert_array_equal(result.triangles, source.triangles)
                 np.testing.assert_allclose(result.attributes['NORMAL'], source.attributes['NORMAL'], atol=1e-12)
 
-    def test_only_angles_above_the_crease_split(self):
+    def test_hinge_angles_above_the_crease_split(self):
         for degrees, vertices in ((0, 4), (29.99, 4), (30, 4), (30.01, 6), (90, 6), (179, 6)):
             with self.subTest(degrees=degrees):
                 source = dihedral(degrees)
@@ -91,6 +92,17 @@ class CreaseNormals(unittest.TestCase):
         self.assertEqual(len(split_normals_by_angle(dihedral(179), 180).positions), 4)
         self.assertEqual(len(split_normals_by_angle(dihedral(1), 0).positions), 6)
         self.assertEqual(len(split_normals_by_angle(dihedral(0), 0).positions), 4)
+
+    def test_faces_can_reconnect_around_a_sharp_edge_in_a_closed_fan(self):
+        positions = np.array([[0., 0, 0], [3, 0, 0], [0, 2, 0], [0, 0, 1]])
+        triangles = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+        # Only edge (1, 2) exceeds 130 degrees. Each of its endpoints has
+        # another incident face that links both sides of the sharp edge.
+        self.assertGreater(np.degrees(np.arccos(-6 / 7)), 130)
+        source = Mesh('tetrahedron', positions, triangles)
+        result = split_normals_by_angle(source, 130)
+        self.assertShaded(result, source)
+        np.testing.assert_array_equal(result.triangles, triangles)
 
     def test_angle_equal_to_the_crease_survives_float32(self):
         # Neighbouring walls of twelve segments meet at exactly thirty degrees.
@@ -115,6 +127,21 @@ class CreaseNormals(unittest.TestCase):
         source.positions = np.where(source.positions == 0, 0., source.positions)
         source.positions[3:][source.positions[3:] == 0] = -0.
         self.assertEqual(len(split_normals_by_angle(source).positions), 4)
+
+    def test_welding_compares_narrow_morphs_exactly(self):
+        source = unwelded(dihedral(20))
+        first = np.zeros((6, 3), dtype=np.float16)
+        first[3:] = -0.
+        second = first.copy()
+        second[3, 0] = np.nextafter(np.float16(0), np.float16(1))
+        source.morphs = {'first': {'POSITION': first}, 'second': {'POSITION': second}}
+        result = split_normals_by_angle(source)
+        self.assertEqual(len(result.positions), 5)
+        self.assertEqual(result.triangles[0, 0], result.triangles[1, 1])
+        self.assertNotEqual(result.triangles[0, 1], result.triangles[1, 0])
+        for name, target in source.morphs.items():
+            np.testing.assert_array_equal(result.morphs[name]['POSITION'][result.triangles],
+                                          target['POSITION'][source.triangles])
 
     def test_uv_seam_shares_normals_but_not_vertices(self):
         source = unwelded(dihedral(20))
@@ -225,11 +252,12 @@ class CreaseNormals(unittest.TestCase):
             self.assertEqual(len(result.positions), 7)
 
     def test_skinny_valid_faces_keep_their_own_normal(self):
-        for height in (1e-15, 1e-300):
+        for height in (1e-15, 1e-300, np.finfo(np.float64).smallest_subnormal):
             with self.subTest(height=height):
                 source = Mesh('skinny', np.array([[0., 0, 0], [1, 0, 0], [1, height, 0]]), np.array([[0, 1, 2]]))
                 self.assertEqual(topology_report(source)['degenerate_faces'], [])
-                result = split_normals_by_angle(source)
+                with np.errstate(over='raise'):
+                    result = split_normals_by_angle(source)
                 self.assertShaded(result, source)
                 np.testing.assert_array_equal(result.attributes['NORMAL'], [[0, 0, 1]]*3)
 
@@ -249,6 +277,43 @@ class CreaseNormals(unittest.TestCase):
         expected = np.array([first + second, first + second, first, second])
         expected /= np.linalg.norm(expected, axis=1)[:, None]
         np.testing.assert_allclose(result.attributes['NORMAL'], expected, atol=1e-12)
+
+    def test_cancellation_does_not_create_a_false_crease(self):
+        positions = np.array([[0., 0, 0], [3, 2, 1], [3, 2.0000000000000444, 1], [1.052, -2.739, 2.322]])
+        triangles = np.array([[0, 1, 2], [1, 0, 3]])
+        # The stored positions give 29.98777 degrees. The old scaled cross
+        # product moved the angle to 30.02211 degrees, outside the tolerance.
+        for faces in (triangles, np.concatenate((triangles, triangles[:, ::-1]))):
+            with self.subTest(faces=len(faces)):
+                source = Mesh('skinny_hinge', positions, faces)
+                result = split_normals_by_angle(source)
+                self.assertShaded(result, source)
+                self.assertEqual(result.triangles[0, 0], result.triangles[1, 1])
+                self.assertEqual(result.triangles[0, 1], result.triangles[1, 0])
+                np.testing.assert_allclose(result.attributes['NORMAL'][result.triangles[0, 2]],
+                                           np.array([-1, 0, 3]) / np.sqrt(10), atol=1e-12)
+
+    def test_small_direction_error_is_resolved_at_the_comparison_boundary(self):
+        positions = np.array([[0., 0, 0], [3, 2, 1], [3, 2.0000001, 1], [1.052, -2.739, 2.322]])
+        source = Mesh('near_threshold', positions, np.array([[0, 1, 2], [1, 0, 3]]))
+        first = [-1, 0, 3]
+        second = np.cross(-positions[1], positions[3])
+        angle = np.degrees(np.arctan2(np.linalg.norm(np.cross(first, second)), np.dot(first, second)))
+        boundary = angle - model3d_topology.CREASE_TOLERANCE_DEG
+        for offset, vertices in ((-5e-9, 6), (5e-9, 4)):
+            with self.subTest(offset=offset):
+                self.assertEqual(len(split_normals_by_angle(source, boundary + offset).positions), vertices)
+
+    def test_overflowing_edge_subtraction_preserves_small_offsets(self):
+        for angle, height, vertices in ((30, 1e-14, 4), (30.01, 1.2e-14, 6)):
+            with self.subTest(angle=angle):
+                rise = height * np.tan(np.radians(angle))
+                positions = np.array([[-1.7e308, 0, 0], [1.7e308, 0, 0],
+                                      [-1.7e308, height, rise], [1.7e308, -1, 0]])
+                source = Mesh('wide_hinge', positions, np.array([[0, 1, 2], [1, 0, 3]]))
+                result = split_normals_by_angle(source)
+                self.assertShaded(result, source)
+                self.assertEqual(len(result.positions), vertices)
 
     def test_adjacent_large_integer_coordinates_still_form_a_face(self):
         origin = 2**60
@@ -323,6 +388,22 @@ class CreaseNormals(unittest.TestCase):
                 source, 0, limits=dict(memory_bytes=10_000_000)))
             self.assertEqual(select.call_count, 0)
 
+    def test_weld_working_set_stays_within_budget_with_float16_morphs(self):
+        offsets = np.arange(3333)[:, None, None] * [2, 0, 0]
+        positions = (offsets + [[0., 0, 0], [1, 0, 0], [0, 1, 0]]).reshape(-1, 3)
+        source = Mesh('disjoint', positions, np.arange(len(positions)).reshape(-1, 3),
+                      morphs={f'morph{i}': {'POSITION': np.full(positions.shape, .5, dtype=np.float16)}
+                              for i in range(128)})
+        budget = 80_000_000
+        tracemalloc.start()
+        try:
+            result = split_normals_by_angle(source, limits=dict(memory_bytes=budget))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        np.testing.assert_array_equal(result.triangles, source.triangles)
+        self.assertLessEqual(peak, budget)
+
     def test_geometry_expanded_morph_budget_is_checked_before_each_mesh_copy(self):
         source = primitive('box').mesh
         meshes = [Mesh(name, source.positions, source.triangles,
@@ -340,6 +421,16 @@ class CreaseExport(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = main(args)
         return code, json.loads(out.getvalue() or err.getvalue())
+
+    def test_crease_help_describes_closed_fan_behavior(self):
+        for command in ('primitive', 'import'):
+            with self.subTest(command=command), contextlib.redirect_stdout(io.StringIO()) as out:
+                with self.assertRaises(SystemExit) as exit_code:
+                    main([command, '--help'])
+                self.assertEqual(exit_code.exception.code, 0)
+                help_text = ' '.join(out.getvalue().split())
+                self.assertIn('link neighboring faces in a smooth fan', help_text)
+                self.assertIn('An isolated sharp edge can stay shared in a closed fan.', help_text)
 
     def test_primitive_and_import_flags_split_encoded_vertices(self):
         with tempfile.TemporaryDirectory() as temporary:

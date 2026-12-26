@@ -121,8 +121,8 @@ def _scaled_positions(positions):
     return local / magnitude if magnitude else local
 
 
-def _face_vectors(mesh):
-    """Per-triangle scaled cross products and logarithmic area factors.
+def _scaled_face_edges(mesh):
+    """Per-triangle scaled edges and logarithmic area factors.
 
     Each edge is scaled independently, so neither a disconnected component's
     size nor a distant origin can classify another component as degenerate.
@@ -143,14 +143,24 @@ def _face_vectors(mesh):
     b = b / np.where(sb, sb, 1)[:, None]
     with np.errstate(divide='ignore'):
         logs = np.log(sa) + np.log(sb) + adjustment
+    return a, b, logs, overflow
+
+
+def _face_vectors(mesh):
+    a, b, logs, _ = _scaled_face_edges(mesh)
     return np.cross(a, b), logs
+
+
+def _exact_point(point):
+    if point.dtype.kind in 'iu':
+        return [Fraction(int(x)) for x in point]
+    return [Fraction(*x.as_integer_ratio()) for x in point]
 
 
 def _exact_cross(points):
     # Binary-rational arithmetic retains the area when floating-point scaling
     # or subtraction would erase it.
-    p = [[Fraction(int(x)) if points.dtype.kind in 'iu' else Fraction(*x.as_integer_ratio())
-          for x in row] for row in points]
+    p = [_exact_point(row) for row in points]
     a = [p[1][i]-p[0][i] for i in range(3)]
     b = [p[2][i]-p[0][i] for i in range(3)]
     return tuple(a[i]*b[j] - a[j]*b[i] for i, j in ((1, 2), (2, 0), (0, 1)))
@@ -177,20 +187,38 @@ def _degenerate(mesh):
 
 
 def _crease_face_vectors(mesh):
-    """Return cross products scaled by their largest component and its log."""
+    """Return scaled cross products, log area factors and direction error bounds in degrees."""
     if _positions_need_exact_math(mesh.positions):
         uncertain = range(len(mesh.triangles))
         cross = np.zeros(mesh.triangles.shape)
         logs = np.full(len(mesh.triangles), -np.inf)
+        error = np.full(len(logs), np.inf)
     else:
-        cross, logs = _face_vectors(mesh)
+        a, b, logs, overflow = _scaled_face_edges(mesh)
+        cross = np.cross(a, b)
         scale = np.max(np.abs(cross), axis=1)
-        uncertain = _near_collinear(scale)
-        nonzero = scale > 0
-        cross[nonzero] /= scale[nonzero, None]
-        logs[nonzero] += np.log(scale[nonzero])
+        # With finite edge differences, subtraction and division perturb each
+        # scaled edge component by at most a few eps. Two products and a
+        # subtraction per cross component keep its absolute L2 error below
+        # 64 eps even under cancellation. The max component lower-bounds its
+        # length, and asin(r) <= 2*r for r <= 1/2.
+        angular_error_factor = math.degrees(128 * np.finfo(np.float64).eps)
+        # Scaling coordinates before subtracting overflowing edges can lose
+        # the smaller edge entirely, so the bound does not apply there.
+        reliable = ~overflow & (scale >= angular_error_factor / CREASE_TOLERANCE_DEG)
+        uncertain = np.flatnonzero(~reliable)
+        error = np.full(len(logs), np.inf)
+        error[reliable] = angular_error_factor / scale[reliable]
+        cross[reliable] /= scale[reliable, None]
+        logs[reliable] += np.log(scale[reliable])
+    _refine_crease_faces(mesh, cross, logs, error, uncertain)
+    return cross, logs, error
 
-    for face in uncertain:
+
+def _refine_crease_faces(mesh, cross, logs, error, faces):
+    for face in faces:
+        if error[face] == 0:
+            continue
         exact = _exact_cross(mesh.positions[mesh.triangles[face]])
         scale = max(map(abs, exact))
         if scale:
@@ -199,7 +227,7 @@ def _crease_face_vectors(mesh):
         else:
             cross[face] = 0
             logs[face] = -np.inf
-    return cross, logs
+        error[face] = 0
 
 
 def _normals(mesh):
@@ -432,25 +460,28 @@ def shade_mesh(mesh: Mesh, *, mode='smooth', limits=None) -> Mesh:
     return result
 
 
-def _smooth_pairs(refs, unit):
-    """Return the pairs of edge uses that can smooth, nearest face angle first."""
-    if len(refs) == 2:
-        return [(refs[0], refs[1])]
-    if len(refs) < 2:
-        return []
+def _fan_pairs(refs, cross, positions):
+    """Return consecutive pairs of face normals in circular order around an edge."""
     # Faces around one edge have normals on one circle. Neighbours in that order
     # connect every pair within the crease angle without comparing all pairs.
-    normals = unit[[ref[0] for ref in refs]]
-    turns = np.cross(normals[0], normals)
-    side = np.cross(turns[np.argmax(np.sum(turns * turns, axis=1))], normals[0])
-    length = float(np.linalg.norm(side))
-    around = np.arctan2(normals @ (side / length if length else side), normals @ normals[0])
+    # Dropping the dominant axis of the edge preserves the circular order
+    # without deriving an axis from two potentially almost parallel normals.
+    first, second = map(_exact_point, positions)
+    axis = max(range(3), key=lambda i: abs(second[i] - first[i]))
+    normals = cross[[ref[0] for ref in refs]]
+    around = np.arctan2(normals[:, (axis + 2) % 3], normals[:, (axis + 1) % 3])
     order = [refs[i] for i in np.argsort(around, kind='stable')]
     return list(zip(order, order[1:] + order[:1]))
 
 
-def _smooth_corners(mesh, unit, measurable, crease_angle_deg):
+def _pair_angles(cross, faces):
+    a, b = cross[faces[:, 0]], cross[faces[:, 1]]
+    return np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b), axis=1), np.sum(a * b, axis=1)))
+
+
+def _smooth_corners(mesh, cross, logs, error, position, crease_angle_deg):
     """Group face corners joined through edges no sharper than the crease angle."""
+    measurable = np.isfinite(logs)
     edges = {}
     for face, triangle in enumerate(mesh.triangles):
         tri = triangle.tolist()
@@ -461,28 +492,43 @@ def _smooth_corners(mesh, unit, measurable, crease_angle_deg):
     # Two boundary uses can recover an attribute seam or an unindexed edge.
     # Count all indexed edges at those positions, including already linked
     # edges, so a seam cannot borrow a face from another touching shell.
-    _, position = np.unique(mesh.positions, axis=0, return_inverse=True)
-    position = position.reshape(-1).tolist()
-    seams, pairs = {}, []
+    position = position.tolist()
+    seams, pairs, fans = {}, [], []
     for (a, b), uses in edges.items():
         refs = [ref for ref in uses if measurable[ref[0]]]
         seam = None
         if len(uses) == 1 and refs:
             face, low, high = refs[0]
             seam = (face, low, high) if position[a] <= position[b] else (face, high, low)
-        elif len(refs) >= 2:
-            pairs.extend(_smooth_pairs(refs, unit))
+        elif len(refs) == 2:
+            pairs.append((refs[0], refs[1]))
+        elif len(refs) > 2:
+            fans.append((a, b, refs))
         key = (min(position[a], position[b]), max(position[a], position[b]))
         seams.setdefault(key, []).append(seam)
     for refs in seams.values():
         if len(refs) == 2 and all(ref is not None for ref in refs):
             pairs.append((refs[0], refs[1]))
+    for a, b, refs in fans:
+        # Direction error can change which faces are adjacent before testing
+        # their angles. Resolve it before sorting the fan.
+        _refine_crease_faces(mesh, cross, logs, error, (ref[0] for ref in refs))
+        pairs.extend(_fan_pairs(refs, cross, mesh.positions[[a, b]]))
     parent = list(range(len(mesh.triangles) * 3))
     if pairs:
-        a = unit[[first[0] for first, _ in pairs]]
-        b = unit[[second[0] for _, second in pairs]]
-        angle = np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b), axis=1), np.sum(a * b, axis=1)))
-        for i in np.flatnonzero(angle <= crease_angle_deg + CREASE_TOLERANCE_DEG).tolist():
+        faces = np.array([(first[0], second[0]) for first, second in pairs])
+        angle = _pair_angles(cross, faces)
+        threshold = crease_angle_deg + CREASE_TOLERANCE_DEG
+        bound = np.sum(error[faces], axis=1)
+        # Angular distances obey the triangle inequality. Account for rounding
+        # in the angle calculation as well as both cross product directions.
+        rounding = math.degrees(64 * np.finfo(np.float64).eps)
+        uncertain = (bound > 0) & (np.abs(angle - threshold) <= bound + rounding)
+        ambiguous = faces[uncertain]
+        if len(ambiguous):
+            _refine_crease_faces(mesh, cross, logs, error, np.unique(ambiguous))
+            angle[uncertain] = _pair_angles(cross, ambiguous)
+        for i in np.flatnonzero(angle <= threshold).tolist():
             first, second = pairs[i]
             _join(parent, first[1], second[1])
             _join(parent, first[2], second[2])
@@ -501,11 +547,31 @@ def _join(parent, a, b):
     parent[max(a, b)] = min(a, b)
 
 
-def split_normals_by_angle(mesh: Mesh, crease_angle_deg=30.0, *, limits=None) -> Mesh:
-    """Recompute unit normals, splitting vertices only across sharp edges.
+def _identical_vertices(arrays, identical, candidates):
+    # Refine coincident groups one array at a time. This keeps temporary
+    # storage independent of the number of attributes and morph targets.
+    for values in arrays:
+        if len(candidates) < 2:
+            break
+        rows = values[candidates]
+        groups = identical[candidates]
+        order = np.lexsort((*rows.T, groups))
+        candidates, rows, groups = candidates[order], rows[order], groups[order]
+        # Numeric equality preserves signed zeros, integer precision and the
+        # semantics of floating dtypes with padding bytes.
+        same = (groups[1:] == groups[:-1]) & np.all(rows[1:] == rows[:-1], axis=1)
+        starts = np.flatnonzero(np.r_[True, ~same])
+        identical[candidates] = np.repeat(candidates[starts], np.diff(np.r_[starts, len(candidates)]))
+        candidates = candidates[np.r_[False, same] | np.r_[same, False]]
+    return identical
 
-    An edge is sharp when its face normals differ by more than crease_angle_deg
-    plus a tolerance of 0.0001 degrees.
+
+def split_normals_by_angle(mesh: Mesh, crease_angle_deg=30.0, *, limits=None) -> Mesh:
+    """Recompute unit normals for smooth fans of linked neighboring faces.
+
+    Neighboring faces link across an edge when their normals differ by at most
+    crease_angle_deg plus 0.0001 degrees. Faces can reconnect through other
+    links in a closed fan, leaving an isolated sharp edge shared.
     Every triangle keeps its order, winding, corner positions, UVs, colors and
     position morphs; authored normals are replaced. Vertices that still agree in
     every value stay shared, so a surface without sharp edges keeps its indexing.
@@ -528,11 +594,12 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
     require('TANGENT' not in mesh.attributes and not any(
             set(target) - {'POSITION'} for target in mesh.morphs.values()),
             'MODEL3D_TOPOLOGY_ATTRIBUTE', 'Splitting authored tangent/directional morph frames is unsupported.')
-    cross, logs = _crease_face_vectors(mesh)
+    cross, logs, error = _crease_face_vectors(mesh)
+    first_at_position, position, counts = np.unique(mesh.positions, axis=0, return_index=True,
+                                                   return_inverse=True, return_counts=True)[1:]
+    position = position.reshape(-1)
+    parent = _smooth_corners(mesh, cross, logs, error, position, float(crease_angle_deg))
     measurable = np.isfinite(logs)
-    unit = cross.copy()
-    unit[measurable] /= np.linalg.norm(unit[measurable], axis=1)[:, None]
-    parent = _smooth_corners(mesh, unit, measurable, float(crease_angle_deg))
 
     source = mesh.triangles.reshape(-1).tolist()
     measurable_corners = np.repeat(measurable, 3)
@@ -549,12 +616,12 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
         key = (source[corner], *(np.round(normals[root], 6) + 0.).tolist())
         _join(parent, agreeing.setdefault(key, root), root)
 
-    arrays = [mesh.positions] + [values for name, values in sorted(mesh.attributes.items()) if name != 'NORMAL']
+    arrays = [values for name, values in sorted(mesh.attributes.items()) if name != 'NORMAL']
     arrays += [target['POSITION'] for _, target in sorted(mesh.morphs.items())]
     shaded = {source[c] for c in corners}
-    seen = {}
-    identical = [seen.setdefault(tuple(x for values in arrays for x in values[i].tolist()), i) if i in shaded else i
-                 for i in range(len(mesh.positions))]
+    coincident = np.flatnonzero(counts[position] > 1)
+    candidates = np.fromiter((i for i in coincident if i in shaded), dtype=np.intp)
+    identical = _identical_vertices(arrays, first_at_position[position], candidates)
     # Choose a representative from within each smooth region. Equal values in
     # separate shells must neither share an index nor affect each other's order.
     representatives = {}
@@ -566,7 +633,7 @@ def _split_normals_by_angle(mesh, crease_angle_deg, limits, admit_output=None):
     vertices, faces = len(representatives), len(mesh.triangles)
     require(vertices <= limits['vertices'], 'MODEL3D_TOPOLOGY_LIMIT',
             'Topology output exceeds vertex/triangle budget.')
-    other_bytes = sum(values.nbytes // len(mesh.positions) for values in arrays[1:])
+    other_bytes = sum(values.nbytes // len(mesh.positions) for values in arrays)
     normal_bytes = 3 * np.dtype(np.float64).itemsize
     supplied_normals = mesh.attributes.get('NORMAL')
     supplied_bytes = 0 if supplied_normals is None else supplied_normals.dtype.itemsize * 3
