@@ -262,6 +262,8 @@ class PosixWorkerTests(WorkerGuardCase):
 import os, signal, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
+# The 2D delivery environment has no native geometry dependencies.
+sys.modules['numpy'] = None
 import physics_backends as physics
 import physics_worker_guard as guard
 
@@ -290,6 +292,14 @@ def on_return(frame, event, value):
         sys.setprofile(None)
         terminate()
 
+def admit_fixture(root, world, project_manifest):
+    from scene3d_contracts import load_project
+    bundle = load_project(root, project_manifest)
+    # Handoff precedes simulation, so no decoded meshes are needed.
+    resources = [doc['resources'] for doc in bundle['documents'].values() if doc['kind'] == 'scene3d-asset']
+    return bundle, {}, sum(r['vertices'] for r in resources), sum(r['triangles'] for r in resources)
+
+physics._source_admission = admit_fixture
 tempfile.mkdtemp = make_directory
 Path.resolve = resolve_directory
 physics.BlenderBackend._discover = lambda self: {}
