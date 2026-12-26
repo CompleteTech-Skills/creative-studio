@@ -12,6 +12,9 @@ from rig_errors import RigError,decode_json,require,safe_path,sha256,slug
 
 
 MAX_TOKEN_CHARACTERS=4096
+CONTINUITY_CAPABILITIES_PATH = 'v1/continuity/capabilities'
+CONTINUITY_ADMIT_PATH = 'v1/continuity/admit'
+CONTINUITY_INPUT_MESSAGE = 'Invalid continuity admission request.'
 
 
 class RigServer(ThreadingHTTPServer):
@@ -41,11 +44,16 @@ class RigHandler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup();self.connection.settimeout(10)
     def log_message(self,*args):pass
-    def _respond(self,code,payload):
-        encoded=json.dumps(payload,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode('utf-8');self.send_response(code)
+    def _respond(self,code,payload,*,canonical=False):
+        if canonical:
+            from continuity_contracts import canonical_bytes
+            encoded = canonical_bytes(payload)
+        else:
+            encoded = json.dumps(payload, allow_nan=False).encode('utf-8')
+        self.send_response(code)
         self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(encoded)))
         self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(encoded)
-    def _body(self, limit=4*1024*1024):
+    def _body(self, limit=4*1024*1024, *, json_error_message=None):
         require(self.headers.get('Content-Type','').split(';')[0]=='application/json','RIG_API_CONTENT_TYPE','Use application/json.')
         lengths=self.headers.get_all('Content-Length', [])
         require(len(lengths)==1 and lengths[0].isascii() and lengths[0].isdigit()
@@ -55,7 +63,14 @@ class RigHandler(BaseHTTPRequestHandler):
         length=int(lengths[0]);require(0<length<=limit,'RIG_API_BODY','JSON body exceeds the allowed limit.')
         data=self.rfile.read(length)
         require(len(data)==length,'RIG_API_LENGTH','The request body is incomplete.')
-        value=decode_json(data);require(isinstance(value,dict),'RIG_API_BODY','Request must be a JSON object.');return value
+        try:
+            value = decode_json(data)
+            require(isinstance(value, dict), 'RIG_API_BODY', 'Request must be a JSON object.')
+        except RigError as exc:
+            if json_error_message is None:
+                raise
+            raise RigError(exc.report['code'], json_error_message) from exc
+        return value
     def _root(self,identifier):
         require(identifier==slug(identifier) and len(identifier)<=128,'RIG_API_ID','Invalid job identifier.')
         root=safe_path(self.server.root,identifier);require(root.is_dir(),'RIG_API_NOT_FOUND','Job does not exist.');return root
@@ -71,17 +86,19 @@ class RigHandler(BaseHTTPRequestHandler):
         allowed={f'http://127.0.0.1:{self.server.server_port}',f'http://localhost:{self.server.server_port}'}
         if origin and origin not in allowed:self._respond(403,dict(ok=False,error=dict(code='RIG_API_ORIGIN',message='Cross-origin API calls are refused.')));return
         if not self.server.budget.acquire(blocking=False):self._respond(429,dict(ok=False,error=dict(code='RIG_API_BUSY',message='Worker budget is occupied; retry later.')));return
-        route=None
+        path = None
         try:
-            route=urlsplit(self.path)
-            result=self._dispatch(route);self._respond(200,result)
+            route = urlsplit(self.path)
+            path = route.path.strip('/')
+            result = self._dispatch(route)
+            self._respond(200, result, canonical=self.command == 'POST' and path == CONTINUITY_ADMIT_PATH)
         except RigError as exc:
             self.close_connection=True
             code=404 if exc.report['code']=='RIG_API_NOT_FOUND' else 409 if 'STALE' in exc.report['code'] or 'LOCK' in exc.report['code'] else 400
             self._respond(code,dict(ok=False,error=exc.report))
         except Exception as exc:
             self.close_connection=True
-            if route is not None and route.path.strip('/').split('/') in (['v1','continuity','capabilities'], ['v1','continuity','admit']):
+            if path in (CONTINUITY_CAPABILITIES_PATH, CONTINUITY_ADMIT_PATH):
                 self._respond(500,dict(ok=False,error=RigError('RIG_API_HOST','Continuity service failed.').report))
             elif isinstance(exc,(OSError,ValueError,KeyError,TypeError)):
                 self._respond(400,dict(ok=False,error=RigError('RIG_API_INPUT',str(exc)).report))
@@ -91,13 +108,14 @@ class RigHandler(BaseHTTPRequestHandler):
     def _dispatch(self,route=None):
         if route is None:route=urlsplit(self.path)
         require(not route.query,'RIG_API_ROUTE','Queries are not accepted on these JSON endpoints.')
-        parts=route.path.strip('/').split('/');require(len(parts)>=2 and parts[0]=='v1','RIG_API_NOT_FOUND','Unknown endpoint.')
-        if (self.command, parts) in (('GET', ['v1', 'continuity', 'capabilities']),
-                                     ('POST', ['v1', 'continuity', 'admit'])):
+        path = route.path.strip('/')
+        parts=path.split('/');require(len(parts)>=2 and parts[0]=='v1','RIG_API_NOT_FOUND','Unknown endpoint.')
+        if (self.command, path) in (('GET', CONTINUITY_CAPABILITIES_PATH), ('POST', CONTINUITY_ADMIT_PATH)):
             admission = self.server.continuity
             require(admission is not None, 'RIG_API_CONTINUITY_UNAVAILABLE',
                     'No trusted continuity owner and policy have been configured.')
-            body = self._body(256*1024) if self.command == 'POST' else None
+            body = (self._body(256*1024, json_error_message=CONTINUITY_INPUT_MESSAGE)
+                    if self.command == 'POST' else None)
             root = self.server.continuity_root
             require(admission.root == root and root.is_dir() and root.resolve() == root
                     and root.is_relative_to(self.server.root),
@@ -121,7 +139,7 @@ class RigHandler(BaseHTTPRequestHandler):
                     'CONTINUITY_JSON: invalid JSON value',
                     'CONTINUITY_LIMIT: manifest exceeds 8 MiB',
                 }:
-                    raise RigError('RIG_API_INPUT', 'Invalid continuity admission request.') from exc
+                    raise RigError('RIG_API_INPUT', CONTINUITY_INPUT_MESSAGE) from exc
                 raise
         from rig_jobs import create_run,status
         from rig_models import load_rig

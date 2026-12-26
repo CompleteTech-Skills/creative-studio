@@ -123,6 +123,35 @@ class CapabilityTest(unittest.TestCase):
                 server.shutdown()
                 thread.join(timeout=2)
 
+    def test_malformed_http_admission_bodies_return_fixed_json_diagnostics(self):
+        admission = self.engine()
+        with patch.object(admission, 'run', wraps=admission.run) as run, RigServer(
+                self.root, self.root, continuity=admission) as server:
+            thread = threading.Thread(target=server.serve_forever,
+                                      kwargs={'poll_interval': .01}, daemon=True)
+            thread.start()
+            connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=10)
+            headers = {'Authorization': 'Bearer ' + server.token, 'Content-Type': 'application/json'}
+            try:
+                for body, code in (
+                        (b'{"\\ud800": 1, "\\ud800": 2}', 'RIG_JSON_DUPLICATE'),
+                        (b'{"untrusted-key": 1, "untrusted-key": 2}', 'RIG_JSON_DUPLICATE'),
+                        (b'{', 'RIG_JSON'),
+                        (b'[]', 'RIG_API_BODY')):
+                    with self.subTest(body=body):
+                        connection.request('POST', '/v1/continuity/admit', body, headers)
+                        response = connection.getresponse()
+                        result = json.loads(response.read())
+                        self.assertEqual(response.status, 400, result)
+                        self.assertEqual(response.getheader('Content-Type'), 'application/json')
+                        self.assertEqual(result['error']['code'], code)
+                        self.assertEqual(result['error']['message'], 'Invalid continuity admission request.')
+                run.assert_not_called()
+            finally:
+                connection.close()
+                server.shutdown()
+                thread.join(timeout=2)
+
     def test_http_admission_uses_measured_utf8_report_bytes(self):
         owner, request = self.bound('geometry-inspection')
         request['checks'] = [dict(copy.deepcopy(request['checks'][0]), id=f'check-{i}') for i in range(4)]
@@ -155,12 +184,13 @@ class CapabilityTest(unittest.TestCase):
                 thread.join(timeout=2)
 
     def test_reference_reparse_components_refused_including_cached_checks(self):
-        folder = self.root / 'folder'
+        root = self.root.resolve()
+        folder = root / 'folder'
         folder.mkdir()
         item = folder / 'item.json'
         item.write_text('{}')
-        ref = pointer(self.root, item)
-        cached = ReferencePass(self.root)
+        ref = pointer(root, item)
+        cached = ReferencePass(root)
         cached.verify([ref])
         original = Path.lstat
         def reparse(path):
@@ -170,7 +200,7 @@ class CapabilityTest(unittest.TestCase):
             return info
         with patch.object(Path, 'lstat', reparse):
             with self.assertRaisesRegex(ValueError, 'reparse'):
-                verify_references(self.root, {'refs': [ref]})
+                verify_references(root, {'refs': [ref]})
             with self.assertRaisesRegex(CapabilityRefusal, 'CONTINUITY_PATH'):
                 cached.verify([ref])
 
@@ -271,9 +301,9 @@ class CapabilityTest(unittest.TestCase):
         admission = Admission(project, policy=Policy())
         started = threading.Event()
         original_body = RigHandler._body
-        def wait_for_body(handler, *args):
+        def wait_for_body(handler, *args, **kwargs):
             started.set()
-            return original_body(handler, *args)
+            return original_body(handler, *args, **kwargs)
         with patch.object(RigHandler, '_body', wait_for_body), RigServer(self.root, self.root, continuity=admission) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
             thread.start()
