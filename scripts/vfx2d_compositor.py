@@ -93,6 +93,40 @@ def _spread(alpha):
     return middle, 2 * math.sqrt(math.fsum((x + .5 - middle) ** 2 * weight for x, weight in enumerate(columns)) / mass + 1 / 12)
 
 
+def _project_shadow(alpha, box, caster_box, *, ground, flatness, lean):
+    """Project the caster into the shadow box and average the subpixel samples."""
+    left, top, right, bottom = caster_box
+    width, height = box[2] - box[0], box[3] - box[1]
+    slope = 1 / flatness
+    # Keep adjacent samples within one source pixel along both axes.
+    detail = max(4, math.ceil(abs(slope) * max(1, abs(lean))))
+    crop_bottom = math.ceil(bottom)
+    caster = alpha.crop((left - 2, top - 2, right + 2, crop_bottom + 1))
+    # Interpolate to clear on the lower edge, even when there is more drawing below the ground.
+    caster.paste(0, (0, caster.height - 1, caster.width, caster.height))
+    if bottom < crop_bottom:
+        last_row = 0, caster.height - 2, caster.width, caster.height - 1
+        caster.paste(_scaled(caster.crop(last_row), bottom % 1), last_row)
+
+    # Tile the supersampled image so large shadows keep their sampling rate within the work limit.
+    tile_width = min(width, _MAX_WORK // detail)
+    tile_height = _MAX_WORK // (tile_width * detail)
+    cover = Image.new('L', (width, height))
+    for y in range(0, height, tile_height):
+        # Undo the flattening and lean at this tile's top edge.
+        source_height = (ground - (box[1] + y)) * slope
+        source_x = box[0] - lean * source_height - (left - 2)
+        source_y = ground - source_height - (top - 2)
+        rows = min(tile_height, height - y) * detail
+        for x in range(0, width, tile_width):
+            size = min(tile_width, width - x), rows
+            tile = caster.transform(size, Image.Transform.AFFINE,
+                                    (1, lean * slope / detail, source_x + x, 0, slope / detail, source_y),
+                                    Image.Resampling.BILINEAR).reduce((1, detail))
+            cover.paste(tile, (x, y))
+    return cover
+
+
 def drop_shadow(image, kind='ellipse', *, color='#000000', opacity=.35, blur_px=3., flatness=.25, lean=None, ground_y=None):
     """Return (shadow layer, its left top corner, settings); the layer belongs under the image.
 
@@ -129,15 +163,7 @@ def drop_shadow(image, kind='ellipse', *, color='#000000', opacity=.35, blur_px=
         ys = [ground - flatness * height for height in heights]
         shifts = [lean * height for height in heights]
         box = _work(_grow((left + min(shifts), min(ys), right + max(shifts), max(ys)), margin))
-        detail = 4                          # samples per pixel down, the squeezed direction
-        size = box[2] - box[0], (box[3] - box[1]) * detail
-        # Read back from the shadow: y = ground - (ground - Y) / flatness, x = X - lean * (ground - Y) / flatness.
-        slope = 1 / flatness
-        base = ground - (ground - box[1]) * slope, box[0] - lean * (ground - box[1]) * slope
-        caster = alpha.crop((left - 2, top - 2, right + 2, math.ceil(bottom)))
-        cover = caster.transform(size, Image.Transform.AFFINE,
-                                 (1, lean * slope / detail, base[1] - (left - 2), 0, slope / detail, base[0] - (top - 2)),
-                                 Image.Resampling.BILINEAR).reduce((1, detail))
+        cover = _project_shadow(alpha, box, (left, top, right, bottom), ground=ground, flatness=flatness, lean=lean)
     else:
         middle, half = _spread(alpha)
         high = max(.5, half * flatness)     # at least one pixel in all
@@ -304,8 +330,8 @@ def _load(path, label):
                 image = None
                 if frames == 1 and size[0] * size[1] <= MAX_SOURCE_PIXELS and not mode.startswith('I'):
                     image = opened.convert('RGBA')
-    # Pillow lets the last two through for damaged chunks after the pixels.
-    except (ValueError, OSError, SyntaxError, EOFError, Image.DecompressionBombError, IndexError, struct.error):
+    # Pillow can also raise IndexError, TypeError or struct.error on damaged chunks after the pixels.
+    except (ValueError, OSError, SyntaxError, EOFError, Image.DecompressionBombError, IndexError, TypeError, struct.error):
         raise ValueError(f'the {label} is not a readable PNG or WebP drawing') from None
     if frames != 1:
         raise ValueError(f'the {label} is animated; save a single frame')

@@ -30,14 +30,14 @@ The rim light is drawn first, on the drawing alone. The shadow goes underneath, 
 
 Write a negative number with an equals sign, as in `--shadow-lean=-0.4`. The shadow and the rim light do not know of each other: a light from the right needs a shadow that leans left.
 
-The canvas keeps its size. If a shadow or glow does not fit, the command stops and names the padding it needs. Give all frames of one animation the same padding and the same `--shadow-ground`. Light each frame on its own, not a whole sprite sheet: neighboring frames would shade each other.
+The canvas keeps its original size by default. If a shadow or glow does not fit, the command stops and reports the minimum `--padding` it needs. For an animation, use the largest padding required by any frame and the same `--shadow-ground` throughout. Light each frame on its own so neighboring frames cannot shade each other.
 
 From Python, `composite(image, shadow={}, rim={'azimuth_deg': 45}, glow={'mask': mask}, padding=24)` returns the image and the record without the file hashes. Leave out a pass, or give `None`, to skip it. The keys are the arguments of `drop_shadow`, `rim_light` and `cel_glow`, which are described there.
 
 ## What the result guarantees
 
 - **The rim stays inside.** The rim light changes no alpha value and lights nothing outside the drawing.
-- **Only the facing edge.** A pixel is lit if the drawing ends toward the light within the thickness, and ends there sooner than on the other side. A limb thinner than the band is lit on one half. Edges of gaps, such as between an arm and the body, count too.
+- **Only the facing edge.** A pixel is lit if the drawing ends toward the light within the thickness, and ends there sooner than on the other side. A limb thinner than the band is lit on one half. Edges of gaps, such as between an arm and the body, count too. The canvas edge also counts as an outline. A bust cut off at the bottom gets a rim along that cut when the light comes from below.
 - **No clipped colors.** Rim light and glow are screened on: they only brighten, and approach full brightness without being cut off.
 - **Pixel art keeps whole pixels.** If the drawing has only fully opaque and fully clear pixels, each pixel is either lit or not. Shadow and glow stay soft.
 - **Repeatable:** the same files and settings give the same bytes with the same Pillow build.

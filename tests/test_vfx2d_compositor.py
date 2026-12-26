@@ -141,6 +141,12 @@ class RimTests(unittest.TestCase):
             self.assertEqual([result.getpixel((60, y)) for y in (40, 43, 44, 89)],
                              [(*WHITE, opacity)] * 2 + [(*BLACK, opacity)] * 2)
 
+    def test_the_canvas_edge_counts_as_an_outline(self):
+        bust = drawing('rectangle', (40, 40, 90, 128), color=BLACK, scale=1)
+        result, _ = composite(bust, rim={'azimuth_deg': 270, **FULL}, padding=4)
+        self.assertEqual([result.getpixel((64, y)) for y in range(128, 133)],
+                         [(*BLACK, 255)] + [(*WHITE, 255)] * 3 + [(0, 0, 0, 0)])
+
     def test_pixel_art_gains_one_color_per_color(self):
         image = drawing('ellipse', (20, 20, 100, 100), scale=1)
         result, _ = rim_light(image, 37, thickness_px=3.3, strength=.6)
@@ -206,6 +212,52 @@ class ShadowTests(unittest.TestCase):
         box = bounds(layer.getchannel('A'), 128)
         for got, wanted in zip((box[0] + left, box[1] + top, box[2] + left, box[3] + top), (70, 65, 150, 95)):
             self.assertAlmostEqual(got, wanted, delta=1.5)
+
+    def test_a_thin_projected_shadow_keeps_its_coverage_as_the_caster_moves(self):
+        for flatness in (.05, .07, .1, .2, .25, .5, 1):
+            for direction in (1, -1):
+                for y in range(8, 19):
+                    with self.subTest(flatness=direction * flatness, y=y):
+                        bar = drawing('rectangle', (20, y, 100, y + 2), scale=1)
+                        layer, (left, _), _ = drop_shadow(bar, 'projected', ground_y=20, lean=0,
+                                                         flatness=direction * flatness, blur_px=0, opacity=1)
+                        column = layer.getchannel('A').crop((60 - left, 0, 61 - left, layer.height))
+                        self.assertAlmostEqual(sum(column.tobytes()), 2 * 255 * flatness, delta=2)
+
+    def test_projected_shadow_counts_only_the_part_above_fractional_ground(self):
+        bar = drawing('rectangle', (20, 19, 100, 24), scale=1)
+        for flatness in (.05, -.05, .25, -.25, 1, -1):
+            for ground in (19.25, 20.5):
+                with self.subTest(flatness=flatness, ground=ground):
+                    layer, (left, _), _ = drop_shadow(bar, 'projected', ground_y=ground, lean=0,
+                                                     flatness=flatness, blur_px=0, opacity=1)
+                    column = layer.getchannel('A').crop((60 - left, 0, 61 - left, layer.height))
+                    self.assertAlmostEqual(sum(column.tobytes()), (ground - 19) * abs(flatness) * 255, delta=2)
+
+    def test_a_thin_projected_shadow_has_no_gaps_at_a_strong_lean(self):
+        post = drawing('rectangle', (54, 8, 55, 24), scale=1)
+        for flatness in (.05, -.05, .1, -.1):
+            for lean in (4, -4):
+                with self.subTest(flatness=flatness, lean=lean):
+                    layer, (left, _), _ = drop_shadow(post, 'projected', ground_y=30, lean=lean,
+                                                     flatness=flatness, blur_px=0, opacity=1)
+                    alpha = layer.getchannel('A')
+                    start, end = sorted(54 + lean * (30 - y) - left for y in (8, 24))
+                    for x in range(start + 4, end - 4):
+                        column = alpha.crop((x, 0, x + 1, layer.height))
+                        self.assertAlmostEqual(sum(column.tobytes()), 255 * abs(flatness / lean), delta=2)
+
+    def test_projected_shadow_limits_the_size_of_each_sampled_image(self):
+        image = drawing('rectangle', (0, 10, 257, 12), size=(257, 32), scale=1)
+        settings = dict(ground_y=20, lean=0, flatness=.05, blur_px=0, opacity=1)
+        expected, _, _ = drop_shadow(image, 'projected', **settings)
+        with mock.patch.object(vfx2d_compositor, '_MAX_WORK', 2500), \
+                mock.patch.object(Image.Image, 'transform', autospec=True, side_effect=Image.Image.transform) as transform:
+            layer, _, _ = drop_shadow(image, 'projected', **settings)
+        self.assertTrue(transform.call_args_list)
+        for call in transform.call_args_list:
+            self.assertLessEqual(math.prod(call.args[1]), 2500)
+        self.assertEqual(layer.tobytes(), expected.tobytes())
 
     def test_blur_softens_and_keeps_the_mass_and_is_never_cut(self):
         image = drawing('ellipse', (30, 20, 90, 100))
@@ -515,20 +567,25 @@ class CommandTests(unittest.TestCase):
         Image.new('RGB', (8, 8)).save(jpeg, 'JPEG')
         Image.new('I;16', (8, 8), 16384).save(gray, 'PNG')
         late = b''.join(chunk(b'IHDR', struct.pack('>2I5B', *size, 8, 6, 0, 0, 0)) for size in ((8, 8), (1500, 1400)))
+        rgb_header = chunk(b'IHDR', struct.pack('>2I5B', 1, 1, 8, 2, 0, 0, 0))
+        palette_header = chunk(b'IHDR', struct.pack('>2I5B', 1, 1, 8, 3, 0, 0, 0))
+        late_palette = png(None, bytes(4), rgb_header)[:-12] + palette_header + chunk(b'tRNS', b'') + chunk(b'IEND', b'')
         cases = {'empty': (b'', 'not a readable'), 'text': (b'not an image', 'not a readable'),
                  'truncated': (good[:len(good) // 2], 'not a readable'), 'jpeg': (jpeg.getvalue(), 'not a readable'),
                  'animated': (animated.getvalue(), 'animated'), 'gray': (gray.getvalue(), '16-bit'),
                  'huge': (png((2_000_001, 1)), '2000000 pixels'), 'warned': (png((10_000, 10_000)), '2000000 pixels'),
                  'bomb': (png((60_000, 60_000)), 'not a readable'), 'second header': (png(None, header=late), '2000000 pixels'),
                  'missing rows': (png((128, 128), b'\0' * 9), 'not a readable'),
-                 'late empty profile': (good[:-12] + chunk(b'iCCP', b'') + good[-12:], 'not a readable')}
+                 'late empty profile': (good[:-12] + chunk(b'iCCP', b'') + good[-12:], 'not a readable'),
+                 'late palette header': (late_palette, 'not a readable')}
         path = self.root / 'bad.png'
         for name, (data, message) in cases.items():
             path.write_bytes(data)
-            with self.subTest(name):
+            with self.subTest(name, input='drawing'):
                 error = self.refused(source=path)
                 self.assertTrue(error.startswith('the drawing '), error)
                 self.assertIn(message, error)
+            with self.subTest(name, input='glow mask'):
                 error = self.refused('--glow-mask', str(path))
                 self.assertTrue(error.startswith('the glow mask '), error)
                 self.assertIn(message, error)
