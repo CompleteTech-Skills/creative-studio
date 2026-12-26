@@ -120,16 +120,18 @@ def verify(root,*,blender=False,browser=False,validator=False,render=False,archi
             if not destination.exists():render_frame_sequence(rig,destination,clip=clip,fps=12,width=256,height=256)
             entry['artifacts']['pose_sheet']=f'{name}/preview/pose-sheet.png';entry['artifacts']['animation']=f'{name}/preview/frames/animation.webp'
         if browser and name in ARCHETYPES:
-            retained_viewer=(rig.root/'review-ui').exists()
+            from rig_viewer import review_ui_complete
             report,report_path=verify_demo_browser(rig)
             require(report['ok'],'RIG_DEMO_BROWSER','Independent Three.js comparison failed.',asset=name,observed=report.get('max_vertex_error_m'))
+            retained_viewer = report_path.parent != rig.root/'validation'
             entry['threejs']=dict(version=report['version'],browser=report['browser'],max_vertex_error_m=report['max_vertex_error_m'])
             entry['threejs']['comparison_viewer']='fresh temporary viewer' if retained_viewer else 'review-ui'
             entry['threejs']['report']=(Path(name)/report_path.relative_to(rig.root)).as_posix()
             screenshot_path = report_path.parent/'browser.png' if retained_viewer else rig.root/'preview/browser.png'
             entry['threejs']['screenshot']=(Path(name)/screenshot_path.relative_to(rig.root)).as_posix()
-            if (rig.root/'review-ui/index.html').is_file():
-                entry['artifacts']['viewer']=f'{name}/review-ui/index.html'
+            if review_ui_complete(rig.root/'review-ui'):
+                label = 'retained_viewer' if retained_viewer else 'viewer'
+                entry['artifacts'][label]=f'{name}/review-ui/index.html'
         job=read_json(rig.root/'job.json');job['rig_sha256']=rig_signature(rig.manifest)
         if blender and browser and validator and name in ARCHETYPES:job['status']='roundtrip-verified'
         elif job['status']!='roundtrip-verified':job['status']='animation-ready'

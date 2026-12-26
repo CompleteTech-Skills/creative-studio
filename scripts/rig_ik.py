@@ -9,7 +9,7 @@ import numpy as np
 from rig_contracts import validate_contract
 from rig_constraints import apply_constraints, constraint_order
 from rig_errors import RigError, require
-from rig_math import (compose, decompose, matrix_quaternion, qangle, qbetween, qinverse, qmatrix,
+from rig_math import (EPS, compose, decompose, matrix_quaternion, qangle, qbetween, qinverse, qmatrix,
                       qmul, quaternion, transform_matrix, unit, vector)
 from rig_skeleton import evaluate_fk
 
@@ -319,9 +319,10 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
 # Minimum FK-to-IK matching pole distance, far above the 1e-8 m pole-degeneracy
 # cutoff in _pole_perpendicular. Ordinary matches keep their reach distance.
 MIN_MATCHING_POLE_DISTANCE = 1e-6
+_POLE_CUTOFF = 1e-8
 
 
-def _pole_perpendicular(direction, origin, pole, cutoff=1e-8):
+def _pole_perpendicular(direction, origin, pole, cutoff=_POLE_CUTOFF):
     delta = pole-origin
     perpendicular = delta-direction*np.dot(delta, direction)
     if np.linalg.norm(perpendicular) < cutoff:
@@ -334,10 +335,10 @@ def _pole_perpendicular(direction, origin, pole, cutoff=1e-8):
 def carried_pole_cutoff(skeleton: dict, pose: dict | None, chain: dict) -> float:
     """Scale the pole cutoff by the smallest root-relative stretch."""
     root = skeleton['root']
-    if chain['bones'][0] == root:return 1e-8
+    if chain['bones'][0] == root:return _POLE_CUTOFF
     bone = next(b for b in skeleton['bones'] if b['id'] == root)
     local = {**bone['rest'], **(pose or {}).get('bones', {}).get(root, {})}
-    return 1e-8 * float(np.min(np.asarray(local['scale']) / np.asarray(bone['rest']['scale'])))
+    return _POLE_CUTOFF * float(np.min(np.asarray(local['scale']) / np.asarray(bone['rest']['scale'])))
 
 
 def carried_pole(skeleton: dict, pose: dict | None, chain: dict) -> np.ndarray:
@@ -390,7 +391,7 @@ def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str)
 
 
 def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
-             constraints=(), orientation=None, pole_cutoff=1e-8) -> IKResult:
+             constraints=(), orientation=None, pole_cutoff=_POLE_CUTOFF) -> IKResult:
     validate_chain(skeleton, chain)
     target = vector(target);pole = vector(pole if pole is not None else chain['pole'])
     result = deepcopy(pose)
@@ -431,19 +432,21 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
         pole_delta = pole-origin
     require(np.isfinite(pole_delta).all(), 'RIG_NONFINITE', 'IK pole offset exceeds finite representation.')
     pole_length = math.hypot(*pole_delta)
-    pole_direction = unit(pole_delta / np.max(np.abs(pole_delta))) if pole_length > 1e-9 else None
-    matched_fold = (distance <= 1e-9 and np.linalg.norm(points[-1]-origin) <= 1e-9
-                    and np.linalg.norm(points[-1]-target) <= tolerance
-                    and pole_length > 1e-9
+    # Folded chains use a ray from the origin, with a different default cutoff
+    # from the perpendicular projection. Both cutoffs follow the same stretch.
+    folded_pole_cutoff = 1e-9 * (pole_cutoff / _POLE_CUTOFF)
+    pole_direction = unit(pole_delta / np.max(np.abs(pole_delta))) if pole_length > folded_pole_cutoff else None
+    steer_closed_seed = (pole_direction is not None and distance <= 1e-9
+                         and np.linalg.norm(points[-1]-origin) <= 1e-9
+                         and np.linalg.norm(points[-1]-target) <= tolerance)
+    matched_fold = (steer_closed_seed
                     and np.linalg.norm(pole_direction-unit(points[1]-origin)) <= 8*np.finfo(float).eps)
     if matched_fold:
         # A closed chain has no endpoint axis from which to reconstruct its
         # interior. Keep its authoritative matched seed, then run the same
         # constraint/orientation pass and residual checks as every other solve.
         result, changes = apply_pass(result)
-    elif (distance <= 1e-9 and np.linalg.norm(points[-1]-origin) <= 1e-9
-          and np.linalg.norm(points[-1]-target) <= tolerance
-          and pole_length > 1e-9):
+    elif steer_closed_seed:
         # Rotate the closed seed coherently at its root. Reconstructing every
         # joint from translated world points loses small segments at large
         # origins and changes the seed's internal frames and blended geometry.
@@ -475,8 +478,14 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
           and abs(lengths[0]-lengths[1]) <= 1e-9):
         # The equal-length folded limit applies to either solver. The pole
         # names the elbow direction directly, without an invented world axis.
-        bend = pole_delta if pole_length > 1e-9 else points[1]-origin
-        points[1] = origin + unit(bend)*lengths[0]
+        if pole_direction is None:
+            bend = unit(points[1]-origin)
+        else:
+            # Retain the ordinary normalization where the norm is safe.
+            with np.errstate(over='ignore', under='ignore'):
+                norm = np.linalg.norm(pole_delta)
+            bend = pole_delta / norm if EPS < norm < math.inf else pole_direction
+        points[1] = origin + bend*lengths[0]
         points[2] = target
         result = _orient_chain(skeleton, result, names, points)
         result, changes = apply_pass(result)

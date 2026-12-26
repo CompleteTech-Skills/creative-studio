@@ -363,10 +363,12 @@ class RigWorkflowTests(unittest.TestCase):
         self.assertEqual(read_json(report_path), report)
         self.assertEqual(sha256(screenshot), report['screenshot_sha256'])
 
-    def test_demo_verification_omits_missing_retained_viewer(self):
+    def test_demo_verification_links_only_complete_retained_viewers(self):
         import verify_rig_demos
+        from rig_viewer import create_review_ui
         rig = self.rig
-        (rig.root/'review-ui').mkdir()
+        retained = rig.root/'review-ui'
+        create_review_ui(rig, retained)
         rig.clips.update({str(i): rig.clips['bend'] for i in range(6)})
         def build(asset, destination):
             destination.mkdir()
@@ -383,14 +385,30 @@ class RigWorkflowTests(unittest.TestCase):
              patch('rig_interop.compare_imported', return_value={'ok': True}), \
              patch('rig_viewer.create_review_ui', side_effect=build), \
              patch('rig_browser.verify_browser', side_effect=compare):
-            result = verify_rig_demos.verify(Path(self.temp.name), browser=True)
-        entry = result['fixtures'][0]
-        self.assertNotIn('viewer', entry['artifacts'])
-        # The fixture stands in for the named demo, so resolve the path under its root.
-        report_path = rig.root/Path(*Path(entry['threejs']['report']).parts[1:])
-        self.assertTrue(report_path.is_file())
-        screenshot_path = rig.root/Path(*Path(entry['threejs']['screenshot']).parts[1:])
-        self.assertEqual(read_json(report_path)['screenshot_sha256'], sha256(screenshot_path))
+            for missing in ('index.html', 'character.glb', 'review.json', 'viewer.js',
+                            'vendor/build/three.core.min.js', None):
+                with self.subTest(missing=missing):
+                    if missing:
+                        path = retained/missing
+                        original = path.read_bytes()
+                        path.unlink()
+                    try:
+                        result = verify_rig_demos.verify(Path(self.temp.name), browser=True)
+                        entry = result['fixtures'][0]
+                        self.assertNotIn('viewer', entry['artifacts'])
+                        if missing:
+                            self.assertNotIn('retained_viewer', entry['artifacts'])
+                            self.assertFalse(path.exists())
+                        else:
+                            self.assertEqual(entry['artifacts']['retained_viewer'], 'robotic/review-ui/index.html')
+                        self.assertEqual(entry['threejs']['comparison_viewer'], 'fresh temporary viewer')
+                        # The fixture stands in for the named demo, so resolve paths under its root.
+                        report_path = rig.root/Path(*Path(entry['threejs']['report']).parts[1:])
+                        screenshot_path = rig.root/Path(*Path(entry['threejs']['screenshot']).parts[1:])
+                        self.assertEqual(read_json(report_path)['screenshot_sha256'], sha256(screenshot_path))
+                    finally:
+                        if missing:
+                            path.write_bytes(original)
 
     def test_repeated_demo_verification_preserves_retained_archives(self):
         import verify_rig_demos

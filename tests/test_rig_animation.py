@@ -285,7 +285,7 @@ class TravellingContactTests(unittest.TestCase):
                             self.assertGreater(leg, .05);self.assertLess(arm, -.05)
                             self.assertTrue(all(row['residual_m'] <= 1e-6 for row in result['contacts']))
 
-    def test_small_scaled_contact_keeps_pole_direction_and_reaches_target(self):
+    def straight_contact_arm(self):
         heads = [('root', None, [0, 0, 0], [0, .1, 0]),
                  ('upper', 'root', [0, 0, 0], [0, 1, 0]),
                  ('mid', 'upper', [0, 1, 0], [0, 2, 0]),
@@ -296,6 +296,11 @@ class TravellingContactTests(unittest.TestCase):
         chain = dict(schema_version=1, id='arm', bones=['upper', 'mid', 'end'],
                      solver='two-bone', pole=[.05, 0, 0], tolerance=1e-12, iterations=128)
         rig.manifest['controllers']['ik'] = [chain]
+        return chain
+
+    def test_small_scaled_contact_keeps_pole_direction_and_reaches_target(self):
+        rig = self.rig
+        self.straight_contact_arm()
         for scale in (1., 1e-5, 1e-7):
             with self.subTest(scale=scale):
                 pose = neutral_pose(rig.skeleton)
@@ -309,6 +314,37 @@ class TravellingContactTests(unittest.TestCase):
                 self.assertGreater(world['mid'][0, 3]/scale, .6)
                 np.testing.assert_allclose(world['end'][:3, 3], target, atol=scale*1e-7)
                 self.assertTrue(result['contacts'][0]['converged'])
+
+    def test_small_scaled_folded_contacts_keep_the_pole_direction(self):
+        rig = self.rig
+        chain = self.straight_contact_arm()
+        target = [0., 0., 0.]
+        contact = dict(schema_version=1, id='hold', chain='arm', start=0., end=1.,
+                       kind='hand', target=target)
+        for solver in ('two-bone', 'fabrik'):
+            chain['solver'] = solver
+            for scale in (1., 1e-7):
+                for pole_offset in (.005, .0005):
+                    chain['pole'] = [pole_offset, 0., 0.]
+                    for folded_seed in (False, True):
+                        with self.subTest(solver=solver, scale=scale, pole_offset=pole_offset,
+                                          folded_seed=folded_seed):
+                            pose = neutral_pose(rig.skeleton)
+                            pose['bones']['root'] = self.root_values(np.diag([scale, scale, scale, 1.]))
+                            if folded_seed:
+                                pose = rotate_bone(rig.skeleton, pose, 'mid', axis_angle([0, 0, 1], math.pi))
+                            clip = clip_from_poses(rig, 'folded', [0., 1.], [pose, pose], contacts=[contact])
+                            result = evaluate_animation(rig, clip, .5)
+                            self.assertTrue(result['contacts'][0]['converged'])
+                            world = evaluate_fk(rig.skeleton, result['pose'])
+                            np.testing.assert_allclose(world['mid'][:3, 3]/scale, [1., 0., 0.], atol=1e-7)
+                            np.testing.assert_allclose(world['end'][:3, 3], target, atol=scale*1e-7)
+                            if scale < 1.:
+                                direct = solve_ik(rig.skeleton, pose, chain, target,
+                                                  pole=[scale*pole_offset, 0., 0.])
+                                self.assertTrue(direct.converged)
+                                mid = evaluate_fk(rig.skeleton, direct.pose)['mid'][:3, 3]
+                                np.testing.assert_allclose(mid/scale, [0., 1., 0.], atol=1e-7)
 
     def test_limb_that_starts_at_the_root_takes_only_its_travel(self):
         chain = dict(self.rig.manifest['controllers']['ik'][0], bones=['root', 'pelvis', 'thigh'], pole=[1., 2., 3.])
