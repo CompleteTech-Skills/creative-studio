@@ -194,6 +194,31 @@ def gaze_at(rig, pose: dict, target, *, head_follow=0., vergence=True) -> dict:
     return _gaze_eyelids(rig, result, eyelids, rest) if eyelids else result
 
 
+def _template_hand(bones, side, order):
+    """Recognize the complete, consistently ordered rest hand convention."""
+    names = ('thumb', 'index', 'middle', 'ring', 'pinky')
+    groups = [[b for b in bones if b['role'].startswith(name+'.') and b['role'].endswith('.'+side)]
+              for name in names]
+    if any(not group for group in groups):
+        return False
+    groups = [sorted(group, key=lambda b: order[b['id']]) for group in groups]
+    roots = [group[0] for group in groups]
+    if len({b['parent'] for b in roots}) != 1 or roots[0]['parent'] is None:
+        return False
+    heads = np.array([b['head'] for b in roots])
+    row = np.diff(heads, axis=0)
+    # The template row is parallel to Z, from thumb at the rear to pinky.
+    if not np.all(row[:, 2] > 1e-8) or not np.all(np.abs(row[:, :2]) < row[:, 2, None]*1e-6):
+        return False
+    sign = -1 if side == 'left' else 1
+    for group in groups:
+        for bone in group:
+            direction = unit(np.asarray(bone['tail'])-np.asarray(bone['head']))
+            if abs(direction[2]) >= 1e-6 or sign*direction[0] <= 1e-6:
+                return False
+    return True
+
+
 def finger_controls(rig, pose: dict, *, side: str, curl=0., spread=0., fingers=None) -> dict:
     require(side in ('left', 'right') and 0 <= curl <= 1 and -1 <= spread <= 1,
             'RIG_FINGER_CONTROL', 'Finger controls exceed their bounded ranges.')
@@ -201,25 +226,35 @@ def finger_controls(rig, pose: dict, *, side: str, curl=0., spread=0., fingers=N
     result = deepcopy(pose)
     found = 0
     order = {name:i for i,name in enumerate(hierarchy_order(rig.skeleton))}
-    rest = evaluate_fk(rig.skeleton) if rig.manifest.get('archetype') == 'humanoid' else None
+    supported = (set(fingers) <= {'thumb', 'index', 'middle', 'ring', 'pinky'}
+                 and rig.manifest.get('archetype') in ('humanoid', 'custom')
+                 and _template_hand(rig.skeleton['bones'], side, order))
+    rest = evaluate_fk(rig.skeleton) if supported else None
+    def root_height(name):
+        group = [b for b in rig.skeleton['bones']
+                 if b['role'].startswith(name+'.') and b['role'].endswith('.'+side)]
+        return min(group, key=lambda b: order[b['id']])['head'][2]
+    row_order = sorted(range(len(fingers)), key=lambda i: root_height(fingers[i])) if supported else []
+    ranks = {index: rank for rank, index in enumerate(row_order)}
     for i, finger in enumerate(fingers):
         bones = [b for b in rig.skeleton['bones'] if b['role'].startswith(finger+'.') and b['role'].endswith('.'+side)]
         bones.sort(key=lambda bone:order[bone['id']])
         require(bones, 'RIG_FINGER_UNAVAILABLE', 'This rig has no articulated '+finger+' on '+side+'.')
         for j, bone in enumerate(bones):
-            direction = unit(np.asarray(bone['tail']) - np.asarray(bone['head'])) if rest is not None else None
-            if direction is not None and abs(direction[2]) < 1e-6 and abs(direction[0]) > 1e-6:
+            if supported:
+                direction = unit(np.asarray(bone['tail']) - np.asarray(bone['head']))
                 # The humanoid template has fingers along the XY plane and a
                 # row along Z. Derive the inward palm normal from each finger.
                 handed = 1 if direction[0] >= 0 else -1
                 curl_axis = np.array([0., 0., -handed])
                 palm = unit(np.cross(curl_axis, direction))
-                frame = rest[bone['id']][:3, :3]
+                parent = bone['parent']
+                frame = (rest[parent][:3, :3] if parent else np.eye(3)) @ qmatrix(bone['rest']['rotation'])
                 local_curl = np.linalg.solve(frame, curl_axis)
                 local_spread = np.linalg.solve(frame, palm)
                 rotation = axis_angle(local_curl, curl*1.35)
                 if j == 0:
-                    rotation = qmul(rotation, axis_angle(local_spread, handed*spread*(i-(len(fingers)-1)/2)*.10))
+                    rotation = qmul(rotation, axis_angle(local_spread, handed*spread*(ranks[i]-(len(fingers)-1)/2)*.10))
             else:
                 rotation = axis_angle([1, 0, 0], curl*1.35)
                 if j == 0:rotation = qmul(rotation, axis_angle([0, 0, 1], spread*(i-(len(fingers)-1)/2)*.10))

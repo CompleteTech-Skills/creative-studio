@@ -521,8 +521,12 @@ the thumb at the rear (-Z) and the pinky at the front (+Z) on both hands; this
 is a stylized ordering, not an anatomical thumb placement for an inward palm.
 The template geometry and stored poses and clips are unchanged. Newly evaluated
 humanoid finger controls use the corrected axes, so procedural callers that
-recreate poses will see different finger motion. Other archetypes and humanoid bones outside this rest-plane convention retain
-the previous control axes. Imported or custom humanoid hands with a different
+recreate poses will see different finger motion. The controller recognizes a
+complete five-finger row with a shared parent, increasing Z from thumb to pinky,
+and segments in the XY plane pointing outward on the appropriate side. It also
+recognizes that layout on a rig labeled custom, including older template
+corrections. Other archetypes and hands outside this convention retain the
+previous control axes. Imported or custom humanoid hands with a different
 rest plane or finger ordering need individually authored controls; this
 convention is not a general anatomical inference.
 
