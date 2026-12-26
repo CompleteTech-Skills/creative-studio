@@ -64,6 +64,12 @@ class EvidencePathGuard(unittest.TestCase):
         self.assertNotIn("synthetic-", result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_audit_fixtures_pass_added_line_guard(self):
+        source = Path(__file__).with_name("test_repo_evidence_integrity.py")
+        self.write("tests/" + source.name, source.read_text(encoding="utf-8"))
+        result = self.scan(self.base, self.commit("Add evidence audit fixtures"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_unrelated_edit_in_historical_receipt_passes(self):
         self.write(RECEIPT, f"historical {LINUX}\nresult: updated\n")
         head = self.commit("Update unrelated line")

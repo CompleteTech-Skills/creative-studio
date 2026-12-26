@@ -260,7 +260,7 @@ class EvidenceAuditBehavior(unittest.TestCase):
             with self.subTest(note=note):
                 self.assertTrue(contains_local_path({"note": note}))
         for note in ("See https://example.invalid/tmp.", "Reviewed by (assistant:/root)",
-                     "Reviewed by assistant:/root/validation.", "Use /tmp-cache or /tmp.json"):
+                     "Reviewed by assistant:/root" + "/validation.", "Use /tmp-cache or /tmp.json"):
             with self.subTest(note=note):
                 self.assertFalse(contains_local_path({"note": note}))
 
