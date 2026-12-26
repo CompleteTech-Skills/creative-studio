@@ -19,6 +19,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"scripts"))
 sys.path.insert(0, str(ROOT/"tests"))
+import asset_library
 import hatch
 import production
 import production_adapter as adapter
@@ -52,7 +53,7 @@ class ProductionPathErrorTests(unittest.TestCase):
     def copy(self, name):
         return Path(shutil.copytree(self.shared/name, self.private/name))
 
-    def assert_path_free(self, operation, *expected):
+    def assert_path_free(self, operation, *expected, rig_code=None):
         """Check the message, every chained error and the printed traceback."""
         try:
             operation()
@@ -75,6 +76,11 @@ class ProductionPathErrorTests(unittest.TestCase):
         for text in (shown, *map(str, chain), *reports):
             self.assertNotIn("private-marker", text)
             self.assertNotIn(self.home.name, text)
+        if rig_code is not None:
+            self.assertIsInstance(chain[0], RigError)
+            self.assertEqual(chain[0].report["code"], rig_code)
+            self.assertEqual(chain[0].report["message"], message)
+            self.assertIsNone(chain[0].report["asset"])
         for text in expected:
             self.assertIn(text, message)
         return message
@@ -293,6 +299,16 @@ class ProductionPathErrorTests(unittest.TestCase):
         shutil.rmtree(run)
         self.assert_path_free(lambda: workflow.generation_status(root), os.strerror(errno.ENOENT))
 
+    def test_empty_budget_owner_hides_native_asset_path(self):
+        root, run = self.acquisition()
+        limits = {key: int(key == "provider_calls") for key in METRICS}
+        ledger = BudgetLedger.create(root/"ledger", limits, provider_limits={"imagegen": limits})
+        bind_native_budget(run, ledger.root, owner_root=root, provider="imagegen",
+                           estimate=limits, retry_allowance=0, evidence=[])
+        (root/"director-budget-owner.json").write_bytes(b"")
+        self.assert_path_free(lambda: workflow.generation_status(root), "bounded regular file",
+                              rig_code="LIBRARY_PAYLOAD")
+
     def test_budgeted_status_uses_the_genesis_from_the_validated_ledger_scan(self):
         root, run = self.acquisition()
         limits = {key: int(key == "provider_calls") for key in METRICS}
@@ -488,6 +504,19 @@ class ProductionPathErrorTests(unittest.TestCase):
             with self.subTest(reader=operation.__name__):
                 message = self.assert_path_free(lambda: operation(location))
                 self.assertEqual(message, label + " cannot be read: " + os.strerror(errno.EACCES))
+
+    def test_library_path_provider_hides_source_and_uses_reader_label(self):
+        private = self.private/"secret"
+
+        class Location:
+            def __fspath__(self):
+                return asset_library.read_source_bytes(private)
+
+        labels = ("file", "OpenRaster file", "editor handoff", "production generation status")
+        for (operation, location), label in zip(self.entrypoints(Location()), labels):
+            with self.subTest(reader=operation.__name__):
+                message = self.assert_path_free(lambda: operation(location), rig_code="LIBRARY_SOURCE")
+                self.assertEqual(message, label + " cannot be read: " + os.strerror(errno.ENOENT))
 
     def test_explicit_cause_cannot_hide_a_host_context(self):
         private = self.private/"secret"

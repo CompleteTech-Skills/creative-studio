@@ -98,8 +98,16 @@ def _validation_with_reason(error, reasons, outer, message):
     wraps_host = any(_host_failure(link) for link in _exception_links(error, outer))
     # An arbitrary wrapper may have copied the host filename into its text.
     # A host failure during later cleanup does not taint the original parser error.
-    if wraps_host and not isinstance(error, (RigError, LocationError)):
-        return ValueError(message + ": " + reasons)
+    if wraps_host and not isinstance(error, LocationError):
+        detail = message + ": " + reasons
+        if isinstance(error, RigError):
+            # Native diagnostics can copy filenames into both text and metadata.
+            # Rebuild from the error code and known public details only.
+            code = error.report["code"]
+            if code == "RIG_BUSY":
+                detail = "Another writer owns this rig: " + reasons
+            return RigError(code, detail, retryable=error.report["retryable"])
+        return ValueError(detail)
     if isinstance(error, RigError):
         detail = str(error).removesuffix(".") + ": " + reasons
         error.args = (detail,)
@@ -134,6 +142,10 @@ def path_free_errors(message):
                 return function(*args, **kwargs)
             except (ValueError, OSError, RuntimeError) as exc:
                 links = list(_exception_links(exc, outer))
+                # Bounded native reads also reject invalid files without an OSError.
+                for link in links:
+                    if isinstance(link, RigError):
+                        link.report["asset"] = None
                 reasons = "; then ".join(dict.fromkeys(
                     _host_reason(link) for link in reversed(links) if _host_failure(link)))
                 if not reasons:
