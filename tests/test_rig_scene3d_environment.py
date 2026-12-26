@@ -1,6 +1,7 @@
 """Real generated geometry, spatial limits and immutable save/reopen regressions."""
 from collections import Counter
 from copy import deepcopy
+from fractions import Fraction
 import json
 import hashlib
 import math
@@ -199,6 +200,68 @@ class GeometryTests(unittest.TestCase):
                         primitive(kind, points=points, holes=holes)
                     self.assertEqual(caught.exception.report['code'], 'SCENE3D_EDIT')
                     self.assertEqual(str(caught.exception), 'Polygon has a collinear or repeated corner.')
+
+    def test_thin_hole_survives_ring_area_cancellation(self):
+        points = [[-100,-120],[5000,-120],[5000,6000],[-100,6000]]
+        step = 2.0**-15
+        hole = [[0,0],[4096+step,4096],[4096,4096-step]]
+        # The cross products at the origin round to the same float, but their
+        # exact difference is above the ring area floor.
+        expected_area2 = 2*5100*6120 - Fraction(step)**2
+        for winding in (hole, hole[::-1]):
+            for start in range(len(hole)):
+                ring = winding[start:] + winding[:start]
+                for kind in ('polygon', 'extrude'):
+                    with self.subTest(kind=kind, ring=ring):
+                        mesh = primitive(kind, points=points, holes=[ring])
+                        vertices = [tuple(map(Fraction, p)) for p in mesh.vertices]
+                        caps = [(0,1)] if kind == 'polygon' else [(0,-1), (1,1)]
+                        for height, sign in caps:
+                            areas = []
+                            for face in mesh.triangles:
+                                (ax,ay,az), (bx,by,bz), (cx,cy,cz) = (vertices[i] for i in face)
+                                if ay == by == cy == height:
+                                    areas.append(sign*((bz-az)*(cx-ax) - (bx-ax)*(cz-az)))
+                            self.assertEqual(len(areas), 7)
+                            self.assertTrue(all(area > 0 for area in areas))
+                            self.assertEqual(sum(areas), expected_area2)
+                        self.assertEqual(mesh.obj().count(b'\nf '), len(mesh.triangles))
+                        if kind == 'extrude':
+                            edges = Counter((a,b) for face in mesh.triangles
+                                            for a,b in zip(face, face[1:]+face[:1]))
+                            self.assertTrue(all(n == edges[b,a] == 1 for (a,b),n in edges.items()))
+
+    def test_profile_area_floors_use_exact_values_near_cutoff(self):
+        from scene3d_geometry import _signed_area2
+
+        step = 2.0**-32
+        # These exact doubled areas straddle 1e-10. Float cross products
+        # put each on the opposite side of the cutoff.
+        for grid, span, above_floor in ((1844674407, 2049, False), (1844674408, 2050, True)):
+            a = [0,0]
+            b = [grid*step, grid*step]
+            c = [(grid+span)*step, (grid+span+1)*step]
+            with self.subTest(above_floor=above_floor):
+                self.assertEqual(_signed_area2([a,b,c]) > 1e-10, above_floor)
+            points = [a,b,c,[0,1]]
+            for kind in ('polygon', 'extrude'):
+                with self.subTest(kind=kind, above_floor=above_floor):
+                    if above_floor:
+                        primitive(kind, points=points).validate()
+                    else:
+                        with self.assertRaisesRegex(RigError, 'Polygon has a collinear or repeated corner'):
+                            primitive(kind, points=points)
+
+    def test_cap_triangle_floor_uses_exact_area_when_clipping_holes(self):
+        from scene3d_geometry import _oriented_area2, _usable_cap_triangle
+
+        step = 2.0**-35
+        grid, span = 1180591620, 2076
+        a = [0,0]
+        b = [grid*step, grid*step]
+        c = [(grid+span)*step, (grid+span+1)*step]
+        # Rounded area is above 1e-12, but exact area is grid*step**2.
+        self.assertFalse(_usable_cap_triangle(a,b,c,_oriented_area2,1e-12))
 
     def test_polygon_profile_limits_fail_at_corner_cap_and_wall_validation(self):
         points = [[0,0],[1,0],[1,1],[0,1]]

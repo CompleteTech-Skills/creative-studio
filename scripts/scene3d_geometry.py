@@ -206,19 +206,29 @@ def wall(width, height, thickness, openings=()):
 _POLYGON_EPS = 1e-10
 
 
+def _turn_products(a, b, c):
+    return (b[0]-a[0])*(c[1]-a[1]), (b[1]-a[1])*(c[0]-a[0])
+
+
 def _turn(a, b, c):
-    return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
+    left, right = _turn_products(a,b,c)
+    return left-right
 
 
-def _oriented_area2(a, b, c):
+def _area_comparison_is_clear(area2, product_sum, minimum):
+    # Bound rounding in the coordinate differences, products and sum using
+    # the magnitude before cancellation, including across a ring's fan.
+    error = 8 * math.ulp(product_sum)
+    magnitude = abs(area2)
+    return magnitude > error and (minimum == 0 or abs(magnitude-minimum) > error)
+
+
+def _oriented_area2(a, b, c, *, minimum=0):
     """Signed double area for geometric predicates on validated float coordinates."""
-    left = (b[0]-a[0])*(c[1]-a[1])
-    right = (b[1]-a[1])*(c[0]-a[0])
-    det = left-right
-    # Bound rounding in the coordinate differences, products and subtraction.
-    # Near cancellation, recompute from the original binary coordinates.
-    if abs(det) > 8 * math.ulp(abs(left)+abs(right)):
-        return det
+    left, right = _turn_products(a,b,c)
+    area2 = left-right
+    if _area_comparison_is_clear(area2, abs(left)+abs(right), minimum):
+        return area2
     return _turn(tuple(map(Fraction, a)), tuple(map(Fraction, b)), tuple(map(Fraction, c)))
 
 
@@ -252,7 +262,13 @@ def _contains(ring, point):
 
 
 def _signed_area2(ring):
-    return math.fsum(_turn(ring[0], a, b) for a,b in _edges(ring))
+    products = [_turn_products(ring[0],a,b) for a,b in _edges(ring)]
+    area2 = math.fsum(left-right for left,right in products)
+    product_sum = math.fsum(abs(left)+abs(right) for left,right in products)
+    if _area_comparison_is_clear(area2, product_sum, _POLYGON_EPS):
+        return area2
+    exact = [tuple(map(Fraction, point)) for point in ring]
+    return sum(_turn(exact[0],a,b) for a,b in _edges(exact))
 
 
 def _profile_rings(points, holes):
@@ -278,20 +294,23 @@ def _profile_rings(points, holes):
         ring = p.tolist()
         edges = list(_edges(ring))
         for i,(a,b) in enumerate(edges):
-            require(math.dist(a,b) > 1e-8 and abs(_oriented_area2(ring[i-1],a,b)) > _POLYGON_EPS,
+            require(math.dist(a,b) > 1e-8
+                    and abs(_oriented_area2(ring[i-1],a,b,minimum=_POLYGON_EPS)) > _POLYGON_EPS,
                     'Polygon has a collinear or repeated corner.')
             for j in range(i+2, len(edges)):
                 if i or j != len(edges)-1:
                     require(not _intersects(a,b,*edges[j]), 'Polygon ring self-intersects.')
-        require(abs(_signed_area2(ring)) > _POLYGON_EPS, 'Polygon ring has no area.')
-        for previous in rings:
+        area2 = _signed_area2(ring)
+        require(abs(area2) > _POLYGON_EPS, 'Polygon ring has no area.')
+        for previous,_ in rings:
             require(not any(_intersects(a,b,c,d) for a,b in edges for c,d in _edges(previous)),
                     'Polygon rings touch or intersect.')
         if rings:
-            require(_contains(rings[0], ring[0]), 'Polygon hole lies outside its outline.')
-            require(not any(_contains(hole,ring[0]) or _contains(ring,hole[0]) for hole in rings[1:]),
+            outline, _ = rings[0]
+            require(_contains(outline, ring[0]), 'Polygon hole lies outside its outline.')
+            require(not any(_contains(hole,ring[0]) or _contains(ring,hole[0]) for hole,_ in rings[1:]),
                     'Polygon holes may not nest.')
-        rings.append(ring)
+        rings.append((ring, area2))
     return rings
 
 
@@ -345,11 +364,11 @@ def _triangulate_profile(points, holes):
     rings = _profile_rings(points, holes)
     vertices = []
     boundaries = []
-    for i,ring in enumerate(rings):
+    for i,(ring,signed_area2) in enumerate(rings):
         indices = list(range(len(vertices), len(vertices)+len(ring)))
         vertices.extend(ring)
         # CCW outer outline, CW hole outlines in the native XZ plane.
-        if (_signed_area2(ring) > 0) != (i == 0):
+        if (signed_area2 > 0) != (i == 0):
             indices.reverse()
         boundaries.append(indices)
     boundary = _bridge_holes(vertices, boundaries)
@@ -381,7 +400,8 @@ def _triangulate_profile(points, holes):
 def _usable_cap_triangle(a, b, c, area2, minimum):
     # The emitted XZ normal uses ordinary float arithmetic, even when exact
     # orientation distinguishes a turn lost to cancellation in that normal.
-    return _turn(a,b,c) > minimum and area2(a,b,c) > minimum
+    return (_turn(a,b,c) > minimum
+            and (area2 is _turn or area2(a,b,c,minimum=minimum) > minimum))
 
 
 def _clip_ears(vertices, boundary, area2, min_ear_area2, edge_tolerance, diagonal_tolerance):

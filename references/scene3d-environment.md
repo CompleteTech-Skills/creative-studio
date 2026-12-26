@@ -54,10 +54,12 @@ triangulated without degeneracy.` or `Polygon cap has a degenerate final
 triangle.` If a hole cannot be connected to the boundary for clipping, the
 same code reports `Polygon hole cannot be connected without degeneracy.`
 
-Winding is computed relative to the first corner to reduce rounding error for
-small outlines far from the origin. If the old winding calculation gave the
-wrong result, regenerating a hole-free recipe can change its OBJ bytes and
-generated asset ID. Saved snapshots retain their original meshes and asset IDs.
+Winding and ring validation share a signed area computed relative to the first
+corner. The calculation uses exact arithmetic on the input float coordinates
+when rounding could change the sign or the comparison to the area floor. If
+the old winding calculation gave the wrong result, regenerating a hole-free
+recipe can change its OBJ bytes and generated asset ID. Saved snapshots retain
+their original meshes and asset IDs.
 
 The issue #61 tests in `test_rig_scene3d_environment` measure cap area, signed
 volume, opening clearance and manifold edge incidence, including a 40 µm square
