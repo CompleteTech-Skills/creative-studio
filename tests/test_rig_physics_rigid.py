@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+import struct
 from pathlib import Path
 import sys
 import tempfile
@@ -147,6 +148,10 @@ def worker_trajectory_checks():
     return namespace
 
 
+def f32(value):
+    return struct.unpack('f',struct.pack('f',value))[0]
+
+
 class TrajectoryCheckTests(unittest.TestCase):
     """The worker's check on finished samples. The recorded heights come from
     Blender 4.5.3 runs; every other path here is a check input, not evidence."""
@@ -218,6 +223,30 @@ class TrajectoryCheckTests(unittest.TestCase):
             message,frame=self.drop(heights,shape=.001,slab=(4,.002,4))
             self.assertIn('ball passed through static box floor',message)
             self.assertEqual(frame,last)
+
+    def test_touching_float32_stack_does_not_hide_slab_crossing(self):
+        bodies=[self.body('floor','static',(4,.002,4),(0,f32(-.001),0)),
+                self.body('lower','dynamic',(.2,)*3,(1,f32(.1),0)),
+                self.body('upper','dynamic',(.1,)*3,(1,f32(.25),0)),
+                self.body('ball','dynamic',.001,(0,2,0))]
+        extents={b['id']:tuple(map(f32,self.half_extent(b))) for b in bodies}
+        paths=dict(ball=[(0,f32(y),0) for y in self.TUNNEL_240])
+        fault=self.check(bodies,paths,half_extents=extents)
+        self.assertIsNotNone(fault)
+        message,frame=fault
+        self.assertIn('ball passed through static box floor',message)
+        self.assertEqual(frame,15)
+
+    def test_float32_contact_tolerance_scales_with_position_and_size(self):
+        # At -100 m the float32 spacing between these centers is just under .1 m.
+        # With large shapes the half extents themselves can round up instead.
+        for shape in (.05,(.1,)*3):
+            for x,size in [(-100.,.05),(0.,100.3)]:
+                with self.subTest(shape=shape,x=x):
+                    fixed=self.body('fixed','static',f32(size),(x,0,0))
+                    for depth,expected in [(0,set()),(.001,{'moving'})]:
+                        moving=self.body('moving','dynamic',shape,(f32(x+size+.05-depth),0,0))
+                        self.assertEqual(self.overlaps([fixed,moving]),expected)
 
     def test_samples_on_slab_faces_keep_the_crossing(self):
         for heights,last,gravity in [([.875,.375,0,-.125,-.3],3,0),

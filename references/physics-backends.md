@@ -238,6 +238,8 @@ derives from the mesh bounds.
   overlap. With multiple solver steps per output frame, the check stops ruling
   out detours for all bodies from the first possible push or from an initial
   overlap. Further impacts can relay that energy before the next sample.
+  Both checks ignore initial penetration within the float32 rounding tolerance
+  for the bodies' positions and half extents.
 - **Energy gain:** in a world with gravity and no force, joint or kinematic body, a group
   of bodies that can touch each other gained more than 3% of the energy gravity
   could have released, with an allowance for one solver step of travel. The

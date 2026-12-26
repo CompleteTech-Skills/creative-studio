@@ -428,8 +428,9 @@ def colliders_overlap(left, right):
     origin_a, half_a, axes_a = left
     origin_b, half_b, axes_b = right
     offset = tuple(b-a for a, b in zip(origin_a, origin_b))
-    # Tolerate roundoff in projections of touching rotated shapes.
-    epsilon = 1e-12*max(1., *half_a, *half_b)
+    # Native centers and half extents round independently to float32.
+    # Allow for that rounding before treating contact as penetration.
+    epsilon = 2.**-22*max(1., *map(abs, origin_a), *map(abs, origin_b), *half_a, *half_b)
     if not axes_a and not axes_b:
         return math.hypot(*offset) < half_a[0]+half_b[0]-epsilon
     if not axes_a or not axes_b:
