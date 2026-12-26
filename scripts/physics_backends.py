@@ -8,6 +8,7 @@ production approval are different evidence classes.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -446,40 +447,62 @@ def _stop(process):
         process._physics_group_stopped=True
 
 
+def _resolve_posix_slot(path):
+    parent = Path(path.anchor)
+    pending = deque(path.parts[1:])
+    trusted_owners = (0, os.getuid())
+    symlinks = 0
+    # Keep the slot leaf last in the queue and never follow a link there.
+    while True:
+        part = pending.popleft()
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid in trusted_owners,
+                'PHYSICS_LOCK', 'Worker slot ancestor must be a directory owned by the user or root.')
+        shared = info.st_mode & 0o022
+        require(not shared or info.st_mode & stat.S_ISVTX, 'PHYSICS_LOCK',
+                'Worker slot ancestor permits replacement.')
+        entry = parent / part
+        if not pending and not shared:
+            return entry
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            if not pending:
+                return entry  # The slot may be created in this directory.
+            raise
+        require(not shared or info.st_uid in trusted_owners, 'PHYSICS_LOCK',
+                'Worker slot ancestor permits replacement.')
+        if not pending:
+            return entry
+        if stat.S_ISLNK(info.st_mode):
+            symlinks += 1
+            require(symlinks <= 40, 'PHYSICS_LOCK', 'Too many worker slot ancestor symlinks.')
+            target = entry.readlink()
+            parts = target.parts
+            if target.is_absolute():
+                parent = Path(target.anchor)
+                parts = parts[1:]
+            pending.extendleft(reversed(parts))
+        else:
+            parent = parent.parent if part == '..' else entry
+
+
 def _slot_root(slot_root=None):
     # Isolation is opt-in: an explicit argument wins over the environment, and
-    # without either every process of this user shares the one global slot.
+    # without either the default slot stays in the system temporary directory.
     value = slot_root if slot_root is not None else os.environ.get('HATCH_PHYSICS_SLOT_ROOT')
     if not value:
         name = 'hatch-physics-workers-' + str(os.getuid() if hasattr(os, 'getuid') else os.getpid())
         return Path(tempfile.gettempdir()).resolve() / name
     path = Path(value)
-    require(path.is_absolute() and path.name and '..' not in path.parts and path.parent.is_dir(),
-            'PHYSICS_LOCK', 'Worker slot root must be an absolute path in an existing directory.')
-    # Keep the leaf unresolved so _slot still rejects a link in its place.
-    resolved = path.parent.resolve() / path.name
+    message = 'Worker slot root must be an absolute path in an existing directory.'
+    require(path.is_absolute() and path.name and '..' not in path.parts and '\0' not in str(path),
+            'PHYSICS_LOCK', message)
     if os.name == 'posix':
-        # Check the spelling as well as the target: a replaceable symlink in
-        # the spelling could otherwise redirect the next invocation.
-        for candidate in (path, resolved):
-            child = candidate
-            for parent in candidate.parents:
-                info = parent.stat()
-                require(info.st_uid in (0, os.getuid()), 'PHYSICS_LOCK',
-                        'Worker slot ancestor is owned by another user.')
-                if info.st_mode & 0o022:
-                    require(info.st_mode & stat.S_ISVTX, 'PHYSICS_LOCK',
-                            'Worker slot ancestor permits replacement.')
-                    try:
-                        child_info = child.lstat()
-                    except FileNotFoundError:
-                        # Only the slot leaf may be missing; it will be ours on creation.
-                        require(child == candidate, 'PHYSICS_LOCK', 'Worker slot ancestor is missing.')
-                    else:
-                        require(child_info.st_uid in (0, os.getuid()), 'PHYSICS_LOCK',
-                                'Worker slot ancestor permits replacement.')
-                child = parent
-    return resolved
+        return _resolve_posix_slot(path)
+    require(path.parent.is_dir(), 'PHYSICS_LOCK', message)
+    # Keep the leaf unresolved so _slot still rejects a link in its place.
+    return path.parent.resolve() / path.name
 
 
 @contextmanager
@@ -506,7 +529,9 @@ def _slot(slot_root=None):
         flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, 'O_BINARY', 0)
         flags |= getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         if os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'):
-            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            # Looking up the fixed lock name requires search permission only.
+            directory_access = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', os.O_RDONLY))
+            directory = os.open(root, directory_access | os.O_DIRECTORY | os.O_NOFOLLOW)
             opened = os.fstat(directory)
             require((opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
                     'PHYSICS_LOCK', 'Worker slot directory changed.')

@@ -206,16 +206,25 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         owner=str(os.getuid())
         default=self.root/('hatch-physics-workers-'+owner)
         explicit=self.root/'explicit-slot'
+        modes = (0o700, 0o300) if hasattr(os, 'O_PATH') or hasattr(os, 'O_SEARCH') else (0o700,)
         for root in (default,explicit):
             root.mkdir(mode=0o700)
             lock=root/'.slot.rig.lock'
-            lock.touch();lock.chmod(0o664)
-            with self.subTest(root=root.name), patch.object(physics.tempfile,'gettempdir',return_value=str(self.root)), patch.dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=''):
-                argument=None if root == default else root
-                with physics._slot(argument):
-                    self.assertEqual(stat.S_IMODE(lock.stat().st_mode),0o600)
-                    error_code(self,'PHYSICS_BUSY',physics._slot(argument).__enter__)
-                with physics._slot(argument):pass
+            lock.touch()
+            argument = None if root == default else root
+            with patch.object(physics.tempfile, 'gettempdir', return_value=str(self.root)), patch.dict(os.environ, HATCH_PHYSICS_SLOT_ROOT=''):
+                for mode in modes:
+                    with self.subTest(root=root.name, mode=oct(mode)):
+                        lock.chmod(0o664)
+                        root.chmod(mode)
+                        try:
+                            with physics._slot(argument):
+                                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+                                error_code(self, 'PHYSICS_BUSY', physics._slot(argument).__enter__)
+                            with physics._slot(argument):
+                                pass
+                        finally:
+                            root.chmod(0o700)
 
     def test_unsafe_slot_roots_are_rejected_before_launch(self):
         private=self.root/'private';private.mkdir(mode=0o700)
@@ -233,6 +242,9 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                         [sys.executable,'-I','-c','raise RuntimeError("must not launch")'],self.root,
                         timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='unsafe'))
         self.assertFalse((self.root/'unsafe-stdout.log').exists())
+        for value in (self.root / 'invalid\0leaf', self.root / 'invalid\0parent' / 'slot'):
+            with self.subTest(value=value):
+                error_code(self, 'PHYSICS_LOCK', physics._slot(value).__enter__)
 
     def test_slot_rejects_redirects_and_unsafe_lock_files(self):
         root=self.root/'slot-root';root.mkdir(mode=0o700)
@@ -264,9 +276,26 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                 error_code(self,'PHYSICS_LOCK',physics._slot(slot).__enter__)
         alias=shared/'alias';alias.symlink_to(self.root,target_is_directory=True)
         error_code(self,'PHYSICS_LOCK',physics._slot(alias/'other-slot').__enter__)
+        aliases = self.root / 'aliases'
+        aliases.mkdir(mode=0o700)
+        absolute = aliases / 'absolute'
+        absolute.symlink_to(alias, target_is_directory=True)
+        relative = aliases / 'relative'
+        relative.symlink_to('../shared/alias', target_is_directory=True)
+        for hop in (absolute, relative):
+            with self.subTest(hop=hop.name):
+                with self.assertRaises(physics.BackendError) as raised:
+                    with physics._slot(hop / 'other-slot'):
+                        pass
+                self.assertEqual(raised.exception.report['code'], 'PHYSICS_LOCK')
+
         shared.chmod(0o1777)
         with physics._slot(private):
             error_code(self,'PHYSICS_BUSY',physics._slot(private).__enter__)
+        with physics._slot(self.root / 'other-slot'):
+            for hop in (absolute, relative):
+                with self.subTest(hop=hop.name):
+                    error_code(self, 'PHYSICS_BUSY', physics._slot(hop / 'other-slot').__enter__)
 
     def test_fast_exit_worker_output_and_each_log_cap_are_enforced(self):
         sleep = time.sleep

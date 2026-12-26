@@ -242,12 +242,14 @@ HATCH_PHYSICS_BACKEND_TEST=1 python -m unittest discover -s tests -p test_rig_ph
 Set the actual Blender and optional interpreter paths first. Without the explicit
 gate, real integration cases are reported as skips; they cannot establish readiness.
 
-By default every process of one user shares a single worker slot, and a second
-concurrent worker fails with `PHYSICS_BUSY`. Tests that run in parallel can set
-`HATCH_PHYSICS_SLOT_ROOT` to an absolute, private, user-owned directory of their
-own (created if only the last component is missing). On POSIX, the path and its
-resolved ancestors must be owned by the user or root, and writable shared
-ancestors must be sticky and protect the next entry. On Windows, arrange private
+On POSIX, processes of one user that use the same system temporary directory
+share the default worker slot. On Windows, the default slot is per process. A
+second concurrent worker using the same slot fails with `PHYSICS_BUSY`. Tests can
+set `HATCH_PHYSICS_SLOT_ROOT` to an absolute, private, user-owned directory of
+their own (created if only the last component is missing). On POSIX, each directory
+traversed when resolving the slot path, including intermediate symlink targets,
+must be owned by the user or root. Writable shared ancestors must be sticky and
+protect the next entry, including symlinks. On Windows, arrange private
 ACLs on the directory and its ancestors; this check does not validate ACLs.
 Unsafe paths and lock files fail with `PHYSICS_LOCK`. Leave it unset for
 production runs: separate slot roots do not
