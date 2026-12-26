@@ -1373,10 +1373,14 @@ def rollback(root, data):
         recover_install(destination)
         if not backup.is_dir():
             raise ValueError('previous package is unavailable')
-        if record.get('backup_hashes') is None or _existing_install(backup) != record['backup_hashes']:
-            raise ValueError('previous backup is unbound or changed; refusing to restore it')
+        expected = record.get('backup_hashes')
+        changed = 'previous backup is unbound or changed. Refusing to restore it.'
+        if expected is None or tree_hashes(backup) != expected:
+            raise ValueError(changed)
         if hashlib.sha256(_package_receipt_bytes(destination)).hexdigest() != record['receipt_hash']:
             raise ValueError('installation changed since this run; refusing to displace it')
+        if _existing_install(backup) != expected:
+            raise ValueError(changed)
         displaced = destination.with_name(destination.name + '.rolled-back-' + uuid.uuid4().hex)
         os.replace(destination, displaced)
         try:
