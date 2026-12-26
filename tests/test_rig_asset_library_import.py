@@ -210,6 +210,23 @@ class NativeImportTests(unittest.TestCase):
             self.assertEqual(positions[:, 2].tolist(), [height, height, height])
             self.assertEqual(document.accessor(primitive['indices']).ravel().tolist(), [0, 1, 2])
 
+    def test_static_obj_preserves_internal_whitespace_in_object_labels(self):
+        source = self.root / 'labels.obj'
+        source.write_bytes(b'v 0 0 0\nv 1 0 0\nv 0 1 0\ng panel  visible\n'
+                           b'  o\t Panel  A  # comment\nf 1 2 3\n'
+                           b'o Panel A\nf 1 2 3\n'
+                           b'o Panel\tA\nf 1 2 3\n')
+        reference = self.import_source(source)
+        normalized = self.root / 'labels.glb'
+        normalized.write_bytes(self.library.read_file(reference, 'normalized.glb'))
+        meshes = read_gltf(normalized).json['meshes']
+        labels = ['Panel  A', 'Panel A', 'Panel\tA']
+        self.assertEqual([mesh['name'] for mesh in meshes], labels)
+        self.assertEqual([mesh['extras']['hatchObj'] for mesh in meshes], [
+            dict(object=label, object_index=index, groups=['panel', 'visible'])
+            for index, label in enumerate(labels, start=1)
+        ])
+
     def test_static_obj_keeps_unnamed_declarations_distinct(self):
         source = self.root / 'unnamed.obj'
         source.write_bytes(b'v 0 0 0\nv 1 0 0\nv 0 1 0\ng panel\nf 1 2 3\n'

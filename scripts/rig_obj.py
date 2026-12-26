@@ -105,7 +105,8 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
     for line in entry_bytes.decode('utf-8').splitlines():
         if geometry_only:
             check_deadline()
-            fields = line.partition('#')[0].split()
+            record = line.partition('#')[0].lstrip()
+            fields = record.split()
         else:
             fields = shlex.split(line, comments=True)
         if not fields:continue
@@ -130,7 +131,7 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
         elif key == 'usemtl':
             name = ' '.join(values);require(name in material_ids, 'RIG_MTL', 'Referenced material is undefined.');current_material = material_ids[name]
         elif key in ('g', 'o'):
-            label = ' '.join(values)
+            label = record[len(key):].strip() if geometry_only and key == 'o' else ' '.join(values)
             if not geometry_only:
                 current_group = label or 'mesh'
             elif key == 'o':
