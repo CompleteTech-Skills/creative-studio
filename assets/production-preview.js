@@ -10,7 +10,7 @@
   const stage = document.createElement("canvas"), pinnedStage = document.createElement("canvas");
   for (const item of [canvas, comparison, stage, pinnedStage]) { item.width = width; item.height = height; }
   const state = {frame: 0, renderedFrame: -1, pinned: null, playing: false, epoch: 0, paintEpoch: 0, asked: 0,
-    startFrame: 0, startTime: 0, animation: null, painting: false, typing: false};
+    seekTarget: 0, startFrame: 0, startTime: 0, animation: null, painting: false, typing: false};
   const hidden = new Set();
   const images = new Map();
   const imageLimit = Math.max(1, Math.min(64, Math.floor(32 * 1024 * 1024 / (width * height * 4))));
@@ -85,7 +85,7 @@
         } catch (error) {
           // The reviewer has asked for something newer, so draw that instead. Playback
           // moving on doesn't count: it stops here and names the missing picture.
-          if (asked === state.asked) throw error;
+          if (asked === state.asked || state.seekTarget === index) throw error;
         }
         if (epoch !== state.paintEpoch) continue;
         const context = canvas.getContext("2d");
@@ -107,13 +107,17 @@
     finally { state.painting = false; }
   }
 
-  function requestPaint(playback = false) { state.paintEpoch++; if (!playback) state.asked++; void paint(); }
+  function requestPaint() { state.paintEpoch++; void paint(); }
   function clamp(value) { return Math.max(0, Math.min(count - 1, Math.trunc(Number(value) || 0))); }
   function pause() {
     state.epoch++; state.playing = false;
     cancelAnimationFrame(state.animation); audio.pause(); $("play").textContent = "Play";
   }
-  function setFrame(value, playback = false) { state.frame = clamp(value); requestPaint(playback); }
+  function setFrame(value, playback = false) {
+    state.frame = clamp(value);
+    if (!playback) { state.asked++; state.seekTarget = state.frame; }
+    requestPaint();
+  }
 
   async function seekAudio(seconds, epoch) {
     if (!manifest.audio) return;
@@ -218,16 +222,21 @@
   // themselves, because the browser sends no change event when the typed number equals
   // the one shown before, even if another frame is current by then.
   const frameNumber = $("frame-number");
+  let committedOnChange = false;
   function applyTyped() {
-    if (!state.typing) return;
+    if (!state.typing) return false;
     state.typing = false; seek(frameNumber.value); frameNumber.value = state.frame;
+    return true;
   }
-  frameNumber.addEventListener("input", () => { state.typing = true; });
-  frameNumber.addEventListener("change", applyTyped);
-  frameNumber.addEventListener("blur", () => { applyTyped(); frameNumber.value = state.frame; });
+  frameNumber.addEventListener("input", () => { state.typing = true; committedOnChange = false; });
+  frameNumber.addEventListener("change", () => { committedOnChange = applyTyped(); });
+  frameNumber.addEventListener("blur", () => {
+    if (!applyTyped() && !committedOnChange) frameNumber.value = state.renderedFrame < 0 ? state.frame : state.renderedFrame;
+    committedOnChange = false;
+  });
   frameNumber.addEventListener("keydown", event => {
-    if (event.key === "Enter") applyTyped();
-    if (event.key === "Escape") { state.typing = false; frameNumber.blur(); }
+    if (event.key === "Enter") { applyTyped(); committedOnChange = false; }
+    if (event.key === "Escape") { state.typing = false; committedOnChange = false; frameNumber.blur(); }
   });
   $("scrubber").addEventListener("input", event => seek(event.target.value));
   $("play").addEventListener("click", () => void play()); $("pin").addEventListener("click", pin);

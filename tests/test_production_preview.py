@@ -237,6 +237,56 @@ class ProductionPreviewTests(unittest.TestCase):
                 self.page.evaluate("hatchPreview.seek(1)")
                 self.page.wait_for_function("hatchPreview.renderedFrame === 1")
 
+    def test_redraws_do_not_hide_a_playback_picture_failure(self):
+        for action in ("comparison", "pin", "track"):
+            with self.subTest(action=action):
+                self.page.reload()
+                self.page.wait_for_function("window.hatchPreview && hatchPreview.renderedFrame === 0")
+                self.page.locator("#pin").click()
+                request = self.hold_frame(5)
+                self.page.evaluate("hatchPreview.play()")
+                self.page.wait_for_function("hatchPreview.frame >= 7")
+                if action == "comparison":
+                    self.page.locator("#comparison-mode").select_option("onion")
+                elif action == "pin":
+                    self.page.locator("#pin").click()
+                else:
+                    self.page.locator('input[data-track="alice"]').uncheck()
+                request.abort()
+                self.page.locator("#error", has_text=self.manifest["frames"][5]["path"]).wait_for()
+                self.assertFalse(self.page.evaluate("hatchPreview.playing"))
+                self.page.evaluate("hatchPreview.seek(1)")
+                self.page.wait_for_function("hatchPreview.renderedFrame === 1")
+
+    def test_field_restores_displayed_frame_after_failure_and_keeps_commits(self):
+        self.page.evaluate("hatchPreview.seek(4)")
+        self.page.wait_for_function("hatchPreview.renderedFrame === 4")
+        request = self.hold_frame(5)
+        request.abort()
+        self.page.locator("#error", has_text=self.manifest["frames"][5]["path"]).wait_for()
+        field = self.page.locator("#frame-number")
+        for key in ("Tab", "Escape"):
+            field.focus()
+            if key == "Escape":
+                field.fill("12")
+            field.press(key)
+            self.assertEqual(field.input_value(), "4")
+            self.assertEqual(self.page.locator("#frame-label").inner_text(), "4 / 23")
+        request = self.hold_frame(7)
+        field.fill("999")
+        field.press("Tab")
+        self.assertEqual(field.input_value(), "23")
+        request.continue_()
+        self.page.wait_for_function("hatchPreview.renderedFrame === 23")
+
+    def test_seeking_to_the_failed_frame_still_reports_its_error(self):
+        request = self.hold_frame(5)
+        self.page.evaluate("hatchPreview.seek(5)")
+        request.abort()
+        self.page.locator("#error", has_text=self.manifest["frames"][5]["path"]).wait_for()
+        self.page.evaluate("hatchPreview.seek(1)")
+        self.page.wait_for_function("hatchPreview.renderedFrame === 1")
+
     def test_audio_seek_is_stable_and_reduced_motion_does_not_autoplay(self):
         self.assertIn("Reduced motion", self.page.locator("#status").inner_text())
         self.assertFalse(self.page.evaluate("hatchPreview.playing"))
