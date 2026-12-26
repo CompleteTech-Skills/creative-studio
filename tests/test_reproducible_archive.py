@@ -6,7 +6,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import stat
 import struct
 import sys
@@ -511,8 +511,13 @@ class ReproducibleArchiveTests(unittest.TestCase):
                 os.rename(stage_dir, dest)
             yield mock.Mock(path=stage_dir, publish_to=publish_to)
 
+        def fake_validate(dest):
+            events.append(('validate', Path(dest)))
+            return Path(dest)
+
         with (mock.patch.object(archives, '_is_windows', return_value=True),
               mock.patch.object(atomic, 'windows_private_stage_supported', return_value=True),
+              mock.patch.object(windows, 'validate_destination', side_effect=fake_validate),
               mock.patch.object(windows, 'pinned_directory', fake_pin),
               mock.patch.object(windows, 'private_file', fake_private_file),
               mock.patch.object(archives, 'windows_private_stage', fake_private_stage)):
@@ -520,10 +525,108 @@ class ReproducibleArchiveTests(unittest.TestCase):
             extracted = archives.extract(published_file, published_dir, expected_sha256=packed['sha256'])
         self.assertEqual(extracted['sha256'], packed['sha256'])
         self.assertEqual((published_dir / 'a' / 'b.txt').read_bytes(), b'hello')
+        self.assertIn(('validate', published_file.resolve()), events)
+        self.assertIn(('validate', published_dir.resolve()), events)
+        self.assertLess(events.index(('validate', published_file.resolve())),
+                        events.index(('private_file', out_dir.resolve())))
+        self.assertLess(events.index(('validate', published_dir.resolve())),
+                        events.index(('private_stage', out_dir.resolve(), '.archive-')))
         self.assertIn(('private_file', out_dir.resolve()), events)
         self.assertIn(('publish_file', published_file.resolve()), events)
         self.assertIn(('private_stage', out_dir.resolve(), '.archive-'), events)
         self.assertIn(('publish_dir', published_dir.resolve()), events)
+
+    def test_posix_backslash_destination_leaf_is_refused_before_staging(self):
+        if os.name == 'nt':
+            return
+        archive = self.write(zip_bytes([('file', b'content')]))
+        source = self.tree('source', {'file': b'content'})
+        missing = self.root / 'missing'
+        for dest in (missing / 'a\\b', str(missing / 'a\\b'), f'{missing / "a\\b"}/', missing / '\\'):
+            with self.subTest(operation='extract-api', dest=dest):
+                self.refuses('ARCHIVE_DESTINATION', archives.extract, archive, dest, allow_empty_stage=False)
+                self.assertFalse(missing.exists())
+        for raw in (missing / 'a\\b', f'{missing / "a\\b"}/'):
+            with self.subTest(operation='extract-cli', dest=raw):
+                code, output, errors = self.run_cli('extract', archive, raw)
+                self.assertEqual((code, output, json.loads(errors)['error']['code']), (2, '', 'ARCHIVE_DESTINATION'))
+                self.assertFalse(missing.exists())
+        with self.subTest(operation='pack-api'):
+            self.refuses('RIG_PATH', archives.pack, source, missing / 'a\\b.zip', allow_empty_stage=False)
+            self.assertFalse(missing.exists())
+        with self.subTest(operation='pack-cli'):
+            code, output, errors = self.run_cli('pack', source, missing / 'a\\b.zip')
+            self.assertEqual((code, output, json.loads(errors)['error']['code']), (2, '', 'RIG_PATH'))
+            self.assertFalse(missing.exists())
+        # A backslash in a POSIX parent folder is still allowed when the leaf is valid.
+        parent_with_backslash = self.root / 'dir\\with' / 'out'
+        result = archives.extract(archive, parent_with_backslash)
+        self.assertEqual(result['files'][0]['path'], 'file')
+        self.assertEqual((parent_with_backslash / 'file').read_bytes(), b'content')
+
+    def test_windows_invalid_destinations_are_refused_before_creating_parents(self):
+        import atomic_publish as atomic
+        import atomic_windows as windows
+        archive = self.write(zip_bytes([('file', b'content')]))
+        source = self.tree('win-invalid-source', {'file': b'content'})
+        missing = self.root / 'missing'
+        extract_targets = (
+            missing / 'CON',
+            missing / 'out.',
+            f'{missing / "out."}{os.sep}',
+            missing / 'out ',
+            missing / 'out?',
+            missing / 'COM\u00b9',
+            missing / 'bad.' / 'out',
+            '//server/share/missing/out',
+        )
+        pack_targets = (
+            missing / 'COM\u00b9.zip',
+            missing / 'LPT\u00b9.tar.gz',
+            missing / 'bad.' / 'out.zip',
+            '//server/share/missing/out.zip',
+        )
+        if os.name == 'nt':
+            extract_targets += (r'\\server\share\missing\out',)
+            pack_targets += (r'\\server\share\missing\out.zip',)
+
+        class _DrivePath:
+            def __init__(self, raw):
+                self._raw = os.fspath(raw)
+
+            def absolute(self):
+                if self._raw.startswith('//') or self._raw.startswith('\\\\'):
+                    return PureWindowsPath(self._raw)
+                if self._raw.startswith('/'):
+                    return PureWindowsPath('C:\\' + self._raw.lstrip('/').replace('/', '\\'))
+                return PureWindowsPath(self._raw)
+
+        with contextlib.ExitStack() as stack:
+            if os.name != 'nt':
+                stack.enter_context(mock.patch.object(archives, '_is_windows', return_value=True))
+                stack.enter_context(mock.patch.object(atomic, 'windows_private_stage_supported', return_value=True))
+                stack.enter_context(mock.patch.object(windows, 'Path', _DrivePath))
+                stack.enter_context(mock.patch.object(
+                    windows, 'pinned_directory',
+                    side_effect=AssertionError('staging started for invalid Windows destination')))
+                # Confirm the drive adapter admits ordinary resolved destinations.
+                self.assertEqual(windows.validate_destination(self.root / 'valid-out').name, 'valid-out')
+
+            for target in extract_targets:
+                with self.subTest(operation='extract', target=target):
+                    self.refuses('ARCHIVE_DESTINATION', archives.extract, archive, target, allow_empty_stage=False)
+                    self.assertFalse(missing.exists())
+            for target in pack_targets:
+                with self.subTest(operation='pack', target=target):
+                    self.refuses('ARCHIVE_DESTINATION', archives.pack, source, target, allow_empty_stage=False)
+                    self.assertFalse(missing.exists())
+            for op, first, target in (('extract', archive, missing / 'out.'),
+                                      ('pack', source, missing / 'COM\u00b9.zip')):
+                with self.subTest(operation=f'cli-{op}', target=target):
+                    code, output, errors = self.run_cli(op, first, target)
+                    self.assertEqual((code, output, json.loads(errors)['error']['code']),
+                                     (2, '', 'ARCHIVE_DESTINATION'))
+                    self.assertFalse(missing.exists())
 
     def test_staging_fails_closed_when_protected_staging_is_unavailable(self):
         import atomic_publish as atomic

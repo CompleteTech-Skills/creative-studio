@@ -15,7 +15,7 @@ import gzip
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
@@ -135,8 +135,23 @@ def _new_destination(path, *, directory=False, portable=False):
     path = _raw_path(path, code='ARCHIVE_DESTINATION', allow_trailing_sep=directory)
     if portable:
         portable_name(path.name)
+    # Descriptor-relative publication rejects separators in the destination leaf.
+    require('/' not in path.name and '\\' not in path.name, 'ARCHIVE_DESTINATION',
+            'Choose a single destination filename without path separators.',
+            asset=path.name, stage=STAGE)
+    if _is_windows():
+        drive = PureWindowsPath(os.fspath(path)).drive
+        require(not drive or bool(re.fullmatch(r'[A-Za-z]:', drive)), 'ARCHIVE_DESTINATION',
+                'Windows handle publication requires an ordinary local drive path.',
+                asset=path.name, stage=STAGE)
     # On POSIX, a directory link must be followed before a subsequent "..".
     path = path.parent.resolve() / path.name
+    if _is_windows():
+        from atomic_windows import validate_destination as validate_windows_destination
+        try:
+            validate_windows_destination(path)
+        except ValueError as exc:
+            raise RigError('ARCHIVE_DESTINATION', str(exc), asset=path.name, stage=STAGE) from exc
     require(not os.path.lexists(path), 'ARCHIVE_EXISTS', 'Choose a new destination; existing files are preserved.',
             asset=path.name, stage=STAGE)
     return path
