@@ -28,6 +28,8 @@ The primitive library provides box, plane, cylinder, cone, sphere and torus with
 
 `import_canonical(library, ref)` reads exact versions through `AssetLibrary.resolve/read_file` and retains the original provenance. It supports #138 runtime geometry and the native #139 GLB/glTF producer's `normalized.glb` payload. Automatic selection of that payload requires native producer provenance. For #139, the adapter checks the inventory and conversion report, reproduces the producer's packing at the reported source scale, and checks the registered GLB with the pinned offline Khronos validator. The returned mesh uses the units already baked into the GLB. A manually registered GLB with the same filename can still be selected explicitly at unit scale. The Blender-produced #139 fixture remains outside this adapter.
 
+`model3d_colliders` writes closed convex collision proxies of a mesh for physics; see [collision proxies](colliders.md).
+
 Every export reimports the encoded artifact before publication. Nondegenerate faces must remain nondegenerate with the same orientation; face corner coordinate error must remain within 1e-3 of the original face edge span, and mesh/vertex/triangle partitioning must be preserved. Unrepresentable float32 GLB/glTF output fails before publication.
 
 OBJ preserves semantic object/material names, UV0, normals, explicit diffuse color/opacity and raw texture bytes. Unsupported PBR, morphs, tangent/color/secondary-UV/sampler losses are rejected. Referenced materials require explicit metallic=0/roughness=.65; implicit glTF PBR defaults are not reinterpreted. Unreferenced material slots are omitted with an explicit mapping in the export manifest. Native IDs/regions/source-node indices are recorded in the manifest because OBJ cannot carry their native semantics. Geometry-only GLB/glTF exports do not imply preservation of source scene hierarchy or rig channels.
@@ -40,6 +42,7 @@ OBJ preserves semantic object/material names, UV0, normals, explicit diffuse col
 | Duplicate/degenerate/isolation/edge/component measurements, explicit seam-safe cleanup/orientation/subdivision/hole cap | test_model3d_topology.py |
 | Basis/unit/pivot roundtrips, reflection, normal/tangent morph math and converted real three-format outputs | test_model3d_coordinates.py |
 | Genuine OBJ/MTL/GLB/glTF output, material/UV/normal/source-byte preservation, unsupported loss rejection and destination races | test_model3d_interchange.py |
+| Exact convex hulls and boxes per connected surface, object or model; enclosure, mass, flat parts and physics records | test_model3d_colliders.py |
 | Native immutable snapshots, invalid inputs/resources and retained real rig/skin/morph/clip identity | test_model3d_mesh_import.py |
 | Operational commands, editable-source hash manifest, actual import/export and structured negative cases | test_model3d_mesh_cli.py |
 | Independent in-process pygltflib accessor decoding of six transformed primitives in both GLB/glTF, counts/positions/indices/normals/materials | test_model3d_independent.py |
