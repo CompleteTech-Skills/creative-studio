@@ -604,7 +604,7 @@ def _public_failure(exc):
         diagnostic = {'code': report['code']}
         # These errors report resource totals and limits, rather than arbitrary
         # JSON values or identifiers. Bound their public integer representation.
-        if report['code'] in {'RIG_LIMIT_BINARY', 'RIG_LIMIT_MEMORY', 'RIG_LIMIT_MORPHS',
+        if report['code'] in {'RIG_LIMIT_BINARY', 'RIG_LIMIT_JPEG_SEGMENTS', 'RIG_LIMIT_MEMORY', 'RIG_LIMIT_MORPHS',
                               'RIG_LIMIT_TRIANGLES', 'RIG_LIMIT_VERTICES'}:
             for key in ('expected', 'observed'):
                 count = report.get(key)

@@ -632,5 +632,20 @@ class ContinuityInspectionTests(unittest.TestCase):
         error = rejected(canonical_bytes(dict(source=dict(source, sha256='0' * 64))))
         self.assertIn('CONTINUITY_INSPECTION_HASH', error['error'])
 
+    def test_cli_reports_jpeg_marker_limit_counts(self):
+        path, builder = gltf(self.root)
+        jpeg = b'\xff\xd8' + b'\xff\xe1\x00\x02' * 4096 + b'\xff\xc0\x00\x0b\x08\x00\x10\x00\x10\x01\x01\x11\x00'
+        builder.json['images'] = [dict(mimeType='image/jpeg', bufferView=builder.view(jpeg))]
+        builder.write(path)
+        request = self.root / 'request.json'
+        request.write_bytes(canonical_bytes(dict(source=pointer(self.root, path))))
+        result = subprocess.run([sys.executable, str(ROOT/'scripts/continuity_inspection.py'),
+                                 '--root', str(self.root), '--request', str(request)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(json.loads(result.stdout)['native_diagnostic'],
+                         dict(code='RIG_LIMIT_JPEG_SEGMENTS', expected=4096, observed=4097))
+
 
 if __name__=='__main__':unittest.main()
