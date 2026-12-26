@@ -100,6 +100,14 @@ so a mutable source pathname cannot switch between probe and decode. It runs:
 - actual frame enumeration with integer presentation timestamps;
 - `ffmpeg -xerror -err_detect explode` decoding of the complete video.
 
+The current verifier does not walk MP4 boxes or impose a per-box count limit;
+it delegates container inspection to the restricted native demuxers and the
+independent probe and decode checks below. In particular, there is no separate
+`prft` or `styp` box allowance on this branch. The native regression
+`test_dash_with_many_producer_reference_time_boxes` verifies a synthetic DASH
+MP4 with 4,320 `prft` and `moof` boxes. A future MP4 box-counting guard must
+specify and test its own boundary without rejecting that supported case.
+
 All verification commands limit input demuxers to the MOV/MP4 and Matroska/WebM
 families and protocols to local files. They still detect the actual container;
 an edit list disguised as a supported media file is refused before following
