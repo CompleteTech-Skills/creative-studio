@@ -173,12 +173,13 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         pair['bodies'].insert(1,self.body('plate',template,dict(type='box',size=[1,.002,1]),[0,.001,0],1))
         error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(pair))
         self.assertIn('against plate',str(error))
-        # Neither a short clip nor a long rest is charged for speed it cannot reach.
+        # A short clip is not charged for speed it cannot reach.
         short=self.drop(.01,.01,100);short['frame_range']['end']=2
         self.backend.validate_scene(short)
         rest=self.drop(.01,.01,.01);rest['frame_range']['end']=1024
         rest['bodies'].insert(1,self.body('second',rest['bodies'][0],dict(type='sphere',radius=.01),[0,.03,0],1))
-        self.backend.validate_scene(rest)
+        # Dynamic pairs use a time bound even when a fixed floor is present.
+        error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(rest))
         # Reach extends to the far side of a tall collider beside the falling body.
         pillar=self.drop(.01,.01,10.01,substeps=3)
         pillar['bodies'][1]=self.body('pillar',pillar['bodies'][1],dict(type='box',size=[.01,20,.01]),[0,0,0],0)
@@ -203,6 +204,21 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                 frame_range=dict(start=0,end=24),strength=5,seed=0,categories=['rigid-body'])
         world['forces']=[force('left','ball',[1,0,0]),force('right','other',[-1,0,0])]
         error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:physics.PyBulletBackend('/missing').validate_scene(world))
+
+    def test_off_path_fixed_collider_does_not_hide_dynamic_fall(self):
+        for backend in (self.backend, physics.PyBulletBackend('/missing')):
+            for reverse in (False, True):
+                with self.subTest(backend=backend.backend_id, reverse=reverse):
+                    world=self.drop(.01,.2,10)
+                    world['solver']['backend']=backend.backend_id
+                    world['frame_range']['end']=48
+                    falling, box=world['bodies']
+                    sleeping=self.body('sleeping',falling,dict(type='sphere',radius=.01),[0,0,0],1)
+                    sleeping['sleep']=dict(enabled=True,initially_sleeping=True)
+                    box['transform']['translation']=[3,10,0]
+                    world['bodies']=[sleeping,falling,box] if reverse else [falling,sleeping,box]
+                    error=error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:backend.validate_scene(world))
+                    self.assertIn('against '+('ball' if reverse else 'sleeping'),str(error))
 
     def test_force_excursion_and_delayed_impulse(self):
         backend=physics.PyBulletBackend('/missing')

@@ -599,7 +599,7 @@ def _step_travel_pairs(world, backend):
     ceiling = world['solver'].get('stability', {}).get('max_linear_velocity', 50) if backend == 'pybullet' else math.inf
     dynamic = [body for body in world['bodies'] if body['mode'] == 'dynamic']
     fixed = [body for body in world['bodies'] if body['mode'] != 'dynamic']
-    driven, reached = {}, {}
+    driven, timed_speed, reached = {}, {}, {}
     for body in dynamic:
         mass = body['mass']['kilograms']
         extra = 0.
@@ -613,6 +613,7 @@ def _step_travel_pairs(world, backend):
             extra += change
         driven[body['id']] = math.hypot(*body['linear_velocity']) + extra
         timed = driven[body['id']] + gravity_size*duration
+        timed_speed[body['id']] = min(ceiling, timed)
         size = body['colliders'][0]['shape'].get('size')
         radius = math.hypot(*size)/2 if size else body['colliders'][0]['shape']['radius']
         for other in fixed:
@@ -621,13 +622,14 @@ def _step_travel_pairs(world, backend):
             # Forces and impulses may act after a fall or launch an excursion.
             energy = math.sqrt(2*work) + driven[body['id']] + step*gravity_size
             reached[body['id'], other['id']] = min(ceiling, timed, energy)
-        reached[body['id']] = max((reached[body['id'], other['id']] for other in fixed), default=min(ceiling, timed))
     pairs = [(body, other, reached[body['id'], other['id']]) for body in dynamic for other in fixed]
     materials = {m['id']: m for m in world['materials']}
     for index, body in enumerate(dynamic):
         for other in dynamic[index+1:]:
             a, b = body['id'], other['id']
-            speed = max(reached[a]+driven[b], reached[b]+driven[a])
+            # A fixed collider's distance cannot bound a collision elsewhere
+            # between dynamic bodies. Use the clip duration for this pair.
+            speed = max(timed_speed[a]+driven[b], timed_speed[b]+driven[a])
             # Equal damping and identical free-flight dynamics cancel common gravity.
             ma = materials[body['colliders'][0]['material']]['linear_damping']
             mb = materials[other['colliders'][0]['material']]['linear_damping']

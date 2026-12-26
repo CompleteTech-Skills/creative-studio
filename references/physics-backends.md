@@ -126,7 +126,9 @@ than the world schema.
   a `substeps` value; source resource estimates can impose further limits. Bullet tests contact
   once per step, so faster travel can skip a thin collider. Speed is bounded from
   gravity, drop, initial velocity, forces and impulses. Kinematic motion, spin and
-  speed passed on by collisions are not predicted. In measured drops nothing passed
+  speed passed on by collisions are not predicted. Dynamic pairs use a time-based
+  bound independent of fixed colliders, so long resting stacks can be refused
+  conservatively. In measured drops nothing passed
   through at or below1/2; between1/2 and2/3 about one drop in six still did.
   Requested angular velocity is also excluded; PyBullet does not check for missed
   contacts after the run.
