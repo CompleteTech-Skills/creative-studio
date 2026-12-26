@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "kind": "pcb-assembly-spec",
+  "id": "controller",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-x-right-y-up-z-forward",
+    "angles": "degree",
+    "temperatures": "celsius",
+    "gravity": "along-minus-y-of-the-outermost-record",
+    "board": "top-face-at-y-0-material-below-it",
+    "outline": "x-z-points-clockwise-seen-from-above",
+    "turn": "right-handed-about-plus-y-of-the-board-for-both-sides",
+    "heights": "away-from-the-bare-face-that-carries-the-part",
+    "fins": "run-along-the-z-of-the-heatsink",
+    "connectors": {
+      "exit": "the-way-the-wires-leave",
+      "pins": "seen-with-the-exit-toward-the-viewer-and-pin_direction-to-the-right"
+    }
+  },
+  "environment": {"ambient_c": 40, "airflow": "natural", "air_speed_m_s": null},
+  "boards": [
+    {
+      "id": "main",
+      "origin_m": [0, 0, 0],
+      "up": [0, 1, 0],
+      "forward": [0, 0, 1],
+      "outline_m": [[0, 0], [0.08, 0], [0.08, 0.06], [0, 0.06]],
+      "thickness_m": 0.0016,
+      "soldermask": "green",
+      "mounting_holes": [
+        {"id": "h1", "center_m": [0.0035, 0.0035], "diameter_m": 0.0032, "keepout_diameter_m": 0.007},
+        {"id": "h2", "center_m": [0.0765, 0.0035], "diameter_m": 0.0032, "keepout_diameter_m": 0.007},
+        {"id": "h3", "center_m": [0.0765, 0.0565], "diameter_m": 0.0032, "keepout_diameter_m": 0.007},
+        {"id": "h4", "center_m": [0.0035, 0.0565], "diameter_m": 0.0032, "keepout_diameter_m": 0.007}
+      ]
+    }
+  ],
+  "components": [
+    {
+      "id": "u1",
+      "board": "main",
+      "side": "top",
+      "type": "ic",
+      "mounting": "surface",
+      "center_m": [0.025, 0.03],
+      "turn_deg": 45,
+      "body": {"shape": "box", "size_m": [0.012, 0.012], "bottom_m": 0, "top_m": 0.0012},
+      "keepout": {"margin_m": 0.0005, "bottom_m": 0, "top_m": 0.0017},
+      "thermal": {"power_w": 0.4, "junction_to_case_c_per_w": 15, "max_junction_c": 105}
+    },
+    {
+      "id": "c1",
+      "board": "main",
+      "side": "top",
+      "type": "capacitor",
+      "mounting": "surface",
+      "center_m": [0.05, 0.048],
+      "turn_deg": 0,
+      "body": {"shape": "cylinder", "size_m": [0.0083, 0.0083], "bottom_m": 0, "top_m": 0.0102},
+      "keepout": {"margin_m": 0.0005, "bottom_m": 0, "top_m": 0.0107},
+      "thermal": null
+    },
+    {
+      "id": "u2",
+      "board": "main",
+      "side": "bottom",
+      "type": "ic",
+      "mounting": "surface",
+      "center_m": [0.045, 0.02],
+      "turn_deg": 0,
+      "body": {"shape": "box", "size_m": [0.0049, 0.0039], "bottom_m": 0, "top_m": 0.00175},
+      "keepout": {"margin_m": 0.0005, "bottom_m": 0, "top_m": 0.00225},
+      "thermal": null
+    }
+  ],
+  "connectors": [
+    {
+      "id": "j1",
+      "board": "main",
+      "origin_m": [0.068, 0.0165, 0.018],
+      "exit": [0, 1, 0],
+      "pin_direction": [0, 0, 1],
+      "pins": {
+        "columns": 5,
+        "rows": 2,
+        "pitch_m": 0.00254,
+        "row_pitch_m": 0.00254,
+        "second_row": "above",
+        "numbering": "across_rows"
+      },
+      "key_side": "below",
+      "housing_size_m": [0.0203, 0.009, 0.0165],
+      "housing_offset_m": [0, 0],
+      "straight_m": 0.002
+    },
+    {
+      "id": "j2",
+      "board": "main",
+      "origin_m": [0.068, 0.017, 0.042],
+      "exit": [0, 1, 0],
+      "pin_direction": [0, 0, 1],
+      "pins": {
+        "columns": 4,
+        "rows": 1,
+        "pitch_m": 0.0025,
+        "row_pitch_m": null,
+        "second_row": null,
+        "numbering": "along_rows"
+      },
+      "key_side": "above",
+      "housing_size_m": [0.0124, 0.0058, 0.017],
+      "housing_offset_m": [0, 0],
+      "straight_m": 0.003
+    }
+  ],
+  "heatsinks": []
+}

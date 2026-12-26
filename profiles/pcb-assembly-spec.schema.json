@@ -1,0 +1,785 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch pcb-assembly-spec v1",
+  "description": "Structural validation only; runtime checks directions, outlines, references, pins, bend radii, openings and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "pcb-assembly-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "unit": "meter",
+        "axes": "right-handed-x-right-y-up-z-forward",
+        "angles": "degree",
+        "temperatures": "celsius",
+        "gravity": "along-minus-y-of-the-outermost-record",
+        "board": "top-face-at-y-0-material-below-it",
+        "outline": "x-z-points-clockwise-seen-from-above",
+        "turn": "right-handed-about-plus-y-of-the-board-for-both-sides",
+        "heights": "away-from-the-bare-face-that-carries-the-part",
+        "fins": "run-along-the-z-of-the-heatsink",
+        "connectors": {
+          "exit": "the-way-the-wires-leave",
+          "pins": "seen-with-the-exit-toward-the-viewer-and-pin_direction-to-the-right"
+        }
+      }
+    },
+    "environment": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ambient_c": {
+              "type": "number",
+              "minimum": -100,
+              "maximum": 200,
+              "description": "Air temperature away from the parts."
+            },
+            "airflow": {
+              "enum": [
+                "natural",
+                "forced"
+              ]
+            },
+            "air_speed_m_s": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 100,
+                  "description": "Air speed in front of the fins, along them."
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Null for natural airflow."
+            }
+          },
+          "required": [
+            "ambient_c",
+            "airflow",
+            "air_speed_m_s"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Null when no part has thermal data."
+    },
+    "boards": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "origin_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -2,
+              "maximum": 2
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Where the origin of the board is."
+          },
+          "up": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1.00001,
+              "maximum": 1.00001
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Where the +Y of the board points. Length 1."
+          },
+          "forward": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1.00001,
+              "maximum": 1.00001
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Where the +Z of the board points. Length 1."
+          },
+          "outline_m": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": -2,
+                "maximum": 2
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "description": "x and z on the board."
+            },
+            "minItems": 3,
+            "maxItems": 512,
+            "description": "Clockwise as seen from above."
+          },
+          "thickness_m": {
+            "type": "number",
+            "minimum": 5e-05,
+            "maximum": 0.01
+          },
+          "soldermask": {
+            "enum": [
+              "green",
+              "black",
+              "blue",
+              "red",
+              "white",
+              "yellow",
+              "purple"
+            ]
+          },
+          "mounting_holes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+                },
+                "center_m": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": -2,
+                    "maximum": 2
+                  },
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "description": "x and z on the board."
+                },
+                "diameter_m": {
+                  "type": "number",
+                  "minimum": 0.0001,
+                  "maximum": 0.05,
+                  "description": "Finished hole."
+                },
+                "keepout_diameter_m": {
+                  "type": "number",
+                  "minimum": 0.0001,
+                  "maximum": 0.1,
+                  "description": "Kept free on both faces for the screw head, washer or post."
+                }
+              },
+              "required": [
+                "id",
+                "center_m",
+                "diameter_m",
+                "keepout_diameter_m"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 64
+          }
+        },
+        "required": [
+          "id",
+          "origin_m",
+          "up",
+          "forward",
+          "outline_m",
+          "thickness_m",
+          "soldermask",
+          "mounting_holes"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 16
+    },
+    "components": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "board": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "side": {
+            "enum": [
+              "top",
+              "bottom"
+            ]
+          },
+          "type": {
+            "enum": [
+              "ic",
+              "capacitor",
+              "resistor",
+              "inductor",
+              "transistor",
+              "diode",
+              "module",
+              "mechanical",
+              "other"
+            ]
+          },
+          "mounting": {
+            "enum": [
+              "surface",
+              "through_hole"
+            ]
+          },
+          "center_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -2,
+              "maximum": 2
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "x and z on the board."
+          },
+          "turn_deg": {
+            "type": "number",
+            "minimum": -180,
+            "maximum": 180,
+            "description": "Turn about +Y of the board, from +Z toward +X."
+          },
+          "body": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "shape": {
+                "enum": [
+                  "box",
+                  "cylinder"
+                ]
+              },
+              "size_m": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 5e-05,
+                  "maximum": 2
+                },
+                "minItems": 2,
+                "maxItems": 2,
+                "description": "Along x and z of the part before its turn. Two equal diameters for a cylinder."
+              },
+              "bottom_m": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.2,
+                "description": "Height of the lower end of the body."
+              },
+              "top_m": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 0.2,
+                "description": "Height of the upper end of the body."
+              }
+            },
+            "required": [
+              "shape",
+              "size_m",
+              "bottom_m",
+              "top_m"
+            ]
+          },
+          "keepout": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "margin_m": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.05,
+                "description": "Kept free on all four sides of the part."
+              },
+              "bottom_m": {
+                "type": "number",
+                "minimum": -0.060000000000000005,
+                "maximum": 0.2,
+                "description": "Height where the kept space starts. Negative reaches into the board and through it, for the leads of a part."
+              },
+              "top_m": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.25,
+                "description": "Height where the kept space ends."
+              }
+            },
+            "required": [
+              "margin_m",
+              "bottom_m",
+              "top_m"
+            ]
+          },
+          "thermal": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "power_w": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 5000,
+                    "description": "Heat that the part gives off."
+                  },
+                  "junction_to_case_c_per_w": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1000,
+                    "description": "Junction to the face that a heatsink touches."
+                  },
+                  "max_junction_c": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 300
+                  }
+                },
+                "required": [
+                  "power_w",
+                  "junction_to_case_c_per_w",
+                  "max_junction_c"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when it gives off no heat worth counting."
+          }
+        },
+        "required": [
+          "id",
+          "board",
+          "side",
+          "type",
+          "mounting",
+          "center_m",
+          "turn_deg",
+          "body",
+          "keepout",
+          "thermal"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 2048
+    },
+    "connectors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "board": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "origin_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -2,
+              "maximum": 2
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Middle of the field of wires in the plane where they leave the plug."
+          },
+          "exit": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1.00001,
+              "maximum": 1.00001
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "The way the wires leave the plug. Length 1."
+          },
+          "pin_direction": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1.00001,
+              "maximum": 1.00001
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "From pin 1 along its row. Length 1."
+          },
+          "pins": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "columns": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 128,
+                "description": "Pins in a row."
+              },
+              "rows": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16
+              },
+              "pitch_m": {
+                "type": "number",
+                "minimum": 0.0001,
+                "maximum": 0.05,
+                "description": "Between two pins of a row."
+              },
+              "row_pitch_m": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0.0001,
+                    "maximum": 0.05
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Between two rows. Null for one row."
+              },
+              "second_row": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "above",
+                      "below",
+                      "farther_from_exit",
+                      "nearer_to_exit"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Where row 2 lies from row 1. Null for one row."
+              },
+              "numbering": {
+                "enum": [
+                  "along_rows",
+                  "across_rows"
+                ],
+                "description": "along_rows counts a row to its end first. across_rows counts a column first, as on ribbon cable headers."
+              }
+            },
+            "required": [
+              "columns",
+              "rows",
+              "pitch_m",
+              "row_pitch_m",
+              "second_row",
+              "numbering"
+            ]
+          },
+          "key_side": {
+            "enum": [
+              "above",
+              "below",
+              "none"
+            ],
+            "description": "Side of the slot or rib that keeps the plug from turning over."
+          },
+          "housing_size_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": 5e-05,
+              "maximum": 0.5
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Outer size of header and plug together: along pin_direction, across it, and back from the exit plane."
+          },
+          "housing_offset_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -0.5,
+              "maximum": 0.5
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "From origin_m to the middle of the housing: along pin_direction, then above it."
+          },
+          "straight_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.1,
+            "description": "Least straight length of the wires in front of the exit plane."
+          }
+        },
+        "required": [
+          "id",
+          "board",
+          "origin_m",
+          "exit",
+          "pin_direction",
+          "pins",
+          "key_side",
+          "housing_size_m",
+          "housing_offset_m",
+          "straight_m"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 256
+    },
+    "heatsinks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "center_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -2,
+              "maximum": 2
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "x and z on the board."
+          },
+          "turn_deg": {
+            "type": "number",
+            "minimum": -180,
+            "maximum": 180,
+            "description": "Turn about +Y of the board, from +Z toward +X."
+          },
+          "base_size_m": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 0.5
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "Across the fins, along the fins."
+          },
+          "base_bottom_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.2,
+            "description": "Height of the face that touches the parts."
+          },
+          "base_thickness_m": {
+            "type": "number",
+            "minimum": 0.0001,
+            "maximum": 0.05
+          },
+          "fins": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "count": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 500,
+                "description": "The outer two are flush with the base."
+              },
+              "thickness_m": {
+                "type": "number",
+                "minimum": 5e-05,
+                "maximum": 0.05
+              },
+              "height_m": {
+                "type": "number",
+                "minimum": 0.0001,
+                "maximum": 0.2,
+                "description": "From the base to the tip."
+              }
+            },
+            "required": [
+              "count",
+              "thickness_m",
+              "height_m"
+            ]
+          },
+          "conductivity_w_per_m_k": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 3000
+          },
+          "emissivity": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1,
+            "description": "Of the outer surface, for heat radiation."
+          },
+          "cools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "component": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+                },
+                "interface_c_per_w": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100,
+                  "description": "Thermal pad or paste."
+                }
+              },
+              "required": [
+                "component",
+                "interface_c_per_w"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 16
+          },
+          "keepout": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "margin_m": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.05,
+                "description": "Kept free on all four sides of the part."
+              },
+              "bottom_m": {
+                "type": "number",
+                "minimum": -0.060000000000000005,
+                "maximum": 0.2,
+                "description": "Height where the kept space starts. Negative reaches into the board and through it, for the leads of a part."
+              },
+              "top_m": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.25,
+                "description": "Height where the kept space ends."
+              }
+            },
+            "required": [
+              "margin_m",
+              "bottom_m",
+              "top_m"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "center_m",
+          "turn_deg",
+          "base_size_m",
+          "base_bottom_m",
+          "base_thickness_m",
+          "fins",
+          "conductivity_w_per_m_k",
+          "emissivity",
+          "cools",
+          "keepout"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435456
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "environment",
+    "boards",
+    "components",
+    "connectors",
+    "heatsinks"
+  ]
+}

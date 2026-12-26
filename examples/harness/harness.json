@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "kind": "wire-harness-spec",
+  "id": "controller-to-driver",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-x-right-y-up-z-forward",
+    "bend_radius": "on-the-inner-side-of-the-bend-not-at-the-center-line",
+    "clearance": "between-outer-surfaces",
+    "slack": "least-center-line-length-over-the-straight-lines-from-start-through-the-guides-to-end",
+    "ribbon": "wires-in-order-across-it-and-it-bends-only-about-its-width-unless-a-field-says-otherwise",
+    "connectors": {
+      "exit": "the-way-the-wires-leave",
+      "pins": "seen-with-the-exit-toward-the-viewer-and-pin_direction-to-the-right"
+    }
+  },
+  "assemblies": [
+    {
+      "id": "controller",
+      "assembly": {
+        "path": "controller.json",
+        "sha256": "836d14051f1aaeca0ece66bf32eb2b4b514cb5bc131099ba9f1f7bb7a51dc237",
+        "bytes": 3716
+      },
+      "origin_m": [0, 0.01, 0],
+      "up": [0, 1, 0],
+      "forward": [0, 0, 1]
+    },
+    {
+      "id": "driver",
+      "assembly": {
+        "path": "motor-driver.json",
+        "sha256": "6e559327190388f740e12b2975dfce70ac2226d25c5feae78baf37f1effa915a",
+        "bytes": 4293
+      },
+      "origin_m": [0.12, 0.01, 0],
+      "up": [0, 1, 0],
+      "forward": [0, 0, 1]
+    }
+  ],
+  "connectors": [
+    {
+      "id": "motor",
+      "origin_m": [0.24, 0.06, 0.036],
+      "exit": [-1, 0, 0],
+      "pin_direction": [0, 0, 1],
+      "pins": {
+        "columns": 3,
+        "rows": 1,
+        "pitch_m": 0.00396,
+        "row_pitch_m": null,
+        "second_row": null,
+        "numbering": "along_rows"
+      },
+      "key_side": "above",
+      "housing_size_m": [0.0119, 0.0085, 0.02],
+      "housing_offset_m": [0, 0],
+      "straight_m": 0.004
+    }
+  ],
+  "keepouts": [
+    {"id": "wall-low", "minimum_m": [0.099, 0, 0], "maximum_m": [0.101, 0.05, 0.06]},
+    {"id": "wall-high", "minimum_m": [0.099, 0.066, 0], "maximum_m": [0.101, 0.08, 0.06]},
+    {"id": "wall-back", "minimum_m": [0.099, 0.05, 0], "maximum_m": [0.101, 0.066, 0.01]},
+    {"id": "wall-middle", "minimum_m": [0.099, 0.05, 0.026], "maximum_m": [0.101, 0.066, 0.038]},
+    {"id": "wall-front", "minimum_m": [0.099, 0.05, 0.046], "maximum_m": [0.101, 0.066, 0.06]}
+  ],
+  "guides": [
+    {
+      "id": "ribbon-slot",
+      "type": "grommet",
+      "origin_m": [0.1, 0.058, 0.018],
+      "axis": [1, 0, 0],
+      "across": [0, 0, 1],
+      "opening": {"shape": "slot", "size_m": [0.014, 0.003]},
+      "length_m": 0.004
+    },
+    {
+      "id": "power-ring",
+      "type": "grommet",
+      "origin_m": [0.1, 0.058, 0.042],
+      "axis": [1, 0, 0],
+      "across": null,
+      "opening": {"shape": "round", "size_m": [0.006, 0.006]},
+      "length_m": 0.004
+    }
+  ],
+  "wire_types": [
+    {"id": "ribbon-28", "awg": 28, "outer_diameter_m": 0.00089, "min_bend_radius_m": 0.00356},
+    {"id": "signal-22", "awg": 22, "outer_diameter_m": 0.00157, "min_bend_radius_m": 0.00628},
+    {"id": "motor-18", "awg": 18, "outer_diameter_m": 0.00208, "min_bend_radius_m": 0.00832}
+  ],
+  "runs": [
+    {
+      "id": "control",
+      "start": {"assembly": "controller", "connector": "j1"},
+      "end": {"assembly": "driver", "connector": "j1"},
+      "section": {"shape": "ribbon", "width_m": 0.0127, "thickness_m": 0.00089},
+      "min_bend_radius_m": 0.005,
+      "clearance_m": 0.001,
+      "slack_factor": 1.05,
+      "passes": [{"guide": "ribbon-slot", "direction": "with_axis", "first_wire_side": "minus_across"}],
+      "wires": [
+        {"id": "c1", "wire_type": "ribbon-28", "color": "RD", "stripe": null, "start_pin": 1, "end_pin": 1},
+        {"id": "c2", "wire_type": "ribbon-28", "color": "GY", "stripe": null, "start_pin": 2, "end_pin": 2},
+        {"id": "c3", "wire_type": "ribbon-28", "color": "GY", "stripe": null, "start_pin": 3, "end_pin": 3},
+        {"id": "c4", "wire_type": "ribbon-28", "color": "GY", "stripe": null, "start_pin": 4, "end_pin": 4},
+        {"id": "c5", "wire_type": "ribbon-28", "color": "GY", "stripe": null, "start_pin": 5, "end_pin": 5},
+        {"id": "c6", "wire_type": "ribbon-28", "color": "GY", "stripe": null, "start_pin": 6, "end_pin": 6},
+        {"id": "c7", "wire_type": "ribbon-28", "color": "GY", "stripe": null, "start_pin": 7, "end_pin": 7},
+        {"id": "c8", "wire_type": "ribbon-28", "color": "GY", "stripe": null, "start_pin": 8, "end_pin": 8},
+        {"id": "c9", "wire_type": "ribbon-28", "color": "GY", "stripe": null, "start_pin": 9, "end_pin": 9},
+        {
+          "id": "c10",
+          "wire_type": "ribbon-28",
+          "color": "GY",
+          "stripe": null,
+          "start_pin": 10,
+          "end_pin": 10
+        }
+      ]
+    },
+    {
+      "id": "power",
+      "start": {"assembly": "controller", "connector": "j2"},
+      "end": {"assembly": "driver", "connector": "j2"},
+      "section": {"shape": "bundle", "width_m": 0.0045, "thickness_m": 0.0045},
+      "min_bend_radius_m": 0.0135,
+      "clearance_m": 0.001,
+      "slack_factor": 1.05,
+      "passes": [{"guide": "power-ring", "direction": "with_axis", "first_wire_side": null}],
+      "wires": [
+        {"id": "p1", "wire_type": "signal-22", "color": "RD", "stripe": null, "start_pin": 1, "end_pin": 1},
+        {"id": "p2", "wire_type": "signal-22", "color": "BK", "stripe": null, "start_pin": 2, "end_pin": 2},
+        {"id": "p3", "wire_type": "signal-22", "color": "YE", "stripe": null, "start_pin": 3, "end_pin": 3},
+        {"id": "p4", "wire_type": "signal-22", "color": "GN", "stripe": "YE", "start_pin": 4, "end_pin": 4}
+      ]
+    },
+    {
+      "id": "motor-lead",
+      "start": {"assembly": "driver", "connector": "j3"},
+      "end": {"assembly": null, "connector": "motor"},
+      "section": {"shape": "bundle", "width_m": 0.0055, "thickness_m": 0.0055},
+      "min_bend_radius_m": 0.0165,
+      "clearance_m": 0.001,
+      "slack_factor": 1.05,
+      "passes": [],
+      "wires": [
+        {"id": "m1", "wire_type": "motor-18", "color": "BU", "stripe": null, "start_pin": 1, "end_pin": 3},
+        {"id": "m2", "wire_type": "motor-18", "color": "BN", "stripe": null, "start_pin": 2, "end_pin": 2},
+        {"id": "m3", "wire_type": "motor-18", "color": "BK", "stripe": null, "start_pin": 3, "end_pin": 1}
+      ]
+    }
+  ]
+}
