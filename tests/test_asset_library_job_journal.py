@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 import asset_library_jobs as jobs
 from pathlib import Path
+import errno
 import json
 import os
 import subprocess
@@ -313,11 +314,54 @@ JobManager(sys.argv[1]).run('exit', Exit())
         for dirs, files in [(['\udcff'], []), ([], ['\udcff'])]:
             with patch.object(os, 'walk', return_value=[(stage, dirs, files)]):
                 self.error('ASSET_JOB_PATH', lambda: manager._inventory('scan'))
-        if os.name == 'posix':
-            with open(os.fsencode(stage) + b'/invalid-\xff', 'wb'):
-                pass
-            self.error('ASSET_JOB_PATH', lambda: manager.run('scan', self.adapter))
-            self.assertEqual(manager.status('scan')['status'], 'failed')
+        if sys.platform.startswith('linux') and sys.getfilesystemencodeerrors() == 'surrogateescape':
+            try:
+                with open(os.fsencode(stage) + b'/invalid-\xff', 'wb'):
+                    pass
+            except OSError as exc:
+                if exc.errno != errno.EILSEQ:
+                    raise
+            else:
+                self.error('ASSET_JOB_PATH', lambda: manager.run('scan', self.adapter))
+                self.assertEqual(manager.status('scan')['status'], 'failed')
+
+    def test_scan_error_test_handles_non_linux_and_eilseq(self):
+        real_open = open
+        attempted = []
+
+        def fail_with(code):
+            def guarded_open(file, *args, **kwargs):
+                if isinstance(file, bytes) and b'invalid-\xff' in file:
+                    attempted.append(file)
+                    raise OSError(code, os.strerror(code))
+                return real_open(file, *args, **kwargs)
+            return guarded_open
+
+        for label, platform, errors in (
+            ('macos-scan', 'darwin', 'surrogateescape'),
+            ('strict-linux-scan', 'linux', 'strict'),
+        ):
+            self.manager = JobManager(self.root / label, create=True)
+            with patch.object(sys, 'platform', platform), \
+                    patch.object(sys, 'getfilesystemencodeerrors', return_value=errors), \
+                    patch('builtins.open', side_effect=fail_with(errno.EILSEQ)):
+                self.test_scan_error_and_unencodable_names()
+        self.assertEqual(attempted, [])
+
+        self.manager = JobManager(self.root / 'eilseq-scan', create=True)
+        with patch.object(sys, 'platform', 'linux'), \
+                patch.object(sys, 'getfilesystemencodeerrors', return_value='surrogateescape'), \
+                patch('builtins.open', side_effect=fail_with(errno.EILSEQ)):
+            self.test_scan_error_and_unencodable_names()
+        self.assertEqual(len(attempted), 1)
+
+        self.manager = JobManager(self.root / 'eacces-scan', create=True)
+        with patch.object(sys, 'platform', 'linux'), \
+                patch.object(sys, 'getfilesystemencodeerrors', return_value='surrogateescape'), \
+                patch('builtins.open', side_effect=fail_with(errno.EACCES)):
+            with self.assertRaises(OSError) as caught:
+                self.test_scan_error_and_unencodable_names()
+        self.assertEqual(caught.exception.errno, errno.EACCES)
 
     def test_recovery_cannot_change_verified_bytes(self):
         class Changed(FileAdapter):
