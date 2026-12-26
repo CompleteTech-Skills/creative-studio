@@ -9,12 +9,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-<<<<<<< HEAD
-from unittest.mock import patch
-import zlib
-=======
 from unittest.mock import MagicMock, patch
->>>>>>> main
+import zlib
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as p
 from physics_rigid_render import render_direct_cache, _check_report, _unchanged, _renderer_identity, _png
