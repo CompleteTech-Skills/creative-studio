@@ -200,6 +200,15 @@ class CapabilityTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertFalse(list(self.home.glob('.hatch-restore-*')))
 
+    def test_restore_null_destination_does_not_create_parents(self):
+        self.build(validate=True); record_fixture_review(self.root, self.data)
+        archive = self.home / 'archive.zip'; archive_run(self.root, self.data, archive)
+        for destination in (self.home / 'missing' / 'out\0tail', self.home / 'missing\0tail' / 'out'):
+            with self.subTest(destination=destination):
+                with self.assertRaisesRegex(ValueError, 'null byte'):
+                    restore_run(archive, destination)
+                self.assertFalse((self.home / 'missing').exists())
+
     def test_restore_cli_rejects_dangling_destination_symlink(self):
         self.build(validate=True)
         record_fixture_review(self.root, self.data)

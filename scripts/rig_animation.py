@@ -77,6 +77,10 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
     return values[left]*(1-u)+values[right]*u
 
 
+def contact_is_active(contact: dict, time: float, duration: float) -> bool:
+    return contact['start'] <= time < contact['end'] or (time == duration and contact['end'] == duration)
+
+
 def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=False,
                        contacts=True, constraints=True, _validated=False) -> dict:
     clip = rig.clips[clip] if isinstance(clip, str) else clip
@@ -105,14 +109,14 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
     if contacts:
         chains = {c['id']: c for c in controller_data['ik']}
         for contact in clip['contacts']:
-            active = contact['start'] <= local_time < contact['end'] or (local_time == duration and contact['end'] == duration)
-            if not active:continue
+            if not contact_is_active(contact, local_time, duration):continue
             target = np.array(contact['target'])+cycles*root_cycle
             result = solve_ik(rig.skeleton, pose, chains[contact['chain']], target,
                               constraints=ordered, orientation=contact.get('orientation'))
             pose = result.pose
             reports.append(dict(id=contact['id'], chain=contact['chain'], target=target.tolist(),
-                                residual_m=result.residual_m, reachable=result.reachable, converged=result.converged))
+                                residual_m=result.residual_m, orientation_residual_rad=result.orientation_residual_rad,
+                                reachable=result.reachable, converged=result.converged))
     root_delta = np.array(pose['bones'].get(root_id, {}).get('translation', root_rest))-root_rest
     return dict(pose=pose, time=local_time, cycle=cycles, root_motion=root_delta.tolist(), contacts=reports,
                 constraints_applied=changes, events=[deepcopy(e) for e in clip['events'] if abs(e['time']-local_time) < 1e-7])
@@ -153,6 +157,11 @@ def blend_poses(rig: RigAsset, base: dict, overlay: dict, weight: float, *, mask
 def crossfade(rig: RigAsset, source: dict | str, target: dict | str, source_time: float,
               target_time: float, weight: float, *, mask=None, align_root=True) -> dict:
     a = evaluate_animation(rig, source, source_time)['pose'];b = evaluate_animation(rig, target, target_time)['pose']
+    for mesh_id, weights in a.get('morphs', {}).items():
+        defaults = rig.geometry.by_id()[mesh_id].morph_defaults
+        destination = b['morphs'].setdefault(mesh_id, {})
+        for name in weights:
+            destination.setdefault(name, defaults.get(name, 0.))
     if align_root:
         root = rig.skeleton['root'];rest = next(x['rest']['translation'] for x in rig.skeleton['bones'] if x['id'] == root)
         start = evaluate_animation(rig, target, 0)['pose']
@@ -178,8 +187,12 @@ def clip_from_poses(rig: RigAsset, identifier: str, times: list[float], poses: l
     for mesh in rig.geometry.meshes:
         if not mesh.morphs:continue
         values = [[pose.get('morphs', {}).get(mesh.id, {}).get(name, mesh.morph_defaults.get(name, 0.)) for name in mesh.morphs] for pose in poses]
-        if not np.any(values):continue
-        tracks.append(dict(schema_version=1, target=mesh.id, path='weights', interpolation='LINEAR', times=list(times), values=values))
+        track_times = list(times)
+        if not np.any(values):
+            if not any(mesh.morph_defaults.values()):continue
+            track_times = [times[0], times[-1]]
+            values = [values[0], values[-1]]
+        tracks.append(dict(schema_version=1, target=mesh.id, path='weights', interpolation='LINEAR', times=track_times, values=values))
     if not tracks:
         bone = rig.skeleton['bones'][0]
         tracks = [dict(schema_version=1, target=bone['id'], path='rotation', interpolation='LINEAR',
