@@ -23,7 +23,7 @@ import tempfile
 
 from PIL import Image, ImageDraw
 
-from asset_contracts import MAX_FRAME_COUNT, MAX_SOURCE_PIXELS
+from asset_contracts import MAX_FRAME_COUNT, MAX_SOURCE_PIXELS, PILLOW_VERSION
 
 MIN_CELL, MAX_CELL = 32, 1024
 MAX_SEED = 2 ** 63 - 1
@@ -142,7 +142,7 @@ def _smoke_wisp(rng):
             p = _age(t, birth, .6)
             if p is not None:
                 r = thick * .19 * min(1, .4 + 2 * p) * (1 - p) ** .6
-                x = side * sway * (.3 + p) * math.sin(phase + 5 * p)
+                x = side * sway * (.3 + p) * math.sin(phase + 5 * (p - t))
                 discs.append((x, -r - 1.7 * p, r))
         return _cloud(discs)
     return shapes
@@ -270,7 +270,7 @@ def render_strip(effect, *, seed=0, cell=(192, 208), frames=8, palette=None):
     return strip, {'schema_version': 1, 'kind': 'vfx2d-particle-strip', 'effect': effect, 'seed': seed,
                    'cell_width': width, 'cell_height': height, 'frames': frames,
                    'palette': [color.lower() for color in palette], 'anchor': [round(value, 3) for value in anchor],
-                   'margin': margin}
+                   'margin': margin, 'pillow': PILLOW_VERSION}
 
 
 def write_strip(destination, effect, **options):
@@ -308,7 +308,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Draw a seeded 2D particle effect as a transparent sprite strip.')
     parser.add_argument('--effect', required=True, choices=tuple(EFFECTS))
     parser.add_argument('--output', required=True, help='new folder for strip.png and strip.json')
-    parser.add_argument('--seed', type=int, default=0, help='same seed, same picture (default: %(default)s)')
+    parser.add_argument('--seed', type=int, default=0,
+                        help='seed (default: %(default)s). The same settings give the same picture with the same Pillow build')
     parser.add_argument('--cell', type=_cell, default=(192, 208), metavar='WxH', help='frame size (default: 192x208)')
     parser.add_argument('--frames', type=int, default=8, help='frames, the last one clear (default: %(default)s)')
     parser.add_argument('--palette', type=lambda text: text.split(','), metavar='COLORS',

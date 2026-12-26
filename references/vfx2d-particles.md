@@ -11,7 +11,7 @@ python scripts/vfx2d_particles.py --effect dust_puff --seed 7 --cell 64x64 --fra
   --output work/landing-dust
 ```
 
-This writes `strip.png`, one row of frames from left to right, and `strip.json`, which records the settings, the anchor and the SHA-256 of the image. The output must be a new folder, and it appears complete or not at all. The command prints the same record; errors go to stderr as JSON with exit code 1, or as a usage message with exit code 2.
+This writes `strip.png`, one row of frames from left to right, and `strip.json`, which records the settings, the anchor, the Pillow version in `pillow` and the image hashes. The output must be a new folder, and it appears complete or not at all. The command prints the same record. Errors go to stderr as JSON with exit code 1, or as a usage message with exit code 2.
 
 | Effect | Looks like | Anchor |
 | --- | --- | --- |
@@ -28,9 +28,11 @@ This writes `strip.png`, one row of frames from left to right, and `strip.json`,
 | `--frames` | 8 | 2 to 64, the clear last frame included. |
 | `--palette` | per effect | 1 to 8 `#rrggbb` colors, light to dark, separated by commas. Quote the list in a shell. |
 
+On a light background, pass a palette without white so the brightest sparkles and speed lines stay visible.
+
 A whole strip is limited to 2,000,000 pixels, the largest image the other 2D tools read. From Python, `render_strip(effect, seed=0, cell=(192, 208), frames=8, palette=None)` returns the image and the record without the `image` hashes.
 
-To place a strip, put the `anchor` pixel of each cell on the matching point of the character. The effect is fitted to the cell once for the whole strip, so a larger cell gives a larger effect, not more empty space.
+To place a strip, put the `anchor` pixel of each cell on the matching point of the character. The effect is fitted to the cell once for the whole strip. Speed lines stretch to the cell's proportions. The other effects keep their shape in wide or tall cells.
 
 ## What a strip guarantees
 

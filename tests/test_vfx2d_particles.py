@@ -14,7 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
-from PIL import Image
+from PIL import Image, ImageChops, __version__ as PILLOW_VERSION
 
 import vfx2d_particles
 from vfx2d_particles import EFFECTS, main, render_strip, write_strip
@@ -107,6 +107,41 @@ class StripTests(unittest.TestCase):
             self.assertLess(left, 96)
             self.assertGreater(right, 96)
 
+    def test_centered_effects_use_the_cell_center(self):
+        for effect in ('impact_sparks', 'magic_sparkles', 'speed_lines'):
+            for cell in ((301, 41), (41, 301)):
+                with self.subTest(effect=effect, cell=cell):
+                    strip, record = render_strip(effect, cell=cell)
+                    self.assertEqual(record['anchor'], [side / 2 for side in cell])
+                    if effect == 'impact_sparks':
+                        # The first frame's flash is drawn over the impact point.
+                        self.assertEqual(strip.getpixel(tuple(side // 2 for side in cell))[3], 255)
+
+    def test_impact_shapes_keep_their_proportions_in_narrow_cells(self):
+        for cell in ((300, 40), (40, 300)):
+            with self.subTest(cell=cell):
+                first = cells(*render_strip('impact_sparks', cell=cell))[0]
+                left, top, right, bottom = first.getchannel('A').getbbox()
+                self.assertAlmostEqual((right - left) / (bottom - top), 1, delta=.35)
+
+    def test_smoke_keeps_moving(self):
+        for seed in range(8):
+            masks = [frame.getchannel('A') for frame in cells(*render_strip('smoke_wisp', seed=seed))]
+            for index, (first, second) in enumerate(zip(masks[:-2], masks[1:-1])):
+                with self.subTest(seed=seed, frame=index):
+                    change = sum(ImageChops.difference(first, second).tobytes())
+                    combined = sum(ImageChops.lighter(first, second).tobytes())
+                    self.assertGreater(change, .2 * combined)
+
+    def test_speed_lines_move_left_after_the_last_line_appears(self):
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                frames = cells(*render_strip('speed_lines', seed=seed, frames=17))
+                # Start just after 30% of the strip and omit the clear last frame.
+                right_edges = [frame.getchannel('A').getbbox()[2] for frame in frames[5:-1]]
+                self.assertEqual(right_edges, sorted(right_edges, reverse=True))
+                self.assertLess(right_edges[-1], right_edges[0])
+
     def test_dust_never_goes_below_the_ground(self):
         for seed in range(20):
             strip, record = render_strip('dust_puff', seed=seed)
@@ -133,6 +168,7 @@ class RepeatTests(unittest.TestCase):
                     self.assertEqual((done.returncode, done.stderr), (0, ''))
                     record = json.loads(done.stdout)
                     self.assertTrue(record.pop('ok'))
+                    self.assertEqual(record.get('pillow'), PILLOW_VERSION)
                     records.append(record)
                     self.assertEqual(json.loads((output / 'strip.json').read_text(encoding='utf-8')), record)
                     data = (output / 'strip.png').read_bytes()
@@ -140,6 +176,14 @@ class RepeatTests(unittest.TestCase):
                     with Image.open(io.BytesIO(data)) as image:
                         self.assertEqual(hashlib.sha256(image.tobytes()).hexdigest(), record['image']['pixels_sha256'])
                 self.assertEqual(records[1:], records[:1] * 2)
+
+    def test_seed_help_mentions_the_pillow_build(self):
+        done = subprocess.run([sys.executable, str(ROOT / 'scripts' / 'vfx2d_particles.py'), '--help'],
+                              capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ''))
+        help_text = ' '.join(done.stdout.split())
+        seed_help = help_text.rsplit('--seed SEED', 1)[-1].split('--cell', 1)[0]
+        self.assertIn('with the same Pillow build', seed_help)
 
     def test_other_seeds_and_the_global_generator(self):
         for effect in NAMES:
