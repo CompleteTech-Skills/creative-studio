@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Retain real bounded capability-admission evidence; no artistic approval.
 
-Use a new destination. Copies a labeled retained robotic engineering fixture,
-executes existing native inspection/FK/skin/CPU rendering, and records all
-thirteen requested capability outcomes including genuinely unavailable owners.
+Use a new destination outside the source fixture. The probe copies a labeled
+retained robotic engineering fixture and runs native inspection, forward
+kinematics, skinning, and CPU rendering. It records all thirteen requested
+capability outcomes, including genuinely unavailable owners.
 No Blender, FFmpeg, GUI, model provider or child process is invoked.
 """
 from __future__ import annotations
@@ -55,12 +56,17 @@ def hashes(root):
 
 
 def run(destination):
-    destination=Path(destination).absolute()
-    if destination.exists() or destination.is_symlink():
+    source = (ROOT / 'examples/rig-3d/robotic').resolve(strict=True)
+    supplied_destination = Path(destination)
+    destination = supplied_destination.resolve()
+    if destination.exists() or supplied_destination.is_symlink():
         raise ValueError('Use a new destination; existing evidence is never overwritten.')
+    # Compare directory identities so aliases on case-insensitive filesystems also match.
+    if any(parent.exists() and parent.samefile(source) for parent in destination.parents):
+        raise ValueError('Use a destination outside the source fixture.')
     verify_coverage(MATRIX.keys(), 'matrix')
     destination.mkdir(parents=True,exist_ok=False)
-    shutil.copytree(ROOT/'examples/rig-3d/robotic',destination/'rig')
+    shutil.copytree(source, destination / 'rig')
     (destination/'evidence').mkdir()
     (destination/'masters').mkdir()
     (destination/'project.json').write_bytes(canonical_bytes(dict(kind='capability-probe-project',
@@ -130,4 +136,7 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--destination',type=Path,required=True)
     args=parser.parse_args()
-    run(args.destination)
+    try:
+        run(args.destination)
+    except Exception:
+        parser.exit(1, 'Continuity capability probe failed.\n')

@@ -581,13 +581,54 @@ class CapabilityTest(unittest.TestCase):
                 probe.run(destination)
         self.assertFalse((destination / 'report.json').exists())
 
+    def test_standalone_probe_rejects_destinations_inside_source(self):
+        import continuity_capability_probe as probe
+
+        source = self.root / 'examples/rig-3d/robotic'
+        source.mkdir(parents=True)
+        with patch.object(probe, 'ROOT', self.root), patch.object(
+            probe.shutil, 'copytree', side_effect=AssertionError('Probe reached fixture copy')
+        ):
+            with self.subTest(route='direct'):
+                with self.assertRaisesRegex(ValueError, 'outside the source fixture'):
+                    probe.run(source / 'direct' / 'probe-output')
+                self.assertFalse((source / 'direct').exists())
+
+            with self.subTest(route='symlink'):
+                alias = self.root / 'fixture-alias'
+                try:
+                    alias.symlink_to(source, target_is_directory=True)
+                except OSError:
+                    self.skipTest('host symlink creation unavailable')
+                with self.assertRaisesRegex(ValueError, 'outside the source fixture'):
+                    probe.run(alias / 'indirect' / 'probe-output')
+                self.assertFalse((source / 'indirect').exists())
+
+    def run_standalone_probe(self, destination):
+        command = [sys.executable, str(REPO / 'tests/continuity_capability_probe.py'),
+                   '--destination', str(destination)]
+        try:
+            return subprocess.run(command, cwd=self.root, capture_output=True,
+                                  text=True, timeout=120, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise AssertionError('Unable to run the standalone probe CLI.') from None
+
+    def test_standalone_probe_failure_omits_paths_and_receipt(self):
+        blocked_parent = self.root / 'blocked-parent'
+        blocked_parent.touch()
+        destination = blocked_parent / 'probe-output'
+        completed = self.run_standalone_probe(destination)
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertTrue(completed.stdout == '', 'Probe printed stdout on failure')
+        self.assertTrue(completed.stderr == 'Continuity capability probe failed.\n',
+                        'Probe stderr differs from the fixed failure diagnostic')
+        self.assertFalse((destination / 'report.json').exists())
+
     def test_standalone_probe_summary_omits_destination(self):
         destination = 'probe-output'
-        command = [sys.executable, str(REPO / 'tests/continuity_capability_probe.py'),
-                   '--destination', destination]
-        completed = subprocess.run(command, cwd=self.root, capture_output=True,
-                                   text=True, timeout=120, check=False)
-        self.assertEqual(completed.returncode, 0, completed.stderr)
+        completed = self.run_standalone_probe(destination)
+        self.assertEqual(completed.returncode, 0, 'Standalone probe CLI failed')
         summary = json.loads(completed.stdout)
         self.assertFalse(destination in completed.stdout, 'Probe summary exposes its destination')
         receipt = (self.root / destination / 'report.json').read_bytes()
