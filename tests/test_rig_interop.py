@@ -229,6 +229,21 @@ class KhronosReportTests(unittest.TestCase):
 class RigExternalIntegrationTests(unittest.TestCase):
     def setUp(self):self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.rig=fixture(self.temp.name)
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST')=='1','Enable HATCH_RIG_BLENDER_TEST=1 for pinned Blender integration.')
+    def test_blender_verified_morph_only_zero_hold(self):
+        from rig_animation import clip_from_poses
+        from rig_blender import export_blender
+        mesh = self.rig.geometry.meshes[0]
+        mesh.morph_defaults = {'blink': .5}
+        mesh.morphs['blink']['POSITION'] *= .01
+        pose = neutral_pose(self.rig.skeleton)
+        pose['morphs'] = {mesh.id: {'blink': 0.}}
+        clip = clip_from_poses(self.rig, 'held', [0., 1.], [pose, pose])
+        self.rig.clips = {'held': clip}
+        report = export_blender(self.rig, Path(self.temp.name)/'morph.blend')
+        self.assertTrue(report['ok'])
+        self.assertTrue(report['reopened'])
+        self.assertEqual(report['compared_vertices'], 3 * len(mesh.positions))
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST')=='1','Enable HATCH_RIG_BLENDER_TEST=1 for pinned Blender integration.')
     def test_blender_reopen_has_actual_armature_and_deformation(self):
         from rig_blender import export_blender
         report=export_blender(self.rig,Path(self.temp.name)/'editable.blend');self.assertTrue(report['ok']);self.assertTrue(report['reopened'])
