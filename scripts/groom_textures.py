@@ -10,7 +10,8 @@ opposite image-down. Treat these three maps as linear data. Albedo is an sRGB
 brown gradient with a darker root; use opacity separately for the cutout.
 The same inputs are byte-identical within the same NumPy/Pillow/zlib runtime;
 PNG compression bytes can differ between library versions or platforms.
-Strands are filtered over texel footprints. Width must be at least 3.
+Strands and side fades are filtered over texel footprints, so outer columns
+can contain partial coverage. Width must be at least 3.
 If the filtered strands produce no visible 8-bit opacity, generation fails;
 increase the resolution or strand count, or try another seed.
 The CLI refuses existing output names, including symlinks. A write error can
@@ -64,6 +65,15 @@ def generate_textures(*, width=256, height=512, seed=0, strand_count=80):
     y = np.linspace(0, 1, height)[:, None]
     x_edges = np.concatenate(([0.0], (x[0, :-1] + x[0, 1:]) * .5, [1.0]))
     column_widths = np.diff(x_edges)
+    # Split only the side fades into intervals at most 1/4 of the smallest
+    # strand radius. Weight each interval's profile integral before summing
+    # back into columns, even when a column spans the entire fade.
+    fade_width = .08
+    left = np.linspace(0, fade_width, 81)
+    boundaries = np.unique(np.concatenate((x_edges, left, 1 - left)))
+    offsets = boundaries.searchsorted(x_edges)
+    mid = (boundaries[:-1] + boundaries[1:]) * .5
+    fade = _smooth(np.minimum(mid, 1 - mid) / fade_width)
     half_row = .5 / (height - 1)
     row_top = np.maximum(y - half_row, 0)
     row_height = np.minimum(y + half_row, 1) - row_top
@@ -84,7 +94,9 @@ def generate_textures(*, width=256, height=512, seed=0, strand_count=80):
         first = max(0, x_edges.searchsorted(center + min(0, bend) - reach, side='right') - 1)
         stop = min(width, x_edges.searchsorted(center + max(0, bend) + reach))
         columns = slice(first, stop)
-        edges = x_edges[first:stop + 1]
+        start, finish = offsets[first], offsets[stop]
+        edges = boundaries[start:finish + 1]
+        starts = offsets[first:stop] - start
         strand = np.zeros((height, stop - first))
 
         # Integrate the profile exactly across each column at each sample.
@@ -97,17 +109,19 @@ def generate_textures(*, width=256, height=512, seed=0, strand_count=80):
             angle = np.pi * v + phase
             curve = center + bend * v + wave * (np.sin(angle) - np.sin(phase))
             integral = _profile_integral((edges - curve) / radius)
-            profile = np.maximum(np.diff(integral, axis=1), 0) * radius / column_widths[columns]
+            profile = np.maximum(np.diff(integral, axis=1), 0)
+            if edges[0] < fade_width or edges[-1] > 1 - fade_width:
+                profile *= fade[start:finish]
+                profile = np.add.reduceat(profile, starts, axis=1)
+            profile *= radius / column_widths[columns]
             covered = profile * _smooth((end - v) / ending_length) / samples
             strand += covered
             slope_sum[:, columns] += covered * (bend + np.pi * wave * np.cos(angle))
         opacity[:, columns] = 1 - (1 - opacity[:, columns]) * (1 - strand * .75)
         weight[:, columns] += strand
 
-    # Smoothly fade the card boundary, including the final tip row.
-    edge = _smooth(np.minimum(x, 1 - x) / .08)
     tip = _smooth((1 - y) / .10)
-    opacity *= edge * tip
+    opacity *= tip
     if not np.any(np.rint(np.clip(opacity, 0, 1) * 255)):
         raise ValueError('filtered strands produce empty opacity; increase resolution or strand count, or try another seed')
     slope = np.divide(slope_sum, weight, out=np.zeros_like(weight), where=weight > 1e-12)
@@ -116,7 +130,7 @@ def generate_textures(*, width=256, height=512, seed=0, strand_count=80):
     flow = np.stack((.5 + .5 * slope / length, .5 + .5 / length,
                      np.full_like(opacity, .5)), axis=2)
     # Differentiate a bounded strand height in pixel space; image-down is -Y.
-    surface = np.clip(weight, 0, 1) * edge * tip
+    surface = np.clip(weight, 0, 1) * tip
     dy, dx = np.gradient(surface)
     nx, ny = -dx * 1.5, dy * 1.5
     nz = np.ones_like(surface)

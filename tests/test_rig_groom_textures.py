@@ -24,7 +24,7 @@ def pixels(data):
 
 class GroomTextureTests(unittest.TestCase):
     def test_strand_coverage_stays_connected_from_root_to_tip(self):
-        for width, height, seed in ((32, 64, 0), (17, 96, 1), (3, 64, 0)):
+        for width, height, seed in ((32, 64, 0), (17, 96, 1), (3, 64, 0), (5, 64, 4), (5, 64, 142)):
             with self.subTest(width=width, height=height, seed=seed):
                 alpha = pixels(groom.generate_textures(
                     width=width, height=height, seed=seed, strand_count=1)['alpha_opacity'])
@@ -98,28 +98,47 @@ class GroomTextureTests(unittest.TestCase):
                     groom.main()
             self.assertEqual(collision.read_bytes(), b'concurrent output')
 
-    def test_empty_opacity_is_rejected(self):
-        # Two columns contain only the transparent card edges. On a three-column
-        # card, seed 4 puts its single strand entirely in the faded edge.
-        for args in ({'width': 2, 'height': 16, 'strand_count': 100},
-                     {'width': 3, 'height': 2, 'seed': 4, 'strand_count': 1}):
-            with self.subTest(args=args), self.assertRaises(ValueError):
-                groom.generate_textures(**args)
+    def test_outer_column_preserves_interior_coverage(self):
+        # At row 22 the entire strand lies in [0.875, 0.92], before the fade.
+        alpha = pixels(groom.generate_textures(
+            width=5, height=64, seed=4, strand_count=1)['alpha_opacity'])
+        self.assertEqual(int(alpha[22, -1]), 14)
+        for count, seed in ((1, 4), (100, 0)):
+            maps = groom.generate_textures(width=3, height=2, seed=seed, strand_count=count)
+            self.assertGreater(int(pixels(maps['alpha_opacity']).max()), 0)
 
-        maps = groom.generate_textures(width=3, height=2, seed=0, strand_count=100)
-        self.assertGreater(int(pixels(maps['alpha_opacity']).max()), 0)
+    def test_empty_opacity_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'width'):
+            groom.generate_textures(width=2, height=16, strand_count=100)
+
+        # Simulate coverage below 8-bit precision even in the brightest texel.
+        integral = groom._profile_integral
+        with mock.patch.object(groom, '_profile_integral', side_effect=lambda d: integral(d) * .001):
+            with self.assertRaisesRegex(ValueError, 'empty opacity'):
+                groom.generate_textures(width=3, height=2, seed=4, strand_count=1)
+
+    def test_cli_rejects_width_two(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "maps"
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/groom_textures.py"), str(output), "--width", "2"],
+                capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("error:", result.stderr)
+            self.assertFalse(output.exists())
 
     def test_cli_rejects_empty_opacity_without_writing_files(self):
-        for width, count in ((2, 100), (3, 1)):
-            with self.subTest(width=width), tempfile.TemporaryDirectory() as tmp:
-                output = Path(tmp) / 'maps'
-                result = subprocess.run(
-                    [sys.executable, str(ROOT / 'scripts/groom_textures.py'), str(output),
-                     '--width', str(width), '--height', '2', '--seed', '4',
-                     '--strand-count', str(count)], capture_output=True, text=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('error:', result.stderr)
-                self.assertFalse(output.exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'maps'
+            argv = ['groom_textures.py', str(output), '--width', '3', '--height', '2',
+                    '--seed', '4', '--strand-count', '1']
+            with mock.patch.object(groom, '_profile_integral', side_effect=np.zeros_like), \
+                    mock.patch.object(sys, 'argv', argv), mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit) as raised:
+                    groom.main()
+            self.assertNotEqual(raised.exception.code, 0)
+            self.assertIn('empty opacity', err.getvalue())
+            self.assertFalse(output.exists())
 
     def test_pngs_repeat_and_seed_changes_strands(self):
         a = groom.generate_textures(width=96, height=128, seed=42, strand_count=60)
