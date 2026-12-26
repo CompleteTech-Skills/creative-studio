@@ -5,16 +5,15 @@ the memory killer, a crash. On POSIX the worker therefore starts through this fi
 It leaves a small watcher in the worker's own process group and then becomes the
 worker, so process id and exit code stay the worker's. The watcher waits on a pipe
 that only the command holds open. The system closes the pipe when the command ends,
-however it ends, and the watcher then kills its own process group. No process id is
-stored or looked up, so an unrelated process can never be hit: a group's id cannot
-be used again while the watcher is in it. A child that moves itself to another
-session leaves the group and is not reached.
+however it ends, and the watcher then kills its own process group. A group's id
+cannot be reused while the watcher is in it. A child that moves to another group
+leaves this containment.
 
-Worker and watcher also hold the worker lock. The system frees it when the last of
-them is gone, so a lock never needs clearing, and until then it refuses a second
-worker. On Windows a job object ends the worker and its children once the worker
-has been assigned to it. A watcher can remain defunct if the system's orphan
-reaper doesn't collect it.
+A second process holds the worker lock from outside the group. Once the watcher
+dies, it waits for the group's live members to exit, even if they closed the lock
+descriptor. On Windows a job object ends the worker and its children once the
+worker has been assigned to it. The guard processes can remain defunct if the
+system's orphan reaper doesn't collect them.
 
 Imports are standard-library-only: the POSIX launcher runs in isolated mode.
 """
@@ -34,7 +33,7 @@ if os.name == 'posix':
     import fcntl
 
     # Fork must see both the descriptor and its registration, or neither. The
-    # host tracks both slot locks and the liveness writer. The launcher gets
+    # host tracks both slot locks and both pipe writers. The launcher gets
     # the worker lock via pass_fds and has its own registry when it forks.
     _fork_lock = threading.Lock()
     _host_fds = set()
@@ -105,19 +104,23 @@ def _close_host_fd(fd):
         os.close(fd)
 
 
-def _launcher_pipe(*, liveness=False):
-    with _fork_lock:
-        read, write = os.pipe()
-        try:
-            read = _above_stdio(read)
-            write = _above_stdio(write)
-            if liveness:
-                _host_fds.add(write)
-        except BaseException:
-            os.close(read)
-            os.close(write)
-            raise
+def _pipe_above_stdio():
+    read, write = os.pipe()
+    try:
+        read = _above_stdio(read)
+        write = _above_stdio(write)
+    except BaseException:
+        os.close(read)
+        os.close(write)
+        raise
     return read, write
+
+
+def _launcher_pipe():
+    with _fork_lock:
+        read, write = _pipe_above_stdio()
+        _host_fds.add(write)
+        return read, write
 
 
 def _take_lock(path):
@@ -187,7 +190,7 @@ def guarded_worker(command, *, lock, stop, check_launch=None, **options):
 def _posix_worker(command, lock, stop, check_launch, options):
     process = None
     failure = None
-    watched, alive = _launcher_pipe(liveness=True)
+    watched, alive = _launcher_pipe()
     try:
         try:
             failure, failed = _launcher_pipe()
@@ -197,7 +200,7 @@ def _posix_worker(command, lock, stop, check_launch, options):
                      str(int('LC_CTYPE' in (options.get('env') or os.environ))), *command],
                     pass_fds=(watched, failed, lock), start_new_session=True, **options)
             finally:
-                os.close(failed)
+                _close_host_fd(failed)
         finally:
             os.close(watched)
         if check_launch is not None:
@@ -224,18 +227,80 @@ def _posix_worker(command, lock, stop, check_launch, options):
             _close_host_fd(alive)
 
 
+def _group_has_live_members(group):
+    """Check group membership without signaling any process by a looked-up PID."""
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+    # Orphaned zombies can remain indefinitely under a non-reaping PID 1.
+    # They cannot work and must not keep the slot occupied.
+    try:
+        if sys.platform.startswith('linux'):
+            group_id = str(group).encode()
+            with os.scandir('/proc') as processes:
+                for process in processes:
+                    if not process.name.isdecimal():
+                        continue
+                    try:
+                        with open(os.path.join(process.path, 'stat'), 'rb') as status:
+                            fields = status.read().rpartition(b')')[2].split()
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    # A zombie thread-group leader can still have live threads.
+                    if fields[2] == group_id and (fields[0] not in (b'Z', b'X') or int(fields[17]) > 1):
+                        return True
+            return False
+        listing = subprocess.run(['/bin/ps', '-A', '-o', 'pgid=', '-o', 'stat='],
+                                 capture_output=True, check=True, timeout=1)
+        group_id = str(group).encode()
+        return any(pgid == group_id and not state.startswith(b'Z')
+                   for pgid, state in (line.split() for line in listing.stdout.splitlines() if line.strip()))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        # The group exists. Retry if an inventory could not be read.
+        return True
+
+
+def _hold_lock_until_group_exits(group, watched, failed, finished, watching):
+    os.closerange(0, 3)
+    os.close(watched)
+    os.close(failed)
+    os.close(watching)
+    # The watcher keeps this pipe open until it dies in the group teardown.
+    os.read(finished, 1)
+    os.close(finished)
+    while _group_has_live_members(group):
+        time.sleep(.025)
+    os._exit(0)
+
+
 def _become_worker(watched, failed, has_ctype, command):
     """Runs in the new session: leave the watcher behind, then become the worker."""
-    if os.getpgrp() != os.getpid():
+    group = os.getpgrp()
+    if group != os.getpid():
         raise SystemExit('physics_worker_guard only runs as the leader of its own process group.')
+    teardown = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)
+    original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, teardown)
+    finished, watching = _pipe_above_stdio()
+    observer = os.fork()
+    if observer == 0:
+        _hold_lock_until_group_exits(group, watched, failed, finished, watching)
+    # Move the lock holder out of the kill group before the worker can start.
+    os.setpgid(observer, observer)
+    os.close(finished)
     if os.fork() == 0:
         os.closerange(0, 3)
         os.close(failed)
-        for name in ('SIGTERM', 'SIGHUP', 'SIGINT', 'SIGQUIT'):
-            signal.signal(getattr(signal, name), signal.SIG_IGN)
+        for number in teardown:
+            signal.signal(number, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, teardown)
         while os.read(watched, 1):
             pass
-        os.killpg(os.getpgrp(), signal.SIGKILL)
+        os.killpg(group, signal.SIGKILL)
+    os.close(watching)
     os.close(watched)
     os.set_inheritable(failed, False)
     # Python ignores these for itself; the worker gets the normal behavior back.
@@ -246,6 +311,7 @@ def _become_worker(watched, failed, has_ctype, command):
         # Python sets this for itself when no locale is given.
         os.environ.pop('LC_CTYPE', None)
     try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, original_mask)
         os.execvp(command[0], command)
     except OSError as exc:
         os.write(failed, str(exc.errno).encode())

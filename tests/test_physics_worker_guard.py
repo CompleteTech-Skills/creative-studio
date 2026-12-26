@@ -1,6 +1,6 @@
 """A physics worker must not outlive its command; stand-in workers, no solver.
 
-The stand-ins add to a file while they live, so no test looks up a process id.
+The stand-ins add to a file while they live, so tests can observe their activity.
 """
 import os
 from pathlib import Path
@@ -200,6 +200,14 @@ class KilledCommandTests(WorkerGuardCase):
 
 
 class PosixWorkerTests(WorkerGuardCase):
+    def launcher_with(self, setup):
+        launcher = self.root / 'test-launcher.py'
+        launcher.write_text('import os, runpy, signal, sys, time\nfrom pathlib import Path\n'
+                            + f'launch = runpy.run_path({guard.__file__!r})["_become_worker"]\n'
+                            + setup
+                            + '\nlaunch(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:])\n')
+        return launcher
+
     def test_next_command_is_refused_while_a_worker_of_a_killed_command_lives(self):
         for close_stdio in (False, True):
             with self.subTest(close_stdio=close_stdio):
@@ -254,6 +262,96 @@ class PosixWorkerTests(WorkerGuardCase):
         command.kill()
         self.assertEqual(command.wait(timeout=20), -signal.SIGKILL)
         self.assert_worker_ended()
+
+    def test_watcher_survives_term_before_installing_its_signal_handlers(self):
+        launcher = self.launcher_with('''
+set_handler = signal.signal
+def pause_before_installing(number, handler):
+    if number == signal.SIGTERM and handler == signal.SIG_IGN:
+        Path('watcher-paused').touch()
+        for _ in range(1000):
+            if Path('resume-watcher').exists():
+                break
+            time.sleep(.02)
+    return set_handler(number, handler)
+signal.signal = pause_before_installing
+''')
+        setup = '''
+import os, signal
+import physics_worker_guard as guard
+guard.__file__ = sys.argv[4]
+kill_group = os.killpg
+def report_term(group, number):
+    kill_group(group, number)
+    if number == signal.SIGTERM:
+        (root / 'group-signalled').touch()
+os.killpg = report_term
+with guard.end_on_signals():
+'''
+        before, run = COMMAND.split('physics._run_process', 1)
+        code = before + setup + '    physics._run_process' + run
+        command = self.start(['-c', code, SCRIPTS, self.worker, self.work, launcher],
+                             preexec_fn=reset_termination_signals)
+        try:
+            self.wait_until(lambda: (self.work / 'watcher-paused').exists() and self.size('child'),
+                            'The worker did not start while the watcher was paused.')
+            command.terminate()
+            self.wait_until(lambda: (self.work / 'group-signalled').exists(),
+                            'The command did not signal the worker group.', seconds=1.5)
+            command.kill()
+            self.assertEqual(command.wait(timeout=5), -signal.SIGKILL)
+        finally:
+            (self.work / 'resume-watcher').touch()
+        try:
+            self.assert_worker_ended()
+        finally:
+            if self.lives('worker'):
+                os.killpg(int((self.work / 'pid').read_text()), signal.SIGKILL)
+
+    def test_lockless_group_helper_keeps_the_slot_after_the_lock_holders_exit(self):
+        launcher = self.launcher_with('''
+kill_group = os.killpg
+def kill_while_helper_is_stuck(group, number):
+    if number != signal.SIGKILL:
+        return kill_group(group, number)
+    # Model a helper that cannot exit on SIGKILL yet. Kill the worker
+    # and end the watcher now, leaving the close-fds helper in the group.
+    os.kill(group, number)
+    Path('watcher-exiting').touch()
+    os._exit(0)
+os.killpg = kill_while_helper_is_stuck
+''')
+        self.worker.write_text('''
+import subprocess, sys, time
+if sys.argv[2] == 'worker':
+    subprocess.Popen([sys.executable, '-I', __file__, sys.argv[1], 'child'], close_fds=True)
+    time.sleep(30)
+else:
+    from pathlib import Path
+    for _ in range(1500):
+        if Path('release-helper').exists():
+            break
+        with open('child', 'ab') as stream:
+            stream.write(b'.')
+        time.sleep(.02)
+''')
+        code = 'import sys; sys.path.insert(0, sys.argv[1]); import physics_worker_guard as guard\n' \
+               'guard.__file__ = sys.argv[4]\n' + COMMAND
+        command = self.start(['-c', code, SCRIPTS, self.worker, self.work, launcher])
+        try:
+            self.assert_lives('child')
+            command.kill()
+            self.assertEqual(command.wait(timeout=5), -signal.SIGKILL)
+            self.wait_until(lambda: (self.work / 'watcher-exiting').exists(), 'The watcher did not end.')
+            # Retry after both original lock holders have had time to exit.
+            for _ in range(10):
+                self.assert_busy(self.run_worker)
+                time.sleep(.025)
+            self.assert_lives('child')
+        finally:
+            (self.work / 'release-helper').touch()
+        self.wait_until(lambda: not self.lives('child'), 'The helper did not exit after release.')
+        self.assertEqual(self.run_worker()['exit_code'], 0)
 
     def signalled(self, body):
         code = ('import os, signal, sys; sys.path.insert(0, sys.argv[1]); import physics_worker_guard as guard\n'
@@ -392,6 +490,55 @@ print('finished')
                 self.assertFalse((self.work / 'launched').exists())
         self.assertEqual(self.run_worker()['exit_code'], 0)
 
+    def test_launch_and_worker_share_one_deadline(self):
+        launcher = self.launcher_with('signal.signal(signal.SIGTERM, signal.SIG_DFL)\ntime.sleep(2)\n')
+        code = ('from pathlib import Path\nimport time\n'
+                'Path("started").touch()\ntime.sleep(3)\nPath("finished").touch()')
+        with patch.object(guard, '__file__', str(launcher)), self.assertRaises(physics.BackendError) as raised:
+            self.run_worker(code, timeout=4)
+        self.assertEqual(raised.exception.report['code'], 'PHYSICS_TIMEOUT')
+        self.assertTrue((self.work / 'started').exists())
+        self.assertFalse((self.work / 'finished').exists())
+
+    def test_discovery_respects_the_remaining_operation_budget(self):
+        launcher = self.launcher_with('signal.signal(signal.SIGTERM, signal.SIG_DFL)\ntime.sleep(2)\n')
+        for backend in (physics.BlenderBackend(sys.executable), physics.PyBulletBackend(sys.executable)):
+            with self.subTest(backend=backend.backend_id), patch.object(guard, '__file__', str(launcher)):
+                with self.assertRaises(physics.BackendError) as raised:
+                    backend._discover(deadline=time.monotonic() + .5)
+                self.assertEqual(raised.exception.report['code'], 'PHYSICS_TIMEOUT')
+
+    def test_fork_during_launch_does_not_keep_the_status_pipe_open(self):
+        popen = subprocess.Popen
+        children = []
+        release = self.work / 'release-launch-fork'
+        forked = self.work / 'launch-forked'
+
+        def fork_before_launcher(*args, **options):
+            if not children:
+                child = os.fork()
+                if child == 0:
+                    try:
+                        forked.touch()
+                        for _ in range(1000):
+                            if release.exists():
+                                break
+                            time.sleep(.02)
+                    finally:
+                        os._exit(0)
+                children.append(child)
+                self.wait_until(forked.exists, 'The forked host child did not start.')
+            return popen(*args, **options)
+
+        try:
+            with patch.object(guard.subprocess, 'Popen', fork_before_launcher):
+                self.assertEqual(self.run_worker(timeout=2)['exit_code'], 0)
+            self.assertEqual(os.waitpid(children[0], os.WNOHANG), (0, 0))
+        finally:
+            release.touch()
+            for child in children:
+                os.waitpid(child, 0)
+
     def test_worker_interrupted_during_its_launch_ends_before_the_slot_is_free(self):
         started, popen = [], subprocess.Popen
 
@@ -424,6 +571,12 @@ print('finished')
                 self.assertEqual(seen, physics._environment(self.work))
         self.assertEqual(run('pipe', '/bin/sh', '-c', 'kill -PIPE $$'), -signal.SIGPIPE)
         self.assertEqual(run('exit', '/bin/sh', '-c', 'exit 7'), 7)
+        original_mask = signal.pthread_sigmask(signal.SIG_SETMASK, {signal.SIGHUP, signal.SIGUSR1})
+        try:
+            code = 'import signal; assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == {signal.SIGHUP, signal.SIGUSR1}'
+            self.assertEqual(run('mask', sys.executable, '-I', '-c', code), 0)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, original_mask)
         # The process id is the worker's: the memory and exit checks watch the worker.
         with physics._slot() as lock, guard.guarded_worker(
                 ['/bin/sh', '-c', 'echo $$'], lock=lock, stop=physics._stop, stdout=subprocess.PIPE) as process:

@@ -481,25 +481,28 @@ def _slot():
         manager.__exit__(None,None,None)
 
 
-def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_token=None, progress=None, label='simulation'):
+def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, deadline=None,
+                 cancel_token=None, progress=None, label='simulation'):
     stdout = root / (label + '-stdout.log')
     stderr = root / (label + '-stderr.log')
     start = time.monotonic()
+    if timeout is not None:
+        deadline = min(deadline, start + timeout) if deadline is not None else start + timeout
     peak = 0
     process = None
 
     def check_deadline():
         if cancel_token is not None and cancel_token.is_set():
             raise BackendError('PHYSICS_CANCELLED', 'The user cancelled this owned worker.', category='timeout')
-        if time.monotonic() - start > timeout:
+        if time.monotonic() >= deadline:
             raise BackendError('PHYSICS_TIMEOUT', 'Physics worker exceeded its wall-clock deadline.', category='timeout')
 
     try:
+        check_deadline()
         with _slot() as lock, stdout.open('wb') as out, stderr.open('wb') as err, \
                 guarded_worker(command, lock=lock, stop=_stop, check_launch=check_deadline,
                                cwd=root, stdin=subprocess.DEVNULL,
                                stdout=out, stderr=err, env=_environment(root)) as process:
-            start = time.monotonic()  # The worker's own time, without its launch.
             while process.poll() is None:
                 check_deadline()
                 peak = max(peak, _rss(process.pid))
@@ -510,6 +513,7 @@ def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_t
                     progress(dict(status='running', elapsed_seconds=time.monotonic()-start,
                                   completed_frames=None, progress_kind='process-liveness-only'))
                 time.sleep(.025)
+            check_deadline()
             # A worker can finish between polls, including after writing more
             # than its budget. Stop any owned descendants before checking the
             # settled inventory and before trusting or reading worker reports.
@@ -824,7 +828,7 @@ class BlenderBackend:
             self._attempted.add(prepared.token)
             return owner
 
-    def _discover(self, *, timeout=10):
+    def _discover(self, *, deadline=None, cancel_token=None):
         require(self.executable and Path(self.executable).is_file(), 'PHYSICS_BACKEND_UNAVAILABLE',
                 'Install Blender 4.5.3 and set HATCH_BLENDER to its executable.')
         path = Path(self.executable)
@@ -835,7 +839,7 @@ class BlenderBackend:
         with tempfile.TemporaryDirectory(prefix='hatch-physics-version-') as name:
             root = Path(name)
             # Bounded file capture and no inherited Python/add-on environment.
-            _run_process([self.executable, '--version'], root, timeout=timeout,
+            _run_process([self.executable, '--version'], root, timeout=10, deadline=deadline, cancel_token=cancel_token,
                          memory_bytes=2*1024**3, output_bytes=MAX_LOG_BYTES, label='version')
             text = (root/'version-stdout.log').read_text('utf-8', errors='replace')
         match = re.search(r'^Blender (\d+)\.(\d+)\.(\d+)', text)
@@ -957,13 +961,13 @@ class BlenderBackend:
                 payload = reader.read(path, MAX_INPUT_BYTES)
                 require(digest(payload) == expected['sha256'] and len(payload) == expected['bytes'],
                         'PHYSICS_INPUT_CHANGED', 'Prepared source bytes changed.')
-        identity = self._discover(timeout=min(10.,_remaining(deadline)))
+        identity = self._discover(deadline=deadline, cancel_token=cancel_token)
         require(identity == owner['identity'], 'PHYSICS_BACKEND_CHANGED', 'Backend executable/version changed after preparation.')
         original_job = (root/'worker-job.json').read_bytes()
         require(digest(original_job) == owner['worker_job_sha256'] and parse(original_job)['mode'] == 'simulate' and parse(original_job)['world_sha256'] == prepared.world_sha256 and
                 digest(canonical(parse(original_job)['world'])) == prepared.world_sha256,
                 'PHYSICS_INPUT_CHANGED', 'Prepared worker request changed.')
-        usage = _run_process(self._command(root), root, timeout=_remaining(deadline),
+        usage = _run_process(self._command(root), root, deadline=deadline,
             memory_bytes=world['budgets']['memory_bytes'], output_bytes=min(world['budgets']['temporary_bytes'], MAX_CACHE_BYTES),
             cancel_token=cancel_token, progress=progress)
         require((root/'worker-report.json').is_file() and (root/'states.json').is_file() and (root/'scene.blend').is_file() and (root/'preview.png').is_file(),
@@ -979,7 +983,7 @@ class BlenderBackend:
         job['mode'] = 'reopen'
         atomic_json(root/'worker-job.json', job)
         (root/'worker-report.json').unlink()
-        replay_usage = _run_process(self._command(root), root, timeout=_remaining(deadline),
+        replay_usage = _run_process(self._command(root), root, deadline=deadline,
             memory_bytes=world['budgets']['memory_bytes'], output_bytes=min(world['budgets']['temporary_bytes'], MAX_CACHE_BYTES),
             cancel_token=cancel_token, progress=progress, label='reopen')
         require((root/'worker-report.json').is_file(), 'PHYSICS_OUTPUT_MISSING', 'Saved-cache verification omitted its report.', category='backend-crash')
@@ -995,7 +999,7 @@ class BlenderBackend:
             job['mode'] = 'consumption-control'
             atomic_json(root/'worker-job.json', job)
             (root/'worker-report.json').unlink()
-            control_usage = _run_process(self._command(root), root, timeout=_remaining(deadline),
+            control_usage = _run_process(self._command(root), root, deadline=deadline,
                 memory_bytes=world['budgets']['memory_bytes'], output_bytes=min(world['budgets']['temporary_bytes'], MAX_CACHE_BYTES),
                 cancel_token=cancel_token, progress=progress, label='consumption')
             require((root/'worker-report.json').is_file(), 'PHYSICS_OUTPUT_MISSING', 'Native consumption control omitted its report.')
@@ -1010,7 +1014,6 @@ class BlenderBackend:
         # The saved job identifies the actual original simulation request, not
         # an independent verification control with intentionally changed gravity.
         (root/'worker-job.json').write_bytes(original_job)
-        _remaining(deadline)
         elapsed = time.monotonic()-started
         measured = dict(elapsed_seconds=elapsed, peak_memory_bytes=max(usage['peak_memory_bytes'], replay_usage['peak_memory_bytes']),
                         output_bytes=0, solver_steps=prepared.estimate.solver_steps)
@@ -1026,6 +1029,7 @@ class BlenderBackend:
         files = tuple(_inventory(root))
         measured['output_bytes'] = sum(item['bytes'] for item in files)
         require(measured['output_bytes'] <= world['budgets']['cache_bytes'], 'PHYSICS_RESOURCE_LIMIT', 'Final files exceed cache budget.', category='resource-exhaustion')
+        _remaining(deadline)
         result = SimulationResult(prepared.token, root, prepared.world_sha256, identity, files, measured, replay, prepared.fixture)
         self._results[prepared.token] = deepcopy(result)
         return result
@@ -1201,14 +1205,15 @@ class PyBulletBackend(BlenderBackend):
         self.executable=str(Path(interpreter or sys.executable).absolute())
         self._module_record=None
 
-    def _discover(self, *, timeout=10):
+    def _discover(self, *, deadline=None, cancel_token=None):
         require(self.executable and Path(self.executable).is_file(),'PHYSICS_BACKEND_UNAVAILABLE',
                 'Choose an existing Python interpreter with optional PyBullet3.2.7 installed.')
         with tempfile.TemporaryDirectory(prefix='hatch-pybullet-discovery-') as directory:
             root=Path(directory)
             _write(root/'worker.py',_worker_bytes('pybullet'))
             _run_process([self.executable,'-I',str(root/'worker.py'),'--discover'],root,
-                timeout=timeout,memory_bytes=2*1024**3,output_bytes=MAX_LOG_BYTES,label='discovery')
+                timeout=10,deadline=deadline,cancel_token=cancel_token,
+                memory_bytes=2*1024**3,output_bytes=MAX_LOG_BYTES,label='discovery')
             lines=(root/'discovery-stdout.log').read_bytes().splitlines()
             require(lines,'PHYSICS_BACKEND_UNAVAILABLE','The isolated optional module probe returned no report.')
             record=parse(lines[-1])
@@ -1256,11 +1261,11 @@ class PyBulletBackend(BlenderBackend):
                 value=reader.read(path,MAX_INPUT_BYTES)
                 require(len(value)==expected['bytes'] and digest(value)==expected['sha256'],
                         'PHYSICS_INPUT_CHANGED','Prepared source bytes changed.')
-        identity=self._discover(timeout=min(10.,_remaining(deadline)))
+        identity=self._discover(deadline=deadline,cancel_token=cancel_token)
         require(identity==owner['identity'] and self._module_record==owner['module_record'],
                 'PHYSICS_BACKEND_CHANGED','The isolated interpreter/module changed after preparation.')
         try:
-            measured=_run_process(self._command(root),root,timeout=_remaining(deadline),
+            measured=_run_process(self._command(root),root,deadline=deadline,
                 memory_bytes=world['budgets']['memory_bytes'],output_bytes=min(world['budgets']['temporary_bytes'],MAX_CACHE_BYTES),
                 cancel_token=cancel_token,progress=progress)
         except BackendError:
@@ -1298,12 +1303,12 @@ class PyBulletBackend(BlenderBackend):
             sample_cache_verification=dict(status='structure-and-finite-values-verified',sample_count=len(states['samples']),
                 contact_frames=len(contacts['samples'])),
             native_continuation='unsupported-clean-restart-only',artistic_review='not-performed')))
-        _remaining(deadline)
         files=tuple(_inventory(root))
         usage=dict(elapsed_seconds=time.monotonic()-started,peak_memory_bytes=measured['peak_memory_bytes'],
                    output_bytes=sum(file['bytes'] for file in files),solver_steps=prepared.estimate.solver_steps)
         require(usage['output_bytes']<=world['budgets']['cache_bytes'],'PHYSICS_RESOURCE_LIMIT',
                 'Final DIRECT files exceed cache admission.',category='resource-exhaustion')
+        _remaining(deadline)
         result=SimulationResult(prepared.token,root,prepared.world_sha256,identity,files,usage,
                                 dict(sample_cache='structure-and-finite-values-verified',native_checkpoint='unsupported'),prepared.fixture)
         self._results[prepared.token]=deepcopy(result)
