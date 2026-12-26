@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 import struct
 import binascii
-from threading import Lock
+from threading import RLock
 import zipfile
 
 import numpy as np
@@ -52,7 +52,7 @@ class LoadBudget:
     """Conservative aggregate estimate; charge before materializing each input."""
     def __init__(self, limits: dict):
         self.limits = limits
-        self._bundle_lock = Lock()
+        self._lock = RLock()
         self.memory = 0
         self.files = {}
         self.input_bytes = 0
@@ -62,10 +62,11 @@ class LoadBudget:
         self.add(_IO_RESERVE, 'streaming/header scratch reserve')
 
     def add(self, amount: int, asset: str) -> None:
-        self.memory += amount
-        require(self.memory <= self.limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
-                'Aggregate native load estimate exceeds the caller/manifest budget.',
-                asset=asset, expected=self.limits['memory_bytes'], observed=self.memory)
+        with self._lock:
+            self.memory += amount
+            require(self.memory <= self.limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
+                    'Aggregate native load estimate exceeds the caller/manifest budget.',
+                    asset=asset, expected=self.limits['memory_bytes'], observed=self.memory)
 
     def file(self, path: Path, *, source=False) -> int:
         with open_payload(path.parent, path.name) as (_, info):
@@ -74,19 +75,20 @@ class LoadBudget:
 
     def _record_file_size(self, path: Path, size: int, *, source=False) -> int:
         """Account an already captured size without reopening its mutable path."""
-        require(type(size) is int and size >= 0, 'RIG_LIMIT_BINARY',
-                'Captured input size must be a nonnegative integer.', asset=path.name)
-        cap = self.limits['source_bytes'] if source else self.limits['dependency_bytes']
-        require(size <= cap, 'RIG_LIMIT_BINARY', 'Input exceeds its byte budget.',
-                asset=path.name, expected=cap, observed=size)
-        require(path not in self.files or self.files[path] == size, 'RIG_SOURCE_CHANGED',
-                'Input size changed during admission.', asset=path.name)
-        if path not in self.files:
-            self.files[path] = size
-            self.input_bytes += size
-            require(self.input_bytes <= self.limits['dependency_bytes'], 'RIG_LIMIT_BINARY',
-                    'Aggregate native input files exceed the dependency byte budget.',
-                    expected=self.limits['dependency_bytes'], observed=self.input_bytes)
+        with self._lock:
+            require(type(size) is int and size >= 0, 'RIG_LIMIT_BINARY',
+                    'Captured input size must be a nonnegative integer.', asset=path.name)
+            cap = self.limits['source_bytes'] if source else self.limits['dependency_bytes']
+            require(size <= cap, 'RIG_LIMIT_BINARY', 'Input exceeds its byte budget.',
+                    asset=path.name, expected=cap, observed=size)
+            require(path not in self.files or self.files[path] == size, 'RIG_SOURCE_CHANGED',
+                    'Input size changed during admission.', asset=path.name)
+            if path not in self.files:
+                self.files[path] = size
+                self.input_bytes += size
+                require(self.input_bytes <= self.limits['dependency_bytes'], 'RIG_LIMIT_BINARY',
+                        'Aggregate native input files exceed the dependency byte budget.',
+                        expected=self.limits['dependency_bytes'], observed=self.input_bytes)
         return size
 
     def hash(self, path: Path):
@@ -103,11 +105,12 @@ class LoadBudget:
         return digest.hexdigest()
 
     def charge_json(self, path: Path, *, captured_size=None):
-        size = (self.file(path) if captured_size is None
-                else self._record_file_size(path, captured_size))
-        require(size <= MAX_JSON_BYTES, 'RIG_LIMIT_JSON', 'JSON exceeds 32 MiB.', asset=path.name)
-        self.add(size * _JSON_FACTOR, path.name + ': JSON object estimate')
-        self.json_bytes += size
+        with self._lock:
+            size = (self.file(path) if captured_size is None
+                    else self._record_file_size(path, captured_size))
+            require(size <= MAX_JSON_BYTES, 'RIG_LIMIT_JSON', 'JSON exceeds 32 MiB.', asset=path.name)
+            self.add(size * _JSON_FACTOR, path.name + ': JSON object estimate')
+            self.json_bytes += size
         return size
 
     def json(self, path: Path, *, expected_hash=None, hash_code='RIG_HASH'):
@@ -121,10 +124,11 @@ class LoadBudget:
         return decode_json(payload)
 
     def report(self):
-        return dict(method='native-load-conservative-v1', estimated_memory_bytes=self.memory,
-                    input_bytes=self.input_bytes, array_bytes=self.array_bytes,
-                    texture_rgba_bytes=self.texture_rgba_bytes, json_bytes=self.json_bytes,
-                    scope='loading only; not process RSS, evaluation or rendering')
+        with self._lock:
+            return dict(method='native-load-conservative-v1', estimated_memory_bytes=self.memory,
+                        input_bytes=self.input_bytes, array_bytes=self.array_bytes,
+                        texture_rgba_bytes=self.texture_rgba_bytes, json_bytes=self.json_bytes,
+                        scope='loading only; not process RSS, evaluation or rendering')
 
 
 @contextmanager
@@ -134,8 +138,8 @@ def bundle_admission(limits: dict, budget: LoadBudget | None = None):
         yield LoadBudget(limits)
         return
 
-    # Serialize bundle loads that share this budget so each sees prior charges.
-    with budget._bundle_lock:
+    # Keep other admissions from changing the live budget while this bundle is staged.
+    with budget._lock:
         effective = dict(budget.limits)
         for key in ('dependency_bytes', 'memory_bytes', 'archive_files'):
             effective[key] = min(effective[key], limits[key])
@@ -276,6 +280,11 @@ class _HeaderReader:
 
 def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None):
     """Inspect all headers and image dimensions without allocating NumPy arrays."""
+    with budget._lock:
+        return _scan_bundle(path, limits, budget, expected_hash)
+
+
+def _scan_bundle(path, limits, budget, expected_hash):
     size = budget.file(path)
     budget.add(size, path.name + ': immutable encoded bundle snapshot')
     with open_payload(path.parent, path.name) as (stream, _):

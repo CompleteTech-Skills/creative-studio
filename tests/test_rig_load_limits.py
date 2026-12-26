@@ -1,4 +1,5 @@
 """Real native-rig admission, aggregate budgets and immutable-source regressions."""
+from concurrent.futures import ThreadPoolExecutor, wait
 from copy import deepcopy
 from contextlib import nullcontext
 import io
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -884,6 +886,49 @@ class PartialLimitTests(unittest.TestCase):
                 self.assertEqual(budget.report(), usage)
                 self.assertEqual(budget.files, files)
                 self.assertIs(budget.limits, original)
+
+    def test_overlapping_json_read_preserves_shared_bundle_accounting(self):
+        descriptor = self.rig.manifest['geometry']
+        budget = LoadBudget(DEFAULT_LIMITS)
+        validating = Event()
+        resume_validation = Event()
+        reading = Event()
+
+        def validate_after_overlap(*args):
+            validating.set()
+            if not resume_validation.wait(10):
+                raise AssertionError('Timed out waiting to resume geometry validation.')
+            validate_geometry(*args)
+
+        def read_json(path):
+            reading.set()
+            return budget.json(path)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'extra.json'
+            path.write_bytes(b'{"extra": true}')
+            serial = LoadBudget(DEFAULT_LIMITS)
+            load_geometry(self.root, descriptor, budget=serial)
+            serial.json(path)
+
+            with (
+                patch('rig_models.validate_geometry', side_effect=validate_after_overlap),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                bundle = pool.submit(load_geometry, self.root, descriptor, budget=budget)
+                try:
+                    self.assertTrue(validating.wait(10))
+                    extra = pool.submit(read_json, path)
+                    self.assertTrue(reading.wait(10))
+                    # An unsynchronized reader can finish while the bundle is staged.
+                    wait([extra], timeout=1)
+                finally:
+                    resume_validation.set()
+                self.assertEqual(bundle.result(timeout=10).vertex_count, descriptor['vertices'])
+                self.assertEqual(extra.result(timeout=10), {'extra': True})
+
+            self.assertEqual(budget.files, serial.files)
+            self.assertEqual(budget.report(), serial.report())
 
     def test_invalid_values_are_structured_errors(self):
         for name, reader in self.readers.items():
