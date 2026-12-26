@@ -450,6 +450,10 @@ class InputTests(unittest.TestCase):
         lattice = [[(0, 0), (159, 0)]] * 2
         result, _ = squash(image, 1, pivot_xy=(0, 0), lattice=lattice)
         self.assertEqual(result.tobytes(), image.tobytes())
+        # At the default pivot, 500 - 594 * (1000 / 1188) lands just below zero.
+        centered = [[(-94, 0), (94, 0)]] * 2
+        result, _ = squash(image, 1, lattice=centered)
+        self.assertEqual(result.tobytes(), image.tobytes())
         # Even a small real shear pushes the lower right corner beyond the budget.
         with self.assertRaisesRegex(ValueError, 'cover more than'):
             squash(image, 1, pivot_xy=(0, 0), lattice=lattice, shear_x=-1e-10)

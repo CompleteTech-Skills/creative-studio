@@ -173,9 +173,9 @@ def _triangle_ink(alpha, cell):
 
 
 def _snap_edge(value):
-    """Ignore a few steps of transform roundoff, using one pixel as the scale near zero."""
+    """Snap roundoff at integer edges, including cancellation of large pivot terms."""
     nearest = round(value)
-    return nearest if abs(value - nearest) <= 4 * math.ulp(max(1., abs(value))) else value
+    return nearest if abs(value - nearest) <= max(1e-9, 4 * math.ulp(value)) else value
 
 
 def _bounds(points):
