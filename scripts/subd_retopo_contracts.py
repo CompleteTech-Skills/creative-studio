@@ -106,12 +106,20 @@ def schemas():
         for kind, document in definitions['documents'].items()}
 
 
+def _file_fields(value):
+    if value['kind'] == SURFACE:
+        yield '/cage/file/path', value['cage']['file']
+    else:
+        for name in ('source', 'output', 'base_cage', 'surface', 'sculpt'):
+            if value.get(name) is not None:
+                yield f'/{name}/path', value[name]
+    for index, item in enumerate(value.get('extensions', [])):
+        yield f'/extensions/{index}/payload/path', item['payload']
+
+
 def file_references(value):
     """Return the payloads a structurally valid document declares, in document order."""
-    files = [value['cage']['file']] if value['kind'] == SURFACE else [
-        value[name] for name in ('source', 'output', 'base_cage', 'surface', 'sculpt') if name in value]
-    files += [item['payload'] for item in value.get('extensions', [])]
-    return [item for item in files if item is not None]
+    return [item for _, item in _file_fields(value)]
 
 
 def crease_sharpness(weight):
@@ -144,7 +152,10 @@ def subdivided_counts(cage, level):
         'CAGE', 'Expected bounded whole counts for the cage.', asset='/cage')
     vertices, edges, faces, corners = (int(cage[name]) for name in names)
     # A manifold edge has one or two sides. Every vertex is used, and so has at least two edges.
-    _need(3 * faces <= corners and vertices <= edges <= corners <= 2 * edges and
+    # Open borders are disjoint loops of at least three distinct vertices.
+    boundary = 2 * edges - corners
+    _need((boundary == 0 or 3 <= boundary <= vertices) and
+          3 * faces <= corners and vertices <= edges <= corners <= 2 * edges and
           2 * edges <= vertices * (vertices - 1), 'CAGE', 'The counts cannot belong to one manifold cage.',
           asset='/cage')
     for _ in range(int(level)):
@@ -190,6 +201,7 @@ def _result(value):
     faces = triangles + quads + ngons
     spare = corners - 3 * triangles - 4 * quads
     check(faces > 0 and (spare >= 5 * ngons if ngons else spare == 0), 'Face corners must agree with the face counts.')
+    check(2 * edges <= vertices * (vertices - 1), 'Each edge needs a distinct vertex pair.', '/edges')
     check(boundary + nonmanifold <= edges, 'A defect count exceeds its element count.')
     # Each corner starts one side. Inner edges have two sides, boundary edges one, nonmanifold edges three or more.
     spare = corners - (2 * edges - boundary + nonmanifold)
@@ -199,10 +211,13 @@ def _result(value):
     check(2 <= outer <= 2 * open_edges if open_edges else outer == 0,
           'Interior vertices must agree with the boundary and nonmanifold edges.', '/interior_vertices')
     check(regular + poles == interior, 'Every interior vertex is either regular or a pole.', '/singularity_poles')
+    # Without multi-sided edges, boundary cycles may share vertices but cannot have loose ends.
+    if boundary and not nonmanifold:
+        check(3 <= outer <= boundary, 'Boundary edges must form cycles.', '/boundary_edges')
     check(value['signed_volume_m3'] is None or open_edges == 0, 'Only a closed manifold mesh has a volume.',
           '/signed_volume_m3')
     # The valences sum to 2 * edges; a used vertex has at least two edges and a regular one has four.
-    check(vertices + regular <= edges and (regular < vertices or edges == 2 * vertices),
+    check((regular == 0 or vertices >= 5) and vertices + regular <= edges and (regular < vertices or edges == 2 * vertices),
           'This many vertices of valence 4 cannot fit the edge count.', '/interior_valence4_vertices')
     for name, part, total in (('quad_ratio', quads, faces), ('interior_valence4_ratio', regular, interior)):
         ratio = part / total if total else None
@@ -291,13 +306,17 @@ def validate_contract(value):
                        asset='/' + '/'.join(map(str, error.absolute_path)))
     _SEMANTICS[kind](value)
     files, aliases = {}, {}
-    for item in file_references(value):
-        path = portable_name(item['path'])
+    for pointer, item in _file_fields(value):
+        try:
+            path = portable_name(item['path'])
+        except RigError:
+            raise RigError('RIG_PATH', 'Expected a portable relative path.', stage='subd-retopo',
+                           asset=pointer) from None
         alias = unicodedata.normalize('NFC', path).casefold()
         _need(path == unicodedata.normalize('NFC', path) and aliases.setdefault(alias, path) == path, 'PATH',
-              'Paths must use Unicode NFC and must not case-collide.', asset=path)
+              'Paths must use Unicode NFC and must not case-collide.', asset=pointer)
         _need(files.setdefault(path, item) == item, 'HASH_CONFLICT', 'Conflicting records for the same path.',
-              asset=path)
+              asset=pointer)
     separate = [value[name]['path'] for name in _SEPARATE.get(kind, ()) if value[name] is not None]
     _need(len(set(separate)) == len(separate), 'PATH', 'Each of these files needs its own path.',
           expected=list(_SEPARATE.get(kind, ())))

@@ -130,6 +130,11 @@ class ContractTests(unittest.TestCase):
         json.dumps(result, allow_nan=False)
         return result
 
+    def test_models_links_to_contract_guide(self):
+        lines = (ROOT / 'SKILL.md').read_text(encoding='utf-8').splitlines()
+        models = next(line for line in lines if '**Models:**' in line)
+        self.assertIn('](references/subd-retopo-contracts.md)', models)
+
     def test_valid_records_are_returned_unchanged(self):
         for build in RECORDS:
             value = build()
@@ -238,7 +243,8 @@ class ContractTests(unittest.TestCase):
 
     def test_cage_counts_must_belong_to_one_manifold_mesh(self):
         for changes in (dict(edges=11), dict(edges=25, face_corners=24), dict(face_corners=17), dict(vertices=13),
-                        dict(vertices=4), dict(faces=9)):
+                        dict(vertices=4), dict(faces=9), dict(face_corners=23), dict(face_corners=22),
+                        dict(edges=17)):
             with self.subTest(changes=changes):
                 value = surface()
                 value['cage'].update(changes)
@@ -298,6 +304,16 @@ class ContractTests(unittest.TestCase):
                 validate_contract(report(faces))
         self.assertEqual(count(grid(3, 4, wrap=True))['singularity_poles'], 0)
         self.assertIsNone(count([(0, 1, 2, 3)])['interior_valence4_ratio'])
+
+    def test_report_edges_need_distinct_endpoints(self):
+        value = report(TETRAHEDRON)
+        value['result'].update(interior_valence4_vertices=1, singularity_poles=3, interior_valence4_ratio=.25)
+        self.rejects(value, 'TOPOLOGY', '/result/interior_valence4_vertices')
+        value = report(TETRAHEDRON)
+        value['result'].update(edges=9, triangles=6, face_corners=18)
+        self.rejects(value, 'TOPOLOGY', '/result/edges')
+        value['result'].update(vertices=5, edges=10, boundary_edges=2, interior_vertices=2, singularity_poles=2)
+        self.rejects(value, 'TOPOLOGY', '/result/boundary_edges')
 
     def test_report_counts_must_agree(self):
         # The refined cube has 26 vertices, 48 edges and 24 quads; 18 vertices are regular and 8 are poles.
@@ -463,6 +479,7 @@ class CommandTests(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             status = subd_retopo.main(list(args))
+        self.assertNotIn('private-prefix', errors.getvalue().lower())
         return status, json.loads((errors if status else output).getvalue())
 
     def validate(self, *args):
@@ -524,6 +541,38 @@ class CommandTests(unittest.TestCase):
         self.rejects('SUBD_RETOPO_PATH', '--root', str(self.root / 'out'))
         self.manifest.unlink()
         self.rejects('RIG_MISSING_ASSET')
+
+    def test_path_errors_hide_names_on_stderr(self):
+        name = 'private-prefix/sculpt.glb'
+        source = record(name)
+        for value, code, pointer in (
+                (report(source=record('private-prefix/cafe\u0301.glb')), 'PATH', '/source/path'),
+                (report(source=source, output=record(name.upper())), 'PATH', '/output/path'),
+                (report(source=source, extensions=[dict(namespace='test', payload=record(name, b'other'))]),
+                 'HASH_CONFLICT', '/extensions/0/payload/path')):
+            self.write(value)
+            self.assertEqual(self.rejects('SUBD_RETOPO_' + code)['asset'], pointer)
+        self.write(report(source=source))
+        (self.root / 'private-prefix').mkdir()
+        self.rejects('RIG_MISSING_ASSET')
+        (self.root / name).write_bytes(b'changed')
+        self.rejects('SUBD_RETOPO_HASH')
+        (self.root / name).write_bytes(b'')
+        self.rejects('SUBD_RETOPO_SIZE')
+        self.manifest = self.root / 'private-prefix.'
+        self.rejects('RIG_PATH')
+        self.manifest = self.root / 'private-prefix.json'
+        self.rejects('RIG_MISSING_ASSET')
+        self.rejects('SUBD_RETOPO_PATH', '--root', str(self.root / 'out'))
+
+    def test_validate_rejects_a_symlink_loop(self):
+        link = self.root / 'sculpt.glb'
+        link.unlink()
+        try:
+            link.symlink_to(link.name)
+        except OSError:
+            self.skipTest('symbolic links are unavailable')
+        self.assertNotIn(link.name, json.dumps(self.rejects('RIG_SYMLINK')))
 
     def test_operating_system_errors_hide_the_local_path(self):
         with mock.patch('os.open', side_effect=PermissionError(13, 'Permission denied', str(self.manifest))):

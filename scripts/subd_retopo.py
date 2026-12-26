@@ -27,7 +27,7 @@ def _verified(root, name, record, keep):
     digest, remaining, kept = hashlib.sha256(), int(record['bytes']), []
     with open_payload(root, name) as (stream, info):
         require(info.st_size == record['bytes'], 'SUBD_RETOPO_SIZE', 'File size does not match its declaration.',
-                asset=name, stage='subd-retopo', expected=record['bytes'], observed=info.st_size)
+                stage='subd-retopo', expected=record['bytes'], observed=info.st_size)
         # Stop at the declared size; open_payload then rejects a file that grew meanwhile.
         while remaining and (chunk := stream.read(min(1024 * 1024, remaining))):
             remaining -= len(chunk)
@@ -35,7 +35,7 @@ def _verified(root, name, record, keep):
             if keep:
                 kept.append(chunk)
     require(digest.hexdigest() == record['sha256'], 'SUBD_RETOPO_HASH',
-            'File content does not match its declared SHA-256.', asset=name, stage='subd-retopo')
+            'File content does not match its declared SHA-256.', stage='subd-retopo')
     return b''.join(kept)
 
 
@@ -46,7 +46,7 @@ def validate_file(path, root=None):
     root = Path(os.path.realpath(root)) if root is not None else directory
     require(root.is_dir(), 'SUBD_RETOPO_ROOT', 'Choose an existing project directory.', stage='subd-retopo')
     require(directory.is_relative_to(root), 'SUBD_RETOPO_PATH', 'Record is outside the selected project root.',
-            asset=path.name, stage='subd-retopo')
+            stage='subd-retopo')
     with open_payload(root, (directory / path.name).relative_to(root).as_posix()) as (stream, _):
         # decode_json rejects anything over the shared limit.
         value = validate_contract(decode_json(stream.read(MAX_JSON_BYTES + 1)))
@@ -67,6 +67,11 @@ def _error(exc):
     """Drop text that can hold a local path: operating-system messages and repeated JSON keys."""
     cause = exc if isinstance(exc, OSError) else exc.__cause__
     report = getattr(exc, 'report', dict(code='SUBD_RETOPO_IO'))
+    # Shared payload errors identify the file by name. Contract errors use field pointers.
+    if report.get('stage') == 'rig':
+        report = dict(report, asset=None)
+        if report['code'] == 'RIG_PATH':
+            return dict(report, message='Expected a portable path within the project.')
     if isinstance(cause, OSError):
         return dict(report, message='Cannot read the file or folder: ' + (cause.strerror or type(cause).__name__))
     if report['code'] == 'RIG_JSON_DUPLICATE':
