@@ -76,6 +76,13 @@ and the PNG chunk. Convert such a frame to sRGB first. What counts as sRGB:
 | `iCCP` | one profile up to 1 MiB after decompression that changes each RGB channel by at most 2 of 255 when converted to sRGB, across the reference grid and every pixel in the frame |
 | `mDCV`, `mDCv`, `cLLI`, `cLLi` | none, they describe HDR pictures |
 
+Only frames with an `iCCP` chunk require Pillow with Little CMS 2. Install the
+official Pillow wheel with `python -m pip install --only-binary=Pillow -r requirements-delivery.txt`.
+For source builds, install the Little CMS 2 development headers before building
+Pillow. Check the active environment with `python -c "from PIL import features; print(features.check_module('littlecms2'))"`.
+If it prints `False`, reinstall Pillow with Little CMS support. The reader
+reports the frame index and `iCCP` chunk when this dependency is missing.
+
 The ICC reference grid uses all RGB combinations of multiples of 15 from 0
 through 255. The frame comparison uses the decoded pixels in bounded batches.
 Both comparisons use the relative colorimetric intent and the intent declared

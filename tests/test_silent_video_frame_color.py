@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 import zlib
 
-from PIL import Image, ImageChops, ImageCms
+from PIL import Image, ImageChops, ImageCms, features
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import silent_video as video
@@ -352,6 +352,19 @@ class FrameColor(unittest.TestCase):
                             source['frames'][0].update(sha256=hashlib.sha256(frame).hexdigest(), bytes=len(frame))
                             self.assert_rejected_on_read(names, video.make_request(source),
                                                          r'not sRGB at index 0 \(PNG iCCP chunk\)')
+
+    def test_missing_little_cms_only_blocks_icc_frames(self):
+        color = iccp(icc_profile(*SRGB_COLORANTS, SRGB_CURVE))
+        frames = [tagged(self.plain[0], SRGB), tagged(self.plain[1], color)]
+        names = self.write(frames)
+        request = video.make_request(video.build_source(self.root, names, FPS))
+        message = r'index 1 .*PNG iCCP chunk.*requires Pillow with Little CMS'
+        with patch.object(features, 'check_module', return_value=False):
+            self.assert_rejected_on_read(names, request, message)
+        # Pillow can defer the backend import error until the profile is opened.
+        video._srgb_transforms.cache_clear()
+        with patch.object(ImageCms, 'ImageCmsProfile', side_effect=ImportError):
+            self.assert_rejected_on_read(names, request, message)
 
     def test_duplicate_icc_chunks_are_refused_before_decoding(self):
         color = iccp(icc_profile(*SRGB_COLORANTS, SRGB_CURVE))

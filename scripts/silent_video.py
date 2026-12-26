@@ -27,7 +27,7 @@ import tempfile
 import time
 import zlib
 
-from PIL import Image, ImageChops, ImageCms
+from PIL import Image, ImageChops, ImageCms, features
 from atomic_publish import (_rename_no_replace, pinned_directory, private_stage,
                             private_stage_supported)
 from production_contracts import _structural, read_json
@@ -218,7 +218,7 @@ def _srgb_transforms(profile):
                     return None
                 transforms.append(transform)
         return tuple(transforms)
-    except (ImageCms.PyCMSError, ImportError, OSError, TypeError, ValueError):
+    except (ImageCms.PyCMSError, OSError, TypeError, ValueError):
         return None
 
 
@@ -283,7 +283,13 @@ def _check_png_color(data, index):
             raise _color_error(index, kind)
     if icc_bounds is None:
         return ()
-    transforms = _icc_chunk_transforms(data, *icc_bounds)
+    try:
+        if not features.check_module('littlecms2'):
+            raise ImportError('littlecms2')
+        transforms = _icc_chunk_transforms(data, *icc_bounds)
+    except ImportError as exc:
+        raise ValueError(f'source frame at index {index} (PNG iCCP chunk) '
+                         'requires Pillow with Little CMS support') from exc
     if transforms is None:
         raise _color_error(index, b'iCCP')
     return transforms
