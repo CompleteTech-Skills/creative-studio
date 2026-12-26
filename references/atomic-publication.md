@@ -7,8 +7,8 @@ operations. Optional `source_dir_fd` and `destination_dir_fd` must be supplied
 together, identify open directories, and use basenames without traversal.
 
 Publication requires a drive and operating system that support an atomic
-exclusive rename, so a destination is never replaced. If the operation is not
-unsupported by the drive, publication fails with a drive diagnostic; choose a
+exclusive rename, so a destination is never replaced. If the drive does not
+support the operation, publication fails with a drive diagnostic; choose a
 folder on another drive. Some network or WSL-mounted drives may lack this
 support. If the operating system or C library lacks the operation, publication
 reports that it is unavailable on the system. No fallback rename is used, and

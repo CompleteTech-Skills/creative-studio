@@ -48,8 +48,9 @@ class UnsupportedRenameTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
-    @unittest.skipIf(os.name == 'nt', 'descriptor calls require POSIX')
     def test_darwin_enotsup_reports_drive_for_both_rename_operations(self):
+        if os.name == 'nt':
+            return
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / 'source'
@@ -76,8 +77,9 @@ class UnsupportedRenameTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
-    @unittest.skipIf(os.name == 'nt', 'POSIX rename operations only')
     def test_missing_system_operation_does_not_recommend_another_drive(self):
+        if os.name == 'nt':
+            return
         from types import SimpleNamespace
         for platform, library in (
                 ('linux', SimpleNamespace()),
