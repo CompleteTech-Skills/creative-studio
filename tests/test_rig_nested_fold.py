@@ -1,0 +1,70 @@
+"""Regression for matched nonclosed chains with consecutive near-pi folds."""
+import math
+import unittest
+
+import numpy as np
+
+from rig_ik import match_fk_to_ik, solve_ik
+from rig_skeleton import evaluate_fk, neutral_pose
+from rig_skinning import evaluate_deformation
+from test_rig_fold_matching_boundaries import chain, quaternion, skinned_rig
+from test_rig_math import chain_skeleton
+
+
+class NestedFoldTests(unittest.TestCase):
+    def test_equal_nested_folds_preserve_transforms_and_blended_geometry(self):
+        skeleton = chain_skeleton(4)
+        rig = skinned_rig(skeleton)
+        for gap in (5e-9, 5e-8, 5e-7, 1e-3):
+            for translation in ([0., 0., 0.], [3., -2., 5.]):
+                with self.subTest(gap=gap, translation=translation):
+                    pose = neutral_pose(skeleton)
+                    pose['bones']['b0'] = dict(translation=translation, rotation=quaternion([.3, .2, 1], .61))
+                    for name in ('b1', 'b2'):
+                        pose['bones'][name] = dict(rotation=quaternion([1, 0, 0], math.pi-gap))
+                    before = evaluate_fk(skeleton, pose)
+                    vertices = evaluate_deformation(rig, pose)['boundary-mesh']['positions']
+                    declaration = chain(4)
+                    targets = match_fk_to_ik(skeleton, pose, declaration)
+                    result = solve_ik(skeleton, pose, declaration, **targets)
+                    after = evaluate_fk(skeleton, result.pose)
+                    self.assertTrue(result.converged, result.report())
+                    for name in before:
+                        np.testing.assert_allclose(after[name], before[name], rtol=0, atol=1e-10)
+                    np.testing.assert_allclose(evaluate_deformation(rig, result.pose)['boundary-mesh']['positions'], vertices, rtol=0, atol=1e-10)
+
+    def test_changed_controls_and_constraints_still_apply(self):
+        skeleton = chain_skeleton(4)
+        pose = neutral_pose(skeleton)
+        pose['bones']['b0'] = dict(rotation=quaternion([.3, .2, 1], .61))
+        for name in ('b1', 'b2'):
+            pose['bones'][name] = dict(rotation=quaternion([1, 0, 0], math.pi-5e-7))
+        declaration = chain(4)
+        targets = match_fk_to_ik(skeleton, pose, declaration)
+        before = evaluate_fk(skeleton, pose)
+        changed = dict(targets)
+        changed['pole'] = (np.array(targets['pole']) + [0., .2, .3]).tolist()
+        result = solve_ik(skeleton, pose, declaration, **changed)
+        after = evaluate_fk(skeleton, result.pose)
+        self.assertGreater(max(np.linalg.norm(after[name] - before[name]) for name in before), .01)
+        changed = dict(targets)
+        changed['target'] = (np.array(targets['target']) + [.1, 0., 0.]).tolist()
+        result = solve_ik(skeleton, pose, declaration, **changed)
+        self.assertGreater(result.iterations, 0)
+        limit = dict(schema_version=1, id='bend-limit', bone='b1', type='hinge',
+                     axis=[1, 0, 0], minimum=0., maximum=.4)
+        result = solve_ik(skeleton, pose, declaration, **targets, constraints=[limit])
+        self.assertTrue(any(item['constraint'] == 'bend-limit' for item in result.constraints_applied))
+        actual = evaluate_fk(skeleton, result.pose)['b3'][:3, 3]
+        self.assertAlmostEqual(result.residual_m, np.linalg.norm(actual - targets['target']), delta=1e-12)
+        self.assertFalse(result.converged)
+
+    def test_unequal_fold_uses_normal_solver_path(self):
+        skeleton = chain_skeleton(4)
+        pose = neutral_pose(skeleton)
+        pose['bones']['b0'] = dict(rotation=quaternion([.3, .2, 1], .61))
+        pose['bones']['b1'] = dict(rotation=quaternion([1, 0, 0], math.pi-.001))
+        pose['bones']['b2'] = dict(rotation=quaternion([1, 0, 0], math.pi-.0002))
+        declaration = chain(4)
+        result = solve_ik(skeleton, pose, declaration, **match_fk_to_ik(skeleton, pose, declaration))
+        self.assertGreater(result.iterations, 0)

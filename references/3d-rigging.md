@@ -389,6 +389,14 @@ construct the elbow along that pole from an open seed.
 Runtime segment-length checks, joint limits, endpoint orientation, actual
 residuals and bounded convergence reporting remain authoritative.
 
+For nonclosed FABRIK chains with a short intermediate neighbor axis, a target
+and pole exactly matching the seed can retain that seed when its interior pole
+projections agree within a floating-point uncertainty bound. This avoids
+amplifying roundoff in nested near-pi folds. Edited controls still take the
+normal solver path, and constraints and endpoint orientation still run. The
+single-pole contract for unequal nested folds remains an owner design decision;
+this numerical safeguard does not establish preservation for those cases.
+
 Twelve independent boundary tests exercise ordinary near-folded matching,
 small segments at large world translations, both explicit backfolded pole
 directions, actual blended skinning, length limits and the native orientation/

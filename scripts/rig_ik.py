@@ -350,6 +350,44 @@ def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str)
                 len(constraints))
 
 
+def _matched_nested_fold(points, target, pole):
+    """Recognize an already satisfied pole when its neighbor axes are ill-conditioned."""
+    if not np.array_equal(points[-1], target):
+        return False
+    axes = [points[i+1] - points[i-1] for i in range(1, len(points)-1)]
+    lengths = [np.linalg.norm(axis) for axis in axes]
+    segment_scale = max(np.linalg.norm(points[i+1] - points[i]) for i in range(len(points)-1))
+    if not any(1e-8 <= length < .01 * segment_scale for length in lengths):
+        return False
+    # Only admit the actual matching pole, not an independently edited pole.
+    reach = np.linalg.norm(target-points[0])
+    if reach <= 1e-9:
+        return False
+    expected = points[0] + _pole_perpendicular(unit(target-points[0]), points[0], points[1]) * max(reach, MIN_MATCHING_POLE_DISTANCE)
+    if not np.array_equal(pole, expected):
+        return False
+    # Subtracting world points perturbs the neighbor axis; normalizing that
+    # axis and the pole projection amplifies the error by their lengths.
+    scale = max(1., float(np.max(np.abs(points))), float(np.max(np.abs(pole))))
+    rounding = 64 * np.finfo(float).eps * scale
+    for i, (axis, length) in enumerate(zip(axes, lengths), 1):
+        if length < 1e-8:
+            continue
+        axis = axis / length
+        joint = points[i] - points[i-1]
+        toward = pole - points[i-1]
+        joint -= axis * np.dot(joint, axis)
+        toward -= axis * np.dot(toward, axis)
+        jlen, plen = np.linalg.norm(joint), np.linalg.norm(toward)
+        if jlen == 0 or plen == 0 or np.dot(joint, toward) <= 0:
+            return False
+        sine = np.linalg.norm(np.cross(joint, toward)) / (jlen * plen)
+        uncertainty = rounding * (1 + np.linalg.norm(pole-points[i-1]) / length) / plen
+        if sine > min(.99, uncertainty):
+            return False
+    return True
+
+
 def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
              constraints=(), orientation=None) -> IKResult:
     validate_chain(skeleton, chain)
@@ -397,9 +435,10 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
                     and np.linalg.norm(points[-1]-target) <= tolerance
                     and pole_length > 1e-9
                     and np.linalg.norm(pole_direction-unit(points[1]-origin)) <= 8*np.finfo(float).eps)
-    if matched_fold:
-        # A closed chain has no endpoint axis from which to reconstruct its
-        # interior. Keep its authoritative matched seed, then run the same
+    matched_nested = (chain['solver'] == 'fabrik' and
+                      _matched_nested_fold(points, target, pole))
+    if matched_fold or matched_nested:
+        # Keep the already matched seed, then run the same
         # constraint/orientation pass and residual checks as every other solve.
         result, changes = apply_pass(result)
     elif (distance <= 1e-9 and np.linalg.norm(points[-1]-origin) <= 1e-9
