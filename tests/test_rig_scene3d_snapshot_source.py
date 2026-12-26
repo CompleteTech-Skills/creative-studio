@@ -308,6 +308,26 @@ class ReplacedVersionSnapshots(unittest.TestCase):
                 self.assertEqual(len(again['inventory']), len(saved['inventory']))
                 self.assertNotIn(saved['active_scene']['path'], again['inventory'])
 
+    def test_independent_evidence_lock_keeps_replaced_scene_and_shot(self):
+        self.remove_render()
+        project = load_project(self.source)['project']
+        before = self.files(self.source)
+        for field in ('shots', 'scenes'):
+            with self.subTest(field=field):
+                pinned = deepcopy(project)
+                evidence = dict(project[field][0], kind='evidence', id='approved-take')
+                pinned['dependency_lock'].append(evidence)
+                self.rewrite(pinned)
+                folder, saved = self.edit(self.source, field)
+                reopened = load_project(folder)['project']
+                self.assertIn(evidence, reopened['dependency_lock'])
+                for group in ('scenes', 'shots'):
+                    original = project[group][0]
+                    self.assertIn(original, reopened[group])
+                    path = original['path']
+                    self.assertNotIn(path, saved['left_out'])
+                    self.assertEqual((folder/path).read_bytes(), before[path])
+
     def test_older_snapshot_with_its_history_opens_and_stops_growing(self):
         self.remove_render()
         folder, scene = self.source, 'example-scene.json'

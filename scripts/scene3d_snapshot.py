@@ -141,9 +141,12 @@ def _leave_out_replaced(project, documents, replaced):
     # A filename and digest cannot prove who authored a provenance input.
     # Preserve these inputs, including history from older snapshots.
     lists = ('scenes', 'shots', 'dependency_lock')
-    without = {**project, **{field: [r for r in project[field] if r['path'] not in replaced] for field in lists}}
+    # An independent lock (for example, evidence) can name the same bytes.
+    without = project.copy()
+    for field in lists:
+        without[field] = [r for r in project[field] if r != replaced.get(r['path'])]
     needed = _reachable(without, documents)
-    if needed & replaced:
+    if needed & replaced.keys():
         needed = _reachable(project, documents)
     else:
         project.update({field: without[field] for field in lists})
@@ -425,7 +428,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
     project = deepcopy(bundle['project'])
     active_scene = None
     additions = []
-    replaced = set()
+    replaced = {}
 
     def check_supplied_version(document):
         if keep_replaced or document['kind'] not in ('scene3d-scene', 'scene3d-shot'):
@@ -514,7 +517,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
             replacement['provenance']['inputs'].append(dict(path=scene_path, sha256=original_sha256))
         else:
             replacement['provenance']['tool'] += ' from sha256:'+original_sha256
-        replaced.add(scene_path)
+        replaced[scene_path] = _file_reference(original, files[scene_path], scene_path)
         active_scene = add_document(replacement, replacement_path)
         project['scenes'].append(active_scene)
         # Existing shots remain valid against the retained old scene; new exact
@@ -528,7 +531,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
                 (d for d in documents.values() if d['kind'] == 'scene3d-shot'), shot['id'], files)
             shot['scene'] = deepcopy(active_scene)
             project['shots'].append(add_document(shot, shot_path))
-            replaced.add(reference['path'])
+            replaced[reference['path']] = reference
     original_project = files['project.json']
     original_project_sha256 = hashlib.sha256(original_project).hexdigest()
     project['version'] = project_version or version_patch(project['version'])
