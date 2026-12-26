@@ -327,12 +327,17 @@ def _shout(rect, side):
 _BODIES = {'speech': _speech, 'thought': _thought, 'shout': _shout}
 
 
-def _inside(rect, radius, x, y):
-    """Is a point inside a rounded rectangle?"""
+def _distance(rect, radius, x, y):
+    """Distance from a point to a rounded rectangle, negative or zero inside it."""
     core = _inset(rect, radius)
     dx, dy = (max(low - value, 0, value - high) for value, low, high in
               ((x, core.left, core.right), (y, core.top, core.bottom)))
-    return math.hypot(dx, dy) <= radius
+    return math.hypot(dx, dy) - radius
+
+
+def _inside(rect, radius, x, y):
+    """Is a point inside a rounded rectangle?"""
+    return _distance(rect, radius, x, y) <= 0
 
 
 def _tail(style, body, side, speaker, frame, outline):
@@ -365,13 +370,15 @@ def _tail(style, body, side, speaker, frame, outline):
             return target
         return tuple(value + radius * step / distance_to_target for value, step in zip(center, toward))
 
+    # The outline is painted around the body, so the tail starts where the painted outline ends.
+    paint = _inset(body.edge[0], -outline), body.edge[1] + outline
     leave, outer = 0., reach
-    if not _inside(*body.edge, *target):
+    if not _inside(*paint, *target):
         for _ in range(40):
             between = (leave + outer) / 2
-            leave, outer = (between, outer) if _inside(*body.edge, *at(between)) else (leave, between)
+            leave, outer = (between, outer) if _inside(*paint, *at(between)) else (leave, between)
     room = reach - outer
-    if room < max(4, 3 * outline):
+    if room < max(3, 2 * outline):
         raise ValueError('no room for a tail: speaker_xy must lie outside the bubble, not right beside it, '
                          'and the bubble must not touch the frame edge on that side')
     if style != 'thought':
@@ -398,23 +405,27 @@ def _tail(style, body, side, speaker, frame, outline):
             front = along - radius
             # Leave equal gaps when possible. Projecting onto the ray gives a safe gap even at an angle.
             end = min(end - 2 * radius - spacing, front - min_gap)
-        return dots, front
+        return dots
+
+    def clearance(dots):
+        # The true gap between the painted dots and the painted body, however slanted the tail.
+        return min(_distance(*paint, *center) - radius for center, radius in dots)
 
     biggest = min(1, room / (2 * sum(radii) + 3 * gap))
     smallest = 1.5 * outline / radii[-1]
-    dots, front = place_dots(biggest)
-    if front < outer + min_gap and biggest > smallest:
+    dots = place_dots(biggest)
+    if clearance(dots) < min_gap and biggest > smallest:
         # Near a corner the shifted dots may need the same shrinking used for a short tail.
         low, high = smallest, biggest
         for _ in range(20):
             scale = (low + high) / 2
-            if place_dots(scale)[1] < outer + min_gap:
+            if clearance(place_dots(scale)) < min_gap:
                 high = scale
             else:
                 low = scale
         biggest = low
-        dots, front = place_dots(biggest)
-    if biggest < smallest or front < outer + min_gap:
+        dots = place_dots(biggest)
+    if biggest < smallest or clearance(dots) < min_gap:
         raise ValueError('no room for the dots of a thought tail: move the bubble away from speaker_xy '
                          'or use a thinner outline')
     rings = [_dot(*center, radius - outline) for center, radius in reversed(dots)]

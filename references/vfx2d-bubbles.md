@@ -34,7 +34,7 @@ Give a speaker point just beside the mouth or head to keep the tail clear of the
 
 - Near an edge or corner, the tail can end slightly inside the frame to make room for the outline. For an in-frame speaker, it stops short by at most the outline thickness, plus the radius of the last dot for a thought tail, within rounding to hundredths of a pixel.
 - For a speaker outside the frame, the tail aims at the first frame edge in that direction. The same clearance applies there. `tail_tip` records the point reached by the tail's outline in both cases.
-- The command reports an error when the speaker is inside the bubble or there is too little room for the tail. Thought tails need more space for their dots, about 40 pixels with the default outline.
+- The command reports an error when the speaker is inside the bubble or its outline, or there is too little room for the tail beyond the outline. The room is measured along the tail, so a slanted tail needs a speaker farther from the bubble. Thought tails need more space for their dots, about 40 pixels beyond the outline when it is straight and the outline is the default; the dots keep a gap from the cloud and its outline, or the command refuses.
 
 ## What the result guarantees
 

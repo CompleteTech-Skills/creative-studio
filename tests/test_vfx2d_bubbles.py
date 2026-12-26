@@ -221,7 +221,7 @@ class TailTests(unittest.TestCase):
                 self.assertAlmostEqual(gap(edges([tail]), *tip), record['outline'], delta=.05)
 
     def test_corner_clearance_keeps_the_thought_dots_separate(self):
-        svg, _, record = draw('Hm', style='thought', frame=(720, 560), bubble_rect=(179, 216, 681, 537),
+        svg, _, record = draw('Hm', style='thought', frame=(900, 700), bubble_rect=(300, 300, 860, 660),
                               speaker_xy=(2, 2), outline=31)
         dots = []
         for ring in paths(svg)[1][-3:]:
@@ -278,6 +278,61 @@ class TailTests(unittest.TestCase):
         self.assertEqual(len(dots), 3)
         with self.assertRaisesRegex(ValueError, 'dots'):
             draw('Hm', style='thought', speaker_xy=(130, 132))
+
+    def test_speaker_inside_the_outline_of_a_wide_bubble_is_refused(self):
+        # The bottom stroke of this bubble spans y=110 to 120. A shallow tail
+        # travels far beyond y=110 before it reaches a point inside the stroke.
+        for style in STYLES:
+            for y in (111, 115, 118, 119.5):
+                with self.subTest(style=style, y=y), self.assertRaisesRegex(ValueError, 'no room for'):
+                    draw('Hi', style=style, frame=(1600, 300), bubble_rect=(0, 0, 1600, 120),
+                         speaker_xy=(1500, y), outline=10)
+        svg, _, record = draw('Hi', frame=(1600, 300), bubble_rect=(0, 0, 1600, 120), speaker_xy=(1500, 160), outline=10)
+        self.assertLess(math.dist(record['tail_tip'], (1500, 160)), .01)
+
+    def test_painted_outline_is_not_counted_as_room_for_a_grazing_tail(self):
+        # Just below the painted edge a grazing tail has barely any visible length.
+        for style in STYLES:
+            for y in (120.5, 122, 123):
+                with self.subTest(style=style, y=y), self.assertRaisesRegex(ValueError, 'no room for'):
+                    draw('Hi', style=style, frame=(1600, 300), bubble_rect=(0, 0, 1600, 120),
+                         speaker_xy=(1500, y), outline=10)
+
+    def test_first_thought_dot_keeps_a_gap_from_the_painted_cloud(self):
+        def clearance(svg, outline):
+            """Gap between the painted first dot and the painted cloud."""
+            *cloud, first, _, _ = paths(svg)[1]
+            xs, ys = zip(*first)
+            near = 2 * outline + 5
+            close = [(a, b) for a, b in edges(cloud) if min(a[0], b[0]) < max(xs) + near and max(a[0], b[0]) > min(xs) - near
+                     and min(a[1], b[1]) < max(ys) + near and max(a[1], b[1]) > min(ys) - near]
+            nearby = [point for ring in cloud for point in ring if (min(xs) - near < point[0] < max(xs) + near
+                                                                  and min(ys) - near < point[1] < max(ys) + near)]
+            first_edges = edges([first])
+            return min(min(gap(close, *point) for point in first), min((gap(first_edges, *point) for point in nearby), default=math.inf)) - 2 * outline
+
+        # Squeezed into the corner, these dots would lie over the cloud, so the tail is refused.
+        with self.assertRaisesRegex(ValueError, 'no room for the dots'):
+            draw('Hm', style='thought', frame=(720, 560), bubble_rect=(179, 216, 681, 537), speaker_xy=(2, 2), outline=31)
+        # The cloud's stroke reaches y=110 here, so 149 leaves 39 pixels for the three dots.
+        with self.assertRaisesRegex(ValueError, 'no room for'):
+            draw('Hi', style='thought', speaker_xy=(130, 149), outline=3)
+        svg, _, _ = draw('Hi', style='thought', speaker_xy=(130, 156), outline=3)
+        self.assertGreater(clearance(svg, 3), 0)
+        checked = 0
+        for outline in (1, 3, 6):
+            for x in range(10, 311, 50):
+                for y in (118, 140, 160, 195):
+                    for speaker in ((x, y), (x, 5)):
+                        try:
+                            svg, _, _ = draw('Hi', style='thought', speaker_xy=speaker, outline=outline)
+                        except ValueError as error:
+                            self.assertRegex(str(error), 'no room for')
+                            continue
+                        checked += 1
+                        with self.subTest(outline=outline, speaker=speaker):
+                            self.assertGreater(clearance(svg, outline), 0)
+        self.assertGreater(checked, 40)
 
 
 class TextTests(unittest.TestCase):
