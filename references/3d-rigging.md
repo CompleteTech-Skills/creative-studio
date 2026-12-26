@@ -251,8 +251,10 @@ Archive creation requires a new destination and holds the run writer lock. It st
 
 Archive inventory covers every included file, hash and size. Restoration rejects path escapes, aliases/collisions, links, encrypted/special files, excessive expansion and unexpected/missing members, verifies all bytes in a fresh temporary directory, loads the actual rig, then promotes the directory. A restored fixture is evaluated again by the demonstration gate. Repeated demo verification writes new archives beneath a fresh `packages/verification-*` directory and records those exact relative paths, preserving previously retained packages.
 
-Malformed outer ZIPs and corrupt streams report `RIG_ARCHIVE_FORMAT`. Unavailable
-or unsupported outer codecs report `RIG_ARCHIVE_CODEC`. Stored, deflate, BZIP2
+Restore reports `RIG_ARCHIVE_FORMAT` for outer ZIP parsing and decompression
+errors detected by the ZIP reader. A truncated stream trailer can go undetected
+if the reader returns the complete payload and all integrity checks pass.
+Unavailable or unsupported outer codecs report `RIG_ARCHIVE_CODEC`. Stored, deflate, BZIP2
 and LZMA outer members remain supported when their Python codecs are available.
 Native bundles use the loader's stored/deflate policy. Native ZIP format, read
 and decompression failures report `RIG_BINARY`. Metadata parsing and validation

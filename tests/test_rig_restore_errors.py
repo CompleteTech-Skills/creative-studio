@@ -113,6 +113,12 @@ class RestoreErrorTests(unittest.TestCase):
         self.reject(b'not a zip archive','malformed')
         self.reject(self.original[:-30],'truncated')
 
+    def test_malformed_zip_inside_unrelated_oserror_handler(self):
+        try:
+            raise OSError(errno.EIO, "unrelated caller error")
+        except OSError:
+            self.reject(b"not a zip archive", "caller-error")
+
     def test_empty_zip_reaches_inventory_validation(self):
         archive = self.root / 'empty-archive.zip'
         with zipfile.ZipFile(archive, 'w'):

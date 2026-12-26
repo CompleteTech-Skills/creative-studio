@@ -52,6 +52,10 @@ def zip_read_scope(path, *, member=None, compression=None, code='RIG_BINARY_FORM
         raise
 
 
+class _DirectoryIOError(Exception):
+    """Carry a stream failure past zipfile's internal OSError handlers."""
+
+
 class _ZipInput:
     def __init__(self, stream):
         self.stream = stream
@@ -61,6 +65,24 @@ class _ZipInput:
     def __getattr__(self, name):
         return getattr(self.stream, name)
 
+    def _directory_io(self, operation, *args):
+        try:
+            return operation(*args)
+        except OSError as exc:
+            if exc.errno is not None:
+                raise _DirectoryIOError() from exc
+            raise
+
+    def read(self, size=-1):
+        if self.reading_directory:
+            return self._directory_io(self.stream.read, size)
+        return self.stream.read(size)
+
+    def tell(self):
+        if self.reading_directory:
+            return self._directory_io(self.stream.tell)
+        return self.stream.tell()
+
     def seek(self, offset, whence=os.SEEK_SET):
         if not self.reading_directory:
             return self.stream.seek(offset, whence)
@@ -69,14 +91,7 @@ class _ZipInput:
         # byte zero. Let zipfile handle that case without an OS-specific errno.
         if whence == os.SEEK_END and self.end is not None and self.end + offset < 0:
             raise OSError('ZIP directory probe before the start of the file')
-        try:
-            position = self.stream.seek(offset, whence)
-        except OSError as exc:
-            if exc.errno is not None:
-                # zipfile can discard seek OSErrors. Carry the original error
-                # through the constructor as the cause of BadZipFile.
-                raise zipfile.BadZipFile('ZIP directory seek failed') from exc
-            raise
+        position = self._directory_io(self.stream.seek, offset, whence)
         if whence == os.SEEK_END:
             self.end = position - offset
         return position
@@ -90,12 +105,8 @@ def open_zip_reader(path, **diagnostics):
         with zip_read_scope(path, **diagnostics):
             try:
                 archive = zipfile.ZipFile(reader)
-            except zipfile.BadZipFile as exc:
-                # zipfile also wraps some read OSErrors without an explicit cause.
-                cause = exc.__cause__ or exc.__context__
-                if isinstance(cause, OSError) and cause.errno is not None:
-                    raise cause from None
-                raise
+            except _DirectoryIOError as exc:
+                raise exc.__cause__ from None
             except NotImplementedError as exc:
                 raise RigError(diagnostics.get('code','RIG_BINARY_FORMAT'),
                     'ZIP input requires unsupported extraction features.',
