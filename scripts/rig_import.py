@@ -13,7 +13,7 @@ import numpy as np
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, require, slug, timestamp
 from rig_geometry import analyze_geometry, vertex_normals
-from rig_gltf import GltfDocument, _index, node_matrix, read_gltf, scene_graph
+from rig_gltf import GltfDocument, _index, fixture_from_extras, node_matrix, read_gltf, scene_graph
 from rig_math import decompose, transform_points
 from rig_models import Geometry, Mesh, SkinWeights, TextureImage, validate_geometry
 from rig_skeleton import validate_skeleton
@@ -416,7 +416,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                   preserved_existing_rig=skeleton is not None, preserved_animation_clips=len(clips),
                   source_sha256=document.source_sha256, warnings=document.warnings)
     extra = document.json.get('asset', {}).get('extras', {})
-    report['fixture'] = bool(extra.get('hatchSource', {}).get('fixture', False) or extra.get('hatchRig', {}).get('fixture', False))
+    report['fixture'] = fixture_from_extras(extra)
     if _animation_targets is not None:
         _animation_targets.update(bones=ids, meshes=node_meshes)
     return ImportedModel(geometry, document.dependencies, skeleton, weights, clips, report)

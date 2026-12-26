@@ -13,7 +13,7 @@ from asset_library import AssetLibrary, detect_format, file_record, read_source_
 from asset_library_contracts import MAX_FILE_BYTES, seal, validate
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, decode_json, require, timestamp
-from rig_gltf import MATERIAL_EXTENSIONS, preflight_gltf, read_gltf
+from rig_gltf import MATERIAL_EXTENSIONS, fixture_from_extras, preflight_gltf, read_gltf
 from rig_import import load_character_model
 from rig_interop import validate_gltf
 from rig_load_limits import _JSON_FACTOR, effective_limits
@@ -280,9 +280,7 @@ class ImportPipeline:
         declarations = {name: len(document.json.get(name, []))
                         for name in ('skins', 'animations', 'materials', 'textures')}
         extras = document.json['asset'].get('extras', {})
-        if isinstance(extras, dict):
-            fixture = fixture or any(isinstance(extras.get(key), dict) and
-                extras[key].get('fixture') is True for key in ('hatchSource', 'hatchRig'))
+        fixture = fixture or fixture_from_extras(extras)
         normalized = root / 'normalized.glb'
         plan = _normalization_plan(document, images, scale, fixture, preflight)
         del document, images, extras

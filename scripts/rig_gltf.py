@@ -28,6 +28,13 @@ MATERIAL_EXTENSIONS = {'KHR_materials_unlit', 'KHR_materials_clearcoat', 'KHR_ma
                        'KHR_texture_transform', 'KHR_materials_anisotropy'}
 
 
+def fixture_from_extras(extras):
+    """Only an explicit JSON boolean marks a source or rig as a fixture."""
+    return isinstance(extras, dict) and any(
+        isinstance(extras.get(key), dict) and extras[key].get('fixture') is True
+        for key in ('hatchSource', 'hatchRig'))
+
+
 def _index(value, size: int, label: str) -> int:
     require(type(value) is int and 0 <= value < size, 'RIG_GLTF_REFERENCE', 'Invalid '+label+' index.', observed=value)
     return value

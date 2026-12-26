@@ -25,7 +25,7 @@ from rig_gltf import export_geometry, export_gltf
 from rig_import import load_character_model
 from rig_jobs import create_run, save_rig
 from rig_models import Geometry, load_rig
-from rig_obj import FIXTURE_COMMENT
+from rig_obj import FIXTURE_COMMENT, import_obj
 from rig_retarget import retarget_animation
 from test_model3d_mesh_asset import provenance, record, source
 
@@ -203,6 +203,7 @@ class FixtureProvenanceRegression(unittest.TestCase):
                 ('second', TRIANGLE + FIXTURE_COMMENT + '\n' + TRIANGLE, True),
                 ('windows', (FIXTURE_COMMENT + '\n' + TRIANGLE).replace('\n', '\r\n'), True),
                 ('after-byte-order-mark', '\ufeff# exported\n' + FIXTURE_COMMENT + '\n' + TRIANGLE, True),
+                ('first-after-byte-order-mark', '\ufeff' + FIXTURE_COMMENT + '\n' + TRIANGLE, True),
                 ('plain', '# hatchSource\n# a fixture\n' + TRIANGLE, False),
                 ('quoted', '# not a fixture: ' + FIXTURE_COMMENT + '\n' + TRIANGLE, False),
                 ('false', '# hatchSource {"fixture":false}\n' + TRIANGLE, False),
@@ -212,6 +213,39 @@ class FixtureProvenanceRegression(unittest.TestCase):
                 path = self.root / f'{name}.obj'
                 path.write_bytes(lines.encode())
                 self.assertIs(marked(path), expected)
+
+    def test_direct_obj_import_preserves_every_mesh_on_glb_export(self):
+        geometry = combine(primitive('box').geometry(), primitive('torus').geometry())
+        geometry.mark_fixture()
+        export_mesh(geometry, self.root / 'obj', format='obj')
+        imported = import_obj(self.root / 'obj/model.obj')
+        self.assertTrue(imported.report['fixture'])
+        self.assertGreater(len(imported.geometry.meshes), 1)
+        self.assertTrue(all(mesh.fixture for mesh in imported.geometry.meshes))
+        export_geometry(imported.geometry, self.root / 'direct.glb')
+        self.assertTrue(marked(self.root / 'direct.glb'))
+
+    def test_gltf_fixture_metadata_requires_json_true(self):
+        source = self.source('input.gltf', fixture=False)
+        original = json.loads(source.read_text(encoding='utf-8'))
+        for key in ('hatchSource', 'hatchRig'):
+            for value in (True, False, 'false', 1, None, [], {}):
+                with self.subTest(key=key, value=value):
+                    document = deepcopy(original)
+                    document['asset']['extras'] = {key: {'fixture': value}}
+                    source.write_text(json.dumps(document), encoding='utf-8')
+                    imported = load_character_model(source)
+                    self.assertIs(imported.report['fixture'], value is True)
+                    self.assertIs(imported.geometry.fixture, value is True)
+                    output = self.root / 'metadata.glb'
+                    export_geometry(imported.geometry, output)
+                    self.assertIs(marked(output), value is True)
+            for value in (None, 'invalid', [], 1):
+                with self.subTest(key=key, container=value):
+                    document = deepcopy(original)
+                    document['asset']['extras'] = {key: value}
+                    source.write_text(json.dumps(document), encoding='utf-8')
+                    self.assertFalse(load_character_model(source).geometry.fixture)
 
     def test_a_mesh_name_cannot_mark_real_work(self):
         for i, separator in enumerate(('\u2028', '\u2029', '\x85')):

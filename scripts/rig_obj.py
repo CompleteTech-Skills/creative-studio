@@ -87,7 +87,7 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None):
                 textures.append(dict(source=len(images)-1))
                 material['pbrMetallicRoughness']['baseColorTexture'] = dict(index=len(textures)-1)
 
-    for line in entry_bytes.decode('utf-8').splitlines():
+    for line in entry_bytes.decode('utf-8-sig').splitlines():
         fields = shlex.split(line, comments=True)
         if not fields:
             fixture = fixture or line.strip() == FIXTURE_COMMENT
@@ -141,7 +141,7 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None):
             n = np.asarray(normal_array, dtype=float);lengths = np.linalg.norm(n, axis=1)
             require(np.all(lengths > 1e-8), 'RIG_NORMAL', 'OBJ normals cannot be zero.');attributes['NORMAL'] = n/lengths[:, None]
         meshes.append(Mesh(f'{slug(name)}-{i}', np.asarray(position_array, dtype=float)*scale,
-                           np.asarray(triangles, dtype=np.int64), material, attributes, name=name))
+                           np.asarray(triangles, dtype=np.int64), material, attributes, name=name, fixture=fixture))
     geometry = Geometry(meshes, materials, images, textures)
     validate_geometry(geometry, limits)
     report = analyze_geometry(geometry, limits)
