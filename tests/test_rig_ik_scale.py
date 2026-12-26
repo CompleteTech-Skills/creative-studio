@@ -1,13 +1,15 @@
 """Non-uniform bone scale must never surface from IK as a mesh defect (#662)."""
 from copy import deepcopy
 import math
+import json
 import unittest
 
 import numpy as np
 
 from test_rig_math import chain_skeleton
 from rig_errors import RigError
-from rig_ik import _scaled_segment_rotation, _scales_uniformly, match_fk_to_ik, solve_ik
+from rig_ik import (_ik_distance, _placement_error, _scaled_segment_rotation, _scales_uniformly,
+                    match_fk_to_ik, solve_ik)
 from rig_math import axis_angle, decompose
 from rig_skeleton import evaluate_fk, neutral_pose, skeleton_from_heads
 from test_rig_controls import ik_chain
@@ -25,6 +27,38 @@ def scaled_pose(skeleton, scales, bends=()):
 
 
 class RigIkScaleTests(unittest.TestCase):
+    def test_constraints_can_correct_original_world_swing(self):
+        skeleton = chain_skeleton()
+        pose = scaled_pose(skeleton, dict(b0=[.25, 1, 1]))
+        constraints = [dict(schema_version=1, id='lock', bone='b0', type='locked'),
+                       dict(schema_version=1, id='hinge', bone='b1', type='hinge',
+                            axis=[0, 0, 1], minimum=0, maximum=3*math.pi/4)]
+        target = [-math.sqrt(2)/8, 1-math.sqrt(2)/2, 0]
+        result = solve_ik(skeleton, pose, ik_chain(), target, pole=[1, 0, 0], constraints=constraints)
+        self.assertTrue(result.converged, result.report())
+        np.testing.assert_allclose(evaluate_fk(skeleton, result.pose)['b2'][:3, 3], target, atol=1e-5)
+        self.assertTrue(result.constraints_applied)
+
+    def test_large_finite_segment_report_is_json_serializable(self):
+        skeleton = chain_skeleton(23)
+        pose = scaled_pose(skeleton, {f'b{i}': [1e9, 1, 1] for i in range(20)})
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                chain = dict(ik_chain(solver=solver), bones=['b20', 'b21', 'b22'])
+                error = self.assert_scale_error(skeleton, pose, chain, [0, 20, 0], pole=[0, 21, 0])
+                json.dumps(error.report, allow_nan=False)
+                self.assertTrue(math.isfinite(error.report['observed']))
+                self.assertGreater(error.report['observed'], 1e150)
+
+    def test_unrepresentable_distances_raise_finite_diagnostics(self):
+        self.assertEqual(_ik_distance([1e200, 0, 0], [0, 0, 0]), 1e200)
+        for operation in (lambda: _ik_distance([1e308, 0, 0], [-1e308, 0, 0]),
+                          lambda: _placement_error('b1', [1, 0, 0], [float('inf'), 0, 0])):
+            with self.assertRaises(RigError) as caught:
+                operation()
+            self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+            json.dumps(caught.exception.report, allow_nan=False)
+
     def test_fold_preserves_half_turn_allowed_by_hinge(self):
         skeleton = chain_skeleton()
         pose = scaled_pose(skeleton, dict(b0=[1., 2., 1.]), dict(b0=([0, 1, 0], math.pi / 2)))

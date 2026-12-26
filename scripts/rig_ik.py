@@ -339,6 +339,21 @@ def _scales_uniformly(frame: np.ndarray) -> bool:
     return bool(stretches[2] - stretches[0] <= 1.5e-6 * stretches[1])
 
 
+def _placement_error(bone, desired, placed):
+    expected = math.hypot(*desired)
+    observed = math.hypot(*placed)
+    require(math.isfinite(expected) and math.isfinite(observed), 'RIG_NONFINITE',
+            'IK segment length exceeds finite representation.')
+    return RigError('RIG_IK_SCALE', 'Non-uniform bone scale changes the length of a rotated IK segment.',
+                    asset=bone, expected=expected, observed=observed, correction=SCALE_CORRECTION)
+
+
+def _ik_distance(first, second):
+    distance = math.dist(first, second)
+    require(math.isfinite(distance), 'RIG_NONFINITE', 'IK distance exceeds finite representation.')
+    return distance
+
+
 def _scaled_segment_rotation(frame, bone, override, offset, desired, tolerance):
     """Rotate one segment below a non-uniformly scaled parent frame.
 
@@ -360,15 +375,13 @@ def _scaled_segment_rotation(frame, bone, override, offset, desired, tolerance):
                      wanted / np.max(np.abs(wanted)))
     rotation = quaternion(qmul(swing, seed['rotation']))
     placed = frame @ qmatrix(rotation) @ source
-    if np.linalg.norm(placed - desired) <= tolerance:
+    if _ik_distance(placed, desired) <= tolerance:
         return rotation, None
-    return rotation, RigError('RIG_IK_SCALE', 'Non-uniform bone scale changes the length of a rotated IK segment.',
-                              asset=bone['id'], expected=float(np.linalg.norm(desired)),
-                              observed=float(np.linalg.norm(placed)), correction=SCALE_CORRECTION)
+    return rotation, _placement_error(bone['id'], desired, placed)
 
 
 def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndarray,
-                  tolerance: float) -> tuple[dict, RigError | None]:
+                  tolerance: float, prefer_world: bool = False) -> tuple[dict, RigError | None]:
     """Turn each segment toward its target; also return the first scale error."""
     result, scale_error = deepcopy(pose), None
     bones = {b['id']: b for b in skeleton['bones']}
@@ -390,7 +403,7 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
                 candidate = quaternion(qmul(qinverse(parent_q), world_q))
                 seed = {**bones[name]['rest'], **override}
                 placed = world[parent][:3, :3] @ qmatrix(candidate) @ (np.asarray(seed['scale']) * offset)
-                if np.linalg.norm(placed - desired) <= tolerance:
+                if _ik_distance(placed, desired) <= tolerance or prefer_world:
                     override['rotation'] = candidate.tolist()
                     continue
             except RigError as exc:
@@ -413,11 +426,8 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
             if np.max(np.abs(gram - np.eye(3) * np.trace(gram) / 3)) > 32 * np.finfo(float).eps:
                 placed_world = evaluate_fk(skeleton, result)
                 placed = placed_world[names[i+1]][:3, 3] - placed_world[name][:3, 3]
-                if np.linalg.norm(placed - desired) > tolerance:
-                    scale_error = scale_error or RigError(
-                        'RIG_IK_SCALE', 'Non-uniform bone scale changes the length of a rotated IK segment.',
-                        asset=name, expected=float(np.linalg.norm(desired)),
-                        observed=float(np.linalg.norm(placed)), correction=SCALE_CORRECTION)
+                if _ik_distance(placed, desired) > tolerance:
+                    scale_error = scale_error or _placement_error(name, desired, placed)
     return result, scale_error
 
 
@@ -456,7 +466,7 @@ def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str)
 
 
 def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
-             constraints=(), orientation=None) -> IKResult:
+             constraints=(), orientation=None, _prefer_world=False) -> IKResult:
     validate_chain(skeleton, chain)
     target = vector(target);pole = vector(pole if pole is not None else chain['pole'])
     result = deepcopy(pose)
@@ -571,7 +581,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
         bend = pole_delta if pole_length > 1e-9 else points[1]-origin
         points[1] = origin + unit(bend)*lengths[0]
         points[2] = target
-        result, scale_error = _orient_chain(skeleton, result, names, points, tolerance)
+        result, scale_error = _orient_chain(skeleton, result, names, points, tolerance, _prefer_world)
         result, changes = apply_pass(result)
         iterations = 1
     elif chain['solver'] == 'two-bone':
@@ -581,7 +591,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
         y = math.sqrt(max(0., a*a-x*x))
         points[1] = origin + direction*x + _pole_perpendicular(direction, origin, pole)*y
         points[2] = origin + direction*d
-        result, scale_error = _orient_chain(skeleton, result, names, points, tolerance)
+        result, scale_error = _orient_chain(skeleton, result, names, points, tolerance, _prefer_world)
         result, changes = apply_pass(result)
         iterations = 1
     else:
@@ -607,15 +617,27 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
                     points[i] = points[i-1]+projection+_pole_perpendicular(axis, points[i-1], pole)*radius
             # An unfinished pass can aim a segment where the scale does not fit
             # and still be corrected by a later one. Only the last error counts.
-            result, scale_error = _orient_chain(skeleton, result, names, points, tolerance)
+            result, scale_error = _orient_chain(skeleton, result, names, points, tolerance, _prefer_world)
             result, current = apply_pass(result)
             changes.extend(current)
             world = evaluate_fk(skeleton, result)
             points = np.array([world[name][:3, 3] for name in names])
-            if np.linalg.norm(points[-1]-target) <= tolerance or not reachable:break
+            if _ik_distance(points[-1], target) <= tolerance or not reachable:break
     final = evaluate_fk(skeleton, result)[names[-1]]
-    error = float(np.linalg.norm(final[:3, 3]-target))
-    if scale_error and error > tolerance:raise scale_error
+    error = _ik_distance(final[:3, 3], target)
+    if scale_error and error > tolerance:
+        if constrained and not _prefer_world:
+            # Constraints can turn the original world swing into a valid pose,
+            # even when its unconstrained segment placement was inaccurate.
+            try:
+                alternate = solve_ik(skeleton, pose, chain, target, pole=pole,
+                                     constraints=constrained, orientation=orientation,
+                                     _prefer_world=True)
+                if alternate.converged:
+                    return alternate
+            except RigError:
+                pass
+        raise scale_error
     with _scale_diagnostics(names[-1]):
         orientation_error = (qangle(decompose(final)['rotation'], orientation)
                              if orientation is not None else None)
