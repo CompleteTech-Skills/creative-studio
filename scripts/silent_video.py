@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 
 from PIL import Image
 from atomic_publish import (_rename_no_replace, pinned_directory, private_stage,
@@ -593,12 +594,17 @@ def _fraction(value, label):
         raise ValueError('invalid '+label+' in probe') from exc
 
 
-def _mp4_movie_tick(path):
-    """Read the mvhd clock used by movie and edit-list durations.
+class _MP4Timing(NamedTuple):
+    movie_tick: Fraction
+    movie_duration: Fraction | None
+    track_duration: Fraction | None
+    media_tick: Fraction
+    media_duration: Fraction | None
+    edit_duration: Fraction | None
 
-    Walk only box headers, seeking past media data. Unknown or ambiguous headers
-    give no rounding allowance; ffprobe still performs the media validation.
-    """
+
+def _mp4_timing(path):
+    """Read timing declarations, seeking past the encoded samples."""
     def boxes(stream, start, end):
         offset = start
         count = 0
@@ -610,6 +616,8 @@ def _mp4_movie_tick(path):
                 raise ValueError('truncated MP4 box')
             stream.seek(offset)
             header = stream.read(8)
+            if len(header) != 8:
+                raise ValueError('truncated MP4 box')
             size, kind = int.from_bytes(header[:4], 'big'), header[4:]
             header_size = 8
             if size == 1:
@@ -624,43 +632,121 @@ def _mp4_movie_tick(path):
             yield kind, offset + header_size, offset + size
             offset += size
 
-    try:
-        with path.open('rb') as stream:
-            size = path.stat().st_size
-            movies = [(start, end) for kind, start, end in boxes(stream, 0, size) if kind == b'moov']
-            if len(movies) != 1:
-                return None
-            headers = [(start, end) for kind, start, end in boxes(stream, *movies[0]) if kind == b'mvhd']
-            if len(headers) != 1:
-                return None
-            start, end = headers[0]
-            stream.seek(start)
-            version = stream.read(1)
-            offset = {b'\x00': 12, b'\x01': 20}.get(version)
-            if offset is None or end - start < offset + 4:
-                return None
-            stream.seek(start + offset)
-            scale = int.from_bytes(stream.read(4), 'big')
-            return Fraction(1, scale) if scale else None
-    except (OSError, ValueError, OverflowError):
-        return None
+    def child(boxes, kind, *, optional=False):
+        matches = [(start, end) for name, start, end in boxes if name == kind]
+        if not matches and optional:
+            return None
+        if len(matches) != 1:
+            raise ValueError('missing or ambiguous MP4 timing box')
+        return matches[0]
+
+    def read(stream, start, end, length):
+        if end - start < length:
+            raise ValueError('truncated MP4 timing box')
+        stream.seek(start)
+        data = stream.read(length)
+        if len(data) != length:
+            raise ValueError('truncated MP4 timing box')
+        return data
+
+    def version(stream, start, end):
+        value = read(stream, start, end, 1)[0]
+        if value not in (0, 1):
+            raise ValueError('unknown MP4 timing box version')
+        return value
+
+    def header(stream, bounds, *, movie_tick=None, fragmented):
+        start, end = bounds
+        v = version(stream, start, end)
+        width = (4, 8)[v]
+        if movie_tick is None:  # mvhd and mdhd each declare their own clock.
+            scale_start = start + (12, 20)[v]
+            scale = int.from_bytes(read(stream, scale_start, end, 4), 'big')
+            if not scale:
+                raise ValueError('invalid MP4 timescale')
+            tick, duration_start = Fraction(1, scale), scale_start + 4
+        else:  # tkhd duration is in movie ticks.
+            tick, duration_start = movie_tick, start + (20, 28)[v]
+        units = int.from_bytes(read(stream, duration_start, end, width), 'big')
+        if units == (1 << (width * 8)) - 1 or fragmented and units == 0:
+            return tick, None  # Unknown duration or an unfinished fragment header.
+        return tick, units*tick
+
+    def edits(stream, bounds, movie_tick, fragmented):
+        start, end = bounds
+        width = (4, 8)[version(stream, start, end)]
+        count = int.from_bytes(read(stream, start + 4, end, 4), 'big')
+        entry_size = 2*width + 4
+        if count > 100000 or end - start != 8 + count*entry_size:
+            raise ValueError('invalid MP4 edit list size')
+        if not count:
+            return None
+        units = sum(int.from_bytes(read(stream, offset, end, width), 'big')
+                    for offset in range(start + 8, end, entry_size))
+        return None if fragmented and units == 0 else units*movie_tick
+
+    with path.open('rb') as stream:
+        top = []
+        try:
+            top.extend(boxes(stream, 0, os.fstat(stream.fileno()).st_size))
+        except ValueError:
+            if any(kind == b'moov' for kind, _, _ in top):
+                raise
+            return None
+        moov = child(top, b'moov', optional=True)
+        if moov is None:
+            return None
+        fragmented = any(kind == b'moof' for kind, _, _ in top)
+        children = list(boxes(stream, *moov))
+        movie_tick, movie_duration = header(stream, child(children, b'mvhd'), fragmented=fragmented)
+        track = list(boxes(stream, *child(children, b'trak')))
+        _, track_duration = header(stream, child(track, b'tkhd'), movie_tick=movie_tick,
+                                   fragmented=fragmented)
+        media = list(boxes(stream, *child(track, b'mdia')))
+        media_tick, media_duration = header(stream, child(media, b'mdhd'), fragmented=fragmented)
+        edit = child(track, b'edts', optional=True)
+        edit_list = child(boxes(stream, *edit), b'elst', optional=True) if edit else None
+        edit_duration = edits(stream, edit_list, movie_tick, fragmented) if edit_list else None
+    return _MP4Timing(movie_tick, movie_duration, track_duration, media_tick, media_duration, edit_duration)
 
 
-def _presentation_duration_matches(duration, frame_count, fps, tick, container, movie_tick=None):
-    """Compare a reported length with the exact one, allowing only clock rounding.
+def _track_duration_matches(duration, exact, tick, half_frame):
+    return abs(duration - exact) <= min(2*tick, half_frame)
 
-    The caller also checks the exact frame count and every timestamp. This check
-    finds a last frame that is shown too long or cut short. Rounding never
-    explains half a frame, so a whole one is refused even with a coarse clock.
-    """
-    exact = Fraction(frame_count, 1)/fps
-    candidates = [exact]
-    if container == 'mp4' and movie_tick is not None:
-        steps = exact // movie_tick
-        floor = steps*movie_tick
-        candidates.extend((floor, floor if floor == exact else floor + movie_tick))
-    return (abs(duration - exact) <= 1/(2*fps)
-            and any(abs(duration - candidate) <= 2*tick for candidate in candidates))
+
+def _mp4_duration_matches(path, duration, exact, tick, half_frame):
+    """Check the track and presentation before interpreting ffprobe's summary."""
+    timing = _mp4_timing(path)
+    track_matches = _track_duration_matches(duration, exact, tick, half_frame)
+    if timing is None:
+        return track_matches
+    if timing.media_duration is not None and not _track_duration_matches(
+            timing.media_duration, exact, timing.media_tick, half_frame):
+        return False
+    # Beyond the normal track tolerance, the serialized movie duration must
+    # be one of the two adjacent values of the movie clock.
+    if any(value is not None and abs(value - exact) >= timing.movie_tick
+           and not _track_duration_matches(value, exact, timing.media_tick, half_frame)
+           for value in (timing.movie_duration, timing.track_duration, timing.edit_duration)):
+        return False
+    if timing.edit_duration is not None and abs(timing.edit_duration - exact) > half_frame:
+        return False
+    if track_matches or timing.media_duration is None:
+        return track_matches
+
+    # Older probes can report the rounded movie header even when the track
+    # itself runs for the exact length. That summary has microsecond precision.
+    probe_precision = Fraction(1, 10**6)
+    if timing.movie_duration is not None and abs(duration - timing.movie_duration) <= probe_precision:
+        return True
+    # Other probes can derive the summary from an edit and round it again to
+    # the stream clock. A movie header alone cannot account for this rounding.
+    edit = timing.edit_duration
+    if edit is None or abs(duration - exact) > half_frame:
+        return False
+    units = edit/tick
+    return any(abs(duration - candidate) <= probe_precision
+               for candidate in (edit, math.floor(units)*tick, math.ceil(units)*tick))
 
 
 def _probe_integer(value, label):
@@ -757,8 +843,16 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
             raise ValueError('encoded rational frame rate mismatch')
         tick = _fraction(video['time_base'], 'time base')
         duration = _fraction(container['duration'], 'duration')
-        movie_tick = _mp4_movie_tick(path) if profile['container'] == 'mp4' else None
-        if not _presentation_duration_matches(duration, expected_count, fps, tick, profile['container'], movie_tick):
+        exact = expected_count/fps
+        half_frame = 1/(2*fps)
+        if profile['container'] == 'mp4':
+            try:
+                duration_matches = _mp4_duration_matches(path, duration, exact, tick, half_frame)
+            except ValueError:
+                duration_matches = False
+        else:
+            duration_matches = _track_duration_matches(duration, exact, tick, half_frame)
+        if not duration_matches:
             raise ValueError('encoded presentation duration mismatch')
     except (KeyError, TypeError, ZeroDivisionError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError('malformed/incomplete ffprobe evidence') from exc

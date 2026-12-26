@@ -39,6 +39,54 @@ class DurationNative(unittest.TestCase):
         return video.make_request(video.build_source(self.root, self.names[:count],
             {'numerator': fps.numerator, 'denominator': fps.denominator}), profile)
 
+    def no_edit_movie(self, count, fps, media_scale, movie_scale):
+        muxer = subprocess.run(['ffmpeg', '-hide_banner', '-h', 'muxer=mp4'],
+                               check=True, capture_output=True, timeout=30)
+        if b'-movie_timescale' not in muxer.stdout:
+            self.skipTest('FFmpeg MP4 muxer lacks movie_timescale')
+        movie = self.root/'no-edit.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-threads', '1', '-framerate', str(fps),
+                        '-i', str(self.root/'%06d.png'), '-frames:v', str(count), '-vf', 'setsar=1',
+                        '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', '-bf', '0',
+                        '-use_editlist', '0', '-video_track_timescale', str(media_scale),
+                        '-movie_timescale', str(movie_scale), str(movie)],
+                       check=True, capture_output=True, timeout=30)
+        self.assertNotIn(b'elst', movie.read_bytes())
+        return movie
+
+    def test_no_edit_list_cannot_hide_a_shortened_media_header(self):
+        movie = self.no_edit_movie(8, 24, 12288, 1000)
+        request = self.request(8, 24)
+        self.assertTrue(video.verify_export(movie, request)['verified'])
+        data = bytearray(movie.read_bytes())
+        self.assertEqual(data.count(b'mdhd'), 1)
+        start = data.index(b'mdhd')
+        self.assertEqual(data[start+4], 0)
+        self.assertEqual(int.from_bytes(data[start+16:start+20], 'big'), 12288)
+        self.assertEqual(int.from_bytes(data[start+20:start+24], 'big'), 4096)
+        data[start+20:start+24] = (4092).to_bytes(4, 'big')
+        movie.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, 'presentation duration mismatch') as refused:
+            video.verify_export(movie, request)
+        stream = json.loads(refused.exception.evidence['probe']['stdout'])['streams'][0]
+        self.assertEqual(int(stream['nb_read_frames']), 8)
+        self.assertEqual(Fraction(stream['avg_frame_rate']), 24)
+
+    def test_no_edit_list_coarse_movie_header_preserves_receipt(self):
+        movie = self.no_edit_movie(3, 120, 120, 100)
+        request = self.request(3, 120)
+        data = movie.read_bytes()
+        for kind, scale, duration in ((b'mdhd', 120, 3), (b'mvhd', 100, 3)):
+            self.assertEqual(data.count(kind), 1)
+            start = data.index(kind)
+            self.assertEqual(data[start+4], 0)
+            self.assertEqual(int.from_bytes(data[start+16:start+20], 'big'), scale)
+            self.assertEqual(int.from_bytes(data[start+20:start+24], 'big'), duration)
+        receipt = video.verify_export(movie, request)
+        self.assertIn(Fraction(**receipt['duration']), (Fraction(25, 1000), Fraction(30, 1000)))
+        self.assertEqual(Fraction(**receipt['timebase_tolerance']), Fraction(2, 120))
+        self.assertTrue(video.validate_receipt(receipt, movie, request)['verified'])
+
     def test_every_length_exports_and_neighbouring_lengths_are_refused(self):
         for fps, counts in (('24', (5, 7, 8)), ('30', (4, 5)), ('90', (7, 8)),
                             ('120', (1, 2, 3, 5)), ('24000/1001', (1, 5)), ('30000/1001', (6,))):
@@ -67,7 +115,7 @@ class DurationNative(unittest.TestCase):
                         '-c', 'copy', '-movie_timescale', '24000',
                         '-video_track_timescale', '24000', str(movie)],
                        check=True, capture_output=True, timeout=30)
-        self.assertEqual(video._mp4_movie_tick(movie), Fraction(1, 24000))
+        self.assertEqual(video._mp4_timing(movie).movie_tick, Fraction(1, 24000))
         self.assertTrue(video.verify_export(movie, request)['verified'])
         data = bytearray(movie.read_bytes())
         for box, length in ((b'mvhd', 20), (b'tkhd', 24), (b'elst', 12)):

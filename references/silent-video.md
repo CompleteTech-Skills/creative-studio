@@ -112,14 +112,15 @@ It requires exactly one video and zero audio/subtitle/data/attachment streams;
 checks the explicit codec, container, pixel format, resolution, square samples,
 display aspect, untagged SDR properties, rational FPS and actual counted frames;
 and verifies every presentation timestamp against its exact frame index.
-Timestamp tolerance is one stream timebase tick. Container duration permits two
-ticks for the independent rounding of the last timestamp and frame duration; the
-receipt records these as `timebase_tolerance`. For MP4 the same two ticks also
-apply to the adjacent values of the MP4 movie clock, because FFmpeg versions
-round the movie and edit-list durations differently. If the movie clock cannot be
-read unambiguously, no extra rounding allowance is granted.
-The reported length must also be within half a frame of the exact length, so a
-last frame shown one frame too long is refused at every frame rate.
+Timestamp tolerance is one stream timebase tick. The media duration permits two
+ticks, capped at half a frame. The receipt records the two ticks as
+`timebase_tolerance`. For MP4 the verifier checks the media header on its own
+clock. The movie and track headers may store either adjacent value of the movie
+clock. When ffprobe reports that movie-header value, the verifier accepts its
+rounding after checking the media duration. An edit list must also agree with
+the expected duration within half a frame. A probe may report that edit length
+rounded to the stream clock. When independent media timing is unavailable,
+the probe summary must pass the strict two-tick and half-frame checks.
 The order is presentation order, so H.264 B-frame decode reordering is valid.
 Absent `nb_frames` is harmless: actual counted/decoded frames are mandatory.
 When `root` is supplied, original hashes are rechecked and three representative

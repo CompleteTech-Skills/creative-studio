@@ -57,13 +57,41 @@ def whole_milliseconds(seconds):
     return [Fraction(rounding(seconds*1000), 1000) for rounding in (math.floor, math.ceil, round)]
 
 
+def timing_boxes(media_scale, media_units, movie_scale, movie_units, *, edit_units=None,
+                 version=0, extended=False):
+    def box(kind, body):
+        size = len(body) + (16 if extended else 8)
+        return ((b'\0\0\0\1' + kind + size.to_bytes(8, 'big')) if extended
+                else size.to_bytes(4, 'big') + kind) + body
+
+    width = (4, 8)[version]
+    flags = bytes([version, 0, 0, 0])
+    dates = flags + bytes(2*width)
+    mvhd = box(b'mvhd', dates + movie_scale.to_bytes(4, 'big') + movie_units.to_bytes(width, 'big'))
+    tkhd = box(b'tkhd', dates + bytes(8) + movie_units.to_bytes(width, 'big'))
+    mdhd = box(b'mdhd', dates + media_scale.to_bytes(4, 'big') + media_units.to_bytes(width, 'big'))
+    edits = (box(b'edts', box(b'elst', flags + (1).to_bytes(4, 'big')
+                             + edit_units.to_bytes(width, 'big') + bytes(width) + b'\0\1\0\0'))
+             if edit_units is not None else b'')
+    return box(b'free', b'data') + box(b'moov', mvhd + box(b'trak', tkhd + edits + box(b'mdia', mdhd)))
+
+
 class DurationArithmetic(unittest.TestCase):
+    def mp4_matches(self, length, count, fps, tick, media_length, movie_tick, movie_length, edit_length):
+        timing = video._MP4Timing(movie_tick, movie_length, movie_length, tick, media_length, edit_length)
+        with patch.object(video, '_mp4_timing', return_value=timing):
+            return video._mp4_duration_matches(None, length, count/fps, tick, 1/(2*fps))
+
     def test_lengths_printed_by_real_ffmpeg_versions(self):
         for written, read, rate, count, tick, length in RECORDED:
-            fps = Fraction(rate)
+            fps, tick, length = Fraction(rate), Fraction(tick), Fraction(length)
+            exact = count/fps
+            movie = Fraction(round(length*1000), 1000)
+            edit = None if length == movie or abs(length-exact) <= 2*tick else movie
+
             def matches(frames):
-                return video._presentation_duration_matches(
-                    Fraction(length), frames, fps, Fraction(tick), 'mp4', Fraction(1, 1000))
+                return self.mp4_matches(length, frames, fps, tick, exact, Fraction(1, 1000), movie, edit)
+
             with self.subTest(written=written, read=read, fps=rate, frames=count):
                 self.assertTrue(matches(count))
                 self.assertFalse(matches(count-1))
@@ -75,11 +103,11 @@ class DurationArithmetic(unittest.TestCase):
             for count in COUNTS:
                 for actual in (count-1, count, count+1):
                     exact = actual/fps
-                    for stored in (exact, *whole_milliseconds(exact)):
+                    for stored in whole_milliseconds(exact):
                         # ffprobe also rounds the stored length to a stream tick.
-                        for shown in (stored, round(stored/tick)*tick):
-                            accepted = video._presentation_duration_matches(
-                                printed(shown), count, fps, tick, 'mp4', Fraction(1, 1000))
+                        for shown in (exact, stored, round(stored/tick)*tick):
+                            accepted = self.mp4_matches(printed(shown), count, fps, tick, exact,
+                                                        Fraction(1, 1000), stored, stored)
                             if accepted != (actual == count):
                                 self.fail('%s fps, %d frames expected, length of %d shown as %s: %s' % (
                                     fps, count, actual, printed(shown), accepted))
@@ -92,16 +120,19 @@ class DurationArithmetic(unittest.TestCase):
                 for offset, expected in ((0, True), (2, True), (Fraction(21, 10), False), (3, False)):
                     for sign in (1, -1):
                         with self.subTest(fps=fps, frames=count, milliseconds=sign*offset):
-                            self.assertIs(video._presentation_duration_matches(
-                                exact + sign*offset*tick, count, fps, tick, 'webm'), expected)
+                            self.assertIs(video._track_duration_matches(
+                                exact + sign*offset*tick, exact, tick, 1/(2*fps)), expected)
 
-    def test_mp4_compares_each_adjacent_clock_value_with_two_ticks(self):
+    def test_mp4_rescales_only_the_declared_edit_duration(self):
         fps, tick = Fraction(24), Fraction(1, 12288)
-        for boundary, sign in ((Fraction(333, 1000), -1), (Fraction(334, 1000), 1)):
-            for excess, expected in ((0, True), (Fraction(1, 10**6), False)):
-                with self.subTest(sign=sign, excess=excess):
-                    self.assertIs(video._presentation_duration_matches(
-                        boundary + sign*(2*tick+excess), 8, fps, tick, 'mp4', Fraction(1, 1000)), expected)
+        exact = Fraction(1, 3)
+        for boundary, rounding in ((Fraction(333, 1000), math.floor), (Fraction(334, 1000), math.ceil)):
+            shown = printed(rounding(boundary/tick)*tick)
+            with self.subTest(boundary=boundary):
+                self.assertTrue(self.mp4_matches(shown, 8, fps, tick, exact,
+                                                 Fraction(1, 1000), boundary, boundary))
+                self.assertFalse(self.mp4_matches(shown, 8, fps, tick, exact,
+                                                  Fraction(1, 1000), boundary, None))
 
     def test_exact_millisecond_has_no_extra_rounding_allowance(self):
         fps, tick = Fraction(25), Fraction(1, 12800)
@@ -110,47 +141,63 @@ class DurationArithmetic(unittest.TestCase):
             for offset, expected in ((2*tick, True), (2*tick + Fraction(1, 10**6), False),
                                      (Fraction(1, 1000), False)):
                 with self.subTest(sign=sign, offset=offset):
-                    self.assertIs(video._presentation_duration_matches(
-                        exact + sign*offset, 5, fps, tick, 'mp4', Fraction(1, 1000)), expected)
+                    self.assertIs(self.mp4_matches(exact + sign*offset, 5, fps, tick, exact,
+                                                   Fraction(1, 1000), exact, exact), expected)
 
     def test_fine_movie_clock_refuses_a_millisecond_cut(self):
         fps, tick = Fraction(120), Fraction(1, 24000)
         exact = Fraction(5, 120)
         for scale in (1000, 24000, 48000):
             with self.subTest(scale=scale):
-                self.assertTrue(video._presentation_duration_matches(
-                    exact, 5, fps, tick, 'mp4', Fraction(1, scale)))
-                self.assertEqual(video._presentation_duration_matches(
-                    Fraction(41, 1000), 5, fps, tick, 'mp4', Fraction(1, scale)), scale == 1000)
+                movie = Fraction(round(exact*scale), scale)
+                self.assertTrue(self.mp4_matches(exact, 5, fps, tick, exact, Fraction(1, scale), movie, movie))
+                cut = Fraction(41, 1000)
+                self.assertEqual(self.mp4_matches(cut, 5, fps, tick, exact, Fraction(1, scale), cut, cut),
+                                 scale == 1000)
 
-    def test_movie_clock_box_versions_and_invalid_boxes(self):
-        def box(kind, body, extended=False):
-            size = len(body) + (16 if extended else 8)
-            return ((1).to_bytes(4, 'big') + kind + size.to_bytes(8, 'big') if extended
-                    else size.to_bytes(4, 'big') + kind) + body
+    def test_fine_movie_clock_preserves_track_tolerance(self):
+        fps, tick = Fraction(120), Fraction(1, 24000)
+        exact = 5/fps
+        for offset, accepted in ((tick, True), (2*tick, True), (3*tick, False)):
+            shown = exact - offset
+            with self.subTest(offset=offset):
+                self.assertIs(self.mp4_matches(shown, 5, fps, tick, exact, tick/2, shown, shown), accepted)
+
+    def test_mp4_timing_box_versions_and_invalid_boxes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'movie.mp4'
             for version in (0, 1):
-                body = bytes([version]) + bytes(11 if version == 0 else 19) + (24000).to_bytes(4, 'big')
-                mvhd = box(b'mvhd', body, extended=bool(version))
-                path.write_bytes(box(b'free', b'data') + box(b'moov', mvhd))
-                self.assertEqual(video._mp4_movie_tick(path), Fraction(1, 24000))
-                path.write_bytes(box(b'moov', mvhd + mvhd))
-                self.assertIsNone(video._mp4_movie_tick(path))
-            for data in (b'', box(b'moov', b'bad'), box(b'moov', box(b'mvhd', bytes(16))),
-                         b'\x00\x00\x00\x20moov'):
+                data = timing_boxes(12288, 4096, 1000, 333, edit_units=333,
+                                    version=version, extended=bool(version))
                 path.write_bytes(data)
-                self.assertIsNone(video._mp4_movie_tick(path))
+                self.assertEqual(video._mp4_timing(path), video._MP4Timing(
+                    Fraction(1, 1000), Fraction(333, 1000), Fraction(333, 1000),
+                    Fraction(1, 12288), Fraction(1, 3), Fraction(333, 1000)))
+                path.write_bytes(data + data)
+                with self.assertRaises(ValueError):
+                    video._mp4_timing(path)
+            for data in (b'', b'\x00\x00\x00\x20moov'):
+                path.write_bytes(data)
+                self.assertIsNone(video._mp4_timing(path))
+            for data in (timing_boxes(0, 4096, 1000, 333), b'\x00\x00\x00\x0bmoovbad'):
+                path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    video._mp4_timing(path)
 
-    def test_coarse_clock_does_not_hide_a_whole_frame(self):
+    def test_coarse_stream_clock_does_not_hide_a_whole_frame(self):
         # Another writer may count one tick per frame. Two ticks are then two frames.
-        for container in ('mp4', 'webm'):
-            for fps in RATES:
-                for count in (1, 2, 3, 24):
-                    for actual in (count-1, count, count+1, count+2):
-                        with self.subTest(container=container, fps=fps, frames=count, shown=actual):
-                            self.assertIs(video._presentation_duration_matches(
-                                actual/fps, count, fps, 1/fps, container), actual == count)
+        for fps in RATES:
+            for count in (1, 2, 3, 24):
+                for actual in (count-1, count, count+1, count+2):
+                    with self.subTest(fps=fps, frames=count, shown=actual):
+                        self.assertIs(video._track_duration_matches(
+                            actual/fps, count/fps, 1/fps, 1/(2*fps)), actual == count)
+
+    def test_coarse_movie_clock_does_not_excuse_a_cut_edit(self):
+        fps, tick, movie_tick = Fraction(120), Fraction(1, 120), Fraction(1, 100)
+        exact, summary = Fraction(25, 1000), Fraction(20, 1000)
+        self.assertTrue(self.mp4_matches(summary, 3, fps, tick, exact, movie_tick, summary, None))
+        self.assertFalse(self.mp4_matches(summary, 3, fps, tick, exact, movie_tick, summary, summary))
 
 
 class DurationInVerifier(unittest.TestCase):
@@ -167,13 +214,23 @@ class DurationInVerifier(unittest.TestCase):
         self.artifact = self.root/'synthetic.bin'
         self.artifact.write_bytes(b'synthetic fixture; not media')
 
-    def verify(self, fps, count, length, *, profile='h264-mp4', counted=None, stamps=None):
+    def verify(self, fps, count, length, *, profile='h264-mp4', counted=None, stamps=None,
+               media_scale=None, media_units=None, movie_scale=1000, edit=True, previous_receipt=None):
         fps = Fraction(fps)
         source = video.build_source(self.root, self.names[:count],
                                     {'numerator': fps.numerator, 'denominator': fps.denominator})
         request = video.make_request(source, profile)
         settings = video.PROFILES[profile]
-        tick = mp4_tick(fps) if settings['container'] == 'mp4' else Fraction(1, 1000)
+        if settings['container'] == 'mp4':
+            tick = Fraction(1, media_scale) if media_scale else mp4_tick(fps)
+            movie_units = round(Fraction(length)*movie_scale)
+            if media_units is None:
+                media_units = round(count/fps/tick)
+            self.artifact.write_bytes(timing_boxes(tick.denominator, media_units,
+                                                   movie_scale, movie_units,
+                                                   edit_units=movie_units if edit else None))
+        else:
+            tick = Fraction(1, 1000)
         counted = count if counted is None else counted
         if stamps is None:
             stamps = [round(index/fps/tick) for index in range(counted)]
@@ -188,8 +245,9 @@ class DurationInVerifier(unittest.TestCase):
                    for stage, stdout in (('probe', json.dumps(probe)),
                                          ('timeline', json.dumps(timeline)), ('decode', ''))]
         with patch.object(video, '_binary', return_value=sys.executable), \
-             patch.object(video, '_run', side_effect=records), \
-             patch.object(video, '_mp4_movie_tick', return_value=Fraction(1, 1000)):
+             patch.object(video, '_run', side_effect=records):
+            if previous_receipt is not None:
+                return video.validate_receipt(previous_receipt, self.artifact, request)
             return video.verify_export(self.artifact, request)
 
     def test_rounded_lengths_verify_and_keep_the_recorded_tolerance(self):
@@ -203,6 +261,20 @@ class DurationInVerifier(unittest.TestCase):
                 # Receipts written before this rule compare this field exactly.
                 self.assertEqual(Fraction(*receipt['timebase_tolerance'].values()),
                                  2*mp4_tick(Fraction(fps)))
+
+    def test_legacy_coarse_movie_summary_and_receipt_are_accepted(self):
+        # ffprobe 5.1 reports 30 ms from mvhd for three exact 120 fps samples.
+        timing = dict(media_scale=120, movie_scale=100, edit=False)
+        legacy = self.verify('120', 3, '0.030000', **timing)
+        self.assertEqual(Fraction(**legacy['duration']), Fraction(30, 1000))
+        self.assertEqual(Fraction(**legacy['timebase_tolerance']), Fraction(2, 120))
+        rechecked = self.verify('120', 3, '0.030000', **timing, previous_receipt=legacy)
+        self.assertEqual(rechecked, legacy)
+
+    def test_correct_movie_header_cannot_hide_a_shortened_media_header(self):
+        self.assertTrue(self.verify('24', 5, '0.209000', edit=False)['verified'])
+        with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+            self.verify('24', 5, '0.209000', media_units=2556, edit=False)
 
     def test_exact_millisecond_cut_is_refused(self):
         self.assertTrue(self.verify('25', 5, '0.200000')['verified'])
