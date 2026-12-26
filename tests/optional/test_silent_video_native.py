@@ -952,6 +952,27 @@ class SilentMedia(core.SilentContracts):
             video.encode(self.request, self.root, output)
         self.assertFalse(output.exists())
 
+    def test_cut_short_color_profile_fails_encode_cli_with_json_error(self):
+        path = self.root / self.paths[0]
+        data = path.read_bytes()
+        # An empty iCCP chunk between the pixels and the 12-byte IEND chunk.
+        data = data[:-12] + struct.pack('>I', 0) + b'iCCP' + struct.pack('>I', zlib.crc32(b'iCCP')) + data[-12:]
+        path.write_bytes(data)
+        request = deepcopy(self.request)
+        request['source']['frames'][0].update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        request_path = self.root / 'request.json'
+        request_path.write_text(json.dumps(request), encoding='utf-8')
+        output = self.root / 'profile.mp4'
+        result = subprocess.run(
+            [sys.executable, str(Path(video.__file__).resolve()), 'encode', '--request', str(request_path),
+             '--root', str(self.root), '--destination', str(output)],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout),
+                         {'schema_version': 1, 'verified': False, 'error': 'invalid or unsafe PNG frame'})
+        self.assertEqual(result.stderr, '')
+        self.assertFalse(output.exists())
+
     def test_missing_source_is_rejected_without_publishing(self):
         output = self.root / 'missing.mp4'
         (self.root / self.paths[0]).unlink()

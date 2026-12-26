@@ -255,6 +255,14 @@ class Render3DIndependentTests(unittest.TestCase):
             create_snapshot(source, destination, adapter)
         self.assertEqual(marker.read_text(encoding='utf-8'), 'keep')
 
+    def test_snapshot_null_destination_does_not_create_parents(self):
+        source, adapter = self.sources()
+        for destination in (self.root / 'missing' / 'out\0tail', self.root / 'missing\0tail' / 'out'):
+            with self.subTest(destination=destination):
+                with self.assertRaisesRegex(Render3DError, 'null byte'):
+                    create_snapshot(source, destination, adapter)
+                self.assertFalse((self.root / 'missing').exists())
+
     def test_snapshot_creation_rejects_its_own_metadata_filename(self):
         for name in ('snapshot.json', 'Snapshot.json', 'snapshot.json/child'):
             with self.subTest(name=name):
