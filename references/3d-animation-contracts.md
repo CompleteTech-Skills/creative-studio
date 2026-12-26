@@ -58,7 +58,7 @@ from scene3d_track_conversion import convert_node_tracks
 shot['tracks'] += convert_node_tracks(tracks, scene, shot=shot)
 ```
 
-`tracks` is a list of nested track records and `scene` is the Scene3D scene document. Frame numbers are copied, so tracks play at the shot's frame rate. Inputs stay unchanged. Expand prefab instances before conversion to avoid `SCENE3D_PREFAB`. When you pass `shot`, the converter checks its tracks, clips, constraints and camera override for conflicts and checks that keys fit its duration. The complete shot, including its existing content and the returned tracks, must fit the 16 MiB canonical manifest limit.
+`tracks` is a list of nested track records and `scene` is the Scene3D scene document. Frame numbers are copied, so tracks play at the shot's frame rate. Inputs stay unchanged. Expand prefab instances before conversion to avoid `SCENE3D_PREFAB`. When you pass `shot`, the converter checks its tracks, clips, constraints and camera override for conflicts and checks that keys fit its duration. The complete shot, including its existing content and the returned tracks, must fit the 16 MiB canonical manifest limit. Without `shot`, the same limit applies to the returned track array alone.
 
 Every translation, rotation and scale track must set `coordinate_space`:
 
@@ -76,7 +76,7 @@ The converter adds keys to preserve pivot and scale corrections at whole frames.
 - When a held turn or scale jumps, a linear translation that needs a pivot correction also gets a key on the preceding frame. A linear world-scale track under an unevenly scaled parent gets the same treatment for a held turn, even with no pivot.
 - For a SLERP segment at or near a half turn, the converter samples a middle rotation key when the endpoints leave room for one. With adjacent keys, both whole-frame poses match and the direction between frames can vary.
 
-At every source and added transform key, the converter checks parent- and world-space positions in their requested space and compares world rotation and scale against the requested matrix. The absolute tolerance is 1e-6 per matrix entry. It checks for shear throughout interpolated turns using the actual parent transform composed with the node's rotation. A sheared parent can still work if the node's rotation cancels the shear. Interpolated rotation and scale between keys can lose precision when the parent stretch produces small residual shear within tolerance.
+At every source and added transform key, the converter checks parent- and world-space positions in their requested space and compares world rotation and scale against the requested matrix. With local or untracked translation, a world rotation or scale also requires the origin to match after applying the pivot. The absolute tolerance is 1e-6 per matrix entry. It checks for shear throughout interpolated turns using the actual parent transform composed with the node's rotation. A sheared parent can still work if the node's rotation cancels the shear. Interpolated rotation and scale between keys can lose precision when the parent stretch produces small residual shear within tolerance.
 
 Between whole frames, the shot interpolates the converted channels independently. A pivot offset of 1 m and a 90-degree turn over 24 frames can put a linear position about 0.5 mm off its source arc at a subframe. A step position can differ by up to about 65 mm just before the next frame in the same turn. A held turn can make a dependent linear position or scale start changing during the frame before the jump.
 

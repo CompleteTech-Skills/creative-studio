@@ -291,7 +291,7 @@ class _Channels:
                 _check_rotation_arc(self.normalized_parent, a, b)
         return dict(source, keys=[dict(frame=frame, value=value.tolist()) for frame, value in zip(frames, values)])
 
-    def _check_world_linear(self, frame, turn, local_scale):
+    def _wanted_world_linear(self, frame, turn, local_scale):
         local_axes = qmatrix(quaternion(turn))
         axes = self.linear @ local_axes
         stretch = _axis_lengths(axes)
@@ -301,11 +301,7 @@ class _Channels:
             source_turn = self._source('rotation', frame) if 'rotation' in self.tracks else self.authored['rotation']
             wanted_axes = self.parent_turn @ qmatrix(source_turn)
         wanted_scale = self._source('scale', frame) if self._world('scale') else stretch * local_scale
-        placed = self.linear @ (local_axes * local_scale)
-        _require(np.isfinite(placed).all()
-                 and np.allclose(placed, wanted_axes * wanted_scale, atol=TOLERANCE, rtol=0),
-                 'SCENE3D_TRACK_PRECISION',
-                 f'World rotation and scale cannot be matched within 1e-6 at frame {frame}.')
+        return wanted_axes * wanted_scale
 
     def _check_precision(self):
         space = self.spaces.get('translation')
@@ -318,17 +314,29 @@ class _Channels:
         frames = {key['frame'] for track in self.output.values() for key in track['keys']}
         for frame in sorted(frames):
             turn, scale = self._played('rotation', frame), self._played('scale', frame)
+            translation = self._played('translation', frame)
+            placed = local_matrix(dict(self.authored, translation=translation, rotation=turn, scale=scale))
+            if check_linear:
+                world = self.parent @ placed
+                wanted = self._wanted_world_linear(frame, turn, scale)
+                _require(np.isfinite(world).all()
+                         and np.allclose(world[:3, :3], wanted, atol=TOLERANCE, rtol=0),
+                         'SCENE3D_TRACK_PRECISION',
+                         f'World rotation and scale cannot be matched within 1e-6 at frame {frame}.')
+                if not check_position and self.pivot.any():
+                    # Local or authored translation fixes the pivot. Even a small
+                    # linear error can displace the origin far from that pivot.
+                    pivot_world = (self.parent @ np.r_[translation + self.pivot, 1])[:3]
+                    origin = pivot_world - wanted @ self.pivot
+                    _require(np.allclose(world[:3, 3], origin, atol=TOLERANCE, rtol=0),
+                             'SCENE3D_TRACK_PRECISION',
+                             f'The world origin cannot be matched within 1e-6 at frame {frame}.')
             if check_position:
-                transform = dict(self.authored, translation=self._played('translation', frame),
-                                 rotation=turn, scale=scale)
-                placed = local_matrix(transform)
                 if space == 'world':
                     placed = self.parent @ placed
                 _require(np.allclose(placed[:3, 3], self._source('translation', frame), atol=TOLERANCE, rtol=0),
                          'SCENE3D_TRACK_PRECISION',
                          f'The {space} position cannot be matched within 1e-6 at frame {frame}.')
-            if check_linear:
-                self._check_world_linear(frame, turn, scale)
 
     def convert(self, admit):
         # Each dependent channel uses the converted tracks the shot will sample.
@@ -382,7 +390,8 @@ def convert_node_tracks(tracks, scene, *, shot=None):
     nodes = {node['id']: node for node in scene['nodes']}
     for identifier in channels:
         _require(identifier in nodes, 'SCENE3D_TRACK_TARGET', 'The scene has no node '+identifier+'.')
-    used_bytes, needs_comma = 0, False
+    # Without a shot, start with the two brackets of the returned array.
+    used_bytes, needs_comma = 2, False
     if shot is not None:
         shot = validate_document(shot, 'shot')
         _require((shot['scene']['id'], shot['scene']['version']) == (scene['id'], scene['version']),
@@ -401,12 +410,9 @@ def convert_node_tracks(tracks, scene, *, shot=None):
         if track['property'] == 'scale':
             for key in track['keys']:
                 _require_stable_scale(key['value'])
-        if shot is not None:
-            # Appending replaces no bytes in the track array. Only the
-            # canonical track object and, if needed, a comma are added.
-            used_bytes += needs_comma
-            used_bytes += sum(map(len, _canonical_chunks(track, used=used_bytes)))
-            needs_comma = True
+        used_bytes += needs_comma
+        used_bytes += sum(map(len, _canonical_chunks(track, used=used_bytes)))
+        needs_comma = True
         return track
 
     movers = _movers(nodes, shot)

@@ -1,6 +1,7 @@
 """Animation3D node tracks played as Scene3D shot tracks, checked through evaluate_scene."""
 from copy import deepcopy
 from fractions import Fraction
+import json
 import math
 from pathlib import Path
 import tempfile
@@ -222,6 +223,27 @@ class TrackConversionTests(unittest.TestCase):
         self.refused('SCENE3D_TRACK_PRECISION', [world_scale, rotation, track('translation', {2: [0, 0, 0]})])
         self.play([track('scale', {0: [1, 1, 1]}), track('rotation', {0: turn})])
         np.testing.assert_allclose(self.world(0)[:3, :3], qmatrix(turn), atol=1e-6, rtol=0)
+
+    def test_world_origin_precision_with_authored_or_local_translation(self):
+        identity = [0, 0, 0, 1]
+        self.nodes['root']['transform'].update(translation=[0, 0, 0], rotation=identity)
+        parent = self.nodes['rig']['transform']
+        parent.update(translation=[3, 4, 5], rotation=identity, scale=[1, 1+8e-7, 1])
+        pivot = np.array([1000, 0, 0])
+        self.mesh['transform'].update(translation=[1, 2, 3], pivot=pivot.tolist(), scale=[1]*3)
+        turn = axis_angle([0, 0, 1], math.pi/4)
+        rotation = track('rotation', {0: turn})
+        scale = track('scale', {0: [1]*3})
+        for position in ([], [track('translation', {0: [2, 3, 4]}, space='local')]):
+            for channels in ([rotation], [rotation, scale], [track('rotation', {0: turn}, space='local'), scale]):
+                with self.subTest(position=position, channels=channels):
+                    self.refused('SCENE3D_TRACK_PRECISION', channels + position)
+
+        # A smaller residual keeps the entire world matrix within tolerance.
+        parent['scale'] = [1, 1+8e-10, 1]
+        self.play([rotation, scale])
+        world_pivot = parent['translation'] + np.array(parent['scale']) * (pivot + [1, 2, 3])
+        self.assert_pose(0, world_pivot - qmatrix(turn) @ pivot, turn, [1]*3)
 
     def test_world_position_precision_includes_other_transform_keys(self):
         identity = [0, 0, 0, 1]
@@ -541,6 +563,21 @@ class TrackConversionTests(unittest.TestCase):
                 mock.patch.object(_Channels, 'track', autospec=True, side_effect=_Channels.track) as build:
             self.refused('SCENE3D_CONTRACT', tracks, shot=self.shot)
         self.assertEqual([call.args[1] for call in build.call_args_list], ['rotation'])
+
+    def test_track_array_budget_without_shot(self):
+        tracks = [track('translation', {0: [1, 2, 3]}, space='parent'),
+                  track('scale', {0: [1]*3, 299: [2, 1, 1]}, space='local')]
+        result = convert_node_tracks(tracks, self.scene)
+        self.assertEqual(len(result[0]['keys']), 300)
+        exact = len(json.dumps(result, separators=(',', ':'), ensure_ascii=False).encode('utf-8'))
+        with mock.patch('scene3d_contracts.MAX_DOCUMENT_BYTES', exact):
+            self.assertEqual(convert_node_tracks(tracks, self.scene), result)
+        later = track('rotation', {0: [0, 0, 0, 1]}, node_id='rig', space='local')
+        with mock.patch('scene3d_contracts.MAX_DOCUMENT_BYTES', exact-1), \
+                mock.patch.object(_Channels, 'track', autospec=True, side_effect=_Channels.track) as build:
+            message = self.refused('SCENE3D_CONTRACT', tracks + [later])
+            self.assertIn('Canonical manifest exceeds 16 MiB', message)
+        self.assertEqual([call.args[1] for call in build.call_args_list], ['scale', 'translation'])
 
     def test_malformed_input_gives_a_structured_error(self):
         good = track('translation', {0: [0, 0, 0], 5: [1, 1, 1]})
