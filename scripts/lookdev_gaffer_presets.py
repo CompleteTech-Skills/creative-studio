@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import sys
 
 from lookdev_contracts import Registry, canonical_bytes, content_hash
@@ -249,6 +250,10 @@ def main(argv=None):
     parser.add_argument('--ratio', choices=CONTRAST_RATIOS, help='Key to fill; each style has its own default.')
     parser.add_argument('--camera-azimuth-degrees', type=float, default=0.0, help='0 is the +Z side, 90 the +X side.')
     parser.add_argument('--output', type=Path, required=True, metavar='NEW_DIR', help='Directory to create for the documents.')
+    # Python 3.12's argparse can classify negative floats as options before type=float sees them.
+    digits = r'\d(?:_?\d)*'
+    parser._negative_number_matcher = re.compile(
+        rf'-(?:{digits}(?:\.(?:{digits})?)?|\.{digits})(?:[eE][+-]?{digits})?\Z')
     args = parser.parse_args(argv)
     try:
         result = gaffer_rig((args.min, args.max), args.style, contrast_ratio=args.ratio,

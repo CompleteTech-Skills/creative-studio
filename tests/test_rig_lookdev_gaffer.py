@@ -2,6 +2,7 @@
 import json
 import math
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -302,6 +303,34 @@ class GafferRigTests(unittest.TestCase):
             again = subprocess.run(command, capture_output=True, text=True, timeout=120)
             self.assertEqual(again.returncode, 2)
             self.assertEqual(json.loads(again.stderr)['error']['code'], 'GAFFER_IO')
+
+    def test_guide_command_works_without_an_output_parent(self):
+        guide = (ROOT / 'references/lookdev-gaffer.md').read_text(encoding='utf-8')
+        example = guide.split('```bash\n', 1)[1].split('```', 1)[0]
+        command = shlex.split(example.replace('\\\n', ''))
+        self.assertEqual(command[:2], ['python', 'scripts/lookdev_gaffer_presets.py'])
+        output = Path(command[command.index('--output') + 1])
+        self.assertFalse(output.is_absolute())
+        with tempfile.TemporaryDirectory() as folder:
+            done = subprocess.run([sys.executable, str(ROOT / command[1]), *command[2:]],
+                                  cwd=folder, capture_output=True, text=True, timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            report = json.loads(done.stdout)
+            self.assertTrue(report['ok'])
+            self.assertEqual({path.name for path in (Path(folder) / output).iterdir()}, set(report['files']))
+
+    def test_command_accepts_negative_scientific_notation(self):
+        bounds = ((-0.003, -0.003, -0.003), (-0.001, -0.001, -0.001))
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'rig'
+            command = [sys.executable, str(ROOT / 'scripts/lookdev_gaffer_presets.py'),
+                       '--min', '-3e-3', '-3.e-3', '-.3E-2', '--max', '-1.E-3', '-.1e-2', '-1e-3',
+                       '--style', 'three_point_neutral', '--camera-azimuth-degrees', '-3e+1', '--output', str(output)]
+            done = subprocess.run(command, capture_output=True, text=True, timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            expected = gaffer_rig(bounds, 'three_point_neutral', camera_azimuth_radians=math.radians(-30))
+            self.assertEqual(json.loads(done.stdout)['rig'], expected['rig'])
+            self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()}, expected['files'])
 
     def test_import_needs_only_the_standard_library(self):
         code = ('import sys; sys.path.insert(0, sys.argv[1]); import lookdev_gaffer_presets; '

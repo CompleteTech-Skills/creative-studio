@@ -2,9 +2,11 @@
 
 `lookdev_gaffer_presets.py` places and powers studio lights from a subject's world bounding box. Boxes with the same proportions get the same light angles and center irradiance at different scales. The script writes ordinary `light3d` and `lighting-rig3d` documents without rendering or creating scene geometry. See [look-development contracts](lookdev-contracts.md).
 
+Run this example from the repository root. The output directory must be new, with an existing parent.
+
 ```bash
 python scripts/lookdev_gaffer_presets.py --min -0.1 0 -0.05 --max 0.1 0.2 0.05 \
-  --style product_cyclorama --ratio 4:1 --camera-azimuth-degrees 30 --output output/prop-lighting
+  --style product_cyclorama --ratio 4:1 --camera-azimuth-degrees 30 --output prop-lighting
 ```
 
 From Python, `gaffer_rig((minimum, maximum), style)` returns the documents as exact bytes in `files`. Pass `list(result['files'].items())` to `lookdev_contracts.Registry`, then resolve `result['rig']`. Keyword arguments set the camera azimuth, contrast ratio, key irradiance and the color temperature of any light by role. Validation needs the optional `requirements-rig.txt` packages.
