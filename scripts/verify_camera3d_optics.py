@@ -24,6 +24,29 @@ if os.environ.get('HATCH_CAMERA_TEST_SITE'):
     sys.path.append(os.environ['HATCH_CAMERA_TEST_SITE'])
 
 
+def check_render_limits(apply_camera, scene, optics, render, world, discard):
+    """Check raster and pixel-aspect limits without masking one with another."""
+    for aspect in ((200, 1), (1, 200)):
+        settings = dict(render, width=192, height=128,
+                        pixel_aspect=dict(numerator=aspect[0], denominator=aspect[1]))
+        discard(apply_camera(scene, optics, settings, world_matrix=world))
+    for changes, setting, bounds in (
+            (dict(width=3), 'resolution_x', '4 to 65536'),
+            (dict(height=3), 'resolution_y', '4 to 65536'),
+            (dict(pixel_aspect=dict(numerator=201, denominator=1)), 'pixel_aspect_x', '1 to 200'),
+            (dict(pixel_aspect=dict(numerator=1, denominator=201)), 'pixel_aspect_y', '1 to 200')):
+        settings = dict(render, width=192, height=128,
+                        pixel_aspect=dict(numerator=1, denominator=1))
+        settings.update(changes)
+        try:
+            apply_camera(scene, optics, settings, world_matrix=world)
+        except ValueError as exc:
+            if str(exc) != f'camera3d Blender supports {setting} from {bounds}':
+                raise
+        else:
+            raise AssertionError(f'raster {changes} was applied')
+
+
 def check_limits(bpy, apply_camera, limits, scene, optics, render, world):
     """Hold the adapter's limits and rotation wrapping against this Blender."""
     before = len(bpy.data.cameras)
@@ -88,14 +111,7 @@ def check_limits(bpy, apply_camera, limits, scene, optics, render, world):
             if focal == .999 or camera.data.lens != focal:
                 raise AssertionError(f'animated focal length {focal} was not checked')
     discard(camera)
-    for size in (dict(width=3), dict(height=3), dict(width=1, pixel_aspect=dict(numerator=201, denominator=1))):
-        try:
-            apply_camera(scene, optics, dict(render, **size), world_matrix=world)
-        except ValueError as exc:
-            if not str(exc).startswith('camera3d Blender supports '):
-                raise
-        else:
-            raise AssertionError(f'raster {size} was applied')
+    check_render_limits(apply_camera, scene, optics, render, world, discard)
     if len(bpy.data.cameras) != before:
         raise AssertionError('Limit checks leaked a camera datablock')
 

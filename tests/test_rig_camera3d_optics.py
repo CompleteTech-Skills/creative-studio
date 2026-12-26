@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from camera3d_blender import BLENDER_LIMITS, _preflight, camera_world, optical_plan
 from camera3d_math import field_of_view, projection_matrix, project, world_transform, scene_camera_optics, with_field_of_view
+import verify_camera3d_optics
 
 
 class CameraOptics(unittest.TestCase):
@@ -21,6 +22,41 @@ class CameraOptics(unittest.TestCase):
         self.optics = json.loads((ROOT / 'examples/camera3d/optics.json').read_text())
         self.render = json.loads((ROOT / 'examples/camera3d/render.json').read_text())
         self.camera = json.loads((ROOT / 'examples/camera3d/main-camera.json').read_text())
+
+    def test_render_limit_fixture_detects_missing_or_wrong_aspect_errors(self):
+        def run_fixture(fault=None):
+            applied = []
+            discarded = []
+
+            def apply(scene, optics, render, *, world_matrix):
+                width, height = render['width'], render['height']
+                aspect = render['pixel_aspect']
+                x = max(1, aspect['numerator'] / aspect['denominator'])
+                y = max(1, aspect['denominator'] / aspect['numerator'])
+                for key, value, low, high in (('resolution_x', width, 4, 65536),
+                                              ('resolution_y', height, 4, 65536),
+                                              ('pixel_aspect_x', x, 1, 200),
+                                              ('pixel_aspect_y', y, 1, 200)):
+                    if not low <= value <= high:
+                        if fault == ('missing', key):
+                            continue
+                        if fault == ('wrong', key):
+                            key = 'resolution_x'
+                        raise ValueError(f'camera3d Blender supports {key} from {low} to {high}')
+                applied.append((x, y))
+                return object()
+
+            verify_camera3d_optics.check_render_limits(
+                apply, None, self.optics, self.render, None, discarded.append)
+            self.assertIn((200, 1), applied)
+            self.assertIn((1, 200), applied)
+            self.assertEqual(len(applied), len(discarded))
+
+        run_fixture()
+        for key in ('pixel_aspect_x', 'pixel_aspect_y'):
+            for fault in ('missing', 'wrong'):
+                with self.subTest(key=key, fault=fault), self.assertRaises((AssertionError, ValueError)):
+                    run_fixture((fault, key))
 
     def test_fov_gate_and_shift_mapping(self):
         self.assertAlmostEqual(math.degrees(field_of_view(self.optics, self.render)[0]), 39.597752709, places=8)
