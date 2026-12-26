@@ -418,6 +418,33 @@ class PathFreeFailureTests(unittest.TestCase):
         self.assertEqual(self.ledger.retain_evidence(self.source), self.proof)
 
     if os.name == 'posix':  # Creating a link can need a privilege on Windows.
+        def test_snapshot_and_owner_links_are_storage_errors(self):
+            entry = next(self.root.glob('*.json'))
+            saved = entry.read_bytes()
+            entry.unlink()
+            for target in (self.source, self.private / 'missing'):
+                with self.subTest(file='snapshot', target=target.name):
+                    entry.symlink_to(target)
+                    try:
+                        self.assert_path_free('STORAGE', self.ledger.snapshot, asset=entry.name, reason='link')
+                    finally:
+                        entry.unlink()
+            entry.write_bytes(saved)
+
+            owner = self.private / director_budget.NATIVE_OWNER_FILE
+            for target in (self.source, self.private / 'missing'):
+                owner.symlink_to(target)
+                operations = (
+                    lambda: director_budget._read_native_owner(owner),
+                    lambda: director_budget._native_owner_binding(self.private, self.root, 'genesis', create=True),
+                    lambda: director_budget._native_owner_binding(self.private, self.root, 'genesis', create=False),
+                    lambda: director_budget.reject_legacy_budget_rollback(self.private, {'run_id': 'run'}),
+                )
+                for operation in operations:
+                    with self.subTest(file='owner', target=target.name, operation=operation):
+                        self.assert_path_free('STORAGE', operation, asset=owner.name, reason='link')
+                owner.unlink()
+
         def test_a_link_to_itself_is_refused_for_every_file(self):
             loop = self.private / 'loop.json'
             loop.symlink_to(loop)

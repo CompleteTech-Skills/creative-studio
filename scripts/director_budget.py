@@ -96,6 +96,16 @@ def _read(path, name, code='STORAGE', label='budget file'):
         raise
 
 
+def _reject_file_link(path, name):
+    if path.is_symlink():
+        try:
+            raise RigError('DIRECTOR_BUDGET_STORAGE', f'Cannot read budget file {name!r}: file cannot be a link.',
+                           stage='budget', asset=name)
+        except RigError as error:
+            error.__context__ = None
+            raise
+
+
 def _source_name(source):
     """Name a caller's file, never the server or share of a Windows network path."""
     from pathlib import PureWindowsPath
@@ -307,7 +317,9 @@ class BudgetLedger:
             if path.name.startswith('.staged-'):
                 continue
             match = re.fullmatch(r'([0-9]{8})-([0-9a-f]{64})\.json', path.name)
-            _need(match is not None and path.is_file() and not path.is_symlink(), 'CORRUPT', 'Unexpected ledger entry.')
+            _need(match is not None, 'CORRUPT', 'Unexpected ledger entry.')
+            _reject_file_link(path, path.name)
+            _need(path.is_file(), 'CORRUPT', 'Unexpected ledger entry.')
             _need(path.stat().st_size <= MAX_BYTES, 'LIMIT', 'Ledger snapshot exceeds byte bound.')
             state = _validate_state(decode_json(_read(path, path.name)))
             digest = object_hash(state)
@@ -516,7 +528,7 @@ def _native_enrollment(root, data, *, recovery=False):
 @_host_errors('Cannot use the native owner association')
 def _read_native_owner(path):
     """Read a bounded owner association and its monotonic enrollment identities."""
-    _need(not path.is_symlink(), 'PATH', 'Native owner association cannot be a link.')
+    _reject_file_link(path, NATIVE_OWNER_FILE)
     value = decode_json(_read(path, NATIVE_OWNER_FILE))
     fields = {'schema_version', 'kind', 'owner_location_sha256', 'ledger_path', 'genesis', 'enrollments'}
     _need(isinstance(value, dict) and set(value) == fields and
@@ -546,7 +558,7 @@ def _native_owner_binding(owner, ledger_root, genesis, *, create=False, enrollme
     import hatch
     expected = _native_owner_identity(owner, ledger_root, genesis)
     path = owner / NATIVE_OWNER_FILE
-    _need(not path.is_symlink(), 'PATH', 'Native owner association cannot be a link.')
+    _reject_file_link(path, NATIVE_OWNER_FILE)
     exists = path.exists()
     if exists or not create:
         stored = _read_native_owner(path)
