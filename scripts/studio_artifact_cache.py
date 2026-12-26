@@ -93,16 +93,18 @@ def _check_key(key):
 
 def _check_names(names):
     """Require portable relative names that can coexist in one directory everywhere."""
-    files, folders = set(), set()
+    files, folders = set(), {}
     for name in names:
         path = PurePosixPath(portable_name(name))
         require(len(name) <= 1024 and all(len(part.encode('utf-8')) <= 255 for part in path.parts),
                 'CACHE_FILES', 'An artifact name is too long.', stage=STAGE)
-        alias = unicodedata.normalize('NFC', name).casefold()
+        alias = PurePosixPath(unicodedata.normalize('NFC', name).casefold())
         require(alias not in files, 'CACHE_FILES', 'Artifact names collide.', asset=name, stage=STAGE)
         files.add(alias)
-        folders.update(str(parent) for parent in PurePosixPath(alias).parents)
-    require(not files & folders, 'CACHE_FILES', 'An artifact name is also the folder of another.', stage=STAGE)
+        for parent, parent_alias in zip(path.parents, alias.parents):
+            require(folders.setdefault(parent_alias, parent) == parent, 'CACHE_FILES',
+                    'Artifact folder spellings collide.', asset=name, stage=STAGE)
+    require(files.isdisjoint(folders), 'CACHE_FILES', 'An artifact name is also the folder of another.', stage=STAGE)
 
 
 @contextmanager
@@ -125,15 +127,21 @@ def _regular_file(path):
         yield stream, info
 
 
+def _read(stream, size):
+    try:
+        return stream.read(size)
+    except OSError as exc:
+        if exc.errno in _RESOURCE_ERRORS or isinstance(exc, (BlockingIOError, InterruptedError)):
+            raise
+        raise _Damaged(exc.errno, str(exc)) from exc
+
+
 def _copy(stream, target, limit):
     """Copy at most limit bytes and return the digest and size of what was written."""
     digest, size = hashlib.sha256(), 0
     with open(target, 'xb') as output:
         while True:
-            try:
-                block = stream.read(1024 * 1024)
-            except OSError as exc:
-                raise _Damaged(exc.errno, str(exc)) from exc
+            block = _read(stream, 1024 * 1024)
             if not block:
                 return digest.hexdigest(), size
             size += len(block)
@@ -308,7 +316,7 @@ class ArtifactCache:
     def _load(self):
         try:
             with _regular_file(self._index) as (stream, _):
-                payload = stream.read(MAX_INDEX_BYTES + 1)
+                payload = _read(stream, MAX_INDEX_BYTES + 1)
             clock, entries = _decode(payload)
         except (_Damaged, RigError):
             # Without a trustworthy index nothing can be verified, so start empty.
@@ -336,8 +344,8 @@ class ArtifactCache:
                 if not uses[digest]:
                     total -= record['bytes']
                     del uses[digest]
-        staged = self._staging / 'index'
-        with open(staged, 'xb') as stream:
+        with tempfile.NamedTemporaryFile(mode='wb', dir=self._staging, delete=False) as stream:
+            staged = Path(stream.name)
             stream.write(_encode(clock, entries))
             stream.flush()
             # Blobs need no flush: a torn blob costs one entry, a torn index all of them.

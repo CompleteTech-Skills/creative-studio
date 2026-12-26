@@ -1,4 +1,5 @@
 """Real files and processes against the local artifact cache; no build tool runs."""
+from contextlib import contextmanager
 import errno
 import hashlib
 import json
@@ -113,6 +114,21 @@ class CacheTests(unittest.TestCase):
         self.assertEqual([path.name for path in self.work.iterdir() if path.name.startswith('.')], [])
         self.assertEqual(self.cache.stats()['bytes'], sum(sizes.values()))
 
+    @contextmanager
+    def fail_read(self, path, error):
+        regular_file = module._regular_file
+
+        @contextmanager
+        def open_file(target):
+            with regular_file(target) as (stream, info):
+                if target == path:
+                    stream = mock.Mock(wraps=stream)
+                    stream.read.side_effect = OSError(error, os.strerror(error))
+                yield stream, info
+
+        with mock.patch.object(module, '_regular_file', open_file):
+            yield
+
     def test_hit_publishes_exact_nested_files_and_persists(self):
         files = {'mesh.glb': self.source(b'mesh'), 'maps/base.png': self.source(b''),
                  'maps/copy.glb': self.source(b'mesh')}
@@ -192,6 +208,19 @@ class CacheTests(unittest.TestCase):
                 self.assertEqual(self.fetch('a'), {'mesh.glb': b'mesh'})
                 self.assert_consistent()
 
+    def test_index_read_error_resets_cache_and_sweeps_blobs(self):
+        self.put('a', mesh_glb=b'mesh')
+        orphan = self.blob(b'orphan')
+        orphan.write_bytes(b'orphan')
+        with self.fail_read(self.root / 'index.json', errno.EIO):
+            self.assertIsNone(self.fetch('a'))
+            self.assertEqual(self.cache.stats(), dict(entries=0, files=0, bytes=0))
+            self.assertEqual(list(orphan.parent.iterdir()), [])
+            self.assertTrue(self.put('b', mesh_glb=b'new'))
+        self.assertIsNone(self.fetch('a'))
+        self.assertEqual(self.fetch('b'), {'mesh.glb': b'new'})
+        self.assert_consistent()
+
     def test_index_with_a_valid_digest_still_cannot_escape_or_mislead(self):
         self.put('a', mesh_glb=b'mesh')
         record = dict(sha256=hashlib.sha256(b'mesh').hexdigest(), bytes=4)
@@ -202,6 +231,15 @@ class CacheTests(unittest.TestCase):
                 (self.root / 'index.json').write_bytes(module._encode(1, {key('a'): dict(used=1, files=files)}))
                 self.assertIsNone(self.fetch('a'))
         self.assertFalse((self.work / 'escape').exists())
+
+    def test_index_with_aliased_parent_directories_is_unreadable(self):
+        self.put('a', mesh_glb=b'mesh')
+        record = dict(sha256=self.blob(b'mesh').name, bytes=4)
+        files = {'Maps/base.png': record, 'maps/normal.png': record}
+        index = self.root / 'index.json'
+        index.write_bytes(module._encode(1, {key('a'): dict(used=1, files=files)}))
+        self.assertIsNone(self.fetch('a'))
+        self.assertEqual(list((self.root / 'blobs').iterdir()), [])
 
     def test_least_recently_used_entries_leave_first_by_bytes(self):
         for name in 'abc':
@@ -392,6 +430,27 @@ class CacheTests(unittest.TestCase):
                 self.fetch('a')
             self.assertEqual(caught.exception.report['code'], 'CACHE_ROOT')
 
+        def test_index_is_owner_only_in_a_readable_cache_root(self):
+            previous_umask = os.umask(0o022)
+            self.addCleanup(os.umask, previous_umask)
+            self.root.mkdir(mode=0o755)
+            self.put('a', mesh_glb=b'mesh')
+            index = self.root / 'index.json'
+            self.assertEqual(index.stat().st_mode & 0o777, 0o600)
+            index.chmod(0o644)
+            self.assertEqual(self.fetch('a'), {'mesh.glb': b'mesh'})
+            self.assertEqual(index.stat().st_mode & 0o777, 0o600)
+
+    def test_put_refuses_aliased_parent_directories(self):
+        source = self.source(b'map')
+        for first, second in (('Maps', 'maps'), ('maps/Color', 'maps/color'),
+                              ('m\u00e9sh', 'me\u0301sh'), ('Stra\u00dfe', 'STRASSE')):
+            with self.subTest(first=first, second=second):
+                with self.assertRaises(RigError) as caught:
+                    self.cache.put(key('a'), {first + '/base.png': source, second + '/normal.png': source})
+                self.assertEqual(caught.exception.report['code'], 'CACHE_FILES')
+        self.assertIsNone(self.fetch('a'))
+
     def test_unsafe_names_sources_and_destinations_are_refused(self):
         source = self.source(b'a')
         for files in ({}, {'../a': source}, {'/srv/a': source}, {'a': source, 'A': source},
@@ -458,6 +517,19 @@ class CacheTests(unittest.TestCase):
 
         with mock.patch.object(module.os, 'open', exhausted), self.assertRaises(RigError):
             self.fetch('a')
+        self.assertEqual(self.fetch('a'), {'a.bin': b'a'})
+
+    def test_resource_exhaustion_during_reads_is_reported_and_evicts_nothing(self):
+        self.put('a', a_bin=b'a')
+        index = self.root / 'index.json'
+        committed = index.read_bytes()
+        for path in (index, self.blob(b'a')):
+            with self.subTest(path=path.name):
+                with self.fail_read(path, errno.ENOMEM), self.assertRaises(RigError) as caught:
+                    self.fetch('a')
+                self.assertEqual(caught.exception.report['code'], 'CACHE_IO')
+                self.assertEqual(index.read_bytes(), committed)
+                self.assertTrue(self.blob(b'a').is_file())
         self.assertEqual(self.fetch('a'), {'a.bin': b'a'})
 
     def test_invalid_limits_are_refused(self):

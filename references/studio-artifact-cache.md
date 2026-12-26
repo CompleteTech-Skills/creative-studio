@@ -42,14 +42,18 @@ released when a process dies. Waiting longer than `lock_timeout` seconds raises 
 before that replacement, the previous index still describes the cache. The next operation
 clears abandoned files in `staging/` and blobs absent from the committed index.
 
+Use one spelling for each directory within an artifact. Directory spellings that differ
+only by case or Unicode normalization collide.
+
 `fetch` hashes each file while copying it, then publishes the whole directory at once. A
 process killed during `fetch` can leave a `.artifact-*` directory beside the destination.
 Remove that directory manually after the process has stopped. If a blob is missing or
 differs, the result is a miss and every entry that uses the blob is evicted. An unreadable
-index empties the cache.
+index empties the cache. Resource exhaustion during a read raises `CACHE_IO`.
 
 Hashes detect damage. Anyone who can write to the directory can also recompute them. On
-POSIX, the cache refuses a directory that other users own or can write to.
+POSIX, the cache refuses a directory that other users own or can write to. Each published
+index is accessible only to its owner through the file's permission bits.
 
 ## Limits
 
