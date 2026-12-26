@@ -15,6 +15,7 @@ import tempfile
 import traceback
 import unittest
 from unittest import mock
+import wave
 
 from jsonschema import Draft202012Validator
 
@@ -23,7 +24,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import acoustic
 from acoustic_contracts import (BANDS_HZ, CONVENTIONS, KINDS, LIMITS, OUTPUT_MODES, SAMPLE_RATES,
                                 air_attenuation_db_per_m, check_impulse, check_room, predicted_rt60, sample_count,
-                                schemas, standard_materials, validate_contract)
+                                room_coordinates, schemas, standard_materials, validate_contract)
 from generate_schemas import build as generated_schemas
 from rig_errors import RigError
 from scene3d_contracts import COORDINATES
@@ -63,8 +64,8 @@ def box(size=(4, 3, 5), corner=(0, 0, 0), scene=None):
                 scene=scene)
 
 
-def enclosure(*nodes, path='scene.json'):
-    return dict(file=file(path, b'scene'), node_ids=list(nodes) or ['walls', 'floor'])
+def enclosure(*nodes, path='scene.json', turn_deg=0):
+    return dict(file=file(path, b'scene'), node_ids=list(nodes) or ['walls', 'floor'], turn_deg=turn_deg)
 
 
 def air(temperature=20, humidity=50, pressure=SEA_LEVEL):
@@ -118,8 +119,9 @@ def objects(value, prefix=''):
 
 def full():
     """One record of each kind in which no part is null."""
+    size = 44 + 60 * max(SAMPLE_RATES) * 4  # Also fits the individual rate and duration range tests.
     return (table(), room(geometry=box(scene=enclosure()), air=air()),
-            impulse(peak_dbfs=-1, wav_ref=file('out.wav'), applied_gain_db=3))
+            impulse(peak_dbfs=-1, wav_ref=file('out.wav', bytes=size), applied_gain_db=3))
 
 
 def example(name):
@@ -237,6 +239,7 @@ class ContractTests(unittest.TestCase):
                 (enclosed, 'geometry/size_m/1', (1.51, 200), (0, -3, .0999, 200.1)),
                 (enclosed, 'geometry/size_m/2', (4.01, 200), (0, -5, .0999, 200.1)),
                 (enclosed, 'geometry/scene/node_ids', (['a'],), ([], ['A'], None)),
+                (enclosed, 'geometry/scene/turn_deg', (-180, 0, 45, 180), (-180.001, 180.001, None, '45', True)),
                 (enclosed, 'surfaces/y_min', ('felt',), ('', 'Felt', None)),
                 (enclosed, 'air', (None,), (20,)),
                 (enclosed, 'air/temperature_c', (-20, 50), (-20.1, 50.1, None)),
@@ -285,6 +288,40 @@ class ContractTests(unittest.TestCase):
                       room(geometry=dict(box(scene=enclosure()), type='shoebox'))):
             self.rejects(value, 'ACOUSTIC_GEOMETRY', '/geometry/scene')
 
+    def test_turned_enclosure_uses_inner_wall_faces(self):
+        # A 5 x 5 x 3 m scene has 0.2 m side walls centered on the edges, and slabs outside the room.
+        # Use the centers of both faces of each opposite wall, measured in the turned Scene3D coordinates.
+        pivot = (12, 2, -7)
+        geometry = box((4.8, 3, 4.8), pivot, enclosure(*SIDES, turn_deg=45))
+        diagonal = math.sqrt(.5)
+
+        def scene_point(x, y, z):
+            return (12 + diagonal * (x + z), 2 + y, -7 + diagonal * (z - x))
+
+        for axis in (0, 2):
+            for plane in (-.2, 0, 4.8, 5):
+                point = [2.4, 1.5, 2.4]
+                point[axis] = plane
+                mapped = room_coordinates(geometry, scene_point(*point))
+                self.assertAlmostEqual(mapped[axis] - pivot[axis], plane)
+        self.assertAlmostEqual(math.prod(geometry['size_m']), 69.12)
+        self.assertAlmostEqual(5.2 * 3.4 * 5.2, 91.936)
+
+        source = room_coordinates(geometry, scene_point(.015, 1.5, 3))
+        center = room_coordinates(geometry, scene_point(3, 1.5, 1))
+        forward = room_coordinates(geometry, (diagonal, 0, diagonal), direction=True)
+        up = room_coordinates(geometry, (0, 1, 0), direction=True)
+        for actual, expected in zip(forward, (0, 0, 1)):
+            self.assertAlmostEqual(actual, expected)
+        enclosed = room(geometry=geometry, source=dict(position_m=list(source)),
+                        listener=dict(position_m=list(center), forward=list(forward), up=list(up)))
+        validate_contract(enclosed)
+        self.rejects(edit(enclosed, 'source/position_m/0', pivot[0] - .05), 'ACOUSTIC_OUTSIDE', '/source/position_m/0')
+        self.rejects(edit(enclosed, 'geometry/scene/turn_deg', KeyError), 'ACOUSTIC_SCHEMA', '/geometry/scene')
+        description = schemas()['acoustic-room-spec.schema.json']['properties']['geometry']['properties']
+        self.assertIn('inner faces', description['size_m']['description'])
+        self.assertIn('inner faces', GUIDE.read_text(encoding='utf-8'))
+
     def test_positions_lie_inside_the_room(self):
         corner, size = (-10, 2, 100), (4, 3, 5)
         value = room(geometry=box(size, corner), source=dict(position_m=[-9, 3, 101]),
@@ -321,6 +358,8 @@ class ContractTests(unittest.TestCase):
         half = .7071068
         for forward, up in (((0, 0, -1), (0, 1, 0)), ((half, 0, half), (0, 1, 0)), ((0, half, half), (0, half, -half))):
             validate_contract(facing(forward, up))
+        validate_contract(facing((.700464, .654106, .285476), (-.377412, 0, .926045)))
+        validate_contract(facing((0, 0, 1), (.707106, .707107, 0)))
         for forward in ((0, 0, 0), (0, 0, .999), (.01, 0, 1), (.5, 0, .5)):
             with self.subTest(forward=forward):
                 report = self.rejects(facing(forward, (0, 1, 0)), 'ACOUSTIC_DIRECTION', '/listener/forward')
@@ -347,7 +386,7 @@ class ContractTests(unittest.TestCase):
             self.rejects(impulse(channels=wrong), 'ACOUSTIC_SCHEMA')
 
     def test_level_and_file_belong_together(self):
-        wav = file('out.wav')
+        wav = file('out.wav', bytes=192_044)
         for changes in (dict(), dict(peak_dbfs=-3), dict(sample_format='int16', peak_dbfs=0),
                         dict(wav_ref=wav, applied_gain_db=0), dict(wav_ref=wav, peak_dbfs=-3, applied_gain_db=-12.5)):
             with self.subTest(changes=changes):
@@ -367,9 +406,21 @@ class ContractTests(unittest.TestCase):
             self.assertEqual((report['expected'], report['observed']), (dict(maximum=.5), .6))
 
     def test_sample_count(self):
-        for seconds, rate, count in ((1, 48000, 48000), (.5 / 48000, 48000, 1), (.49 / 48000, 48000, 0),
-                                     (2.5 / 16000, 16000, 3), (.1, 44100, 4410)):
-            self.assertEqual(sample_count(seconds, rate), count)
+        for seconds, rate, count in ((1, 48000, 48000), (.49 / 48000, 48000, 0), (2.5 / 16000, 16000, 3),
+                                     (.1, 44100, 4410), (1.005, 44100, 44321), (1.004999999999999, 44100, 44320)):
+            with self.subTest(seconds=seconds, rate=rate):
+                self.assertEqual(sample_count(seconds, rate), count)
+
+    def test_wav_size_includes_rounded_frames_channels_format_and_header(self):
+        for mode, sample_format, bytes_per_frame in (('pressure_mono', 'float32', 4), ('stereo_vbap', 'int16', 4),
+                                                     ('ambisonics_foa', 'float32', 16)):
+            with self.subTest(mode=mode, sample_format=sample_format):
+                size = 44 + 44321 * bytes_per_frame
+                value = impulse(mode, sample_rate=44100, duration_s=1.005, sample_format=sample_format,
+                                wav_ref=file('out.wav', bytes=size), peak_dbfs=-1, applied_gain_db=0)
+                validate_contract(value)
+                report = self.rejects(edit(value, 'wav_ref/bytes', size - 1), 'ACOUSTIC_WAV_SIZE', '/wav_ref/bytes')
+                self.assertEqual(report['expected'], dict(minimum=size))
 
     # Prediction
 
@@ -477,6 +528,47 @@ class ContractTests(unittest.TestCase):
                               lambda item: check_impulse(item, place, materials))
         self.assertAlmostEqual(report['expected']['above'], delay)
 
+    def test_stereo_direct_arrival_uses_listener_center(self):
+        place, materials = room(), table()
+        times, delay = check_room(place, materials), math.sqrt(13) / 343
+        arrival = round(delay * 48000)
+        value = impulse('stereo_vbap', times=times, duration_s=(arrival + 1) / 48000)
+        check_impulse(value, place, materials)
+        report = self.rejects(dict(value, duration_s=arrival / 48000), 'ACOUSTIC_DURATION', '/duration_s',
+                              lambda item: check_impulse(item, place, materials))
+        self.assertAlmostEqual(report['expected']['above'], delay)
+        guide = GUIDE.read_text(encoding='utf-8')
+        self.assertIn('their squares sum to 1', guide)
+        self.assertIn('`p / sqrt(2)`', guide)
+
+    def test_binaural_direct_arrivals_use_head_clearance_and_far_ear(self):
+        listener = room()['listener']
+        materials = table()
+        # A source on the ear axis requires a tangent plus a wrap to the far ear.
+        # Rotating the listener moves that source to the front, where both ears receive it earlier.
+        for forward, far_angle in (([0, 0, 1], math.pi), ([1, 0, 0], math.pi / 2)):
+            place = room(source=dict(position_m=[1.6, 1.5, 1]), listener=dict(listener, forward=forward))
+            value = impulse('binaural_hrtf', times=check_room(place, materials))
+            distance, radius = 1.4, .0875
+            delay = (math.sqrt(distance ** 2 - radius ** 2) + radius * (far_angle - math.acos(radius / distance))) / 343
+            arrival = round(delay * 48000)
+            with self.subTest(forward=forward):
+                check_impulse(dict(value, duration_s=(arrival + 1) / 48000), place, materials)
+                report = self.rejects(dict(value, duration_s=arrival / 48000), 'ACOUSTIC_DURATION', '/duration_s',
+                                      lambda item: check_impulse(item, place, materials))
+                self.assertAlmostEqual(report['expected']['above'], delay)
+
+        for distance in (.05, .0974, .0975):
+            place = room(source=dict(position_m=[3, 1.5, 1 + distance]))
+            times = check_room(place, materials)
+            check_impulse(impulse('stereo_vbap', times=times), place, materials)
+            value = impulse('binaural_hrtf', times=times)
+            if distance < .0975:
+                self.rejects(value, 'ACOUSTIC_POSITION', '/room#/source/position_m',
+                             lambda item: check_impulse(item, place, materials))
+            else:
+                check_impulse(value, place, materials)
+
     # Standard materials
 
     def test_standard_materials(self):
@@ -491,6 +583,14 @@ class ContractTests(unittest.TestCase):
         rows = re.findall(r'^\| `(\w+)` \|((?: [\d.]+ \|){6})', GUIDE.read_text(encoding='utf-8'), re.M)
         self.assertEqual({name: [float(item) for item in cells.split('|')[:-1]] for name, cells in rows},
                          {item['id']: item['absorption'] for item in value['materials']})
+        self.assertIn('Molleton curtain, 18 oz per square yard', value['materials'][5]['source'])
+        self.assertIn('Molleton curtain, 18 oz per square yard', GUIDE.read_text(encoding='utf-8'))
+
+    def test_skill_links_to_acoustics_from_3d_foundations(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        foundations = skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('(references/acoustic-contracts.md)', foundations)
+        self.assertLess(len(skill), 15_000)
 
     def test_hard_halls_last_longer_than_treated_booths(self):
         # The next issues ask for a factor of 3 between two rooms of equal volume.
@@ -642,15 +742,25 @@ class CommandTests(unittest.TestCase):
     def test_declared_files(self):
         self.fails(room(), 'RIG_MISSING_ASSET', '/material_table')
         value = self.project(wav_ref=file('out.wav', b'fixture'), applied_gain_db=0)
+        self.write('out.wav', b'fixture')
+        report = self.fails(value, 'ACOUSTIC_WAV_SIZE', '/wav_ref/bytes')
+        self.assertEqual((report['expected'], report['observed']), (dict(minimum=192_044), 7))
+
+        wav = io.BytesIO()
+        with wave.open(wav, 'wb') as stream:
+            stream.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
+            stream.writeframes(bytes(48000 * 2))
+        payload = wav.getvalue()
+        value.update(sample_format='int16', peak_dbfs=-1, wav_ref=file('out.wav', payload))
+        (self.root / 'out.wav').unlink()
         self.fails(value, 'RIG_MISSING_ASSET', '/wav_ref')
-        self.write('out.wav', b'fixture')
+        self.write('out.wav', payload)
         self.assertEqual(self.passes(value)['files'], 3)
-        for size in (6, 8):
-            error = self.fails(edit(value, 'wav_ref/bytes', size), 'ACOUSTIC_SIZE', '/wav_ref')
-            self.assertEqual((error['expected'], error['observed']), (size, 7))
-        self.write('out.wav', b'changed')
+        size = len(payload) + 1
+        error = self.fails(edit(value, 'wav_ref/bytes', size), 'ACOUSTIC_SIZE', '/wav_ref')
+        self.assertEqual((error['expected'], error['observed']), (size, len(payload)))
+        self.write('out.wav', payload[:-1] + b'X')
         self.fails(value, 'ACOUSTIC_HASH', '/wav_ref')
-        self.write('out.wav', b'fixture')
         # Files of the linked room count too, and a changed table breaks the response.
         place = room(geometry=box(scene=enclosure()), extensions=notes(file()))
         value = self.project(place=place)
@@ -660,10 +770,58 @@ class CommandTests(unittest.TestCase):
         self.write('notes.txt', b'notes')
         self.assertEqual(self.passes(value)['files'], 4)
         self.assertEqual(self.passes(dict(value, extensions=notes(file())))['files'], 4)
-        # Two records cannot disagree about one file.
-        self.fails(dict(value, extensions=notes(file(content=b'other'))), 'ACOUSTIC_HASH', '/extensions/0/payload')
         self.write('table.json', b'x' * (self.root / 'table.json').stat().st_size)
         self.fails(value, 'ACOUSTIC_HASH', '/room#/material_table')
+
+    def test_wav_size_uses_duration_as_written_in_json(self):
+        # These JSON decimals parse to the same binary float, but straddle the half-frame boundary.
+        wav = io.BytesIO()
+        with wave.open(wav, 'wb') as stream:
+            stream.setparams((1, 2, 44100, 0, 'NONE', 'not compressed'))
+            stream.writeframes(bytes(44320 * 2))
+        ref = self.write('out.wav', wav.getvalue())
+        value = self.project(sample_rate=44100, duration_s=1.005, sample_format='int16', peak_dbfs=-1,
+                             wav_ref=ref, applied_gain_db=0)
+        payload = json.dumps(value).encode()
+        self.passes(payload.replace(b'1.005', b'1.004999999999999999999999999999999'), 'below.json')
+        self.fails(payload, 'ACOUSTIC_WAV_SIZE', '/wav_ref/bytes')
+        self.fails(payload.replace(b'1.005', b'1005e-3'), 'ACOUSTIC_WAV_SIZE', '/wav_ref/bytes')
+
+    def test_linked_file_inventory_rejects_disagreements_before_opening_payloads(self):
+        shared = self.write('notes.txt', b'notes')
+        materials = table(extensions=notes(shared))
+        self.assertEqual(self.passes(self.project(materials, extensions=notes(shared)))['files'], 3)
+        # Name the collision without requiring two case variants on disk.
+        (self.root / 'notes.txt').unlink()
+        other_declarations = (dict(shared, path='NOTES.txt'), file(content=b'other'), dict(shared, bytes=6))
+        for other in other_declarations:
+            with self.subTest(other=other):
+                value = self.project(materials, extensions=notes(other))
+                self.fails(value, 'ACOUSTIC_PATH', '/extensions/0/payload')
+        # The linked JSON declarations are part of the same inventory.
+        value = self.project()
+        alias = dict(value['room'], path='ROOM.json')
+        self.fails(dict(value, extensions=notes(alias)), 'ACOUSTIC_PATH', '/extensions/0/payload')
+
+    def test_linked_file_budget_counts_distinct_declarations_before_hashing(self):
+        large = [file(f'{i}.wav', bytes=400 * MIB) for i in range(3)]
+        value = self.project(table(extensions=notes(large[0])), place=room(extensions=notes(large[1])),
+                             extensions=notes(large[2]))
+        # The files need not exist for the whole-chain budget check.
+        report = self.fails(value, 'ACOUSTIC_LIMIT', '/')
+        link_bytes = value['room']['bytes'] + (self.root / 'table.json').stat().st_size
+        self.assertEqual((report['expected'], report['observed']), (1024 * MIB, 1200 * MIB + link_bytes))
+
+        shared = self.write('notes.txt', b'notes')
+        value = self.project(table(extensions=notes(shared)), place=room(extensions=notes(shared)),
+                             extensions=notes(shared))
+        link_bytes = value['room']['bytes'] + (self.root / 'table.json').stat().st_size
+        total = link_bytes + shared['bytes']
+        with mock.patch.dict(LIMITS, total_bytes=total):
+            self.assertEqual(self.passes(value)['files'], 3)
+        with mock.patch.dict(LIMITS, total_bytes=total - 1):
+            report = self.fails(value, 'ACOUSTIC_LIMIT', '/')
+            self.assertEqual((report['expected'], report['observed']), (total - 1, total))
 
     def test_root(self):
         (self.root / 'takes').mkdir()
@@ -729,13 +887,17 @@ class CommandTests(unittest.TestCase):
             (self.root / 'room.json').symlink_to(self.root / 'real.json')
             self.fails(value, 'RIG_SYMLINK', '/room')
 
-    def test_missing_arguments(self):
-        for arguments in ([], ['validate']):
-            with self.subTest(arguments=arguments), contextlib.redirect_stderr(io.StringIO()) as err, \
-                    self.assertRaises(SystemExit) as caught:
-                acoustic.main(arguments)
-            self.assertEqual(caught.exception.code, 2)
-            self.assertIn('required', err.getvalue())
+    def test_argument_errors_are_structured_and_hide_rejected_text(self):
+        for arguments in ([], ['validate'], [HOME], ['validate', '--file'],
+                          ['validate', '--file', 'record.json', HOME], ['capabilities', '--' + HOME]):
+            with self.subTest(arguments=arguments):
+                report = self.run_cli(*arguments)
+                self.assertFalse(report['ok'])
+                self.assertEqual(report['error']['code'], 'ACOUSTIC_USAGE')
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/acoustic.py'), 'validate', '--help'],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertIn('--file', result.stdout)
 
     def test_script(self):
         self.write('record.json', b'{}')
@@ -769,7 +931,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(report['constants'], dict(speed_of_sound_m_s=343, head_radius_m=.0875))
         self.assertEqual(report['limits'], LIMITS)
         self.assertEqual((report['limits']['reflection_order'], report['limits']['ray_count']), (5, 50_000))
-        self.assertEqual(report['minimums'], dict(side_m=.1, clearance_m=.01))
+        self.assertEqual(report['minimums'], dict(side_m=.1, clearance_m=.01, binaural_source_distance_m=.0975))
         self.assertFalse(set(report['implemented']) & set(report['not_implemented']))
         self.assertFalse(report['network_calls'])
 

@@ -44,7 +44,7 @@
       "id": "heavy_drapery",
       "absorption": [0.14, 0.35, 0.55, 0.72, 0.7, 0.65],
       "scattering": [0.05, 0.1, 0.2, 0.3, 0.4, 0.5],
-      "source": "Velour of 610 g per square meter, draped to half its area, common handbook values. Scattering is an estimate."
+      "source": "Molleton curtain, 18 oz per square yard, common handbook values. Scattering is an estimate."
     },
     {
       "id": "plaster",

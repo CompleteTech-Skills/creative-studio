@@ -6,6 +6,7 @@ Silent video has no part in these records and stays without audio.
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
 from functools import lru_cache
 import math
 
@@ -25,7 +26,9 @@ SPEED_OF_SOUND_M_S = 343.0
 HEAD_RADIUS_M = .0875
 # The usual rates that hold the whole 4000 Hz band, which ends at 5657 Hz.
 SAMPLE_RATES = (16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000)
-SAMPLE_FORMATS = ('int16', 'float32')
+SAMPLE_BYTES = {'int16': 2, 'float32': 4}
+SAMPLE_FORMATS = tuple(SAMPLE_BYTES)
+WAV_HEADER_MIN_BYTES = 44
 # The channels of each output, in file order.
 OUTPUT_MODES = {'pressure_mono': ('pressure',), 'stereo_vbap': ('left', 'right'), 'binaural_hrtf': ('left', 'right'),
                 'ambisonics_foa': ('W', 'Y', 'Z', 'X')}
@@ -35,6 +38,8 @@ LIMITS = dict(materials=256, side_m=200, reflection_order=5, ray_count=50_000, d
 SMALLEST_SIDE_M = .1
 # A source on a wall is its own mirror image, and at the listener its pressure would be infinite.
 CLEARANCE_M = .01
+# The source must clear the binaural head surface by 0.01 m.
+BINAURAL_CLEARANCE_M = .0975
 UNIT_TOLERANCE = 1e-6
 # A stated reverberation time may be rounded to a millisecond or to three digits.
 RT60_TOLERANCE = .01
@@ -62,7 +67,7 @@ _STANDARD = dict(
     acoustic_foam=((.11, .30, .91, 1, .99, 1), (.05, .05, .10, .20, .40, .60),
                    'Wedge foam of 51 mm, published ASTM C423 test. The test gave 1.05 at 1000 Hz, stored as 1.'),
     heavy_drapery=((.14, .35, .55, .72, .70, .65), (.05, .10, .20, .30, .40, .50),
-                   'Velour of 610 g per square meter, draped to half its area, common handbook values.'),
+                   'Molleton curtain, 18 oz per square yard, common handbook values.'),
     plaster=((.013, .015, .02, .03, .04, .05), _SMOOTH, 'Smooth plaster on tile or brick, common handbook values.'))
 
 
@@ -101,11 +106,13 @@ def _definitions():
         source=dict(type='string', minLength=1, maxLength=512,
                     description='Where the numbers come from, for a person to read.')))
     geometry = obj(dict(
-        type=described(enum(*GEOMETRIES), 'shoebox is entered by hand. scene3d_enclosure is the bounding box of '
-                       'parts of a Scene3D scene.'),
-        min_corner_m=vector(-1e6, 1e6, 'Corner with the smallest x, y and z.'),
-        size_m=vector(SMALLEST_SIDE_M, LIMITS['side_m'], 'Inner width along x, height along y and depth along z.'),
-        scene=described(nullable(obj(dict(file=file, node_ids=arr(ID, 1, LIMITS['enclosure_nodes'])))),
+        type=described(enum(*GEOMETRIES), 'shoebox is entered by hand. scene3d_enclosure uses the inner faces of '
+                       'the Scene3D room.'),
+        min_corner_m=vector(-1e6, 1e6, 'Inner corner with the smallest room x, y and z; also the Scene3D yaw pivot.'),
+        size_m=vector(SMALLEST_SIDE_M, LIMITS['side_m'], 'Distances between opposite inner faces along room x, y and z.'),
+        scene=described(nullable(obj(dict(
+            file=file, node_ids=arr(ID, 1, LIMITS['enclosure_nodes']),
+            turn_deg=number(-180, 180, 'Room-to-Scene3D yaw about +Y at min_corner_m, turning +Z toward +X.')))),
                         'The scene and the nodes that enclose the room. Null for a shoebox.')))
     air = obj(dict(
         temperature_c=number(-20, 50, 'Degrees Celsius. The speed of sound does not follow it.'),
@@ -119,8 +126,8 @@ def _definitions():
             air=described(nullable(air), 'Loss in the air by ISO 9613-1. Null for no loss.'),
             source=obj(dict(position_m=position)),
             listener=obj(dict(
-                position_m=position, forward=vector(-1, 1, 'Where the listener faces. A vector of length 1.'),
-                up=vector(-1, 1, 'Top of the head, at a right angle to forward. A vector of length 1.'))),
+                position_m=position, forward=vector(-1, 1, 'Unit direction the listener faces, in room coordinates.'),
+                up=vector(-1, 1, 'Unit direction to the top of the head, in room coordinates, perpendicular to forward.'))),
             reflection_order=described(integer(1, LIMITS['reflection_order']),
                                        'Most mirror reflections of one path from the image sources.'),
             ray_count=described(integer(0, LIMITS['ray_count']), 'Random rays for the late tail. 0 for no tail.'),
@@ -138,7 +145,7 @@ def _definitions():
             predicted_rt60=obj(dict(
                 sabine_s=bands(LIMITS['rt60_s'], 'Reverberation time after Sabine, in seconds.'),
                 eyring_s=bands(LIMITS['rt60_s'], 'Reverberation time after Eyring, in seconds.'))),
-            wav_ref=described(nullable(file), 'The finished response. Null before it is made.'),
+            wav_ref=described(nullable(file), 'The finished WAV, with space for all frames and a header. Null before it is made.'),
             applied_gain_db=described(nullable(dict(type='number', minimum=-200, maximum=200)),
                                       'What was added to the true pressure for wav_ref. Null without one.')))}
 
@@ -170,9 +177,33 @@ def file_references(value):
     return [(where, item) for where, item in files if item is not None]
 
 
+class AcousticJsonFloat(float):
+    """Keep the decimal spelling for duration rounding while validating floats as usual."""
+
+    def __new__(cls, token):
+        value = super().__new__(cls, token)
+        value.decimal_token = token
+        return value
+
+
 def sample_count(duration_s, sample_rate):
-    """Return the whole number of samples nearest to a length; a half rounds up."""
-    return math.floor(duration_s * sample_rate + .5)
+    """Round a decimal duration to the nearest frame, with an exact half rounded up."""
+    seconds = Decimal(duration_s.decimal_token if isinstance(duration_s, AcousticJsonFloat) else str(duration_s))
+    # Keep even long JSON decimals exact through multiplication, independent of the caller's decimal context.
+    precision = len(seconds.as_tuple().digits) + len(str(sample_rate))
+    with localcontext(Context(prec=precision, rounding=ROUND_HALF_UP)):
+        return int((seconds * sample_rate).to_integral_value())
+
+
+def room_coordinates(geometry, scene_vector, *, direction=False):
+    """Convert a Scene3D position or direction to the enclosure frame of a valid geometry."""
+    if geometry['scene'] is None:
+        return tuple(scene_vector)
+    pivot = (0, 0, 0) if direction else geometry['min_corner_m']
+    x, y, z = (value - origin for value, origin in zip(scene_vector, pivot))
+    yaw = math.radians(geometry['scene']['turn_deg'])
+    cosine, sine = math.cos(yaw), math.sin(yaw)
+    return pivot[0] + cosine * x - sine * z, pivot[1] + y, pivot[2] + sine * x + cosine * z
 
 
 def air_attenuation_db_per_m(air):
@@ -253,8 +284,9 @@ def _room(value):
            '/source/position_m', expected=dict(minimum_distance_m=CLEARANCE_M), observed=distance)
     forward, up = value['listener']['forward'], value['listener']['up']
     for name, vector in (('forward', forward), ('up', up)):
-        _check(abs(_dot(vector, vector) - 1) <= UNIT_TOLERANCE, 'DIRECTION', 'A direction must have length 1.',
-               '/listener/' + name, expected=1, observed=math.sqrt(_dot(vector, vector)))
+        length = math.hypot(*vector)
+        _check(abs(length - 1) <= UNIT_TOLERANCE, 'DIRECTION', 'A direction must have length 1.',
+               '/listener/' + name, expected=1, observed=length)
     _check(abs(_dot(forward, up)) <= UNIT_TOLERANCE, 'DIRECTION', 'up must be at a right angle to forward.',
            '/listener/up')
 
@@ -275,6 +307,12 @@ def _impulse(value):
     _check(gain is None or value['peak_dbfs'] is not None or gain == 0, 'LEVEL',
            'Without peak_dbfs the file keeps the true pressure, so the gain is 0.', '/applied_gain_db', expected=0,
            observed=gain)
+    wav = value['wav_ref']
+    if wav is not None:
+        frames = sample_count(value['duration_s'], value['sample_rate'])
+        minimum = WAV_HEADER_MIN_BYTES + frames * len(value['channels']) * SAMPLE_BYTES[value['sample_format']]
+        _check(wav['bytes'] >= minimum, 'WAV_SIZE', 'The WAV is too small to hold its declared samples and a header.',
+               '/wav_ref/bytes', expected=dict(minimum=minimum), observed=wav['bytes'])
 
 
 _SEMANTICS = {TABLE: _table, ROOM: _room, IMPULSE: _impulse}
@@ -301,11 +339,29 @@ def check_impulse(impulse, room, table):
             _check(abs(stated - found) <= max(RT60_TOLERANCE * found, RT60_TOLERANCE_S), 'RT60',
                    'This is not the time that follows from the room.', f'/predicted_rt60/{name}/{band}',
                    expected=found, observed=stated)
-    delay = math.dist(room['source']['position_m'], room['listener']['position_m']) / SPEED_OF_SOUND_M_S
+    delay = _last_direct_distance(room, impulse['output_mode']) / SPEED_OF_SOUND_M_S
     rate = impulse['sample_rate']
-    _check(sample_count(delay, rate) < sample_count(impulse['duration_s'], rate), 'DURATION',
-           'The response ends before the first sound reaches the listener.', '/duration_s',
+    arrival = math.floor(delay * rate + .5)
+    _check(arrival < sample_count(impulse['duration_s'], rate), 'DURATION',
+           'The response ends before all direct arrivals fit.', '/duration_s',
            expected=dict(above=delay), observed=impulse['duration_s'])
+
+
+def _last_direct_distance(room, mode):
+    listener = room['listener']
+    offset = tuple(source - center for source, center in zip(room['source']['position_m'], listener['position_m']))
+    distance = math.hypot(*offset)
+    if mode != 'binaural_hrtf':
+        return distance
+    _check(distance >= BINAURAL_CLEARANCE_M - 1e-9, 'POSITION', 'The source is too close to the binaural head.',
+           '/room#/source/position_m', expected=dict(minimum_distance_m=BINAURAL_CLEARANCE_M), observed=distance)
+    fx, fy, fz = listener['forward']
+    ux, uy, uz = listener['up']
+    right = (fy * uz - fz * uy, fz * ux - fx * uz, fx * uy - fy * ux)
+    cosine = min(1., abs(_dot(offset, right)) / (distance * math.hypot(*right)))
+    # The farther ear has a nonpositive projection on the source direction. Its path always wraps around the head.
+    tangent_angle = math.acos(HEAD_RADIUS_M / distance)
+    return math.sqrt(distance ** 2 - HEAD_RADIUS_M ** 2) + HEAD_RADIUS_M * (math.acos(-cosine) - tangent_angle)
 
 
 def _schema_check(value, kind):
@@ -342,6 +398,20 @@ def _schema_check(value, kind):
                    asset='/' + '/'.join(map(str, error.absolute_path)), expected=expected)
 
 
+def declare_file(files, item, where):
+    """Register one portable declaration, retaining the first location of each distinct file."""
+    key = item['path'].casefold()
+    _, first = files.setdefault(key, (where, item))
+    _check(first == item, 'PATH', 'Two records disagree about one file, or their paths differ only in case.', where)
+    return key
+
+
+def check_file_budget(files):
+    total = sum(item['bytes'] for _, item in files.values())
+    _check(total <= LIMITS['total_bytes'], 'LIMIT', 'The declared files are too large together.', '/',
+           expected=LIMITS['total_bytes'], observed=total)
+
+
 def _files(value):
     files = {}
     for where, item in file_references(value):
@@ -351,11 +421,8 @@ def _files(value):
         except ValueError:
             raise RigError('ACOUSTIC_PATH', 'Use a relative path that is portable to every system.', stage=STAGE,
                            asset=where) from None
-        first = files.setdefault(item['path'].casefold(), item)
-        _check(first == item, 'PATH', 'Two records disagree about one file, or their paths differ only in case.', where)
-    total = sum(item['bytes'] for item in files.values())
-    _check(total <= LIMITS['total_bytes'], 'LIMIT', 'The declared files are too large together.', '/',
-           expected=LIMITS['total_bytes'], observed=total)
+        declare_file(files, item, where)
+    check_file_budget(files)
 
 
 def validate_contract(value):

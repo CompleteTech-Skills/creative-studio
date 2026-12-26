@@ -39,7 +39,7 @@
             "shoebox",
             "scene3d_enclosure"
           ],
-          "description": "shoebox is entered by hand. scene3d_enclosure is the bounding box of parts of a Scene3D scene."
+          "description": "shoebox is entered by hand. scene3d_enclosure uses the inner faces of the Scene3D room."
         },
         "min_corner_m": {
           "type": "array",
@@ -50,7 +50,7 @@
           },
           "minItems": 3,
           "maxItems": 3,
-          "description": "Corner with the smallest x, y and z."
+          "description": "Inner corner with the smallest room x, y and z; also the Scene3D yaw pivot."
         },
         "size_m": {
           "type": "array",
@@ -61,7 +61,7 @@
           },
           "minItems": 3,
           "maxItems": 3,
-          "description": "Inner width along x, height along y and depth along z."
+          "description": "Distances between opposite inner faces along room x, y and z."
         },
         "scene": {
           "anyOf": [
@@ -103,11 +103,18 @@
                   },
                   "minItems": 1,
                   "maxItems": 256
+                },
+                "turn_deg": {
+                  "type": "number",
+                  "minimum": -180,
+                  "maximum": 180,
+                  "description": "Room-to-Scene3D yaw about +Y at min_corner_m, turning +Z toward +X."
                 }
               },
               "required": [
                 "file",
-                "node_ids"
+                "node_ids",
+                "turn_deg"
               ]
             },
             {
@@ -271,7 +278,7 @@
           },
           "minItems": 3,
           "maxItems": 3,
-          "description": "Where the listener faces. A vector of length 1."
+          "description": "Unit direction the listener faces, in room coordinates."
         },
         "up": {
           "type": "array",
@@ -282,7 +289,7 @@
           },
           "minItems": 3,
           "maxItems": 3,
-          "description": "Top of the head, at a right angle to forward. A vector of length 1."
+          "description": "Unit direction to the top of the head, in room coordinates, perpendicular to forward."
         }
       },
       "required": [

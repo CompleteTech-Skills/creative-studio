@@ -19,8 +19,8 @@
   },
   "material_table": {
     "path": "standard-materials.json",
-    "sha256": "05c965cc9794c6e66bef99ece6c2a2c5e5c81fb8f880f3fc6f432c4d14bf929b",
-    "bytes": 2213
+    "sha256": "ca0496986d70aea1baf9db7fd98bef8c8642efceb68cb2e83f72e74ebf270266",
+    "bytes": 2195
   },
   "surfaces": {
     "x_min": "acoustic_foam",

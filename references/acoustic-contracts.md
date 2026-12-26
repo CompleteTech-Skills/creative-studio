@@ -17,7 +17,10 @@ limits below and what is not built yet.
 
 `validate` needs `requirements-rig.txt`, but not NumPy or Pillow. It checks one record, the
 size and SHA-256 of every file it declares, and the records it links to. Paths, also those in a
-linked record, start from `--root`, which defaults to the folder of `--file`. Failures print a
+linked record, start from `--root`, which defaults to the folder of `--file`. Across the whole
+chain, identical file declarations count once toward the 1 GiB limit. Declarations with paths
+that differ only in case, or different sizes or digests for one path, are refused. The bounded
+record links are read first so the total can be checked before hashing the other payloads. Failures print a
 JSON error to stderr and exit with status 2. An error names the place in the record, and
 `/room#/surfaces/x_min` is a place in the linked room. It never repeats a rejected text, an
 unknown field name or a local path.
@@ -39,14 +42,14 @@ writes the matching files in `profiles/`, and CI runs it with `--check`.
   Model3D records. A part that does not apply is null.
 - `conventions` is a fixed block that repeats the units and axes below.
 - Whole numbers must be written without a decimal point.
-- Field names end in their unit: `_m` meters, `_s` seconds, `_hz` hertz, `_db` decibels,
+- Field names end in their unit: `_m` meters, `_s` seconds, `_hz` hertz, `_deg` degrees, `_db` decibels,
   `_dbfs` decibels relative to full scale. `sample_rate` is in hertz.
 - Lists with six numbers belong to the octave bands 125, 250, 500, 1000, 2000 and 4000 Hz, in
   this order. Below 125 Hz and above 4000 Hz, use the number of the nearest band.
 
-Version 1 can grow only by optional fields, so that existing records stay valid. The absence
-of such a field means "not stated", not zero or a default. Anything else needs a new
-`schema_version`.
+Version 1 can accept more records, for example by adding optional fields or raising a limit.
+Existing valid records must stay valid with the same meaning. The absence of a new optional
+field means "not stated". Incompatible changes need a new `schema_version`.
 
 ## `acoustic-material-table`
 
@@ -70,7 +73,7 @@ over all directions of arrival. For pressure, take the square root.
 | `glass` | 0.18 | 0.06 | 0.04 | 0.03 | 0.02 | 0.02 | Large pane of 6 mm plate glass |
 | `carpet` | 0.02 | 0.06 | 0.14 | 0.37 | 0.6 | 0.65 | Heavy carpet on concrete |
 | `acoustic_foam` | 0.11 | 0.3 | 0.91 | 1 | 0.99 | 1 | Wedge foam of 51 mm |
-| `heavy_drapery` | 0.14 | 0.35 | 0.55 | 0.72 | 0.7 | 0.65 | Velour of 610 g per square meter, draped to half its area |
+| `heavy_drapery` | 0.14 | 0.35 | 0.55 | 0.72 | 0.7 | 0.65 | Molleton curtain, 18 oz per square yard |
 | `plaster` | 0.013 | 0.015 | 0.02 | 0.03 | 0.04 | 0.05 | Smooth plaster on tile or brick |
 
 - **Absorption** of the foam is the [published ASTM C423 test](https://auralex.com/performance-data/)
@@ -100,23 +103,31 @@ over all directions of arrival. For pressure, take the square root.
 
 ### Box and directions
 
-Coordinates are those of Scene3D: right-handed, in meters, with +Y up and +Z forward.
-`min_corner_m` is the corner with the smallest x, y and z, and `size_m` the inner width, height
-and depth along x, y and z, each 0.1 to 200 m. So `y_min` is the floor, `y_max` the ceiling, and
-`x_min` the wall at the smallest x.
+Room coordinates are right-handed, in meters, with +Y up and +Z forward. `min_corner_m` is
+the inner corner with the smallest room x, y and z. `size_m` is the distance between opposite
+inner faces along room x, y and z, each 0.1 to 200 m. So `y_min` is the floor, `y_max` the
+ceiling, and `x_min` the wall at the smallest room x.
 
 Walls are named by coordinate because left and right depend on who looks. For a listener who faces
 +Z with +Y up, `x_max` is on the left. In general the listener's right is `forward x up`.
 
 - A `shoebox` is entered by hand and has `scene` null.
-- A `scene3d_enclosure` is the bounding box of parts of a Scene3D scene, in the world coordinates
-  of that scene. `scene` names the scene file and the nodes that enclose the room. Validation
-  checks the bytes of the file, but it does not read the scene.
+- A `scene3d_enclosure` uses six inner faces of the named Scene3D nodes as the acoustic reflection
+  planes. For example, a 5 × 5 × 3 m Scene3D room with 0.2 m walls centered on the nominal side
+  edges and floor and ceiling slabs outside the room has `size_m` `[4.8, 3, 4.8]`. The validator
+  checks the scene file's size and digest. The author measures the inner faces from the scene.
+- `scene.turn_deg` is the room-to-Scene3D yaw from -180 to 180 degrees about +Y, with positive
+  angles turning +Z toward +X. Use 0 for aligned axes. The pivot is `min_corner_m`, whose
+  coordinates are the same in both frames. For a room position `p`, its Scene3D position is
+  `pivot + R_y(turn_deg) * (p - pivot)`. For a room direction `v`, its Scene3D direction is
+  `R_y(turn_deg) * v`. Here `R_y(a)` maps `(x, y, z)` to
+  `(cos(a) * x + sin(a) * z, y, -sin(a) * x + cos(a) * z)`.
 
-Both are boxes with walls along the axes. For a room that is turned about the vertical, turn the
-room, the source and the listener together until the walls line up. That changes nothing that the
-listener hears. Other shapes, furniture, openings and two materials on one wall have no field.
-For a wall of two materials, add a material to the table that averages them by area.
+Store source and listener positions and listener directions in room coordinates. The inverse
+transform uses `-turn_deg`. `room_coordinates(geometry, scene_vector, direction=False)` applies
+it to a Scene3D position. Pass `direction=True` for a direction. Both geometries use room axes
+for their reflection planes. Other shapes, furniture, openings and two materials on one wall
+have no field. For a wall of two materials, add a material that averages them by area.
 
 The source and the listener must be at least 0.01 m from every wall and from each other.
 `forward` and `up` have length 1 and are at a right angle, both within 0.000001. To follow a
@@ -166,12 +177,13 @@ The record is a request while `wav_ref` is null, and a receipt once it names the
 | `sample_format` | `int16` or `float32` |
 | `peak_dbfs` | Level of the largest sample of all channels, -60 to 0, or null for the true pressure |
 | `predicted_rt60` | `sabine_s` and `eyring_s` of the room, within 1 % or 0.001 s |
-| `wav_ref` | The finished WAV file, or null |
+| `wav_ref` | The finished WAV file, or null. Its byte count must cover all frames plus at least 44 header bytes |
 | `applied_gain_db` | What was added to the true pressure to reach `peak_dbfs`, or null without a file |
 
-- **Time:** sample 0 is the moment of emission. So the delay of the direct sound is part of the
-  response, and it must arrive before the end. The length holds the whole number of samples
-  nearest to `duration_s * sample_rate`, and a half rounds up.
+- **Time:** sample 0 is the moment of emission. Every direct arrival defined by the output mode
+  must fit. Round each arrival to the nearest sample index with halves up. The frame count
+  rounds `duration_s * sample_rate` to the nearest integer with halves up, using the decimal
+  duration as written in JSON. The last sample index is one less than the frame count.
 - **Length:** nothing checks that the tail fits. The longest predicted time is a good length, and
   half of it is not enough to measure a decay of 30 dB, which has to start 5 dB down and stay
   above the noise.
@@ -189,15 +201,32 @@ The record is a request while `wav_ref` is null, and a receipt once it names the
 | `binaural_hrtf` | left, right | Headphones; the head has a radius of 0.0875 m |
 | `ambisonics_foa` | W, Y, Z, X | First order, ACN order, SN3D |
 
-Directions point to where the sound comes from. Ambisonic axes turn with the listener: X is
-`forward`, Y is the listener's left and Z is `up`. W is the same as `pressure_mono`. A sound with
-pressure `p` from the unit direction `v` adds `p * dot(v, axis)` to X, Y and Z.
+Directions point to where the sound comes from. Let `p` be the free-field path pressure at the
+listener center before channel gains, and `d` the path distance to that center.
+
+- **Mono and ambisonics** arrive at `d / 343`. Ambisonic axes turn with the listener. X is
+  `forward`, Y is the listener's left and Z is `up`. W carries `p`, as in `pressure_mono`. A sound
+  from unit direction `v` adds `p * dot(v, axis)` to X, Y and Z.
+- **Stereo VBAP** arrives at `d / 343` in each active channel. Solve for nonnegative left and
+  right gains using the two speaker vectors and the horizontal direction. Normalize the gains
+  so their squares sum to 1, then multiply each by `p`. Centered sound has `p / sqrt(2)` in each
+  channel. Outside the speaker span, use the nearest speaker. For equally near speakers or
+  a direction with no horizontal component, use equal gains.
+- **Binaural** puts the ears at ±0.0875 m on the normalized listener right axis. The source must
+  be at least 0.0975 m from the center, giving it 0.01 m clearance from the head. For each ear,
+  let `r` be the head radius and `theta` the angle in radians between the center-to-ear vector
+  and the arrival direction. With `alpha = acos(r / d)`, the path to that ear is
+  `sqrt(d² + r² - 2*d*r*cos(theta))` for `theta <= alpha`, or
+  `sqrt(d² - r²) + r*(theta - alpha)` around the head otherwise. Divide by 343 for the ear delay.
+  Both direct ear arrivals must fit. Each ear's HRTF is a pressure transfer relative to `p`
+  at the free-field center, including any distance or head shadow gain. A unity transfer gives
+  `p` in that ear. Use the specified ear delay for onset and exclude it from the filter so that
+  it is applied only once.
 
 ## What a consumer must still check
 
 A valid record is a consistent request. It does not show that a WAV file can be read, that its
 rate, channels, length and level fit the record, or that its decay matches the prediction.
 Validation does not limit the work either: 60 seconds at 192000 Hz with 50000 rays is valid, so
-each consumer has to set its own limits. Settings without a field, such as the shadow of the head,
-sounds beyond the two speakers, the shape of the band filters and the moment at which the tail
-begins, are choices of the consumer, which should report them.
+each consumer has to set its own limits. Consumers should report choices such as the HRTF,
+band filter shapes and the point at which the late tail begins.

@@ -9,10 +9,11 @@ import os
 from pathlib import Path
 import sys
 
-from acoustic_contracts import (BANDS_HZ, CLEARANCE_M, CONVENTIONS, GEOMETRIES, HEAD_RADIUS_M, IMPULSE, KINDS, LIMITS,
-                                LINKS, OUTPUT_MODES, ROOM, SAMPLE_FORMATS, SAMPLE_RATES, SMALLEST_SIDE_M,
-                                SPEED_OF_SOUND_M_S, STAGE, SURFACES, VERSION, check_impulse, check_room,
-                                file_references, standard_materials, validate_contract)
+from acoustic_contracts import (AcousticJsonFloat, BANDS_HZ, BINAURAL_CLEARANCE_M, CLEARANCE_M, CONVENTIONS,
+                                GEOMETRIES, HEAD_RADIUS_M, IMPULSE, KINDS, LIMITS, LINKS, OUTPUT_MODES, ROOM,
+                                SAMPLE_FORMATS, SAMPLE_RATES, SMALLEST_SIDE_M, SPEED_OF_SOUND_M_S, STAGE, SURFACES,
+                                VERSION, check_file_budget, check_impulse, check_room, declare_file, file_references,
+                                standard_materials, validate_contract)
 from rig_errors import RigError, decode_json, open_payload, require
 
 MAX_RECORD_BYTES = LIMITS['record_bytes']
@@ -26,7 +27,8 @@ def capabilities():
                 sample_formats=list(SAMPLE_FORMATS),
                 output_modes={name: list(channels) for name, channels in OUTPUT_MODES.items()},
                 constants=dict(speed_of_sound_m_s=SPEED_OF_SOUND_M_S, head_radius_m=HEAD_RADIUS_M), limits=LIMITS,
-                minimums=dict(side_m=SMALLEST_SIDE_M, clearance_m=CLEARANCE_M),
+                minimums=dict(side_m=SMALLEST_SIDE_M, clearance_m=CLEARANCE_M,
+                              binaural_source_distance_m=BINAURAL_CLEARANCE_M),
                 implemented=['strict-contract-validation', 'hash-bound-file-verification', 'linked-record-checks',
                              'standard-materials', 'air-attenuation', 'sabine-eyring-prediction'],
                 not_implemented=['image-sources', 'ray-tracing', 'convolution', 'decay-measurement', 'scene-extraction',
@@ -52,7 +54,7 @@ def _open(root, name, where):
 
 def _decode(payload, where):
     try:
-        return decode_json(payload)
+        return decode_json(payload, parse_float=AcousticJsonFloat)
     except RigError as exc:
         # The shared message for a repeated key contains that key.
         message = ('An object repeats a field name.' if exc.report['code'] == 'RIG_JSON_DUPLICATE'
@@ -97,28 +99,22 @@ def _inside(where):
                        expected=report['expected'], observed=report['observed']) from None
 
 
-def _verify(root, value, checked):
-    """Check every file of a valid record and of the records it links to; return the chain of records."""
+def _read_chain(root, value, files, checked, prefix=''):
+    """Read the bounded record links and collect all declarations before hashing payloads."""
     field, linked_kind = LINKS.get(value['kind'], (None, None))
     chain = [value]
-    for where, item in file_references(value):
-        # A linked record is always read, because its content is needed. Two records can disagree about one
-        # file, so only a file with the same declaration is checked once.
-        link, declared = where == f'/{field}', tuple(item[name] for name in ('path', 'sha256', 'bytes'))
-        if link or declared not in checked:
-            payload = _verify_file(root, item, where, link)
-            checked.add(declared)
-        if link:
+    for asset, item in file_references(value):
+        where = prefix + asset
+        key = declare_file(files, item, where)
+        if asset == f'/{field}':
+            payload = _verify_file(root, item, where, keep=True)
+            checked.add(key)
             linked = _decode(payload, where)
             require(isinstance(linked, dict) and linked.get('kind') == linked_kind, 'ACOUSTIC_KIND',
                     'This file holds another kind of record.', stage=STAGE, asset=where, expected=linked_kind)
             with _inside(where):
-                chain += _verify(root, validate_contract(linked), checked)
-    # A linked room was already checked against its own table on the way.
-    if value['kind'] == ROOM:
-        check_room(*chain)
-    elif value['kind'] == IMPULSE:
-        check_impulse(*chain)
+                linked = validate_contract(linked)
+            chain.extend(_read_chain(root, linked, files, checked, where + '#'))
     return chain
 
 
@@ -138,25 +134,40 @@ def validate_file(path, root=None):
     path = Path(path)
     folder = _folder(path.parent, 'The folder of --file')
     root = folder if root is None else _folder(root, '--root')
-    value, checked = validate_contract(_read_record(folder, path.name)), set()
-    chain = _verify(root, value, checked)
+    value = validate_contract(_read_record(folder, path.name))
+    files, checked = {}, set()
+    chain = _read_chain(root, value, files, checked)
+    check_file_budget(files)
+    for key, (where, item) in files.items():
+        if key not in checked:
+            _verify_file(root, item, where)
+    if value['kind'] == IMPULSE:
+        with _inside('/room'):
+            check_room(*chain[1:])
+        check_impulse(*chain)
     result = dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],
-                  contract_valid=True, files_verified=True, files=len(checked), sound_checked=False,
+                  contract_valid=True, files_verified=True, files=len(files), sound_checked=False,
                   network_calls=False)
     if value['kind'] == ROOM:
         result['predicted_rt60'] = check_room(*chain)
     return result
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse diagnostics can interpolate untrusted option values and paths.
+        raise RigError('ACOUSTIC_USAGE', 'Invalid arguments. Use --help for command usage.', stage=STAGE)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _ArgumentParser(prog='acoustic.py', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('capabilities', help='List the contracts, allowed names, limits and conventions.')
     validate = commands.add_parser('validate', help='Validate one record and the files it declares.')
     validate.add_argument('--file', required=True, help='Material table, room or room impulse response JSON record.')
     validate.add_argument('--root', help='Folder that every referenced path starts from (default: folder of --file).')
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         result = capabilities() if args.command == 'capabilities' else validate_file(args.file, args.root)
     except RigError as exc:
         print(json.dumps(dict(ok=False, error=exc.report), indent=2), file=sys.stderr)

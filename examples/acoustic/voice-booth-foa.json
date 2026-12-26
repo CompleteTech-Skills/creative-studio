@@ -13,7 +13,7 @@
   },
   "room": {
     "path": "voice-booth.json",
-    "sha256": "b7d075567061a4a38c46c6b32f3dbc604cddac5afc76e1bcd3644cc92cd84024",
+    "sha256": "562e46038982b4b6fbe416fc5615f407209dd21f92a33f2a4d6f68844713219b",
     "bytes": 1164
   },
   "sample_rate": 48000,

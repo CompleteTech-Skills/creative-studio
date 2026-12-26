@@ -193,7 +193,7 @@
           "type": "null"
         }
       ],
-      "description": "The finished response. Null before it is made."
+      "description": "The finished WAV, with space for all frames and a header. Null before it is made."
     },
     "applied_gain_db": {
       "anyOf": [
