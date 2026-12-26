@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "kind": "physics-spring-chain",
+  "id": "quadruped-tail-and-ears",
+  "version": "1.0.0",
+  "substeps": 8,
+  "preroll_loops": 3,
+  "seam_blend": 0.15,
+  "chains": [
+    {
+      "id": "tail",
+      "bones": [
+        "tail.1",
+        "tail.2",
+        "tail.3",
+        "tail.4"
+      ],
+      "stiffness": 120,
+      "damping": 0.4,
+      "drag": 0.5,
+      "gravity": [
+        0,
+        -2,
+        0
+      ],
+      "max_angle_rad": 1.0,
+      "radius_m": 0.03
+    },
+    {
+      "id": "ear-left",
+      "bones": [
+        "ear.left"
+      ],
+      "stiffness": 250,
+      "damping": 0.35,
+      "drag": 0.5,
+      "gravity": [
+        0,
+        0,
+        0
+      ],
+      "max_angle_rad": 0.5,
+      "radius_m": 0
+    },
+    {
+      "id": "ear-right",
+      "bones": [
+        "ear.right"
+      ],
+      "stiffness": 250,
+      "damping": 0.35,
+      "drag": 0.5,
+      "gravity": [
+        0,
+        0,
+        0
+      ],
+      "max_angle_rad": 0.5,
+      "radius_m": 0
+    }
+  ],
+  "colliders": [
+    {
+      "id": "hips",
+      "bone": "pelvis",
+      "start_m": [
+        0,
+        0,
+        0
+      ],
+      "end_m": null,
+      "radius_m": 0.1
+    }
+  ]
+}
