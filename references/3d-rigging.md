@@ -392,8 +392,11 @@ residuals and bounded convergence reporting remain authoritative.
 For nonclosed FABRIK chains with a short intermediate neighbor axis, a target
 and pole exactly matching the seed can retain that seed when its interior pole
 projections agree within a floating-point uncertainty bound. This avoids
-amplifying roundoff in nested near-pi folds. Edited controls still take the
-normal solver path, and constraints and endpoint orientation still run. The
+amplifying roundoff in nested near-pi folds when alignment is sufficiently
+resolved. Poorly resolved projections instead use the normal solver and may
+move the seed, including for equal folds. Edited controls also use the normal
+solver. A constraint pass that misses the target falls back to FABRIK, and
+constraints and endpoint orientation still run. The
 single-pole contract for unequal nested folds remains an owner design decision;
 this numerical safeguard does not establish preservation for those cases.
 

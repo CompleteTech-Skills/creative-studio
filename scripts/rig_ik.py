@@ -366,24 +366,44 @@ def _matched_nested_fold(points, target, pole):
     expected = points[0] + _pole_perpendicular(unit(target-points[0]), points[0], points[1]) * max(reach, MIN_MATCHING_POLE_DISTANCE)
     if not np.array_equal(pole, expected):
         return False
-    # Subtracting world points perturbs the neighbor axis; normalizing that
-    # axis and the pole projection amplifies the error by their lengths.
-    scale = max(1., float(np.max(np.abs(points))), float(np.max(np.abs(pole))))
-    rounding = 64 * np.finfo(float).eps * scale
+    # Constructing the matching pole normalizes the first bend, which can be
+    # much shorter than either input. Include that conditioning in its error.
+    reach_axis = unit(target-points[0])
+    first = points[1]-points[0]
+    bend_length = np.linalg.norm(first-reach_axis*np.dot(first, reach_axis))
+    if bend_length < 1e-8:
+        return False
+    match_error = (64 * np.finfo(float).eps * (reach + np.linalg.norm(first))
+                   * max(reach, MIN_MATCHING_POLE_DISTANCE) / bend_length)
+    # Bound the scalar triple product that measures projected misalignment.
+    # Each coordinate has its own resolution; only its contribution to the
+    # triple product can affect the pole test.
+    eps = np.finfo(float).eps
+    resolution = lambda value: np.array([math.ulp(float(x)) for x in value])
     for i, (axis, length) in enumerate(zip(axes, lengths), 1):
         if length < 1e-8:
             continue
+        axis_error = resolution(points[i+1]) + resolution(points[i-1])
         axis = axis / length
+        if np.linalg.norm(axis_error) >= length * .01:
+            return False
+        axis_error = 2 * (axis_error + np.abs(axis) * np.dot(np.abs(axis), axis_error)) / length
         joint = points[i] - points[i-1]
         toward = pole - points[i-1]
+        joint_error = resolution(points[i]) + resolution(points[i-1])
+        pole_error = resolution(pole) + resolution(points[i-1]) + match_error
+        triple_error = (np.dot(np.abs(np.cross(joint, toward)), axis_error)
+                        + np.dot(np.abs(np.cross(toward, axis)), joint_error)
+                        + np.dot(np.abs(np.cross(axis, joint)), pole_error)
+                        + 64 * eps * np.linalg.norm(joint) * np.linalg.norm(toward))
         joint -= axis * np.dot(joint, axis)
         toward -= axis * np.dot(toward, axis)
         jlen, plen = np.linalg.norm(joint), np.linalg.norm(toward)
         if jlen == 0 or plen == 0 or np.dot(joint, toward) <= 0:
             return False
         sine = np.linalg.norm(np.cross(joint, toward)) / (jlen * plen)
-        uncertainty = rounding * (1 + np.linalg.norm(pole-points[i-1]) / length) / plen
-        if sine > min(.99, uncertainty):
+        uncertainty = triple_error / (jlen * plen)
+        if uncertainty > .01 or sine > uncertainty:
             return False
     return True
 
@@ -437,10 +457,18 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
                     and np.linalg.norm(pole_direction-unit(points[1]-origin)) <= 8*np.finfo(float).eps)
     matched_nested = (chain['solver'] == 'fabrik' and
                       _matched_nested_fold(points, target, pole))
+    if matched_nested and not matched_fold:
+        candidate, candidate_changes = apply_pass(deepcopy(result))
+        endpoint = evaluate_fk(skeleton, candidate)[names[-1]][:3, 3]
+        if np.linalg.norm(endpoint - target) <= tolerance:
+            result, changes = candidate, candidate_changes
+        else:
+            matched_nested = False
     if matched_fold or matched_nested:
         # Keep the already matched seed, then run the same
         # constraint/orientation pass and residual checks as every other solve.
-        result, changes = apply_pass(result)
+        if matched_fold:
+            result, changes = apply_pass(result)
     elif (distance <= 1e-9 and np.linalg.norm(points[-1]-origin) <= 1e-9
           and np.linalg.norm(points[-1]-target) <= tolerance
           and pole_length > 1e-9):

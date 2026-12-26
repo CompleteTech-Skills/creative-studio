@@ -1,6 +1,7 @@
 """Regression for matched nonclosed chains with consecutive near-pi folds."""
 import math
 import unittest
+from itertools import product
 
 import numpy as np
 
@@ -15,7 +16,7 @@ class NestedFoldTests(unittest.TestCase):
     def test_equal_nested_folds_preserve_transforms_and_blended_geometry(self):
         skeleton = chain_skeleton(4)
         rig = skinned_rig(skeleton)
-        for gap in (5e-9, 5e-8, 5e-7, 1e-3):
+        for gap in (5e-9, 1e-3):
             for translation in ([0., 0., 0.], [3., -2., 5.]):
                 with self.subTest(gap=gap, translation=translation):
                     pose = neutral_pose(skeleton)
@@ -32,6 +33,16 @@ class NestedFoldTests(unittest.TestCase):
                     for name in before:
                         np.testing.assert_allclose(after[name], before[name], rtol=0, atol=1e-10)
                     np.testing.assert_allclose(evaluate_deformation(rig, result.pose)['boundary-mesh']['positions'], vertices, rtol=0, atol=1e-10)
+
+    def test_unresolved_alignment_uses_solver(self):
+        skeleton = chain_skeleton(4)
+        pose = neutral_pose(skeleton)
+        pose['bones']['b0'] = dict(translation=[3., -2., 5.], rotation=quaternion([.3, .2, 1], .61))
+        for name in ('b1', 'b2'):
+            pose['bones'][name] = dict(rotation=quaternion([1, 0, 0], math.pi-5e-8))
+        declaration = chain(4)
+        result = solve_ik(skeleton, pose, declaration, **match_fk_to_ik(skeleton, pose, declaration))
+        self.assertGreater(result.iterations, 0)
 
     def test_changed_controls_and_constraints_still_apply(self):
         skeleton = chain_skeleton(4)
@@ -68,3 +79,37 @@ class NestedFoldTests(unittest.TestCase):
         declaration = chain(4)
         result = solve_ik(skeleton, pose, declaration, **match_fk_to_ik(skeleton, pose, declaration))
         self.assertGreater(result.iterations, 0)
+
+    def test_translated_resolved_pole_mismatch_uses_solver(self):
+        skeleton = chain_skeleton(4)
+        declaration = chain(4)
+        h = 2**-24
+        for shift, translation in product(range(3), (0., 2**22, -2**22)):
+            with self.subTest(shift=shift, translation=translation):
+                pose = neutral_pose(skeleton)
+                pose['bones']['b0'] = dict(translation=np.roll([translation, 0., 0.], shift).tolist())
+                pose['bones']['b1'] = dict(translation=np.roll([0., 1., 0.], shift).tolist())
+                pose['bones']['b2'] = dict(translation=np.roll([0., -1., h], shift).tolist())
+                pose['bones']['b3'] = dict(translation=np.roll([.25, 1., -h], shift).tolist())
+                targets = match_fk_to_ik(skeleton, pose, declaration)
+                result = solve_ik(skeleton, pose, declaration, **targets)
+                self.assertGreater(result.iterations, 0)
+                before = evaluate_fk(skeleton, pose)['b1'][:3, 3]
+                after = evaluate_fk(skeleton, result.pose)['b1'][:3, 3]
+                self.assertGreater(np.linalg.norm(after - before), .1)
+
+    def test_constraint_miss_continues_fabrik(self):
+        skeleton = chain_skeleton(4)
+        pose = neutral_pose(skeleton)
+        for name in ('b1', 'b2'):
+            pose['bones'][name] = dict(rotation=quaternion([1, 0, 0], math.pi-.001))
+        declaration = chain(4)
+        declaration['tolerance'] = 1e-5
+        limit = dict(schema_version=1, id='root-hinge', bone='b0', type='hinge',
+                     axis=[1, 0, 0], minimum=.001, maximum=.001)
+        targets = match_fk_to_ik(skeleton, pose, declaration)
+        result = solve_ik(skeleton, pose, declaration, **targets, constraints=[limit])
+        self.assertTrue(result.converged, result.report())
+        self.assertGreaterEqual(result.iterations, 2)
+        self.assertLessEqual(result.iterations, declaration['iterations'])
+        self.assertLessEqual(result.residual_m, declaration['tolerance'])
