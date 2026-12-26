@@ -312,6 +312,17 @@ class SymmetryTests(PoseCase):
 
 
 class TransitionTests(PoseCase):
+    def test_rest_transition_keys_are_independent_of_each_other_and_the_rig(self):
+        rest = self.rig.skeleton['bones'][0]['rest']['rotation']
+        original = rest.copy()
+        clip = pose_transition(self.rig, self.pose, self.pose)
+        first, second = clip['tracks'][0]['values']
+        second[0] = .1
+        self.assertEqual(first, original)
+        self.assertEqual(rest, original)
+        first[0] = .2
+        self.assertEqual(rest, original)
+
     def test_a_transition_clip_moves_real_geometry(self):
         target = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}}, morphs={'strip': {'blink': 1}})
         clip = pose_transition(self.rig, self.pose, target, identifier='reach', duration_seconds=2, samples=3, fps=30)
