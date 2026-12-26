@@ -9,9 +9,11 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import sys
 import tempfile
 import unittest
 from unittest import mock
+import warnings
 import zlib
 
 from jsonschema import Draft202012Validator
@@ -644,6 +646,21 @@ class RejectionTests(SpineCase):
         blocked.write_text('x', encoding='utf-8')
         self.rejects('SPINE_OUTPUT', destination=blocked / 'out')
 
+    def test_deep_destination_is_sanitized(self):
+        # Shorter platform path limits can prevent reaching the recursive mkdir.
+        if sys.platform == 'linux' and sys.getrecursionlimit() <= 1000:
+            self.rejects('SPINE_OUTPUT', destination=self.home / ('d/' * 1100) / 'out')
+        else:
+            with mock.patch.object(Path, 'mkdir', side_effect=RecursionError('secret')):
+                self.rejects('SPINE_OUTPUT')
+
+    def test_decomposition_image_warning_is_sanitized(self):
+        canvas = self.manifest['canvas']
+        limit = canvas['width'] * canvas['height'] - 1
+        with warnings.catch_warnings(), mock.patch.object(Image, 'MAX_IMAGE_PIXELS', limit):
+            warnings.simplefilter('default')
+            self.rejects('SPINE_DECOMPOSITION')
+
     def test_character_must_match_the_decomposition(self):
         def part(name, **values):
             return lambda root, actor, records: next(
@@ -747,10 +764,13 @@ class RejectionTests(SpineCase):
             # Every checksum is right; only decompressing the pixels finds the damage.
             'bad pixel data': (lambda data, size: data[:33] + chunk(b'IDAT', b'not zlib data') + chunk(b'IEND', b''),
                                'SPINE_IMAGE'),
+            'oversized header': (lambda data, size: data[:8] + chunk(
+                b'IHDR', struct.pack('>II', 10000, 10000) + data[24:29]) + data[33:], 'SPINE_PROJECT'),
             'truncated': (lambda data, size: data[:-30], 'SPINE_PROJECT'),
             'other type': (lambda data, size: b'secret', 'SPINE_PROJECT')}
         for index, (name, (payload, code)) in enumerate(damaged.items()):
-            with self.subTest(name):
+            with self.subTest(name), warnings.catch_warnings():
+                warnings.simplefilter('default')
                 project = build_project(self.home / f'project-{index}', self.run_dir, change=drawing(payload))
                 self.rejects(code, '--project', project, '--character', CHARACTER)
         project = build_project(self.home / 'project', self.run_dir)

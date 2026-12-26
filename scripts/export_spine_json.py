@@ -43,7 +43,12 @@ def _error(code, message, **details):
 def _reading(code, message, correction):
     """Turn any failure of a loader into one report; loaders quote local paths and document keys."""
     try:
-        yield
+        with warnings.catch_warnings():
+            # Loader warnings can include local paths and break JSON-only stderr.
+            warnings.simplefilter('ignore')
+            from PIL import Image
+            warnings.simplefilter('error', Image.DecompressionBombWarning)
+            yield
     except RigError as exc:
         if exc.report['code'].startswith('SPINE_'):
             raise
@@ -122,13 +127,10 @@ def _picture(path, digest, size, name):
             payload = stream.read(MAX_IMAGE_BYTES + 1)
         _need(len(payload) <= MAX_IMAGE_BYTES and hashlib.sha256(payload).hexdigest() == digest,
               'IMAGE', 'A part image differs from its recorded hash.', asset=name)
-        with warnings.catch_warnings():
-            # Pillow only warns about large images; the size check below decides.
-            warnings.simplefilter('ignore')
-            with Image.open(io.BytesIO(payload), formats=['PNG', 'WEBP']) as image:
-                _need(list(image.size) == list(size) and getattr(image, 'n_frames', 1) == 1, 'IMAGE',
-                      'A part image must be one still picture of its recorded size.', asset=name)
-                kind, pixels = image.format, image.convert('RGBA')
+        with Image.open(io.BytesIO(payload), formats=['PNG', 'WEBP']) as image:
+            _need(list(image.size) == list(size) and getattr(image, 'n_frames', 1) == 1, 'IMAGE',
+                  'A part image must be one still picture of its recorded size.', asset=name)
+            kind, pixels = image.format, image.convert('RGBA')
         if kind == 'PNG':
             _need(_png_headers(payload) == 1, 'IMAGE', 'A part image has more than one PNG header.', asset=name)
             return payload
@@ -410,7 +412,7 @@ def _publish(destination, files):
             (output / name).parent.mkdir(parents=True, exist_ok=True)
             (output / name).write_bytes(payload)
         _rename_no_replace(output, destination)
-    except OSError as exc:
+    except (OSError, RecursionError) as exc:
         raise _error('OUTPUT', 'The export could not be written; nothing was published.',
                      correction='Choose a new path on a writable local disk.') from exc
     finally:
