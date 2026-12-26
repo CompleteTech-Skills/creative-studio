@@ -435,7 +435,12 @@ def _read_json_file(path):
 
 
 def _read_artifact(root, artifact):
-    """Open every path component relative to the root; reject links and devices."""
+    """Open every path component relative to the root; reject links and devices.
+
+    A host failure is reported by its reason and the artifact's relative path. It
+    is raised after the handler, not inside it, so that the native exception and
+    the local path it can carry stay out of ``__context__`` as well.
+    """
     root=Path(root)
     # dir_fd/O_NOFOLLOW protects reads even if an untrusted child is exchanged.
     _require(hasattr(os,'O_NOFOLLOW') and os.open in os.supports_dir_fd,
@@ -454,10 +459,16 @@ def _read_artifact(root, artifact):
         _require(len(data)==artifact['byte_size'] and hashlib.sha256(data).hexdigest()==artifact['sha256'],
                  'HASH','Artifact bytes differ from exact reference: '+artifact['path'])
         return data
+    except RigError:
+        raise
     except OSError as exc:
-        raise RigError('DIRECTOR_PATH','Artifact is missing or unsafe: '+artifact['path'],stage='director') from exc
+        # Never the exception's own text: it shows the root or a network server.
+        reason=os.strerror(exc.errno) if type(exc.errno) is int else type(exc).__name__
+    except ValueError:  # A null byte or a character the file system cannot encode.
+        reason='Invalid file path'
     finally:
         for fd in reversed(descriptors):os.close(fd)
+    raise RigError('DIRECTOR_PATH','Artifact is missing or unsafe: '+artifact['path']+': '+reason,stage='director')
 
 
 def validate_bundle(documents, root=None):
