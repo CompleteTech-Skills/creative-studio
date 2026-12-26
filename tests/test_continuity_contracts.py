@@ -5,6 +5,7 @@ import hashlib
 import errno
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -351,6 +352,37 @@ class RegistryTests(unittest.TestCase):
         review=review_for(self.assets,revision,name=f'review{version}')
         self.registry.promote(f'draft{version}',expected_sha256=checksum,review=review,select=select)
         return revision,checksum
+
+    def test_full_legacy_registry_remains_readable(self):
+        self.promote(select=True)
+        expected_history = self.registry.history()
+        expected_identity = self.registry.identity('robot')
+        expected_revision = self.registry.revision('robot-r1')
+        self.registry.db.execute('VACUUM')
+        self.assertEqual(self.registry.db.execute('PRAGMA freelist_count').fetchone()[0], 0)
+        self.registry.close()
+        path = self.root/'identity.sqlite'
+        original = path.read_bytes()
+        try:
+            with patch('continuity_registry.MAX_DB_BYTES', len(original)):
+                self.registry = IdentityRegistry(path, asset_root=self.assets)
+                self.assertEqual(self.registry.history(), expected_history)
+                self.assertEqual(self.registry.identity('robot'), expected_identity)
+                self.assertEqual(self.registry.revision('robot-r1'), expected_revision)
+                # Control: the page limit really prevents adding a table.
+                with self.assertRaises(sqlite3.OperationalError) as error:
+                    with self.registry._transaction():
+                        self.registry.db.execute('CREATE TABLE capacity_probe (value TEXT)')
+                self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+                self.assertFalse(self.registry.db.in_transaction)
+                self.assertEqual(path.read_bytes(), original)
+        finally:
+            # Keep tearDown valid even if reopening the full registry failed.
+            try:
+                self.registry.close()
+            except sqlite3.ProgrammingError:
+                pass
+            self.registry = IdentityRegistry(path, asset_root=self.assets)
 
     def test_repeated_pins_verify_each_revision_once_per_operation(self):
         revision, checksum = self.promote()
