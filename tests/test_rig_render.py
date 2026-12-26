@@ -85,6 +85,35 @@ class RigTextureRenderTests(unittest.TestCase):
         back=(0,texture([BLUE]),{})
         for cards in ((front(.5),back),(back,front(.5))):self.assertColor(self.render(card_rig(*cards))[63,64],[*lit(BLUE),255])
         self.assertColor(self.render(card_rig(front(.3),back))[63,64],[*lit(RED),255])
+
+    def test_zero_vertex_alpha_reveals_the_card_behind(self):
+        for mode in ('MASK','BLEND'):
+            for front_index in (0,1):
+                with self.subTest(mode=mode,front_index=front_index):
+                    cards=[(0,texture([BLUE]),{})]
+                    cards.insert(front_index,(.2,texture([WHITE]),dict(alphaMode=mode)))
+                    rig=card_rig(*cards)
+                    rig.geometry.meshes[front_index].attributes['COLOR_0']=np.tile([1.,1.,1.,0.],(4,1))
+                    self.assertColor(self.render(rig)[63,64],[*lit(BLUE),255])
+
+    def test_vertex_rgba_interpolates_in_linear_light_and_multiplies_texture_and_factor(self):
+        texel=(*GREEN[:3],200)
+        factor=np.array([.5,1.,.75,.75])
+        left=np.array([1.,.25,0.,0.]);right=np.array([0.,.75,.5,1.])
+        for mode in ('OPAQUE','MASK','BLEND'):
+            with self.subTest(mode=mode):
+                material=dict(alphaMode=mode,alphaCutoff=.35,pbrMetallicRoughness=dict(baseColorFactor=factor.tolist()))
+                rig=card_rig((0,texture([texel]),material))
+                rig.geometry.meshes[0].attributes['COLOR_0']=np.array([left,right,right,left],dtype=np.float32)
+                image=self.render(rig)
+                for x in (39,89):
+                    u=.5+(x+.5-64)/(128*.78)
+                    color=(1-u)*left+u*right
+                    rgb=encoded(linear(texel[:3])*factor[:3]*color[:3]*LIGHT)
+                    alpha=texel[3]*factor[3]*color[3]
+                    if mode=='MASK' and alpha<255*.35:self.assertColor(image[63,x],[0,0,0,0],tolerance=0)
+                    else:self.assertColor(image[63,x],[*rgb,alpha if mode=='BLEND' else 255])
+
     def test_blend_composites_far_to_near_once_per_pixel_for_any_mesh_order(self):
         cards=[(0,texture([BLUE]),{}),(.1,texture([(*GREEN[:3],128)]),dict(alphaMode='BLEND')),(.2,texture([(*RED[:3],64)]),dict(alphaMode='BLEND'))]
         expected=linear(BLUE[:3])
@@ -125,12 +154,33 @@ class RigTextureRenderTests(unittest.TestCase):
             np.testing.assert_array_equal(self.render(card_rig(faint,near)),self.render(card_rig(near)))
 
     def test_blend_fragment_budget_fails_explicitly(self):
-        rig=card_rig((0,texture([(*RED[:3],128)]),dict(alphaMode='BLEND')));rig.manifest['limits']['memory_bytes']=4096
-        with self.assertRaises(RigError) as caught:self.render(rig)
+        image=texture([(*RED[:3],128)])
+        rig=card_rig(*[(i*.01,image,dict(alphaMode='BLEND')) for i in range(16)])
+        rig.manifest['limits']['memory_bytes']=10*1024**2
+        with self.assertRaisesRegex(RigError,'Overlapping transparent surfaces') as caught:self.render(rig)
         self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+
+    def test_blend_raster_workspace_counts_cached_textures_and_retained_fragments(self):
+        image=png(np.tile(np.array([*RED[:3],128],dtype=np.uint8),(256,256,1)))
+        rig=card_rig((0,image,dict(alphaMode='BLEND')))
+        # The first triangle fits alongside the live buffers and decoded texture.
+        # Its retained fragments leave too little room to shade the next triangle.
+        rig.manifest['limits']['memory_bytes']=4_050_000+128*128*12+4*144+256*256*4
+        with patch.object(rig_render,'_shade_textured',wraps=rig_render._shade_textured) as shade:
+            with self.assertRaisesRegex(RigError,'Triangle rasterization') as caught:
+                self.render(rig)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+        shade.assert_called_once()
+
     def test_blend_workspace_is_admitted_after_fragment_collection(self):
         red=texture([(*RED[:3],128)])
         rig=card_rig((0,red,dict(alphaMode='BLEND')),(.1,red,dict(alphaMode='BLEND')))
+        # Tessellate the broad card so that its triangle workspace fits at 64 MiB.
+        broad=rig.geometry.meshes[0]
+        broad.positions=np.array([(x,y,0.) for y in np.linspace(-1,1,9) for x in (-1.,1.)])
+        broad.triangles=np.array([(a,b,c) for i in range(0,16,2) for a,b,c in ((i,i+1,i+3),(i,i+3,i+2))])
+        broad.attributes['TEXCOORD_0']=(broad.positions[:,:2]*[1,-1]+1)/2
+        rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
         rig.geometry.meshes[1].positions[:,:2]*=.1
         options=dict(width=832,height=832,camera='front',transparent=True)
         rig.manifest['limits']['memory_bytes']=64*1024**2
@@ -335,3 +385,21 @@ class RigRenderTests(unittest.TestCase):
     def test_frame_memory_budget_fails_before_allocation(self):
         self.rig.manifest['limits']['memory_bytes']=4096
         with self.assertRaises(RigError):render_frame_sequence(self.rig,Path(self.temp.name)/'big',clip='bend',fps=60,width=2048,height=2048)
+
+    def test_frame_triangle_budget_fails_before_raster_allocations(self):
+        for mode in ('BLEND','MASK','OPAQUE',None):
+            with self.subTest(mode=mode):
+                image=None if mode is None else texture([(*RED[:3],128)])
+                material={} if mode is None else dict(alphaMode=mode)
+                rig=card_rig((0,image,material),(.1,image,material))
+                rig.manifest.update(id='cards',source=self.rig.manifest['source'])
+                rig.manifest['limits']['memory_bytes']=64*1024**2
+                pose=neutral_pose(rig.skeleton)
+                rig.clips['static']=clip_from_poses(rig,'static',[0.,1.],[pose,pose])
+                with patch.object(rig_render.np,'mgrid') as grid:
+                    grid.__getitem__.side_effect=AssertionError('Raster grid was allocated before budget admission.')
+                    with self.assertRaisesRegex(RigError,'Triangle rasterization') as caught:
+                        render_frame_sequence(rig,Path(self.temp.name)/str(mode),clip='static',fps=1,
+                                              width=2048,height=2048,camera='front')
+                self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+                grid.__getitem__.assert_not_called()

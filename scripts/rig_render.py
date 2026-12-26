@@ -31,6 +31,12 @@ _FRAGMENT_BYTES=36  # int64 pixel index, float64 depth, and four float32 channel
 _FRAGMENT_TRIANGLE_BYTES=512  # Array objects and the tuple that holds them
 # Pixel runs, source and destination colors, ordering, and blend/encoding temporaries.
 _BLEND_WORK_BYTES_PER_PIXEL=256
+# Live deformation, projected vertices, and per-vertex shading inputs.
+_PREVIEW_BYTES_PER_VERTEX=3*8*6
+# Coverage, depth tests, and flat-color encoding. Texturing also needs selected
+# weights, interpolated attributes, texel lookup, and bilinear/alpha temporaries.
+_FLAT_TRIANGLE_BYTES_PER_PIXEL=128
+_TEXTURED_TRIANGLE_BYTES_PER_PIXEL=384
 
 
 def _encode_srgb(linear):
@@ -148,13 +154,17 @@ def _load_surfaces(rig,*,sizes=None):
     return surfaces
 
 
-def _coverage(tri,width,height):
+def _coverage(tri,width,height,available_bytes,*,textured=False):
     """Return the pixel window, barycentric weights and view depth of one projected triangle."""
     x0=max(0,int(np.floor(tri[:,0].min())));x1=min(width-1,int(np.ceil(tri[:,0].max())))
     y0=max(0,int(np.floor(tri[:,1].min())));y1=min(height-1,int(np.ceil(tri[:,1].max())))
     if x1<x0 or y1<y0:return None
     a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
     if abs(den)<1e-10:return None
+    pixels=(x1-x0+1)*(y1-y0+1)
+    bytes_per_pixel=_TEXTURED_TRIANGLE_BYTES_PER_PIXEL if textured else _FLAT_TRIANGLE_BYTES_PER_PIXEL
+    require(pixels*bytes_per_pixel<=available_bytes,'RIG_RENDER_BUDGET',
+            'Triangle rasterization exceeds the remaining processing memory budget.')
     ys,xs=np.mgrid[y0:y1+1,x0:x1+1];xs=xs+.5;ys=ys+.5
     wa=((b[1]-c[1])*(xs-c[0])+(c[0]-b[0])*(ys-c[1]))/den
     wb=((c[1]-a[1])*(xs-c[0])+(a[0]-c[0])*(ys-c[1]))/den;wc=1-wa-wb
@@ -176,19 +186,20 @@ def _owned_pixels(tri,window):
     return inside
 
 
-def _shade_textured(surface,tri,intensity,uv,weights,mask):
+def _shade_textured(surface,tri,intensity,uv,vertex_color,weights,mask):
     """Return linear lit RGB and coverage for the selected pixels of one triangle."""
     weights=np.column_stack([w[mask] for w in weights]);value=surface.sample(weights@uv,surface.minified(tri,uv))
+    if vertex_color is not None:value*=weights@vertex_color
     return np.clip(value[:,:3]*(weights@intensity)[:,None],0,1),value[:,3]
 
 
-def _draw_textured(rgba,depth,surface,tri,intensity,uv):
+def _draw_textured(rgba,depth,surface,tri,intensity,uv,vertex_color,available_bytes):
     """Draw one OPAQUE or MASK triangle and report whether it sampled the texture."""
-    found=_coverage(tri,rgba.shape[1],rgba.shape[0])
+    found=_coverage(tri,rgba.shape[1],rgba.shape[0],available_bytes,textured=True)
     if found is None:return False
     window,weights,z,inside=found;region=depth[window];mask=inside&(z>region)
     if not np.any(mask):return False
-    linear,alpha=_shade_textured(surface,tri,intensity,uv,weights,mask)
+    linear,alpha=_shade_textured(surface,tri,intensity,uv,vertex_color,weights,mask)
     if surface.alpha_mode=='MASK':
         keep=alpha>=surface.cutoff;mask[mask]=keep;linear=linear[keep]
     rgba[window][mask]=np.rint(np.column_stack([_encode_srgb(linear),np.ones(len(linear))])*255).astype(np.uint8)
@@ -196,34 +207,54 @@ def _draw_textured(rgba,depth,surface,tri,intensity,uv):
     return True
 
 
-def _require_blend_memory(used,memory_bytes):
-    # Reserve the other half for the frame, textures and triangle shading.
-    require(used<=memory_bytes//2,'RIG_RENDER_BUDGET',
+def _draw_flat(rgba,depth,tri,colors,alpha,available_bytes):
+    found=_coverage(tri,rgba.shape[1],rgba.shape[0],available_bytes)
+    if found is None:return
+    window,(wa,wb,wc),z,inside=found;region=depth[window];mask=inside&(z>region)
+    if not np.any(mask):return
+    color=wa[:,:,None]*colors[0]+wb[:,:,None]*colors[1]+wc[:,:,None]*colors[2]
+    rgba[window][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
+    rgba[window][:,:,3][mask]=alpha;region[mask]=z[mask]
+
+
+def _require_blend_memory(used,available_bytes):
+    require(used<=available_bytes,'RIG_RENDER_BUDGET',
             'Overlapping transparent surfaces exceed the processing memory budget.')
 
 
-def _blend_fragments(depth,items,memory_bytes):
+def _blend_triangle(depth,surface,tri,intensity,uv,vertex_color,available_bytes):
+    height,width=depth.shape
+    found=_coverage(tri,width,height,available_bytes,textured=True)
+    if found is None:return None,False
+    window,weights,z,_=found;mask=_owned_pixels(tri,window)&(z>depth[window])
+    if not np.any(mask):return None,False
+    linear,alpha=_shade_textured(surface,tri,intensity,uv,vertex_color,weights,mask)
+    alpha=alpha.astype(np.float32)
+    keep=alpha>0
+    visible=np.count_nonzero(keep)
+    if not visible:return None,True
+    _require_blend_memory(visible*_FRAGMENT_BYTES+_FRAGMENT_TRIANGLE_BYTES,available_bytes)
+    rows,columns=np.nonzero(mask);pixel=(rows+window[0].start)*width+columns+window[1].start
+    colors=np.empty((visible,4),dtype=np.float32)
+    colors[:,:3]=linear[keep];colors[:,3]=alpha[keep]
+    return (pixel[keep],z[mask][keep],colors),True
+
+
+def _blend_fragments(depth,items,available_bytes):
     """Collect visible fragments and report whether any texture samples were taken."""
-    height,width=depth.shape;fragments=[];count=0;sampled=False
-    for surface,screen,intensity,uv,triangles in items:
+    fragments=[];count=0;retained_bytes=0;sampled=False
+    for surface,screen,intensity,uv,vertex_colors,triangles in items:
         for triangle in triangles:
-            tri=screen[triangle];found=_coverage(tri,width,height)
-            if found is None:continue
-            window,weights,z,_=found;mask=_owned_pixels(tri,window)&(z>depth[window])
-            if not np.any(mask):continue
-            linear,alpha=_shade_textured(surface,tri,intensity[triangle],uv[triangle],weights,mask)
-            sampled=True
-            alpha=alpha.astype(np.float32)
-            keep=alpha>0
-            visible=np.count_nonzero(keep)
-            if not visible:continue
-            count+=visible
+            vertex_color=None if vertex_colors is None else vertex_colors[triangle]
+            fragment,did_sample=_blend_triangle(depth,surface,screen[triangle],intensity[triangle],uv[triangle],
+                                                vertex_color,available_bytes-retained_bytes)
+            sampled|=did_sample
+            if fragment is None:continue
+            count+=len(fragment[0])
+            retained_bytes=count*_FRAGMENT_BYTES+(len(fragments)+1)*_FRAGMENT_TRIANGLE_BYTES
             # Joining can hold both copies of all fragments. This also covers the depth sort.
-            _require_blend_memory(count*2*_FRAGMENT_BYTES+(len(fragments)+1)*_FRAGMENT_TRIANGLE_BYTES,memory_bytes)
-            rows,columns=np.nonzero(mask);pixel=(rows+window[0].start)*width+columns+window[1].start
-            colors=np.empty((visible,4),dtype=np.float32)
-            colors[:,:3]=linear[keep];colors[:,3]=alpha[keep]
-            fragments.append((pixel[keep],z[mask][keep],colors))
+            _require_blend_memory(retained_bytes+count*_FRAGMENT_BYTES,available_bytes)
+            fragments.append(fragment)
     return fragments,sampled
 
 
@@ -245,9 +276,9 @@ def _composite_layers(linear,total,color,start,layers):
     linear[deepest]=under_color;total[deepest]=under_alpha
 
 
-def _draw_blended(rgba,depth,items,memory_bytes):
+def _draw_blended(rgba,depth,items,available_bytes):
     """Composite BLEND triangles over the opaque image in exact depth order at every pixel."""
-    fragments,sampled=_blend_fragments(depth,items,memory_bytes)
+    fragments,sampled=_blend_fragments(depth,items,available_bytes)
     if not fragments:return sampled
     pixel,z,color=(np.concatenate(part) for part in zip(*fragments));del fragments
     order=np.lexsort((z,pixel));del z
@@ -258,7 +289,7 @@ def _draw_blended(rgba,depth,items,memory_bytes):
     start=np.flatnonzero(first);del first
     used=pixel[start];del pixel
     layers=np.diff(start,append=len(color))
-    _require_blend_memory(color.nbytes+len(used)*_BLEND_WORK_BYTES_PER_PIXEL,memory_bytes)
+    _require_blend_memory(color.nbytes+len(used)*_BLEND_WORK_BYTES_PER_PIXEL,available_bytes)
     # Source-over in linear light with straight alpha, as the output PNG stores it.
     flat=rgba.reshape(-1,4)
     linear=_LINEAR[flat[used,:3]];total=flat[used,3]/255
@@ -268,16 +299,27 @@ def _draw_blended(rgba,depth,items,memory_bytes):
 
 
 def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
-                       camera='three-quarter',transparent=False,skeleton=False,bounds=None,surfaces=None):
-    """Render a Pillow image whose info records the texture shading used."""
+                       camera='three-quarter',transparent=False,skeleton=False,bounds=None,surfaces=None,
+                       retained_frame_bytes=0):
+    """Render a Pillow image and budget for any frame or sheet pixels held by the caller."""
     require(type(width) is int and type(height) is int and 64<=width<=2048 and 64<=height<=2048,
             'RIG_RENDER_SIZE','Use dimensions from 64 to 2048 pixels.')
     require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
+    if surfaces is None:surfaces=_load_surfaces(rig)
+    # Textured passes compare against the same precision used to compute fragment depth.
+    depth_type=np.dtype(np.float64 if surfaces else np.float32)
+    cached_images={id(surface.pixels):surface.pixels for surface in surfaces.values()}
+    texture_bytes=sum(pixels.nbytes for pixels in cached_images.values())
+    live_bytes=(retained_frame_bytes+texture_bytes+width*height*(4+depth_type.itemsize)
+                +rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX)
+    available_bytes=_limits(rig)['memory_bytes']-live_bytes
+    require(available_bytes>=0,'RIG_RENDER_BUDGET','Preview buffers exceed the processing memory budget.')
     if pose is None:pose=evaluate_animation(rig,clip,time)['pose'] if clip else neutral_pose(rig.skeleton)
     evaluated=evaluate_deformation(rig,pose,normals=True)
-    all_points=np.concatenate([v['positions'] for v in evaluated.values()])
     if bounds is None:
+        all_points=np.concatenate([v['positions'] for v in evaluated.values()])
         original=np.concatenate([m.positions for m in rig.geometry.meshes]);lower=np.minimum(original.min(axis=0),all_points.min(axis=0));upper=np.maximum(original.max(axis=0),all_points.max(axis=0))
+        del all_points,original
     else:lower,upper=np.asarray(bounds)
     center=(lower+upper)*.5
     eye={'front':[0,0,1],'side':[1,0,0],'back':[0,0,-1],'three-quarter':[2.3,1.1,3.8]}[camera]
@@ -292,31 +334,26 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     if not transparent:
         top=np.array([17,26,39]);bottom=np.array([32,48,63])
         rgba[:,:,:3]=(top[None,None,:]+(bottom-top)[None,None,:]*np.linspace(0,1,height)[:,None,None]).astype(np.uint8);rgba[:,:,3]=255
-    if surfaces is None:surfaces=_load_surfaces(rig)
-    # Textured passes compare against the same precision used to compute fragment depth.
-    depth=np.full((height,width),-np.inf,dtype=np.float64 if surfaces else np.float32)
+    depth=np.full((height,width),-np.inf,dtype=depth_type)
     light=unit([-1,2,3]);blended=[];sampled=False
     for mesh in rig.geometry.meshes:
         positions=evaluated[mesh.id]['positions'];normals=evaluated[mesh.id]['normals'];screen=project(positions)
         intensity=.30+.70*np.maximum(0,normals@light);surface=surfaces.get(mesh.material)
         if surface is not None:
-            uv=surface.coordinates(mesh)
-            if surface.alpha_mode=='BLEND':blended.append((surface,screen,intensity,uv,mesh.triangles));continue
+            uv=surface.coordinates(mesh);vertex_colors=mesh.attributes.get('COLOR_0')
+            if surface.alpha_mode=='BLEND':blended.append((surface,screen,intensity,uv,vertex_colors,mesh.triangles));continue
             for triangle in mesh.triangles:
-                sampled|=_draw_textured(rgba,depth,surface,screen[triangle],intensity[triangle],uv[triangle])
+                vertex_color=None if vertex_colors is None else vertex_colors[triangle]
+                sampled|=_draw_textured(rgba,depth,surface,screen[triangle],intensity[triangle],uv[triangle],
+                                         vertex_color,available_bytes)
             continue
         material=rig.geometry.materials[mesh.material];base=np.array(material.get('pbrMetallicRoughness',{}).get('baseColorFactor',[.7,.7,.7,1.]))
         # glTF base colors are linear; output uses the sRGB transfer function.
         colors=_encode_srgb(np.clip(base[:3][None,:]*intensity[:,None],0,1))*255
+        alpha=round(base[3]*255)
         for triangle in mesh.triangles:
-            found=_coverage(screen[triangle],width,height)
-            if found is None:continue
-            window,(wa,wb,wc),z,inside=found;region=depth[window];mask=inside&(z>region)
-            if not np.any(mask):continue
-            color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
-            rgba[window][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
-            rgba[window][:,:,3][mask]=round(base[3]*255);region[mask]=z[mask]
-    if blended:sampled|=_draw_blended(rgba,depth,blended,_limits(rig)['memory_bytes'])
+            _draw_flat(rgba,depth,screen[triangle],colors[triangle],alpha,available_bytes)
+    if blended:sampled|=_draw_blended(rgba,depth,blended,available_bytes)
     result=Image.fromarray(rgba)
     result.info['texture_shading']='base-color-texture' if sampled else 'base-color-only'
     if skeleton:
@@ -332,6 +369,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
 
 def render_pose_sheet(rig,destination,*,cell=320):
     clips=list(rig.clips);require(clips,'RIG_RENDER_ANIMATION','Pose sheet needs executable animations.')
+    surfaces=_load_surfaces(rig)
     columns=3;rows=math.ceil(len(clips)/columns);sheet=Image.new('RGB',(columns*cell,rows*(cell+50)+76),(13,21,32))
     draw=ImageDraw.Draw(sheet)
     try:
@@ -339,13 +377,15 @@ def render_pose_sheet(rig,destination,*,cell=320):
     except OSError:font=title=ImageFont.load_default()
     draw.text((22,14),rig.manifest['id'].replace('-',' ').title(),font=title,fill='#f0f5f7')
     draw.text((22,48),'REAL TRIANGLE DEFORMATION  /  SYNTHETIC ENGINEERING FIXTURE',font=font,fill='#8ca8bb')
-    samples=[];surfaces=_load_surfaces(rig);sampled=False
+    samples=[];sampled=False
     for i,name in enumerate(clips):
         t=.75 if 'blink' in name else .32 if 'wing' in name else .5 if name in ('head-turn','gaze') else .65 if name in ('walk','trot','tail-wag') else 1.
         t=min(t,rig.clips[name]['duration']);x=(i%columns)*cell;y=76+(i//columns)*(cell+50)
-        picture=render_rig_preview(rig,clip=name,time=t,width=cell,height=cell,surfaces=surfaces)
+        picture=render_rig_preview(rig,clip=name,time=t,width=cell,height=cell,surfaces=surfaces,
+                                   retained_frame_bytes=sheet.width*sheet.height*4)
         sampled|=picture.info['texture_shading']=='base-color-texture'
         sheet.paste(picture.convert('RGB'),(x,y));draw.text((x+14,y+cell+10),name.replace('-',' ').title()+f'  ·  {t:.2f}s',font=font,fill='#d8e6ee')
+        del picture
         samples.append(dict(clip=name,time=t))
     destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True);sheet.save(destination)
     return dict(path=str(destination),sha256=sha256(destination),rig_sha256=rig_signature(rig.manifest),samples=samples,
@@ -360,7 +400,7 @@ def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,cam
     duration=rig.clips[clip]['duration'];count=int(math.ceil(duration*fps))
     sizes=_texture_sizes(rig,_textured_materials(rig.geometry).values())
     texture_bytes=sum(width*height*4 for width,height in sizes.values())
-    require(count*width*height*4*3+rig.geometry.vertex_count*3*8*6+texture_bytes<=rig.manifest['limits']['memory_bytes'],
+    require(count*width*height*4*3+rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX+texture_bytes<=rig.manifest['limits']['memory_bytes'],
             'RIG_RENDER_BUDGET','Frame sequence exceeds its estimated processing memory budget.')
     surfaces=_load_surfaces(rig,sizes=sizes);destination.mkdir(parents=True);frames=[];images=[]
     lower=np.full(3,np.inf);upper=np.full(3,-np.inf);deadline=clock.monotonic()+rig.manifest['limits']['timeout_seconds']
@@ -374,7 +414,8 @@ def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,cam
         require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
         pose=evaluate_animation(rig,clip,i/fps)['pose']
         name=f'frame-{i:04d}.png';image=render_rig_preview(rig,destination/name,pose=pose,width=width,height=height,
-                                                        camera=camera,transparent=transparent,bounds=bounds,surfaces=surfaces)
+                                                        camera=camera,transparent=transparent,bounds=bounds,surfaces=surfaces,
+                                                        retained_frame_bytes=i*width*height*4)
         frames.append(dict(path=name,sha256=sha256(destination/name),time=i/fps,duration=min(1/fps,duration-i/fps)));images.append(image)
     if images:images[0].save(destination/'animation.webp',save_all=True,append_images=images[1:],duration=round(1000/fps),loop=0,lossless=True)
     report=dict(schema_version=1,kind='hatch-3d-rendered-frames',rig_sha256=rig_signature(rig.manifest),
