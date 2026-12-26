@@ -434,6 +434,20 @@ class CreaseNormals(unittest.TestCase):
         self.assertEqual(len(split_normals_by_angle(sheets).positions), 6)
         self.assertCode('MODEL3D_TOPOLOGY_NORMAL', lambda: split_normals_by_angle(sheets, 180))
 
+    def test_geometry_input_vertex_budget_is_checked_before_any_split(self):
+        geometry = Geometry([unwelded(primitive('plane', name=name).mesh) for name in ('a', 'b')], [{}])
+        self.assertEqual(geometry.vertex_count, 12)
+        self.assertEqual(split_geometry_normals(geometry, limits=dict(vertices=12)).vertex_count, 8)
+        with patch.object(model3d_topology, '_split_normals_by_angle',
+                          wraps=model3d_topology._split_normals_by_angle) as split:
+            self.assertCode('RIG_LIMIT_VERTICES', lambda: split_geometry_normals(geometry, limits=dict(vertices=8)))
+            split.assert_not_called()
+
+    def test_geometry_rejects_non_array_attributes_before_native_validation(self):
+        geometry = primitive('plane').geometry()
+        geometry.meshes[0].attributes['NORMAL'] = [[0., 1., 0.]] * 4
+        self.assertCode('MODEL3D_TOPOLOGY', lambda: split_geometry_normals(geometry))
+
     def test_geometry_total_vertex_budget(self):
         first, second = primitive('box', name='a').mesh, primitive('box', name='b').mesh
         geometry = Geometry([first, second], primitive('box').geometry().materials)

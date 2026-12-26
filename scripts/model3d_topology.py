@@ -52,12 +52,7 @@ def _mesh_arrays(mesh):
     return v, t
 
 
-def _check(mesh, limits=None, *, vertices=None, triangles=None):
-    limits = _limits(limits)
-    v, t = _mesh_arrays(mesh)
-    nv, nt = len(v) if vertices is None else vertices, len(t) if triangles is None else triangles
-    require(nv <= limits['vertices'] and nt <= limits['triangles'],
-            'MODEL3D_TOPOLOGY_LIMIT', 'Topology output exceeds vertex/triangle budget.')
+def _check_attribute_arrays(mesh):
     require(isinstance(mesh.attributes, dict) and isinstance(mesh.morphs, dict)
             and all(isinstance(k, str) and isinstance(a, np.ndarray) and a.dtype.kind in 'fiu'
                     for k, a in mesh.attributes.items())
@@ -68,6 +63,15 @@ def _check(mesh, limits=None, *, vertices=None, triangles=None):
             and all(isinstance(k, str) and isinstance(x, (int, float)) and not isinstance(x, bool)
                     and -2 <= x <= 2 for k, x in mesh.morph_defaults.items()),
             'MODEL3D_TOPOLOGY', 'Expected native attribute and morph arrays.')
+
+
+def _check(mesh, limits=None, *, vertices=None, triangles=None):
+    limits = _limits(limits)
+    v, t = _mesh_arrays(mesh)
+    nv, nt = len(v) if vertices is None else vertices, len(t) if triangles is None else triangles
+    require(nv <= limits['vertices'] and nt <= limits['triangles'],
+            'MODEL3D_TOPOLOGY_LIMIT', 'Topology output exceeds vertex/triangle budget.')
+    _check_attribute_arrays(mesh)
     extra = sum(a.nbytes for a in mesh.attributes.values())
     extra += sum(a.nbytes for target in mesh.morphs.values() for a in target.values())
     _check_working_set(nv, nt, extra, limits)
@@ -730,7 +734,8 @@ def split_geometry_normals(geometry: Geometry, crease_angle_deg=30.0, *, limits=
     limits = _limits(limits)
     for mesh in geometry.meshes:
         _mesh_arrays(mesh)
-    require(geometry.triangle_count <= limits['triangles'], 'RIG_LIMIT_TRIANGLES', 'Triangle budget exceeded.')
+        _check_attribute_arrays(mesh)
+    validate_geometry(geometry, limits)
     vertices = 0
     allocation = sum(len(image.data) for image in geometry.images)
 
