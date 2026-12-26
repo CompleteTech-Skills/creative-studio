@@ -119,15 +119,27 @@ class RimTests(unittest.TestCase):
             result, _ = rim_light(block, 90, color='#ff8000', strength=strength)
             self.assertEqual(result.getpixel((60, 40)), (round(255 * strength), round(128 * round(255 * strength) / 255), 0, 255))
 
-    def test_a_thin_limb_is_lit_on_one_half_and_a_line_not_at_all(self):
+    def test_a_thin_limb_is_lit_on_the_facing_half(self):
         limb = drawing('rectangle', (20, 60, 100, 66), scale=1)
         for azimuth, box in ((90, (20, 60, 100, 63)), (270, (20, 63, 100, 66))):
             result, _ = rim_light(limb, azimuth, thickness_px=20)
             self.assertEqual(ImageChops.difference(result.convert('RGB'), limb.convert('RGB')).getbbox(), box)
+
+    def test_a_one_pixel_line_gets_a_rim_only_at_the_facing_end(self):
         line = drawing('rectangle', (20, 60, 100, 61), scale=1)
-        result, summary = composite(line, rim={'azimuth_deg': 90})
+        result, summary = composite(line, rim={'azimuth_deg': 0, 'thickness_px': 3, **FULL})
+        expected = line.copy()
+        expected.paste((*WHITE, 255), (97, 60, 100, 61))
+        self.assertEqual(result.tobytes(), expected.tobytes())
+        self.assertEqual(summary['rim']['lit_px'], 3)
+        self.assertEqual(summary['warnings'], [])
+
+        result, summary = composite(line, rim={'azimuth_deg': 90, 'thickness_px': 3, **FULL})
         self.assertEqual(result.tobytes(), line.tobytes())
+        self.assertEqual(summary['rim']['lit_px'], 0)
         self.assertIn('no edge to light', summary['warnings'][0])
+        self.assertIn('across', summary['warnings'][0])
+        self.assertIn('along', summary['warnings'][0])
 
     def test_the_band_starts_at_the_edge_even_across_a_narrow_gap(self):
         block = drawing('rectangle', (20, 20, 100, 100), color=BLACK, scale=1)

@@ -289,7 +289,8 @@ def composite(image, *, shadow=None, rim=None, glow=None, padding=0):
     if rim is not None:
         result, summary['rim'] = rim_light(image, **rim)
         if not summary['rim']['lit_px']:
-            notes.append('the rim light found no edge to light: lines one pixel wide have no side that faces it')
+            notes.append('the rim light found no edge to light. Light across a one-pixel line gives no rim. '
+                         'Light along its length can brighten the facing end.')
     if glow is not None:
         *over, summary['glow'] = cel_glow(image, **glow)
         if not over[0].getbbox():

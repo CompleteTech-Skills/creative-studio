@@ -37,7 +37,7 @@ From Python, `composite(image, shadow={}, rim={'azimuth_deg': 45}, glow={'mask':
 ## What the result guarantees
 
 - **The rim stays inside.** The rim light changes no alpha value and lights nothing outside the drawing.
-- **Only the facing edge.** A pixel is lit if the drawing ends toward the light within the thickness, and ends there sooner than on the other side. A limb thinner than the band is lit on one half. Edges of gaps, such as between an arm and the body, count too. The canvas edge also counts as an outline. A bust cut off at the bottom gets a rim along that cut when the light comes from below.
+- **Only the facing edge.** A pixel is lit if the drawing ends toward the light within the thickness, and ends there sooner than on the other side. When light crosses a limb thinner than the band, only the half facing the light can be lit. Edges of gaps, such as between an arm and the body, count too. The canvas edge also counts as an outline. A bust cut off at the bottom gets a rim along that cut when the light comes from below.
 - **No clipped colors.** Rim light and glow are screened on: they only brighten, and approach full brightness without being cut off.
 - **Pixel art keeps whole pixels.** If the drawing has only fully opaque and fully clear pixels, each pixel is either lit or not. Shadow and glow stay soft.
 - **Repeatable:** the same files and settings give the same bytes with the same Pillow build.
@@ -45,7 +45,7 @@ From Python, `composite(image, shadow={}, rim={'azimuth_deg': 45}, glow={'mask':
 ## What it cannot do
 
 - **It sees only the outline.** An arm drawn in front of the body on the same layer gets no rim. Light the layers one by one and stack them.
-- **A line one pixel wide gets no rim**, because it has no side that faces the light. The record warns if that leaves nothing lit.
+- **Light across a one-pixel line gives no rim.** Both sides end at the same distance. Light along the line can brighten the end facing the light. The record warns if the rim lights no pixels.
 - **Glow is only an estimate of light.** A transparent image cannot add light to what is behind it. Past the outline the glow is a color with a soft alpha: right over dark scenes, but over a bright one it tints instead of brightening.
 - **Black does not glow.** Without `--glow-color` the light has the drawing's own colors, so a black pupil gives none.
 - **The ground is flat.** Shadows do not bend over steps, walls or other characters.
