@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 from rig_test_helpers import fixture
 from rig_animation import (evaluate_track,evaluate_animation,validate_animation,blend_poses,crossfade,bake_clip,reduce_keys,clip_from_poses)
-from rig_skeleton import neutral_pose,rotate_bone,evaluate_fk
+from rig_skeleton import neutral_pose,rotate_bone,evaluate_fk,validate_skeleton
 from rig_math import decompose
 from rig_math import axis_angle,qangle
 from rig_facial import apply_expressions
@@ -91,6 +91,35 @@ class RigAnimationTests(unittest.TestCase):
             tracks=[t for t in baked['tracks'] if t['target']=='strip' and t['path']=='weights']
             self.assertEqual(len(tracks),1)
             self.assertAlmostEqual(evaluate_animation(target,baked,.5)['pose']['morphs']['strip']['blink'],.5)
+
+    def test_retarget_checks_final_joint_after_translation_limits(self):
+        source = self.rig
+        target = fixture(self.temp.name, name="limited-target")
+        pose = neutral_pose(source.skeleton)
+        pose["bones"]["b0"] = dict(scale=[1000.] * 3)
+        # Each offset contributes 1e308 in target space. Only their sum overflows.
+        for bone in source.skeleton["bones"][1:]:
+            bone["tail"][1] = bone["head"][1] + 1e-7
+            bone["length"] = 1e-305
+            pose["bones"][bone["id"]] = dict(translation=[1., 1., 0.])
+        validate_skeleton(source.skeleton)
+        profile = build_retarget_profile(source, target)
+        with np.errstate(over="ignore"):
+            with self.assertRaises(RigError) as caught:
+                retarget_pose(source, target, pose, profile)
+            self.assertEqual(caught.exception.report["code"], "RIG_NONFINITE")
+            self.assertEqual(caught.exception.report["asset"], "b2")
+
+            for limited in ("b2", "b1"):
+                with self.subTest(limited=limited):
+                    target.manifest["controllers"]["constraints"] = [
+                        dict(schema_version=1, id="limit", bone=limited, type="translation",
+                             minimum=0., maximum=0.)
+                    ]
+                    result = retarget_pose(source, target, pose, profile)
+                    self.assertEqual(result["bones"][limited]["translation"], [0., 1., 0.])
+                    world = evaluate_fk(target.skeleton, result)
+                    np.testing.assert_allclose(world["b2"][0, 3], 1e308)
 
     def test_retarget_bakes_tiny_terminal_scale_but_checks_needed_parent(self):
         source=self.rig;target=fixture(self.temp.name,name='tiny-target')

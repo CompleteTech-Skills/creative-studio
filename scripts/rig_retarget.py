@@ -76,12 +76,8 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
             values['translation'] = (np.asarray(bone['rest']['translation'])+delta*scale).tolist()
         if 'scale' in incoming:
             values['scale'] = (np.asarray(bone['rest']['scale'])*np.asarray(incoming['scale'])/src_bones[original]['rest']['scale']).tolist()
-        placement = values
-        if index == last_mapped and 'scale' in values and np.all(np.isfinite(values['scale'])) and np.any(np.asarray(values['scale']) <= EPS):
-            # No later mapped joint reads this transform. Bake or constraints may
-            # still discard or validate the assigned scale, respectively.
-            placement = dict(values, scale=bone['rest']['scale'])
-        target_world[name] = bone_world(bone, placement, target_world.get(parent))
+        if index != last_mapped:
+            target_world[name] = bone_world(bone, values, target_world.get(parent))
     assigned_morphs = set()
     for source_mesh, weights in pose.get('morphs', {}).items():
         for name, amount in weights.items():
@@ -105,7 +101,30 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
                         'Multiple source morphs cannot overwrite one target control.', asset=mesh.id+'::'+morph)
                 assigned_morphs.add(key)
                 result['morphs'].setdefault(mesh.id, {})[morph] = amount
-    return apply_constraints(target.skeleton, result, target.manifest['controllers']['constraints'])[0]
+    constrained, _ = apply_constraints(target.skeleton, result, target.manifest['controllers']['constraints'])
+    if last_mapped >= 0:
+        # Nothing reads the final joint during mapping. Limits can still make
+        # its world transform finite, including by moving an ancestor.
+        name = order[last_mapped]
+        bone = dst_bones[name]
+        ancestors = []
+        parent = bone['parent']
+        while parent:
+            ancestors.append(parent)
+            parent = dst_bones[parent]['parent']
+        parent_world = None
+        changed = False
+        for ancestor in reversed(ancestors):
+            local = constrained['bones'].get(ancestor, {})
+            changed = changed or local != result['bones'].get(ancestor, {})
+            parent_world = (bone_world(dst_bones[ancestor], local, parent_world)
+                            if changed else target_world[ancestor])
+        values = constrained['bones'][name]
+        if 'scale' in values and np.all(np.isfinite(values['scale'])) and np.any(np.asarray(values['scale']) <= EPS):
+            # Baking may still omit a tiny near-rest scale.
+            values = dict(values, scale=bone['rest']['scale'])
+        bone_world(bone, values, parent_world)
+    return constrained
 
 
 def retarget_animation(source, target, clip: dict | str, *, profile=None, partial=False) -> dict:
