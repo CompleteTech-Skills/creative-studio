@@ -116,6 +116,35 @@ class CircularJointLimitsTests(unittest.TestCase):
                 middle = evaluate_animation(self.rig, baked, .5, constraints=False)['pose']
                 self.assert_rotation(middle, 0)
 
+    def test_export_allows_float32_rounding_at_twist_limits(self):
+        from pathlib import Path
+        from rig_gltf import export_gltf, read_gltf
+        from rig_math import qinverse, signed_twist
+        from rig_skinning import generate_skin_weights
+
+        for rest in ([0, 0, 0, 1], axis_angle([0, 1, 0], .7).tolist()):
+            self.rest = rest
+            self.bone["rest"]["rotation"] = rest
+            self.rig.weights = generate_skin_weights(self.rig.geometry, self.rig.skeleton)
+            for kind, limit in (("hinge", 1.), ("swing-twist", math.pi / 6)):
+                degrees = math.degrees(limit)
+                self.rig.manifest["controllers"]["constraints"] = [self.constraint(kind, -degrees, degrees)]
+                for name, angles in (("held", [degrees, degrees]), ("clamped", [-90, 90])):
+                    clip = clip_from_poses(self.rig, name, [0., 1.], [self.pose(a) for a in angles], fps=1)
+                    self.rig.clips = {name: clip}
+                    for ext in ("glb", "gltf"):
+                        with self.subTest(rest=rest, kind=kind, clip=name, format=ext):
+                            path = Path(self.temp.name) / f"{name}-{kind}-{rest[1]}.{ext}"
+                            export_gltf(self.rig, path)
+                            doc = read_gltf(path)
+                            anim = doc.json["animations"][0]
+                            channel = next(c for c in anim["channels"] if c["target"]["path"] == "rotation"
+                                           and doc.json["nodes"][c["target"]["node"]]["name"] == "b1")
+                            keys = doc.accessor(anim["samplers"][channel["sampler"]]["output"]).astype(float)
+                            for key, angle in zip((keys[0], keys[-1]), angles):
+                                twist = signed_twist(qmul(qinverse(rest), key), self.axis)
+                                self.assertAlmostEqual(twist, math.copysign(limit, angle), delta=1e-6)
+
     def test_export_checks_serialized_rotation_path(self):
         import numpy as np
         from pathlib import Path

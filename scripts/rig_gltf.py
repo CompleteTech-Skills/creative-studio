@@ -499,7 +499,8 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
                 # Check exactly the float32 values written by the accessor.
                 keys = np.asarray(values, dtype=DTYPES[5126]).astype(float)
                 poses = [{'bones': {track['target']: {'rotation': q}}} for q in keys]
-                _check_baked_twist_interpolation(rig, poses, bone_id=track['target'])
+                # Float32 rounding can shift a clamped twist slightly past its limit (radians).
+                _check_baked_twist_interpolation(rig, poses, bone_id=track['target'], tolerance=1e-6)
             if interpolation == 'CUBICSPLINE':
                 values = np.stack([track['in_tangents'], values, track['out_tangents']], axis=1)
             if path == 'weights':kind, node = 'SCALAR', mesh_nodes[track['target']]

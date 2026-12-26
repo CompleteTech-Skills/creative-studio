@@ -199,7 +199,8 @@ def clip_from_poses(rig: RigAsset, identifier: str, times: list[float], poses: l
     return result
 
 
-def _check_baked_twist_interpolation(rig: RigAsset, poses: list[dict], *, bone_id=None) -> None:
+def _check_baked_twist_interpolation(rig: RigAsset, poses: list[dict], *, bone_id=None,
+                                     tolerance: float = 1e-12) -> None:
     # A SLERP projects onto the twist plane as a positive combination of its
     # endpoint projections. Track its unwrapped angle along that path; it must
     # fit in one copy of the allowed arc for the whole interval.
@@ -225,8 +226,8 @@ def _check_baked_twist_interpolation(rig: RigAsset, poses: list[dict], *, bone_i
             start = signed_twist(a, axis)
             delta = 2 * math.atan2(av[0]*bv[1]-av[1]*bv[0], float(np.dot(av, bv)))
             end = start + delta
-            safe = any(c['minimum'] - 1e-12 <= min(start, end) + shift and
-                       max(start, end) + shift <= c['maximum'] + 1e-12
+            safe = any(c['minimum'] - tolerance <= min(start, end) + shift and
+                       max(start, end) + shift <= c['maximum'] + tolerance
                        for shift in (-math.tau, 0., math.tau))
             require(safe, 'RIG_BAKE_TWIST',
                     'Baked rotation would interpolate outside a twist limit; adjust the clip or bake rate.')
