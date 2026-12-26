@@ -160,6 +160,14 @@ def _image_unchecked(data, expected=None):
             data[8:16] != b'\x00\x00\x00\rIHDR' or
             data[24] != 8 or data[25] not in (2, 6)):
         raise ValueError('only 8-bit RGB/RGBA PNG masters are currently encodable')
+    # Pillow lets a later IHDR replace the one checked above. Follow the chunk
+    # lengths as Pillow does, and leave any other damage for it to report.
+    offset, kind = 8, b''
+    while kind != b'IEND' and offset + 8 <= len(data):
+        length, kind = int.from_bytes(data[offset:offset+4], 'big'), data[offset+4:offset+8]
+        if kind == b'IHDR' and offset != 8:
+            raise ValueError('PNG frame has more than one IHDR header')
+        offset += length + 12
     with Image.open(io.BytesIO(data)) as im:
         if im.format != 'PNG' or im.mode not in ('RGB', 'RGBA'):
             raise ValueError('only 8-bit RGB/RGBA PNG masters are currently encodable')
@@ -181,7 +189,8 @@ def _image_unchecked(data, expected=None):
 def _image(data, expected=None):
     try:
         return _image_unchecked(data, expected)
-    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+    # Pillow leaks IndexError for a cut-short iCCP chunk after the pixels.
+    except (OSError, SyntaxError, IndexError, Image.DecompressionBombError) as exc:
         raise ValueError('invalid or unsafe PNG frame') from exc
 
 
