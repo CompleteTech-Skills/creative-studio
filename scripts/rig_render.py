@@ -10,12 +10,14 @@ import io
 import math
 import time as clock
 import warnings
+import zlib
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from rig_animation import evaluate_animation
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, atomic_json, require, sha256
+from rig_import import _png_passes, _verify_png_raster
 from rig_load_limits import image_dimensions
 from rig_math import unit
 from rig_models import rig_signature
@@ -27,6 +29,9 @@ _NEAREST_FILTERS=(9728,9984,9986)
 _TEXTURE_PIXEL_LIMIT=16_777_216
 # Allow for the Pillow raster and RGBA conversion, including NumPy's byte export.
 _TEXTURE_WORK_BYTES_PER_PIXEL=16
+# Filtered raster, one byte plane and its zlib stream, Pillow raster/export,
+# and the retained uint16 RGBA array.
+_PNG16_WORK_BYTES_PER_PIXEL=48
 _FRAGMENT_BYTES=36  # int64 pixel index, float64 depth, and four float32 channels
 _FRAGMENT_TRIANGLE_BYTES=512  # Array objects and the tuple that holds them
 # Pixel runs, source and destination colors, ordering, and blend/encoding temporaries.
@@ -74,6 +79,10 @@ class _Surface:
             return index.astype(np.int64)
         height,width=self.pixels.shape[:2]
         texel=self.pixels[wrap(y,height,self.sampler.get('wrapT',_REPEAT)),wrap(x,width,self.sampler.get('wrapS',_REPEAT))]
+        if texel.dtype==np.uint16:
+            rgb=texel[:,:3]/65535
+            linear=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
+            return np.column_stack([linear,texel[:,3]/65535])
         return np.column_stack([_LINEAR[texel[:,:3]],texel[:,3]/255])
 
     def minified(self,gradient):
@@ -108,20 +117,73 @@ def _memory_budget(rig,requested=None):
     return declared if requested is None else min(declared,requested)
 
 
+def _multichannel_png16(data):
+    return data.startswith(b'\x89PNG') and data[24]==16 and data[25] in (2,4,6)
+
+
+def _cache_bytes(rig,sizes):
+    return sum(w*h*(8 if _multichannel_png16(rig.geometry.images[source].data) else 4)
+               for source,(w,h) in sizes.items())
+
+
 def _texture_sizes(rig,sources,*,memory_bytes=None):
     """Admit all assigned images and their decoding workspace before opening them."""
     limit=_memory_budget(rig,memory_bytes)//2
-    sizes={};pixels=0
+    sizes={};workspace=0
     for source in dict.fromkeys(sources):
-        width,height=image_dimensions(rig.geometry.images[source].data)
-        pixels+=width*height
+        data=rig.geometry.images[source].data
+        width,height=image_dimensions(data)
+        workspace+=width*height*(_PNG16_WORK_BYTES_PER_PIXEL if _multichannel_png16(data) else _TEXTURE_WORK_BYTES_PER_PIXEL)
         require(0<width*height<=_TEXTURE_PIXEL_LIMIT,
                 'RIG_LIMIT_TEXTURE','Decoded texture exceeds the pixel limit.')
-        require(pixels*_TEXTURE_WORK_BYTES_PER_PIXEL<=limit,
+        require(workspace<=limit,
                 'RIG_LIMIT_TEXTURE','Decoded textures exceed the memory budget.',
-                expected={'memory_bytes':limit},observed={'memory_bytes':pixels*_TEXTURE_WORK_BYTES_PER_PIXEL})
+                expected={'memory_bytes':limit},observed={'memory_bytes':workspace})
         sizes[source]=(width,height)
     return sizes
+
+
+def _decode_png16(data,size,key):
+    """Unfilter high and low bytes separately to avoid Pillow's 8-bit conversion.
+
+    Every PNG filter predicts each byte from the same byte of nearby pixels.
+    Splitting the filtered samples preserves those neighbors and row filters,
+    including in each Adam7 pass. Pillow can then decode both planes losslessly.
+    """
+    width,height=size
+    mode={2:'RGB',4:'LA',6:'RGBA'}[data[25]]
+    channels=len(mode);interlace=data[28]
+    raw=bytearray()
+    try:
+        _verify_png_raster(data,size,filtered=raw)
+    except zlib.error as exc:
+        raise RigError('RIG_TEXTURE_DECODE','Invalid 16-bit PNG raster.') from exc
+    plane=np.empty(len(raw)-width*height*channels,dtype=np.uint8)
+    pixels=np.empty((height,width,4),dtype='>u2')
+    lanes=pixels.view(np.uint8).reshape(height,width,4,2)
+    for byte in (0,1):
+        src=dst=0
+        for x,y,dx,dy in _png_passes(interlace):
+            columns=len(range(x,width,dx));rows=len(range(y,height,dy))
+            if not columns or not rows:continue
+            row_samples=columns*channels
+            count=rows*(1+2*row_samples)
+            source=np.frombuffer(raw,np.uint8,count,src).reshape(rows,-1)
+            target=plane[dst:dst+rows*(1+row_samples)].reshape(rows,-1)
+            target[:,0]=source[:,0]
+            target[:,1:]=source[:,1+byte::2]
+            src+=count;dst+=target.size
+        with Image.frombytes(mode,size,zlib.compress(plane,0),'zip',mode,interlace) as decoded:
+            samples=np.asarray(decoded)
+            if mode=='LA':
+                lanes[:,:,:3,byte]=samples[:,:,:1]
+                lanes[:,:,3,byte]=samples[:,:,1]
+            else:lanes[:,:,:channels,byte]=samples
+            del samples
+    if mode=='RGB':
+        pixels[:,:,3]=65535
+        if key is not None:pixels[:,:,3][np.all(pixels[:,:,:3]==key,axis=2)]=0
+    return pixels.astype(np.uint16,copy=False)
 
 
 def _decode_rgba(data,size):
@@ -134,6 +196,7 @@ def _decode_rgba(data,size):
     with opened as image:
         # Exact agreement keeps both the per-image and aggregate admission valid.
         require(image.size==size,'RIG_LIMIT_TEXTURE','Opened texture dimensions differ from its admitted header.')
+        if _multichannel_png16(data):return _decode_png16(data,size,image.info.get('transparency'))
         if not image.mode.startswith('I'):return np.asarray(image.convert('RGBA'))
         # Pillow clips 16-bit grayscale instead of scaling it to eight bits.
         gray=np.asarray(image)
@@ -231,10 +294,11 @@ def _draw_textured(rgba,depth,surface,tri,intensity,uv,vertex_color,available_by
     if not np.any(mask):return False
     linear,alpha=_shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask)
     if surface.alpha_mode=='MASK':
-        # Multiplying normalized texel alpha by the factor can round equality down one ULP.
-        # Keep exact zero coverage and cutoffs above one outside this allowance.
-        lower=math.nextafter(surface.cutoff,0.)
-        keep=alpha>=(lower if 0<lower<1 else surface.cutoff)
+        # Allow rounding in normalized texture and vertex channels, the
+        # material factor, both multiplications and the cutoff itself.
+        cutoff=surface.cutoff
+        if 0<cutoff<=1:cutoff*=1-3*np.finfo(float).eps
+        keep=alpha>=cutoff
         mask[mask]=keep;linear=linear[keep]
     rgba[window][mask]=np.rint(np.column_stack([_encode_srgb(linear),np.ones(len(linear))])*255).astype(np.uint8)
     region[mask]=z[mask]
@@ -346,23 +410,33 @@ def _draw_blended(rgba,depth,items,available_bytes):
     return sampled
 
 
-def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
-                       camera='three-quarter',transparent=False,skeleton=False,bounds=None,surfaces=None,
-                       retained_frame_bytes=0,memory_bytes=None):
-    """Render a Pillow image within the manifest and any smaller caller memory cap."""
+def _validate_dimensions(width,height):
     require(type(width) is int and type(height) is int and 64<=width<=2048 and 64<=height<=2048,
             'RIG_RENDER_SIZE','Use dimensions from 64 to 2048 pixels.')
-    require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
-    memory_bytes=_memory_budget(rig,memory_bytes)
-    if surfaces is None:surfaces=_load_surfaces(rig,memory_bytes=memory_bytes)
+
+
+def _preview_buffers(rig,width,height,textured,texture_bytes,retained_frame_bytes,memory_bytes):
     # Textured passes compare against the same precision used to compute fragment depth.
-    depth_type=np.dtype(np.float64 if surfaces else np.float32)
-    cached_images={id(surface.pixels):surface.pixels for surface in surfaces.values()}
-    texture_bytes=sum(pixels.nbytes for pixels in cached_images.values())
+    depth_type=np.dtype(np.float64 if textured else np.float32)
     live_bytes=(retained_frame_bytes+texture_bytes+width*height*(4+depth_type.itemsize)
                 +rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX)
     available_bytes=memory_bytes-live_bytes
     require(available_bytes>=0,'RIG_RENDER_BUDGET','Preview buffers exceed the processing memory budget.')
+    return depth_type,available_bytes
+
+
+def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
+                       camera='three-quarter',transparent=False,skeleton=False,bounds=None,surfaces=None,
+                       retained_frame_bytes=0,memory_bytes=None):
+    """Render a Pillow image within the manifest and any smaller caller memory cap."""
+    _validate_dimensions(width,height)
+    require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
+    memory_bytes=_memory_budget(rig,memory_bytes)
+    if surfaces is None:surfaces=_load_surfaces(rig,memory_bytes=memory_bytes)
+    cached_images={id(surface.pixels):surface.pixels for surface in surfaces.values()}
+    texture_bytes=sum(pixels.nbytes for pixels in cached_images.values())
+    depth_type,available_bytes=_preview_buffers(rig,width,height,bool(surfaces),texture_bytes,
+                                                retained_frame_bytes,memory_bytes)
     if pose is None:pose=evaluate_animation(rig,clip,time)['pose'] if clip else neutral_pose(rig.skeleton)
     evaluated=evaluate_deformation(rig,pose,normals=True)
     if bounds is None:
@@ -418,8 +492,14 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
 
 def render_pose_sheet(rig,destination,*,cell=320):
     clips=list(rig.clips);require(clips,'RIG_RENDER_ANIMATION','Pose sheet needs executable animations.')
-    surfaces=_load_surfaces(rig)
-    columns=3;rows=math.ceil(len(clips)/columns);sheet=Image.new('RGB',(columns*cell,rows*(cell+50)+76),(13,21,32))
+    _validate_dimensions(cell,cell)
+    columns=3;rows=math.ceil(len(clips)/columns)
+    size=(columns*cell,rows*(cell+50)+76)
+    sheet_bytes=math.prod(size)*4
+    sizes=_texture_sizes(rig,_textured_materials(rig.geometry).values())
+    _preview_buffers(rig,cell,cell,bool(sizes),_cache_bytes(rig,sizes),sheet_bytes,_memory_budget(rig))
+    surfaces=_load_surfaces(rig,sizes=sizes)
+    sheet=Image.new('RGB',size,(13,21,32))
     draw=ImageDraw.Draw(sheet)
     try:
         font=ImageFont.truetype('DejaVuSans.ttf',18);title=ImageFont.truetype('DejaVuSans.ttf',25)
@@ -431,7 +511,7 @@ def render_pose_sheet(rig,destination,*,cell=320):
         t=.75 if 'blink' in name else .32 if 'wing' in name else .5 if name in ('head-turn','gaze') else .65 if name in ('walk','trot','tail-wag') else 1.
         t=min(t,rig.clips[name]['duration']);x=(i%columns)*cell;y=76+(i//columns)*(cell+50)
         picture=render_rig_preview(rig,clip=name,time=t,width=cell,height=cell,surfaces=surfaces,
-                                   retained_frame_bytes=sheet.width*sheet.height*4)
+                                   retained_frame_bytes=sheet_bytes)
         sampled|=picture.info['texture_shading']=='base-color-texture'
         sheet.paste(picture.convert('RGB'),(x,y));draw.text((x+14,y+cell+10),name.replace('-',' ').title()+f'  ·  {t:.2f}s',font=font,fill='#d8e6ee')
         del picture
@@ -445,10 +525,11 @@ def render_pose_sheet(rig,destination,*,cell=320):
 def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,camera='three-quarter',transparent=True):
     require(clip in rig.clips,'RIG_CLIP','Unknown clip.')
     require(type(fps) is int and 1<=fps<=rig.manifest['limits']['fps'],'RIG_FRAME_RATE','Frame rate exceeds the limit.')
+    _validate_dimensions(width,height)
     destination=Path(destination);require(not destination.exists(),'RIG_RENDER_EXISTS','Use a new output directory.')
     duration=rig.clips[clip]['duration'];count=int(math.ceil(duration*fps))
     sizes=_texture_sizes(rig,_textured_materials(rig.geometry).values())
-    texture_bytes=sum(width*height*4 for width,height in sizes.values())
+    texture_bytes=_cache_bytes(rig,sizes)
     require(count*width*height*4*3+rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX+texture_bytes<=rig.manifest['limits']['memory_bytes'],
             'RIG_RENDER_BUDGET','Frame sequence exceeds its estimated processing memory budget.')
     surfaces=_load_surfaces(rig,sizes=sizes);destination.mkdir(parents=True);frames=[];images=[]

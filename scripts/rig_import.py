@@ -29,12 +29,18 @@ class ImportedModel:
     report: dict = field(default_factory=dict)
 
 
-def _verify_png_raster(data: bytes, size: tuple[int, int]) -> None:
+def _png_passes(interlace):
+    return ((0, 0, 1, 1),) if not interlace else (
+        (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+        (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+
+
+def _verify_png_raster(data: bytes, size: tuple[int, int], *, filtered=None) -> None:
     """Reject complete-looking PNGs that Pillow repairs with missing black rows.
 
     Check every chunk CRC (including IEND), the zlib footer and the exact
     filtered raster size for ordinary/Adam7 data. Inflate in bounded chunks;
-    neither a joined IDAT stream nor an entire uncompressed raster is stored.
+    only the 16-bit preview decoder requests a copy of the filtered bytes.
     Pixel reconstruction/filter validation still belongs to Pillow's decoder.
     """
     require(data.startswith(b'\x89PNG\r\n\x1a\n'), 'RIG_TEXTURE_DECODE', 'Invalid PNG signature.')
@@ -67,11 +73,8 @@ def _verify_png_raster(data: bytes, size: tuple[int, int]) -> None:
                     and compression == filtering == 0 and interlace in (0, 1),
                     'RIG_TEXTURE_DECODE', 'Invalid PNG raster parameters.')
             channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
-            passes = ((0, 0, 1, 1),) if not interlace else (
-                (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
-                (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
             expected = 0
-            for x, y, dx, dy in passes:
+            for x, y, dx, dy in _png_passes(interlace):
                 columns = max(0, (width - x + dx - 1) // dx)
                 rows = max(0, (height - y + dy - 1) // dy)
                 if columns and rows: expected += rows * (1 + (columns * channels * depth + 7) // 8)
@@ -103,6 +106,7 @@ def _verify_png_raster(data: bytes, size: tuple[int, int]) -> None:
                 decoded += len(output)
                 require(decoded <= expected and not inflater.unused_data,
                         'RIG_TEXTURE_DECODE', 'PNG raster has extra decoded or compressed data.')
+                if filtered is not None: filtered.extend(output)
                 pending = inflater.unconsumed_tail
                 if pending: continue
                 if len(output) == maximum and not inflater.eof:

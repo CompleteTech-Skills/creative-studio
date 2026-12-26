@@ -2,7 +2,9 @@ from copy import deepcopy
 import io
 import json
 from pathlib import Path
+import struct
 import tempfile
+import zlib
 import tracemalloc
 import unittest
 from unittest.mock import MagicMock, patch
@@ -35,6 +37,18 @@ def png(rows):
 
 
 def texture(*rows):return png(np.array(rows,dtype=np.uint8))
+
+
+def png16(color,rows,interlace=0,key=None):
+    """Two pixels on one row. Use Sub filtering or two Adam7 passes."""
+    def chunk(kind,data):
+        return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+    header=struct.pack('>IIBBBBB',2,1,16,color,0,0,interlace)
+    a,b=np.asarray(rows,dtype='>u2').view(np.uint8)
+    raw=b'\0'+a.tobytes()+b'\0'+b.tobytes() if interlace else b'\1'+a.tobytes()+(b-a).tobytes()
+    transparency=chunk(b'tRNS',struct.pack('>HHH',*key)) if key else b''
+    return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+transparency+
+            chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b''))
 
 
 def card_rig(*cards,sampler=NEAREST):
@@ -116,6 +130,32 @@ class RigTextureRenderTests(unittest.TestCase):
                 material=dict(alphaMode='MASK',alphaCutoff=cutoff,pbrMetallicRoughness=pbr)
                 rig=card_rig((0,texture([(*RED[:3],153)]),material))
                 self.assertTrue(np.all(self.render(rig)[13:113,14:114,3]==expected))
+
+    def test_mask_at_product_of_three_alpha_factors(self):
+        for cutoff,expected in ((.198,255),(.198000000000001,0)):
+            with self.subTest(cutoff=cutoff):
+                material=dict(alphaMode='MASK',alphaCutoff=cutoff,
+                              pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,.85]))
+                rig=card_rig((0,texture([(*RED[:3],81)]),material))
+                rig.geometry.meshes[0].attributes['COLOR_0']=np.tile([1.,1.,1.,187/255],(4,1))
+                self.assertTrue(np.all(self.render(rig)[13:113,14:114,3]==expected))
+
+    def test_mask_preserves_sixteen_bit_alpha_and_transparency_key(self):
+        white=(65535,)*3
+        for interlace in (0,1):
+            for color,values,key in ((6,[(*white,65534),(*white,65535)],None),
+                                     (4,[(65535,65534),(65535,65535)],None),
+                                     (2,[(65534,65535,65535),white],(65534,65535,65535))):
+                with self.subTest(color=color,interlace=interlace):
+                    front=(.2,png16(color,values,interlace,key),dict(alphaMode='MASK',alphaCutoff=1))
+                    image=self.render(card_rig(front,(0,texture([BLUE]),{})))
+                    self.assertColor(image[63,39],lit(BLUE))
+                    self.assertColor(image[63,89],lit(WHITE))
+
+    def test_bilinear_mask_filters_sixteen_bit_alpha_before_cutoff(self):
+        image=png16(6,[(65535,0,0,65534),(65535,0,0,65535)])
+        rig=card_rig((0,image,dict(alphaMode='MASK',alphaCutoff=65534.5/65535)),sampler=dict(magFilter=9729))
+        np.testing.assert_array_equal(self.render(rig)[63,63:65,3],[0,255])
 
     def test_mask_rounding_preserves_coverage_limits(self):
         for texel,cutoff in ((CLEAR,5e-324),(RED,1.0000000000000002)):
@@ -328,6 +368,22 @@ class RigTextureRenderTests(unittest.TestCase):
         self.assertLess(peak,12*gray.size)
         np.testing.assert_array_equal(surfaces[0].pixels[0,:2],[[128,128,128,0],[128,128,128,255]])
 
+    def test_sixteen_bit_workspace_and_frame_cache_are_admitted_before_decode(self):
+        image=png16(6,[(0,0,0,65534),(0,0,0,65535)])
+        rig=card_rig((0,image,{}))
+        rig.clips={'walk':{'duration':1.}}
+        with tempfile.TemporaryDirectory() as root,patch.object(Image,'open') as decode:
+            rig.manifest['limits']['memory_bytes']=2*2*32
+            with self.assertRaises(RigError) as caught:rig_render._load_surfaces(rig)
+            self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+            rig.manifest['limits']['memory_bytes']=64**2*12+4*rig_render._PREVIEW_BYTES_PER_VERTEX+2*8-1
+            output=Path(root)/'frames'
+            with self.assertRaises(RigError) as caught:
+                render_frame_sequence(rig,output,clip='walk',fps=1,width=64,height=64)
+            self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+            self.assertFalse(output.exists())
+            decode.assert_not_called()
+
     def test_texture_budget_fails_before_decoding(self):
         rig=card_rig((0,texture([RED]),{}),(.1,texture([BLUE]),{}))
         rig.manifest['limits']['memory_bytes']=60
@@ -356,6 +412,42 @@ class RigTextureRenderTests(unittest.TestCase):
                 with patch.object(Image,'open',side_effect=error),self.assertRaises(RigError) as caught:
                     self.render(rig)
                 self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+
+    def test_pose_sheet_checks_cell_before_decoding_or_allocating(self):
+        rig=card_rig((0,texture([RED]),{}))
+        rig.clips={'walk':{}}
+        for cell in (63,2049,128.5):
+            with self.subTest(cell=cell),patch.object(Image,'new') as new,patch.object(Image,'open') as decode:
+                with self.assertRaises(RigError) as caught:render_pose_sheet(rig,'unused',cell=cell)
+                self.assertEqual(caught.exception.report['code'],'RIG_RENDER_SIZE')
+                new.assert_not_called()
+                decode.assert_not_called()
+
+    def test_frame_dimensions_checked_before_decoding_or_creating_output(self):
+        rig=card_rig((0,texture([RED]),{}))
+        rig.clips={'walk':{'duration':1.}}
+        with tempfile.TemporaryDirectory() as root,patch.object(Image,'open') as decode:
+            output=Path(root)/'frames'
+            with self.assertRaises(RigError) as caught:
+                render_frame_sequence(rig,output,clip='walk',width=63)
+            self.assertEqual(caught.exception.report['code'],'RIG_RENDER_SIZE')
+            self.assertFalse(output.exists())
+            decode.assert_not_called()
+
+    def test_pose_sheet_admits_unique_cache_and_cell_before_allocation(self):
+        image=png16(6,[(0,0,0,65534),(0,0,0,65535)])
+        rig=card_rig((0,image,{}),(.1,image,{}))
+        rig.geometry.textures[1]['source']=0
+        rig.clips={'walk':{}}
+        cell=64
+        required=(3*cell*(cell+126)*4+cell**2*12+8*rig_render._PREVIEW_BYTES_PER_VERTEX+2*8)
+        with patch.object(Image,'new',side_effect=AssertionError('allocated')) as new:
+            rig.manifest['limits']['memory_bytes']=required-1
+            with self.assertRaises(RigError) as caught:render_pose_sheet(rig,'unused',cell=cell)
+            self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+            new.assert_not_called()
+            rig.manifest['limits']['memory_bytes']=required
+            with self.assertRaisesRegex(AssertionError,'allocated'):render_pose_sheet(rig,'unused',cell=cell)
 
     def test_shading_metadata_names_what_ran(self):
         with tempfile.TemporaryDirectory() as parent:
