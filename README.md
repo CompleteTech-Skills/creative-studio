@@ -399,6 +399,7 @@ flowchart LR
 | `scripts/character_decomposition.py` | Source-preserving character import, semantic component extraction, deterministic reconstruction and validation |
 | `scripts/decomposition_masks.py` / `scripts/decomposition_spec.py` | Bounded source-space masks and strict extensible character contracts |
 | `scripts/decomposition_review.py` | Source-bound component corrections, review evidence and revision restoration |
+| `scripts/export_spine_json.py` | Spine-compatible 2D skeleton JSON from a decomposition and its production clips, with a [loss report](references/character-decomposition.md#export-to-spine-compatible-json) |
 | `scripts/decomposition_package.py` / `scripts/decomposition_reuse.py` | Validated portable layer packages and provenance-tracked forward generation inputs |
 
 **Design principles**

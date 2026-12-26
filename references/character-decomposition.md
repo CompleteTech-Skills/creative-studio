@@ -12,6 +12,7 @@ Turn a single existing character image into observed visual components, source-s
 - [Recomposition and quality gates](#recomposition-and-quality-gates)
 - [Explicit assisted reconstruction](#explicit-assisted-reconstruction)
 - [Export, reload and forward reuse](#export-reload-and-forward-reuse)
+- [Export to Spine-compatible JSON](#export-to-spine-compatible-json)
 - [Package structure and limits](#package-structure-and-limits)
 - [Acceptance evidence and real-image protocol](#acceptance-evidence-and-real-image-protocol)
 
@@ -295,6 +296,49 @@ python scripts/hatch.py import-source \
 ```
 
 The example retains `--fixture-mode` because it starts from the bundled synthetic creature. Production artwork must keep its own non-fixture label. The next steps remain ordinary `base-review`, actual state acquisition, validation and visual review.
+
+## Export to Spine-compatible JSON
+
+`export_spine_json.py` converts a decomposition into 2D skeleton JSON that follows the Spine 4.2 format, for game runtimes that read it:
+
+```bash
+python scripts/export_spine_json.py \
+  --source output/decomposed-creature --destination output/creature-spine
+```
+
+`--source` is a decomposition run, or its exported package directory or ZIP. The new directory holds `skeleton.json`, one PNG per part in `images/`, and `loss_report.json`. Source files are not changed. Unapproved decompositions are exported and labeled as such; `--require-approved` refuses them.
+
+| Decomposition | Skeleton |
+| --- | --- |
+| Component | One bone, one slot and one region attachment, all named by the component ID |
+| `parent_id` and `pivot` | Bone parent and position. Y is flipped to point up, and the `root` bone is at the bottom center of the canvas |
+| `z_index`, then ID | Slot order, back to front |
+| Extracted PNG | An exact copy, placed by its bounding box |
+
+A part without a pivot gets a bone at its center, and the loss report says so.
+
+### Add production clips
+
+A [production project](production-contracts.md) can supply animations:
+
+```bash
+python scripts/export_spine_json.py \
+  --source output/decomposed-creature --destination output/creature-spine \
+  --project ./my-production --character creature@1.0.0 --clip walk@1.0.0
+```
+
+The character must be built from this decomposition: the same component IDs, parents, resting pivots and draw order. Otherwise the export stops and names the part. Leave out `--clip` to export every clip of the character. `--costume` picks a costume; the first one is the default.
+
+- Rotations, offsets, root motion, drawing changes, visibility and event markers become keys at the clip's own frame times. Hiding a part also hides its children, as in production.
+- Each animation lasts exactly the clip's frame count. A `once` clip ends in its completion state: held, back at the start, or hidden.
+- The format does not store whether an animation loops. `production.clips` in the loss report lists each clip's mode and completion so that the game can set it.
+- Shot placement, camera and shot-level overrides belong to a scene, not to a clip, and are not read.
+
+### Read the loss report
+
+`loss_report.json` follows `profiles/spine-loss-report.schema.json`. Each feature is `preserved`, `approximated` or `unsupported`, with a count and, unless preserved, a reason. Masks, full-frame artwork, inferred artwork, nearest-neighbor filtering, contact intervals and named attachment points are not exported. The command prints the affected features as `not_preserved`.
+
+The exporter checks its own output against `profiles/spine-skeleton.schema.json`, which describes only the subset it writes. It does not run a Spine editor or runtime, pack a texture atlas, or read binary `.skel` files. Spine is a trademark of Esoteric Software, whose own license covers the Spine editor and runtimes; this project is not affiliated with it.
 
 ## Package structure and limits
 

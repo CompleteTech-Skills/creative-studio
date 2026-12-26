@@ -53,6 +53,7 @@ def build():
         'oneOf':[{'$ref':'#/$defs/'+name} for name in ('identity','source','annotation')]}
     from style_registry import catalog_schema
     from decomposition_spec import schemas as decomposition_schemas
+    from spine_contracts import schemas as spine_schemas
     from rig_contracts import schemas as rig_schemas
     from model3d_contracts import schemas as model3d_schemas
     from model3d_mesh_contracts import schemas as model3d_mesh_schemas
@@ -69,6 +70,7 @@ def build():
     return {ROOT/'profiles/profile.schema.json':profile,ROOT/'profiles/asset-inputs.schema.json':inputs,
             ROOT/'profiles/style-catalog.schema.json':catalog_schema(),
             **{ROOT / 'profiles' / name: value for name, value in decomposition_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in spine_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in rig_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in model3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in model3d_mesh_schemas().items()},
