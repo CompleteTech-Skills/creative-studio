@@ -312,17 +312,29 @@ class SanitizedEvidenceBindings(unittest.TestCase):
                 self.assert_binding(record, demo / "cache/cache.json", record["cache_manifest_sha256"],
                                     record.get("original_cache_manifest"))
 
-    def test_physics_validation_binds_retained_probe_logs(self):
+    def test_physics_validation_binds_retained_logs(self):
         physics = RESULTS / "physics-backends-20261024"
-        for folder in (physics, physics / "historical-acf0531"):
+        index = self.load_json(physics / "historical-index.json")
+        original = ROOT_DIR / index["original_prefix"]
+        self.assertEqual(original, physics)
+        for folder in (original, ROOT_DIR / index["archive_prefix"]):
             record = self.load_json(folder / "validation.json")
-            for name in ("blender-probe", "pybullet-probe"):
-                with self.subTest(folder=folder.name, probe=name):
-                    log = folder / f"{name}.log"
-                    item = next(entry for entry in record["results"] if entry["name"] == name)
-                    self.assert_binding(record, log, item["sha256"], item.get("original_log"))
-                    self.assertEqual(ROOT_DIR / item["log"], log)
-                    self.assertEqual(item["bytes"], log.stat().st_size)
+            results = record["results"]
+            self.assertEqual(len(results), 19)
+            self.assertCountEqual((item["name"] for item in results),
+                                  (path.stem for path in folder.glob("*.log")))
+            for item in results:
+                name = item["name"]
+                with self.subTest(folder=folder.name, log=name):
+                    relative = (ROOT_DIR / item["log"]).relative_to(original)
+                    log = folder / relative
+                    self.assertEqual(log, folder / f"{name}.log")
+                    data = log.read_bytes()
+                    self.assertEqual(item["bytes"], len(data))
+                    if name in ("blender-probe", "pybullet-probe"):
+                        self.assert_binding(record, log, item["sha256"], item.get("original_log"))
+                    else:
+                        self.assertEqual(item["sha256"], hashlib.sha256(data).hexdigest())
 
     def test_scene_receipt_binds_retained_review_records(self):
         scene = RESULTS / "scene3d-service-20261024/final-integration-823"

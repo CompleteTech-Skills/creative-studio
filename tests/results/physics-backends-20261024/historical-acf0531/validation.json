@@ -171,7 +171,7 @@
       ],
       "exit_code": 0,
       "elapsed_seconds": 14.279823872027919,
-      "log": "tests/results/physics-backends-20261024/historical-acf0531/blender-probe.log",
+      "log": "tests/results/physics-backends-20261024/blender-probe.log",
       "sha256": "0607e68f653def5d3ab01cf4685017341054b73dbee5a0165b04fd0f48aa29b0",
       "bytes": 9005,
       "original_log": {
@@ -194,7 +194,7 @@
       ],
       "exit_code": 0,
       "elapsed_seconds": 5.21375915594399,
-      "log": "tests/results/physics-backends-20261024/historical-acf0531/pybullet-probe.log",
+      "log": "tests/results/physics-backends-20261024/pybullet-probe.log",
       "sha256": "d322ab57322b7135e1b4d5f17b820e23f30ed9308a464a3020d4a07ddfb64e20",
       "bytes": 5853,
       "original_log": {
