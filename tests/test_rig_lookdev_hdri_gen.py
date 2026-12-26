@@ -65,6 +65,16 @@ def directions(width, fine=1):
     return vectors, level * (np.pi / height / fine)**2
 
 
+class NoFloatPower(float):
+    """Catch float powers even on platforms where pow rounds a square exactly."""
+
+    def __pow__(self, exponent, modulo=None):
+        raise AssertionError('Use multiplication to square a float.')
+
+    def __rmul__(self, other):
+        return NoFloatPower(other * float(self))
+
+
 class FileTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -152,6 +162,19 @@ class FileTests(unittest.TestCase):
                 hdri.decode_hdr(item)
             self.assertEqual(caught.exception.report['code'], 'HDRI_DECODE')
 
+    def test_radiance_decoder_refuses_sizes_outside_the_supported_range(self):
+        for width in (112, 2064):
+            with self.subTest(width=width):
+                # A complete flat RGBE image at each unsupported size.
+                counts = [127] * (width // 127) + [width % 127]
+                scanline = bytes((2, 2, width >> 8, width & 255))
+                scanline += b''.join(bytes((128 + count, code)) for code in (128, 128, 128, 129) for count in counts)
+                data = b'#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y %d +X %d\n' % (width // 2, width)
+                data += scanline * (width // 2)
+                with self.assertRaises(RigError) as caught:
+                    hdri.decode_hdr(data)
+                self.assertEqual(caught.exception.report['code'], 'HDRI_DECODE')
+
     def test_a_file_that_lost_pixels_is_never_returned(self):
         for name in ('encode_hdr', 'encode_exr'):
             encode = getattr(hdri, name)
@@ -215,6 +238,28 @@ class MeasureTests(unittest.TestCase):
             self.assertEqual(item.measured, hdri.measure(rows_of(pixels(item.data))))
         self.assertNotEqual(files['hdr'].measured, files['exr'].measured)
 
+    def test_upward_weights_use_float_multiplication(self):
+        sin_cos = hdri._sin_cos
+
+        def without_power(turns):
+            sine, cosine = sin_cos(turns)
+            return NoFloatPower(sine), cosine
+
+        self.addCleanup(hdri._weights.cache_clear)
+        for width in (944, 1392, 2048):
+            with self.subTest(width=width):
+                height, step = width // 2, 2 * math.pi / width
+                sines = [sin_cos((height - 2 * row) / (4 * height))[0] for row in range(height + 1)]
+                expected = [step * abs(a * a - b * b) / 2 for a, b in zip(sines, sines[1:])]
+                self.assertEqual(hdri._weights(width)[1], expected)
+                hdri._weights.cache_clear()
+                with mock.patch.object(hdri, '_sin_cos', without_power):
+                    self.assertEqual(hdri._weights(width)[1], expected)
+
+    def test_exponential_uses_a_fixed_range_reduction_constant(self):
+        with mock.patch.object(math, 'log', side_effect=AssertionError('Use a fixed value of ln(2).')):
+            self.assertAlmostEqual(hdri._exp(-17.0) / math.exp(-17.0), 1, delta=2e-14)
+
     def test_sine_cosine_and_exponential(self):
         for turns in np.linspace(-1.5, 1.5, 4001).tolist():
             sine, cosine = hdri._sin_cos(turns)
@@ -229,6 +274,14 @@ class MeasureTests(unittest.TestCase):
 
 
 class SceneTests(unittest.TestCase):
+    def test_air_mass_uses_float_multiplication(self):
+        rows, _ = hdri._grid(2048)
+        for up, _ in rows:
+            offset = hdri.SHELL * up
+            expected = math.sqrt(offset * offset + 2 * hdri.SHELL + 1) - offset
+            self.assertEqual(hdri._air_mass(up), expected)
+            self.assertEqual(hdri._air_mass(NoFloatPower(up)), expected)
+
     def test_checker_values_are_exact_and_lie_where_the_guide_says(self):
         image = rendered(CHECKER, 256)
         for ring in range(8):
@@ -365,7 +418,7 @@ class RecipeTests(unittest.TestCase):
 
     def test_the_complete_recipe_is_recorded(self):
         self.assertEqual(hdri.recipe(SKY, parameters=dict(turbidity=3)), dict(
-            generator='lookdev_hdri_gen', version='1.0.0', preset=SKY, width=1024, height=512, parameters=dict(
+            generator='lookdev_hdri_gen', version='1.0.1', preset=SKY, width=1024, height=512, parameters=dict(
                 sun_elevation_degrees=35, sun_azimuth_degrees=-60, turbidity=3, ground_albedo=.2)))
         self.assertEqual(hdri.recipe(STUDIO, width=128)['parameters'], {})
 
@@ -412,9 +465,20 @@ class RecordTests(unittest.TestCase):
                     'repeat', 'linear'))
                 self.assertEqual(record['file']['path'], 'textures/noon/environment.' + key)
                 self.assertEqual(json.loads(record['description']), spec)
-                self.assertEqual(record['provenance']['source_hashes'],
-                                 [hashlib.sha256(record['description'].encode('utf-8')).hexdigest()])
-                self.assertEqual(record['provenance']['license']['identifier'], 'NOASSERTION')
+                self.assertEqual(record['provenance'], dict(
+                    origin='procedural-fixture', tool='lookdev_hdri_gen ' + hdri.VERSION, created_at=TIME,
+                    source_hashes=[hashlib.sha256(record['description'].encode('utf-8')).hexdigest()],
+                    attribution='Generated by lookdev_hdri_gen',
+                    license=dict(identifier='NOASSERTION', source='No license was stated for this environment.')))
+
+    def test_default_created_at_uses_the_clock_for_each_set(self):
+        spec, files = hdri.synthesize(CHECKER, width=128)
+        times = (TIME, '2026-01-31T12:00:01Z')
+        with mock.patch.object(hdri, 'timestamp', side_effect=times):
+            for expected in times:
+                records = hdri.texture_records(spec, files, 'dome')
+                for record in records.values():
+                    self.assertEqual(record['provenance']['created_at'], expected)
 
     def test_an_environment_light_can_use_a_file(self):
         spec, files = hdri.synthesize(CHECKER, width=128)
@@ -523,6 +587,7 @@ class CommandTests(unittest.TestCase):
         listing = json.loads(run('presets').stdout)
         self.assertEqual(list(listing['presets']), [STUDIO, SKY, CHECKER])
         self.assertEqual(listing['presets'][SKY]['parameters']['turbidity']['default'], 2.5)
+        self.assertEqual(listing['width'], [128, 2048])
 
     def test_an_existing_output_is_kept(self):
         self.output.mkdir()
@@ -536,6 +601,7 @@ class CommandTests(unittest.TestCase):
         publish = hdri._rename_no_replace
 
         def late(stage, destination):
+            self.assertIn(destination.parent, stage.parents)
             destination.mkdir()
             (destination / 'mine').write_bytes(b'mine')
             publish(stage, destination)
@@ -561,6 +627,30 @@ class CommandTests(unittest.TestCase):
             text = ''.join(traceback.format_exception(caught.exception))
             self.assertNotIn('private-folder', text + json.dumps(caught.exception.report))
             self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_unencodable_output_paths_are_reported_without_leaking_paths(self):
+        spec, files = hdri.synthesize(CHECKER, width=128)
+        records = hdri.texture_records(spec, files, 'dome', created_at=TIME)
+
+        def rejects(output):
+            with self.assertRaises(RigError) as caught:
+                hdri.write_set(output, spec, files, records)
+            self.assertEqual(caught.exception.report['code'], 'HDRI_IO')
+            self.assertEqual(caught.exception.report['message'], 'File access failed.')
+            text = ''.join(traceback.format_exception(caught.exception))
+            self.assertNotIn('private-folder', text + json.dumps(caught.exception.report))
+            self.assertNotIn('UnicodeEncodeError', text)
+            self.assertEqual(list(self.root.iterdir()), [])
+            self.rejects('HDRI_IO', output=output)
+
+        def bad_rename(stage, destination):
+            raise UnicodeEncodeError('utf-8', str(destination), 0, 1, 'cannot encode destination')
+
+        with mock.patch.object(hdri, '_rename_no_replace', bad_rename):
+            rejects(self.output)
+        if os.name == 'posix':
+            rejects(self.root / 'a\ud800b')
+            rejects(self.root / 'a\ud800b' / 'set')
 
     def test_bad_output_locations_are_refused(self):
         (self.root / 'file').write_bytes(b'')

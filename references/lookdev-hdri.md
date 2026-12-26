@@ -47,7 +47,8 @@ The sky is light scattered once by air (Rayleigh) and haze (Mie, Henyey-Greenste
 out, so the real sky is brighter, above all near the horizon with a low sun. The solar disk
 is 0.533 degrees wide. Where it covers only part of a pixel, the pixel gets that share, so
 the sunlight in the map does not depend on the width. The ground reflects the measured light
-of the sky and the sun evenly.
+of the sky and the sun evenly. At low sun elevations with heavy haze, even the peak luminance
+can fall below 1 in this model.
 
 **Checker dome.** Eight rings of 22.5 degrees go from the bottom to the top. Ring `n`, from
 0, has the luminance `2^(n - 3)`, so 1/8 to 16 in steps of one stop. Each ring has 16 cells.
@@ -74,11 +75,11 @@ The report describes the stored pixels of each file, so the two files differ sli
 Each pixel counts as a patch of constant radiance, and its solid angle and cosine are
 integrated in closed form. A renderer that blends between pixels differs a little.
 
-A recipe gives the same bytes on every platform: the pixels use only operations that IEEE
-754 rounds exactly, and the `.exr` file is not compressed, because zlib builds differ. RGBE
-keeps 8 bits per channel with one exponent per pixel, so a channel may be off by 1/255 of the
-brightest channel of its pixel. Each file is decoded and compared with the image before it is
-returned.
+The same recipe gives the same `.hdr` and `.exr` bytes on Python builds that use IEEE 754
+binary64 without extended precision in intermediate calculations. The `.exr` uses uncompressed
+scanlines to avoid differences between zlib builds. RGBE keeps 8 bits per channel with one
+exponent per pixel, so a channel may be off by 1/255 of the brightest channel of its pixel.
+Each file is decoded and compared with the image before it is returned.
 
 The records hold the recipe as JSON in `description`, and its SHA-256 in
 `provenance.source_hashes`. Only `created_at` comes from the clock, unless `--created-at` is

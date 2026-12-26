@@ -1,8 +1,9 @@
 """Write procedural equirectangular HDR environments: a softbox studio, a clear day sky and a calibration dome.
 
-Only the standard library is used, also for the Radiance .hdr and OpenEXR .exr files. One recipe
-gives the same bytes on every run and platform: the pixels use the IEEE operations + - * / sqrt and
-the small sine and exponential below, because those of the C library may differ between systems.
+Only the standard library is used, also for the Radiance .hdr and OpenEXR .exr files. The same
+recipe gives the same image bytes on Python builds that use IEEE 754 binary64 without extended
+precision in intermediate calculations. The sine and exponential below avoid platform-dependent
+C library rounding.
 """
 from __future__ import annotations
 
@@ -27,13 +28,14 @@ from lookdev_contracts import canonical_bytes, portable_path
 from rig_errors import RigError, require, timestamp
 
 # Raise this whenever a recipe gives different pixels than before.
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 GENERATOR = 'lookdev_hdri_gen'
 # 2048 x 1024 is the largest 2:1 image that the default Limits of lookdev_textures.py accept.
 MIN_WIDTH, MAX_WIDTH, WIDTH_STEP = 128, 2048, 16
 LUMINANCE = (.2126, .7152, .0722)
 DIRECTIONS = ('center', 'right', 'back', 'left', 'up', 'down')
 UNKNOWN = 'NOASSERTION'
+LN2 = 0.6931471805599453
 
 Parameter = namedtuple('Parameter', 'default minimum maximum meaning')
 Preset = namedtuple('Preset', 'summary parameters')
@@ -113,8 +115,8 @@ def _sin_cos(turns):
 
 
 def _exp(x):
-    halvings = round(x / math.log(2))
-    x -= halvings * math.log(2)
+    halvings = round(x / LN2)
+    x -= halvings * LN2
     result = 1.0
     for n in range(20, 0, -1):
         result = 1 + result * x / n
@@ -151,7 +153,7 @@ def _weights(width):
     height, step = width // 2, 2 * math.pi / width
     edges = [_sin_cos((height - 2 * row) / (4 * height)) for row in range(height + 1)]
     solid = [step * (a[0] - b[0]) for a, b in zip(edges, edges[1:])]
-    upward = [step * abs(a[0]**2 - b[0]**2) / 2 for a, b in zip(edges, edges[1:])]
+    upward = [step * abs(a[0] * a[0] - b[0] * b[0]) / 2 for a, b in zip(edges, edges[1:])]
     sideways = [(math.pi / height + a[0] * a[1] - b[0] * b[1]) / 2 for a, b in zip(edges, edges[1:])]
     columns = []
     for quarter in range(4):
@@ -223,7 +225,8 @@ def _sun_pixels(width, sun):
 
 def _air_mass(up):
     """Path length through a thin spherical shell of air, in units of the vertical path."""
-    return math.sqrt((SHELL * up)**2 + 2 * SHELL + 1) - SHELL * up
+    offset = SHELL * up
+    return math.sqrt(offset * offset + 2 * SHELL + 1) - offset
 
 
 def _sky(width, values):
@@ -425,10 +428,10 @@ def synthesize(preset, *, exr_bits=32, **options):
     rows = render(spec)
     result = {}
     # Largest error that rounding may cause, as a share of the brightest channel of the pixel.
-    for name, bits, share in (('hdr', 32, 1 / 255), ('exr', exr_bits, 2**-10 if exr_bits == 16 else 2**-23)):
+    for name, bits, share in (('hdr', 32, 1 / 255), ('exr', exr_bits, 1 / 2**(10 if exr_bits == 16 else 23))):
         data = encode_hdr(rows) if name == 'hdr' else encode_exr(rows, exr_bits)
         stored = decode_hdr(data) if name == 'hdr' else _decode_exr(data, spec['width'], spec['height'], exr_bits)
-        _check(all(abs(a - b) <= share * max(line[n - n % 3:n - n % 3 + 3]) + 2**-24
+        _check(all(abs(a - b) <= share * max(line[n - n % 3:n - n % 3 + 3]) + 1 / 2**24
                    for line, back in zip(rows, stored, strict=True)
                    for n, (a, b) in enumerate(zip(line, back, strict=True)) if a != b),
                'INTERNAL', 'Internal error: the file does not hold the image.', name)
@@ -501,14 +504,17 @@ def write_set(destination, spec, files, records):
     """Publish both files, their records and report.json as one new folder; an existing path is never replaced."""
     try:
         _publish(Path(destination), spec, files, records)
-    except OSError as exc:
-        # The full text of an OSError holds the local path.
-        raise RigError('HDRI_IO', exc.strerror or 'File access failed.', stage='lookdev', asset='output') from None
+    except (OSError, UnicodeError) as exc:
+        # The full exception text can hold the local path.
+        message = getattr(exc, 'strerror', None) or 'File access failed.'
+        raise RigError('HDRI_IO', message, stage='lookdev', asset='output') from None
 
 
 def _publish(destination, spec, files, records):
     _check(destination.name not in ('', '..') and '\0' not in str(destination), 'OUTPUT',
            'Choose a name for the new folder.', 'output')
+    # Existence checks can hide encoding errors in both the parent and the leaf.
+    os.fsencode(destination)
     _check(destination.parent.is_dir(), 'OUTPUT', 'The folder that will hold the new folder does not exist.', 'output')
     _check(not os.path.lexists(destination), 'EXISTS', 'The output already exists; choose a new folder.', 'output')
     with tempfile.TemporaryDirectory(prefix='.hdri-', dir=destination.parent) as temporary:
