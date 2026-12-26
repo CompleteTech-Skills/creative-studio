@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch terrain-erosion-spec v1",
+  "description": "Structural validation only; runtime also checks values against each other.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "terrain-erosion-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "grid": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "columns": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 2048,
+          "description": "Height samples along X."
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 2048,
+          "description": "Height samples along Z."
+        },
+        "width_m": {
+          "type": "number",
+          "minimum": 1e-06,
+          "maximum": 1000000.0,
+          "description": "Distance along X from the first column to the last."
+        },
+        "depth_m": {
+          "type": "number",
+          "minimum": 1e-06,
+          "maximum": 1000000.0,
+          "description": "Distance along Z from the first row to the last."
+        }
+      },
+      "required": [
+        "columns",
+        "rows",
+        "width_m",
+        "depth_m"
+      ],
+      "description": "The heightfield this record is made for. Samples lie on the edges, as in Scene3D terrain."
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "The only source of randomness."
+    },
+    "droplet_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4194304,
+      "description": "Droplets that fall on the whole grid. 0 skips water erosion."
+    },
+    "max_steps_per_droplet": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096,
+      "description": "A droplet stops after this many steps."
+    },
+    "inertia": {
+      "type": "number",
+      "minimum": 0,
+      "exclusiveMaximum": 1,
+      "description": "Share of the old direction that a droplet keeps in each step. 0 always runs straight downhill."
+    },
+    "sediment_capacity": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000,
+      "description": "Sediment that a droplet can carry for each meter it falls in a step, at its starting speed and with all its water."
+    },
+    "erode_speed": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Share of the free capacity that a droplet picks up in each step."
+    },
+    "deposit_speed": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Share of the sediment above the capacity that a droplet drops in each step."
+    },
+    "evaporation": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Share of its water that a droplet loses in each step."
+    },
+    "talus_angle_deg": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "exclusiveMaximum": 90,
+      "description": "Steepest slope that loose material keeps, measured from level ground."
+    },
+    "max_thermal_iterations": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000,
+      "description": "Passes over the grid in which steeper slopes may slip. 0 skips slippage."
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "grid",
+    "seed",
+    "droplet_count",
+    "max_steps_per_droplet",
+    "inertia",
+    "sediment_capacity",
+    "erode_speed",
+    "deposit_speed",
+    "evaporation",
+    "talus_angle_deg",
+    "max_thermal_iterations"
+  ]
+}

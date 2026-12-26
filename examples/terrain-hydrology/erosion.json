@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "kind": "terrain-erosion-spec",
+  "id": "ridge-erosion",
+  "version": "1.0.0",
+  "grid": {
+    "columns": 256,
+    "rows": 256,
+    "width_m": 510,
+    "depth_m": 510
+  },
+  "seed": 1042,
+  "droplet_count": 50000,
+  "max_steps_per_droplet": 64,
+  "inertia": 0.05,
+  "sediment_capacity": 4,
+  "erode_speed": 0.3,
+  "deposit_speed": 0.3,
+  "evaporation": 0.01,
+  "talus_angle_deg": 40,
+  "max_thermal_iterations": 20000
+}

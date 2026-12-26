@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch hydrology-watershed-spec v1",
+  "description": "Structural validation only; runtime also checks values against each other.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "hydrology-watershed-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "grid": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "columns": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 2048,
+          "description": "Height samples along X."
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 2048,
+          "description": "Height samples along Z."
+        },
+        "width_m": {
+          "type": "number",
+          "minimum": 1e-06,
+          "maximum": 1000000.0,
+          "description": "Distance along X from the first column to the last."
+        },
+        "depth_m": {
+          "type": "number",
+          "minimum": 1e-06,
+          "maximum": 1000000.0,
+          "description": "Distance along Z from the first row to the last."
+        }
+      },
+      "required": [
+        "columns",
+        "rows",
+        "width_m",
+        "depth_m"
+      ],
+      "description": "The heightfield this record is made for. Samples lie on the edges, as in Scene3D terrain."
+    },
+    "pit_fill_tolerance_m": {
+      "type": "number",
+      "minimum": 1e-09,
+      "maximum": 1,
+      "description": "Least fall between two samples along the way out of a filled pit, so that its water keeps moving. Not part of the lake depth."
+    },
+    "min_accumulation_cells": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4194304,
+      "description": "A sample belongs to a stream when at least this many samples drain through it, itself included."
+    },
+    "export_strahler_order": {
+      "type": "boolean",
+      "description": "Whether to export the Strahler order of streams."
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "grid",
+    "pit_fill_tolerance_m",
+    "min_accumulation_cells",
+    "export_strahler_order"
+  ]
+}
