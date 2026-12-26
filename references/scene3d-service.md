@@ -161,8 +161,9 @@ project's own `budgets` refuse the save. Such a caller passes
   available in the earlier snapshot, so keep it if you need that version.
 
 Automatic scene and shot versions advance above all registered versions of each
-identity, including when editing an older scene. In compact mode, an explicit
-scene version must exceed every registered version of that scene.
+identity, including when editing an older scene, and skip occupied output paths.
+In compact mode, an explicit scene version and any supplied derived scene or shot
+version must exceed every registered version of the same kind and ID.
 
 The source is read without changes for Scene3D-only projects. For linked 2D
 projects, the native archiver may create an ownership lock beside the linked

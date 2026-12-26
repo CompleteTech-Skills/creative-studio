@@ -30,18 +30,35 @@ from scene3d_graph import require
 
 
 def version_patch(version):
-    major, minor, patch = map(int, version.split('.'))
-    return f'{major}.{minor}.{patch+1}'
+    _version_key(version)
+    major, minor, patch = version.split('.')
+    prefix = patch.rstrip('9')
+    patch = (prefix[:-1] + str(int(prefix[-1]) + 1) if prefix else '1') + '0' * (len(patch) - len(prefix))
+    return f'{major}.{minor}.{patch}'
 
 
 def _version_key(version):
     require(type(version) is str and re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version) is not None,
             'Version must be a numeric major.minor.patch.')
-    return tuple(map(int, version.split('.')))
+    return tuple((len(part), part) for part in version.split('.'))
 
 
-def _next_version(references, identifier):
-    return version_patch(max((r['version'] for r in references if r['id'] == identifier), key=_version_key))
+def _next_version(references, identifier, files):
+    version = version_patch(max((r['version'] for r in references if r['id'] == identifier), key=_version_key))
+    while f'versions/{identifier}/{version}.json' in files:
+        version = version_patch(version)
+    return version
+
+
+@contextmanager
+def _writing_snapshot():
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG or getattr(exc, 'winerror', None) == 206:
+            raise RigError('SCENE3D_DESTINATION', 'A snapshot path is too long to publish.',
+                           stage='scene3d-snapshot') from exc
+        raise
 
 
 def _file_reference(document, payload, path):
@@ -215,17 +232,18 @@ def _publish_snapshot_fd(destination, parent_identity, files, expected, legacy_p
         stage = stack.enter_context(_stage_directory(private, ('project',)))
         identity = os.fstat(stage)
         for path, payload in sorted(files.items()):
-            *parts, name = portable_path(path).split('/')
-            with _stage_directory(stage, parts, create=True) as directory:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                fd = os.open(name, flags, 0o666, dir_fd=directory)
-                try:
-                    with os.fdopen(fd, 'wb', closefd=False) as stream:
-                        stream.write(payload)
-                        stream.flush()
-                        os.fsync(fd)
-                finally:
-                    os.close(fd)
+            with _writing_snapshot():
+                *parts, name = portable_path(path).split('/')
+                with _stage_directory(stage, parts, create=True) as directory:
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                    fd = os.open(name, flags, 0o666, dir_fd=directory)
+                    try:
+                        with os.fdopen(fd, 'wb', closefd=False) as stream:
+                            stream.write(payload)
+                            stream.flush()
+                            os.fsync(fd)
+                    finally:
+                        os.close(fd)
         _verify_snapshot_contracts_fd(stage, expected, legacy_prefix)
         _snapshot_readback_fd(stage, expected)
         try:
@@ -373,6 +391,14 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
             require(prior_payload == payload, 'Conflicting derived document.')
         combined_derived[path] = document
     for path, document in combined_derived.items():
+        if not keep_replaced:
+            candidate = validate_document(decode_json(document)) if isinstance(document, bytes) else document
+            if candidate['kind'] in ('scene3d-scene', 'scene3d-shot'):
+                versions = [d['version'] for d in bundle['documents'].values()
+                            if d['kind'] == candidate['kind'] and d['id'] == candidate['id']]
+                if versions:
+                    require(_version_key(candidate['version']) > max(map(_version_key, versions)),
+                            'Compact derived version must exceed every registered version.', 'SCENE3D_IMMUTABLE')
         add_document(document, path)
     if graph is not None:
         require(scene_path in bundle['documents'] and bundle['documents'][scene_path]['kind'] == 'scene3d-scene',
@@ -383,11 +409,12 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
                 'Edited working document must retain its original identity/version until snapshot promotion.')
         scene_versions = [d for d in documents.values()
                           if d['kind'] == 'scene3d-scene' and d['id'] == original['id']]
-        highest = max((d['version'] for d in scene_versions), key=_version_key)
         if scene_version is not None and not keep_replaced:
+            highest = max((d['version'] for d in scene_versions), key=_version_key)
             require(_version_key(scene_version) > _version_key(highest),
                     'Compact scene version must exceed every registered version of the scene.', 'SCENE3D_IMMUTABLE')
-        replacement['version'] = scene_version or version_patch(highest)
+        replacement['version'] = (scene_version if scene_version is not None else
+                                  _next_version(scene_versions, original['id'], files))
         require(replacement['version'] != original['version'], 'Edited scene needs a new immutable version.',
                 'SCENE3D_IMMUTABLE')
         replacement['provenance']['origin'] = 'derived'
@@ -421,7 +448,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
                 continue
             shot = deepcopy(old_shot)
             shot['version'] = _next_version(
-                (d for d in documents.values() if d['kind'] == 'scene3d-shot'), shot['id'])
+                (d for d in documents.values() if d['kind'] == 'scene3d-shot'), shot['id'], files)
             shot['scene'] = deepcopy(active_scene)
             project['shots'].append(add_document(shot))
             replaced.add(reference['path'])
@@ -533,12 +560,13 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
             info = stage.stat()
             identity = (info.st_dev, info.st_ino)
         for path, payload in sorted(files.items()):
-            target = stage / portable_path(path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open('xb') as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
+            with _writing_snapshot():
+                target = stage / portable_path(path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open('xb') as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
         verified = load_project(stage)
         if legacy_prefix is not None:
             from production_contracts import load_project as load_legacy_project

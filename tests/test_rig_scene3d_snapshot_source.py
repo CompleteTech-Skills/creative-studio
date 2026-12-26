@@ -445,6 +445,52 @@ class ReplacedVersionSnapshots(unittest.TestCase):
         _, saved = self.edit(self.source, 'locked-new')
         self.assertEqual(saved['active_scene']['version'], '2.0.1')
 
+    def test_scene_and_shot_with_shared_id_skip_occupied_paths(self):
+        bundle = load_project(self.source)
+        scene = dict(deepcopy(bundle['documents']['example-scene.json']), id='take', shots=['take'])
+        newer = dict(deepcopy(scene), version='2.0.0', shots=[])
+        ref = scene3d_snapshot._file_reference(scene, canonical_bytes(scene), 'take-1.0.0.json')
+        shot = dict(deepcopy(bundle['documents']['example-shot.json']), id='take', version='2.0.0', scene=ref)
+        payload = canonical_bytes(shot)
+        (self.source/'take-shot.json').write_bytes(payload)
+        shot_ref = scene3d_snapshot._file_reference(shot, payload, 'take-shot.json')
+        bundle['project']['shots'].append(shot_ref)
+        bundle['project']['dependency_lock'].append(shot_ref)
+        self.rewrite(bundle['project'], [scene, newer])
+        for default in (True, False):
+            folder, saved = self.edit(self.source, f'shared-{default}', scene=ref['path'], default=default)
+            self.assertEqual(saved['active_scene']['version'], '2.0.1')
+            project = load_project(folder)['project']
+            self.assertIn(('take', '2.0.2'), [(r['id'], r['version']) for r in project['shots']])
+
+    def test_large_versions_and_unpublishable_automatic_path(self):
+        bundle = load_project(self.source)
+        scene = dict(deepcopy(bundle['documents']['example-scene.json']), version='9'*4301+'.0.0')
+        payload = canonical_bytes(scene)
+        (self.source/'locked.json').write_bytes(payload)
+        bundle['project']['dependency_lock'].append(scene3d_snapshot._file_reference(scene, payload, 'locked.json'))
+        self.rewrite(bundle['project'])
+        _, saved = self.edit(self.source, 'explicit', default=True, scene_version='1.0.1')
+        self.assertEqual(saved['active_scene']['version'], '1.0.1')
+        with self.assertRaises(RigError):
+            self.edit(self.source, 'automatic', default=True)
+        self.assertFalse((self.root/'automatic').exists())
+        self.assertGreater(scene3d_snapshot._version_key('9'*4301+'.0.0'),
+                           scene3d_snapshot._version_key('1.999.999'))
+        self.assertEqual(scene3d_snapshot.version_patch('1.0.'+'9'*4301), '1.0.1'+'0'*4301)
+
+    def test_long_generated_component_reports_structured_error(self):
+        bundle = load_project(self.source)
+        scene = dict(deepcopy(bundle['documents']['example-scene.json']), version='9'*300+'.0.0')
+        payload = canonical_bytes(scene)
+        (self.source/'locked.json').write_bytes(payload)
+        bundle['project']['dependency_lock'].append(scene3d_snapshot._file_reference(scene, payload, 'locked.json'))
+        self.rewrite(bundle['project'])
+        with self.assertRaises(RigError) as caught:
+            self.edit(self.source, 'too-long', default=True)
+        self.assertEqual(caught.exception.report['code'], 'SCENE3D_DESTINATION')
+        self.assertFalse((self.root/'too-long').exists())
+
     def test_compact_rejects_reuse_of_omitted_version(self):
         folder, scene = self.source, 'example-scene.json'
         for n in range(1, 4):
@@ -454,6 +500,20 @@ class ReplacedVersionSnapshots(unittest.TestCase):
             self.edit(folder, 'rejected', scene=scene, scene_version='1.0.2')
         self.assertEqual(caught.exception.report['code'], 'SCENE3D_IMMUTABLE')
         self.assertFalse((self.root/'rejected').exists())
+        bundle = load_project(folder)
+        for kind, path in (('scene', scene), ('shot', next(r['path'] for r in bundle['project']['shots']
+                                                           if r['version'] == '1.0.3'))):
+            derived = deepcopy(bundle['documents'][path])
+            derived['version'] = '1.0.2'
+            if kind == 'scene':
+                derived['shots'] = []
+            for encoded in (False, True):
+                value = canonical_bytes(derived) if encoded else derived
+                name = f'derived-{kind}-{encoded}'
+                with self.subTest(kind=kind, encoded=encoded), self.assertRaises(RigError) as caught:
+                    self.edit(folder, name, scene=scene, derived_documents={f'{name}.json': value})
+                self.assertEqual(caught.exception.report['code'], 'SCENE3D_IMMUTABLE')
+                self.assertFalse((self.root/name).exists())
 
     def test_authored_digest_named_history_is_preserved(self):
         payload = b'authored evidence'
