@@ -20,13 +20,13 @@ This example checks the loadout and its referenced JSON manifests.
 from hashlib import sha256
 
 from rig_contracts import validate_contract as validate_rig_contract
-from rig_errors import MAX_JSON_BYTES, decode_json, open_payload, require, safe_path
-from wardrobe_contracts import check_loadout_items, read_contract
+from rig_errors import MAX_JSON_BYTES, decode_json, open_payload, require
+from wardrobe_contracts import check_loadout_items, validate_contract
 
 
 def read_pinned_manifest(project_root, reference):
     path = reference['path']
-    with open_payload(project_root, path) as (stream, info):
+    with open_payload(project_root, path, profile='scene3d') as (stream, info):
         size = info.st_size
         require(size <= MAX_JSON_BYTES, 'RIG_LIMIT_JSON', 'Manifest is too large.', asset=path)
         payload = stream.read(size + 1)
@@ -38,7 +38,9 @@ def read_pinned_manifest(project_root, reference):
 
 
 def read_loadout_manifests(project_root, loadout_path):
-    loadout = read_contract(safe_path(project_root, loadout_path, exists=True))
+    with open_payload(project_root, loadout_path, profile='scene3d') as (stream, _):
+        payload = stream.read(MAX_JSON_BYTES + 1)
+    loadout = validate_contract(decode_json(payload))
     require(loadout['kind'] == 'wardrobe-loadout', 'WARDROBE_KIND', 'Expected a wardrobe loadout.')
     rig_ref = loadout['rig']
     rig = validate_rig_contract(read_pinned_manifest(project_root, rig_ref['manifest']), 'Rig')

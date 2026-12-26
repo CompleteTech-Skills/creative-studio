@@ -1,6 +1,8 @@
 """Wardrobe item and loadout validation, including hostile documents."""
+from contextlib import nullcontext
 from copy import deepcopy
 from hashlib import sha256
+from io import BytesIO
 import json
 import math
 from pathlib import Path
@@ -9,10 +11,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from generate_schemas import build as generated_schemas
+import rig_errors
 from rig_errors import RigError
 from wardrobe_contracts import (BINDING_MODES, KINDS, LIMITS, PUSH_DIRECTIONS, SIDED_SLOTS, SLOTS, check_loadout_items,
                                 file_references, read_contract, schemas, validate_contract)
@@ -178,6 +182,16 @@ class WardrobeContractTests(unittest.TestCase):
                            LIMITS['total_bytes'])
         self.rejects(dict(ITEM, extensions=payloads), 'WARDROBE_LIMIT')
 
+    def test_windows_devices_are_rejected_in_every_reference(self):
+        extension = dict(namespace='studio.notes', payload=record('notes.json'))
+        for value, field, path in (
+                (ITEM, 'mesh/path', 'items/COM¹.glb'),
+                (LOADOUT, 'slots/helmet/item/manifest/path', 'items/lpt².json'),
+                (LOADOUT, 'rig/manifest/path', 'rigs/Com³/rig.json'),
+                (dict(ITEM, extensions=[extension]), 'extensions/0/payload/path', 'LPT¹.data/notes.json')):
+            with self.subTest(path=path):
+                self.rejects(edit(value, field, path), 'RIG_PATH')
+
     def test_a_declared_file_cannot_also_be_a_directory(self):
         for path in ('items/helmet.glb/notes.json', 'ITEMS/Helmet.GLB/data/notes.json'):
             with self.subTest(path=path):
@@ -240,6 +254,42 @@ class WardrobeContractTests(unittest.TestCase):
         self.assertIn('self-contained GLB', mesh_rule)
         self.assertIn('reject external resources before loading', mesh_rule)
 
+    def test_guide_rejects_a_loadout_parent_replaced_after_admission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / 'project'
+            parent = root / 'outfits'
+            parent.mkdir(parents=True)
+            (parent / 'daily.json').write_text(json.dumps(LOADOUT), encoding='utf-8')
+            outside = root.parent / 'outside'
+            outside.mkdir()
+            (outside / 'daily.json').write_text('{}', encoding='utf-8')
+            link = root / 'redirect'
+            try:
+                link.symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f'Directory symlinks unavailable: {exc}')
+            safe_path = rig_errors.safe_path
+
+            def replace_parent(*args, **kwargs):
+                path = safe_path(*args, **kwargs)
+                parent.rename(root / 'original')
+                link.rename(parent)
+                return path
+
+            with patch.object(rig_errors, 'safe_path', replace_parent):
+                read = guide_example('read_loadout_manifests')
+                with self.assertRaises(RigError) as caught:
+                    read(root, 'outfits/daily.json')
+            self.assertIn(caught.exception.report['code'], ('RIG_PAYLOAD_IO', 'RIG_PAYLOAD_PATH', 'RIG_PATH'))
+
+    def test_guide_bounds_loadout_reads_even_if_the_file_grows(self):
+        stream = BytesIO(b' ' * 128)
+        with patch.object(rig_errors, 'MAX_JSON_BYTES', 64), patch.object(
+                rig_errors, 'open_payload', return_value=nullcontext((stream, None))):
+            read = guide_example('read_loadout_manifests')
+            self.rejects('daily.json', 'RIG_LIMIT_JSON', lambda path: read(ROOT, path))
+        self.assertEqual(stream.tell(), 65)
+
     def test_guide_uses_project_root_and_checks_native_rig(self):
         read_manifests = guide_example('read_loadout_manifests')
         rig = json.loads((ROOT / 'examples/rig-3d/humanoid/rig.json').read_text(encoding='utf-8'))
@@ -267,6 +317,7 @@ class WardrobeContractTests(unittest.TestCase):
                 write_manifest({'path': loadout_path}, value)
                 return read_manifests(root, loadout_path)
 
+            self.rejects(edit(loadout, 'rig', KeyError), 'WARDROBE_SCHEMA', read)
             self.assertEqual(read(loadout), (loadout, rig, {'helmet': ITEM}))
             for field, bad in (('id', 'another-rig'), ('version', '9.0.0'), ('archetype', 'quadruped')):
                 with self.subTest(field=field):

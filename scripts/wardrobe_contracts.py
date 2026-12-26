@@ -139,10 +139,11 @@ def validate_contract(value):
     (_item if kind == 'wardrobe-item' else _loadout)(value)
     files, paths = file_references(value), {}
     for item in files:
-        path = portable_name(item['path'])
+        path = item['path']
+        _need(path == unicodedata.normalize('NFC', path), 'PATH', 'Paths must use Unicode NFC.', asset=path)
+        portable_name(path, profile='scene3d')
         alias = PurePosixPath(path.casefold())
-        _need(path == unicodedata.normalize('NFC', path) and alias not in paths, 'PATH',
-              'Each file needs its own path, in Unicode NFC and distinct without regard to case.', asset=path)
+        _need(alias not in paths, 'PATH', 'File paths must be distinct ignoring case.', asset=path)
         paths[alias] = path
     for alias, path in paths.items():
         for parent in alias.parents:
