@@ -23,6 +23,7 @@ import production
 import production_adapter as adapter
 import production_render as render
 import production_workflow as workflow
+from director_budget import BudgetLedger, METRICS, bind_native_budget
 from fixture_workflow import small_profile
 from test_production_render import fixture_project
 
@@ -181,6 +182,20 @@ class ProductionPathErrorTests(unittest.TestCase):
         with self.failing_file_open("project.json", vanish):
             self.assert_path_free(lambda: workflow.generation_status(project), os.strerror(errno.ENOENT))
 
+    def test_handoff_directory_scan_failures_keep_the_reason(self):
+        handoff = self.copy("handoff")
+        animation = handoff/"animation"
+        original = os.scandir
+        for directory, number in ((handoff, errno.EIO), (animation, errno.EACCES)):
+            def scan(path):
+                if Path(path) == directory:
+                    raise self.host_error(number)(path)
+                return original(path)
+
+            with self.subTest(directory=directory.name), patch.object(os, "scandir", scan):
+                self.assert_path_free(lambda: adapter.validate_handoff(handoff), os.strerror(number))
+        self.assertTrue(adapter.validate_handoff(handoff)["ok"])
+
     def test_symlink_loops_reported_as_runtime_errors_are_typed(self):
         # Python before 3.13 reports a loop this way; other runtime errors stay visible.
         project = self.copy("project")
@@ -267,6 +282,26 @@ class ProductionPathErrorTests(unittest.TestCase):
         shutil.rmtree(run)
         self.assert_path_free(lambda: workflow.generation_status(root), os.strerror(errno.ENOENT))
 
+    def test_budgeted_status_uses_the_genesis_from_the_validated_ledger_scan(self):
+        root, run = self.acquisition()
+        limits = {key: int(key == "provider_calls") for key in METRICS}
+        ledger = BudgetLedger.create(root/"ledger", limits, provider_limits={"imagegen": limits})
+        bind_native_budget(run, ledger.root, owner_root=root, provider="imagegen",
+                           estimate=limits, retry_allowance=0, evidence=[])
+
+        expected = workflow.generation_status(root, reconcile=False)
+        glob = Path.glob
+
+        def hide_scan_failure(path, pattern):
+            # Recursive and wildcard glob can hide permission errors as an empty scan.
+            return iter(()) if path == ledger.root else glob(path, pattern)
+
+        with patch.object(Path, "glob", hide_scan_failure):
+            self.assertEqual(workflow.generation_status(root, reconcile=False), expected)
+        with self.failing("iterdir", ledger.root.name, self.host_error(errno.EACCES)):
+            self.assert_path_free(lambda: workflow.generation_status(root, reconcile=False),
+                                  os.strerror(errno.EACCES))
+
     def test_failed_cleanup_does_not_hide_the_first_failure(self):
         root, run = self.acquisition()
         full, denied = self.host_error(errno.ENOSPC), self.host_error(errno.EACCES)
@@ -341,6 +376,14 @@ class ProductionPathErrorTests(unittest.TestCase):
             self.assertIs(raised.exception.__context__, earlier)
         with self.assertRaises(TypeError):
             render.file_hash(None)
+
+    def test_host_failure_inside_an_exception_handler_has_no_caller_context(self):
+        try:
+            (self.private/"primary").read_bytes()
+        except FileNotFoundError:
+            for operation, path in self.entrypoints(self.private/"fallback"):
+                with self.subTest(operation=operation.__name__):
+                    self.assert_path_free(lambda: operation(path), os.strerror(errno.ENOENT))
 
     def cli_error(self, project):
         output, errors = io.StringIO(), io.StringIO()
@@ -444,6 +487,27 @@ class ProductionPathErrorTests(unittest.TestCase):
             state.unlink()
             state.symlink_to(root/"unavailable-workflow")
             self.assert_path_free(lambda: workflow.generation_status(root), os.strerror(errno.ENOENT))
+
+        def test_migrate_leaves_a_workflow_pipe_and_dangling_link_in_place(self):
+            root, _ = self.acquisition()
+            state = root/workflow.WORKFLOW_FILE
+            saved = state.rename(root/"unavailable-workflow")
+            raw = saved.read_bytes()
+            saved.unlink()
+            os.mkfifo(state)
+            with self.subTest(entry="named pipe"):
+                with self.assertRaisesRegex(ValueError, "not a regular file"):
+                    workflow.migrate_project(root)
+                self.assertTrue(state.is_fifo())
+            state.unlink()
+            state.symlink_to(saved.name)
+            with self.subTest(entry="dangling link"):
+                with self.assertRaises(FileNotFoundError):
+                    workflow.migrate_project(root)
+                self.assertEqual(state.readlink(), Path(saved.name))
+            saved.write_bytes(raw)
+            self.assertFalse(workflow.migrate_project(root)["migrated"])
+            self.assertEqual(state.read_bytes(), raw)
 
         def test_readers_refuse_pipes_substituted_at_open(self):
             handoff = self.copy("handoff")

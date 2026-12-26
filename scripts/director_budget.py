@@ -211,10 +211,14 @@ class BudgetLedger:
         return digest
 
     def snapshot(self):
+        snapshot, _ = self._snapshot()
+        return snapshot
+
+    def _snapshot(self):
         _need(self.root.is_dir() and not self.root.is_symlink(), 'PATH', 'Ledger is absent or unsafe.')
         files = sorted(self.root.iterdir())
         _need(len(files) <= MAX_REVISIONS + 1, 'LIMIT', 'Too many ledger files.')
-        prior = None; latest = None
+        genesis = prior = latest = None
         # An interrupted unpublished staging file is ignored, never trusted/deleted.
         for path in files:
             if path.name == 'evidence':
@@ -232,11 +236,13 @@ class BudgetLedger:
                   'CORRUPT', 'Ledger history is missing or rebound.')
             if latest is not None:
                 _need(state['events'][:-1]==latest['events'] and all(state[key]==latest[key] for key in ('limits','provider_limits','currency')), 'CORRUPT', 'Immutable history or budget policy changed.')
+            else:
+                genesis = digest
             prior, latest = digest, state
         _need(latest is not None, 'CORRUPT', 'No valid ledger snapshot.')
         proofs = {item['path']: item for event in latest['events'] for item in event['payload']['evidence']}
         _verify_evidence(self.root, list(proofs.values()))
-        return {'sha256': prior, 'state': deepcopy(latest)}
+        return {'sha256': prior, 'state': deepcopy(latest)}, genesis
 
     def _change(self, expected_revision, key, action, payload, mutate):
         _id(key)
@@ -529,7 +535,8 @@ def bind_native_budget(root, ledger_root, *, owner_root=None, provider, estimate
           'PATH', 'Native run and ledger must belong to the declared owner directory.')
     _need(ledger_root != root and ledger_root.resolve() == ledger_root,
           'PATH', 'Use a separate canonical ledger directory.')
-    ledger = BudgetLedger(ledger_root); snapshot = ledger.snapshot()
+    ledger = BudgetLedger(ledger_root)
+    snapshot, genesis = ledger._snapshot()
     _id(provider); estimate = _quantities(estimate, unknown=True); evidence = _evidence(evidence)
     _need(len(evidence) < 128 and type(unknown_price) is bool, 'INPUT', 'Bounded explicit native policy required.')
     if unknown_price_cap is not None:
@@ -542,7 +549,7 @@ def bind_native_budget(root, ledger_root, *, owner_root=None, provider, estimate
           'INPUT', 'Retries must be bounded from zero to sixteen.')
     config = dict(schema_version=1, owner_depth=len(root.relative_to(owner).parts),
                   ledger_path=ledger_root.relative_to(owner).as_posix(),
-                  genesis=next(ledger_root.glob('00000000-*.json')).stem[9:],
+                  genesis=genesis,
                   provider=provider, estimate=deepcopy(estimate), retry_allowance=retry_allowance,
                   evidence=deepcopy(evidence), unknown_price=unknown_price, unknown_price_cap=unknown_price_cap)
     from contextlib import ExitStack
@@ -645,9 +652,8 @@ class NativeBudget:
               'PATH', 'Ledger path escapes its owner.')
         ledger_root = owner.joinpath(*parts.parts)
         self.ledger = BudgetLedger(ledger_root)
-        self.ledger.snapshot()
-        _need(next(ledger_root.glob('00000000-*.json')).stem[9:] == config['genesis'],
-              'BINDING', 'Native ledger identity changed.')
+        _, genesis = self.ledger._snapshot()
+        _need(genesis == config['genesis'], 'BINDING', 'Native ledger identity changed.')
         _verify_evidence(ledger_root, config['evidence'])
         _native_owner_binding(owner, ledger_root, config['genesis'],
                               enrollment=_native_enrollment(self.root, data, recovery=recovery))

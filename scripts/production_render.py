@@ -70,9 +70,8 @@ def path_free_errors(message):
     """Report host failures as ValueError with their reasons but no local path.
 
     A failed cleanup can mask the error before it, so every reason is kept, oldest
-    first, after the ValueError they belong to or else ``message``. Raising after
-    the handler, not inside it, also keeps the native exceptions and their
-    filenames out of ``__context__``.
+    first, after the ValueError they belong to or else ``message``. Replacement
+    errors drop the native exceptions and any active caller context.
     """
     def decorate(function):
         @wraps(function)
@@ -96,7 +95,12 @@ def path_free_errors(message):
                     raise
                 report = next((str(link) for link in links
                                if isinstance(link, ValueError) and not _host_failure(link)), message)
-            raise ValueError(report + ": " + reasons)
+            try:
+                raise ValueError(report + ": " + reasons)
+            except ValueError as replacement:
+                # Python can attach a caller's active exception on the first raise.
+                replacement.__context__ = None
+                raise
         return guarded
     return decorate
 

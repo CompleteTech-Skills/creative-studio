@@ -377,20 +377,28 @@ def validate_handoff(destination):
     manifest = _read_handoff_manifest(destination)
     if manifest.get("schema_version") != 1 or manifest.get("kind") != "krita-portable-handoff":
         raise ValueError("unsupported editor handoff")
-    actual = set()
-    for path in destination.rglob("*"):
-        relative = path.relative_to(destination)
-        # Consumer evidence is auxiliary only at its designated root path.
-        # Check even excluded paths so a forged evidence symlink cannot redirect
-        # a later real consumer export outside this handoff.
-        safe_path(destination, relative.as_posix())
-        if not path.is_file():
-            if not path.is_dir():
-                raise ValueError("handoff contains an unsupported special file")
-            continue
-        if relative.as_posix() in ("handoff.json", "consumer-integration.json") or relative.parts[0] == "consumer-evidence":
-            continue
-        actual.add(relative.as_posix())
+    actual, frames = set(), []
+    directories = [destination]
+    animation = Path("animation")
+    while directories:
+        with os.scandir(directories.pop()) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                relative = path.relative_to(destination)
+                name = relative.as_posix()
+                # Check excluded consumer evidence too, before descending into directories.
+                safe_path(destination, name)
+                if relative.parent == animation and relative.match("*.png"):
+                    frames.append(path)
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    directories.append(path)
+                    continue
+                if not stat.S_ISREG(mode):
+                    raise ValueError("handoff contains an unsupported special file")
+                if name in ("handoff.json", "consumer-integration.json") or relative.parts[0] == "consumer-evidence":
+                    continue
+                actual.add(name)
     if actual != set(manifest["files"]):
         raise ValueError("handoff file inventory differs; record edited assets as new versions")
     total = 0
@@ -426,7 +434,7 @@ def validate_handoff(destination):
         raise ValueError("retained source settings disagree with frame timing or resolution")
     if manifest.get("animation") != {"pattern": "animation/%06d.png", "start_frame": 0, "step": 1}:
         raise ValueError("handoff animation import settings change source frame timing")
-    frames = sorted((destination/"animation").glob("*.png"))
+    frames.sort()
     if [path.name for path in frames] != [f"{index:06d}.png" for index in range(count)]:
         raise ValueError("editor frame sequence does not reconstruct exact ordering")
     for entry, path in zip(source["frames"], frames):

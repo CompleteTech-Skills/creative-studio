@@ -311,6 +311,28 @@ class ProductionWorkflowTests(unittest.TestCase):
                 workflow.import_component(self.root, 'a', '1.0.0', 'body', spec, '1.0.1')
             self.assertEqual(workflow.file_hash(self.root / 'project.json'), before)
 
+    def test_import_rejects_invalid_workflow_before_writing_and_can_retry(self):
+        spec = self.import_spec()
+        path = self.root / workflow.WORKFLOW_FILE
+        original = workflow._state(self.root)
+        project = self.root / 'project.json'
+        before = project.read_bytes()
+        for field, invalid, message in (('project_id', 'other-project', 'project identity'),
+                                        ('history', None, 'workflow history')):
+            hatch.atomic(path, {**original, field: invalid})
+            files = sorted(self.root.rglob('*'))
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, message):
+                    workflow.import_component(self.root, 'a', '1.0.0', 'body', spec, '1.0.1')
+                self.assertEqual(project.read_bytes(), before)
+                self.assertEqual(sorted(self.root.rglob('*')), files)
+
+        hatch.atomic(path, original)
+        result = workflow.import_component(self.root, 'a', '1.0.0', 'body', spec, '1.0.1')
+        self.assertEqual(result['character'], 'a@1.0.1')
+        event, = hatch.read(path)['history']
+        self.assertEqual((event['event'], event['new_version']), ('component-imported', '1.0.1'))
+
     def test_claim_retry_preserves_context_original_inputs_and_exact_token(self):
         run, requirements = self.acquisition()
         first = workflow.claim_generation(self.root, 'a', 'base')
@@ -358,7 +380,9 @@ class ProductionWorkflowTests(unittest.TestCase):
     def test_generated_component_adoption_preserves_complete_acquisition_history(self):
         run, handoff = self.generated_base()
         spec = {key: value for key, value in self.import_spec().items() if key not in ('source', 'origin')}
-        result = workflow.adopt_generated_component(self.root, 'a', 'base', 'a', '1.0.0', 'body', spec, '1.0.1')
+        with patch.object(workflow, '_state', wraps=workflow._state) as read_workflow:
+            result = workflow.adopt_generated_component(self.root, 'a', 'base', 'a', '1.0.0', 'body', spec, '1.0.1')
+        self.assertEqual(read_workflow.call_count, 1)
         provenance = result['image']['provenance']
         self.assertEqual(provenance['kind'], 'fixture')
         snapshot = hatch.read(self.root / provenance['acquisition']['receipt_path'])
@@ -499,6 +523,16 @@ class ProductionWorkflowTests(unittest.TestCase):
         self.assertEqual(current['reviews'], [])
         self.assertEqual(current['history'][-1]['previous_reviews'], old['reviews'])
         self.assertFalse(workflow.review_status(self.root, self.character_target)['current_pass'])
+
+    def test_migrate_initializes_only_an_absent_workflow_entry(self):
+        path = self.root / workflow.WORKFLOW_FILE
+        path.mkdir()
+        with self.assertRaisesRegex(ValueError, 'not a regular file'):
+            workflow.migrate_project(self.root)
+        self.assertTrue(path.is_dir())
+        path.rmdir()
+        self.assertTrue(workflow.migrate_project(self.root)['initialized'])
+        self.assertEqual(hatch.read(path)['history'], [])
 
     def test_archive_rejects_symlinks_and_destinations_inside_project(self):
         outside = self.home / 'outside.txt'
