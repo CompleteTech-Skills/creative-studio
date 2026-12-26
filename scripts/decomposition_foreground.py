@@ -17,7 +17,9 @@ import struct
 import subprocess
 import sys
 import time
+from types import FunctionType
 from PIL import Image, ImageDraw, ImageFont
+from PIL.ImageFont import load_default as _pillow_default
 
 import decomposition_package as package
 from asset_contracts import MAX_SOURCE_BYTES, hash_object
@@ -221,6 +223,17 @@ def _draw_aileron_label(draw, position, label, ink):
     draw.bitmap((position[0] - 2, position[1]), coverage, fill=ink)
 
 
+def _bitmap_font():
+    loader = getattr(ImageFont, 'load_default_imagefont', None)
+    if loader is not None:
+        return loader()
+    # Pillow 10.1–10.3 embed the same courB08 bitmap inside load_default.
+    # Select its no-FreeType branch in a private namespace so concurrent
+    # callers of Pillow keep their normal font configuration.
+    bitmap_default = FunctionType(_pillow_default.__code__, dict(_pillow_default.__globals__, core=None))
+    return bitmap_default(None)
+
+
 def _draw_candidate(overlay, mask, candidate, renderer):
     """Composite one admitted instance in receipt order over the source pixels."""
     box = mask.getbbox()
@@ -240,14 +253,14 @@ def _draw_candidate(overlay, mask, candidate, renderer):
         if renderer == LEGACY_AILERON:
             _draw_aileron_label(draw, box[:2], label, ink)
         else:
-            draw.text(box[:2], label, fill=ink, font=ImageFont.load_default_imagefont())
+            draw.text(box[:2], label, fill=ink, font=_bitmap_font())
     else:
         # Keep the inclusive outline and its label inside the half-open source box.
         region = overlay.crop(box)
         draw = ImageDraw.Draw(region)
         draw.rectangle((0, 0, region.width - 1, region.height - 1), outline=ink,
                        width=min(2, region.width, region.height))
-        draw.text((0, 0), label, fill=ink, font=ImageFont.load_default_imagefont())
+        draw.text((0, 0), label, fill=ink, font=_bitmap_font())
         overlay.paste(region, box[:2])
     return overlay
 

@@ -87,7 +87,7 @@ class ForegroundContracts(unittest.TestCase):
                     draw = ImageDraw.Draw(overlay)
                     draw.rectangle(candidate['bbox'], outline=(255, 0, 255, 255), width=2)
                     draw.text(candidate['bbox'][:2], candidate['id'] + ': ' + candidate['category'],
-                              fill=(255, 0, 255, 255), font=ImageFont.load_default_imagefont())
+                              fill=(255, 0, 255, 255), font=fg._bitmap_font())
         overlay.save(self.root / 'overlay.png')
         self.receipt['overlay'] = fg._asset(self.root, 'overlay.png')
 
@@ -232,10 +232,21 @@ class ForegroundContracts(unittest.TestCase):
         self.receipt.pop('overlay_renderer', None)
         self.save()
 
+    def test_bitmap_replay_without_pillow_10_4_loader(self):
+        self.install_historical_overlay('bitmap')
+        legacy = SimpleNamespace(load_default=ImageFont.load_default)
+        with patch.object(fg, 'ImageFont', legacy):
+            self.assertEqual(fg.load(self.root), self.receipt)
+        self.receipt['overlay_renderer'] = fg.OVERLAY_RENDERER
+        self.refresh_overlay()
+        self.save()
+        with patch.object(fg, 'ImageFont', legacy):
+            self.assertEqual(fg.load(self.root), self.receipt)
+
     def test_retained_legacy_overlays_read_with_both_font_configurations(self):
         for style in ('aileron', 'bitmap'):
             self.install_historical_overlay(style)
-            for default in (ImageFont.load_default, ImageFont.load_default_imagefont):
+            for default in (ImageFont.load_default, fg._bitmap_font):
                 with self.subTest(style=style, default=default.__name__), \
                      patch.object(ImageFont, 'load_default', side_effect=default):
                     self.assertEqual(fg.load(self.root), self.receipt)
@@ -248,7 +259,7 @@ class ForegroundContracts(unittest.TestCase):
     def test_selection_and_transport_read_retained_aileron_without_default_font(self):
         self.install_historical_overlay('aileron')
         home = Path(self.temp.name)
-        with patch.object(ImageFont, 'load_default', side_effect=ImageFont.load_default_imagefont):
+        with patch.object(ImageFont, 'load_default', side_effect=fg._bitmap_font):
             selected = fg.select(self.root, ['candidate-1'], home / 'selected')
             export_decomposition(home / 'selected', home / 'selected.zip')
             import_decomposition(home / 'selected.zip', home / 'restored')
