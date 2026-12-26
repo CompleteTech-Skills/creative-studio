@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "kind": "vfx-compositor-fx",
+  "id": "desert-road",
+  "version": "1.0.0",
+  "seed": 914,
+  "caustics": null,
+  "aerial_haze": {
+    "extinction_per_m": 0.002,
+    "scatter_rgb": [
+      0.75,
+      0.62,
+      0.48
+    ],
+    "base_height_m": 0,
+    "height_falloff_per_m": 0.05
+  },
+  "heat_haze": {
+    "amplitude_px": 3,
+    "frequency_per_px": 0.02,
+    "octaves": 3,
+    "evolution_hz": 2,
+    "depth_range_m": [
+      30,
+      2000
+    ]
+  }
+}
