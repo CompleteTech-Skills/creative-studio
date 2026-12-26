@@ -159,6 +159,11 @@ def blend_poses(rig: RigAsset, base: dict, overlay: dict, weight: float, *, mask
 def crossfade(rig: RigAsset, source: dict | str, target: dict | str, source_time: float,
               target_time: float, weight: float, *, mask=None, align_root=True) -> dict:
     a = evaluate_animation(rig, source, source_time)['pose'];b = evaluate_animation(rig, target, target_time)['pose']
+    for mesh_id, weights in a.get('morphs', {}).items():
+        defaults = rig.geometry.by_id()[mesh_id].morph_defaults
+        destination = b['morphs'].setdefault(mesh_id, {})
+        for name in weights:
+            destination.setdefault(name, defaults.get(name, 0.))
     if align_root:
         root = rig.skeleton['root'];rest = next(x['rest']['translation'] for x in rig.skeleton['bones'] if x['id'] == root)
         start = evaluate_animation(rig, target, 0)['pose']
@@ -184,8 +189,12 @@ def clip_from_poses(rig: RigAsset, identifier: str, times: list[float], poses: l
     for mesh in rig.geometry.meshes:
         if not mesh.morphs:continue
         values = [[pose.get('morphs', {}).get(mesh.id, {}).get(name, mesh.morph_defaults.get(name, 0.)) for name in mesh.morphs] for pose in poses]
-        if not np.any(values):continue
-        tracks.append(dict(schema_version=1, target=mesh.id, path='weights', interpolation='LINEAR', times=list(times), values=values))
+        track_times = list(times)
+        if not np.any(values):
+            if not any(mesh.morph_defaults.values()):continue
+            track_times = [times[0], times[-1]]
+            values = [values[0], values[-1]]
+        tracks.append(dict(schema_version=1, target=mesh.id, path='weights', interpolation='LINEAR', times=track_times, values=values))
     if not tracks:
         bone = rig.skeleton['bones'][0]
         tracks = [dict(schema_version=1, target=bone['id'], path='rotation', interpolation='LINEAR',

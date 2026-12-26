@@ -13,6 +13,7 @@ from rig_facial import apply_expressions
 from rig_retarget import build_retarget_profile,retarget_animation,retarget_pose
 from rig_skinning import evaluate_deformation
 from rig_errors import RigError
+from rig_models import Geometry
 
 
 class RigAnimationTests(unittest.TestCase):
@@ -67,6 +68,68 @@ class RigAnimationTests(unittest.TestCase):
         self.assertEqual(removed['tracks'][0]['times'], [0., 1.])
         self.assertEqual(clip, saved)
 
+    def test_morph_held_at_zero_overrides_its_default(self):
+        rig=self.rig;mesh=rig.geometry.meshes[0]
+        mesh.morphs['smile']=deepcopy(mesh.morphs['blink'])
+        off=neutral_pose(rig.skeleton);off['morphs']={'strip':{'blink':0.,'smile':0.}}
+        for default in (.5,-.5):
+            with self.subTest(default=default):
+                mesh.morph_defaults={'blink':default}
+                clip=clip_from_poses(rig,'held',[0.,1.],[off,off])
+                self.assertEqual(evaluate_animation(rig,clip,.5)['pose']['morphs'],off['morphs'])
+        for defaults in ({},{'blink':0.,'smile':0.}):
+            with self.subTest(defaults=defaults):
+                mesh.morph_defaults=defaults
+                clip=clip_from_poses(rig,'held',[0.,1.],[off,off])
+                self.assertNotIn('weights',[track['path'] for track in clip['tracks']])
+                on=deepcopy(off);on['morphs']['strip']['smile']=1.
+                clip=clip_from_poses(rig,'moving',[0.,1.],[off,on])
+                self.assertEqual(evaluate_animation(rig,clip,1.)['pose']['morphs'],on['morphs'])
+
+    def test_crossfade_to_omitted_morph_uses_default(self):
+        rig = self.rig
+        mesh = rig.geometry.meshes[0]
+        mesh.morph_defaults = {'blink': .5}
+        off = neutral_pose(rig.skeleton)
+        off['morphs'] = {mesh.id: {'blink': 0.}}
+        held = clip_from_poses(rig, 'held', [0., 1.], [off, off])
+        omitted = deepcopy(rig.clips['neutral'])
+        for weight, expected in ((0., 0.), (.5, .25), (1., .5)):
+            with self.subTest(weight=weight):
+                pose = crossfade(rig, held, omitted, .5, .5, weight)
+                self.assertAlmostEqual(pose['morphs'][mesh.id]['blink'], expected)
+        pose = crossfade(rig, omitted, held, .5, .5, .5)
+        self.assertAlmostEqual(pose['morphs'][mesh.id]['blink'], .25)
+
+    def test_zero_morph_hold_fits_keyframe_budget(self):
+        rig = self.rig
+        rig.geometry.meshes[0].morph_defaults = {'blink': .5}
+        rig.manifest['limits']['keyframes'] = 5
+        poses = []
+        for x in (0., 1., 2.):
+            pose = neutral_pose(rig.skeleton)
+            pose['bones']['b0'] = {'translation': [x, 0., 0.]}
+            pose['morphs'] = {'strip': {'blink': 0.}}
+            poses.append(pose)
+        clip = clip_from_poses(rig, 'budget', [0., .25, 1.], poses)
+        self.assertEqual(validate_animation(rig, clip)['keyframes'], 5)
+        weights = next(t for t in clip['tracks'] if t['path'] == 'weights')
+        self.assertEqual(weights['times'], [0., 1.])
+        self.assertEqual(weights['values'], [[0.], [0.]])
+        for time in (0., .25, .6, 1.):
+            self.assertEqual(evaluate_animation(rig, clip, time)['pose']['morphs']['strip']['blink'], 0.)
+
+    def test_bake_and_retarget_keep_a_morph_held_at_zero(self):
+        rig=self.rig;rig.geometry.meshes[0].morph_defaults={'blink':.5}
+        clip=deepcopy(rig.clips['neutral'])
+        clip['tracks'].append(dict(schema_version=1,target='strip',path='weights',interpolation='LINEAR',
+                                   times=[0.,1.],values=[[0.],[0.]]))
+        # Without a live contact, baking returns a copy instead of new tracks.
+        clip['contacts']=[dict(schema_version=1,id='hold',chain='arm',start=0.,end=1.,target=[0.,2.,0.],kind='hand')]
+        held=evaluate_animation(rig,clip,.5)['pose']['morphs'];self.assertEqual(held,{'strip':{'blink':0.}})
+        for name,result in (('bake',bake_clip(rig,clip)),('retarget',retarget_animation(rig,rig,clip)['clip'])):
+            with self.subTest(name):self.assertEqual(evaluate_animation(rig,result,.5)['pose']['morphs'],held)
+
     def test_retarget_requires_matching_identity_and_archetype(self):
         target=fixture(self.temp.name,name='target');profile=build_retarget_profile(self.rig,target)
         result=retarget_animation(self.rig,target,'bend',profile=profile);self.assertGreater(len(result['clip']['tracks']),0)
@@ -74,6 +137,40 @@ class RigAnimationTests(unittest.TestCase):
         with self.assertRaises(RigError):build_retarget_profile(self.rig,target)
         profile['source_rig']='wrong'
         with self.assertRaises(RigError):retarget_animation(self.rig,target,'bend',profile=profile)
+
+    def test_retarget_without_measurable_height_reports_scale_code(self):
+        source=self.rig;target=fixture(self.temp.name,name='height-target')
+        full=source.geometry
+        def reshaped(positions):
+            geometry=deepcopy(full);geometry.meshes[0].positions=np.asarray(positions,dtype=float).reshape(-1,3)
+            return geometry
+        cases={'no meshes':Geometry([],[]),'no vertices':reshaped([]),
+               'one vertex':reshaped([[0,1,0]]),'flat':reshaped([[0,1,0],[1,1,0],[0,1,1]])}
+        for name,geometry in cases.items():
+            for side in ('source','target','both'):
+                with self.subTest(case=name,side=side):
+                    source.geometry=geometry if side!='target' else full
+                    target.geometry=geometry if side!='source' else full
+                    with self.assertRaises(RigError) as caught:build_retarget_profile(source,target)
+                    self.assertEqual(caught.exception.report['code'],'RIG_RETARGET_SCALE')
+        source.geometry=full;target.geometry=Geometry([],[])
+        with self.assertRaises(RigError) as caught:retarget_animation(source,target,'bend')
+        self.assertEqual(caught.exception.report['code'],'RIG_RETARGET_SCALE')
+
+    def test_retarget_height_ignores_only_meshes_without_vertices(self):
+        source=self.rig;target=fixture(self.temp.name,name='mixed-target')
+        target.geometry.meshes[0].positions[:,1]*=1.5
+        empty=deepcopy(target.geometry.meshes[0]);empty.id='empty';empty.positions=np.zeros((0,3))
+        for meshes in ([empty],[]):
+            for rig in (source,target):rig.geometry.meshes[1:]=deepcopy(meshes)
+            with self.subTest(empty_meshes=len(meshes)):
+                self.assertAlmostEqual(build_retarget_profile(source,target)['root_scale'],1.5)
+        # A single vertex has no height alone but still extends a measurable character.
+        full=float(np.ptp(source.geometry.meshes[0].positions[:,1]))
+        point=deepcopy(empty);point.id='point'
+        point.positions=np.array([[0.,source.geometry.meshes[0].positions[:,1].max()+full,0.]])
+        source.geometry.meshes.append(point)
+        self.assertAlmostEqual(build_retarget_profile(source,target)['root_scale'],.75)
 
     def test_identity_retarget_preserves_authored_contact_orientation(self):
         source=self.rig;target=fixture(self.temp.name,name='contact-target')
