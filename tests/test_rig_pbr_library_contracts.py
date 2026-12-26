@@ -135,6 +135,25 @@ class ContractTests(PresetCase):
         self.rejects(gray(.9, transmission=clear(.999)), 'PBR_LUMINANCE')
         self.rejects(gray(.0149, transmission=clear()), 'PBR_LUMINANCE')
 
+    def test_full_transmission_keeps_partial_metals_within_albedo_bounds(self):
+        for metallic in (.001, .5, .999):
+            with self.subTest(metallic=metallic):
+                value = gray(.88, metallic=metallic, transmission=clear())
+                self.assertEqual(pbr.base_color_role(validate_preset(value)), 'albedo')
+                self.rejects(gray(1, metallic=metallic, transmission=clear()), 'PBR_LUMINANCE')
+                self.rejects(dict(value, agx_luminance_range=[.88, 1]), 'PBR_LUMINANCE_RANGE')
+
+    def test_subsurface_color_uses_albedo_bounds(self):
+        for weight in (.2, 1):
+            value = dielectric(subsurface=dict(FULL['subsurface'], weight=weight))
+            for color in ([.015] * 3, [.88] * 3, [1, 0, 0]):
+                validate_preset(edit(value, 'subsurface/color', color))
+            for level in (0, .0149, .8801, 1):
+                with self.subTest(weight=weight, level=level):
+                    report = self.rejects(edit(value, 'subsurface/color', [level] * 3), 'PBR_LUMINANCE')
+                    self.assertEqual(report['asset'], 'subsurface/color')
+                    self.assertEqual(report['expected'], [.015, .88])
+
     def test_declared_luminance_range(self):
         for limits in ([.6, .4], [.51, .6], [.4, .49], [.01, .6], [.4, .89]):
             with self.subTest(limits=limits):
@@ -149,7 +168,10 @@ class ContractTests(PresetCase):
         for ior in (.99, 3.51, 0, -1.5, '1.5', True, [1.5]):
             with self.subTest(ior=ior):
                 self.rejects(dielectric(ior=ior), 'PBR_SCHEMA')
-        self.rejects(dielectric(ior=1), 'PBR_IOR')
+        for ior in (1, math.nextafter(1, 2), math.nextafter(1.0001, 1)):
+            report = self.rejects(dielectric(ior=ior, metallic=.5), 'PBR_IOR')
+            self.assertEqual(report['expected'], [1.0001, 3.5])
+            self.rejects(dielectric(ior=ior), 'PBR_IOR')
         self.rejects(dielectric(ior=None), 'PBR_IOR')
         self.rejects(gray(.5, metallic=.5, ior=None), 'PBR_IOR')
         validate_preset(metal(ior=1.))
@@ -160,6 +182,20 @@ class ContractTests(PresetCase):
             validate_preset(gray(.5, metallic=.5, **{name: FULL[name]}))
         self.rejects(dielectric(transmission=clear(1, .01, None)), 'PBR_ATTENUATION')
         self.rejects(dielectric(transmission=clear(1, None, [1, 1, 1])), 'PBR_ATTENUATION')
+
+    def test_float32_material_floors(self):
+        value = dielectric(**FULL)
+        for path in ('roughness', 'clearcoat/roughness', 'specular_ior_level', 'subsurface/weight',
+                     'clearcoat/weight', 'transmission/weight', 'sheen/weight', 'anisotropy/strength'):
+            with self.subTest(path=path):
+                validate_preset(edit(value, path, .001))
+                for number in (0, 1e-300, math.nextafter(.001, 0)):
+                    self.rejects(edit(value, path, number), 'PBR_SCHEMA')
+
+    def test_specular_level_fits_material_strength(self):
+        for level in (0, math.nextafter(.5, 1), .51, .6):
+            with self.subTest(level=level):
+                self.rejects(dielectric(specular_ior_level=level), 'PBR_SCHEMA')
 
     def test_ranges(self):
         value = dielectric(**FULL)
@@ -193,14 +229,16 @@ class HostileInputTests(PresetCase):
                 with self.subTest(path=path, bad=bad):
                     self.rejects(edit(value, path, bad), 'PBR_SCHEMA')
         for path in ('name', 'references/0/citation', 'evidence/ior/note'):
-            for bad in ('', 'a\nb', '\x1b[2J', '\ud800', 'x' * 1025, 1):
+            for bad in ('', ' ', '  \u00a0 ', 'a\nb', '\x1b[2J', '\ud800', 'x' * 1025, 1):
                 with self.subTest(path=path, bad=bad):
                     self.rejects(edit(value, path, bad), 'PBR_SCHEMA')
         for bad in ('http://example.org/', 'javascript:alert(1)', 'file:///etc/passwd', 'https://a@example.org/',
                     'https://example.org:80/', 'https://example.org/a b', 'https://example.org/\n', 'https://', ''):
             with self.subTest(url=bad):
                 self.rejects(edit(value, 'references/0/url', bad), 'PBR_SCHEMA')
-        validate_preset(edit(value, 'references/0/url', None))
+        no_url = edit(value, 'references/0/url', None)
+        validate_preset(no_url)
+        self.rejects(edit(no_url, 'references/0/citation', ' '), 'PBR_SCHEMA')
 
     def test_raw_json(self):
         text = json.dumps(dielectric())
@@ -347,7 +385,7 @@ class ReferencePresetTests(unittest.TestCase):
 
     def test_values_fit_the_existing_material_contract(self):
         material = json.loads((ROOT / 'examples/lookdev-contracts/ceramic.json').read_text(encoding='utf-8'))
-        for preset in (*map(self.registry.get, self.registry.ids()), dielectric(**FULL)):
+        for preset in (*map(self.registry.get, self.registry.ids()), dielectric(**FULL), dielectric(specular_ior_level=.001)):
             with self.subTest(preset=preset['id']):
                 surface = default_surface()
                 surface.update(base_color=[*preset['base_color_linear'], 1], metallic=preset['metallic'],
@@ -371,7 +409,28 @@ class CommandTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             status = pbr.main(['validate', *map(str, arguments)])
-        return status, json.loads(out.getvalue() or err.getvalue())
+        self.assertEqual((out if status else err).getvalue(), '')
+        return status, json.loads((err if status else out).getvalue())
+
+    def test_symlink_loops_are_relative_json_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            loop = root / 'loop'
+            try:
+                loop.symlink_to('loop', target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('Directory symlinks unavailable')
+            path = root / 'a.json'
+            extensions = [dict(namespace='studio.notes', payload=record('loop/notes.json'))]
+            path.write_text(json.dumps(dielectric(extensions=extensions)), encoding='utf-8')
+            for asset, args in (('a.json', ('--file', loop / 'a.json')),
+                                ('root', ('--file', path, '--root', loop)),
+                                ('loop', ('--file', loop)),
+                                ('loop/notes.json', ('--file', path))):
+                with self.subTest(asset=asset):
+                    status, result = self.run_cli(*args)
+                    self.assertEqual((status, result['ok'], result['error']['asset']), (2, False, asset))
+                    self.assertNotIn(str(root), str(result))
 
     def test_examples(self):
         self.assertEqual(len(EXAMPLES), 3)

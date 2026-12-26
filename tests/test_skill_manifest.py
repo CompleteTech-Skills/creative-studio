@@ -49,6 +49,10 @@ class SkillManifestTests(unittest.TestCase):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
+    def test_foundations_link_pbr_preset_guide(self):
+        foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('references/pbr-material-presets.md', local_links(foundations))
+
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in SPLIT_GUIDES)):
             links = local_links(read(document))

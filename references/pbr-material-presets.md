@@ -1,8 +1,8 @@
 # Calibrated PBR material presets
 
 A `pbr-material-preset` record holds the physical values of one material, where each
-value came from and which values are estimates. This contract rejects values that no real
-material has. It is the base for the metal, polymer, architectural and soft or optical
+value came from and which values are estimates. The validator checks the physical bounds and
+evidence rules below. It is the base for the metal, polymer, architectural and soft or optical
 presets, which are separate work. It does not render, write textures or edit a model.
 
 ```sh
@@ -22,9 +22,9 @@ writes `profiles/pbr-material-preset.schema.json`, and CI runs it with `--check`
 | --- | --- |
 | `category` | `metals`, `polymers`, `arch` or `soft_optics` |
 | `base_color_linear`, `base_color_space` | Linear-sRGB (D65) color. For a metal it is the reflectance at normal incidence. |
-| `metallic`, `roughness` | As in `material3d`. `roughness` must be above 0, because no real surface is a perfect mirror. |
-| `ior` | Index of refraction, 1.0 to 3.5, at the helium d line (587.56 nm) unless the evidence note says otherwise |
-| `specular_ior_level` | Blender's "Specular IOR Level". 0.5 leaves the reflectance to `ior`. It is half of `specular.strength` in `material3d`. |
+| `metallic`, `roughness` | `metallic` ranges from 0 to 1 and `roughness` from 0.001 to 1. |
+| `ior` | Index of refraction, 1.0001 to 3.5 (1.0 to 3.5 for bare metal), at the helium d line (587.56 nm) unless the evidence note says otherwise |
+| `specular_ior_level` | Blender's "Specular IOR Level", 0.001 to 0.5. 0.5 leaves the reflectance to `ior`. It is half of `specular.strength` in `material3d`. |
 | `subsurface`, `clearcoat`, `sheen` | The same spelling and units as in `material3d`, without texture references |
 | `anisotropy` | `strength` and `rotation_radians`. The tangent direction belongs to the mesh. |
 | `transmission` | `weight`, plus the Beer-Lambert `attenuation_distance_meters` and `attenuation_color`, or null for both. Thickness belongs to the model. |
@@ -36,7 +36,9 @@ writes `profiles/pbr-material-preset.schema.json`, and CI runs it with `--check`
 Every field is required. `ior`, `density_kg_m3`, `texture_recipe` and the five lobes
 (`subsurface`, `transmission`, `clearcoat`, `sheen`, `anisotropy`) may be null. Null means
 that the preset claims nothing: the value was not measured or does not apply. Leave a null
-lobe off when rendering. A lobe with zero weight is rejected, so there is one spelling.
+lobe off when rendering. Lobe weights (including anisotropy strength) and clearcoat
+roughness range from 0.001 to 1. The lower bounds keep these settings above zero
+when converted to 32-bit floats.
 
 A preset may also carry `extensions`, a list of namespaced payload files as in the Model3D
 records. `validate` checks their size and SHA-256 under `--root`, and does not interpret them.
@@ -50,8 +52,9 @@ on what the base color measures:
 | --- | --- | --- |
 | `albedo` | Every other material, including partly metallic or partly transmissive ones | 0.015 to 0.88 |
 | `metal-reflectance` | `metallic` is 1 | 0.015 to 0.99 |
-| `transmission-tint` | `transmission.weight` is 1 | 0.015 to 1 |
+| `transmission-tint` | `metallic` is 0 and `transmission.weight` is 1 | 0.015 to 1 |
 
+`subsurface.color` always uses the albedo limits, regardless of its weight or the base color role.
 The albedo limits are close to the 30 to 240 sRGB range (0.013 to 0.871 linear) in Adobe's
 [PBR guide](https://www.adobe.com/learn/substance-3d-designer/web/the-pbr-guide-part-2).
 They do not fit the other two roles. Measured silver reflects about 0.985 and aluminum
@@ -64,9 +67,11 @@ outward. It does not show that a render avoids clipping, which also depends on t
 
 Other rules:
 
-- A material with `metallic` below 1 needs an `ior` above 1. A bare metal may leave it null,
+- A material with `metallic` below 1 needs an `ior` of at least 1.0001. A bare metal may leave it null,
   because its index is a complex number.
 - A bare metal cannot have transmission or subsurface scattering.
+- The Blender adapter also rejects subsurface scattering with transmission or any metal.
+- glTF volume attenuation needs a positive thickness supplied by the model.
 
 ## Evidence
 
@@ -80,7 +85,13 @@ Each physical value that is not null has one `evidence` entry with a note:
 | `convention` | A shading-model default, not a measurement: only `metallic` 0 or 1, or `specular_ior_level` 0.5 |
 
 `agx_luminance_range` and `texture_recipe` are authoring choices and take no entry. Every
-listed reference must support at least one value.
+listed reference must support at least one value. Names, notes and citations must
+each contain a non-whitespace character.
+
+One entry covers the entire field, including all color channels or all values in a
+lobe. If any part is an estimate, mark the field `estimated` and explain in the note
+which parts have sources. For example, a measured attenuation color with a guessed
+transmission weight makes `transmission` an estimate.
 
 ## Reference presets
 

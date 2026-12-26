@@ -7,6 +7,7 @@ value is accounted for. It cannot check that a cited source says what is claimed
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import lru_cache
 import hashlib
@@ -28,6 +29,8 @@ MAX_PRESETS = 1024
 MAX_PRESET_BYTES = 1024 * 1024
 MAX_EXTENSION_BYTES = 64 * 1024 * 1024
 IOR_RANGE = (1.0, 3.5)
+MIN_DIELECTRIC_IOR = 1.0001
+MIN_SURFACE_VALUE = .001
 # Osmium, the densest element, is about 22600 kg/m3.
 MAX_DENSITY_KG_M3 = 23_000
 # Relative luminance of a linear-sRGB (D65) color.
@@ -59,21 +62,22 @@ def _definitions():
     version = dict(type='string', maxLength=64,
                    pattern=r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?![\s\S])')
     label = dict(type='string', minLength=1, maxLength=1024,
-                 pattern=r'^[^\x00-\x1f\x7f\ud800-\udfff]+(?![\s\S])')
+                 pattern=r'^(?=\s*\S)[^\x00-\x1f\x7f\ud800-\udfff]+(?![\s\S])')
     # A link for people. Nothing here opens it. No user information, port, space or control character.
     link = dict(type='string', maxLength=2048, pattern=r'^https://[A-Za-z0-9.-]+(/[!-~]*)?(?![\s\S])')
     unit = dict(type='number', minimum=0, maximum=1)
     # No real surface is a perfect mirror, and a lobe with zero weight is spelled null.
-    above_zero = dict(type='number', exclusiveMinimum=0, maximum=1)
+    # Keep nonzero settings representable in float32 renderers.
+    active = dict(type='number', minimum=MIN_SURFACE_VALUE, maximum=1)
     positive = dict(type='number', exclusiveMinimum=0, maximum=1e9)
     rgb = arr(unit, 3, 3)
     luminance_range = arr(unit, 2, 2)
 
     def lobe(name, weight='weight', **changes):
-        fields = {**deepcopy(surface[name]['properties']), weight: above_zero, **changes}
+        fields = {**deepcopy(surface[name]['properties']), weight: active, **changes}
         return _nullable(obj({key: value for key, value in fields.items() if value is not None}))
 
-    transmission = obj(dict(weight=above_zero, attenuation_distance_meters=_nullable(positive),
+    transmission = obj(dict(weight=active, attenuation_distance_meters=_nullable(positive),
                             attenuation_color=_nullable(rgb)))
     recipe = obj(dict(pattern=identifier, seed=dict(type='integer', minimum=0, maximum=2**32 - 1),
                       tile_size_meters=positive,
@@ -83,10 +87,11 @@ def _definitions():
     fields = dict(
         schema_version={'const': 1}, kind={'const': KIND}, id=identifier, version=version, name=label,
         category={'enum': list(CATEGORIES)}, base_color_space={'const': 'linear-srgb'}, base_color_linear=rgb,
-        metallic=unit, roughness=above_zero,
+        metallic=unit, roughness=active,
         ior=_nullable(dict(type='number', minimum=IOR_RANGE[0], maximum=IOR_RANGE[1])),
-        specular_ior_level=unit, subsurface=lobe('subsurface'), transmission=_nullable(transmission),
-        clearcoat=lobe('clearcoat', roughness=above_zero, normal=None), sheen=lobe('sheen'),
+        specular_ior_level=dict(type='number', minimum=MIN_SURFACE_VALUE, maximum=.5),
+        subsurface=lobe('subsurface'), transmission=_nullable(transmission),
+        clearcoat=lobe('clearcoat', roughness=active, normal=None), sheen=lobe('sheen'),
         anisotropy=lobe('anisotropy', 'strength', direction=None,
                         rotation_radians=dict(type='number', minimum=0, maximum=2 * math.pi)),
         density_kg_m3=_nullable(dict(type='number', exclusiveMinimum=0, maximum=MAX_DENSITY_KG_M3)),
@@ -103,7 +108,9 @@ def schemas():
     definitions = deepcopy(_definitions())
     return {KIND + '.schema.json': {
         '$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': 'Hatch PBR material preset v1',
-        'description': 'Structural validation only; runtime checks luminance, material consistency and evidence.',
+        'description': ('Runtime validation checks material consistency, evidence and luminance. '
+                        'Albedo (including subsurface color) must be 0.015 to 0.88. Base color may reach '
+                        '0.99 for bare metal or 1 for a fully transmissive nonmetal.'),
         '$defs': {'file': definitions['file']}, **definitions['preset']}}
 
 
@@ -130,7 +137,8 @@ def base_color_role(preset):
     """Say what the base color of a structurally valid preset measures; see LUMINANCE_BOUNDS."""
     if preset['metallic'] == 1:
         return 'metal-reflectance'
-    if preset['transmission'] is not None and preset['transmission']['weight'] == 1:
+    transmission = preset['transmission']
+    if preset['metallic'] == 0 and transmission is not None and transmission['weight'] == 1:
         return 'transmission-tint'
     return 'albedo'
 
@@ -140,9 +148,9 @@ def _material(value):
     _check(not metal or (value['transmission'] is None and value['subsurface'] is None), 'PBR_CONFLICT',
            'A bare metal is opaque: transmission and subsurface must be null.', 'metallic')
     # A metal has a complex index, which one number cannot express. A dielectric at 1 would reflect nothing.
-    _check(metal if value['ior'] is None else metal or value['ior'] > 1, 'PBR_IOR',
-           'Every material except a bare metal needs an index of refraction above 1.', 'ior',
-           expected=list(IOR_RANGE), observed=value['ior'])
+    _check(metal or (value['ior'] is not None and value['ior'] >= MIN_DIELECTRIC_IOR), 'PBR_IOR',
+           f'Every material except a bare metal needs an index of refraction of at least {MIN_DIELECTRIC_IOR}.',
+           'ior', expected=[MIN_DIELECTRIC_IOR, IOR_RANGE[1]], observed=value['ior'])
     transmission = value['transmission']
     _check(transmission is None or
            (transmission['attenuation_distance_meters'] is None) == (transmission['attenuation_color'] is None),
@@ -156,6 +164,12 @@ def _luminance(value):
     _check(low - _TOLERANCE <= observed <= high + _TOLERANCE, 'PBR_LUMINANCE',
            'Base color luminance is outside the physical range for ' + role + '.', 'base_color_linear',
            expected=[low, high], observed=observed)
+    if value['subsurface'] is not None:
+        albedo = luminance(value['subsurface']['color'])
+        minimum, maximum = LUMINANCE_BOUNDS['albedo']
+        _check(minimum - _TOLERANCE <= albedo <= maximum + _TOLERANCE, 'PBR_LUMINANCE',
+               'Subsurface color luminance is outside the physical range for albedo.', 'subsurface/color',
+               expected=[minimum, maximum], observed=albedo)
     first, last = value['agx_luminance_range']
     _check(low - _TOLERANCE <= first <= last <= high + _TOLERANCE, 'PBR_LUMINANCE_RANGE',
            'The declared luminance range must be ordered and inside the physical range for ' + role + '.',
@@ -217,7 +231,7 @@ def validate_preset(value):
 
 
 def estimated_fields(preset):
-    """Name the values of a valid preset that no published source supports."""
+    """List fields marked as estimates, including partially sourced fields."""
     return sorted(name for name, item in preset['evidence'].items() if item['basis'] == 'estimated')
 
 
@@ -246,18 +260,31 @@ class PresetRegistry:
         return deepcopy(self._presets[name])
 
 
+@contextmanager
+def _path_errors(asset, code='PBR_PATH'):
+    # Before Python 3.13, resolving a symlink loop raises RuntimeError instead of OSError.
+    try:
+        yield
+    except (OSError, RuntimeError) as exc:
+        raise RigError(code, 'Cannot resolve or access the selected path.',
+                       stage='pbr-library', asset=asset) from exc
+
+
 def validate_file(path, root=None):
     """Validate one preset file and the exact bytes of every extension it declares under root."""
     path = Path(path)
-    directory = path.parent.resolve()
-    root = Path(root).resolve() if root is not None else directory
-    _check(root.is_dir(), 'PBR_ROOT', 'Choose an existing project directory.', 'root')
+    with _path_errors(path.name):
+        directory = path.parent.resolve(strict=True)
+    with _path_errors('root', 'PBR_ROOT'):
+        root = Path(root).resolve(strict=True) if root is not None else directory
+        _check(root.is_dir(), 'PBR_ROOT', 'Choose an existing project directory.', 'root')
     _check(directory.is_relative_to(root), 'PBR_PATH', 'Preset is outside the selected project root.', path.name)
-    with open_payload(root, (directory / path.name).relative_to(root).as_posix()) as (stream, _):
+    relative = (directory / path.name).relative_to(root).as_posix()
+    with _path_errors(relative), open_payload(root, relative) as (stream, _):
         value = validate_preset(decode_json(stream.read(MAX_PRESET_BYTES + 1), max_bytes=MAX_PRESET_BYTES))
     files = _extensions(value)
     for name, record in files.items():
-        with open_payload(root, name) as (stream, info):
+        with _path_errors(name), open_payload(root, name) as (stream, info):
             _check(info.st_size == record['bytes'], 'PBR_SIZE', 'File size does not match its declaration.', name,
                    expected=record['bytes'], observed=info.st_size)
             # The declared total is bounded, and open_payload rejects a file that grew meanwhile.
@@ -282,9 +309,6 @@ def main(argv=None):
         return 0
     except RigError as exc:
         print(json.dumps(dict(ok=False, error=exc.report), indent=2), file=sys.stderr)
-        return 2
-    except OSError as exc:
-        print(json.dumps(dict(ok=False, error=dict(code='PBR_IO', message=str(exc))), indent=2), file=sys.stderr)
         return 2
 
 
