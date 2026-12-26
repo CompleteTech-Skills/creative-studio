@@ -88,7 +88,8 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 | Error | Cause | Solution |
 | --- | --- | --- |
 | `Pillow is missing`, `Pillow >=10.1 is required`, or No module named 'PIL' | Missing or old Pillow | Install it in the interpreter that runs the scripts |
-| `RIG_DEPENDENCY` | 3D packages missing | Install `requirements-rig.txt` |
+| `RIG_INPUT_OR_DEPENDENCY` with No module named 'numpy' | NumPy is missing, as in an ordinary 2D install | Install `requirements-rig.txt` (Python 3.11+) |
+| `RIG_DEPENDENCY` | jsonschema is missing | Install `jsonschema`, which `requirements-delivery.txt` and `requirements-rig.txt` list |
 | `run exists; use resume` | The run directory holds an earlier run | Run `resume`, or choose a new `--run-dir` |
 
 ## Reference map

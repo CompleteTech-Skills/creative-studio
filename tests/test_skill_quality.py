@@ -2,8 +2,10 @@
 
 from pathlib import Path
 import re
+import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +24,25 @@ def rows(name):
     """Return a section's table cells without the header and separator rows."""
     lines = [line for line in section(name).splitlines() if line.startswith("|")]
     return [[cell.strip() for cell in line.strip("|").split("|")] for line in lines[2:]]
+
+
+def run_without(package, code):
+    """Run code from scripts/ in a fresh interpreter in which `package` cannot be imported."""
+    blocker = (
+        "import importlib.abc, sys\n"
+        "class Blocker(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, name, path, target=None):\n"
+        f"        if name.split('.')[0] == {package!r}:\n"
+        f"            raise ModuleNotFoundError(\"No module named '{package}'\", name={package!r})\n"
+        "sys.meta_path.insert(0, Blocker())\n"
+        f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n")
+    return subprocess.run([sys.executable, "-c", blocker + code], cwd=ROOT,
+                          capture_output=True, text=True, timeout=120)
+
+
+def troubleshooting_row(code):
+    matches = [row for row in rows("Troubleshooting") if f"`{code}`" in row[0]]
+    return matches[0] if len(matches) == 1 else None
 
 
 class SkillQuality(unittest.TestCase):
@@ -95,6 +116,27 @@ class SkillQuality(unittest.TestCase):
                                      "ModuleNotFoundError: No module named 'numpy'"))
                 if not missing_numpy:
                     self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_missing_numpy_error_matches_the_troubleshooting_row(self):
+        with tempfile.TemporaryDirectory() as run_dir:
+            result = run_without("numpy", "import hatch\nsys.argv = ['hatch.py', 'rig', 'import', "
+                                 f"'--model', 'm.glb', '--run-dir', {run_dir!r}]\nhatch.main()")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        error = json.loads(result.stdout)["error"]
+        row = troubleshooting_row(error["code"])
+        self.assertIsNotNone(row, f"{error['code']} is not in the Troubleshooting table")
+        self.assertIn(error["message"], row[0])
+        self.assertIn("NumPy", row[1])
+
+    def test_missing_jsonschema_error_matches_the_troubleshooting_row(self):
+        result = run_without("jsonschema", "import json, rig_contracts\n"
+                             "try:\n    rig_contracts.validate_contract({}, 'rig')\n"
+                             "except rig_contracts.RigError as exc:\n    print(json.dumps(exc.report))")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        error = json.loads(result.stdout)
+        row = troubleshooting_row(error["code"])
+        self.assertIsNotNone(row, f"{error['code']} is not in the Troubleshooting table")
+        self.assertIn("jsonschema", row[1])
 
     def test_troubleshooting_errors_exist_in_the_scripts(self):
         table = rows("Troubleshooting")
