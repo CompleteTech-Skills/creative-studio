@@ -189,9 +189,9 @@ def _image(data, expected=None):
 
 # PNG stores these times 100000. The values are the ones the PNG specification
 # gives for sRGB; some writers round them differently in the last digits.
-SRGB_NUMBERS = {b'gAMA': (45455,),
-                b'cHRM': (31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000)}
-SRGB_NUMBER_TOLERANCE = 100
+# Allow coarser rounding for gamma, including ImageReady's 0.45.
+SRGB_NUMBERS = {b'gAMA': ((45455,), 1000),
+                b'cHRM': ((31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000), 100)}
 # The mastering and light-level chunks only describe HDR pictures. The second
 # spelling of each is from the draft of the specification.
 COLOR_CHUNKS = {b'sRGB', b'cICP', b'iCCP', b'mDCV', b'mDCv', b'cLLI', b'cLLi', *SRGB_NUMBERS}
@@ -227,9 +227,9 @@ def _chunk_is_srgb(kind, value):
         except zlib.error:
             return False
         return packed[:1] == b'\0' and inflate.eof and _icc_is_srgb(profile)
-    expected = SRGB_NUMBERS.get(kind, ())
+    expected, tolerance = SRGB_NUMBERS.get(kind, ((), 0))
     return bool(expected) and len(value) == 4*len(expected) and all(
-        abs(int.from_bytes(value[4*i:4*i+4], 'big') - number) <= SRGB_NUMBER_TOLERANCE
+        abs(int.from_bytes(value[4*i:4*i+4], 'big') - number) <= tolerance
         for i, number in enumerate(expected))
 
 
@@ -239,8 +239,8 @@ def _encoder_png(data, index):
     FFmpeg versions differ in which optional chunks they read. Some copy the
     color ones into the movie, which must stay untagged, and one turns the
     picture by its EXIF orientation. So the encoder gets the header and the
-    compressed pixels, byte for byte, and nothing else. `_image` has already
-    decoded the frame.
+    compressed pixels, byte for byte, and nothing else. Check color before
+    Pillow can reject an oversized ICC profile without naming the chunk.
     """
     kept, offset, kind = [data[:8]], 8, b''
     while kind != b'IEND' and offset + 8 <= len(data):
@@ -296,10 +296,10 @@ def build_source(root, frame_paths, fps, origin='synthetic'):
         total += len(data)
         if total > MAX_SOURCE_BYTES:
             raise ValueError('source inventory exceeds byte budget')
+        _encoder_png(data, index)
         im = _image(data, size)
         size = im.size
         im.close()
-        _encoder_png(data, index)
         frames.append({'index': index, 'path': relative, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)})
     source = {'schema_version': 1, 'kind': 'silent-frame-source', 'origin': origin,
               'format': 'png', 'precision': 8, 'alpha': 'opaque', 'color': 'untagged-sdr',
@@ -595,9 +595,9 @@ def _snapshot(request, root, directory):
         data = _read_frame(root, frame['path'], index=frame['index'])
         if len(data) != frame['bytes'] or hashlib.sha256(data).hexdigest() != frame['sha256']:
             raise ValueError('source frame missing/stale at index '+str(frame['index']))
+        picture = _encoder_png(data, frame['index'])
         im = _image(data, (source['width'], source['height']))
         im.close()
-        picture = _encoder_png(data, frame['index'])
         if directory is not None:
             name = '%06d.png' % frame['index']
             (directory / name).write_bytes(picture)

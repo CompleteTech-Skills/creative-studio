@@ -71,13 +71,16 @@ and the PNG chunk. Convert such a frame to sRGB first. What counts as sRGB:
 | --- | --- |
 | `sRGB` | any of the four rendering intents |
 | `cICP` | 1, 13, 0, 1: BT.709 primaries, sRGB transfer, RGB, full range |
-| `gAMA` | 45455, give or take 100 |
+| `gAMA` | 44455 through 46455, inclusive, including values rounded to 0.45 |
 | `cHRM` | 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000, each give or take 100 |
-| `iCCP` | a profile that moves no test color by more than 2 of 255 on the way to sRGB; its name doesn't count |
-| `mDCV`, `cLLI` | none, they describe HDR pictures |
+| `iCCP` | a profile up to 1 MiB after decompression that moves no test color by more than 2 of 255 on the way to sRGB |
+| `mDCV`, `mDCv`, `cLLI`, `cLLi` | none, they describe HDR pictures |
 
 Every one of these chunks in a file must pass, wherever it stands, because
 programs differ in which one they follow. `production.py render` writes `sRGB`.
+The production adapter validates the render before silent frame admission.
+That validation uses its own diagnostics, including Pillow's size-limit error
+for an oversized ICC profile it encounters while opening a PNG.
 
 The encoder never sees these chunks. FFmpeg 4.1 and 4.2.2 ignored them, 6.1.1,
 7.0.2 and 9.0.2 copied most of them into the movie, and 9.0.2 also embedded an

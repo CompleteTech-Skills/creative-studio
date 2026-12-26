@@ -134,6 +134,10 @@ class FrameColor(unittest.TestCase):
         accepted = {
             'nothing': (), 'sRGB': (SRGB,), 'other intent': ((b'sRGB', b'\3'),), 'gAMA': (GAMMA,), 'cHRM': (PRIMARIES,),
             'all three': (SRGB, GAMMA, PRIMARIES), 'cICP': ((b'cICP', bytes((1, 13, 0, 1))),),
+            'ImageReady gAMA': ((b'gAMA', numbers(45000)),),
+            'gAMA lower bound': ((b'gAMA', numbers(44455)),),
+            'gAMA upper bound': ((b'gAMA', numbers(46455)),),
+            'cHRM upper deviation': ((b'cHRM', numbers(31370, 32900, 64000, 33000, 30000, 60000, 15000, 6000)),),
             'other rounding': ((b'gAMA', numbers(45454)),
                                (b'cHRM', numbers(31269, 32899, 63999, 33001, 30000, 60000, 15000, 5999))),
             'own ICC profile': (iccp(icc_profile(*SRGB_COLORANTS, SRGB_CURVE)),),
@@ -152,6 +156,16 @@ class FrameColor(unittest.TestCase):
                         video._snapshot(request, self.root, Path(directory))
                         self.assertEqual([path.read_bytes() for path in sorted(Path(directory).iterdir())], self.plain)
 
+    def test_all_idat_chunks_reach_the_encoder_byte_for_byte(self):
+        original = self.plain[0]
+        self.assertEqual(chunk_kinds(original), [b'IHDR', b'IDAT', b'IEND'])
+        pixels = original[41:-16]
+        midpoint = len(pixels) // 2
+        split = original[:33] + chunk(b'IDAT', pixels[:midpoint]) + chunk(b'IDAT', pixels[midpoint:]) + original[-12:]
+        names = self.write([tagged(split, SRGB)])
+        request = video.make_request(video.build_source(self.root, names, FPS))
+        self.assertEqual(self.private_copies(request, self.root), [split])
+
     def test_frames_that_say_another_color_are_refused_when_they_are_read(self):
         refused = {
             'Display P3 cICP': (b'cICP', bytes((12, 13, 0, 1))), 'PQ cICP': (b'cICP', bytes((9, 16, 0, 1))),
@@ -159,7 +173,10 @@ class FrameColor(unittest.TestCase):
             'unknown sRGB intent': (b'sRGB', b'\4'), 'long sRGB': (b'sRGB', bytes(2)),
             'short cICP': (b'cICP', bytes((1, 13, 0))),
             'linear gAMA': (b'gAMA', numbers(100000)), 'Mac gAMA': (b'gAMA', numbers(55556)),
-            'gAMA just outside': (b'gAMA', numbers(45455 + 101)),
+            'BT.709 gAMA': (b'gAMA', numbers(50994)),
+            'gAMA below lower bound': (b'gAMA', numbers(44454)),
+            'gAMA above upper bound': (b'gAMA', numbers(46456)),
+            'cHRM just outside': (b'cHRM', numbers(31371, 32900, 64000, 33000, 30000, 60000, 15000, 6000)),
             'Display P3 cHRM': (b'cHRM', numbers(31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000)),
             'other white cHRM': (b'cHRM', numbers(34570, 35850, 64000, 33000, 30000, 60000, 15000, 6000)),
             'Display P3 ICC': iccp(icc_profile(*P3_COLORANTS, SRGB_CURVE), b'sRGB IEC61966-2.1'),
@@ -168,7 +185,8 @@ class FrameColor(unittest.TestCase):
             'gray ICC': iccp(icc_profile(*SRGB_COLORANTS, SRGB_CURVE).replace(b'mntrRGB ', b'mntrGRAY')),
             'ICC that does not unpack': (b'iCCP', b'sRGB\0\0not compressed'),
             'HDR mastering': (b'mDCV', bytes(24)), 'HDR light level': (b'cLLI', numbers(10000000, 4000000)),
-            'HDR draft spelling': (b'cLLi', numbers(10000000, 4000000)),
+            'HDR draft mastering': (b'mDCv', bytes(24)),
+            'HDR draft light level': (b'cLLi', numbers(10000000, 4000000)),
         }
         for label, color in refused.items():
             # A chunk that says sRGB doesn't outweigh one that says something
@@ -187,6 +205,22 @@ class FrameColor(unittest.TestCase):
         self.assertTrue(video._chunk_is_srgb(*iccp(profile)))
         self.assertFalse(video._chunk_is_srgb(*iccp(profile + bytes(video.MAX_ICC_BYTES))))
         self.assertFalse(video._chunk_is_srgb(b'iCCP', b'name\0\1' + zlib.compress(profile)))
+
+    def test_oversized_icc_names_the_frame_and_chunk_when_read(self):
+        profile = icc_profile(*SRGB_COLORANTS, SRGB_CURVE)
+        color = iccp(profile.ljust(1024**2 + 1, b'\0'))
+        names = self.write(self.plain)
+        source = video.build_source(self.root, names, FPS)
+        for after_pixels in (False, True):
+            with self.subTest(after_pixels=after_pixels):
+                frame = tagged(self.plain[1], color, after_pixels=after_pixels)
+                (self.root / names[1]).write_bytes(frame)
+                source['frames'][1].update(sha256=hashlib.sha256(frame).hexdigest(), bytes=len(frame))
+                message = r'not sRGB at index 1 \(PNG iCCP chunk\)'
+                with self.assertRaisesRegex(ValueError, message):
+                    video.build_source(self.root, names, FPS)
+                with self.assertRaisesRegex(ValueError, message):
+                    video._snapshot(video.make_request(source), self.root, None)
 
     def test_a_request_made_before_this_rule_is_refused_before_encoding(self):
         frames = list(self.plain)
