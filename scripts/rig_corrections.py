@@ -26,6 +26,7 @@ def validate_correction_binding(rig, correction):
 
 
 def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None):
+    morph_reports=[]
     validate_correction_binding(rig, correction)
     result=deepcopy(rig);skeleton_changed=False;invalidated=[]
     specs=[];evidence={}
@@ -122,17 +123,21 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
         elif operation=='morph':
             from rig_facial import create_morph_target,edit_morph_target
             from rig_models import validate_geometry
-            require(target in result.geometry.by_id() and isinstance(value,dict) and set(value)<={'name','action','deltas','positions','assignments'},
+            derived=isinstance(value,dict) and value.get('action') in ('split','mirror')
+            require(target in result.geometry.by_id() and isinstance(value,dict) and (derived or set(value)<={'name','action','deltas','positions','assignments'}),
                     'RIG_MORPH_EDIT','Morph correction needs a mesh and explicit action/name/coordinates.')
-            mesh=result.geometry.by_id()[target];name=value['name'];action=value.get('action','edit')
-            if action=='remove':
+            mesh=result.geometry.by_id()[target];name=value.get('name') if derived else value['name'];action=value.get('action','edit');names=list(mesh.morphs)
+            if derived:
+                from rig_morph_mirror import correct_morph
+                mesh,morph_report=correct_morph(mesh,value,result.manifest['skeleton']);morph_reports.append(morph_report)
+            elif action=='remove':
                 require(name in mesh.morphs,'RIG_MORPH_MISSING','Morph target does not exist.');mesh.morphs.pop(name);mesh.morph_defaults.pop(name,None)
             elif action=='create':mesh=create_morph_target(mesh,name,deltas=value.get('deltas'),positions=value.get('positions'))
             elif action=='edit':mesh=edit_morph_target(mesh,name,{int(k):v for k,v in value['assignments'].items()})
             else:require(False,'RIG_MORPH_EDIT','Choose create, edit or remove.')
             result.geometry.meshes=[mesh if m.id==target else m for m in result.geometry.meshes];validate_geometry(result.geometry,result.manifest['limits'])
             result.manifest['facial']['morph_targets']={m.id:list(m.morphs) for m in result.geometry.meshes if m.morphs}
-            if action in ('create','remove'):
+            if action in ('create','remove') or (derived and list(mesh.morphs)!=names):
                 stale=[key for key,clip in result.clips.items() if any(t['target']==target and t['path']=='weights' for t in clip['tracks'])]
                 for key in stale:result.clips.pop(key)
                 invalidated.extend('clip:'+key for key in stale);result.manifest['state_mapping']={}
@@ -168,4 +173,5 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
     if persist:
         digest=object_hash(correction);atomic_json(safe_path(result.root,'rig/corrections/'+digest+'.json'),correction)
         save_rig(result,operation='manual-correction')
-    return result,dict(invalidated=invalidated,rig_sha256=rig_signature(result.manifest),source_preserved=True)
+    return result,dict(invalidated=invalidated,rig_sha256=rig_signature(result.manifest),source_preserved=True,
+                       **(dict(morphs=morph_reports) if morph_reports else {}))

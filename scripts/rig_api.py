@@ -3,6 +3,7 @@ from rig_errors import RigError, VERSION as __version__
 from rig_models import Geometry, Mesh, RigAsset, SkinWeights, TextureImage, load_rig
 from rig_import import load_character_model
 from rig_geometry import analyze_geometry
+from rig_morph_mirror import split_morph, mirror_morph
 from rig_templates import load_rig_template, generate_skeleton
 from rig_corrections import apply_rig_corrections
 from rig_skinning import generate_skin_weights, evaluate_deformation
