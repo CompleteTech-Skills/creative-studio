@@ -60,6 +60,14 @@ class TrackTests(unittest.TestCase):
         with self.assertRaises(RigError):evaluate_state(base,tracks+tracks,5)
         with self.assertRaises(RigError):evaluate_state(base,[{'path':['missing'],'track':track(0,1)}],5)
 
+    def test_track_locks_require_existing_paths_and_protect_against_parent_replacement(self):
+        base = {'color': {'exposure': 0}}
+        for lock in ([], ['colour'], ['color', 'missing']):
+            with self.subTest(lock=lock), self.assertRaises(RigError):
+                evaluate_state(base, [], 0, locks=[lock])
+        with self.assertRaises(RigError):
+            evaluate_state(base, [{'path': ['color'], 'track': track(0, 1)}], 5, locks=[['color', 'exposure']])
+
     def test_malformed_frames_and_dimensions_fail_before_evaluation(self):
         for key,value in [('keys',[]),('keys',[{'frame':0,'value':1},{'frame':0,'value':2}]),
                           ('keys',[{'frame':0,'value':[1,2]},{'frame':1,'value':[1,2,3]}])]:

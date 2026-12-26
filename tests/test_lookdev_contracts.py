@@ -105,6 +105,40 @@ def fixtures():
 
 
 class LookdevContractTests(unittest.TestCase):
+    def test_identity_protects_texture_slots_and_variant_graph_inputs(self):
+        from lookdev_styles import bind_identity, validate_identity_material
+
+        base, tex, shader = material(), texture(), graph()
+        textured = dict(base, id='paint', dependencies=[reference(tex)], texture_slots={
+            'base_color': dict(texture=reference(tex), texcoord=0, channels='rgb',
+                               scale=[1, 1, 1], offset=[0, 0, 0], rotation_radians=0, strength=1)})
+        resources = [base, tex, textured]
+        for name, color, roughness in [('first', .2, .4), ('red', 1., .4), ('matte', .2, .9)]:
+            nodes = deepcopy(shader)
+            nodes['id'] = name + '-graph'
+            nodes['nodes'][0]['value']['value'][0] = color
+            nodes['nodes'][1]['value'] = roughness
+            variant = dict(**common('material-variant3d', name), base_material=reference(base),
+                            overrides={}, graph=reference(nodes), render_policy=policy())
+            variant['dependencies'] = [reference(base), reference(nodes)]
+            resources.extend([nodes, variant])
+        registry = Registry([(r['id']+'.json', canonical_bytes(r)) for r in resources],
+                            payloads={'textures/albedo.png': image_bytes()})
+
+        def check(original, replacement):
+            binding = bind_identity(registry, character=dict(id='hero', version='1.0.0', sha256='a'*64),
+                identity_sha256='b'*64, slots={'body': dict(material=registry.reference(original, '1.0.0'),
+                    targets=[dict(object_id='mesh', slot_id='body')], protected_fields=['base_color'])})
+            validate_identity_material(binding, 'body', registry, registry.reference(replacement, '1.0.0'))
+
+        for pair in [('ceramic', 'paint'), ('paint', 'ceramic'), ('ceramic', 'red'), ('first', 'red')]:
+            with self.subTest(pair=pair):
+                with self.assertRaises(RigError) as error:
+                    check(*pair)
+                self.assertEqual(error.exception.report['code'], 'LOOKDEV_IDENTITY_PROTECTED')
+        check('first', 'matte')
+        check('paint', 'paint')
+
     def test_all_kinds_roundtrip_and_schema_runtime_source_parity(self):
         examples = fixtures()
         self.assertEqual(set(KINDS), {x['kind'] for x in examples})

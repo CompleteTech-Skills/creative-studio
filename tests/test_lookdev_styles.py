@@ -1,6 +1,7 @@
 """Behavioral tests for frozen style mappings and semantic identity constraints."""
 from copy import deepcopy
 from pathlib import Path
+import re
 import sys
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
@@ -24,6 +25,33 @@ class StyleTests(unittest.TestCase):
                             material_resource(resolve_mapping('porcelain'))['surface']['roughness'])
         self.assertEqual(resolve_mapping('low-poly-3d')['recipe']['geometry'],'flat')
         self.assertEqual(material_resource(resolve_mapping('frosted-glass'))['surface']['transmission'],1)
+
+    def test_repository_mapping_license(self):
+        for name in mapping_ids():
+            resource = material_resource(resolve_mapping(name))
+            self.assertEqual(resource['provenance']['license'],
+                             {'identifier': 'Apache-2.0', 'source': 'repository'})
+
+    def test_glass_shades_exit_faces_even_for_partial_transmission(self):
+        for name in ('stained-glass', 'frosted-glass', 'crystal'):
+            mapping = resolve_mapping(name)
+            self.assertTrue(material_resource(mapping)['surface']['double_sided'], name)
+        mapping = resolve_mapping('clay')
+        self.assertFalse(material_resource(mapping)['surface']['double_sided'])
+        mapping['recipe']['transmission'] = .25
+        mapping.pop('sha256')
+        mapping['sha256'] = content_hash(mapping)
+        self.assertTrue(material_resource(mapping)['surface']['double_sided'])
+
+    def test_style_workflow_pins_actions_and_drops_checkout_credentials(self):
+        workflow = Path(__file__).resolve().parents[1]/'.github/workflows/lookdev-styles.yml'
+        source = workflow.read_text(encoding='utf-8')
+        actions = re.findall(r'uses: (actions/[^@]+)@(\S+)', source)
+        self.assertEqual({name for name, _ in actions},
+                         {'actions/checkout', 'actions/setup-python', 'actions/upload-artifact'})
+        for name, revision in actions:
+            self.assertRegex(revision, r'^[a-f0-9]{40}$', name)
+        self.assertRegex(source, r'actions/checkout@[^\n]+\n +with:\n +persist-credentials: false\s')
 
     def test_frozen_mapping_independent_of_current_recipe_updates(self):
         import lookdev_styles
@@ -94,3 +122,16 @@ class StyleTests(unittest.TestCase):
         self.assertEqual(second['color']['exposure'],0.)
         with self.assertRaises(RigError):shot_state(base,{'materials':{'body':{'version':'2.0.0'}}},locks=['materials.body'])
         with self.assertRaises(RigError):shot_state(base,{'color':{'new':123}})
+
+    def test_shot_locks_resolve_namespaces_and_dotted_keys(self):
+        base = look_state(materials={'body.main': 'old'}, lighting={}, environment={}, color={'gain': 1})
+        for lock in ('materials', 'materials.body.main'):
+            with self.subTest(lock=lock):
+                with self.assertRaises(RigError) as error:
+                    shot_state(base, {'materials': {'body.main': 'new'}}, locks=[lock])
+                self.assertEqual(error.exception.report['code'], 'LOOKDEV_CONTINUITY_LOCK')
+            shot = shot_state(base, {'materials': {'body.main': 'old'}, 'color': {'gain': 2}}, locks=[lock])
+            self.assertEqual(shot['color']['gain'], 2)
+        for lock in ('material', 'materials.body', 'materials.', 'sha256', ''):
+            with self.subTest(lock=lock), self.assertRaises(RigError):
+                shot_state(base, {}, locks=[lock])

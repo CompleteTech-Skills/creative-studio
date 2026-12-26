@@ -6,7 +6,8 @@ from mathutils import Vector
 
 job=json.loads(Path(sys.argv[sys.argv.index('--')+1]).read_text())
 for source in reversed(job['scripts']):sys.path.insert(0,source)
-from lookdev_contracts import Registry,canonical_bytes
+from lookdev_contracts import Registry,canonical_bytes,content_hash
+from rig_errors import RigError
 from lookdev_blender import material_plan,build_material
 from lookdev_styles import mapping_ids,resolve_mapping,execute_mapping
 from lookdev_color import configuration,apply_configuration
@@ -43,6 +44,19 @@ def configure(value):
     assert scene.render.image_settings.color_management=='FOLLOW_SCENE'
     assert not scene.view_settings.use_curve_mapping
     return receipt
+
+# A frozen recipe may transmit even if its geometry label is not glass.
+partial = resolve_mapping('clay')
+partial['recipe']['transmission'] = .25
+partial.pop('sha256')
+partial['sha256'] = content_hash(partial)
+try:
+    execute_mapping(floor, partial, material_builder=builder)
+except RigError as error:
+    if error.report['code'] != 'LOOKDEV_STYLE_GEOMETRY':
+        raise
+else:
+    raise AssertionError('Open plane accepted a transmitting recipe.')
 
 report={'blender':bpy.app.version_string,'styles':{},'color':{}}
 for name in mapping_ids():

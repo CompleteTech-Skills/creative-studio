@@ -89,6 +89,12 @@ def evaluate_state(base, tracks, frame, *, locks=()):
     has_digest='sha256' in base
     if has_digest:
         require(base['sha256']==content_hash({k:v for k,v in base.items() if k!='sha256'}),'LOOKDEV_TRACK','Authored state changed.')
+    for lock in locks:
+        target = base
+        require(lock, 'LOOKDEV_TRACK', 'Empty continuity lock.')
+        for part in lock:
+            require(isinstance(target, dict) and part in target, 'LOOKDEV_TRACK', 'Unknown continuity lock.')
+            target = target[part]
     result=deepcopy(base);occupied=set()
     for entry in tracks:
         require(isinstance(entry,dict) and set(entry)=={'path','track'},'LOOKDEV_TRACK','Invalid binding.')
@@ -103,7 +109,7 @@ def evaluate_state(base, tracks, frame, *, locks=()):
             require(isinstance(target,dict) and part in target,'LOOKDEV_TRACK','Unknown authored path.');target=target[part]
         require(isinstance(target,dict) and path[-1] in target,'LOOKDEV_TRACK','Unknown authored property.')
         value=evaluate_track(entry['track'],frame)
-        require(not any(tuple(p)==key[:len(p)] for p in locks) or value==target[path[-1]],
+        require(not any(tuple(p)==key[:len(p)] or key==tuple(p[:len(key)]) for p in locks) or value==target[path[-1]],
                 'LOOKDEV_CONTINUITY_LOCK','Animated property violates continuity lock.')
         target[path[-1]]=value
     finite_json(result)

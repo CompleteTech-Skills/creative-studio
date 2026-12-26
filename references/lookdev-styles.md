@@ -6,12 +6,12 @@ It never changes existing 2D style resolution. `material_resource` creates an
 ordinary material3d resource for the PBR owner. `execute_mapping` applies this
 through a supplied real material builder, isolates shared mesh datablocks, sets
 flat/smooth faces and installs real grain/noise roughness and bump nodes.
-Glass rejects open geometry. Stained glass requires a separate authored frame;
+Transmitting recipes require closed meshes and shade both entry and exit faces. Stained glass requires a separate authored frame;
 foil requires real angular folds. No missing geometry is invented.
 
 `bind_identity` binds explicit object/slot targets to exact Registry material
-references. Protected fields are checked against the original effective surface
-when selecting a replacement. This is a semantic authoring boundary; a consumer
+references. Replacement checks compare protected surface values, their texture
+slots and the upstream graph nodes that supply those inputs. This is a semantic authoring boundary; a consumer
 must still validate targets against its imported mesh slot table. It does not
 infer anatomical assignments or establish visual identity approval.
 
@@ -34,8 +34,10 @@ this is Hermite interpolation (equivalent to explicitly derived Bézier handles)
 Cubic color curves that leave nonnegative RGB or bounded-alpha semantics reject
 at evaluation rather than silently clamping authored values. Property paths
 must already exist, duplicate/overlapping tracks reject, and
-continuity locks cover exact paths or complete namespaces. `shot_state` always
-copies authored base state, preventing one shot's changes from leaking.
+continuity locks cover exact paths or complete namespaces. Shot locks use
+strings such as `materials` or `materials.body`, with only the first dot acting
+as a separator. Track locks use key sequences such as `["color", "exposure"]`.
+Both reject unknown locks. Each shot starts from a fresh copy of the base.
 
 Run pure checks with the optional rig Python:
 

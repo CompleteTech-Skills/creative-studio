@@ -117,11 +117,14 @@ def material_resource(mapping, *, color=(.45,.45,.45,1.), _validate=True):
     surface = default_surface()
     surface.update({k:deepcopy(v) for k,v in mapping['recipe'].items() if k not in ('pattern','geometry')})
     surface['base_color'] = list(color)
+    # Rays must interact with the exit interface of a transmitting solid.
+    if type(surface['transmission']) in (int, float) and surface['transmission'] > 0:
+        surface['double_sided'] = True
     result = {'schema_version':1,'kind':'material3d','id':_identifier(mapping['style_id']), 'version': VERSION,
               'dependencies':[], 'provenance': {'origin':'derived','tool':'lookdev_styles/'+VERSION,
                   'created_at':'2026-11-13T00:00:00Z','source_hashes':[mapping['source_style']['sha256']],
                   'attribution':'Versioned executable mapping from frozen Hatch Pet style',
-                  'license':{'identifier':'MIT','source':'repository'}},
+                  'license':{'identifier':'Apache-2.0','source':'repository'}},
               'validation_status':'unvalidated','capabilities':[],'workflow':'metallic-roughness',
               'surface':surface,'texture_slots':{},'variants':{},
               'render_policy':{'strict':True,'allow_approximations':False,'required_features':['metallic-roughness'],'fallback':'reject'}}
@@ -192,6 +195,31 @@ def validate_binding(binding):
     return deepcopy(binding)
 
 
+def _graph_inputs(registry, reference):
+    """Collect each output input's reachable nodes once, including texture references."""
+    if reference is None:
+        return {}
+    graph = registry.get(reference)
+    nodes = {node['id']: node for node in graph['nodes']}
+    output = nodes[graph['output']['node']]
+    inputs = {}
+    for field, link in output['inputs'].items():
+        reachable = {}
+        pending = [link['node']]
+        while pending:
+            name = pending.pop()
+            if name not in reachable:
+                reachable[name] = nodes[name]
+                pending.extend(edge['node'] for edge in nodes[name]['inputs'].values())
+        inputs[field] = (link, reachable)
+    return inputs
+
+
+# Some texture slots control individual members of a compound surface field.
+_FIELD_SLOTS = {'volume': ('thickness',), 'clearcoat': ('clearcoat', 'clearcoat_roughness'),
+                'sheen': ('sheen_color', 'sheen_roughness')}
+
+
 def validate_identity_material(binding, semantic, registry, reference):
     binding=validate_binding(binding)
     require(semantic in binding['slots'],'LOOKDEV_IDENTITY','Unknown semantic slot.')
@@ -201,8 +229,13 @@ def validate_identity_material(binding, semantic, registry, reference):
     require(original['sha256']==slot['effective_sha256'],'LOOKDEV_IDENTITY','Original material changed.')
     protected=slot['protected']
     require(all(original['surface'].get(k)==v for k,v in protected.items()),'LOOKDEV_IDENTITY','Protection differs from original material.')
+    original_inputs = _graph_inputs(registry, original['graph'])
+    replacement_inputs = _graph_inputs(registry, effective['graph'])
     for key,value in protected.items():
-        require(effective['surface'].get(key)==value,'LOOKDEV_IDENTITY_PROTECTED',
+        slots = _FIELD_SLOTS.get(key, (key,))
+        require(effective['surface'].get(key) == value
+                and all(original['texture_slots'].get(name) == effective['texture_slots'].get(name) for name in slots)
+                and original_inputs.get(key) == replacement_inputs.get(key), 'LOOKDEV_IDENTITY_PROTECTED',
                 'Unauthorized material change to protected '+semantic+'.'+key)
     return effective
 
@@ -222,10 +255,16 @@ def shot_state(base, overrides, *, locks=()):
     """Return a fresh shot state; overrides can never leak to another shot."""
     require(isinstance(base,dict) and content_hash({k:v for k,v in base.items() if k!='sha256'})==base.get('sha256'),
             'LOOKDEV_STATE','Base state changed.')
-    require(isinstance(overrides,dict) and set(overrides)<= {'materials','lighting','environment','color'},
+    namespaces = {'materials', 'lighting', 'environment', 'color'}
+    require(isinstance(overrides,dict) and set(overrides) <= namespaces,
             'LOOKDEV_STATE','Unknown override namespace.')
     require(isinstance(locks,(list,tuple)) and len(locks)<=1024 and all(isinstance(k,str) for k in locks),
             'LOOKDEV_STATE','Invalid continuity locks.')
+    for lock in locks:
+        namespace, separator, key = lock.partition('.')
+        require(namespace in namespaces and namespace in base and
+                (not separator or (isinstance(base[namespace], dict) and key in base[namespace] and _IDS.fullmatch(key))),
+                'LOOKDEV_STATE', 'Unknown continuity lock.')
     result=deepcopy(base)
     result.pop('sha256')
     for namespace, changes in overrides.items():
@@ -234,7 +273,7 @@ def shot_state(base, overrides, *, locks=()):
             _identifier(key)
             require(key in result[namespace],'LOOKDEV_STATE','Unknown native property.')
             path=namespace+'.'+key
-            require(path not in locks or result[namespace].get(key)==value,'LOOKDEV_CONTINUITY_LOCK', 'Override violates '+path)
+            require((namespace not in locks and path not in locks) or result[namespace][key] == value,'LOOKDEV_CONTINUITY_LOCK', 'Override violates '+path)
             result[namespace][key]=deepcopy(value)
     finite_json(result)
     result['sha256']=content_hash(result)
@@ -256,7 +295,7 @@ def execute_mapping(obj, mapping, *, material_builder, color=(.45,.45,.45,1.), f
     from lookdev_blender import assign_material
     require(obj.type=='MESH' and len(obj.data.polygons)>0,'LOOKDEV_STYLE_GEOMETRY','Expected real mesh geometry.')
     recipe=mapping['recipe'];geometry=recipe['geometry']
-    if geometry in ('framed-glass','solid-glass','flat-solid-glass'):
+    if recipe.get('transmission', 0) > 0 or geometry in ('framed-glass','solid-glass','flat-solid-glass'):
         edge_uses={tuple(sorted(edge.vertices)):0 for edge in obj.data.edges}
         for face in obj.data.polygons:
             vertices=list(face.vertices)
