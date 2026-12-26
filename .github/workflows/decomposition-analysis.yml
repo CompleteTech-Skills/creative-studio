@@ -1,11 +1,18 @@
 name: Optional decomposition analysis
-on: [push, pull_request, workflow_dispatch]
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   local-analysis:
     name: Real local face and eye analysis (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON('{"ubuntu-latest":["self-hosted","linux","x64","cs-linux"],"ubuntu-24.04":["self-hosted","linux","x64","cs-linux"],"windows-latest":["self-hosted","windows","x64","cs-windows"],"macos-latest":"macos-latest"}')[matrix.os] }}
     timeout-minutes: 10
     strategy:
       fail-fast: false

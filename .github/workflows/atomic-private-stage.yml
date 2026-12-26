@@ -1,5 +1,12 @@
 name: Shared private filesystem staging
-on: [push, pull_request, workflow_dispatch]
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 defaults:
@@ -8,7 +15,7 @@ defaults:
 jobs:
   portable-contract:
     name: Portable publication contract (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON('{"ubuntu-latest":["self-hosted","linux","x64","cs-linux"],"ubuntu-24.04":["self-hosted","linux","x64","cs-linux"],"windows-latest":["self-hosted","windows","x64","cs-windows"],"macos-latest":"macos-latest"}')[matrix.os] }}
     timeout-minutes: 5
     strategy:
       fail-fast: false
@@ -31,7 +38,7 @@ jobs:
           retention-days: 30
   linux-descriptors:
     name: Linux descriptor staging and race regressions
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, cs-linux]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
