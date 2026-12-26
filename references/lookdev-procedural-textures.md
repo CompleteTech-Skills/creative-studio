@@ -92,8 +92,9 @@ records = texture_records(spec, maps, 'patina', folder='textures/patina')
 write_set('textures/patina', maps, records)
 ```
 
-Each map stores the digest of its original recipe in `recipe_sha256`. Pass the unchanged
-recipe to `texture_records`. Before publishing, `write_set` checks that all six maps,
+Each map stores its original name in `key` and its recipe digest in `recipe_sha256`.
+Both `texture_records` and `write_set` reject maps filed under a different name.
+Pass the unchanged recipe to `texture_records`. Before publishing, `write_set` checks that all six maps,
 record descriptions and source hashes agree on that recipe.
 
 `folder` is the path of the set below the project root, as a `material3d` registry expects it.

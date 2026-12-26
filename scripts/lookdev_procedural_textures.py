@@ -40,7 +40,7 @@ UNKNOWN = 'NOASSERTION'
 Parameter = namedtuple('Parameter', 'default minimum maximum whole meaning', defaults=(False, ''))
 Pattern = namedtuple('Pattern', 'summary tile_size_meters color_low color_high parameters')
 MapKind = namedtuple('MapKind', 'role encoding channels')
-TextureMap = namedtuple('TextureMap', 'png pixels_sha256 edge_delta recipe_sha256')
+TextureMap = namedtuple('TextureMap', 'png pixels_sha256 edge_delta recipe_sha256 key')
 
 MAPS = {'base_color': MapKind('base-color', 'srgb', 3), 'normal': MapKind('normal', 'data', 3),
         'roughness': MapKind('roughness', 'data', 1), 'metallic': MapKind('metallic', 'data', 1),
@@ -409,7 +409,8 @@ def synthesize(pattern, **options):
     for name, value in pixels.items():
         stream = io.BytesIO()
         image.fromarray(value).save(stream, format='PNG', compress_level=6)
-        result[name] = TextureMap(stream.getvalue(), hashlib.sha256(value.tobytes()).hexdigest(), seams[name], digest)
+        result[name] = TextureMap(stream.getvalue(), hashlib.sha256(value.tobytes()).hexdigest(),
+                                  seams[name], digest, name)
     return spec, result
 
 
@@ -426,6 +427,10 @@ def _text(value, limit, name):
     _check(isinstance(value, str) and 0 < len(value) <= limit and value.isprintable(), 'TEXT',
            'Expected one line of printable text.', name, expected=limit)
     return value
+
+
+def _check_map_key(key, item):
+    _check(key in MAPS and item.key == key, 'MAP', 'Expected a known map under its original key.')
 
 
 def texture_records(spec, maps, name, *, folder='', created_at=None, attribution=None, license_id=UNKNOWN,
@@ -462,6 +467,7 @@ def texture_records(spec, maps, name, *, folder='', created_at=None, attribution
                            asset='folder') from None
     records = {}
     for key, item in maps.items():
+        _check_map_key(key, item)
         _check(item.recipe_sha256 == digest, 'RECIPE', 'Map was made with a different recipe.')
         kind = MAPS[key]
         path = (folder + '/' if folder else '') + key + '.png'
@@ -490,8 +496,9 @@ def write_set(destination, maps, records):
         _check(maps.keys() == records.keys() == MAPS.keys(), 'SET',
                'Expected one image and record for each of the six maps.')
         digest = maps['base_color'].recipe_sha256
-        _check(all(item.recipe_sha256 == digest for item in maps.values()), 'SET',
-               'All maps must come from the same recipe.')
+        for key, item in maps.items():
+            _check_map_key(key, item)
+            _check(item.recipe_sha256 == digest, 'SET', 'All maps must come from the same recipe.')
         # The shared decoder budgets 96 working bytes per pixel. Admit the full generator range.
         limits = Limits(pixels=MAX_SIZE ** 2, working_bytes=96 * MAX_SIZE ** 2)
         with tempfile.TemporaryDirectory(prefix='.textures-', dir=destination.parent) as temporary:

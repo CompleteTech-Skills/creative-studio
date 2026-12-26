@@ -380,6 +380,25 @@ class RecordTests(unittest.TestCase):
         with self.assertRaises(RigError):
             proc.texture_records(spec, dict(maps, metallic=other['metallic']), 'stone')
 
+    def test_records_reject_a_different_map_from_the_same_recipe(self):
+        spec, maps = small('grid_tile')
+        maps['height'] = maps['metallic']
+        with self.assertRaises(RigError):
+            proc.texture_records(spec, maps, 'tiles')
+
+    def test_records_hide_unknown_map_keys(self):
+        spec, maps = small('grid_tile')
+        private_key = 'private-folder/ao.png'
+        maps[private_key] = maps.pop('ao')
+        try:
+            proc.texture_records(spec, maps, 'tiles')
+        except RigError as error:
+            self.assertEqual(error.report['code'], 'PROC_TEXTURE_MAP')
+            for text in (str(error), json.dumps(error.report), traceback.format_exc()):
+                self.assertNotIn('private-folder', text)
+        else:
+            self.fail('Accepted an unknown map key')
+
     def test_records_reject_a_seed_changed_after_synthesis(self):
         spec, maps = small('micro_noise')
         spec['seed'] = 6
@@ -497,6 +516,15 @@ class CommandTests(unittest.TestCase):
                     with self.assertRaises(RigError):
                         proc.write_set(self.root / f"{target}-{extra}", images, docs)
                     self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_write_rejects_a_substituted_map_even_with_matching_file_metadata(self):
+        spec, maps = small('grid_tile')
+        records = proc.texture_records(spec, maps, 'tiles')
+        maps['height'] = maps['metallic']
+        records['height']['file'] = dict(records['metallic']['file'], path='height.png')
+        with self.assertRaises(RigError):
+            proc.write_set(self.output, maps, records)
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_write_rejects_a_matching_pair_from_another_recipe(self):
         spec, maps = small('micro_noise')
