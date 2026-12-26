@@ -43,7 +43,8 @@ def read_input_at(path, label, limit=MAX_SOURCE_BYTES):
     path = Path(path)
     parent = resolve_input_parent(path, label)
     try:
-        return parent, read_source_bytes(parent / path.name, limit, allow_empty=True)
+        return parent, read_source_bytes(parent / path.name, limit, allow_empty=True,
+                                         allow_windows_leaf_alias=True)
     except RigError as exc:
         code = exc.report['code']
         system = exc.report.get('observed') if code == 'LIBRARY_SOURCE' else None

@@ -76,8 +76,25 @@ def _windows_source_path(path: str) -> str:
     return path
 
 
+def _windows_long_leaf_path(path: str) -> str:
+    """Expand an 8.3 leaf name without resolving links."""
+    import ctypes
+    from ctypes import wintypes
+
+    operation = ctypes.WinDLL('kernel32', use_last_error=True).GetLongPathNameW
+    operation.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    operation.restype = wintypes.DWORD
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = operation(path, buffer, len(buffer))
+    if 0 < length < len(buffer):
+        expanded = buffer.value
+        if ntpath.dirname(_windows_source_path(expanded)) == ntpath.dirname(_windows_source_path(path)):
+            return expanded
+    return path
+
+
 def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
-                       *, allow_empty: bool = False) -> bytes:
+                       *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> bytes:
     """Reject symlink/reparse components, bound allocation, detect changed files."""
     if type(allow_empty) is not bool:
         _fail('LIMIT', 'Empty-file admission must be an explicit boolean.')
@@ -91,7 +108,13 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
         if component == path and not stat.S_ISREG(info.st_mode):
             _fail('PAYLOAD', 'Expected a bounded regular file.', path)
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-    if sys.platform != 'win32' and os.name == 'posix':
+    windows = sys.platform == 'win32'
+    if windows:
+        expected_path = os.path.abspath(path)
+        if allow_windows_leaf_alias:
+            # Pin the expected spelling before opening, after checking for reparse points.
+            expected_path = _windows_long_leaf_path(expected_path)
+    if not windows and os.name == 'posix':
         # Walk using retained directory descriptors so a concurrently replaced
         # ancestor cannot redirect an untrusted source read outside that tree.
         search = getattr(os, 'O_SEARCH', getattr(os, 'O_PATH', os.O_RDONLY))
@@ -108,11 +131,9 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
     else:
         fd = os.open(path, flags)
     with os.fdopen(fd, 'rb') as stream:
-        if sys.platform == 'win32':
+        if windows:
             # Check the kernel handle's normalized final location before any
             # bytes are read. This catches a raced junction/ancestor redirect.
-            # Canonical long source paths are required on Windows; aliases fail
-            # closed rather than guessing whether a redirected file is trusted.
             import ctypes
             from ctypes import wintypes
             import msvcrt
@@ -125,7 +146,7 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
             length = operation(handle, buffer, len(buffer), 0)
             if not length or length >= len(buffer):
                 _fail('PATH', 'Cannot verify the canonical source handle location.', path)
-            if _windows_source_path(buffer.value) != _windows_source_path(os.path.abspath(path)):
+            if _windows_source_path(buffer.value) != _windows_source_path(expected_path):
                 _fail('PATH', 'Source was redirected or does not use its canonical long path.', path)
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or not minimum <= before.st_size <= limit:
@@ -140,10 +161,11 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
 
 
 def read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
-                      *, allow_empty: bool = False) -> bytes:
-    """Read bounded regular bytes; empty-file admission is explicit and opt-in."""
+                      *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> bytes:
+    """Read bounded regular bytes, with optional empty files and Windows leaf aliases."""
     try:
-        return _read_source_bytes(path, limit, allow_empty=allow_empty)
+        return _read_source_bytes(path, limit, allow_empty=allow_empty,
+                                  allow_windows_leaf_alias=allow_windows_leaf_alias)
     except (OSError, TypeError) as exc:
         raise RigError('LIBRARY_SOURCE', 'Cannot safely read the source file: ' + str(exc),
                        asset=str(path), observed=getattr(exc, 'strerror', None)) from exc

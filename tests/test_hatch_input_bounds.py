@@ -9,8 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -283,7 +284,8 @@ class HatchInputBoundsTests(unittest.TestCase):
     def test_files_are_read_through_the_shared_bounded_reader(self):
         with patch('asset_library.read_source_bytes', return_value=b'{"a": 1}') as reader:
             self.assertEqual(read_input_json(self.regular, 'sample', 64), {'a': 1})
-        reader.assert_called_once_with(self.regular.resolve(), 64, allow_empty=True)
+        reader.assert_called_once_with(self.regular.resolve(), 64, allow_empty=True,
+                                       allow_windows_leaf_alias=True)
         self.assertEqual(asset_contracts.read_input_bytes(self.regular, 'sample'), b'{}')
         self.assertEqual(load_profile()['id'], load_profile(ROOT / 'profiles/codex-v1.json')['id'])
 
@@ -445,6 +447,54 @@ class HatchInputBoundsTests(unittest.TestCase):
         code, output, errors = self.cli('styles', '--profile', ordinary)
         self.assertEqual(code, 0, errors)
         self.assertEqual(self.cli('styles', '--profile', requested), (0, output, ''))
+
+    def test_windows_leaf_alias_still_requires_the_expected_handle_path(self):
+        alias = self.home / 'PROFIL~1.JSO'
+        shutil.copyfile(self.profile, alias)
+        long_name = self.home / 'long-profile-name.json'
+        final_path = long_name
+
+        def expand(path, buffer, size):
+            self.assertEqual(path, str(alias))
+            buffer.value = str(long_name)
+            return len(buffer.value)
+
+        def opened(handle, buffer, size, flags):
+            buffer.value = str(final_path)
+            return len(buffer.value)
+
+        kernel = SimpleNamespace(GetLongPathNameW=Mock(side_effect=expand),
+                                 GetFinalPathNameByHandleW=Mock(side_effect=opened))
+        with (patch('asset_library.sys', SimpleNamespace(platform='win32')),
+              patch('ctypes.WinDLL', return_value=kernel, create=True),
+              patch.dict(sys.modules, {'msvcrt': SimpleNamespace(get_osfhandle=lambda fd: fd)})):
+            code, _, errors = self.cli('styles', '--profile', alias)
+            self.assertEqual(code, 0, errors)
+            final_path = self.home / 'elsewhere' / long_name.name
+            code, _, errors = self.cli('styles', '--profile', alias)
+            self.assertEqual(code, 2)
+            self.assertIn('LIBRARY_PATH', errors)
+
+    if os.name == 'nt':
+        def test_styles_accepts_a_native_windows_short_leaf_name(self):
+            import ctypes
+            from ctypes import wintypes
+
+            path = self.home / 'profile with a long filename.json'
+            shutil.copyfile(self.profile, path)
+            code, output, errors = self.cli('styles', '--profile', path)
+            self.assertEqual(code, 0, errors)
+            get_short_path = ctypes.WinDLL('kernel32', use_last_error=True).GetShortPathNameW
+            get_short_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+            get_short_path.restype = wintypes.DWORD
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = get_short_path(str(path), buffer, len(buffer))
+            self.assertTrue(0 < length < len(buffer), ctypes.get_last_error())
+            alias = path.with_name(Path(buffer.value).name)
+            # Volumes without short-name support return the original leaf name.
+            if alias != path:
+                self.assertTrue(alias.samefile(path))
+                self.assertEqual(self.cli('styles', '--profile', alias), (0, output, ''))
 
     def test_duplicate_run_profile_cannot_consume_a_claim_or_budget(self):
         run = self.home / 'unclaimed-run'
@@ -723,6 +773,65 @@ class HatchInputBoundsTests(unittest.TestCase):
         record = json.loads(output)
         self.assertEqual(record['backup_hashes']['pet.json'], hashlib.sha256(original).hexdigest())
         self.assertEqual((Path(record['backup']) / 'pet.json').read_bytes(), original)
+
+    def test_install_strictly_parses_the_manifest_in_an_existing_package(self):
+        from asset_library import read_source_bytes
+
+        run = self.home / 'existing-package-run'
+        package = self.home / 'existing-package-source'
+        with in_process_scripts():
+            data = build_run(run)
+            record_fixture_review(run, data)
+            hatch.package(run, data, package)
+        target = self.home / 'existing-package-target'
+        target.mkdir()
+        manifest = target / 'pet.json'
+        receipt = target / 'receipt.json'
+        sprite = target / 'spritesheet.png'
+        Image.new('RGBA', (10, 10), 'blue').save(sprite)
+        args = ('install', '--run-dir', run, '--package-path', package, '--destination', target, '--test-destination')
+        before = snapshot(run)
+
+        def write_receipt(pet_payload):
+            hatch.atomic(receipt, {'schema_version': 2, 'files': {
+                manifest.name: hashlib.sha256(pet_payload).hexdigest(), sprite.name: hatch.digest(sprite)}})
+
+        valid = b'{"id":"old","spritesheetPath":"spritesheet.png"}'
+        duplicate = b'{"id":"old","id":"duplicate","spritesheetPath":"spritesheet.png"}'
+        for payload, reason in ((duplicate, 'duplicate JSON object key'), (b'null', 'expected object')):
+            with self.subTest(reason=reason):
+                manifest.write_bytes(payload)
+                write_receipt(payload)
+                previous = snapshot(target)
+                code, output, errors = self.cli(*args)
+                self.assertEqual((code, output), (1, ''))
+                self.assertIn(reason, errors)
+                self.assertEqual(snapshot(target), previous)
+                self.assertEqual(snapshot(run), before)
+                self.assertFalse(list(self.home.glob(target.name + '.previous-*')))
+
+        manifest.write_bytes(b'{"id":"different","spritesheetPath":"spritesheet.png"}')
+        write_receipt(valid)
+
+        def replace_after_read(path, *args, **kwargs):
+            payload = read_source_bytes(path, *args, **kwargs)
+            if path == manifest:
+                manifest.write_bytes(valid)
+            return payload
+
+        with patch('asset_library.read_source_bytes', side_effect=replace_after_read):
+            code, output, errors = self.cli(*args)
+        self.assertEqual((code, output), (1, ''))
+        self.assertIn('file hashes/contents differ', errors)
+        self.assertEqual(snapshot(run), before)
+        self.assertFalse(list(self.home.glob(target.name + '.previous-*')))
+
+        manifest.write_bytes(valid)
+        code, output, errors = self.cli(*args)
+        self.assertEqual(code, 0, errors)
+        record = json.loads(output)
+        self.assertEqual(record['backup_hashes']['pet.json'], hashlib.sha256(valid).hexdigest())
+        self.assertEqual((Path(record['backup']) / 'pet.json').read_bytes(), valid)
 
     def test_install_recovery_bounds_the_legacy_inventory_before_moving_it(self):
         for phase in ('prior-destination', 'prior-backup', 'missing-stage', 'promoted'):

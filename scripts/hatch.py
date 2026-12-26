@@ -1133,7 +1133,7 @@ def export(root, data, destination):
     return {'export': str(destination), 'accepted': _review_ok(root, data), 'fixture': data['fixture_mode']}
 
 
-def tree_hashes(root, exclude=(), *, metadata_hashes=None):
+def tree_hashes(root, exclude=(), *, metadata_hashes=None, validate_pet_manifest=False):
     files = {}
     metadata_hashes = metadata_hashes or {}
     labels = {'receipt.json': 'package receipt', 'pet.json': 'installed pet.json'}
@@ -1146,7 +1146,11 @@ def tree_hashes(root, exclude=(), *, metadata_hashes=None):
         if relative in metadata_hashes:
             files[relative] = metadata_hashes[relative]
         elif relative in labels:
-            files[relative] = hashlib.sha256(read_input_bytes(p, labels[relative])).hexdigest()
+            label = labels[relative]
+            payload = read_input_bytes(p, label)
+            if validate_pet_manifest and relative == 'pet.json':
+                require_input_object(parse_input_json(payload, label), label)
+            files[relative] = hashlib.sha256(payload).hexdigest()
         elif p.is_file():
             files[relative] = digest(p)
     return files
@@ -1203,7 +1207,7 @@ def verify_package(package, *, payload=None, expected_hash=_NO_RECEIPT_HASH,
     receipt = require_input_object(parse_input_json(payload, 'package receipt'), 'package receipt')
     if receipt.get('schema_version') != 2 or not isinstance(receipt.get('files'), dict) or not receipt['files']:
         raise ValueError('missing or unsupported package receipt')
-    if tree_hashes(package, ('receipt.json',)) != receipt['files']:
+    if tree_hashes(package, ('receipt.json',), validate_pet_manifest=True) != receipt['files']:
         raise ValueError('package file hashes/contents differ from receipt')
     return receipt
 
