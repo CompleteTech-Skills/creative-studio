@@ -486,11 +486,12 @@ def _native_owner_binding(owner, ledger_root, genesis, *, create=False, enrollme
 
 def reject_legacy_budget_rollback(root, data):
     """An earlier unbudgeted snapshot cannot erase enrollment retained by its owner."""
+    from hatch import _native_owner_present
     root = Path(root).resolve()
     location = object_hash(str(root))
     for owner in (root, *root.parents):
         path = owner / NATIVE_OWNER_FILE
-        if not path.exists() and not path.is_symlink():
+        if not _native_owner_present(path):
             continue
         stored = _read_native_owner(path)
         _need(stored['owner_location_sha256'] == object_hash(str(owner)),

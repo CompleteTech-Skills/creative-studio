@@ -55,6 +55,15 @@ class BudgetTests(unittest.TestCase):
             expected_revision=self.ledger.snapshot()['sha256'],idempotency_key='reserve',evidence=[])
         options.update(kwargs);return self.ledger.reserve(**options)
 
+    def test_null_byte_in_ledger_name_never_publishes_the_shortened_name(self):
+        before=sorted(self.directory.rglob('*'))
+        for name in ('new\0tail','ledger\0tail'):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError,'null byte') as caught:
+                    BudgetLedger.create(self.directory/name,quantities(1),currency='USD')
+                self.assertNotIn(str(self.directory),str(caught.exception))
+                self.assertEqual(sorted(self.directory.rglob('*')),before)
+
     def test_retries_reserved_and_duplicate_requests_return_original_receipt(self):
         before=self.ledger.snapshot()['sha256'];receipt=self.reserve()
         self.assertEqual(receipt['reserved']['provider_calls'],'4')
