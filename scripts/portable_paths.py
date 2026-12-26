@@ -9,6 +9,11 @@ import unicodedata
 
 _RESERVED = {'con', 'prn', 'aux', 'nul', 'conin$', 'conout$',
              *(prefix + str(index) for prefix in ('com', 'lpt') for index in range(1, 10))}
+_WINDOWS_DEVICE = re.compile(r'^(CON|CONIN[$]|CONOUT[$]|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$)', re.I)
+
+
+def is_windows_device_name(component):
+    return _WINDOWS_DEVICE.match(component) is not None
 
 
 def _scene3d_relative(name):
@@ -26,7 +31,7 @@ def _scene3d_relative(name):
     for part in name.split('/'):
         if part in ('', '.', '..') or part.startswith(' ') or part.endswith((' ', '.')):
             raise ValueError('Noncanonical path component.')
-        if re.match(r'^(CON|CONIN[$]|CONOUT[$]|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$)', part, re.I):
+        if is_windows_device_name(part):
             raise ValueError('Windows device path is unsupported.')
     return name
 

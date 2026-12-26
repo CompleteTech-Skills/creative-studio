@@ -1,6 +1,7 @@
 """Real pixel/closure archive roundtrip and hostile container tests."""
 from contextlib import contextmanager
 import hashlib
+import os
 from pathlib import Path
 import stat
 import struct
@@ -12,7 +13,7 @@ sys.path[:0]=[str(ROOT/'scripts'),str(ROOT/'tests')]
 import render3d_archive as module
 from render3d_archive import archive_render,restore_render
 from render3d_contracts import Render3DError
-from rig_errors import atomic_json,sha256
+from rig_errors import atomic_json,object_hash,sha256
 import test_render3d_verify as fixtures
 
 
@@ -111,6 +112,7 @@ class ArchiveProvenance(DeliveryFixture):
     def test_prior_verifier_is_preserved_across_platforms(self):
         prior = json.loads(self.evidence.read_bytes())
         prior['verifier']['platform'] = 'original-worker'
+        prior['images'].reverse()
         self.result['verification']['verifier'] = prior['verifier']
         self.replace_evidence(prior)
         self.archive_delivery()
@@ -118,6 +120,68 @@ class ArchiveProvenance(DeliveryFixture):
         fresh = restore_render(self.archive, destination)
         self.assertNotEqual(fresh['verifier'], prior['verifier'])
         self.assertEqual((destination/'verification.json').read_bytes(), self.evidence.read_bytes())
+
+    def test_historical_report_cannot_attest_to_different_frame_bytes(self):
+        reference = self.result['images'][0]['file']
+        frame = self.delivery_root / reference['path']
+        frame.write_bytes(b'Synthetic frame')
+        self.assertEqual(reference['bytes'], frame.stat().st_size)
+        reference['sha256'] = sha256(frame)
+        atomic_json(self.result_path, self.result)
+        with self.subTest(operation='archive'):
+            with self.assertRaisesRegex(Render3DError, 'verification image inventory differs'):
+                self.archive_delivery()
+            self.assertFalse(self.archive.exists())
+
+        self.archive = self.root / 'legacy.zip'
+        with patch.object(module, 'verify_delivery'):
+            self.archive_delivery()
+        destination = self.root / 'restored'
+        with self.subTest(operation='restore'):
+            with self.assertRaisesRegex(Render3DError, 'verification image inventory differs'):
+                restore_render(self.archive, destination)
+            self.assertFalse(destination.exists())
+
+    def test_historical_report_requires_exact_frame_pass_records(self):
+        original = json.loads(self.evidence.read_bytes())
+        first, second = original['images']
+        for images in (None, [first], [first, first],
+                       *[[dict(first, **{key: value}), second] for key, value in (
+                           ('frame', False), ('pass_name', 'depth'), ('path', 'other.png'),
+                           ('bytes', first['bytes'] + 1), ('bytes', float(first['bytes'])))]):
+            with self.subTest(images=images):
+                self.replace_evidence(dict(original, images=images))
+                with self.assertRaisesRegex(Render3DError, 'verification image inventory differs'):
+                    self.archive_delivery()
+                self.assertFalse(self.archive.exists())
+
+    def test_existing_request_must_match_the_supplied_canonical_identity(self):
+        request_bytes = json.dumps(self.request, indent=2).encode() + b'\n\n'
+        (self.delivery_root / 'request.json').write_bytes(request_bytes)
+        different = dict(self.request, settings=dict(self.request['settings'], exposure=0.0))
+        self.assertEqual(self.request, different)
+        self.assertNotEqual(object_hash(self.request), object_hash(different))
+        with self.assertRaisesRegex(Render3DError, 'Supplied request differs'):
+            archive_render(self.delivery_root, self.archive, request=different, snapshot_root=self.snapshot)
+        self.assertFalse(self.archive.exists())
+
+        self.archive_delivery()
+        with zipfile.ZipFile(self.archive) as archive:
+            self.assertEqual(archive.read('payload/request.json'), request_bytes)
+
+    @unittest.skipIf(os.name == 'nt', 'Windows reserves these names on the filesystem')
+    def test_windows_device_paths_are_rejected_at_both_source_trees(self):
+        for root, relative in ((self.delivery_root, 'logs/COM¹.txt'), (self.snapshot, 'lpt³/evidence')):
+            entry = root / relative
+            entry.parent.mkdir()
+            entry.write_bytes(b'fixture')
+            self.archive = self.root / (root.name + '.zip')
+            with self.subTest(path=relative):
+                with self.assertRaisesRegex(Render3DError, 'Windows device path'):
+                    self.archive_delivery()
+                self.assertFalse(self.archive.exists())
+            entry.unlink()
+            entry.parent.rmdir()
 
     def test_reparse_points_are_rejected_at_both_source_roots(self):
         lstat = Path.lstat
@@ -162,20 +226,99 @@ class ArchiveProvenance(DeliveryFixture):
                 self.assertFalse(parent.exists())
 
     def test_published_identity_survives_immediate_move_and_replacement(self):
-        rename = module._rename_no_replace
+        output = module._archive_output
         moved = self.root / 'consumed.zip'
 
-        def consume(source, target):
-            rename(source, target)
-            target.rename(moved)
-            target.write_bytes(b'another file')
+        @contextmanager
+        def consume(parent, name):
+            with output(parent, name) as candidate:
+                yield candidate
+            self.archive.rename(moved)
+            self.archive.write_bytes(b'another file')
 
-        with patch.object(module, '_rename_no_replace', side_effect=consume):
+        with patch.object(module, '_archive_output', side_effect=consume):
             identity = archive_render(self.delivery_root, self.archive, request=self.request,
                                       snapshot_root=self.snapshot)
         self.assertEqual(identity['sha256'], sha256(moved))
         self.assertEqual(identity['bytes'], moved.stat().st_size)
         self.assertEqual(restore_render(moved, self.root / 'restored')['decoded_frames'], 2)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX directory descriptor publication')
+    def test_publication_uses_the_held_stage_and_destination_parent(self):
+        self.archive_delivery()
+        rename = module._rename_no_replace
+        for kind in ('archive', 'restore'):
+            with self.subTest(kind=kind):
+                parent = self.root / kind
+                parent.mkdir()
+                moved_parent = self.root / (kind + '-moved')
+                destination = parent / ('delivery.zip' if kind == 'archive' else 'delivery')
+
+                def replace_names(source, target, **descriptors):
+                    wrapper, = parent.glob(f'.render-{kind}-*')
+                    parent.rename(moved_parent)
+                    parent.mkdir()
+                    decoy = parent / wrapper.name
+                    decoy.mkdir()
+                    if kind == 'archive':
+                        (decoy / 'archive.zip').write_bytes(b'unrelated file')
+                    else:
+                        (decoy / 'payload').mkdir()
+                    original = moved_parent / wrapper.name
+                    original.rename(moved_parent / 'original-stage')
+                    original.mkdir()
+                    (original / 'sentinel').write_bytes(b'keep')
+                    return rename(source, target, **descriptors)
+
+                with patch.object(module, '_rename_no_replace', side_effect=replace_names):
+                    if kind == 'archive':
+                        receipt = archive_render(self.delivery_root, destination, request=self.request,
+                                                 snapshot_root=self.snapshot)
+                    else:
+                        receipt = restore_render(self.archive, destination)
+                published = moved_parent / destination.name
+                self.assertFalse(destination.exists())
+                decoy, = parent.glob(f'.render-{kind}-*')
+                replacement, = moved_parent.glob(f'.render-{kind}-*')
+                self.assertEqual((replacement / 'sentinel').read_bytes(), b'keep')
+                if kind == 'archive':
+                    self.assertEqual((decoy / 'archive.zip').read_bytes(), b'unrelated file')
+                    self.assertEqual(receipt['sha256'], sha256(published))
+                    with zipfile.ZipFile(published) as archive:
+                        self.assertEqual(archive.read('payload/result.json'), self.result_path.read_bytes())
+                else:
+                    self.assertTrue((decoy / 'payload').is_dir())
+                    self.assertEqual(receipt['decoded_frames'], 2)
+                    self.assertEqual((published / 'result.json').read_bytes(), self.result_path.read_bytes())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows handle publication')
+    def test_windows_publication_holds_both_directories_during_rename(self):
+        import atomic_windows
+        self.archive_delivery()
+        for kind in ('archive', 'restore'):
+            with self.subTest(kind=kind):
+                parent = self.root / kind
+                parent.mkdir()
+                destination = parent / ('delivery.zip' if kind == 'archive' else 'delivery')
+                rename = atomic_windows._rename_handle
+
+                def try_move(handle, target):
+                    prefix = '.file-' if kind == 'archive' else '.render-restore-'
+                    wrapper, = parent.glob(f'{prefix}*')
+                    with self.assertRaises(OSError):
+                        wrapper.rename(parent / 'moved-stage')
+                    with self.assertRaises(OSError):
+                        parent.rename(self.root / 'moved-parent')
+                    return rename(handle, target)
+
+                with patch.object(atomic_windows, '_rename_handle', side_effect=try_move) as publish:
+                    if kind == 'archive':
+                        receipt = archive_render(self.delivery_root, destination, request=self.request,
+                                                 snapshot_root=self.snapshot)
+                        self.assertEqual(receipt['sha256'], sha256(destination))
+                    else:
+                        self.assertEqual(restore_render(self.archive, destination)['decoded_frames'], 2)
+                publish.assert_called_once()
 
     def test_restore_parses_the_same_bytes_that_passed_preflight(self):
         self.archive_delivery()
@@ -251,7 +394,8 @@ class ArchiveMemberAdmission(unittest.TestCase):
                 restore_render(self.archive, self.destination)
             verify.assert_not_called()
         self.assertFalse(self.destination.exists())
-        self.assertEqual(list(self.root.glob('.render-restore-*')), [])
+        for wrapper in self.root.glob('.render-restore-*'):
+            self.assertEqual(list(wrapper.iterdir()), [])
 
     def test_both_inventory_and_payload_require_regular_stored_entries(self):
         for name in (self.inventory, self.member):
@@ -312,6 +456,36 @@ class ArchiveMemberAdmission(unittest.TestCase):
         self.make_archive(extra=[('payload/FRAME', self.payload)])
         self.assert_rejected('Archive paths alias')
 
+    def test_inventory_membership_is_checked_before_aliases(self):
+        self.files.extend(dict(self.files[0], path=name) for name in ('FRAME', 'missing/leaf'))
+        self.make_archive(extra=[('payload/FRAME', self.payload), ('payload/unlisted', self.payload)])
+        self.assert_rejected('unlisted or missing entries')
+
+    def test_files_and_implicit_directories_share_an_entry_budget(self):
+        nested = 'one/two/three/frame'
+        self.files.append(dict(self.files[0], path=nested))
+        self.make_archive(extra=[('payload/' + nested, self.payload)])
+        with patch.object(module, 'MAX_FILES', 4):
+            self.assert_rejected('file and directory budget exceeded')
+
+    def test_implicit_directories_cannot_alias_or_conflict_with_a_file(self):
+        for first, second in (('é/one', 'e\u0301/two'), ('parent/one', 'PARENT/two'), ('frame', 'frame/child')):
+            with self.subTest(first=first, second=second):
+                template = self.files[0]
+                self.files = [dict(template, path=name) for name in (first, second)]
+                self.member = 'payload/' + first
+                self.make_archive(extra=[('payload/' + second, self.payload)])
+                self.assert_rejected('Archive paths alias or conflict')
+
+    def test_windows_device_members_are_rejected(self):
+        for number, name in enumerate(('logs/COM¹.txt', 'lPt²/log.txt', 'logs/LPT³')):
+            with self.subTest(name=name):
+                self.destination = self.root / f'restored-{number}'
+                self.files[0]['path'] = name
+                self.member = 'payload/' + name
+                self.make_archive()
+                self.assert_rejected('Windows device path')
+
 
 @unittest.skipUnless(fixtures.DEPENDENCIES,'optional render decoders unavailable')
 class Archives(DeliveryFixture):
@@ -342,14 +516,19 @@ class Archives(DeliveryFixture):
                 self.assertFalse((root/mode).exists())
 
     def test_racing_restore_destination_survives(self):
-        import render3d_archive
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);request,delivery,snapshot=self.delivery(root)
             archive_render(delivery,root/'film.zip',request=request,snapshot_root=snapshot)
-            destination=root/'race';rename=render3d_archive._rename_no_replace
-            def race(source,target):
-                destination.mkdir();(destination/'user').write_text('retain');return rename(source,target)
-            with patch('render3d_archive._rename_no_replace',side_effect=race):
+            destination = root / 'race'
+            verify = module.verify_delivery
+
+            def race(stage):
+                report = verify(stage)
+                destination.mkdir()
+                (destination/'user').write_text('retain')
+                return report
+
+            with patch.object(module, 'verify_delivery', side_effect=race):
                 with self.assertRaises(Render3DError):restore_render(root/'film.zip',destination)
             self.assertEqual((destination/'user').read_text(),'retain')
 

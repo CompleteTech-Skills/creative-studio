@@ -8,14 +8,14 @@ import hashlib
 import json
 import struct
 import os
-import shutil
 import stat
 import tempfile
 import unicodedata
 import zipfile
 from contextlib import contextmanager
-from functools import wraps
-from atomic_publish import _rename_no_replace, pinned_directory_fd
+from functools import partial, wraps
+from atomic_publish import _rename_no_replace, pinned_directory_fd, private_stage_fd, windows_private_stage
+from portable_paths import is_windows_device_name
 from rig_errors import RigError, atomic_json, decode_json, object_hash, open_payload, portable_name, safe_path
 from render3d_contracts import load, open_regular, require, Render3DError, validate
 
@@ -24,6 +24,7 @@ MAX_TOTAL=8*1024**3
 MAX_FILE=1024**3
 MAX_INDEX=128*1024**2
 BLOCK_SIZE = 1024**2
+MAX_PATH_BYTES = 1024
 UTF8_FLAG = 1 << 11
 LOCAL_HEADER = struct.Struct('<4s5H3I2H')
 
@@ -95,24 +96,51 @@ def _stream_payload(stream, size, *, output=None):
     return digest.hexdigest()
 
 
+def _archive_name(name):
+    name = portable_name(name)
+    require(len(name.encode('utf-8')) <= MAX_PATH_BYTES,
+            'invalid-input', 'Archive filename exceeds portable budget.')
+    require(not any(is_windows_device_name(part) for part in name.split('/')),
+            'invalid-input', 'Windows device path is unsupported.')
+    return name
+
+
+class _ArchivePaths:
+    """Track each file or directory component once under its parent ID."""
+
+    def __init__(self):
+        self.entries = {}
+
+    def add(self, parent, component, *, directory):
+        key = (parent, unicodedata.normalize('NFC', component).casefold())
+        existing = self.entries.get(key)
+        if existing is not None:
+            number, spelling, is_directory = existing
+            require(spelling == component and directory and is_directory,
+                    'invalid-input', 'Archive paths alias or conflict.')
+            return number
+        require(len(self.entries) < MAX_FILES, 'storage-exhaustion', 'Archive file and directory budget exceeded.')
+        number = len(self.entries) + 1
+        self.entries[key] = (number, component, directory)
+        return number
+
+
 def _inventory(root, root_identity):
     result = []
     total = 0
-    aliases = set()
-    pending = [Path()]
+    aliases = _ArchivePaths()
+    pending = [(Path(), 0)]
     while pending:
-        relative = pending.pop()
+        relative, parent = pending.pop()
         with _scan_directory(root / relative) as entries:
             for entry in entries:
-                require(len(aliases) < MAX_FILES, 'storage-exhaustion', 'Archive file budget exceeded.')
                 info = _no_links(entry.stat(follow_symlinks=False))
                 path = relative / entry.name
-                name = portable_name(path.as_posix())
-                key = unicodedata.normalize('NFC', name).casefold()
-                require(key not in aliases, 'invalid-input', 'Archive paths alias across platforms.')
-                aliases.add(key)
-                if stat.S_ISDIR(info.st_mode):
-                    pending.append(path)
+                name = _archive_name(path.as_posix())
+                is_directory = stat.S_ISDIR(info.st_mode)
+                number = aliases.add(parent, entry.name, directory=is_directory)
+                if is_directory:
+                    pending.append((path, number))
                     continue
                 require(stat.S_ISREG(info.st_mode), 'invalid-input', 'Archive source is not a regular file.')
                 size = info.st_size
@@ -127,13 +155,17 @@ def _inventory(root, root_identity):
     return sorted(result, key=lambda record: record['path'])
 
 
-def _copy_file(root, target, record, root_identity):
-    target.parent.mkdir(parents=True, exist_ok=True)
+def _copy_payload(root, output, record, root_identity):
     with _source_file(root, record['path'], root_identity) as (stream, info):
         require(info.st_size == record['bytes'], 'stale-asset', 'Archive input size changed.')
-        with target.open('xb') as output:
-            digest = _stream_payload(stream, record['bytes'], output=output)
+        digest = _stream_payload(stream, record['bytes'], output=output)
     require(digest == record['sha256'], 'stale-asset', 'Archive input changed.')
+
+
+def _copy_file(root, target, record, root_identity):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open('xb') as output:
+        _copy_payload(root, output, record, root_identity)
 
 
 def _stage_payload(source, target):
@@ -159,6 +191,17 @@ def _recorded_backend(root, request, result):
     require(isinstance(evidence, dict) and type(evidence.get('schema_version')) is int and
             all(evidence.get(key) == value for key, value in expected.items()),
             'verification-failed', 'Archived verification identities differ from the delivery.')
+    expected_images = {(item['frame'], item['pass_name']): item['file'] for item in result['images']}
+    images = evidence.get('images')
+    message = 'Archived verification image inventory differs from the delivery.'
+    require(isinstance(images, list) and len(images) == len(expected_images), 'verification-failed', message)
+    for item in images:
+        require(isinstance(item, dict) and type(item.get('frame')) is int
+                and isinstance(item.get('pass_name'), str) and type(item.get('bytes')) is int,
+                'verification-failed', message)
+        reference = expected_images.pop((item['frame'], item['pass_name']), None)
+        require(reference is not None and all(item.get(key) == value for key, value in reference.items()),
+                'verification-failed', message)
     return evidence['backend']
 
 
@@ -179,6 +222,54 @@ def verify_delivery(root):
     return report
 
 
+def _pin_parent(parent):
+    if os.name == 'nt':
+        from atomic_windows import pinned_directory
+        return pinned_directory(parent)
+    return pinned_directory_fd(parent)
+
+
+@contextmanager
+def _verification_workspace():
+    # The path-based verifier needs a namespace that other users cannot replace.
+    # A sticky system temporary directory protects entries owned by this user.
+    parent = Path(tempfile.gettempdir()).resolve()
+    for directory in (*reversed(parent.parents), parent):
+        info = directory.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.geteuid())
+                and (info.st_mode & stat.S_ISVTX or not info.st_mode & 0o022),
+                'ownership', 'Render archive verification requires a protected temporary directory.')
+    with tempfile.TemporaryDirectory(prefix='render-verify-', dir=parent) as temporary:
+        yield Path(temporary)
+
+
+@contextmanager
+def _archive_workspace(parent):
+    if os.name == 'nt':
+        with windows_private_stage(parent.path, prefix='.render-archive-',
+                                   cleanup_max_entries=2 * MAX_FILES + 2,
+                                   cleanup_max_depth=MAX_PATH_BYTES // 2 + 1) as stage:
+            yield stage.path
+    else:
+        with _verification_workspace() as path:
+            yield path
+
+
+@contextmanager
+def _archive_output(parent, name):
+    if os.name == 'nt':
+        from atomic_windows import private_file
+        with private_file(parent.path) as payload, os.fdopen(payload.fd, 'w+b', closefd=False) as stream:
+            yield stream, partial(payload.publish_to, parent.path / name)
+    else:
+        with private_stage_fd(parent, prefix='.render-archive-') as stage:
+            descriptor = os.open('archive.zip', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o666, dir_fd=stage)
+            with os.fdopen(descriptor, 'w+b') as stream:
+                yield stream, partial(_rename_no_replace, 'archive.zip', name,
+                                      source_dir_fd=stage, destination_dir_fd=parent)
+
+
 @_translate
 def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
     """Archive a completed delivery, optionally supplying its request/source.
@@ -196,33 +287,38 @@ def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
             and (snapshot is None or not publication.is_relative_to(snapshot.resolve())),
             'ownership', 'Archive cannot be inside either source tree.')
     parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.render-archive-', dir=parent) as temporary:
-        stage = Path(temporary)
-        payload = stage / 'payload'
-        payload.mkdir()
+    with _pin_parent(parent) as held_parent, _archive_workspace(held_parent) as payload:
         _stage_payload(source, payload)
         if request is not None:
-            validate(request,'RenderRequest')
-            if (payload/'request.json').exists():require(load(payload/'request.json')==request,'stale-asset','Supplied request differs.')
-            else:atomic_json(payload/'request.json',request)
+            validate(request, 'RenderRequest')
+            request_path = payload / 'request.json'
+            if request_path.exists():
+                require(object_hash(load(request_path, 'RenderRequest')) == object_hash(request),
+                        'stale-asset', 'Supplied request differs.')
+            else:
+                atomic_json(request_path, request)
         if snapshot is not None:
             require(not (payload/'snapshot').exists(),'ownership','Delivery already contains its snapshot.')
             _stage_payload(snapshot, payload/'snapshot')
+        payload_identity = _identity(payload.stat())
+        inventory = _inventory(payload, payload_identity)
         verify_delivery(payload)
-        inventory = _inventory(payload, _identity(payload.stat()))
         index=json.dumps(dict(schema_version=1,kind='render3d-archive',files=inventory),sort_keys=True,separators=(',',':')).encode()
         require(len(index)<=MAX_INDEX,'storage-exhaustion','Archive inventory too large.')
-        target=stage/'archive.zip'
-        with zipfile.ZipFile(target,'w',compression=zipfile.ZIP_STORED,allowZip64=True) as archive:
-            archive.writestr('inventory.json',index)
-            for item in inventory:
-                path=safe_path(payload,item['path'],exists=True)
-                archive.write(path,'payload/'+item['path'])
-        with open_regular(target, _archive_limit()) as stream:
-            _preflight_archive(stream)
+        with _archive_output(held_parent, destination.name) as (stream, publish):
+            with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+                archive.writestr('inventory.json', index)
+                for item in inventory:
+                    name = item['path']
+                    info = zipfile.ZipInfo.from_file(payload / name, 'payload/' + name)
+                    info.file_size = item['bytes']
+                    with archive.open(info, 'w') as entry:
+                        _copy_payload(payload, entry, item, payload_identity)
             size = os.fstat(stream.fileno()).st_size
+            require(size <= _archive_limit(), 'storage-exhaustion', 'Archive exceeds byte budget.')
+            _preflight_archive(stream)
             digest = _stream_payload(stream, size)
-        _rename_no_replace(target, publication)
+            publish()
     return dict(path=str(destination), sha256=digest, bytes=size, files=len(inventory))
 
 
@@ -290,7 +386,7 @@ def _preflight_archive(stream):
         count += 1
         require(consumed <= size and count <= MAX_FILES + 1,
                 'storage-exhaustion', 'Actual archive entry count exceeds budget.')
-        require(name <= 1032, 'invalid-input', 'Archive filename exceeds portable budget.')
+        require(name <= len('payload/') + MAX_PATH_BYTES, 'invalid-input', 'Archive filename exceeds portable budget.')
         stream.seek(name + extra + comment, 1)
     require(consumed == size and count == entries,
             'invalid-input', 'Central directory entry count disagrees.')
@@ -321,7 +417,7 @@ def _validate_member(stream, info, directory_offset):
     require(info.orig_filename == name, 'invalid-input', 'Archive member name was normalized.')
     if name != 'inventory.json':
         require(name.startswith('payload/'), 'invalid-input', 'Archive contains an unlisted entry.')
-        portable_name(name[len('payload/'):])
+        _archive_name(name[len('payload/'):])
     mode = info.external_attr >> 16
     require(not info.is_dir() and stat.S_IFMT(mode) in (0, stat.S_IFREG)
             and not info.external_attr & (0x08 | stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT),
@@ -343,7 +439,7 @@ def _validate_member(stream, info, directory_offset):
             'invalid-input', 'Archive local sizes differ from its directory entry.')
 
 
-def _read_inventory(archive):
+def _read_inventory(archive, names):
     info = archive.getinfo('inventory.json')
     require(info.file_size <= MAX_INDEX, 'storage-exhaustion', 'Archive inventory too large.')
     index = decode_json(archive.read(info), max_bytes=MAX_INDEX)
@@ -351,20 +447,17 @@ def _read_inventory(archive):
             and type(index['schema_version']) is int and index['schema_version'] == 1
             and index['kind'] == 'render3d-archive' and isinstance(index['files'], list)
             and len(index['files']) <= MAX_FILES, 'invalid-input', 'Invalid archive inventory.')
-    aliases = {}
     records = {}
     total = 0
     for item in index['files']:
         require(isinstance(item, dict) and set(item) == {'path', 'bytes', 'sha256'},
                 'invalid-input', 'Invalid file record.')
-        name = portable_name(item['path'])
+        name = item['path']
+        require(isinstance(name, str) and 0 < len(name) <= MAX_PATH_BYTES,
+                'invalid-input', 'Invalid file record path.')
         member = 'payload/' + name
+        require(member in names, 'invalid-input', 'Archive contains unlisted or missing entries.')
         require(member not in records, 'invalid-input', 'Duplicate archive path.')
-        parts = name.split('/')
-        for length in range(1, len(parts) + 1):
-            prefix = '/'.join(parts[:length])
-            fold = unicodedata.normalize('NFC', prefix).casefold()
-            require(aliases.setdefault(fold, prefix) == prefix, 'invalid-input', 'Archive paths alias.')
         require(type(item['bytes']) is int and 0 <= item['bytes'] <= MAX_FILE,
                 'storage-exhaustion', 'Invalid file size.')
         require(isinstance(item['sha256'], str) and len(item['sha256']) == 64
@@ -372,6 +465,14 @@ def _read_inventory(archive):
         total += item['bytes']
         require(total <= MAX_TOTAL, 'storage-exhaustion', 'Archive exceeds expanded byte budget.')
         records[member] = item
+    require(len(names) == len(records) + 1, 'invalid-input', 'Archive contains unlisted or missing entries.')
+    aliases = _ArchivePaths()
+    for item in records.values():
+        *parts, leaf = item['path'].split('/')
+        parent = 0
+        for part in parts:
+            parent = aliases.add(parent, part, directory=True)
+        aliases.add(parent, leaf, directory=False)
     return records
 
 
@@ -384,8 +485,7 @@ def _extract_archive(stream, stage):
         require('inventory.json' in names, 'invalid-input', 'Archive inventory missing.')
         for info in infos:
             _validate_member(stream, info, directory_offset)
-        records = _read_inventory(archive)
-        require(names == {'inventory.json', *records}, 'invalid-input', 'Archive contains unlisted or missing entries.')
+        records = _read_inventory(archive, names)
         for name, item in records.items():
             info = archive.getinfo(name)
             require(info.file_size == item['bytes'], 'invalid-input', 'Archive size differs from inventory.')
@@ -394,6 +494,49 @@ def _extract_archive(stream, stage):
             with archive.open(info) as entry, target.open('xb') as output:
                 digest = _stream_payload(entry, item['bytes'], output=output)
             require(digest == item['sha256'], 'corrupt-output', 'Archived file hash differs.')
+        return records.values()
+
+
+@contextmanager
+def _restore_output(root, name):
+    *parts, leaf = name.split('/')
+    directory = root
+    try:
+        for part in parts:
+            try:
+                os.mkdir(part, dir_fd=directory)
+            except FileExistsError:
+                pass
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            previous, directory = directory, child
+            if previous != root:
+                os.close(previous)
+        descriptor = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o666, dir_fd=directory)
+        with os.fdopen(descriptor, 'wb') as stream:
+            yield stream
+    finally:
+        if directory != root:
+            os.close(directory)
+
+
+def _publish_restored(payload, identity, records, parent, name):
+    with private_stage_fd(parent, prefix='.render-restore-') as stage:
+        os.mkdir('payload', dir_fd=stage)
+        root = os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
+        try:
+            for item in records:
+                with _restore_output(root, item['path']) as output:
+                    _copy_payload(payload, output, item, identity)
+            _rename_no_replace('payload', name, source_dir_fd=stage, destination_dir_fd=parent)
+        finally:
+            os.close(root)
+
+
+def _verified_restore(archive_path, payload):
+    with _capture_archive(archive_path) as stream:
+        records = _extract_archive(stream, payload)
+    return verify_delivery(payload), records
 
 
 @_translate
@@ -407,11 +550,15 @@ def restore_render(archive_path, destination):
     require(not destination.exists() and not destination.is_symlink(), 'ownership', 'Restore destination exists.')
     parent = destination.parent.resolve()
     parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.render-restore-', dir=parent) as temporary:
-        stage = Path(temporary) / 'payload'
-        stage.mkdir()
-        with _capture_archive(archive_path) as stream:
-            _extract_archive(stream, stage)
-        report = verify_delivery(stage)
-        _rename_no_replace(stage, parent / destination.name)
-        return report
+    with _pin_parent(parent) as held_parent:
+        if os.name == 'nt':
+            with windows_private_stage(held_parent.path, prefix='.render-restore-', cleanup_max_entries=MAX_FILES,
+                                       cleanup_max_depth=MAX_PATH_BYTES // 2) as stage:
+                report, _ = _verified_restore(archive_path, stage.path)
+                stage.publish_to(held_parent.path / destination.name)
+        else:
+            with _verification_workspace() as payload:
+                identity = _identity(payload.stat())
+                report, records = _verified_restore(archive_path, payload)
+                _publish_restored(payload, identity, records, held_parent, destination.name)
+    return report

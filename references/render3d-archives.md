@@ -3,7 +3,8 @@
 `render3d_archive.archive_render(delivery_root, archive_path, request=None,
 snapshot_root=None)` verifies and stages a complete delivery before publishing
 a new ZIP exclusively. Supply the request and snapshot root when packaging a
-JobStore materialization; existing `request.json` must agree and an existing
+JobStore materialization. Creation preserves an existing `request.json` byte for
+byte when its canonical hash matches the supplied request. An existing
 `snapshot/` cannot be replaced. The output belongs outside both source trees.
 Payloads preserve the exact bytes of the request, result, source closure, images,
 materialized logs, manifest and historical verification evidence. Creation
@@ -15,17 +16,27 @@ checks the archive's own inventory and hashes, rejects unlisted or missing
 entries, and verifies the restored source and decoded images before exclusive
 publication. Existing and racing destinations survive. Each member must be a
 regular stored file with a portable name, consistent sizes and only the optional
-UTF-8 flag. Limits are 500,000 payload files, 1 GiB per payload file, 8 GiB
-aggregate payload and 128 MiB inventory.
+UTF-8 flag. Windows device names are reserved on every platform. Limits are
+500,000 payload files and directory entries combined, 1 GiB per payload file,
+8 GiB aggregate payload and 128 MiB inventory.
+
+Both operations publish from private stages to held destination directories.
+On POSIX, the verifier uses protected local temporary storage and restoration
+copies the verified bytes into the destination stage with hash checks. A rename
+of the destination parent during publication can move the published payload with
+that parent. On Windows local drives, native handles hold the directory names
+in place through publication. Empty private wrappers can remain in destination
+parents.
 
 Creation and restoration use the #534 verifier. They check that the original
 passing report matches the recorded backend, verifier, request, snapshot and
-settings, and that the recorded engine and device satisfy the request.
+settings, and that its frame, pass, path, byte count and SHA-256 match the result
+for every image. The recorded engine and device must satisfy the request.
 Restoration preserves the original report and returns a fresh report, which may
 identify a different verifier platform. It does not execute the recorded backend,
 authenticate the original machine, grant visual approval, or establish GPU
 availability. New renders require the optional rendering dependencies.
 
 Tests cover decoded PNG fixtures, exact source restoration, malformed ZIP
-members, a concurrent archive rewrite and racing publication. Full-film and
-real Blender rendering acceptance remain open.
+members, historical evidence mismatches, a concurrent archive rewrite and racing
+publication. Full-film and real Blender rendering acceptance remain open.
