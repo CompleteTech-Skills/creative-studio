@@ -46,10 +46,13 @@ def markdown_text(value):
 
 
 class GateTests(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+    def temporary_root(self, parent=None):
+        temporary = tempfile.TemporaryDirectory(dir=parent)
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        return Path(temporary.name).resolve()
+
+    def setUp(self):
+        self.root = self.temporary_root()
         self.reports = self.root / 'reports'
         self.reports.mkdir()
         self.skill = self.root / 'skill'
@@ -538,6 +541,18 @@ class GateTests(unittest.TestCase):
             with self.subTest(path=path, line=line):
                 self.write(status='failed', finding_path=path, finding_uri=uri, finding_line=line)
                 self.assertEqual(self.gate('1')[0], 0)
+
+    def test_sarif_outside_file_under_symlinked_temp_directory(self):
+        parent = self.root / 'parent'
+        parent.mkdir()
+        alias = self.root / 'alias'
+        try:
+            alias.symlink_to(parent, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f'Directory symlinks unavailable: {error}')
+        outside = self.temporary_root(alias) / 'outside file.txt'
+        self.write(status='failed', finding_path=str(outside), finding_uri=outside.as_uri())
+        self.assertEqual(self.gate('1')[0], 0)
 
     def test_sarif_manifest_anchor_is_required_only_for_skill_wide_findings(self):
         self.write(status='failed')
