@@ -63,7 +63,7 @@ class DurationArithmetic(unittest.TestCase):
             fps = Fraction(rate)
             def matches(frames):
                 return video._presentation_duration_matches(
-                    Fraction(length), frames, fps, Fraction(tick), 'mp4')
+                    Fraction(length), frames, fps, Fraction(tick), 'mp4', Fraction(1, 1000))
             with self.subTest(written=written, read=read, fps=rate, frames=count):
                 self.assertTrue(matches(count))
                 self.assertFalse(matches(count-1))
@@ -79,7 +79,7 @@ class DurationArithmetic(unittest.TestCase):
                         # ffprobe also rounds the stored length to a stream tick.
                         for shown in (stored, round(stored/tick)*tick):
                             accepted = video._presentation_duration_matches(
-                                printed(shown), count, fps, tick, 'mp4')
+                                printed(shown), count, fps, tick, 'mp4', Fraction(1, 1000))
                             if accepted != (actual == count):
                                 self.fail('%s fps, %d frames expected, length of %d shown as %s: %s' % (
                                     fps, count, actual, printed(shown), accepted))
@@ -101,7 +101,7 @@ class DurationArithmetic(unittest.TestCase):
             for excess, expected in ((0, True), (Fraction(1, 10**6), False)):
                 with self.subTest(sign=sign, excess=excess):
                     self.assertIs(video._presentation_duration_matches(
-                        boundary + sign*(2*tick+excess), 8, fps, tick, 'mp4'), expected)
+                        boundary + sign*(2*tick+excess), 8, fps, tick, 'mp4', Fraction(1, 1000)), expected)
 
     def test_exact_millisecond_has_no_extra_rounding_allowance(self):
         fps, tick = Fraction(25), Fraction(1, 12800)
@@ -111,7 +111,36 @@ class DurationArithmetic(unittest.TestCase):
                                      (Fraction(1, 1000), False)):
                 with self.subTest(sign=sign, offset=offset):
                     self.assertIs(video._presentation_duration_matches(
-                        exact + sign*offset, 5, fps, tick, 'mp4'), expected)
+                        exact + sign*offset, 5, fps, tick, 'mp4', Fraction(1, 1000)), expected)
+
+    def test_fine_movie_clock_refuses_a_millisecond_cut(self):
+        fps, tick = Fraction(120), Fraction(1, 24000)
+        exact = Fraction(5, 120)
+        for scale in (1000, 24000, 48000):
+            with self.subTest(scale=scale):
+                self.assertTrue(video._presentation_duration_matches(
+                    exact, 5, fps, tick, 'mp4', Fraction(1, scale)))
+                self.assertEqual(video._presentation_duration_matches(
+                    Fraction(41, 1000), 5, fps, tick, 'mp4', Fraction(1, scale)), scale == 1000)
+
+    def test_movie_clock_box_versions_and_invalid_boxes(self):
+        def box(kind, body, extended=False):
+            size = len(body) + (16 if extended else 8)
+            return ((1).to_bytes(4, 'big') + kind + size.to_bytes(8, 'big') if extended
+                    else size.to_bytes(4, 'big') + kind) + body
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'movie.mp4'
+            for version in (0, 1):
+                body = bytes([version]) + bytes(11 if version == 0 else 19) + (24000).to_bytes(4, 'big')
+                mvhd = box(b'mvhd', body, extended=bool(version))
+                path.write_bytes(box(b'free', b'data') + box(b'moov', mvhd))
+                self.assertEqual(video._mp4_movie_tick(path), Fraction(1, 24000))
+                path.write_bytes(box(b'moov', mvhd + mvhd))
+                self.assertIsNone(video._mp4_movie_tick(path))
+            for data in (b'', box(b'moov', b'bad'), box(b'moov', box(b'mvhd', bytes(16))),
+                         b'\x00\x00\x00\x20moov'):
+                path.write_bytes(data)
+                self.assertIsNone(video._mp4_movie_tick(path))
 
     def test_coarse_clock_does_not_hide_a_whole_frame(self):
         # Another writer may count one tick per frame. Two ticks are then two frames.
@@ -159,7 +188,8 @@ class DurationInVerifier(unittest.TestCase):
                    for stage, stdout in (('probe', json.dumps(probe)),
                                          ('timeline', json.dumps(timeline)), ('decode', ''))]
         with patch.object(video, '_binary', return_value=sys.executable), \
-             patch.object(video, '_run', side_effect=records):
+             patch.object(video, '_run', side_effect=records), \
+             patch.object(video, '_mp4_movie_tick', return_value=Fraction(1, 1000)):
             return video.verify_export(self.artifact, request)
 
     def test_rounded_lengths_verify_and_keep_the_recorded_tolerance(self):

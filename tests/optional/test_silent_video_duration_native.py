@@ -7,6 +7,7 @@ from fractions import Fraction
 import json
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 
@@ -52,6 +53,36 @@ class DurationNative(unittest.TestCase):
                         if other:
                             with self.assertRaisesRegex(ValueError, 'frame count mismatch'):
                                 video.verify_export(movie, self.request(other, fps))
+
+    def test_fine_movie_clock_cut_is_refused(self):
+        muxer = subprocess.run(['ffmpeg', '-hide_banner', '-h', 'muxer=mp4'],
+                               check=True, capture_output=True, timeout=30)
+        if b'-movie_timescale' not in muxer.stdout:
+            self.skipTest('FFmpeg MP4 muxer lacks movie_timescale')
+        request = self.request(5, '120')
+        original = self.root/'original.mp4'
+        movie = self.root/'fine-clock.mp4'
+        video.encode(request, self.root, original)
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(original),
+                        '-c', 'copy', '-movie_timescale', '24000',
+                        '-video_track_timescale', '24000', str(movie)],
+                       check=True, capture_output=True, timeout=30)
+        self.assertEqual(video._mp4_movie_tick(movie), Fraction(1, 24000))
+        self.assertTrue(video.verify_export(movie, request)['verified'])
+        data = bytearray(movie.read_bytes())
+        for box, length in ((b'mvhd', 20), (b'tkhd', 24), (b'elst', 12)):
+            self.assertEqual(data.count(box), 1)
+            start = data.index(box)
+            self.assertEqual(data[start+4], 0)
+            old = int.from_bytes(data[start+length:start+length+4], 'big')
+            self.assertEqual(old, 1000)
+            data[start+length:start+length+4] = (old-16).to_bytes(4, 'big')
+        movie.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, 'presentation duration mismatch') as refused:
+            video.verify_export(movie, request)
+        stream = json.loads(refused.exception.evidence['probe']['stdout'])['streams'][0]
+        self.assertEqual(int(stream['nb_read_frames']), 5)
+        self.assertEqual(Fraction(stream['avg_frame_rate']), 120)
 
     def test_webm_lengths_export(self):
         for fps, count in (('24', 1), ('24', 5), ('30', 8), ('120', 3)):

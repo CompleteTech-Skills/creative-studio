@@ -593,13 +593,60 @@ def _fraction(value, label):
         raise ValueError('invalid '+label+' in probe') from exc
 
 
-# FFmpeg stores the overall length of most MP4 files in whole milliseconds. Some
-# versions round it up and others down, and ffprobe reports the result, so a
-# correct movie can seem up to one such step too long or too short.
-MP4_LENGTH_STEP = Fraction(1, 1000)
+def _mp4_movie_tick(path):
+    """Read the mvhd clock used by movie and edit-list durations.
+
+    Walk only box headers, seeking past media data. Unknown or ambiguous headers
+    give no rounding allowance; ffprobe still performs the media validation.
+    """
+    def boxes(stream, start, end):
+        offset = start
+        count = 0
+        while offset < end:
+            count += 1
+            if count > 100000:
+                raise ValueError('too many MP4 boxes')
+            if end - offset < 8:
+                raise ValueError('truncated MP4 box')
+            stream.seek(offset)
+            header = stream.read(8)
+            size, kind = int.from_bytes(header[:4], 'big'), header[4:]
+            header_size = 8
+            if size == 1:
+                extended = stream.read(8)
+                if len(extended) != 8:
+                    raise ValueError('truncated MP4 box')
+                size, header_size = int.from_bytes(extended, 'big'), 16
+            elif size == 0:
+                size = end - offset
+            if size < header_size or size > end - offset:
+                raise ValueError('invalid MP4 box size')
+            yield kind, offset + header_size, offset + size
+            offset += size
+
+    try:
+        with path.open('rb') as stream:
+            size = path.stat().st_size
+            movies = [(start, end) for kind, start, end in boxes(stream, 0, size) if kind == b'moov']
+            if len(movies) != 1:
+                return None
+            headers = [(start, end) for kind, start, end in boxes(stream, *movies[0]) if kind == b'mvhd']
+            if len(headers) != 1:
+                return None
+            start, end = headers[0]
+            stream.seek(start)
+            version = stream.read(1)
+            offset = {b'\x00': 12, b'\x01': 20}.get(version)
+            if offset is None or end - start < offset + 4:
+                return None
+            stream.seek(start + offset)
+            scale = int.from_bytes(stream.read(4), 'big')
+            return Fraction(1, scale) if scale else None
+    except (OSError, ValueError, OverflowError):
+        return None
 
 
-def _presentation_duration_matches(duration, frame_count, fps, tick, container):
+def _presentation_duration_matches(duration, frame_count, fps, tick, container, movie_tick=None):
     """Compare a reported length with the exact one, allowing only clock rounding.
 
     The caller also checks the exact frame count and every timestamp. This check
@@ -608,10 +655,10 @@ def _presentation_duration_matches(duration, frame_count, fps, tick, container):
     """
     exact = Fraction(frame_count, 1)/fps
     candidates = [exact]
-    if container == 'mp4':
-        steps = exact // MP4_LENGTH_STEP
-        floor = steps*MP4_LENGTH_STEP
-        candidates.extend((floor, floor if floor == exact else floor + MP4_LENGTH_STEP))
+    if container == 'mp4' and movie_tick is not None:
+        steps = exact // movie_tick
+        floor = steps*movie_tick
+        candidates.extend((floor, floor if floor == exact else floor + movie_tick))
     return (abs(duration - exact) <= 1/(2*fps)
             and any(abs(duration - candidate) <= 2*tick for candidate in candidates))
 
@@ -710,7 +757,8 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
             raise ValueError('encoded rational frame rate mismatch')
         tick = _fraction(video['time_base'], 'time base')
         duration = _fraction(container['duration'], 'duration')
-        if not _presentation_duration_matches(duration, expected_count, fps, tick, profile['container']):
+        movie_tick = _mp4_movie_tick(path) if profile['container'] == 'mp4' else None
+        if not _presentation_duration_matches(duration, expected_count, fps, tick, profile['container'], movie_tick):
             raise ValueError('encoded presentation duration mismatch')
     except (KeyError, TypeError, ZeroDivisionError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError('malformed/incomplete ffprobe evidence') from exc
