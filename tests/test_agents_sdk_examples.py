@@ -96,6 +96,12 @@ class AgentsSdkReferenceTests(unittest.TestCase):
         })
         self.assertIn("Quick Action tools are enabled by default when a Browser Run binding is present", text)
 
+    def test_general_ai_sdk_v5_migration_guide(self):
+        text = document("SKILL.md")
+        self.assertIn("[General AI SDK v5 migration guide]"
+                      "(https://ai-sdk.dev/docs/migration-guides/migration-guide-5-0)", text)
+        self.assertNotIn("migration-to-ai-sdk-v5.md", text)
+
     def test_skill_documents_upstream_pin_and_local_changes(self):
         text = document("SKILL.md")
         self.assertIn("47dfc2ce969bf62acf8bc231198ade4bb02712e0/skills/agents-sdk", text)
@@ -331,38 +337,7 @@ assert.equal(await response.text(), "chat stream");
 """)
 
     def test_push_subscriptions_remain_private_and_scoped_to_the_user(self):
-        self.run_example("webhooks-push.md", "class NotifyAgent", r"""
-import { DatabaseSync } from "node:sqlite";
-const database = new DatabaseSync(":memory:");
-class Agent {
-  env = {};
-  setState() { assert.fail("subscription records must stay server-side"); }
-  sql(strings, ...args) {
-    const sql = strings.join("?");
-    const statement = database.prepare(sql);
-    return sql.trim().startsWith("SELECT") ? statement.all(...args) : statement.run(...args);
-  }
-}
-const sent = [];
-class WebPushError extends Error {
-  constructor(statusCode) {
-    super("Push service error");
-    this.statusCode = statusCode;
-  }
-}
-const webpush = {
-  WebPushError,
-  async sendNotification(subscription, body) {
-    sent.push([subscription.endpoint, JSON.parse(body).body]);
-    if (subscription.endpoint.endsWith("/expired")) throw new WebPushError(410);
-  },
-};
-""", r"""
-const agent = new NotifyAgent();
-agent.onStart();
-const subscription = (device) => ({
-  endpoint: "https://push.example.invalid/" + device, keys: { p256dh: "fixture", auth: "fixture" },
-});
+        self.run_example("webhooks-push.md", "class NotifyAgent", PUSH_FIXTURE, PUSH_START + r"""
 await agent.registerSubscription("owner-a", subscription("a"));
 await agent.registerSubscription("owner-a", subscription("expired"));
 await agent.registerSubscription("owner-b", subscription("b"));
@@ -375,6 +350,46 @@ assert.deepEqual(sent.sort(), [
 ]);
 const rows = database.prepare("SELECT endpoint FROM push_subscriptions ORDER BY endpoint").all();
 assert.deepEqual(rows.map((row) => row.endpoint), [subscription("a").endpoint, subscription("b").endpoint]);
+""")
+
+    def test_push_account_switch_replaces_owner_even_without_logout(self):
+        self.run_example("webhooks-push.md", "class NotifyAgent", PUSH_FIXTURE, PUSH_START + r"""
+const shared = subscription("shared");
+await agent.registerSubscription("a", shared);
+await agent.registerSubscription("b", shared);
+await agent.sendReminder({ userId: "a", message: "Private A" });
+await agent.sendReminder({ userId: "b", message: "Private B" });
+assert.deepEqual(sent, [[shared.endpoint, "Private B"]]);
+""")
+
+    def test_push_logout_revokes_only_the_current_owners_device(self):
+        self.run_example("webhooks-push.md", "class NotifyAgent", PUSH_FIXTURE, PUSH_START + r"""
+const shared = subscription("shared");
+await agent.registerSubscription("a", shared);
+await agent.registerSubscription("a", subscription("other"));
+await agent.unregisterSubscription("a", shared.endpoint);
+await agent.sendReminder({ userId: "a", message: "Private A" });
+await agent.registerSubscription("b", shared);
+await agent.unregisterSubscription("a", shared.endpoint);
+await agent.sendReminder({ userId: "b", message: "Private B" });
+assert.deepEqual(sent, [
+  [subscription("other").endpoint, "Private A"],
+  [shared.endpoint, "Private B"],
+]);
+""")
+
+    def test_push_rechecks_ownership_after_awaiting_delivery(self):
+        self.run_example("webhooks-push.md", "class NotifyAgent", PUSH_FIXTURE, PUSH_START + r"""
+const devices = [subscription("first"), subscription("second")];
+for (const device of devices) await agent.registerSubscription("a", device);
+const send = webpush.sendNotification;
+webpush.sendNotification = async (device, body) => {
+  await send(device, body);
+  const other = devices.find(item => item.endpoint !== device.endpoint);
+  await agent.registerSubscription("b", other);
+};
+await agent.sendReminder({ userId: "a", message: "Private A" });
+assert.equal(sent.length, 1);
 """)
 
     def test_email_logs_events_without_sender_subject_or_rejection_details(self):
@@ -546,6 +561,43 @@ const tool = (definition) => {
 const { getWeather } = new MyAgent().getTools();
 assert.match(await getWeather.execute({ city: "Sample City" }), /Sample City/);
 """)
+
+
+PUSH_FIXTURE = r"""
+import { DatabaseSync } from "node:sqlite";
+const database = new DatabaseSync(":memory:");
+class Agent {
+  env = {};
+  setState() { assert.fail("subscription records must stay server-side"); }
+  sql(strings, ...args) {
+    const sql = strings.join("?");
+    const statement = database.prepare(sql);
+    return sql.trim().startsWith("SELECT") ? statement.all(...args) : statement.run(...args);
+  }
+}
+const sent = [];
+class WebPushError extends Error {
+  constructor(statusCode) {
+    super("Push service error");
+    this.statusCode = statusCode;
+  }
+}
+const webpush = {
+  WebPushError,
+  async sendNotification(subscription, body) {
+    sent.push([subscription.endpoint, JSON.parse(body).body]);
+    if (subscription.endpoint.endsWith("/expired")) throw new WebPushError(410);
+  },
+};
+"""
+
+PUSH_START = r"""
+const agent = new NotifyAgent();
+agent.onStart();
+const subscription = (device) => ({
+  endpoint: "https://push.example.invalid/" + device, keys: { p256dh: "fixture", auth: "fixture" },
+});
+"""
 
 
 WEBHOOK_FIXTURE = r"""

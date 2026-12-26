@@ -87,10 +87,27 @@ npm install web-push
 npm install -D @types/web-push
 ```
 
-Call `registerSubscription` over Durable Object RPC from a Worker route that
-authenticates the user and authorizes the device registration. Derive `userId`
-from that authenticated session and accept HTTPS endpoints from trusted push
-services. Use the same trusted user ID when scheduling `sendReminder` for that user.
+Use one shared SQLite Durable Object for all users. In every Worker route,
+use `const notify = await getAgentByName(env.NotifyAgent, "push")` from
+`agents` for registration, logout and scheduling. Separate per-user objects
+cannot enforce unique endpoint ownership.
+
+- Authenticate the session and derive `userId` on the server. Allow only HTTPS
+  endpoints from trusted push services. Verify control of the subscription
+  (for example, with a one-time push challenge bound to the session) before
+  calling `await notify.registerSubscription(userId, subscription)` over RPC.
+  Repeat verification on account changes. The upsert transfers ownership and
+  replaces the keys in one statement.
+- On logout, call `await notify.unregisterSubscription(userId, endpoint)`
+  for this browser before clearing the session. Also unsubscribe in the
+  browser. The owner check protects a newer registration by another user.
+- Schedule `sendReminder` with the trusted recipient ID. Keep these methods
+  server-only. Pushes already submitted can arrive after logout, so use
+  generic notification text and fetch private details after authentication.
+
+This schema assumes a fresh store. If upgrading from a composite key, stop
+old senders, retire the old subscriptions and require verified registration
+in a fresh store. `CREATE TABLE IF NOT EXISTS` cannot change an existing key.
 
 ```typescript
 import { Agent } from "agents";
@@ -100,22 +117,31 @@ export class NotifyAgent extends Agent<Env> {
   onStart() {
     this.sql`CREATE TABLE IF NOT EXISTS push_subscriptions (
       user_id TEXT NOT NULL,
-      endpoint TEXT NOT NULL,
-      subscription TEXT NOT NULL,
-      PRIMARY KEY (user_id, endpoint)
+      endpoint TEXT NOT NULL PRIMARY KEY,
+      subscription TEXT NOT NULL
     )`;
   }
 
   async registerSubscription(userId: string, subscription: PushSubscription) {
     this.sql`INSERT INTO push_subscriptions (user_id, endpoint, subscription)
       VALUES (${userId}, ${subscription.endpoint}, ${JSON.stringify(subscription)})
-      ON CONFLICT (user_id, endpoint) DO UPDATE SET subscription = excluded.subscription`;
+      ON CONFLICT (endpoint) DO UPDATE SET
+        user_id = excluded.user_id, subscription = excluded.subscription`;
+  }
+
+  async unregisterSubscription(userId: string, endpoint: string) {
+    this.sql`DELETE FROM push_subscriptions WHERE user_id = ${userId} AND endpoint = ${endpoint}`;
   }
 
   async sendReminder(payload: { userId: string; message: string }) {
-    const subscriptions = this.sql<{ endpoint: string; subscription: string }>`
-      SELECT endpoint, subscription FROM push_subscriptions WHERE user_id = ${payload.userId}`;
-    for (const row of subscriptions) {
+    const endpoints = this.sql<{ endpoint: string }>`
+      SELECT endpoint FROM push_subscriptions WHERE user_id = ${payload.userId}`;
+    for (const { endpoint } of endpoints) {
+      // Ownership or keys may have changed while awaiting the previous send.
+      const [row] = this.sql<{ subscription: string }>`
+        SELECT subscription FROM push_subscriptions
+        WHERE user_id = ${payload.userId} AND endpoint = ${endpoint}`;
+      if (!row) continue;
       const subscription: PushSubscription = JSON.parse(row.subscription);
       try {
         await webpush.sendNotification(subscription, JSON.stringify({
@@ -132,7 +158,7 @@ export class NotifyAgent extends Agent<Env> {
         if (!(error instanceof webpush.WebPushError) ||
             (error.statusCode !== 404 && error.statusCode !== 410)) throw error;
         this.sql`DELETE FROM push_subscriptions WHERE user_id = ${payload.userId}
-          AND endpoint = ${row.endpoint} AND subscription = ${row.subscription}`;
+          AND endpoint = ${endpoint} AND subscription = ${row.subscription}`;
       }
     }
   }
