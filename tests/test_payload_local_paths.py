@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'scripts'))
-from rig_errors import RigError, open_payload, open_payload_at, safe_path
+from rig_errors import RigError, directory_capability, open_payload, open_payload_at, safe_path
 from scene3d_contracts import load_project
 
 NAME = 'models/hero.bin'
@@ -66,10 +66,14 @@ class PayloadLocalPathTests(unittest.TestCase):
         self.assertEqual(error.report['asset'], name)
         if reason is not None:
             self.assertIn(': ' + name + ': ' + os.strerror(reason), str(error))
-        shown, link = [json.dumps(error.report), *traceback.format_exception(error)], error
-        while link is not None:
+        shown, pending, seen = [json.dumps(error.report), *traceback.format_exception(error)], [error], set()
+        while pending:
+            link = pending.pop()
+            if link is None or id(link) in seen:
+                continue
+            seen.add(id(link))
             shown += [str(link), repr(link), str(getattr(link, 'filename', None))]
-            link = link.__cause__ or (None if link.__suppress_context__ else link.__context__)
+            pending.extend((link.__cause__, link.__context__))
         for text in shown:
             self.assertNotIn(self.home.name, text)
         return error
@@ -127,6 +131,36 @@ class PayloadLocalPathTests(unittest.TestCase):
                 self.refused(lambda: self.read(root=str(self.root) + invalid),
                              codes=('RIG_PAYLOAD_IO', 'RIG_MISSING_ASSET'))
 
+    def test_unsearchable_project_is_reported_as_folder(self):
+        if os.name != 'posix':
+            self.skipTest('POSIX search permissions are required')
+        self.root.chmod(0o600)
+        try:
+            if os.access(self.root, os.X_OK):
+                self.skipTest('current user can search the restricted folder')
+            self.assertTrue(self.root.is_dir())
+            def case(_):
+                error = self.refused(self.read, reason=errno.EACCES)
+                self.assertIn('open the folder', str(error))
+                self.assertIn('real path of the folder', error.report['correction'])
+            self.each_reader(case)
+        finally:
+            self.root.chmod(0o700)
+
+    def test_missing_capability_descendant_has_no_directory_name_in_chain(self):
+        if not (os.name == 'posix' and Path('/proc/self/fd').is_dir()
+                and OPEN in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW')):
+            self.skipTest('directory capabilities are unavailable')
+        descriptor = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, descriptor)
+        with directory_capability(descriptor) as cap:
+            error = self.refused(lambda: safe_path(cap.path/'private-project-name', 'hero.bin'),
+                                 'hero.bin', codes=('RIG_DIRECTORY_PATH',))
+        self.assertEqual(error.__cause__.errno, errno.ENOENT)
+        self.assertIsNone(error.__cause__.filename)
+        self.assertIsNone(error.__context__)
+        self.assertNotIn('private-project-name', ''.join(traceback.format_exception(error)))
+
     def test_error_of_the_callers_block_shows_no_path_either(self):
         def copy(opened):
             with opened as (stream, _), (self.home/'missing'/'copy.bin').open('xb') as output:
@@ -137,6 +171,13 @@ class PayloadLocalPathTests(unittest.TestCase):
                 raise OSError('cannot use ' + str(self.root))
         self.each_reader(lambda _: self.refused(lambda: copy(open_payload(self.root, NAME)), reason=errno.ENOENT))
         self.refused(unnumbered)
+        def admission_during_exception():
+            try:
+                (self.home/'missing'/'copy.bin').open('rb')
+            except OSError:
+                with failing('is_symlink', errno.EACCES):
+                    safe_path(self.root, NAME)
+        self.refused(admission_during_exception, reason=errno.EACCES)
         if True in READERS:
             folder = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
             self.addCleanup(os.close, folder)

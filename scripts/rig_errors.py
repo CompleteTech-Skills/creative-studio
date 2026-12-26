@@ -332,8 +332,17 @@ def safe_path(root: str | Path, name: str, *, exists: bool = False, profile: str
     except RigError:
         raise
     except (OSError, RuntimeError, ValueError) as exc:
+        if not folder and isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM):
+            # A successful root resolve does not imply permission to search it.
+            try:
+                folder = root.is_dir() and not os.access(root, os.X_OK)
+            except (OSError, ValueError):
+                pass
         refused = payload_io_error(exc, name, folder=folder)
-    raise refused
+    try:
+        raise refused
+    finally:
+        refused.__context__ = None
 
 
 def _admitted_path(cap, root, suffix, name, exists, profile):
@@ -354,9 +363,19 @@ def _admitted_path(cap, root, suffix, name, exists, profile):
             for part in suffix:
                 opened.append(os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=opened[-1]))
         except OSError as exc:
-            raise RigError('RIG_DIRECTORY_PATH','Capability root descendant is missing or unsafe.',asset=name) from exc
+            refused = RigError('RIG_DIRECTORY_PATH','Capability root descendant is missing or unsafe.',asset=name)
+            number = exc.errno
+            refused.__cause__ = (OSError(number, os.strerror(number)) if type(number) is int
+                                 else OSError(type(exc).__name__))
+        else:
+            refused = None
         finally:
             for fd in reversed(opened):os.close(fd)
+        if refused is not None:
+            try:
+                raise refused
+            finally:
+                refused.__context__ = None
     cursor = root
     for part in PurePosixPath(name).parts:
         cursor = cursor / part
@@ -453,7 +472,10 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
     finally:
         for descriptor in reversed(descriptors):
             os.close(descriptor)
-    raise refused
+    try:
+        raise refused
+    finally:
+        refused.__context__ = None
 
 
 @contextmanager
@@ -540,7 +562,10 @@ def open_payload_at(root_fd: int, name: str, *, profile: str = 'default'):
         return
     except OSError as exc:
         refused = payload_io_error(exc, name)
-    raise refused
+    try:
+        raise refused
+    finally:
+        refused.__context__ = None
 
 
 def slug(text: str) -> str:
