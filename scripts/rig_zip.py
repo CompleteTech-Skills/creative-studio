@@ -54,6 +54,13 @@ def open_zip_reader(path, **diagnostics):
     """Open ZIP input; constructor-only unsupported features are input errors."""
     with zip_read_scope(path, **diagnostics):
         try:return zipfile.ZipFile(path)
+        except zipfile.BadZipFile as exc:
+            # zipfile wraps directory-read OSErrors as BadZipFile. Preserve the
+            # original filesystem failure, while still translating bad data.
+            cause = exc.__cause__ or exc.__context__
+            if isinstance(cause, OSError) and cause.errno is not None:
+                raise cause from exc
+            raise
         except NotImplementedError as exc:
             raise RigError(diagnostics.get('code','RIG_BINARY_FORMAT'),
                 'ZIP input requires unsupported extraction features.',

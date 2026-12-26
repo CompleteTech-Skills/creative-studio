@@ -7,6 +7,8 @@ import io
 import json
 from pathlib import Path
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -195,6 +197,84 @@ class RestoreErrorTests(unittest.TestCase):
                 self.reject(payload,'missing-'+name,'RIG_ARCHIVE_CODEC')
                 archive=self.root/('unrelated-'+name+'.zip');archive.write_bytes(self.original)
                 self.assertTrue(restore_rig(archive,self.root/('unrelated-'+name+'-restored'))['verified'])
+    def test_restore_cli_without_zlib(self):
+        # Repack every referenced native bundle, updating its manifest hash and
+        # the transport inventory, so a stored-only package is really valid.
+        with zipfile.ZipFile(io.BytesIO(self.original)) as archive:
+            payloads={name:archive.read(name) for name in archive.namelist()}
+        manifest=json.loads(payloads['rig.json'])
+        def repack(value):
+            if isinstance(value, dict):
+                name=value.get('path')
+                if isinstance(name,str) and name in payloads and name.endswith('.npz') and 'sha256' in value:
+                    payloads[name]=rewrite_zip(payloads[name],zipfile.ZIP_STORED)
+                    value['sha256']=hashlib.sha256(payloads[name]).hexdigest()
+                for child in value.values():repack(child)
+            elif isinstance(value,list):
+                for child in value:repack(child)
+        repack(manifest)
+        payloads['rig.json']=(json.dumps(manifest,sort_keys=True,indent=2)+'\n').encode()
+        inventory=json.loads(payloads['inventory.json']);inventory['rig_sha256']=rig_signature(manifest)
+        for item in inventory['files']:
+            data=payloads[item['path']];item.update(sha256=hashlib.sha256(data).hexdigest(),bytes=len(data))
+        payloads['inventory.json']=json.dumps(inventory).encode()
+        def archive(method):
+            stream=io.BytesIO()
+            with zipfile.ZipFile(stream,'w',compression=method) as output:
+                for name,data in payloads.items():output.writestr(name,data)
+            return stream.getvalue()
+        runner = """import builtins, sys
+class BlockZlib:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'zlib': raise ModuleNotFoundError('zlib unavailable')
+sys.modules.pop('zlib', None)
+sys.meta_path.insert(0, BlockZlib())
+sys.path.insert(0, sys.argv.pop(1))
+original = builtins.__import__
+def without_zlib(name, *args, **kwargs):
+    if name == 'zlib': raise ImportError('zlib unavailable')
+    return original(name, *args, **kwargs)
+builtins.__import__ = without_zlib
+from rig import main
+raise SystemExit(main(sys.argv[1:]))
+"""
+        stored=archive(zipfile.ZIP_STORED)
+        cases=[('stored',stored),('deflated',archive(zipfile.ZIP_DEFLATED)),
+               ('native-deflated',rewrite_zip(native_package(stored,zipfile.ZIP_DEFLATED),zipfile.ZIP_STORED))]
+        for label,payload in cases:
+            with self.subTest(method=label):
+                source=self.root/('no-zlib-'+label+'.zip');source.write_bytes(payload)
+                target=self.root/('no-zlib-'+label+'-out')
+                result=subprocess.run([sys.executable,'-c',runner,str(Path(__file__).resolve().parents[1]/'scripts'),
+                                       'restore','--file',str(source),
+                                       '--destination',str(target)],capture_output=True,text=True)
+                self.assertTrue(result.stdout, result.stderr)
+                report=json.loads(result.stdout)
+                if label=='stored':
+                    self.assertEqual(result.returncode,0,result.stderr);self.assertTrue(report['verified'])
+                else:
+                    self.assertEqual(result.returncode,1,result.stderr)
+                    self.assertEqual(report['error']['code'],
+                                     'RIG_BINARY' if label=='native-deflated' else 'RIG_ARCHIVE_CODEC')
+                    if label=='native-deflated':self.assertIn('zlib',report['error']['message'])
+                    self.assertFalse(target.exists())
+
+    def test_directory_read_errno_is_preserved(self):
+        io_error=OSError(errno.EIO,'directory read failed')
+        real_open=zipfile.io.open
+        class FailedRead:
+            def __init__(self, stream):self.stream=stream
+            def __getattr__(self, name):return getattr(self.stream,name)
+            def read(self, *args):raise io_error
+        def fail_directory(file, mode='r', *args, **kwargs):
+            stream=real_open(file,mode,*args,**kwargs)
+            return FailedRead(stream) if str(file)==str(self.valid) and mode=='rb' else stream
+        with patch.object(zipfile.io,'open',side_effect=fail_directory):
+            with self.assertRaises(OSError) as caught:restore_rig(self.valid,self.root/'directory-io-out')
+        self.assertIs(caught.exception,io_error)
+        self.assertFalse((self.root/'directory-io-out').exists())
+        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
     def test_errno_bearing_read_errors_and_output_write_errors_remain_distinct(self):
         archive=self.root/'errno-bzip2.zip';archive.write_bytes(rewrite_zip(self.original,zipfile.ZIP_BZIP2))
         io_error=OSError(errno.EIO,'source device read failure')
