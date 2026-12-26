@@ -34,6 +34,18 @@ def output(format='png',depth=8,alpha='straight',passes=None):
     return dict(format=format,bit_depth=depth,alpha=alpha,passes=passes or ['combined'],color_space='srgb' if format=='png' else 'linear')
 
 
+class VerificationIntegration(unittest.TestCase):
+    def test_decoder_runner(self):
+        workflow = (ROOT / '.github/workflows/render3d-verification.yml').read_text()
+        self.assertIn('runs-on: [self-hosted, linux, x64, cs-linux]', workflow)
+
+    def test_verifier_guide_link(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertLess(len(skill), 15000)
+        section = skill.split('## 3D document foundations', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('](references/render3d-verification.md)', section)
+
+
 class EXREnvelopeAdmission(unittest.TestCase):
     """Header refusals must happen without constructing any native decoder."""
 
@@ -49,6 +61,34 @@ class EXREnvelopeAdmission(unittest.TestCase):
                             decode(path,output=output('exr',32),resolution=[3,2],**options)
                 decoder.InputFile.assert_not_called()
                 decoder.File.assert_not_called()
+
+    def test_unsafe_metadata_never_reaches_native_reader(self):
+        entry = b'\xff\0' + struct.pack('<4i', 2, 0, 1, 1) + b'\0'
+        preview = struct.pack('<II4B', 1, 1, 255, 0, 0, 255)
+        for name, kind, value, message in (
+            (b'channels', b'chlist', entry, 'UTF-8'),
+            (b'\xff', b'int', bytes(4), 'UTF-8'),
+            (b'x', b'\xff', bytes(4), 'UTF-8'),
+            (b'preview', b'preview', preview, 'preview'),
+            (b'other', b'preview', preview, 'preview'),
+            (b'comments', b'string', b'\xc0', 'UTF-8'),
+            (b'views', b'stringvector', struct.pack('<i', 1)+b'\xff', 'UTF-8'),
+            (b'views', b'stringvector', struct.pack('<i', -1), 'metadata'),
+            (b'views', b'stringvector', b'\xff', 'metadata'),
+            (b'x', b'floatvector', bytes(3), 'metadata'),
+            (b'x', b'box2f', bytes(15), 'metadata'),
+            (b'x', b'chlist', entry, 'unsupported'),
+            (b'x', b'unknown', b'', 'unsupported'),
+            (b'lineOrder', b'lineOrder', b'\xff', 'metadata'),
+            (b'pixelAspectRatio', b'int', bytes(4), 'metadata'),
+            (b'x', b'envmap', b'\x02', 'metadata'),
+            (b'x', b'compression', b'\xff', 'metadata'),
+            (b'x', b'keycode', bytes(28), 'metadata'),
+        ):
+            with self.subTest(name=name, kind=kind):
+                payload = (struct.pack('<II', 20000630, 2) + name + b'\0' + kind +
+                           b'\0' + struct.pack('<i', len(value)) + value + b'\0')
+                self.reject_before_decoder(payload, message)
 
     def test_unsupported_flags_and_versions_reject_before_native_constructor(self):
         # Flags from pinned OpenEXR 3.5.4 ImfVersion.h; unknown bits fail closed.
@@ -130,6 +170,29 @@ class ImageVerification(unittest.TestCase):
         values=channels or dict(R=data,G=data,B=data,A=np.ones((2,3),dtype=dtype))
         with OpenEXR.File(header or {},values) as fixture:
             fixture.write(str(path))
+
+    def test_native_metadata_and_complete_header_refusals(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'metadata.exr'
+            self.exr(path, header={'comments': 'café', 'labels': ['left', 'right'],
+                                   'rate': 24, 'gain': 0.5, 'matrix': np.eye(4, dtype=np.float32)})
+            options = dict(output=output('exr', 32), resolution=[3, 2])
+            self.assertEqual(verify_image(path, **options)['channels']['R']['maximum'], 10)
+            self.assertEqual(decode_image(path, **options)[1]['R'][0, 1], 2)
+            original = path.read_bytes()
+            damaged = original.replace(b'A\0\x02\0\0\0', b'\xff\0\x02\0\0\0', 1)
+            self.assertNotEqual(original, damaged)
+            path.write_bytes(damaged)
+            with mock.patch.object(OpenEXR, 'InputFile') as reader:
+                with self.assertRaisesRegex(Render3DError, 'UTF-8'):
+                    verify_image(path, **options)
+                reader.assert_not_called()
+            self.exr(path, header={'preview': OpenEXR.PreviewImage(1, 1)})
+            with mock.patch.object(OpenEXR, 'InputFile') as reader:
+                with self.assertRaises(Render3DError) as error:
+                    decode_image(path, **options)
+                self.assertEqual(error.exception.report['category'], 'unsupported-feature')
+                reader.assert_not_called()
 
     def test_unverified_compressions_reject_actual_files_before_decoder(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -213,8 +276,14 @@ class ImageVerification(unittest.TestCase):
             path = Path(temporary) / 'one-pixel.png'
             with path.open('wb') as stream:
                 png.Writer(1, 1, greyscale=False, alpha=True).write(stream, [[31, 63, 95, 255]])
+            # Keep the source larger than the working budget even with
+            # space reserved for zlib and decoder scratch.
+            budget = 256 * 1024
+            text = b'tEXtComment\0' + b'a' * (budget - 12)
+            chunk = struct.pack('>I', len(text) - 4) + text + struct.pack('>I', zlib.crc32(text))
+            original = path.read_bytes()
+            path.write_bytes(original[:33] + chunk * 2 + original[33:])
             source = path.read_bytes()
-            budget = 32
             self.assertGreater(len(source), budget)
             with mock.patch.object(render3d_verify, '_image_source', observed_source):
                 report = verify_image(path, output=output(), resolution=[1, 1], memory_bytes=budget)
@@ -1041,9 +1110,11 @@ class ImageVerification(unittest.TestCase):
 
         # A real one-pixel RGBA stream with ordinary PNG text chunks exactly
         # as large as the admitted pixel budget, followed by a stored zlib block.
-        memory_bytes = 32
-        text = b'Comment\x00' + b'a' * 24
+        memory_bytes = 512 * 1024
+        text = b'Comment\x00' + b'a' * (memory_bytes - 8)
         image_data = zlib.compress(bytes((0, 255, 128, 64, 255)), level=0)
+        # Empty stored blocks force multiple bounded IDAT reads.
+        image_data = image_data[:2] + b'\0\0\0\xff\xff' * 14000 + image_data[2:]
         header = struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0)
         image = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'tEXt', text) * 2
                  + chunk(b'IDAT', image_data) + chunk(b'IEND', b''))

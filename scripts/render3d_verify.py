@@ -222,7 +222,8 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
     stream.seek(0)
     # Strict structure and bounded inflate before the independent PNG decoder.
     require(stream.read(8) == b'\x89PNG\r\n\x1a\n', 'corrupt-output', 'Not a PNG file.')
-    header, ended, count, inflated, inflater = None, False, 0, 0, zlib.decompressobj()
+    header, ended, count, inflated, inflater = None, False, 0, 0, None
+    largest_chunk = 0
     idat_started = idat_ended = False
     while not ended:
         prefix = stream.read(8)
@@ -238,15 +239,18 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
         crc = zlib.crc32(kind)
         if kind == b'IDAT':
             require(not idat_ended, 'corrupt-output', 'PNG IDAT chunks must be consecutive.')
-            idat_started = True
+            if not idat_started:
+                # Each inflate call may retain a copied input suffix and
+                # copy its bounded output (including the overrun sentinel).
+                available = memory_bytes - exr_consumption.ZLIB_DECODER_STATE - 2 * (header[3] + 1)
+                require(available >= 2, 'system-memory', 'PNG inflate buffers exceed memory budget.')
+                inflater = zlib.decompressobj()
+                idat_started = True
             require(not inflater.eof or length == 0, 'corrupt-output', 'Trailing compressed PNG stream.')
             remaining = length
             while remaining:
-                # Reserve the bounded output (including its overrun sentinel)
-                # and space for zlib to return an unconsumed input suffix.
                 output_limit = header[3] - inflated + 1
-                size = min(remaining, (memory_bytes - output_limit) // 2)
-                require(size > 0, 'system-memory', 'PNG inflate buffers exceed memory budget.')
+                size = min(remaining, 64 * 1024, available // 2)
                 block = stream.read(size)
                 require(len(block) == size, 'corrupt-output', 'Truncated PNG payload.')
                 crc = zlib.crc32(block, crc)
@@ -256,6 +260,9 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
                         'corrupt-output', 'PNG decompressed data exceeds declared dimensions.')
                 remaining -= size
         else:
+            if idat_started:
+                require(length + exr_consumption.ZLIB_DECODER_STATE <= memory_bytes,
+                        'system-memory', 'PNG ancillary chunk exceeds inflate budget.')
             payload = stream.read(length)
             require(len(payload) == length, 'corrupt-output', 'Truncated PNG payload.')
             crc = zlib.crc32(payload, crc)
@@ -264,6 +271,8 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
             del payload
             if idat_started:
                 idat_ended = True
+        if idat_started:
+            largest_chunk = max(largest_chunk, length)
         checksum = stream.read(4)
         require(len(checksum) == 4, 'corrupt-output', 'Truncated PNG payload.')
         require(crc == struct.unpack('>I', checksum)[0], 'corrupt-output', 'PNG CRC mismatch.')
@@ -284,11 +293,22 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
         require(kind != b'tRNS', 'unsupported-feature',
                 'PNG color-key transparency is unsupported; use explicit RGBA samples.')
         if kind == b'IEND':
-            require(length == 0 and inflater.eof and inflated == header[3], 'corrupt-output', 'PNG pixel stream is incomplete.')
+            require(length == 0 and idat_started and inflater.eof and inflated == header[3], 'corrupt-output', 'PNG pixel stream is incomplete.')
             ended=True
         count+=1
     require(not stream.read(1), 'corrupt-output', 'Unexpected bytes after PNG end.')
     stream.seek(0)
+    del inflater
+    # pypng reads whole chunks. Its generators can overlap adjacent inputs,
+    # inflated bytes, bytearray copies and packed rows. Sixteen-bit unpacking
+    # additionally builds a tuple of Python integers before the typed array.
+    # Allow for the float64 conversion, NumPy reduction scratch and preview.
+    row_samples = width * channels
+    row_work = row_samples * (48 if depth == 16 else 12)
+    preview = height * row_samples * 8 if pixels else 0
+    decoder_work = (2 * largest_chunk + 4 * expected + row_work + preview
+                    + exr_consumption.ZLIB_DECODER_STATE + 128 * 1024)
+    require(decoder_work <= memory_bytes, 'system-memory', 'PNG decoder buffers exceed memory budget.')
     width,height,rows,metadata=png.Reader(file=stream).read()
     require((width,height) == header[:2] and metadata['planes'] == header[2] and metadata['bitdepth'] == bit_depth,
             'corrupt-output', 'PNG decoder metadata differs from header.')
@@ -304,13 +324,75 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
         minima=np.minimum(minima,values.min(axis=0));maxima=np.maximum(maxima,values.max(axis=0))
         if data is not None:data[row_count]=values
         row_count+=1
-        del values
+        del values, row
     require(row_count == height,'corrupt-output','PNG row count differs from dimensions.')
     result=dict(channels={name:dict(type='uint'+str(bit_depth),minimum=float(lo),maximum=float(hi)) for name,lo,hi in zip(names,minima,maxima)},
                 decoder='pypng',decoder_version=png.__version__, resolution=[width,height],bit_depth=bit_depth)
     if data is not None:
         result['_pixels']={name:data[:,:,index] for index,name in enumerate(names)}
     return result
+
+
+# The legacy Python binding converts attributes by type, even under custom
+# names. Only forward layouts we can bound before InputFile sees the header.
+_EXR_FIXED_SIZE = {
+    b'int': 4, b'float': 4, b'double': 8, b'rational': 8,
+    b'box2i': 16, b'box2f': 16, b'chromaticities': 32,
+    b'v2i': 8, b'v2f': 8, b'v2d': 16, b'v3i': 12, b'v3f': 12, b'v3d': 24,
+    b'm33f': 36, b'm33d': 72, b'm44f': 64, b'm44d': 128,
+    b'timecode': 8, b'keycode': 28, b'envmap': 1, b'lineOrder': 1, b'compression': 1,
+}
+_EXR_STANDARD_TYPES = {
+    b'lineOrder': b'lineOrder', b'pixelAspectRatio': b'float',
+    b'screenWindowCenter': b'v2f', b'screenWindowWidth': b'float',
+    b'name': b'string', b'view': b'string', b'multiView': b'stringvector',
+    b'version': b'int', b'dwaCompressionLevel': b'float',
+}
+
+
+def _exr_text(value):
+    try:
+        value.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Render3DError('corrupt-output', 'Invalid UTF-8 in EXR header.') from None
+    return value
+
+
+def _exr_metadata(attribute, kind, data):
+    def check(valid):
+        require(valid, 'corrupt-output', 'Malformed EXR metadata.')
+
+    check(_EXR_STANDARD_TYPES.get(attribute, kind) == kind)
+    if kind == b'string':
+        _exr_text(data)
+    elif kind == b'stringvector':
+        offset = 0
+        while offset < len(data):
+            check(offset + 4 <= len(data))
+            length = struct.unpack_from('<i', data, offset)[0]
+            offset += 4
+            check(0 <= length <= len(data) - offset)
+            _exr_text(data[offset:offset + length])
+            offset += length
+    elif kind == b'floatvector':
+        check(len(data) % 4 == 0)
+    else:
+        require(kind in _EXR_FIXED_SIZE, 'unsupported-feature', 'EXR metadata type is unsupported.')
+        check(len(data) == _EXR_FIXED_SIZE[kind])
+        if kind in (b'envmap', b'lineOrder'):
+            check(data[0] <= 1)
+        elif kind == b'compression':
+            check(data[0] <= 9)
+        elif kind == b'keycode':
+            limits = ((0, 99), (0, 99), (0, 999999), (0, 9999), (0, 119), (1, 15), (20, 120))
+            check(all(lo <= v <= hi for v, (lo, hi) in zip(struct.unpack('<7i', data), limits)))
+        elif attribute in (b'pixelAspectRatio', b'screenWindowWidth', b'dwaCompressionLevel'):
+            value = struct.unpack('<f', data)[0]
+            check(math.isfinite(value) and value >= 0)
+            if attribute == b'pixelAspectRatio':
+                check(1e-6 <= value <= 1e6)
+        elif attribute == b'screenWindowCenter':
+            check(all(map(math.isfinite, struct.unpack('<2f', data))))
 
 
 def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
@@ -343,12 +425,12 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
         for _ in range(name_limit+1):
             char = read(1)
             if char == b'\x00':
-                return bytes(value)
+                return _exr_text(bytes(value))
             value.extend(char)
         raise Render3DError('corrupt-output', 'EXR header name exceeds its declared limit.')
 
     seen = set()
-    compression = None
+    compression = declared_chunks = None
     channels = []
     expected_window = (0, 0, resolution[0]-1, resolution[1]-1)
     while True:
@@ -363,6 +445,8 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
         require(size >= 0 and size <= end-stream.tell(), 'corrupt-output', 'Invalid EXR attribute size.')
         require(stream.tell()+size <= header_limit, 'system-memory', 'EXR header exceeds verification memory budget.')
         require(attribute != b'tiles', 'unsupported-feature', 'Tiled and multilevel EXR images are unsupported.')
+        require(kind != b'preview' and attribute != b'preview', 'unsupported-feature',
+                'Embedded EXR preview images are unsupported.')
         if attribute == b'type':
             require(kind == b'string' and size == len(b'scanlineimage'), 'unsupported-feature',
                     'Only EXR scanlineimage storage is supported.')
@@ -398,16 +482,21 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
         elif attribute in (b'dataWindow', b'displayWindow'):
             require(kind == b'box2i' and size == 16 and struct.unpack('<4i', read(16)) == expected_window,
                     'corrupt-output', f'EXR {attribute.decode()} must match the zero-origin requested full frame.')
+        elif attribute == b'chunkCount':
+            require(kind == b'int' and size == 4, 'corrupt-output', 'Malformed EXR chunk count.')
+            declared_chunks = struct.unpack('<i', read(4))[0]
         else:
-            stream.seek(size, 1)
-    require({b'channels', b'compression', b'dataWindow', b'displayWindow'} <= seen,
-            'corrupt-output', 'EXR is missing its channels, compression or full-frame window attributes.')
+            _exr_metadata(attribute, kind, read(size))
+    require({b'channels', b'compression', b'dataWindow', b'displayWindow', b'lineOrder',
+             b'pixelAspectRatio', b'screenWindowCenter', b'screenWindowWidth'} <= seen,
+            'corrupt-output', 'EXR is missing required scanline attributes.')
     block_rows = {0: 1, 1: 1, 2: 1, 3: 16, 4: 32, 5: 16, 6: 32, 7: 32, 8: 32, 9: 256}
     rows = block_rows.get(compression)
     require(rows is not None, 'unsupported-feature',
             'EXR compression envelope is not independently verified.')
     height = int(resolution[1])  # Both encoded windows matched the requested dimensions above.
     chunks = (height+rows-1)//rows
+    require(declared_chunks in (None, chunks), 'corrupt-output', 'EXR chunk count differs from geometry.')
     table_start = stream.tell()
     boundary = table_start + chunks*8
     require(boundary <= end, 'corrupt-output', 'Truncated EXR scanline table.')

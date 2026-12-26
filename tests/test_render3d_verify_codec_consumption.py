@@ -88,6 +88,17 @@ class CodecConsumption(unittest.TestCase):
                 self.assertEqual(refused.exception.report['category'], 'corrupt-output')
                 native.assert_not_called()
 
+    def test_optional_exr_chunk_count_must_agree_with_table(self):
+        original = self.original('ZIP')
+        offset, _ = chunk(original)
+        def with_count(count):
+            field = b'chunkCount\0int\0' + struct.pack('<ii', 4, count)
+            return (original[:8] + field + original[8:offset-8] +
+                    struct.pack('<Q', offset + len(field)) + original[offset:])
+        self.path.write_bytes(with_count(1))
+        verify_image(self.path, output=output('exr', 16), resolution=self.resolution)
+        self.refuse_before_native(with_count(2))
+
     def test_one_padding_byte_in_declared_codec_payload_is_refused(self):
         for codec in ('PIZ', 'B44', 'B44A', 'DWAA', 'DWAB'):
             with self.subTest(codec=codec):
@@ -139,6 +150,46 @@ class CodecConsumption(unittest.TestCase):
             with self.subTest(words=words), self.assertRaises(Render3DError) as refused:
                 _consume_dwa_ac(iter(words), 1)
             self.assertEqual(refused.exception.report['category'], 'corrupt-output')
+
+    def test_wide_png_verification_at_minimum_budget(self):
+        import png
+        path = self.path.with_suffix('.png')
+        width = 16384
+        for depth in (8, 16):
+            with self.subTest(depth=depth):
+                with path.open('wb') as stream:
+                    png.Writer(width, 1, greyscale=False, alpha=True, bitdepth=depth).write(
+                        stream, [[12, 34, 56, (1 << depth) - 1] * width])
+                options = dict(output=output('png', depth), resolution=[width, 1])
+                low, high = 0, 8 * 1024**2
+                while high - low > 1:
+                    middle = (low + high) // 2
+                    try:
+                        verify_image(path, memory_bytes=middle, **options)
+                    except Render3DError as error:
+                        self.assertEqual(error.report['category'], 'system-memory')
+                        low = middle
+                    else:
+                        high = middle
+                tracemalloc.start()
+                try:
+                    report = verify_image(path, memory_bytes=high, **options)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLessEqual(peak, high)
+                self.assertEqual(report['channels']['A']['minimum'], 1)
+
+    def test_png_reserves_inflate_state_and_output_before_construction(self):
+        import png
+        path = self.path.with_suffix('.png')
+        with path.open('wb') as stream:
+            png.Writer(1, 1, greyscale=False, alpha=True).write(stream, [[1, 2, 3, 255]])
+        with mock.patch.object(zlib, 'decompressobj') as inflater:
+            with self.assertRaisesRegex(Render3DError, 'inflate'):
+                verify_image(path, output=output(), resolution=[1, 1],
+                             memory_bytes=ZLIB_DECODER_STATE + 2 * (5 + 1) + 1)
+            inflater.assert_not_called()
 
     def test_tall_png_preview_keeps_one_bounded_output_buffer(self):
         import png

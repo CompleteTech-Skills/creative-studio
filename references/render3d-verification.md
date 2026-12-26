@@ -68,8 +68,10 @@ OpenEXR 3.5.4 and pypng 0.20220715.0 on Linux, without skips. These are syntheti
 PNG/EXR decoding and local contract tests, not Blender, GPU or production runs.
 The focused hosted workflow is
 `.github/workflows/render3d-verification.yml`, using
-`requirements-render3d-test.txt` and
-`PYTHONPATH=scripts python -m unittest discover -s tests -p test_render3d_verify.py -v`.
+`requirements-render3d-test.txt` on the repository's Linux workers.
+It requires nonempty suites from `test_render3d_verify.py`,
+`test_render3d_verify_codec_consumption.py` and
+`test_render3d_codec_compatibility.py` with zero skips.
 Only a retained hosted result on the corrected commit can establish that run's
 outcome. This change does not close issue #93, establish broader rendering or
 semantic acceptance, or replace controller-enforced native memory limits.
@@ -126,7 +128,17 @@ full-resolution sampling, and valid channel metadata. It applies the existing
 four-byte-per-decoded-sample estimate, or the stricter eight-byte preview
 estimate, before native construction. The encoded field layout follows the
 upstream [OpenEXR channel-list layout](https://openexr.com/en/latest/OpenEXRFileLayout.html#attribute-type-layouts).
-Native decoding retains its independent channel checks. The 1 MiB header cap
+Native decoding retains its independent channel checks.
+
+Header names, channel names and string values must be valid UTF-8. Preflight
+checks fixed attribute sizes, vector boundaries, required scanline metadata,
+enumerated values and any declared chunk count. It accepts ordinary string,
+numeric, vector, matrix, box, timecode, keycode and chromaticity metadata.
+Unknown attribute layouts and embedded previews (even under custom names)
+return `unsupported-feature`. OpenEXR 3.5.4 can terminate the process when
+its legacy Python reader converts a preview, even for a valid preview.
+The controller must enforce time limits for decoding, including DWA.
+The 1 MiB header cap
 and complete-file chunk accounting remain in force. These are admission and
 sample-size checks; no native allocator or peak-RSS bound was measured.
 
@@ -184,9 +196,14 @@ acceptance.
 ## Captured PNG extent and result-file materialization
 
 PNG admission updates CRCs incrementally from the chunk type and payload.
-During IDAT admission the input block, bounded inflate output and possible
-unconsumed input suffix share the working budget. Admission releases each
-payload before reading the next. The pixel decoder still uses its own buffers.
+IDAT admission reserves 64 KiB for zlib state, two copies of the bounded
+inflate output including its extra byte, and space for both an input block
+and a possible unconsumed suffix. Input blocks are capped at 64 KiB.
+The verifier releases this inflater before running pypng. Its separate
+decoder estimate includes adjacent compressed chunks, inflated and packed
+data, integer and float64 rows, 16-bit unpacking temporaries, reduction
+scratch and any retained preview. Small images also need decoder workspace,
+so a budget equal to the decoded sample size alone can be insufficient.
 The supported RGB/RGBA profile excludes optional suggested palettes (`PLTE`).
 
 Before reading a PNG chunk payload, the verifier checks its declared length
