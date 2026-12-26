@@ -74,6 +74,43 @@ class NativeImportTests(unittest.TestCase):
         license_read.assert_not_called()
         self.assertEqual(self.library.list_references(), [])
 
+    def test_cancellation_check_errors_are_not_blame_on_the_asset(self):
+        source = self.triangle_glb()
+        original = RigError('CALLER_DEADLINE', 'Caller deadline expired.', correction='Retry later.')
+
+        class Unreadable:
+            def __bool__(self):
+                raise ValueError('unreadable answer')
+
+        for answer in (original, ValueError('callback failed'), Unreadable(), True):
+            for operation in ('probe', 'import'):
+                for checkpoint in (1, 2):
+                    with self.subTest(answer=type(answer).__name__, operation=operation, checkpoint=checkpoint):
+                        calls = []
+
+                        def check():
+                            calls.append(None)
+                            if len(calls) < checkpoint:
+                                return False
+                            if isinstance(answer, Exception):
+                                raise answer
+                            return answer
+
+                        self.pipeline = ImportPipeline(self.library, cancelled=check)
+                        with self.assertRaises(RigError) as error:
+                            if operation == 'probe':
+                                self.pipeline.probe(source)
+                            else:
+                                self.import_source(source, fixture=True)
+                        if answer is original:
+                            self.assertIs(error.exception, original)
+                            self.assertEqual(error.exception.report['correction'], 'Retry later.')
+                        else:
+                            expected = 'LIBRARY_IMPORT_CANCELLED' if answer is True else 'ASSET_IMPORT_CANCEL_CHECK'
+                            self.assertEqual(error.exception.report['code'], expected)
+                            self.assertNotIn('Cannot process', error.exception.report['message'])
+        self.assertEqual(self.library.list_references(), [])
+
     def test_cancel_verified_native_glb_before_registration(self):
         source = self.triangle_glb()
         original = source.read_bytes()

@@ -1,6 +1,7 @@
 """Bounded, offline glTF 2.0 ingestion into the canonical AssetLibrary."""
 from contextlib import contextmanager
 from copy import deepcopy
+from functools import wraps
 import hashlib
 import json
 from pathlib import Path
@@ -25,6 +26,21 @@ VERSION = '1.0.0'
 # These extensions use retained node/material/texture indices and do not
 # introduce additional external resources or buffer offsets.
 EXTENSIONS = MATERIAL_EXTENSIONS | {'KHR_lights_punctual'}
+
+
+class _CancellationSignal(BaseException):
+    def __init__(self, error):
+        self.error = error
+
+
+def _propagate_cancellation(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except _CancellationSignal as signal:
+            raise signal.error from None
+    return wrapped
 
 
 @contextmanager
@@ -215,8 +231,26 @@ class ImportPipeline:
             self.limits['dependency_bytes'], self.limits['memory_bytes'] // 66)
 
     def _check_cancelled(self):
-        if self.cancelled is not None and self.cancelled():
-            raise RigError('LIBRARY_IMPORT_CANCELLED', 'Import cancelled before publication.', stage='asset-import')
+        if self.cancelled is None:
+            return
+        try:
+            answer = self.cancelled()
+        except RigError as exc:
+            raise _CancellationSignal(exc) from None
+        except Exception:
+            raise _CancellationSignal(RigError(
+                'ASSET_IMPORT_CANCEL_CHECK', 'The cancellation check failed.', stage='asset-import',
+                correction='Check the cancellation callback and retry.')) from None
+        try:
+            cancelled = bool(answer)
+        except Exception:
+            raise _CancellationSignal(RigError(
+                'ASSET_IMPORT_CANCEL_CHECK', 'The cancellation check failed.', stage='asset-import',
+                correction='Check the cancellation callback and retry.')) from None
+        if cancelled:
+            raise _CancellationSignal(RigError(
+                'LIBRARY_IMPORT_CANCELLED', 'Import cancelled before publication.', stage='asset-import',
+                correction='Retry when the import is no longer cancelled.'))
 
     def _snapshot(self, source, root, *, retained_bytes=0):
         total_limit = min(scene3d_import.MAX_SOURCE_BYTES, self.limits['dependency_bytes'])
@@ -228,6 +262,7 @@ class ImportPipeline:
         snapshot.pop('document')
         return snapshot
 
+    @_propagate_cancellation
     def probe(self, source):
         """Inspect declarations and report exact closure prior to geometry decoding."""
         with _private_diagnostics('source'):
@@ -250,6 +285,7 @@ class ImportPipeline:
         return self._import(None, identity, version, metadata, license_file, 1.0, True,
                             blender_fixture=True)
 
+    @_propagate_cancellation
     def _import(self, source, identity, version, metadata, license_file, unit_scale, fixture,
                 *, blender_fixture):
         self._check_cancelled()
