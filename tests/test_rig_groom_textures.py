@@ -23,6 +23,23 @@ def pixels(data):
 
 
 class GroomTextureTests(unittest.TestCase):
+    def test_strand_coverage_stays_connected_from_root_to_tip(self):
+        for width, height, seed in ((32, 64, 0), (17, 96, 1), (3, 64, 0)):
+            with self.subTest(width=width, height=height, seed=seed):
+                alpha = pixels(groom.generate_textures(
+                    width=width, height=height, seed=seed, strand_count=1)['alpha_opacity'])
+                rows = np.flatnonzero(alpha.any(axis=1))
+                self.assertGreater(len(rows), height // 2)
+                np.testing.assert_array_equal(rows, np.arange(rows[-1] + 1))
+
+    def test_strand_coverage_spans_the_height_of_a_short_card_texel(self):
+        width = 2048
+        alpha = pixels(groom.generate_textures(
+            width=width, height=2, seed=0, strand_count=1)['alpha_opacity'])
+        columns = np.flatnonzero(alpha[0])
+        self.assertGreater(len(columns), width // 24)
+        np.testing.assert_array_equal(columns, np.arange(columns[0], columns[-1] + 1))
+
     def test_flow_follows_strand_in_image_pixels(self):
         for width, height in ((1024, 64), (128, 512)):
             with self.subTest(width=width, height=height):
@@ -82,10 +99,10 @@ class GroomTextureTests(unittest.TestCase):
             self.assertEqual(collision.read_bytes(), b'concurrent output')
 
     def test_empty_opacity_is_rejected(self):
-        # Two columns contain only the transparent card edges. Even with more
-        # columns, a sparse strand can miss every sample after PNG rounding.
+        # Two columns contain only the transparent card edges. On a three-column
+        # card, seed 4 puts its single strand entirely in the faded edge.
         for args in ({'width': 2, 'height': 16, 'strand_count': 100},
-                     {'width': 3, 'height': 2, 'seed': 0, 'strand_count': 1}):
+                     {'width': 3, 'height': 2, 'seed': 4, 'strand_count': 1}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 groom.generate_textures(**args)
 
@@ -98,7 +115,7 @@ class GroomTextureTests(unittest.TestCase):
                 output = Path(tmp) / 'maps'
                 result = subprocess.run(
                     [sys.executable, str(ROOT / 'scripts/groom_textures.py'), str(output),
-                     '--width', str(width), '--height', '2', '--seed', '0',
+                     '--width', str(width), '--height', '2', '--seed', '4',
                      '--strand-count', str(count)], capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('error:', result.stderr)

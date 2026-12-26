@@ -10,9 +10,9 @@ opposite image-down. Treat these three maps as linear data. Albedo is an sRGB
 brown gradient with a darker root; use opacity separately for the cutout.
 The same inputs are byte-identical within the same NumPy/Pillow/zlib runtime;
 PNG compression bytes can differ between library versions or platforms.
-Width must be at least 3. If the sampled strands produce no visible 8-bit
-opacity, generation fails; increase the resolution or strand count, or try
-another seed.
+Strands are filtered over texel footprints. Width must be at least 3.
+If the filtered strands produce no visible 8-bit opacity, generation fails;
+increase the resolution or strand count, or try another seed.
 The CLI refuses existing output names, including symlinks. A write error can
 leave a partial set; remove those files before retrying.
 """
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import io
+from math import ceil
 import os
 from pathlib import Path
 
@@ -30,6 +31,12 @@ from PIL import Image
 def _smooth(value):
     value = np.clip(value, 0.0, 1.0)
     return value * value * (3.0 - 2.0 * value)
+
+
+def _profile_integral(distance):
+    """Integral of the soft cross-section from its center, in radius units."""
+    t = np.minimum(np.abs(distance), 1.0)
+    return np.copysign(t * (1 - t * t * (1 - .5 * t)), distance)
 
 
 def _png(values):
@@ -55,10 +62,15 @@ def generate_textures(*, width=256, height=512, seed=0, strand_count=80):
     rng = np.random.default_rng(seed)
     x = np.linspace(0, 1, width)[None, :]
     y = np.linspace(0, 1, height)[:, None]
+    x_edges = np.concatenate(([0.0], (x[0, :-1] + x[0, 1:]) * .5, [1.0]))
+    column_widths = np.diff(x_edges)
+    half_row = .5 / (height - 1)
+    row_top = np.maximum(y - half_row, 0)
+    row_height = np.minimum(y + half_row, 1) - row_top
+    ending_length = .12
     opacity = np.zeros((height, width))
     weight = np.zeros_like(opacity)
     slope_sum = np.zeros_like(opacity)
-    height_field = np.zeros_like(opacity)
     for _ in range(strand_count):
         center = rng.uniform(.08, .92)
         bend = rng.uniform(-.10, .10)
@@ -66,31 +78,45 @@ def generate_textures(*, width=256, height=512, seed=0, strand_count=80):
         phase = rng.uniform(0, 2 * np.pi)
         radius = rng.uniform(.004, .012)
         end = rng.uniform(.78, 1.0)
-        curve = center + bend * y + wave * (np.sin(np.pi * y + phase) - np.sin(phase))
-        slope = bend + np.pi * wave * np.cos(np.pi * y + phase)
-        # Soft cross-section and smooth individual strand endings.
-        distance = np.abs(x - curve) / radius
-        profile = _smooth(1 - distance)
-        ending = _smooth((end - y) / .12)
-        strand = profile * ending
-        opacity = 1 - (1 - opacity) * (1 - strand * .75)
-        weight += strand
-        slope_sum += strand * slope
-        height_field += strand
+        # Across all rows, the sine term can move the center by at most twice
+        # the wave amplitude. Skip columns outside the strand's reach.
+        reach = 2 * abs(wave) + radius
+        first = max(0, x_edges.searchsorted(center + min(0, bend) - reach, side='right') - 1)
+        stop = min(width, x_edges.searchsorted(center + max(0, bend) + reach))
+        columns = slice(first, stop)
+        edges = x_edges[first:stop + 1]
+        strand = np.zeros((height, stop - first))
+
+        # Integrate the profile exactly across each column at each sample.
+        # Along a row footprint, use midpoint samples close enough to track
+        # both the taper and a center moving up to half a radius per sample.
+        max_slope = abs(bend) + np.pi * abs(wave)
+        samples = ceil(max(2 / ending_length, 2 * max_slope / radius) / (height - 1))
+        for sample in range(samples):
+            v = row_top + row_height * ((sample + .5) / samples)
+            angle = np.pi * v + phase
+            curve = center + bend * v + wave * (np.sin(angle) - np.sin(phase))
+            integral = _profile_integral((edges - curve) / radius)
+            profile = np.maximum(np.diff(integral, axis=1), 0) * radius / column_widths[columns]
+            covered = profile * _smooth((end - v) / ending_length) / samples
+            strand += covered
+            slope_sum[:, columns] += covered * (bend + np.pi * wave * np.cos(angle))
+        opacity[:, columns] = 1 - (1 - opacity[:, columns]) * (1 - strand * .75)
+        weight[:, columns] += strand
 
     # Smoothly fade the card boundary, including the final tip row.
     edge = _smooth(np.minimum(x, 1 - x) / .08)
     tip = _smooth((1 - y) / .10)
     opacity *= edge * tip
     if not np.any(np.rint(np.clip(opacity, 0, 1) * 255)):
-        raise ValueError('sampled strands produce empty opacity; increase resolution or strand count, or try another seed')
+        raise ValueError('filtered strands produce empty opacity; increase resolution or strand count, or try another seed')
     slope = np.divide(slope_sum, weight, out=np.zeros_like(weight), where=weight > 1e-12)
     slope *= (width - 1) / (height - 1)
     length = np.sqrt(1 + slope * slope)
     flow = np.stack((.5 + .5 * slope / length, .5 + .5 / length,
                      np.full_like(opacity, .5)), axis=2)
     # Differentiate a bounded strand height in pixel space; image-down is -Y.
-    surface = np.clip(height_field, 0, 1) * edge * tip
+    surface = np.clip(weight, 0, 1) * edge * tip
     dy, dx = np.gradient(surface)
     nx, ny = -dx * 1.5, dy * 1.5
     nz = np.ones_like(surface)
