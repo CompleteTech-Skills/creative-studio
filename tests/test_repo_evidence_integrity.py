@@ -26,7 +26,9 @@ from production_sources import _path as delivery_path
 # Match paths in prose as well as standalone values, without matching URL paths.
 LOCAL_PATH = re.compile(
     r'(?<![\w./\\-])(?:'
-    r'/(?:home|Users|root|tmp|var|opt|mnt|private|Volumes|etc|usr|workspace)(?:/|$)'
+    # The documented assistant:/root reviewer and its sub-agents are IDs.
+    r'(?<!\bassistant:)/root(?:/|$)'
+    r'|/(?:home|Users|tmp|var|opt|mnt|private|Volumes|etc|usr|workspace)(?:/|$)'
     r'|[A-Za-z]:[/\\]|\\\\[^\\\s]+\\'
     r"|(?<!:)//[^/\\\s<>\"'`]+/[^/\\\s<>\"'`]+"
     r"|file:(?://[^/\\\s<>\"'`]*/|/(?!/))"
@@ -251,6 +253,14 @@ class EvidenceAuditBehavior(unittest.TestCase):
         self.assertFalse(contains_local_path({'url': 'https://example.org/a', 'path': 'examples/a.json'}))
 
     def test_colon_delimited_receipt_paths(self):
+        reviewer = 'assistant:/root'
+        for identity in (reviewer, reviewer + '/validation/sub-agent'):
+            with self.subTest(identity=identity):
+                self.assertFalse(contains_local_path({'reviewer': identity}))
+        output = 'output:/root' + '/file'
+        self.assertTrue(contains_local_path(output))
+        self.assertTrue(contains_local_path(f'{reviewer}/validation {output}'))
+        self.assertTrue(contains_local_path('otherassistant:/root' + '/file'))
         for path in ('/' + 'home' + '/operator/render.png', '/tmp/render.png',
                      'C:' + '/exports/render.png', 'file:///exports/render.png'):
             with self.subTest(path=path):
