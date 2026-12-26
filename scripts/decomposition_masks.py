@@ -210,6 +210,10 @@ def identify_foreground(image, mode='auto', supplied=None, base=None, key=None, 
             method, confidence, needs_review = 'edge-connected-solid', fraction, True
             warnings.extend(detail['warnings'])
             warnings.append('Background membership is inferred; source RGB is never decontaminated or repainted.')
+            if mode == 'auto' and not count(mask):
+                mask = support
+                method, confidence, needs_review = 'unresolved-complex-background', 0.0, True
+                warnings.append('Automatic background removal found no foreground; source retained for manual review and selection.')
         else:
             mask = support
             method, confidence, needs_review = 'unresolved-complex-background', 0.0, True
