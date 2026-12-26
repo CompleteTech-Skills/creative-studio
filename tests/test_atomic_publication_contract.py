@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class PublicationContractTests(unittest.TestCase):
     def test_drive_limitation_is_described_as_unsupported_operation(self):
         text = ' '.join((ROOT / 'references/atomic-publication.md').read_text(encoding='utf-8').split())
-        self.assertIn('If the drive does not support the operation, publication fails with a drive diagnostic', text)
+        self.assertIn('When the drive explicitly rejects the operation as unsupported, choose a folder on another drive', text)
+        self.assertIn('glibc can return `EINVAL` for a missing `renameat2` system call', text)
+        self.assertIn('Switching drives can help only if the system supports exclusive rename', text)
 
     def test_windows_delivery_has_no_skips_for_posix_only_tests(self):
         path = ROOT / 'tests/test_atomic_unsupported.py'

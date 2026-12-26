@@ -7,12 +7,19 @@ operations. Optional `source_dir_fd` and `destination_dir_fd` must be supplied
 together, identify open directories, and use basenames without traversal.
 
 Publication requires a drive and operating system that support an atomic
-exclusive rename, so a destination is never replaced. If the drive does not
-support the operation, publication fails with a drive diagnostic; choose a
-folder on another drive. Some network or WSL-mounted drives may lack this
-support. If the operating system or C library lacks the operation, publication
-reports that it is unavailable on the system. No fallback rename is used, and
-support is not checked before staging work begins.
+exclusive rename, so a destination is never replaced. When the drive
+explicitly rejects the operation as unsupported, choose a folder on another
+drive. Some network or WSL-mounted drives may lack this support. A missing C
+library function or an explicit `ENOSYS` indicates that the operation is
+unavailable on the system.
+
+On Linux, `EINVAL` can mean that the destination is inside the source directory.
+Publication preserves that error if the destination is nested or ancestry cannot
+be checked. Otherwise, the system or drive may lack support for exclusive rename.
+glibc can return `EINVAL` for a missing `renameat2` system call when flags are
+set. Switching drives can help only if the system supports exclusive rename.
+Publication never falls back to a replacing rename or checks support before
+staging begins.
 
 New publishers use this additive API:
 

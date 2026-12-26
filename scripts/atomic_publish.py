@@ -9,6 +9,8 @@ import stat
 _UNAVAILABLE_MESSAGE = 'atomic exclusive directory publication is unavailable on this system'
 _UNSUPPORTED_MESSAGE = ("This drive can't publish without the risk of replacing something; "
                         "choose a folder on another drive.")
+_AMBIGUOUS_MESSAGE = ("The system or drive may lack support for atomic exclusive rename. "
+                      "Try another drive only if the system supports this operation.")
 
 
 def _windows_rename_error(error, destination):
@@ -117,9 +119,12 @@ def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_di
         error = ctypes.get_errno()
         if error == errno.ENOSYS:
             raise OSError(errno.ENOTSUP, _UNAVAILABLE_MESSAGE, str(destination))
-        if error in (errno.ENOTSUP, errno.EOPNOTSUPP) or (
-                error == errno.EINVAL and not _destination_inside_source(
-                    stage, destination, source_dir_fd, destination_dir_fd)):
+        if error == errno.EINVAL and not _destination_inside_source(
+                stage, destination, source_dir_fd, destination_dir_fd):
+            # With RENAME_NOREPLACE, glibc can translate ENOSYS to EINVAL.
+            message = _AMBIGUOUS_MESSAGE if sys.platform.startswith('linux') else _UNSUPPORTED_MESSAGE
+            raise OSError(errno.ENOTSUP, message, str(destination))
+        if error in (errno.ENOTSUP, errno.EOPNOTSUPP):
             raise OSError(errno.ENOTSUP, _UNSUPPORTED_MESSAGE, str(destination))
         raise OSError(error, os.strerror(error), str(destination))
 

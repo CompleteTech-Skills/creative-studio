@@ -28,19 +28,21 @@ class StorageTests(unittest.TestCase):
         self.library = fixture.library
         self.root = fixture.root
 
-    def test_new_library_reports_unsupported_drive(self):
+    def test_new_library_reports_exclusive_rename_failures(self):
         if not sys.platform.startswith('linux'):
             return
         import atomic_publish
         from test_atomic_unsupported import FailedOperation
         import errno
         from unittest import mock
-        library = mock.Mock(renameat2=FailedOperation(errno.EINVAL))
-        with patch.object(atomic_publish.ctypes, 'CDLL', return_value=library):
-            with self.assertRaises(RigError) as caught:
-                AssetLibrary(self.root / 'unsupported-drive', create=True)
-        self.assertEqual(caught.exception.report['code'], 'LIBRARY_DURABILITY')
-        self.assertIn('drive', str(caught.exception).lower())
+        for error, advice in ((errno.EINVAL, 'system or drive may lack support'),
+                              (errno.EOPNOTSUPP, 'choose a folder on another drive')):
+            library = mock.Mock(renameat2=FailedOperation(error))
+            with self.subTest(error=error), patch.object(atomic_publish.ctypes, 'CDLL', return_value=library):
+                with self.assertRaises(RigError) as caught:
+                    AssetLibrary(self.root / f'unsupported-{error}', create=True)
+                self.assertEqual(caught.exception.report['code'], 'LIBRARY_DURABILITY')
+                self.assertIn(advice, str(caught.exception))
 
     def register(self):
         return self.fixture.register()

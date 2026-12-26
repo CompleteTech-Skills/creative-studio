@@ -42,7 +42,13 @@ class UnsupportedRenameTests(unittest.TestCase):
                                     else:
                                         atomic._rename_no_replace(source, root / 'destination')
                             self.assertEqual(caught.exception.errno, errno.ENOTSUP)
-                            self.assertIn('drive', str(caught.exception).lower())
+                            message = caught.exception.strerror
+                            if error == errno.EINVAL:
+                                self.assertIn('system or drive may lack support', message)
+                                self.assertIn('another drive only if', message)
+                            else:
+                                self.assertIn('choose a folder on another drive', message)
+                                self.assertNotIn('system', message)
                             self.assertEqual(source.read_bytes(), b'payload')
                             self.assertFalse((root / 'destination').exists())
             finally:
