@@ -10,6 +10,7 @@ The reference renderer turns a validated production project into indexed RGBA PN
 - [Resume, dependency reuse, and resource bounds](#resume-dependency-reuse-and-resource-bounds)
 - [Review actual output locally](#review-actual-output-locally)
 - [Portable editor handoff](#portable-editor-handoff)
+- [Synthetic foley](#synthetic-foley)
 - [Reproduce focused checks](#reproduce-focused-checks)
 
 ## Render a shot or scene
@@ -176,9 +177,43 @@ The numbered sequence provides editable animation pixels. The ORA files provide 
 
 The optional `--exercise-krita` runs the available executable through its documented [export command](https://docs.krita.org/en/reference_manual/linux_command_line.html), with temporary configuration/cache/data directories and offscreen Qt. It installs no application. It records version, commands, diagnostics, exported evidence, and results in `consumer-integration.json`. If the executable is unavailable, the report says `not-performed`; adapter success does not become an integration result. Even successful drawing import/export leaves `timeline_integration: not-performed` until the actual animation timeline import is separately exercised. Visual acceptance remains a separate review in every case.
 
+## Synthetic foley
+
+`production_foley.py` computes short sound effects from a seed and places them on a scene's footfalls and prop handoffs. No recording is used:
+
+```bash
+python scripts/production_sources.py restore-pilot --destination output/milo-luma
+python scripts/production_foley.py cues \
+  --project output/milo-luma \
+  --scene seed-exchange \
+  --destination work/seed-foley --seed 7 --footstep footstep_stone
+
+python scripts/production_foley.py synthesize \
+  --sound chime_gentle --seed 7 --sample-rate 48000 --duration-s 1.5 \
+  --destination work/chime.wav
+```
+
+The sounds are `footstep_soft`, `footstep_stone`, `prop_handoff_tap`, `servo_whir` and `chime_gentle`. Each is a mono 16-bit WAV at 24 or 48 kHz, from 0.01 to 10 seconds long. It starts and ends at zero, its samples sum to zero, and it peaks at -12 dBFS. The same sound, seed, rate and duration give the same bytes on every platform. `synthesize` is the way to get the servo and the chime, which no authored event asks for.
+
+`cues` reads the project and never changes it. It writes a new folder with `cue-sheet.json` and one WAV per shot that has events. A shot gets a single track however many steps it has, because a render mixes at most 32 tracks for a whole scene.
+
+- **Footfalls:** a sound starts on the first frame of each `foot` contact of a visible character. A foot that stays down across a loop or a cut between clips does not sound again. A foot that is already down when a shot opens is silent, unless its looping clip shows that it has just landed.
+- **Handoffs:** `prop_handoff_tap` starts on the frame of each ownership change of a prop.
+- **Rate:** the WAVs use the rate of the audio already in the scene, or 48 kHz when it has none.
+- **Evidence:** `cues` in the sheet lists each event's frame, source, sound, seed and samples. Every track's provenance has the origin `synthetic-foley`.
+
+To use the sheet, work on a copy of the project:
+
+1. Copy the sheet's `audio` folder into the project.
+2. Append `shots.<shot-id>.audio` from the sheet to the `audio` list of that shot in its scene file.
+3. Put the scene file's new SHA-256 in `project.json`, then run `production.py validate`.
+
+This changes the shot, so its reviews need renewal. Lower `gain` in a record to make its track quieter; run `cues` again with another seed for different steps. Nobody has listened to the result, so listen before approving it.
+
 ## Reproduce focused checks
 
 ```bash
+python -m unittest discover -s tests -p 'test_production_foley.py' -v
 python -m unittest discover -s tests -p 'test_production_render.py' -v
 python -m unittest discover -s tests -p 'test_production_adapter.py' -v
 python -m unittest discover -s tests -p 'test_production_preview.py' -v

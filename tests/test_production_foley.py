@@ -1,0 +1,422 @@
+"""Seeded foley samples, and their placement on the events of synthetic 2D projects."""
+from array import array
+import contextlib
+import copy
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import traceback
+import unittest
+from unittest import mock
+import wave
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import production_foley as foley
+from production_contracts import load_project, validate_structure
+from production_fixture import build_fixture_project, refresh_project_hashes
+from production_render import audio_fixture, render_scene, sample_at_frame, validate_render
+from rig_errors import RigError
+
+# Recorded on Linux. Only exactly rounded arithmetic is used, so every platform must agree.
+GOLDEN = {
+    ('footstep_soft', 24000): '1fc03455b5b4b177c3bf6035eb7a4862793f6b60792ec3e37b33748be1d7d4b7',
+    ('footstep_soft', 48000): 'f1cb22bb5bc34015a90f8452661db415ded7bc01017c7251cf0756dd61ff195f',
+    ('footstep_stone', 24000): 'dc1fe906b893807e855d0f1c1c3b3e20c4db26244d38a89e37fdd87bb461361f',
+    ('footstep_stone', 48000): 'd74ffaf74258e36db7108bd8c7e85b3657ee7d25382f4dc5b841f114d1f4ada7',
+    ('prop_handoff_tap', 24000): '30b7bffcbe72f8fe1ed2ee834e44bf1fdb43635eafa61eb8a825a868b4fd6c57',
+    ('prop_handoff_tap', 48000): 'd482540791eb3fc24711265b79464bc83755ed2146fc545b9c117e6017a6d38f',
+    ('servo_whir', 24000): '2912445908bfe0afbd62e796114e2a3b14702eb507a6f68bf469ece1c50028f3',
+    ('servo_whir', 48000): 'a7cb6d493c9fcce7beb5baf617d325d67f07c1a24e53ce991baf2d8c47358fc0',
+    ('chime_gentle', 24000): '95a345b582ad216c1ae867de28a114efa73a6175d1fc3237326ef28ff2dca07d',
+    ('chime_gentle', 48000): 'd17104069c6a06d304b41e77219d04260af91ecdf412514ae2c7d4f6618ca753',
+}
+
+
+def crest(samples):
+    return max(map(abs, samples)) / math.sqrt(sum(value * value for value in samples) / len(samples))
+
+
+def brightness(samples, rate):
+    """Zero crossings per second."""
+    return sum((a < 0) != (b < 0) for a, b in zip(samples, samples[1:])) * rate / len(samples)
+
+
+class SynthesisTests(unittest.TestCase):
+    def test_every_sound_is_exact_unclipped_centered_and_silent_at_both_ends(self):
+        for sound in foley.SOUNDS:
+            for rate in foley.SAMPLE_RATES:
+                for duration in (.01, 1 / 60, .1, .25, 1.0004, None):
+                    with self.subTest(sound=sound, rate=rate, duration=duration):
+                        samples = foley.synthesize(sound, seed=5, sample_rate=rate, duration_s=duration)
+                        seconds = foley.SOUNDS[sound][1] if duration is None else duration
+                        self.assertEqual(round(seconds * rate), len(samples))
+                        self.assertEqual(0, sum(samples))
+                        self.assertEqual((0, 0), (samples[0], samples[-1]))
+                        peak = max(map(abs, samples))
+                        self.assertAlmostEqual(foley.PEAK, peak, delta=1)
+                        # No step into the sound or out of it.
+                        edge = max(2, min(rate // 1000, len(samples) // 100))
+                        self.assertLess(max(map(abs, samples[:2])), peak * .06)
+                        self.assertLess(max(map(abs, samples[-edge:])), peak * .02)
+
+    def test_a_sound_decays_and_a_long_clip_ends_in_true_silence(self):
+        for sound in ('footstep_soft', 'footstep_stone', 'prop_handoff_tap', 'chime_gentle'):
+            with self.subTest(sound=sound):
+                samples = foley.synthesize(sound, seed=2, duration_s=8)
+                parts = [max(map(abs, samples[start:start + 9600])) for start in range(0, len(samples), 9600)]
+                self.assertEqual(foley.PEAK, max(parts[0], foley.PEAK - 1))
+                self.assertTrue(all(b <= a for a, b in zip(parts, parts[1:])), parts)
+                self.assertEqual(0, parts[-1])
+        motor = foley.synthesize('servo_whir', duration_s=2)
+        self.assertGreater(max(map(abs, motor[48000:50000])), foley.PEAK // 3)
+
+    def test_the_sounds_differ_in_the_way_their_names_say(self):
+        def bright(sound):
+            return sum(brightness(foley.synthesize(sound, seed=seed, duration_s=.05), 48000) for seed in range(6))
+        self.assertGreater(bright('footstep_stone'), 2 * bright('footstep_soft'))
+        self.assertGreater(crest(foley.synthesize('footstep_stone')), 2 * crest(foley.synthesize('servo_whir')))
+
+    def test_short_clicks_are_tamed(self):
+        for sound in ('footstep_soft', 'footstep_stone', 'prop_handoff_tap', 'servo_whir'):
+            tamed = foley.synthesize(sound, seed=1)
+            with mock.patch.dict(foley.SOUNDS, {sound: (*foley.SOUNDS[sound][:3], 0.0)}):
+                plain = foley.synthesize(sound, seed=1)
+            with self.subTest(sound=sound):
+                self.assertLess(crest(tamed), crest(plain) * .92)
+
+    def test_the_seed_decides_every_byte(self):
+        seen = set()
+        for sound in foley.SOUNDS:
+            for rate in foley.SAMPLE_RATES:
+                payload = foley.wav_bytes(foley.synthesize(sound, seed=7, sample_rate=rate), rate)
+                again = foley.wav_bytes(foley.synthesize(sound, seed=7, sample_rate=rate), rate)
+                other = foley.wav_bytes(foley.synthesize(sound, seed=8, sample_rate=rate), rate)
+                self.assertEqual(payload, again)
+                self.assertNotEqual(payload, other)
+                digest = hashlib.sha256(payload).hexdigest()
+                with self.subTest(sound=sound, rate=rate):
+                    self.assertEqual(GOLDEN.get((sound, rate)), digest)
+                seen.add(digest)
+        self.assertEqual(10, len(seen))
+
+    def test_the_platform_math_library_is_not_used(self):
+        class Exact:
+            pi, fsum, floor = math.pi, math.fsum, math.floor
+        with mock.patch.object(foley, 'math', Exact):
+            for sound in foley.SOUNDS:
+                foley.synthesize(sound)
+
+    def test_series_match_the_real_functions(self):
+        for frequency in (20, 440, 7999, 12000):
+            cosine, sine = foley._turn(frequency, 24000)
+            self.assertAlmostEqual(math.cos(math.tau * frequency / 24000), cosine, delta=1e-12)
+            self.assertAlmostEqual(math.sin(math.tau * frequency / 24000), sine, delta=1e-12)
+        for seconds in (1e-5, .001, .5, 60):
+            self.assertAlmostEqual(math.exp(-1 / (seconds * 24000)), foley._decay(seconds, 24000), delta=1e-12)
+
+    def test_unsupported_requests_are_refused(self):
+        for code, options in (('FOLEY_SOUND', {'sound': 'thunder'}), ('FOLEY_SOUND', {'sound': ['x']}),
+                              ('FOLEY_SEED', {'seed': -1}), ('FOLEY_SEED', {'seed': 2 ** 32}),
+                              ('FOLEY_SEED', {'seed': True}), ('FOLEY_SEED', {'seed': '1'}),
+                              ('FOLEY_RATE', {'sample_rate': 44100}), ('FOLEY_RATE', {'sample_rate': 48000.0}),
+                              ('FOLEY_DURATION', {'duration_s': 0}), ('FOLEY_DURATION', {'duration_s': .0099}),
+                              ('FOLEY_DURATION', {'duration_s': 10.1}), ('FOLEY_DURATION', {'duration_s': math.nan}),
+                              ('FOLEY_DURATION', {'duration_s': math.inf}), ('FOLEY_DURATION', {'duration_s': True}),
+                              ('FOLEY_DURATION', {'duration_s': '1'})):
+            with self.subTest(**options), self.assertRaises(RigError) as caught:
+                foley.synthesize(**{'sound': 'chime_gentle', **options})
+            self.assertEqual(code, caught.exception.report['code'])
+
+
+class CueTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='hatch-foley-')
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        self.root = self.home / 'project'
+        build_fixture_project(self.root)
+
+    def read(self, name):
+        return json.loads((self.root / name).read_text(encoding='utf-8'))
+
+    def write(self, name, value):
+        (self.root / name).write_text(json.dumps(value), encoding='utf-8')
+        refresh_project_hashes(self.root)
+
+    @contextlib.contextmanager
+    def edit(self, name):
+        value = self.read(name)
+        yield value
+        self.write(name, value)
+
+    def feet(self, *spans, mode='once', actor='a', duration=12):
+        """Give one actor foot contacts, given as (start, end) or (start, end, component, anchor)."""
+        with self.edit(f'idle-{actor}.json') as clip:
+            clip['mode'], clip['duration_frames'] = mode, duration
+            clip['completion'] = 'loop' if mode == 'loop' else 'hold'
+            clip['exit_points'] = [{'frame': duration - 1, 'pose': 'standing'}]
+            clip['tracks'] = {}
+            clip['events'] = [event for event in clip['events'] if event['frame'] < duration]
+            clip['interruptions'] = {**clip['interruptions'], 'policy': 'any', 'frames': []}
+            clip['contacts'] = [{'start_frame': span[0], 'end_frame': span[1], 'kind': 'foot', 'target': 'ground',
+                                  'component': (*span, 'body', 'foot')[2], 'anchor': (*span, 'body', 'foot')[3]}
+                                 for span in spans]
+
+    def steps(self, shot='exchange', actor='a'):
+        events = foley.shot_events(load_project(self.root), shot)
+        return [event['frame'] for event in events if event.get('instance') == actor]
+
+    def speak(self, rate=24000, shot=0, identity='line', start=0):
+        audio = audio_fixture(self.root / 'audio' / (identity + '.wav'), duration_frames=4, sample_rate=rate)
+        with self.edit('first-scene.json') as scene:
+            scene['shots'][shot]['audio'].append({
+                'id': identity, 'speaker': 'a', 'text': 'Hello.', 'gain': 1, 'start_frame': start,
+                'file': {'path': f'audio/{identity}.wav', 'sha256': audio['sha256']}, 'duration_frames': 4,
+                'provenance': audio['provenance'], 'mouth_cues': []})
+
+    def second_shot(self):
+        with self.edit('first-scene.json') as scene:
+            scene['shots'].append({**copy.deepcopy(scene['shots'][0]), 'id': 'answer'})
+
+    def export(self, **options):
+        folder = Path(tempfile.mkdtemp(dir=self.home)) / 'cues'
+        result = foley.export_cues(self.root, folder, **(options or {'scene_id': 'first-scene'}))
+        return result, json.loads((folder / 'cue-sheet.json').read_text(encoding='utf-8')), folder
+
+    def rejects(self, code, call, *args, **options):
+        """Expect one coded error that names no local path, also in chained errors and tracebacks."""
+        with self.assertRaises(RigError) as caught:
+            call(*args, **options)
+        error = caught.exception
+        self.assertEqual((code, 'foley'), (error.report['code'], error.report['stage']))
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        shown = json.dumps(error.report) + ''.join(traceback.format_exception_only(type(error), error))
+        self.assertNotIn(self.home.name, shown)
+        return error.report
+
+    def test_footfalls_follow_the_contacts_of_the_clip(self):
+        self.feet((3, 6), (8, 12))
+        self.assertEqual([3, 8], self.steps())
+        self.assertEqual([], self.steps(actor='b'))
+
+    def test_a_looping_walk_steps_once_per_contact_in_every_cycle(self):
+        self.feet((0, 3), (3, 6, 'hand', 'grip'), mode='loop', duration=7)
+        self.assertEqual([0, 3, 7, 10], self.steps())
+
+    def test_a_planted_foot_makes_no_sound(self):
+        for spans, mode in ((((0, 12),), 'once'), (((0, 12),), 'loop'), (((9, 12), (0, 3)), 'loop'),
+                            (((0, 5), (5, 12)), 'once')):
+            with self.subTest(spans=spans, mode=mode):
+                build_fixture_project(self.root)
+                self.feet(*spans, mode=mode)
+                self.assertEqual([9] if (9, 12) in spans else [], self.steps())
+
+    def test_a_cut_between_clips_is_not_a_step(self):
+        self.feet((2, 12))
+        with self.edit('first-scene.json') as scene:
+            scene['shots'][0]['duration_frames'] = 30
+            clips = scene['shots'][0]['instances'][0]['clips']
+            clips[0]['end_frame'] = 12
+            clips.append({**clips[0], 'start_frame': 12, 'end_frame': 24})
+        # The foot lifts on frame 12 because the second clip starts with it raised.
+        self.assertEqual([2, 14], self.steps())
+        with self.edit('idle-a.json') as clip:
+            clip['contacts'][-1]['start_frame'] = 0
+        self.assertEqual([], self.steps())
+
+    def test_a_hidden_actor_makes_no_sound(self):
+        self.feet((3, 6), (8, 12))
+        with self.edit('first-scene.json') as scene:
+            scene['shots'][0]['instances'][0]['tracks'] = {'root': {'visible': {
+                'interpolation': 'step', 'keys': [{'frame': 0, 'value': False}, {'frame': 5, 'value': True}]}}}
+        self.assertEqual([8], self.steps())
+
+    def test_a_handoff_is_heard_when_the_prop_changes_owner(self):
+        result, sheet, folder = self.export()
+        self.assertEqual({'exchange': 1}, result['cues'])
+        cue = sheet['shots']['exchange']['cues'][0]
+        self.assertEqual((6, 'handoff', 'cup-object', 'handoff', 'prop_handoff_tap', 24000),
+                         tuple(cue[key] for key in ('frame', 'event', 'prop', 'interaction', 'sound', 'start_sample')))
+        # The listed seed and length recreate the sound on their own.
+        with wave.open(str(folder / sheet['shots']['exchange']['audio'][0]['file']['path'])) as source:
+            mixed = array('h', source.readframes(source.getnframes()))
+        if sys.byteorder != 'little':
+            mixed.byteswap()
+        alone = foley.synthesize('prop_handoff_tap', seed=cue['seed'], duration_s=cue['sample_count'] / 48000)
+        self.assertEqual(alone, mixed[:len(alone)])
+        self.assertFalse(any(mixed[len(alone):]))
+
+    def test_records_fit_the_contract_and_render_at_the_exact_samples(self):
+        self.feet((3, 6), (8, 12))
+        self.feet((3, 9), actor='b')
+        self.speak()
+        self.second_shot()
+        with self.edit('project.json') as project:
+            project['render'].update(width=32, height=20, fps={'numerator': 30000, 'denominator': 1001})
+        result, sheet, folder = self.export(scene_id='first-scene', seed=9, footstep='footstep_stone')
+        self.assertEqual({'exchange': 4, 'answer': 4}, result['cues'])
+        self.assertEqual(24000, sheet['sample_rate'])  # follows the dialogue
+        payloads = {name: (folder / name).read_bytes() for name in result['files'][1:]}
+        self.assertEqual(2, len(payloads))
+        with self.edit('first-scene.json') as scene:
+            for shot in scene['shots']:
+                for record in sheet['shots'][shot['id']]['audio']:
+                    validate_structure(record, 'audio')
+                    self.assertEqual('synthetic-foley', record['provenance']['origin'])
+                    self.assertEqual('synthetic-foley', record['provenance']['operation']['kind'])
+                    self.assertIsNone(record['speaker'])
+                    self.assertEqual('[footsteps, prop handoff]', record['text'])
+                    shot['audio'].append(record)
+                shot['audio'] = [item for item in shot['audio'] if item['id'] == 'foley']
+        for name, payload in payloads.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_bytes(payload)
+        manifest = render_scene(load_project(self.root), 'first-scene', self.home / 'render', track_layers=False)
+        validate_render(self.home / 'render')
+        self.assertEqual(0, manifest['audio']['clipped_samples'])
+        with wave.open(str(self.home / 'render' / 'audio.wav')) as source:
+            stereo = array('h', source.readframes(source.getnframes()))
+        if sys.byteorder != 'little':
+            stereo.byteswap()
+        left = stereo[::2]
+        fps = {'numerator': 30000, 'denominator': 1001}
+        for offset in (0, 12):
+            start, before = (sample_at_frame(offset + frame, 24000, fps) for frame in (3, 0))
+            self.assertFalse(any(left[before:start]))
+            self.assertTrue(any(left[start:start + 48]))
+        self.assertFalse(left[-1])
+
+    def test_a_long_walk_stays_within_the_tracks_a_render_mixes(self):
+        self.feet((0, 1), (2, 3), mode='loop', duration=4)
+        with self.edit('first-scene.json') as scene:
+            shot = scene['shots'][0]
+            shot['duration_frames'] = 100
+            shot['instances'][0]['clips'][0]['end_frame'] = 100
+            prop = shot['props'][0]
+            prop.update(owner='b', attachment=prop['ownership'][0]['attachment'], ownership=[])
+            shot['interactions'] = []
+        result, sheet, _ = self.export(scene_id='first-scene')
+        self.assertEqual({'exchange': 50}, result['cues'])
+        self.assertEqual(1, len(sheet['shots']['exchange']['audio']))
+        self.assertEqual('[footsteps]', sheet['shots']['exchange']['audio'][0]['text'])
+        self.assertEqual(50, len({cue['seed'] for cue in sheet['shots']['exchange']['cues']}))
+
+    def test_a_sound_on_the_last_frame_still_fades_out(self):
+        self.feet((11, 12))
+        _, sheet, _ = self.export(shot_id='exchange')
+        shot = sheet['shots']['exchange']
+        self.assertEqual((6, 6), (shot['audio'][0]['start_frame'], shot['audio'][0]['duration_frames']))
+        self.assertEqual((44000, 4000), (shot['cues'][-1]['start_sample'], shot['cues'][-1]['sample_count']))
+
+    def test_many_simultaneous_sounds_are_turned_down_not_cut_off(self):
+        bundle = load_project(self.root)
+        events = [{'frame': 2, 'event': 'foot_contact', 'instance': 'a', 'component': 'body', 'anchor': f'foot-{n}'}
+                  for n in range(24)]
+        track, payload = foley._track(bundle, bundle['shots']['exchange'], events, 'footstep_soft', 1, 24000)
+        samples = array('h', payload[44:])
+        if sys.byteorder != 'little':
+            samples.byteswap()
+        self.assertAlmostEqual(foley.MAX_PEAK, max(map(abs, samples)), delta=1)
+        self.assertEqual(0, sum(samples))
+        self.assertEqual(24, len(track['cues']))
+
+    def test_the_same_seed_repeats_every_byte_and_another_seed_does_not(self):
+        self.feet((3, 6), (8, 12))
+        first, sheet, _ = self.export(scene_id='first-scene', seed=4)
+        again, same, _ = self.export(scene_id='first-scene', seed=4)
+        other, _, _ = self.export(scene_id='first-scene', seed=5)
+        self.assertEqual((first, sheet), (again, same))
+        self.assertNotEqual(first['files'][1:], other['files'][1:])
+
+    def test_targets_and_rates_that_cannot_work_are_refused(self):
+        bundle = load_project(self.root)
+        for code, options in (('FOLEY_TARGET', {}), ('FOLEY_TARGET', {'scene_id': 'first-scene', 'shot_id': 'exchange'}),
+                              ('FOLEY_TARGET', {'scene_id': 'nowhere'}), ('FOLEY_TARGET', {'shot_id': 'nowhere'}),
+                              ('FOLEY_EMPTY', {'shot_id': 'reuse'}), ('FOLEY_SEED', {'shot_id': 'exchange', 'seed': -1}),
+                              ('FOLEY_RATE', {'shot_id': 'exchange', 'sample_rate': 44100}),
+                              ('FOLEY_SOUND', {'shot_id': 'exchange', 'footstep': 'chime_gentle'})):
+            with self.subTest(**options):
+                self.rejects(code, foley.cue_sheet, bundle, **options)
+        self.speak()
+        self.rejects('FOLEY_RATE', foley.cue_sheet, load_project(self.root), shot_id='exchange', sample_rate=48000)
+        self.speak(rate=16000, identity='other', start=5)
+        self.rejects('FOLEY_RATE', foley.cue_sheet, load_project(self.root), shot_id='exchange')
+
+    def test_a_second_foley_track_and_a_full_scene_are_refused(self):
+        self.speak()
+        with self.edit('first-scene.json') as scene:
+            audio = scene['shots'][0]['audio']
+            audio += [{**audio[0], 'id': f'line-{index}'} for index in range(30)]
+        self.export()
+        with self.edit('first-scene.json') as scene:
+            audio = scene['shots'][0]['audio']
+            audio.append({**audio[0], 'id': 'line-30'})
+        self.rejects('FOLEY_LIMIT', foley.cue_sheet, load_project(self.root), scene_id='first-scene')
+        with self.edit('first-scene.json') as scene:
+            scene['shots'][0]['audio'] = [{**scene['shots'][0]['audio'][0], 'id': 'foley'}]
+        self.rejects('FOLEY_EXISTS', foley.cue_sheet, load_project(self.root), scene_id='first-scene')
+
+    def test_limits_on_events_and_track_length(self):
+        bundle = load_project(self.root)
+        with mock.patch.object(foley, 'MAX_CUES', 0):
+            self.rejects('FOLEY_LIMIT', foley.cue_sheet, bundle, shot_id='exchange')
+        with mock.patch.object(foley, 'MAX_TRACK_SECONDS', .1):
+            self.rejects('FOLEY_LIMIT', foley.cue_sheet, bundle, shot_id='exchange')
+
+    def test_failures_name_no_local_path_and_leave_nothing_behind(self):
+        target = self.home / 'new' / 'cues'
+        self.rejects('FOLEY_PROJECT', foley.export_cues, self.home / 'missing', target, shot_id='exchange')
+        (self.home / 'taken').write_text('mine', encoding='utf-8')
+        self.rejects('FOLEY_EXISTS', foley.export_cues, self.root, self.home / 'taken', shot_id='exchange')
+        self.rejects('FOLEY_EXISTS', foley.write_sound, 'chime_gentle', self.home / 'taken')
+        self.rejects('FOLEY_OUTPUT', foley.write_sound, 'chime_gentle', self.home / 'taken' / 'below.wav')
+        self.rejects('FOLEY_OUTPUT', foley.write_sound, 'chime_gentle', str(self.home / 'x\0.wav'))
+        with mock.patch.object(foley, '_rename_no_replace', side_effect=OSError(28, 'full', str(self.home))):
+            self.rejects('FOLEY_OUTPUT', foley.export_cues, self.root, target, shot_id='exchange')
+        self.assertEqual([], list((self.home / 'new').iterdir()))
+        self.assertEqual('mine', (self.home / 'taken').read_text(encoding='utf-8'))
+        self.speak()
+        bundle = load_project(self.root)
+        for damage in (b'RIFF', b''):
+            (self.root / 'audio' / 'line.wav').write_bytes(damage)
+            self.rejects('FOLEY_PROJECT_AUDIO', foley.cue_sheet, bundle, shot_id='exchange')
+        (self.root / 'audio' / 'line.wav').unlink()
+        self.rejects('FOLEY_PROJECT_AUDIO', foley.cue_sheet, bundle, shot_id='exchange')
+        with mock.patch.dict(sys.modules, {'production_contracts': None}):
+            self.rejects('FOLEY_DEPENDENCY', foley.export_cues, self.root, target, shot_id='exchange')
+
+    def test_command_line(self):
+        def run(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status = foley.main(list(args))
+            self.assertNotIn(self.home.name, out.getvalue() + err.getvalue())
+            return status, json.loads(out.getvalue() or err.getvalue())
+
+        target = self.home / 'chime.wav'
+        options = ('synthesize', '--sound', 'chime_gentle', '--seed', '7', '--sample-rate', '24000',
+                   '--destination', str(target))
+        status, result = run(*options)
+        self.assertEqual((0, 38400), (status, result['sample_count']))
+        self.assertEqual(result['sha256'], hashlib.sha256(target.read_bytes()).hexdigest())
+        self.assertEqual(GOLDEN['chime_gentle', 24000], result['sha256'])
+        with wave.open(str(target)) as source:
+            self.assertEqual((1, 2, 24000, 38400), source.getparams()[:4])
+        status, result = run(*options)
+        self.assertEqual((2, 'FOLEY_EXISTS'), (status, result['error']['code']))
+        status, result = run('cues', '--project', str(self.root), '--shot', 'exchange',
+                             '--destination', str(self.home / 'cues'))
+        self.assertEqual((0, {'exchange': 1}), (status, result['cues']))
+        self.assertEqual({'cue-sheet.json', *result['files'][1:]},
+                         {path.relative_to(self.home / 'cues').as_posix()
+                          for path in (self.home / 'cues').rglob('*') if path.is_file()})
+
+
+if __name__ == '__main__':
+    unittest.main()
