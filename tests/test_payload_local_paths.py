@@ -82,6 +82,12 @@ class PayloadLocalPathTests(unittest.TestCase):
         with open_payload(self.root if root is None else root, name) as (stream, _):
             return stream.read()
 
+    def during_fallback(self, action):
+        try:
+            (self.home/'missing-fallback').stat()
+        except FileNotFoundError:
+            return action()
+
     def test_refused_open_gives_the_name_the_reason_and_a_clean_cause(self):
         def case(descriptors):
             self.assertEqual(self.read(), b'payload')
@@ -110,14 +116,19 @@ class PayloadLocalPathTests(unittest.TestCase):
             if path.name == 'loop':
                 raise RuntimeError('Symlink loop from ' + repr(str(path)))
             return resolve(path, *arguments, **options)
+
+        def case(_):
+            self.refused(lambda: self.during_fallback(lambda: self.read('loop')),
+                         'loop', codes=('RIG_SYMLINK',))
+
         with patch.object(Path, 'resolve', loop):
-            self.each_reader(lambda _: self.refused(lambda: self.read('loop'), 'loop', codes=('RIG_SYMLINK',)))
+            self.each_reader(case)
             self.assertIn('open the folder', str(self.refused(lambda: self.read(root=self.home/'loop'))))
         try:
             (self.root/'loop').symlink_to('loop')
         except OSError:
             return  # Windows accounts may not make links. The part above ran.
-        self.each_reader(lambda _: self.refused(lambda: self.read('loop'), 'loop', codes=('RIG_SYMLINK',)))
+        self.each_reader(case)
 
     def test_refused_folder_is_told_apart_from_a_refused_file(self):
         def case(_):
@@ -146,6 +157,25 @@ class PayloadLocalPathTests(unittest.TestCase):
             self.each_reader(case)
         finally:
             self.root.chmod(0o700)
+
+    def test_project_below_unsearchable_ancestor_is_reported_as_folder(self):
+        if os.name != 'posix':
+            self.skipTest('POSIX search permissions are required')
+        self.home.chmod(0o600)
+        try:
+            if os.access(self.home, os.X_OK):
+                self.skipTest('current user can search the restricted ancestor')
+            with self.assertRaises(PermissionError):
+                self.root.stat()
+
+            def case(_):
+                error = self.refused(self.read, reason=errno.EACCES)
+                self.assertIn('open the folder', str(error))
+                self.assertIn('real path of the folder', error.report['correction'])
+
+            self.each_reader(case)
+        finally:
+            self.home.chmod(0o700)
 
     def test_missing_capability_descendant_has_no_directory_name_in_chain(self):
         if not (os.name == 'posix' and Path('/proc/self/fd').is_dir()
@@ -193,6 +223,11 @@ class PayloadLocalPathTests(unittest.TestCase):
                 self.refused(lambda: load_project(project), 'project.json', reason=errno.EACCES)
             with failing('is_symlink', errno.EACCES):
                 self.refused(lambda: load_project(project), 'project.json', reason=errno.EACCES)
+            with failing('stat', errno.EACCES, lambda path: path == project/'project.json'):
+                error = self.refused(lambda: self.during_fallback(lambda: load_project(project)),
+                                     'project.json', reason=errno.EACCES)
+            self.assertEqual(error.__cause__.errno, errno.EACCES)
+            self.assertIsNone(error.__context__)
         self.each_reader(case)
 
 

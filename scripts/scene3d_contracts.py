@@ -717,7 +717,10 @@ def load_project(root, name='project.json'):
             return admitted_size(path)
         except OSError as exc:  # Its text can hold the local project folder.
             refused = payload_io_error(exc, path)
-        raise refused
+        try:
+            raise refused
+        finally:
+            refused.__context__ = None
 
     def admitted_size(path):
         target = root

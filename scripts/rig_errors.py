@@ -300,8 +300,8 @@ def payload_io_error(exc: Exception, name: str, *, folder: bool = False) -> RigE
     """Describe a failed system call by the payload's own name and the reason.
 
     The text and the file names of a system error can hold the local folder. So
-    the cause is a new error of the same number, and callers raise the result
-    after their handler, which keeps the original out of ``__context__`` too.
+    the cause is a new error of the same number. Callers clear ``__context__``
+    during propagation to discard any active exception from their caller.
     ``folder`` says that the folder that holds the payload was refused.
     """
     number = getattr(exc, 'errno', None)
@@ -329,14 +329,17 @@ def safe_path(root: str | Path, name: str, *, exists: bool = False, profile: str
         root = anchored if cap is not None else Path(root).resolve()
         folder = False
         return _admitted_path(cap, root, suffix, name, exists, profile)
-    except RigError:
+    except RigError as refused:
+        refused.__context__ = None
         raise
     except (OSError, RuntimeError, ValueError) as exc:
         if not folder and isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM):
             # A successful root resolve does not imply permission to search it.
             try:
-                folder = root.is_dir() and not os.access(root, os.X_OK)
-            except (OSError, ValueError):
+                folder = stat.S_ISDIR(root.stat().st_mode) and not os.access(root, os.X_OK)
+            except OSError as root_error:
+                folder = root_error.errno in (errno.EACCES, errno.EPERM)
+            except ValueError:
                 pass
         refused = payload_io_error(exc, name, folder=folder)
     try:
