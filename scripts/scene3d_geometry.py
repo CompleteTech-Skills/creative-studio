@@ -27,6 +27,12 @@ def count(value, name, low=3, high=256):
     return value
 
 
+def _nondegenerate_triangles(corners):
+    a, b, c = corners[:, 0], corners[:, 1], corners[:, 2]
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    return np.isfinite(area).all() and (area > 1e-12).all()
+
+
 @dataclass
 class Mesh:
     vertices: list
@@ -47,8 +53,7 @@ class Mesh:
         if self.texcoords is not None:
             uv = numeric_array(self.texcoords, 'texture coordinates')
             require(uv.shape == (len(v), 2),'Expected one UV pair per vertex.', 'SCENE3D_GEOMETRY')
-        area = np.linalg.norm(np.cross(v[f[:, 1]]-v[f[:, 0]], v[f[:, 2]]-v[f[:, 0]]), axis=1)
-        require(np.isfinite(area).all() and (area > 1e-12).all(), 'Degenerate geometry.', 'SCENE3D_GEOMETRY')
+        require(_nondegenerate_triangles(v[f]), 'Degenerate geometry.', 'SCENE3D_GEOMETRY')
         return self
 
     @property
@@ -101,7 +106,7 @@ def plane(width=1, depth=1):
 
 
 def revolve(profile, segments=24, *, closed=None):
-    """Revolve a profile, detecting a repeated seam unless closed=False keeps it open."""
+    """Weld a repeated profile seam if its band is valid, unless closed=False."""
     count(segments,'segments')
     profile=list(profile)
     require(len(profile) >= 2 and all(math.isfinite(r) and math.isfinite(y) and r >= 0 for r,y in profile), 'Invalid revolution profile.')
@@ -121,21 +126,41 @@ def revolve(profile, segments=24, *, closed=None):
             tolerance = 1e-12 * max(max(radii) - min(radii), max(heights) - min(heights))
             weld_seam = (abs(radii[0] - radii[-1]) <= tolerance
                          and abs(heights[0] - heights[-1]) <= tolerance)
-    vertices, rings, faces = [], [], []
-    for radius,y in profile[:-1] if weld_seam else profile:
+    vertices = []
+
+    def add_ring(radius, y):
+        start = len(vertices)
         if radius == 0:
-            rings.append([len(vertices)]); vertices.append([0,y,0])
-        else:
-            rings.append(list(range(len(vertices),len(vertices)+segments)))
-            vertices += [[radius*math.cos(2*math.pi*i/segments), y, radius*math.sin(2*math.pi*i/segments)] for i in range(segments)]
-    for a,b in zip(rings,rings[1:]+rings[:1] if weld_seam else rings[1:]):
-        require(len(a)>1 or len(b)>1, 'Adjacent axis points make no surface.')
+            vertices.append([0, y, 0])
+            return [start]
+        vertices.extend([radius*math.cos(2*math.pi*i/segments), y, radius*math.sin(2*math.pi*i/segments)] for i in range(segments))
+        return list(range(start, start + segments))
+
+    def band_faces(a, b):
+        require(len(a) > 1 or len(b) > 1, 'Adjacent axis points make no surface.')
+        faces = []
         for i in range(segments):
-            j=(i+1)%segments
-            if len(a)==1: faces.append([a[0],b[i],b[j]])
-            elif len(b)==1: faces.append([a[i],b[0],a[j]])
-            else: faces.extend([[a[i],b[i],b[j]],[a[i],b[j],a[j]]])
-    return Mesh(vertices,faces).validate()
+            j = (i + 1) % segments
+            if len(a) == 1:
+                faces.append([a[0], b[i], b[j]])
+            elif len(b) == 1:
+                faces.append([a[i], b[0], a[j]])
+            else:
+                faces.extend([[a[i], b[i], b[j]], [a[i], b[j], a[j]]])
+        return faces
+
+    rings = [add_ring(radius, y) for radius, y in profile[:-1]]
+    faces = []
+    for a, b in zip(rings, rings[1:]):
+        faces.extend(band_faces(a, b))
+    if weld_seam:
+        final_band = band_faces(rings[-1], rings[0])
+        corners = np.asarray([[vertices[index] for index in face] for face in final_band], dtype=float)
+        weld_seam = _nondegenerate_triangles(corners)
+    if not weld_seam:
+        final_band = band_faces(rings[-1], add_ring(*profile[-1]))
+    faces.extend(final_band)
+    return Mesh(vertices, faces).validate()
 
 
 def primitive(kind, **p):

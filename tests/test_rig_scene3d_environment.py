@@ -198,6 +198,19 @@ class GeometryTests(unittest.TestCase):
                 self.assertEqual(mesh,revolve(points,24,closed=False))
                 self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(50,72))
 
+    def test_approximate_seam_keeps_open_band_when_welding_would_degenerate(self):
+        cases = {
+            'height gap': ([(1,0),(2,0),(2,100),(1,5e-13),(1,5e-11)], (40,64)),
+            'radius gap': ([(1,0),(2,0),(2,100),(1+5e-13,0),(1+5e-11,0)], (40,64)),
+            'axis fan': ([(5e-7,-900000),(2,-900000),(2,900000),(0,-900000),(2e-6,-900000)], (33,48)),
+        }
+        for name, (profile, counts) in cases.items():
+            with self.subTest(name=name):
+                open_mesh = revolve(profile, 8, closed=False)
+                mesh = revolve(profile, 8)
+                self.assertEqual((len(mesh.vertices), len(mesh.triangles)), counts)
+                self.assertEqual(mesh, open_mesh)
+
     def test_closed_deque_profile(self):
         profile=[(1,0),(2,0),(1,1),(1,0)]
         self.assertEqual(revolve(deque(profile),8),revolve(profile,8))
