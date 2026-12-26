@@ -509,6 +509,7 @@ class ProductionWorkflowTests(unittest.TestCase):
         symlink_or_skip(self, self.root / 'linked.txt', outside)
         with self.assertRaisesRegex(ValueError, 'outside|symlink'):
             workflow.archive_project(self.root, self.home / 'linked.zip')
+        self.assertTrue((self.root / 'linked.txt').is_symlink())
 
     def test_cli_creates_valid_fixture_and_resumes_partial_render(self):
         destination = self.home / 'cli-fixture'

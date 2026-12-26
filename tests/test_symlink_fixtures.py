@@ -1,6 +1,7 @@
 """Simulated Windows privilege errors; no test here needs a real link or is skipped."""
 import errno
 import io
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -21,6 +22,9 @@ def refuse(winerror):
 
 
 class SymlinkFixtureTests(unittest.TestCase):
+    def test_windows_flag_matches_platform(self):
+        self.assertEqual(symlink_fixtures.WINDOWS, os.name == 'nt')
+
     def create(self):
         symlink_fixtures.symlink_or_skip(self, Path(PRIVATE) / 'link', Path(PRIVATE) / 'target')
 

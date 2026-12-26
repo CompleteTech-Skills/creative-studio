@@ -114,6 +114,7 @@ class ProductionAdapterTests(unittest.TestCase):
                     run.assert_not_called()
                 self.assertEqual((sentinel.read_bytes(), sentinel.stat().st_mtime_ns), expected)
                 self.assertEqual(list(external.iterdir()), [sentinel])
+                self.assertTrue(path.is_symlink())
             path.unlink(missing_ok=True)  # Absent when the fixture was skipped.
         self.assertTrue(validate_handoff(destination)["ok"])
 

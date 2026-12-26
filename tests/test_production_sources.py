@@ -235,6 +235,8 @@ class ProductionSourcesTests(unittest.TestCase):
         symlink_or_skip(self, part, outside)
         with self.assertRaisesRegex(ValueError, 'outside|symlink'):
             sources.verify_source_bundle(self.index)
+        self.assertTrue(part.is_symlink())
+        self.assertTrue(outside.is_file())
 
     def test_resource_limits_apply_to_parts_original_files_references_and_total_bytes(self):
         original = self.read()
