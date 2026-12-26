@@ -40,19 +40,23 @@ def _file_reference(document, payload, path):
 
 def _validate_snapshot_paths(paths):
     """Reject inventories that cannot be stored as portable file trees."""
-    folded_paths = set()
+    folded_paths = {}
     for path in paths:
         parts = portable_path(path).split('/')
         require(all(len(part.encode('utf-8')) <= 255 for part in parts),
                 'Snapshot path component exceeds 255 UTF-8 bytes.', 'SCENE3D_SNAPSHOT_PATH')
-        folded = unicodedata.normalize('NFC', path).casefold()
-        require(folded not in folded_paths, 'Snapshot contains portable path aliases.',
-                'SCENE3D_SNAPSHOT_PATH')
-        folded_paths.add(folded)
-    for path in folded_paths:
-        parts = path.split('/')
-        require(all('/'.join(parts[:i]) not in folded_paths for i in range(1, len(parts))),
-                'Snapshot file path is also a directory.', 'SCENE3D_SNAPSHOT_PATH')
+        for i in range(1, len(parts) + 1):
+            prefix = '/'.join(parts[:i])
+            folded = unicodedata.normalize('NFC', prefix).casefold()
+            is_file = i == len(parts)
+            previous = folded_paths.get(folded)
+            if previous is not None:
+                require(previous[1] == is_file, 'Snapshot file path is also a directory.',
+                        'SCENE3D_SNAPSHOT_PATH')
+                require(not is_file and previous[0] == prefix,
+                        'Snapshot contains portable path aliases.', 'SCENE3D_SNAPSHOT_PATH')
+            else:
+                folded_paths[folded] = (prefix, is_file)
 
 
 def _admit_destination(destination):

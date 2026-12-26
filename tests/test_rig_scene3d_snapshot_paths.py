@@ -28,6 +28,10 @@ class SnapshotPaths(unittest.TestCase):
                 {'extra_payloads': {'é' * 128: b'x'}},
                 {'extra_payloads': {'a': b'x', 'A/b': b'y'}},
                 {'extra_payloads': {'triangle.OBJ': b'x'}},
+                {'extra_payloads': {'Assets/one.bin': b'x', 'assets/two.bin': b'y'}},
+                {'extra_payloads': {'assets/two.bin': b'y', 'Assets/one.bin': b'x'}},
+                {'extra_payloads': {'shared/Deep/one.bin': b'x', 'shared/deep/two.bin': b'y'}},
+                {'extra_payloads': {'Straße/one.bin': b'x', 'STRASSE/two.bin': b'y'}},
                 {'derived_documents': {'triangle.obj/new.json': document}},
                 {'derived_documents': {'x' * 305: document}},
             ]
@@ -39,6 +43,16 @@ class SnapshotPaths(unittest.TestCase):
                     self.assertNotIn(str(root), str(caught.exception.report))
                     self.assertEqual(sorted(p.name for p in root.iterdir()), ['source'])
             self.assertEqual(before, {p.relative_to(source): p.read_bytes() for p in source.rglob('*') if p.is_file()})
+
+    def test_identically_spelled_directories_can_be_shared(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'source'
+            build_example(source)
+            snapshot_project(source, root / 'published', extra_payloads={
+                'Assets/one.bin': b'one', 'Assets/two.bin': b'two'})
+            self.assertEqual((root / 'published/Assets/one.bin').read_bytes(), b'one')
+            self.assertEqual((root / 'published/Assets/two.bin').read_bytes(), b'two')
 
     def test_graph_generated_path_conflict_is_rejected_before_staging(self):
         with tempfile.TemporaryDirectory() as temporary:
