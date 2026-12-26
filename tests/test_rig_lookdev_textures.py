@@ -329,10 +329,8 @@ class TextureTests(unittest.TestCase):
 
     def test_unusable_destination_names_are_refused_before_staging(self):
         # Runs on every platform: these names are refused before the file system is asked.
-        too_long='Destination names must be at most 255 characters long.'
         unencodable='Destination names must be encodable as file names.'
-        cases=[(('a'*256,),too_long),(('\u00e9'*300,),too_long),(('a'*300,'out'),too_long),
-               (('\ud800x',),unencodable),(('\ud800x','out'),unencodable),
+        cases=[(('\ud800x',),unencodable),(('\ud800x','out'),unencodable),
                (('\udc80x',),unencodable),(('\udcffx',),unencodable),
                (('caf\udce9',),unencodable),(('caf\udce9','out'),unencodable)]
         for parts,message in cases:
@@ -403,6 +401,92 @@ class TextureTests(unittest.TestCase):
             try:(root/'out').symlink_to(root/'missing',target_is_directory=True)
             except OSError:self.skipTest('Symbolic links are unavailable on this filesystem.')
             self.assert_refused(root,root/'out','TEXTURE_EXISTS','Destination already exists.')
+
+    def test_root_is_taken_before_open_or_staging(self):
+        data=png(np.zeros((2,2,3),np.uint8))
+        with mock.patch.object(t.os,'open',side_effect=AssertionError('opened')), \
+             mock.patch.object(t.os,'mkdir',side_effect=AssertionError('staged')), self.assertRaises(RigError) as caught:
+            t.publish_texture(data,Path(Path.cwd().anchor),role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
+        self.assertEqual(caught.exception.report['code'],'TEXTURE_EXISTS')
+
+    def test_leaf_lookup_precedes_parent_read_open(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve();parent=root/'parent';parent.mkdir();(parent/'out').mkdir()
+            with mock.patch.object(t.os,'open',side_effect=AssertionError('opened')):
+                self.assert_refused(root,parent/'out','TEXTURE_EXISTS','Destination already exists.')
+            lstat=os.lstat
+            def denied(path,**options):
+                if Path(path)==parent/'out':raise PermissionError(errno.EACCES,'denied',str(path))
+                return lstat(path,**options)
+            with mock.patch.object(t.os,'open',side_effect=AssertionError('opened')):
+                self.assert_refused(root,parent/'out','TEXTURE_PATH',f"Destination can't be checked: {os.strerror(errno.EACCES)}.",
+                                    during=mock.patch.object(t.os,'lstat',denied))
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() != 0, 'Needs unprivileged Linux permissions.')
+    def test_search_only_and_inaccessible_parent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve();parent=root/'parent';parent.mkdir();(parent/'out').mkdir()
+            try:
+                parent.chmod(0o111)
+                data=png(np.zeros((2,2,3),np.uint8))
+                with mock.patch.object(t.os,'mkdir',side_effect=AssertionError('staged')), self.assertRaises(RigError) as caught:
+                    t.publish_texture(data,parent/'out',role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
+                self.assertEqual(caught.exception.report['code'],'TEXTURE_EXISTS')
+                parent.chmod(0)
+                with mock.patch.object(t.os,'mkdir',side_effect=AssertionError('staged')), self.assertRaises(RigError) as caught:
+                    t.publish_texture(data,parent/'out',role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
+                self.assertEqual(caught.exception.report['code'],'TEXTURE_PATH')
+                self.assertNotIn(str(root),''.join(traceback.format_exception(caught.exception)))
+            finally:parent.chmod(0o700)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX filesystem name limits.')
+    def test_long_components_are_left_to_filesystem(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve();long='a'*256;lstat=os.lstat
+            for destination in (root/long,root/long/'out'):
+                def lookup(path,**options):
+                    if Path(path)==root/long:
+                        if destination.name == long:raise FileNotFoundError()
+                        return os.stat(root)
+                    if Path(path)==destination:raise FileNotFoundError()
+                    return lstat(path,**options)
+                with self.subTest(parent=destination.name != long), mock.patch.object(t.os,'lstat',lookup):
+                    t._check_destination(destination)
+                    self.assertIsNone(t._entry_mode(destination, defer_long=True))
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX filesystem name limits.')
+    def test_filesystem_rejects_component_above_its_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve();limit=os.pathconf(root,'PC_NAME_MAX')
+            if limit < 1 or limit > 2048:self.skipTest('No practical component limit reported.')
+            name='a'*(limit+1)
+            for destination in (root/name,root/name/'out'):
+                with self.subTest(parent=destination.name != name):
+                    self.assert_refused(root,destination,'TEXTURE_PATH','Destination name or path is too long for this file system.')
+
+    @unittest.skipUnless(sys.platform.startswith('linux') or sys.platform=='darwin', 'Native publication required.')
+    def test_failed_rename_and_cleanup_keep_typed_error_and_close_descriptors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve();data=png(np.zeros((2,2,3),np.uint8));close=os.close;closed=[]
+            def record_close(fd):
+                closed.append(fd);return close(fd)
+            def fail_cleanup(path,**kwargs):
+                raise PermissionError(errno.EACCES,'denied',str(root/path))
+            def take_name(fd):
+                (root/'out').mkdir(exist_ok=True)
+            with mock.patch.object(t.os,'fsync',side_effect=take_name), \
+                 mock.patch.object(t.os,'rmdir',side_effect=fail_cleanup), \
+                 mock.patch.object(t.os,'close',side_effect=record_close), self.assertRaises(RigError) as caught:
+                t.publish_texture(data,root/'out',role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
+            self.assertEqual(caught.exception.report['code'],'TEXTURE_EXISTS')
+            self.assertIn('cleanup was incomplete',str(caught.exception))
+            self.assertEqual(caught.exception.report['message'],str(caught.exception))
+            self.assertNotIn(str(root),''.join(traceback.format_exception(caught.exception))+repr(caught.exception.report))
+            self.assertIsNone(caught.exception.__context__)
+            self.assertGreaterEqual(len(closed),2)
+            for fd in closed[-2:]:
+                with self.assertRaises(OSError):os.fstat(fd)
+            self.assertTrue(any(p.name.startswith('.texture-stage-') for p in root.iterdir()))
 
     def test_existing_non_utf8_parent_is_refused(self):
         if os.name != 'posix':self.skipTest('Raw byte names require POSIX.')

@@ -84,6 +84,9 @@ with `TEXTURE_PATH`. This also rejects non-UTF-8 POSIX names and existing parent
 that previously worked. A name taken in the
 meantime with `TEXTURE_EXISTS`, and any other failed rename with
 `TEXTURE_PUBLISH`. None of these errors shows the local path.
+If the filesystem refuses staging cleanup after a failure, the typed error
+reports incomplete cleanup; a staging directory or files may remain and need
+removal by an owner with sufficient permissions.
 CI exercises publication on
 Linux (Ubuntu) only; the macOS `renameatx_np` path is implemented but not
 CI-verified. Windows publication explicitly rejects with `TEXTURE_PLATFORM`

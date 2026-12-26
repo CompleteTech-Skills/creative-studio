@@ -733,21 +733,21 @@ def _destination_failure(number, code, action):
     return RigError(code,f"{action}: {os.strerror(number)}.")
 
 
-def _entry_mode(path, *, dir_fd=None):
+def _entry_mode(path, *, dir_fd=None, defer_long=False):
     """Mode of a path itself, not of a link's target; None when nothing is there."""
     try:return os.lstat(path, dir_fd=dir_fd).st_mode
     except (FileNotFoundError,NotADirectoryError,ValueError):return None
     except OSError as error:number=error.errno
+    if defer_long and number == errno.ENAMETOOLONG:return None
     # Raised outside the handler, so the chained error can't show the path either.
     raise _destination_failure(number,"TEXTURE_PATH","Destination can't be checked")
 
 
 def _check_destination(destination):
     """Refuse a destination that can't be created, or that exists, before anything is staged."""
-    # Common Linux and macOS file systems limit names to 255 bytes or UTF-16
-    # units. Shorter names are left to the file system.
-    require(all(len(part)<=255 for part in destination.parts),
-            "TEXTURE_PATH","Destination names must be at most 255 characters long.")
+    if os.name == 'nt':
+        require(all(len(part)<=255 for part in destination.parts),
+                "TEXTURE_PATH","Destination names must be at most 255 characters long.")
     encodable=True
     try:
         # Windows' own encoding lets lone surrogates through; UTF-8 gives every platform one answer.
@@ -777,12 +777,16 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
     # Reject every parent symlink before creating files. Publication callers own
     # this parent; the returned receipt makes later byte verification explicit.
     _check_destination(destination)
+    require(bool(destination.name), "TEXTURE_EXISTS", "Destination already exists.")
+    # A searchable directory need not be readable. Classify the leaf before
+    # opening its parent; a full-path length failure can still work relative
+    # to the held parent descriptor below.
+    require(_entry_mode(destination, defer_long=True) is None,
+            "TEXTURE_EXISTS", "Destination already exists.")
     receipt={"schema_version":1,"generator_version":VERSION,"source":{"sha256":texture.source_sha256,"bytes":len(source),
              "file":"source.bin","format":texture.format,"width":texture.width,"height":texture.height,"role":role,"encoding":encoding},
              "attribution":attribution,"license":license_id,"operations":list(operations),"review_status":"unreviewed"}
     supported = os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin')
-    if not supported:
-        require(_entry_mode(destination) is None, 'TEXTURE_EXISTS', 'Destination already exists.')
     require(supported,
             'TEXTURE_PLATFORM', 'Safe texture-package publication currently requires Linux/macOS; use the asset-library owner on other systems.')
     fd = os.open(parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
@@ -820,14 +824,28 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
         created = False
         os.fsync(fd)
     finally:
+        primary = sys.exc_info()[1]
+        cleanup_failed = False
         if stage_fd is not None:
             if created:
                 for name in ('source.bin','receipt.json'):
                     try:os.unlink(name,dir_fd=stage_fd)
                     except FileNotFoundError:pass
-            os.close(stage_fd)
-        if created:os.rmdir(stage_name,dir_fd=fd)
-        os.close(fd)
+                    except OSError:cleanup_failed = True
+            try:os.close(stage_fd)
+            except OSError:cleanup_failed = True
+        if created:
+            try:os.rmdir(stage_name,dir_fd=fd)
+            except OSError:cleanup_failed = True
+        try:os.close(fd)
+        except OSError:cleanup_failed = True
+        if cleanup_failed:
+            if isinstance(primary, RigError):
+                message = str(primary) + ' Staging cleanup was incomplete.'
+                primary.args = (message,)
+                primary.report['message'] = message
+            else:
+                raise RigError('TEXTURE_PUBLISH', 'Staging cleanup was incomplete.') from None
 
     return receipt
 
