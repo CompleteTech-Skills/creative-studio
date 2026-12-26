@@ -1,8 +1,8 @@
 # Exact asset version history, local promotion and collections
 
-Use `AssetVersions` with the canonical `AssetLibrary`. Register manifests and
-their sources through `AssetLibrary.register()`. Each reference carries the
-asset ID, exact version and SHA-256 of its manifest.
+Use `AssetVersions` with the canonical `AssetLibrary`. Use `versions.create()` for
+checked creation. Direct `AssetLibrary.register()` bypasses lifecycle checks.
+Each reference carries the asset ID, exact version and SHA-256 of its manifest.
 
 ```python
 from asset_library import AssetLibrary
@@ -78,8 +78,26 @@ indexes after metadata changes.
 Use `versions.create(manifest, sources, previous=reference)` for checked
 creation. Omit `previous` only for a new identity. Creation enforces the
 version increment described above and retains the exact parent, stable
-identity, author, license and original license evidence. Allowed uses may
-narrow. Creation passes the observed identity history to
+identity, author and license of the chosen parent. Every explicit fixture
+parent requires a fixture child. Comparison covers the file fields and
+compatibility declarations listed above. It does not assess geometry,
+dependency changes, MIME types, file formats outside the compatibility
+declaration or artistic suitability.
+
+Creation checks the interface against lower releases and rejects new gaps
+with higher releases in the same major line. For example, a backport to
+1.0.1 can add a file absent from 1.1.0 if the file is optional. A backport
+can keep an existing gap between its parent and a higher direct registration.
+
+Every numerically lower version contributes restrictions, fixture status,
+allowed-use limits, permission evidence and license evidence. Source records
+follow matching file digests through renames, including conflicting credits.
+Replacement bytes can have new records. A restriction or credit first recorded
+in 1.1.0 does not apply retroactively to 1.0.1, even when copying bytes from
+1.1.0. Check rights separately before copying. Use a new identity for a
+separately authorized change of attribution, license or broader uses.
+
+Creation passes the observed identity history to
 `AssetLibrary.register` as `expected_identity_refs`. The registry compares
 the snapshot under its writer lock, so a concurrent registration invalidates
 the attempt. Reload the history before retrying.
@@ -92,13 +110,22 @@ exact reference fails there. `select` returns a library name and an exact
 reference. `bind` persists the pair in a configured project store using the
 observed revision. `load` follows that pair even when the shared default changes.
 Reopen a relocated store under the same name to keep bindings intact.
+Each write appends one slot change. `bindings(project_id)` replays earlier
+snapshots and subsequent changes, up to 1,024 distinct slots and 4,096
+events per project. Replacing a slot costs one event. Project, library and
+slot names use canonical identifiers of at most 64 characters.
 
 ## Legacy migration
 
 `LegacyMigration.preview` uses the native validators for legacy pet profiles,
 casts, clips and rig documents. It checks the supplied inventory against the
 manifest, requires original source provenance and verifies hash-bound native
-file references. `apply` repeats those checks before registering the original
+file references in the native object and inventoried JSON documents. Native
+rig and cast fixtures must retain fixture provenance. The adapter checks
+`path` with `sha256` and `receipt_path` with `receipt_sha256` against exact
+inventory names. It does not follow unpaired paths or inspect embedded
+binary dependencies. Native JSON is limited to 32 MiB.
+`apply` repeats those checks before registering the original
 bytes and preserving native IDs. Unsupported kinds, missing or changed files
 and stale plans fail. The owning cast and native validator remain responsible
 for complete clip semantics. Migration verifies stored payloads and grants no

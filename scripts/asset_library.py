@@ -90,7 +90,7 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
     for component in (path, *path.parents):
         info = component.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
-            _fail('SYMLINK', 'Source paths cannot contain symlinks or reparse points.', component)
+            _fail('SYMLINK', 'Source paths cannot contain symlinks or reparse points.')
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     if sys.platform != 'win32' and os.name == 'posix':
         # Walk using retained directory descriptors so a concurrently replaced
@@ -124,23 +124,23 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
             buffer = ctypes.create_unicode_buffer(32768)
             length = operation(handle, buffer, len(buffer), 0)
             if not length or length >= len(buffer):
-                _fail('PATH', 'Cannot verify the canonical source handle location.', path)
+                _fail('PATH', 'Cannot verify the canonical source handle location.')
             actual = buffer.value
             if actual.startswith('\\\\?\\UNC\\'):
                 actual = '\\\\' + actual[8:]
             elif actual.startswith('\\\\?\\'):
                 actual = actual[4:]
             if os.path.normcase(actual) != os.path.normcase(os.path.abspath(path)):
-                _fail('PATH', 'Source was redirected or does not use its canonical long path.', path)
+                _fail('PATH', 'Source was redirected or does not use its canonical long path.')
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or not minimum <= before.st_size <= limit:
-            _fail('PAYLOAD', 'Expected a nonempty bounded regular file.', path)
+            _fail('PAYLOAD', 'Expected a nonempty bounded regular file.')
         payload = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
     if (len(payload) != before.st_size or len(payload) > limit or
         (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
         (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
-        _fail('CHANGED', 'Source changed during bounded reading.', path)
+        _fail('CHANGED', 'Source changed during bounded reading.')
     return payload
 
 
@@ -149,9 +149,10 @@ def read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
     """Read bounded regular bytes; empty-file admission is explicit and opt-in."""
     try:
         return _read_source_bytes(path, limit, allow_empty=allow_empty)
-    except (OSError, TypeError) as exc:
-        raise RigError('LIBRARY_SOURCE', 'Cannot safely read the source file: ' + str(exc),
-                       asset=str(path)) from exc
+    except RigError:
+        raise
+    except (OSError, TypeError, ValueError):
+        raise RigError('LIBRARY_SOURCE', 'Cannot safely read the source file.') from None
 
 
 def detect_format(payload: bytes) -> tuple[AssetFormat, str]:
@@ -777,10 +778,18 @@ def legacy_roundtrip(kind: str, payload: bytes) -> bytes:
     profile into geometry or interprets a native review as library approval.
     Native IDs inside the document are deliberately not rewritten.
     """
+    validate_legacy_document(kind, payload)
+    return payload
+
+
+def validate_legacy_document(kind: str, payload: bytes) -> dict:
+    """Return the decoded original after in-memory native validation."""
     value = decode_json(payload)
+    if not isinstance(value, dict):
+        _fail('ADAPTER', 'Expected a native JSON object.')
     if kind == 'legacy-pet':
-        from profile_spec import load_profile
-        load_profile(value)
+        from profile_spec import validate_profile
+        validate_profile(value)
     elif kind == 'legacy-cast':
         from production_contracts import validate_cast
         validate_cast(value)
@@ -793,4 +802,4 @@ def legacy_roundtrip(kind: str, payload: bytes) -> bytes:
         validate_contract(value, 'Rig')
     else:
         _fail('ADAPTER', 'Unsupported native adapter; no conversion was performed.')
-    return payload
+    return value

@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -590,6 +591,231 @@ class CheckedVersionTests(VersionFixture):
     def test_exact_scope_selection_does_not_fall_through_wrong_hash(self):
         first = self.initial(); wrong = {**first, 'sha256': 'f' * 64}
         with self.assertRaises(RigError): ScopedResolver([('shared', self.library)]).select('triangle', reference=wrong)
+
+    def test_every_lower_release_limits_rights_even_across_major_versions(self):
+        self.manifest['metadata']['allowed_uses'].append('publish')
+        self.manifest = seal(self.manifest)
+        first = self.initial()
+        limited = self.newer(first, '1.2.0')
+        limited['publication']['distribution'] = 'restricted'
+        limited['metadata']['allowed_uses'] = ['test']
+        evidence = limited['files'][0]
+        limited['provenance']['permissions'] = [evidence]
+        limited['provenance']['license_evidence'].append(evidence)
+        second = self.versions.create(seal(limited), self.sources, previous=first)
+        for parent in (first, second):
+            candidate = deepcopy(limited)
+            candidate['version'] = '2.0.0'
+            candidate['provenance']['parents'] = [parent]
+            for section, field in [('publication', 'distribution'), ('metadata', 'allowed_uses'),
+                                   ('provenance', 'permissions'), ('provenance', 'license_evidence')]:
+                with self.subTest(parent=parent, field=field):
+                    changed = deepcopy(candidate)
+                    changed[section][field] = self.manifest[section][field]
+                    with self.assertRaisesRegex(RigError, r'1\.2\.0'):
+                        self.versions.create(seal(changed), self.sources, previous=parent)
+        self.versions.create(self.newer(first), self.sources, previous=first)
+        self.versions.create(seal(candidate), self.sources, previous=second)
+
+    def test_child_cannot_clear_fixture_by_switching_to_import(self):
+        first = self.initial()
+        changed = self.newer(first)
+        changed['provenance'].update(method='import', fixture=False)
+        with self.assertRaisesRegex(RigError, 'fixture'):
+            self.versions.create(seal(changed), self.sources, previous=first)
+        changed['identity']['id'] = 'another'
+        with self.assertRaisesRegex(RigError, 'fixture'):
+            self.versions.create(seal(changed), self.sources)
+
+    def test_source_records_follow_bytes_through_renames_and_conflicts(self):
+        first = self.initial()
+        mesh = self.manifest['files'][0]
+        records = [dict(file=mesh, source_uri='local:mesh', original_filename='mesh.obj',
+                        acquired_at=self.manifest['identity']['created_at'], author='Artist',
+                        copyright_holder=holder) for holder in ('Studio', 'Artist')]
+        for index, record in enumerate(records, 1):
+            release = self.newer(first, f'1.{index}.0')
+            release['provenance']['source_records'] = [record]
+            self.library.register(seal(release), self.sources)
+        candidate = self.newer(first, '1.2.1')
+        with self.assertRaisesRegex(RigError, 'source records'):
+            self.versions.create(candidate, self.sources, previous=first)
+        candidate['version'] = '2.0.0'
+        name = 'mesh/renamed.obj'
+        renamed = dict(mesh, path=name)
+        candidate['files'][0] = renamed
+        candidate['publication']['inventory'][0] = name
+        candidate['provenance']['sources'] = [renamed]
+        sources = dict(self.sources)
+        sources[name] = sources.pop(mesh['path'])
+        for record in records:
+            candidate['provenance']['source_records'] = [dict(record, file=renamed)]
+            with self.assertRaisesRegex(RigError, 'source records'):
+                self.versions.create(seal(candidate), sources, previous=first)
+        candidate['provenance']['source_records'] = [dict(r, file=renamed) for r in records]
+        second = self.versions.create(seal(candidate), sources, previous=first)
+        sources[name].write_bytes(sources[name].read_bytes() + b'\n')
+        replacement = file_record(sources[name], name, 'geometry')
+        candidate['files'][0] = replacement
+        candidate['provenance'].update(parents=[second], sources=[replacement], source_records=[])
+        candidate['version'] = '2.0.1'
+        self.versions.create(seal(candidate), sources, previous=second)
+
+    def test_sibling_interfaces_in_both_insertion_orders(self):
+        first = self.initial()
+        for major, reverse in [(1, False), (2, True)]:
+            for offset, feature in enumerate(('renderer', 'required')):
+                line = major + 2 * offset
+                earlier = self.newer(first, f'{line}.2.0')
+                later = self.newer(first, f'{line}.10.0')
+                if feature == 'renderer':
+                    earlier['compatibility']['renderers'] = ['blender']
+                else:
+                    name = 'mesh/extra.obj'
+                    earlier['files'].append(dict(earlier['files'][0], path=name))
+                    earlier['publication']['inventory'].append(name)
+                def insert(value):
+                    sources = dict(self.sources)
+                    if value is earlier and feature == 'required':
+                        sources[name] = sources['mesh/triangle.obj']
+                    self.versions.create(seal(value), sources, previous=first)
+                with self.subTest(reverse=reverse, feature=feature):
+                    insert(later if reverse else earlier)
+                    with self.assertRaisesRegex(RigError, 'increment'):
+                        insert(earlier if reverse else later)
+                    if reverse and feature == 'required':
+                        earlier['files'][-1]['required'] = False
+                        insert(earlier)
+
+    def test_backport_may_keep_but_not_expand_existing_interface_gap(self):
+        self.manifest['compatibility']['renderers'] = ['old']
+        self.manifest = seal(self.manifest)
+        first = self.initial()
+        later = self.newer(first, '1.3.0')
+        later['compatibility']['renderers'] = []
+        later['metadata']['author'] = 'Different'
+        self.library.register(seal(later), self.sources)
+        self.versions.create(self.newer(first), self.sources, previous=first)
+        earlier = self.newer(first, '1.1.0')
+        earlier['compatibility']['renderers'].append('new')
+        with self.assertRaisesRegex(RigError, 'increment'):
+            self.versions.create(seal(earlier), self.sources, previous=first)
+
+    def test_full_project_replays_slot_changes_after_recovery_and_rebuild(self):
+        first = self.initial()
+        second = self.versions.create(self.newer(first), self.sources, previous=first)
+        def resolver(owner):
+            return ScopedResolver([('shared', owner)], project_library='shared')
+        project = resolver(self.library)
+        binding = dict(library='shared', reference=first)
+        event = project.bind('film', 's0', binding, expected_revision=0)
+        # Seed the middle of the stream directly to avoid quadratic replay.
+        with self.library._connect() as db:
+            self.library._begin_writer(db)
+            for i in range(1, 1023):
+                document = dict(event['document'], slot=f's{i}')
+                value = dict(event, revision=i + 1, document=document)
+                self.library.storage.append(dict(schema_version=1, kind='event', value=value))
+        self.library.recover()
+        project.bind('film', 's1023', binding, expected_revision=1023)
+        with self.assertRaisesRegex(RigError, 'count'):
+            project.bind('film', 'extra', binding, expected_revision=1024)
+        replacement = dict(binding, reference=second)
+        project.bind('film', 's0', replacement, expected_revision=1024)
+        expected = dict(revision=1025, bindings={f's{i}': binding for i in range(1024)})
+        expected['bindings']['s0'] = replacement
+        self.library.recover()
+        self.assertEqual(project.bindings('film'), expected)
+        self.library.database.unlink()
+        AssetLibrary.rebuild_index(self.library.root)
+        self.assertEqual(resolver(AssetLibrary(self.library.root)).bindings('film'), expected)
+
+    def test_binding_deltas_extend_previous_snapshots(self):
+        first = self.initial()
+        project = ScopedResolver([('shared', self.library)], project_library='shared')
+        binding = dict(library='shared', reference=first)
+        event = project.bind('film', 'old', binding, expected_revision=0)
+        self.library.append_event(event['stream'], expected_revision=1,
+                                  document=dict(schema_version=1, bindings={'actor': binding}))
+        change = project.bind('film', 'scene', binding, expected_revision=2)
+        self.assertEqual(change['document'], dict(schema_version=2, slot='scene', binding=binding))
+        self.assertEqual(project.bindings('film')['bindings'], dict(actor=binding, scene=binding))
+        self.library.append_event(event['stream'], expected_revision=3,
+                                  document=dict(change['document'], schema_version=2.0))
+        with self.assertRaises(RigError):
+            project.bindings('film')
+
+    def native_package(self, content, kind='legacy-pet', fixture=False):
+        source = self.root / 'native.json'
+        source.write_bytes(content)
+        record = file_record(source, 'native.json')
+        manifest = deepcopy(self.manifest)
+        manifest['identity']['kind'] = kind
+        manifest['files'][0] = record
+        manifest['publication']['inventory'][0] = record['path']
+        manifest['provenance'].update(method='import', fixture=fixture, sources=[record])
+        return seal(manifest), {'native.json': source, 'source/license.txt': self.sources['source/license.txt']}
+
+    def test_native_non_objects_never_select_a_profile_file(self):
+        migration = LegacyMigration(self.library)
+        for value in (str(ROOT / 'profiles/codex-v1.json'), [], None, ''):
+            manifest, sources = self.native_package(json.dumps(value).encode())
+            with self.subTest(value=value), patch.object(Path, 'read_text') as read:
+                with self.assertRaisesRegex(RigError, 'JSON object'):
+                    migration.preview(manifest, sources, native_path='native.json')
+                read.assert_not_called()
+
+    def test_native_validation_uses_only_the_hashed_read(self):
+        valid = (ROOT / 'profiles/codex-v1.json').read_bytes()
+        manifest, sources = self.native_package(b'{}')
+        reads = iter([valid, b'{}'])
+        def changed(path, *args):
+            return next(reads) if path == sources['native.json'] else path.read_bytes()
+        with patch('asset_library_versions.read_source_bytes', side_effect=changed):
+            with self.assertRaisesRegex(RigError, 'declared migration bytes'):
+                LegacyMigration(self.library).preview(manifest, sources, native_path='native.json')
+
+    def test_bom_cannot_hide_native_dependencies(self):
+        rig = (ROOT / 'examples/rig-3d/humanoid-retarget/rig.json').read_bytes()
+        manifest, sources = self.native_package(b'\xef\xbb\xbf' + rig, 'rig', fixture=True)
+        with self.assertRaisesRegex(RigError, 'dependency'):
+            LegacyMigration(self.library).preview(manifest, sources, native_path='native.json')
+
+    def test_native_fixture_flags_and_rig_origin_are_independent(self):
+        rig = json.loads((ROOT / 'examples/rig-3d/humanoid-retarget/rig.json').read_bytes())
+        origin = deepcopy(rig)
+        origin['source']['fixture'] = False
+        rig['source']['origin'] = 'import'
+        cast = (ROOT / 'examples/production-pilot/cast.json').read_text(encoding='utf-8')
+        cast = json.loads(cast.replace('"fixture": false', '"fixture": true'))
+        migration = LegacyMigration(self.library)
+        for kind, document in [('rig', rig), ('rig', origin), ('legacy-cast', cast)]:
+            manifest, sources = self.native_package(json.dumps(document).encode(), kind)
+            with self.subTest(kind=kind), self.assertRaisesRegex(RigError, 'fixture'):
+                migration.preview(manifest, sources, native_path='native.json')
+
+    def test_missing_and_linked_sources_do_not_disclose_private_paths(self):
+        manifest, sources = self.native_package((ROOT / 'profiles/codex-v1.json').read_bytes())
+        migration = LegacyMigration(self.library)
+        plan = migration.preview(manifest, sources, native_path='native.json')
+        private = self.root / 'private-marker'
+        private.mkdir()
+        path = private / 'input.json'
+        broken = dict(sources, **{'native.json': path})
+        for linked in (False, True):
+            if linked:
+                try:
+                    path.symlink_to(sources['native.json'])
+                except OSError:
+                    if sys.platform == 'win32':
+                        continue  # Creating symlinks can require special privileges.
+                    raise
+            for action in (lambda: migration.preview(manifest, broken, native_path='native.json'),
+                           lambda: migration.apply(plan, broken)):
+                with self.assertRaises(RigError) as caught:
+                    action()
+                self.assertNotIn(private.name, str(caught.exception))
+                self.assertNotIn(private.name, json.dumps(caught.exception.report))
 
     def test_actual_legacy_profile_migration_preserves_bytes_and_native_identity(self):
         profile = self.root / 'profile.json'

@@ -11,7 +11,7 @@ import re
 from os import PathLike
 from typing import Protocol
 
-from asset_library import MAX_VERSIONS, legacy_roundtrip, read_source_bytes
+from asset_library import MAX_VERSIONS, read_source_bytes, validate_legacy_document
 from asset_library_contracts import ID_PATTERN, VERSION_PATTERN, validate
 from asset_library_types import AssetRef, AssetVersion
 from rig_errors import RigError, decode_json, object_hash
@@ -66,6 +66,61 @@ def _payload(manifest):
             for item in manifest['files']}
 
 
+def _interface_changes(older, newer):
+    """Identify individual losses so an existing gap cannot hide another one."""
+    breaking = set()
+    additions = set()
+    for key, before in older['compatibility'].items():
+        after = newer['compatibility'][key]
+        if before == after:
+            continue
+        if key in ('coordinate_system', 'unit_scale', 'rig_signature', 'skeleton_signature'):
+            breaking.add((key, tuple(before) if isinstance(before, list) else before))
+        else:
+            breaking.update((key, value) for value in set(before) - set(after))
+            additions.add(key)
+    required = {f['path'] for f in newer['files'] if f['required']}
+    breaking.update(('required-file-removal', f['path']) for f in older['files']
+                    if f['required'] and f['path'] not in required)
+    return breaking, additions
+
+
+def _violations(older, newer):
+    left, right = semver(older['version']), semver(newer['version'])
+    if left[0] != right[0]:
+        return set()
+    losses, changes = _interface_changes(older, newer)
+    if left[1] == right[1]:
+        # Even additive capability changes need a minor release.
+        losses.update((key, tuple(older['compatibility'][key])) for key in changes)
+    return losses
+
+
+def _source_credits(manifest):
+    # File paths and roles can change without changing the credited bytes.
+    return {(record['file']['sha256'], record['source_uri'], record['original_filename'],
+             record['acquired_at'], record['author'], record.get('copyright_holder'))
+            for record in manifest['provenance'].get('source_records', [])}
+
+
+def _retain_rights(older, candidate, digests, credits):
+    origin = older['provenance']
+    current = candidate['provenance']
+    version = older['version']
+    if origin['fixture'] and not current['fixture']:
+        fail('PROVENANCE', f'Retain fixture status from {version}.')
+    if (older['publication']['distribution'] == 'restricted'
+            and candidate['publication']['distribution'] != 'restricted'):
+        fail('LICENSE', f'Retain restricted distribution from {version}.')
+    if not set(candidate['metadata']['allowed_uses']) <= set(older['metadata']['allowed_uses']):
+        fail('LICENSE', f'Cannot broaden allowed uses from {version}.')
+    for field in ('license_evidence', 'permissions'):
+        if not {f['sha256'] for f in origin[field]} <= {f['sha256'] for f in current[field]}:
+            fail('LICENSE', f'Retain {field} from {version}.')
+    if any(record[0] in digests and record not in credits for record in _source_credits(older)):
+        fail('ATTRIBUTION', f'Retain source records for matching bytes from {version}.')
+
+
 def compare_manifests(previous, candidate):
     """Compare exact inventories and declared compatibility for one identity."""
     validate(previous, 'AssetVersion')
@@ -77,15 +132,8 @@ def compare_manifests(previous, candidate):
     compatibility = {key: {'before': previous['compatibility'][key], 'after': candidate['compatibility'][key]}
                      for key in previous['compatibility']
                      if previous['compatibility'][key] != candidate['compatibility'][key]}
-    breaking = []
-    for key, difference in compatibility.items():
-        if key in ('coordinate_system', 'unit_scale', 'rig_signature', 'skeleton_signature'):
-            breaking.append(key)
-        elif set(difference['before']) - set(difference['after']):
-            breaking.append(key)
-    if any(file['required'] and (file['path'] not in right or not right[file['path']][3])
-           for file in previous['files']):
-        breaking.append('required-file-removal')
+    losses, _ = _interface_changes(previous, candidate)
+    breaking = {key for key, _ in losses}
     required = 'major' if breaking else 'minor' if compatibility else 'patch'
     before, after = semver(previous['version']), semver(candidate['version'])
     bumps = ('major', 'minor', 'patch')
@@ -236,11 +284,29 @@ class AssetVersions:
                 fail('PROVENANCE', 'A new version must retain its exact parent reference.')
             if before['metadata']['license'] != manifest['metadata']['license'] or before['metadata']['author'] != manifest['metadata']['author']:
                 fail('ATTRIBUTION', 'Changing source attribution/license requires a separate audited rights migration.')
-            if not set(manifest['metadata']['allowed_uses']) <= set(before['metadata']['allowed_uses']):
-                fail('LICENSE', 'Version creation cannot broaden allowed uses.')
-            required_evidence = {f['sha256'] for f in before['provenance']['license_evidence']}
-            if not required_evidence <= {f['sha256'] for f in manifest['provenance']['license_evidence']}:
-                fail('LICENSE', 'New versions must retain original license evidence.')
+            version = semver(manifest['version'])
+            digests = {f['sha256'] for f in manifest['files']}
+            credits = _source_credits(manifest)
+            for ref in known:
+                other = semver(ref['version'])
+                if other == version:
+                    fail('SEMVER', 'Version already exists.')
+                if other > version and other[0] != version[0]:
+                    continue
+                release = before if ref == previous else self.library.inspect(ref, verify_payloads=False)
+                if other < version:
+                    _retain_rights(release, manifest, digests, credits)
+                    violations = _violations(release, manifest)
+                else:
+                    # Backports need not repair gaps already present between
+                    # their parent and a directly registered higher release.
+                    violations = _violations(manifest, release) - _violations(before, release)
+                if violations:
+                    fail('SEMVER', f"Version increment conflicts with {ref['version']}.")
+        if not manifest['provenance']['fixture']:
+            for parent in manifest['provenance']['parents']:
+                if self.library.inspect(parent, verify_payloads=False)['provenance']['fixture']:
+                    fail('PROVENANCE', 'A child must retain parent fixture status.')
         return self.library.register(deepcopy(manifest), sources, expected_identity_refs=known)
 
     def promotion_plan(self, reference, *, consumers=None):
@@ -395,14 +461,26 @@ class ScopedResolver:
         state = dict(revision=0, bindings={})
         for item in _event_stream(owner, stream):
             doc = item['document']
-            if item['stream'] != stream or item['revision'] != state['revision'] + 1 or not isinstance(doc, dict) or set(doc) != {'schema_version', 'bindings'} or doc['schema_version'] != 1:
+            if not isinstance(doc, dict) or type(doc.get('schema_version')) is not int:
                 fail('BINDING', 'Invalid project binding history.')
-            if not isinstance(doc['bindings'], dict) or len(doc['bindings']) > MAX_BINDINGS: fail('BINDING', 'Invalid project binding collection.')
-            for name, binding in doc['bindings'].items():
-                identifier(name)
-                if not isinstance(binding, dict) or set(binding) != {'library', 'reference'}: fail('BINDING', 'Malformed exact binding.')
-                identifier(binding['library']); exact(binding['reference'])
-            state = dict(revision=item['revision'], bindings=deepcopy(doc['bindings']))
+            if doc['schema_version'] == 1 and set(doc) == {'schema_version', 'bindings'}:
+                # A v1 snapshot replaces all earlier slots.
+                changes = doc['bindings']
+                if not isinstance(changes, dict) or len(changes) > MAX_BINDINGS:
+                    fail('BINDING', 'Invalid project binding collection.')
+                state['bindings'] = {}
+            elif doc['schema_version'] == 2 and set(doc) == {'schema_version', 'slot', 'binding'}:
+                changes = {identifier(doc['slot']): doc['binding']}
+            else:
+                fail('BINDING', 'Invalid project binding history.')
+            for name, binding in changes.items():
+                if not isinstance(binding, dict) or set(binding) != {'library', 'reference'}:
+                    fail('BINDING', 'Malformed exact binding.')
+                state['bindings'][identifier(name)] = dict(
+                    library=identifier(binding['library']), reference=exact(binding['reference']))
+            if len(state['bindings']) > MAX_BINDINGS:
+                fail('BINDING', 'Invalid project binding collection.')
+            state['revision'] = item['revision']
         return state
 
     def bind(self, project_id, slot, binding, *, expected_revision):
@@ -410,10 +488,12 @@ class ScopedResolver:
         state = self.bindings(project_id)
         if revision(expected_revision) != state['revision']: fail('CONFLICT', 'Project binding snapshot is stale.')
         if state['revision'] >= MAX_EVENTS: fail('LIMIT', 'Binding history has reached its event budget.')
-        values = {**state['bindings'], slot: deepcopy(binding)}
-        if len(values) > MAX_BINDINGS: fail('LIMIT', 'Project binding count exceeds admission.')
-        return self.libraries[self.project_library].append_event('asset-bindings.' + hashlib.sha256(identifier(project_id).encode('utf-8')).hexdigest(),
-            expected_revision=expected_revision, document=dict(schema_version=1, bindings=values))
+        if slot not in state['bindings'] and len(state['bindings']) >= MAX_BINDINGS:
+            fail('LIMIT', 'Project binding count exceeds admission.')
+        stream = 'asset-bindings.' + hashlib.sha256(project_id.encode('utf-8')).hexdigest()
+        return self.libraries[self.project_library].append_event(
+            stream, expected_revision=expected_revision,
+            document=dict(schema_version=2, slot=slot, binding=deepcopy(binding)))
 
 
 class LegacyMigration:
@@ -432,18 +512,24 @@ class LegacyMigration:
         if kind not in ('legacy-pet', 'legacy-cast', 'legacy-clip', 'rig'):
             fail('MIGRATION', 'No verified native migration adapter for this kind.')
         if native_path not in sources: fail('MIGRATION', 'Native source is absent from supplied inventory.')
-        payload = read_source_bytes(sources[native_path])
-        legacy_roundtrip(kind, payload)
         records = {item['path']: item for item in manifest['files']}
         if set(sources) != set(records): fail('MIGRATION', 'Migration requires the complete exact inventory.')
         source_hashes = {}
         for name, path in sources.items():
-            content = read_source_bytes(path)
+            content = read_source_bytes(path, records[name]['bytes'])
             digest = hashlib.sha256(content).hexdigest()
             if records[name]['sha256'] != digest or records[name]['bytes'] != len(content):
                 fail('MIGRATION', 'Source differs from declared migration bytes.')
             source_hashes[name] = dict(sha256=digest, bytes=len(content))
-            if records[name]['format'] == 'json':
+            if name == native_path:
+                document = validate_legacy_document(kind, content)
+                fixture = (kind == 'legacy-cast' and document['fixture']) or (
+                    kind == 'rig' and (document['source']['fixture']
+                                       or document['source']['origin'] == 'procedural-fixture'))
+                if fixture and not manifest['provenance']['fixture']:
+                    fail('MIGRATION', 'Native fixture status must be retained.')
+                _native_reference_closure(document, records)
+            elif records[name]['format'] == 'json':
                 _native_reference_closure(decode_json(content), records)
         if records[native_path] not in manifest['provenance']['sources']:
             fail('MIGRATION', 'Original native source must remain provenance evidence.')
