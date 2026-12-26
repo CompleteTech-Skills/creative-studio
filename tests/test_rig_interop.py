@@ -361,6 +361,11 @@ class BrowserBoneSelectionTests(unittest.TestCase):
                 native = evaluate_deformation(rig, pose)
                 return {'meshes': {mesh: native[mesh]['positions'][rows].tolist()
                                    for mesh, rows in indices.items()}}
+            if 'hatchReview.scene.traverse(mesh' in script:
+                from rig_skeleton import neutral_pose
+                native = evaluate_deformation(rig, neutral_pose(rig.skeleton))
+                return {mesh: native[mesh]['positions'][rows].tolist()
+                        for mesh, rows in argument.items()}
             return state['time'] if script == 'window.hatchReview.time' else None
 
         page.click.side_effect = click
@@ -382,6 +387,8 @@ class BrowserBoneSelectionTests(unittest.TestCase):
         report, selected = self.verify_with_scripted_page(rig)
         self.assertTrue(report['ok'])
         self.assertGreater(report['compared_vertices'], 0)
+        self.assertEqual(report['reduced_motion_mode'], 'rest')
+        self.assertEqual(report['reduced_motion_max_vertex_error_m'], 0.)
         self.assertEqual(selected, ['b0'])
 
     def test_longer_skeletons_keep_selecting_the_second_bone_and_empty_ones_fail(self):
