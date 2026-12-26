@@ -454,6 +454,11 @@ def cue_sheet(bundle, *, scene_id=None, shot_id=None, seed=0, footstep='footstep
                                                  scene_start=scene_start)
             files[result[shot['id']]['audio'][0]['file']['path']] = payload
         scene_start += shot['duration_frames']
+    required = len(bundle['inventory'].keys() | files.keys())
+    max_assets = bundle['project']['limits']['max_assets']
+    _fail_unless(required <= max_assets, 'FOLEY_LIMIT', 'The foley tracks would exceed the project asset limit.',
+                 expected=max_assets, observed=required,
+                 correction=f'Reduce the number of assets or raise max_assets to at least {required}.')
     return {'schema_version': 1, 'kind': 'foley-cue-sheet', 'version': VERSION, 'origin': ORIGIN,
             'project_id': bundle['project']['id'], 'scene_id': scene['id'], 'fixture': bundle['project']['fixture'],
             'fps': bundle['project']['render']['fps'], 'seed': seed, 'footstep': footstep, 'sample_rate': rate,

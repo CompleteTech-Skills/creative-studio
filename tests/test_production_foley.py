@@ -531,6 +531,32 @@ class CueTests(unittest.TestCase):
             scene['shots'][1]['audio'] = [{**scene['shots'][1]['audio'][0], 'id': 'foley'}]
         self.rejects('FOLEY_EXISTS', foley.cue_sheet, load_project(self.root), scene_id='first-scene')
 
+    def test_project_asset_budget_counts_only_new_wav_paths(self):
+        used = load_project(self.root)['resources']['assets']
+        with self.edit('project.json') as project:
+            project['limits']['max_assets'] = used
+        target = self.home / 'cues'
+        error = self.rejects('FOLEY_LIMIT', foley.export_cues, self.root, target, shot_id='exchange')
+        self.assertEqual((used, used + 1), (error['expected'], error['observed']))
+        self.assertFalse(target.exists())
+
+        with self.edit('project.json') as project:
+            project['limits']['max_assets'] = used + 1
+        _, sheet, folder = self.export(shot_id='exchange')
+        record = sheet['shots']['exchange']['audio'][0]
+        path = record['file']['path']
+        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / path).write_bytes((folder / path).read_bytes())
+        with self.edit('first-scene.json') as scene:
+            scene['shots'][0]['audio'].append({**record, 'id': 'tap'})
+        self.assertEqual(used + 1, load_project(self.root)['resources']['assets'])
+        # The same seed now produces a path already referenced by the project.
+        self.export(shot_id='exchange')
+
+        self.second_shot()
+        error = self.rejects('FOLEY_LIMIT', foley.cue_sheet, load_project(self.root), scene_id='first-scene')
+        self.assertEqual(used + 2, error['observed'])
+
     def test_limits_on_events_and_track_length(self):
         bundle = load_project(self.root)
         with mock.patch.object(foley, 'MAX_CUES', 0):
