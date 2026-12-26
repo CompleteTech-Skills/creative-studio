@@ -426,6 +426,42 @@ class ForegroundContracts(unittest.TestCase):
         self.assertNotEqual(corrected['foreground']['mask'], record['selected_mask'])
         self.assertEqual(load_decomposition(restored)['extensions']['foreground_analysis'], record)
 
+    def assert_load_and_export_reject(self, run, message):
+        archive = run.with_suffix('.zip')
+        with self.subTest(operation='load'), self.assertRaisesRegex(ValueError, message):
+            load_decomposition(run)
+        with self.subTest(operation='export'), self.assertRaisesRegex(ValueError, message):
+            export_decomposition(run, archive)
+        self.assertFalse(archive.exists())
+
+    @requires_foreground_publication
+    def test_rejects_inconsistent_annotation_foreground(self):
+        for corrected in (False, True):
+            with self.subTest(corrected=corrected):
+                run = Path(self.temp.name) / ('corrected' if corrected else 'selected')
+                manifest = fg.select(self.root, ['candidate-1'], run)
+                if corrected:
+                    correction = json.loads((run / manifest['annotation']['path']).read_text())
+                    correction['foreground_mask']['runs'] = [[y, 0, 2] for y in range(6)]
+                    manifest = rebuild_from_annotation(run, correction)
+                path = run / manifest['annotation']['path']
+                annotation = json.loads(path.read_text())
+                # Swap the original and corrected widths only in the review data.
+                annotation['foreground_mask']['runs'] = [[y, 0, 5 if corrected else 2] for y in range(6)]
+                fg.atomic_json(path, annotation)
+                manifest['annotation']['sha256'] = sha(path)
+                save_manifest(run, manifest, transactional=False)
+                self.assert_load_and_export_reject(run, 'annotation foreground')
+
+    @requires_foreground_publication
+    def test_rejects_inconsistent_manifest_overlap_type(self):
+        run = Path(self.temp.name) / 'selected'
+        manifest = fg.select(self.root, ['candidate-1'], run)
+        overlap = manifest['extensions']['foreground_analysis']['ambiguous_overlap']
+        overlap['runs'][0][0] = False
+        save_manifest(run, manifest, transactional=False)
+        self.assert_load_and_export_reject(run, 'expected integer')
+
     @requires_foreground_publication
     def test_retained_receipt_changes_are_refused_by_run_load_and_package_export(self):
         home = Path(self.temp.name)

@@ -528,9 +528,10 @@ def verify_selection(root, manifest, annotation):
     retained = root / RETAINED_DIRECTORY
     if record is missing and manifest_record is missing and not (retained.exists() or retained.is_symlink()):
         return
-    if record is missing or manifest_record is missing or record != manifest_record:
-        raise ValueError('foreground selection lineage disagrees with canonical annotation')
     validate_structure(record, SELECTION, 'foreground selection')
+    validate_structure(manifest_record, SELECTION, 'manifest foreground selection')
+    if record != manifest_record:
+        raise ValueError('foreground selection lineage disagrees with canonical annotation')
     receipt_path = safe_path(root, RETAINED_RECEIPT)
     receipt_bytes = _record_bytes(receipt_path, MAX_RESPONSE_BYTES)
     if hashlib.sha256(receipt_bytes).hexdigest() != record['receipt_sha256']:
@@ -551,9 +552,14 @@ def verify_selection(root, manifest, annotation):
     if _mask(root, selected_mask, selected.size).tobytes() != selected.tobytes():
         raise ValueError('foreground selection geometry disagrees with retained candidates')
     _verify_character_id(retained, receipt, record, selected, manifest['character']['id'])
-    if (manifest['revision'] == 1 or manifest['foreground']['method'] != 'manually-corrected-mask') and (
-            manifest['foreground']['mask'] != selected_mask):
-        raise ValueError('canonical foreground mask disagrees with retained selection')
+    current_mask = manifest['foreground']['mask']
+    current = selected
+    if current_mask != selected_mask:
+        if manifest['revision'] == 1 or manifest['foreground']['method'] != 'manually-corrected-mask':
+            raise ValueError('canonical foreground mask disagrees with retained selection')
+        current = _mask(root, current_mask, selected.size)
+    if annotation.get('foreground_mask') != {'runs': mask_to_runs(current)}:
+        raise ValueError('annotation foreground runs disagree with current foreground mask')
     if _ambiguity(ambiguous, receipt['overlap']) != record['ambiguous_overlap']:
         raise ValueError('foreground overlap provenance disagrees with retained candidates')
 
