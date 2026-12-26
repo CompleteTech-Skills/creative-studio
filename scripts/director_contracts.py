@@ -438,8 +438,13 @@ def _read_json_file(path):
     except ValueError:
         reason = 'Invalid path (embedded null or unsupported path value)'
     # Raise outside the handler so neither cause nor context retains host paths.
-    # Split the drive first: for UNC paths it contains the server and share.
-    name = ntpath.basename(ntpath.splitdrive(os.fsdecode(path))[1]) or '<unnamed>'
+    # UNC drives contain the server and share, including on non-Windows hosts.
+    path_text = os.fsdecode(path)
+    if path_text.startswith(('\\\\', '//')):
+        name = ntpath.basename(ntpath.splitdrive(path_text)[1])
+    else:
+        name = os.path.basename(path_text)
+    name = name or '<unnamed>'
     raise RigError('DIRECTOR_PATH', f'JSON input {name!r}: {reason}.', stage='director')
 
 
