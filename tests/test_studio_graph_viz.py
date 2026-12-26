@@ -1,4 +1,5 @@
 """Dependency graph drawing: statuses, edge direction, escaping and hostile manifests."""
+import errno
 import hashlib
 import html
 import io
@@ -302,6 +303,21 @@ class StudioGraphTests(unittest.TestCase):
         return next(item for item in documents if item['kind'] == 'director-result' and
                     item['method'] == 'GraphCompiler.compile')
 
+    def test_director_reports_are_step_payloads(self):
+        for kind in ('director-procedural-assets', 'director-budget-ledger', 'director-project-v2'):
+            with self.subTest(kind=kind):
+                digest = self.write('assets.json', dict(schema_version=1, kind=kind))
+                result = self.compiled_result()
+                result['value']['nodes'][0]['inputs'] = [self.artifact('assets.json', digest)]
+                self.write('result.json', result)
+                statuses, edges = self.summary(self.graph('result.json'))
+                self.assertEqual((statuses['assets.json'], statuses['fixture']), ('verified', 'step'))
+                self.assertFalse(edges['assets.json', 'fixture'])
+                self.assertEqual(self.code('assets.json'), 'STUDIO_GRAPH_KIND')
+                self.write('assets.json', {})
+                statuses, _ = self.summary(self.graph('result.json'))
+                self.assertEqual((statuses['assets.json'], statuses['fixture']), ('stale', 'affected'))
+
     def test_compiled_director_graph(self):
         self.write('result.json', self.compiled_result())
         graph = self.graph('result.json')
@@ -570,6 +586,38 @@ class StudioGraphTests(unittest.TestCase):
         self.assertEqual(self.summary(graph)[0]['link.png'], 'invalid')
         self.assertEqual(next(node['sha256'] for node in graph['nodes'] if node['path'] == 'link.png'), '0' * 64)
 
+    def test_symlink_loop_is_invalid_or_a_named_input_error(self):
+        link = self.root / 'key.json'
+        try:
+            link.symlink_to(link.name)
+        except OSError as exc:
+            if os.name == 'nt' and exc.winerror == 1314:
+                return
+            raise
+        self.rig('studio.json', '0' * 64)
+        with self.subTest(case='followed'):
+            self.assertEqual(self.summary(self.graph('studio.json'))[0],
+                             {'key.json': 'invalid', 'studio.json': 'affected'})
+        for args in (('--file', link), ('--file', link / 'child.json'),
+                     ('--file', self.root / 'studio.json', '--root', link)):
+            with self.subTest(args=args):
+                status, output, errors = self.cli(*args)
+                self.assertEqual((status, output, json.loads(errors)['ok']), (2, '', False))
+                self.assertNotIn(self.root.name, errors)
+
+    def test_file_limit_counts_each_named_or_followed_path_once(self):
+        self.rig('studio.json', self.write('key.json', lookdev('key.json')))
+        for paths in (('studio.json',), ('studio.json', 'key.json')):
+            for check in (False, True):
+                with self.subTest(paths=paths, check=check), patch.dict(viz.LIMITS, files=1):
+                    self.assertEqual(self.code(*paths, check_files=check), 'STUDIO_GRAPH_LIMIT')
+        with patch.dict(viz.LIMITS, files=2):
+            self.assertEqual(self.graph('studio.json', 'key.json', 'studio.json'), self.graph('studio.json'))
+            self.rig('a.json', '0' * 64)
+            self.assertEqual(len(self.graph('a.json', 'key.json')['nodes']), 2)
+        with patch.dict(viz.LIMITS, files=0):
+            self.assertEqual(self.code('absent.json'), 'STUDIO_GRAPH_LIMIT')
+
     def test_limits(self):
         self.look()
         for name, value in (('files', 3), ('nodes', 4), ('edges', 3), ('total_bytes', 1000)):
@@ -577,6 +625,24 @@ class StudioGraphTests(unittest.TestCase):
                 self.assertEqual(self.code('ceramic-look.json'), 'STUDIO_GRAPH_LIMIT')
 
     # Command line
+
+    def test_io_errors_omit_local_paths(self):
+        manifest = self.root / 'key.json'
+        self.write('key.json', lookdev('key.json'))
+        status, output, errors = self.cli('--file', manifest, '--output', self.root / 'absent' / 'graph.dot')
+        self.assertEqual((status, output), (2, ''))
+        self.assertNotIn(self.root.name, errors)
+        error = json.loads(errors)['error']
+        self.assertEqual((error['code'], error['errno']), ('STUDIO_GRAPH_IO', errno.ENOENT))
+
+    def test_payload_io_errors_omit_local_paths(self):
+        manifest = self.root / 'key.json'
+        self.write('key.json', lookdev('key.json'))
+        with patch('rig_errors.os.open', side_effect=PermissionError(errno.EACCES, 'denied', str(manifest))):
+            status, output, errors = self.cli('--file', manifest)
+        self.assertEqual((status, output), (2, ''))
+        self.assertNotIn(self.root.name, errors)
+        self.assertEqual(json.loads(errors)['error']['errno'], errno.EACCES)
 
     def test_command_line(self):
         self.look()

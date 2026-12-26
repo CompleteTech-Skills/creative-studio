@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, deque
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -49,7 +50,10 @@ def _family(kind):
         return None
     if kind == 'asset-library-version':
         return 'asset-library'
-    if kind == 'execution-plan' or kind.startswith('director-'):
+    # Both project schema versions use director-project. Other Director tools also write reports.
+    if kind in ('execution-plan', 'director-creative-brief', 'director-story-plan', 'director-shot-plan',
+                'director-asset-spec', 'director-character-identity', 'director-project',
+                'director-request', 'director-result'):
         return 'director'
     if kind in ('opencad-spec', 'opencad-build', 'opencad-inspection', 'opencad-tolerance-report'):
         return 'opencad'
@@ -82,6 +86,15 @@ def _artifacts(value):
             yield from _artifacts(child)
 
 
+@contextmanager
+def _path_errors():
+    """Path.resolve raises RuntimeError for symlink loops before Python 3.13."""
+    try:
+        yield
+    except RuntimeError as exc:
+        raise RigError('RIG_PATH', 'Cannot resolve the input path.', stage='studio-graph') from exc
+
+
 class _Graph:
     """File, step, library version and look snapshot nodes use separate keys.
 
@@ -101,6 +114,9 @@ class _Graph:
 
     def node(self, key, **fields):
         if key not in self.nodes:
+            if key[0] == 'file':
+                self.files += 1
+                self.limit('files', self.files)
             self.nodes[key] = dict(title=None, kind=None, sha256=None, status=None)
             self.limit('nodes', len(self.nodes))
         self.nodes[key].update(fields)
@@ -114,8 +130,6 @@ class _Graph:
     def file(self, record, base=''):
         key = ('file', posixpath.join(base, record['path']))
         if key not in self.nodes:
-            self.files += 1
-            self.limit('files', self.files)
             self.pending.append(self.node(key))
         return key
 
@@ -138,7 +152,7 @@ class _Graph:
         """Hash one file inside the root; keep the bytes of JSON documents."""
         digest, size = hashlib.sha256(), 0
         kept = [] if path.casefold().endswith('.json') else None
-        with open_payload(self.root, path) as (stream, _):
+        with _path_errors(), open_payload(self.root, path) as (stream, _):
             while chunk := stream.read(1024 * 1024):
                 size += len(chunk)
                 self.read_bytes += len(chunk)
@@ -231,6 +245,7 @@ class _Graph:
 
     def supplied(self, path):
         """Read a manifest the caller named; any problem with it is an error."""
+        key = self.node(('file', path))
         digest, payload = self.read(path)
         require(payload is not None, 'STUDIO_GRAPH_INPUT', 'Manifests must be .json files of at most 32 MiB.',
                 asset=path, stage='studio-graph')
@@ -240,7 +255,8 @@ class _Graph:
                 'asset-library or look-development manifest.', asset=path, stage='studio-graph')
         require(family != 'opencad' or _opencad() is not None, 'STUDIO_GRAPH_KIND',
                 'This checkout has no OpenCAD contracts.', asset=path, stage='studio-graph')
-        self.expand(self.node(('file', path), sha256=digest, status='verified'), value)
+        self.node(key, sha256=digest, status='verified')
+        self.expand(key, value)
 
     def follow(self, key):
         """Check a referenced file, and expand it when it is a manifest itself."""
@@ -356,14 +372,15 @@ def build_graph(files, root=None, *, check_files=True):
                        stage='studio-graph') from exc
     files = [Path(path) for path in files]
     require(bool(files), 'STUDIO_GRAPH_INPUT', 'Name at least one manifest.', stage='studio-graph')
-    root = Path(root).resolve() if root is not None else files[0].parent.resolve()
-    require(root.is_dir(), 'STUDIO_GRAPH_ROOT', 'Choose an existing project directory.', stage='studio-graph')
-    paths = set()
-    for path in files:
-        directory = path.parent.resolve()
-        require(directory.is_relative_to(root), 'STUDIO_GRAPH_PATH', 'Manifest is outside the selected project root.',
-                asset=path.name, stage='studio-graph')
-        paths.add((directory / path.name).relative_to(root).as_posix())
+    with _path_errors():
+        root = Path(root).resolve() if root is not None else files[0].parent.resolve()
+        require(root.is_dir(), 'STUDIO_GRAPH_ROOT', 'Choose an existing project directory.', stage='studio-graph')
+        paths = set()
+        for path in files:
+            directory = path.parent.resolve()
+            require(directory.is_relative_to(root), 'STUDIO_GRAPH_PATH', 'Manifest is outside the selected project root.',
+                    asset=path.name, stage='studio-graph')
+            paths.add((directory / path.name).relative_to(root).as_posix())
     graph = _Graph(root, check_files)
     for path in sorted(paths):
         graph.supplied(path)
@@ -466,8 +483,11 @@ def main(argv=None):
         return 0
     except RigError as exc:
         error = exc.report
+        if isinstance(exc.__cause__, OSError):
+            # open_payload may embed the operating system's filename in its message.
+            error = dict(error, message='Cannot read the input file.', errno=exc.__cause__.errno)
     except OSError as exc:
-        error = dict(code='STUDIO_GRAPH_IO', message=str(exc))
+        error = dict(code='STUDIO_GRAPH_IO', message='Cannot read or write the graph files.', errno=exc.errno)
     except (ValueError, ArithmeticError, RecursionError) as exc:
         error = dict(code='STUDIO_GRAPH_INPUT', message='The manifest cannot be read: ' + type(exc).__name__)
     print(json.dumps(dict(ok=False, error=error), indent=2), file=sys.stderr)
