@@ -487,12 +487,24 @@ def _matched_nested_fold(points, target, pole):
             pole_error = _coordinate_resolution(pole) + origin_error + _coordinate_resolution(toward) + match_error
             determinant, triple_error = _pole_determinant(
                 axis, joint, toward, axis_error, joint_error, pole_error)
-            joint, _ = _pole_projection(axis, joint)
-            toward, _ = _pole_projection(axis, toward)
+            joint, joint_along = _pole_projection(axis, joint)
+            toward, pole_along = _pole_projection(axis, toward)
             jlen, plen = np.linalg.norm(joint), np.linalg.norm(toward)
             if jlen == 0 or plen < POLE_PROJECTION_CUTOFF or np.dot(joint, toward) <= 0:
                 return False
             if not abs(determinant) <= triple_error <= .01 * jlen * plen:
+                return False
+            # Both origins can give large products that nearly cancel.
+            # Subtracting any multiple of the axis preserves the determinant,
+            # so use the short projected offsets too. Treat the computed
+            # multiples as fixed and bound the multiply and subtract steps.
+            joint_error += (abs(joint_along) * axis_error
+                            + _coordinate_resolution(axis * joint_along) + _coordinate_resolution(joint))
+            pole_error += (abs(pole_along) * axis_error
+                           + _coordinate_resolution(axis * pole_along) + _coordinate_resolution(toward))
+            projected, projected_error = _pole_determinant(
+                axis, joint, toward, axis_error, joint_error, pole_error)
+            if not abs(projected) <= projected_error:
                 return False
     return True
 

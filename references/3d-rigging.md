@@ -414,7 +414,9 @@ projections agree within a floating-point uncertainty bound. The bound tracks
 rounding in each coordinate through the matching pole's projection and
 normalization. The alignment test measures the scalar triple product of the
 neighbor axis, joint offset and pole offset, with roundoff bounded by the
-magnitudes of its individual products. A resolved pole mismatch uses the normal
+magnitudes of its individual products. It repeats the test with projected
+offsets to reduce cancellation when both neighbors are far from the joint
+and pole. A resolved pole mismatch uses the normal
 solver. This avoids amplifying roundoff in nested near-pi folds when alignment
 is sufficiently resolved. Poorly resolved projections also use the normal
 solver and may move the seed, including for equal folds. Edited controls also

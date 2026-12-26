@@ -141,6 +141,32 @@ class NestedFoldTests(unittest.TestCase):
                 self.assertAlmostEqual(np.dot(after, normal), 0., delta=1e-8)
                 self.assertGreater(result.iterations, 0)
 
+    def test_two_distant_neighbors_do_not_hide_pole_mismatch(self):
+        a = 2**20 * np.array([1., 2., 2.])
+        b = np.array([4., 2., -4.])
+        normal = np.array([-2., 2., -1.])
+        for h, distant_joint in product((-2**-12, 2**-12), (False, True)):
+            with self.subTest(h=h, distant_joint=distant_joint):
+                c = 2*a + b + h*normal
+                # The longer chain also separates the joint from the pole
+                # along the axis, so even pole minus joint is a long offset.
+                joint = b - a/2 if distant_joint else b
+                prefix = [[0, 0, 0], a, b, a] if distant_joint else [[0, 0, 0], a]
+                points = prefix + [joint, c, joint]
+                if distant_joint:
+                    points.extend([a, b])
+                skeleton = chain_skeleton(len(points))
+                declaration = chain(len(points))
+                pose = neutral_pose(skeleton)
+                for i, offset in enumerate(np.diff(points, axis=0), 1):
+                    pose['bones'][f'b{i}'] = dict(translation=offset.tolist())
+                controls = match_fk_to_ik(skeleton, pose, declaration)
+                np.testing.assert_allclose(controls['pole'], [2., 4., 4.], rtol=0, atol=1e-12)
+                result = solve_ik(skeleton, pose, declaration, **controls)
+                after = evaluate_fk(skeleton, result.pose)[f'b{len(prefix)}'][:3, 3]
+                self.assertAlmostEqual(np.dot(after - joint, normal / 3), 3*h, delta=1e-8)
+                self.assertGreater(result.iterations, 0)
+
     def test_translated_resolved_pole_mismatch_uses_solver(self):
         skeleton = chain_skeleton(4)
         declaration = chain(4)
