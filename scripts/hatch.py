@@ -147,7 +147,13 @@ def atomic(path, value):
             out.flush()
             os.fsync(out.fileno())
         os.replace(temporary, path)
-    finally:
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    else:
         temporary.unlink(missing_ok=True)
 
 

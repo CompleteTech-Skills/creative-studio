@@ -47,6 +47,15 @@ def _host_reason(exc):
     if isinstance(exc, RigError):
         return str(exc)  # The shared reader's own messages never name a path.
     if isinstance(exc, OSError):
+        winerror = getattr(exc, 'winerror', None)
+        if type(winerror) is int:
+            import ctypes
+            formatter = getattr(ctypes, 'FormatError', None)
+            if formatter is not None:
+                try:
+                    return formatter(winerror).strip()
+                except (ValueError, OSError):
+                    pass
         return os.strerror(exc.errno) if type(exc.errno) is int else type(exc).__name__
     return 'Invalid file path.'  # A wrong type, a null byte or an unencodable name.
 
@@ -64,7 +73,11 @@ def _host_errors(message):
                 return function(*args, **kwargs)
             except OSError as exc:
                 reason = _host_reason(exc)
-            raise RigError('DIRECTOR_BUDGET_STORAGE', message + ': ' + reason, stage='budget')
+            try:
+                raise RigError('DIRECTOR_BUDGET_STORAGE', message + ': ' + reason, stage='budget')
+            except RigError as error:
+                error.__context__ = None
+                raise
         return wrapped
     return decorate
 
@@ -75,8 +88,12 @@ def _read(path, name, code='STORAGE', label='budget file'):
         return _read_source_bytes(path, MAX_BYTES)
     except (OSError, TypeError, ValueError) as exc:  # RigError is a ValueError.
         reason = _host_reason(exc)
-    raise RigError('DIRECTOR_BUDGET_' + code, f'Cannot read {label}{" " + repr(name) if name else ""}: {reason}',
-                   stage='budget', asset=name)
+    try:
+        raise RigError('DIRECTOR_BUDGET_' + code, f'Cannot read {label}{" " + repr(name) if name else ""}: {reason}',
+                       stage='budget', asset=name)
+    except RigError as error:
+        error.__context__ = None
+        raise
 
 
 def _source_name(source):
@@ -84,8 +101,11 @@ def _source_name(source):
     from pathlib import PureWindowsPath
     try:
         text = os.fspath(source)
-        if re.fullmatch(r'[\\/]{2}([?.][\\/]UNC[\\/])?[^\\/]*[\\/]*[^\\/]*[\\/]*', text, re.IGNORECASE):
-            return None
+        prefix = re.match(r'^[\\/]{2}(?:[?.][\\/]UNC[\\/])?', text, re.IGNORECASE)
+        if prefix:
+            parts = [part for part in re.split(r'[\\/]+', text[prefix.end():]) if part]
+            if len(parts) <= 2 or all(part == '.' for part in parts[2:]):
+                return None
         # Windows rules split on both separators, so a foreign path is shortened too.
         return PureWindowsPath(text).name or None
     except TypeError:
@@ -528,7 +548,7 @@ def _native_owner_binding(owner, ledger_root, genesis, *, create=False, enrollme
     path = owner / NATIVE_OWNER_FILE
     _need(not path.is_symlink(), 'PATH', 'Native owner association cannot be a link.')
     exists = path.exists()
-    if exists:
+    if exists or not create:
         stored = _read_native_owner(path)
         _need({key: stored[key] for key in expected} == expected,
               'BINDING', 'Native owner already belongs to a different ledger or location.')

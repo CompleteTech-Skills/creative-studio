@@ -1,5 +1,7 @@
 """Offline native-owner accounting; synthetic evidence never implies provider execution."""
 import argparse
+import errno
+import os
 from contextlib import redirect_stderr
 from copy import deepcopy
 from concurrent.futures import ProcessPoolExecutor
@@ -12,7 +14,7 @@ from unittest.mock import patch
 
 import hatch
 import production_workflow as workflow
-from director_budget import BudgetLedger, NativeBudget, bind_native_budget, METRICS
+from director_budget import BudgetLedger, NativeBudget, bind_native_budget, METRICS, NATIVE_OWNER_FILE, _native_owner_binding
 from fixture_workflow import small_profile
 from production_fixture import build_fixture_project
 from rig_errors import RigError
@@ -639,3 +641,30 @@ class NativeBudgetTests(unittest.TestCase):
         error = json.loads(shown.getvalue())['error']
         self.assertIn(self.proof[0]['path'], error)
         self.assertNotIn(self.owner.name, error)
+
+    def test_status_reports_missing_owner_as_storage(self):
+        (self.owner / NATIVE_OWNER_FILE).unlink()
+        with self.assertRaises(RigError) as caught:
+            hatch.status(self.root, hatch.manifest(self.root))
+        self.assertEqual(caught.exception.report['code'], 'DIRECTOR_BUDGET_STORAGE')
+        self.assertEqual(caught.exception.report['asset'], NATIVE_OWNER_FILE)
+        shown = io.StringIO()
+        with patch('sys.argv', ['hatch', 'status', '--run-dir', str(self.root)]), \
+                redirect_stderr(shown), self.assertRaises(SystemExit):
+            hatch.main()
+        error = json.loads(shown.getvalue())['error']
+        self.assertIn(NATIVE_OWNER_FILE, error)
+        self.assertNotIn(str(self.owner), error)
+
+    def test_owner_write_keeps_full_disk_error_when_cleanup_fails(self):
+        (self.owner / NATIVE_OWNER_FILE).unlink()
+        full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(self.owner))
+        denied = OSError(errno.EACCES, os.strerror(errno.EACCES), str(self.owner))
+        enrollment = dict(run_id='run', run_location_sha256='a' * 64, request_sha256='b' * 64)
+        with patch('hatch.os.fsync', side_effect=full), patch.object(Path, 'unlink', side_effect=denied):
+            with self.assertRaises(RigError) as caught:
+                _native_owner_binding(self.owner, self.ledger.root, 'c' * 64,
+                                      create=True, enrollment=enrollment)
+        self.assertEqual(caught.exception.report['code'], 'DIRECTOR_BUDGET_STORAGE')
+        self.assertIn(os.strerror(errno.ENOSPC), str(caught.exception))
+        self.assertNotIn(str(self.owner), str(caught.exception))

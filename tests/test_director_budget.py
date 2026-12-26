@@ -1,6 +1,7 @@
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
 import errno
+import ctypes
 import json
 from multiprocessing import get_context
 from pathlib import Path
@@ -436,6 +437,38 @@ class PathFreeFailureTests(unittest.TestCase):
             with self.subTest(path=path), \
                     patch('director_budget._read_source_bytes', side_effect=self.host(errno.ENOENT, path)):
                 self.assert_path_free('SOURCE', lambda: self.ledger.retain_evidence(path), asset=name, reason=errno.ENOENT)
+
+    def test_device_share_root_with_dots_never_names_share(self):
+        for path, name in ((r'\\.\UNC\private-marker\secret-share\.', None),
+                           (r'\\?\UNC\private-marker\secret-share\.\.', None),
+                           (r'\\.\UNC\private-marker\secret-share\.\usage.json', 'usage.json')):
+            with self.subTest(path=path), patch('director_budget._read_source_bytes', side_effect=self.host(errno.ENOENT)):
+                try:
+                    self.ledger.retain_evidence(path)
+                except RigError as error:
+                    self.assertEqual(error.report['asset'], name)
+                    self.assertNotIn('secret-share', str(error))
+                    self.assertNotIn('secret-share', json.dumps(error.report))
+                else:
+                    self.fail('The operation must fail')
+
+    def test_wrappers_discard_callers_active_exception(self):
+        for operation, code, asset in (
+                (lambda: self.ledger.retain_evidence(self.private / 'absent'), 'SOURCE', 'absent'),
+                (lambda: BudgetLedger.create(self.root, quantities()), 'STORAGE', None)):
+            try:
+                raise self.host(errno.ENOENT)
+            except OSError:
+                self.assert_path_free(code, operation, asset=asset)
+
+    def test_windows_native_reason_is_more_specific_than_errno(self):
+        failure = self.host(errno.EACCES)
+        failure.winerror = 32
+        with patch.object(ctypes, 'FormatError', create=True, return_value='Sharing violation.\r\n') as formatter, \
+                patch('director_budget._read_source_bytes', side_effect=failure):
+            self.assert_path_free('SOURCE', lambda: self.ledger.retain_evidence(self.source),
+                                  asset='usage.json', reason='Sharing violation.')
+        formatter.assert_called_once_with(32)
 
     def test_a_file_that_changes_while_it_is_read_is_refused(self):
         original = os.fdopen
