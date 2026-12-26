@@ -18,6 +18,7 @@ import re
 import sys
 import tempfile
 import unicodedata
+import warnings
 
 from atomic_publish import _rename_no_replace
 from rig_errors import RigError, require
@@ -27,6 +28,11 @@ MAX_CAPTION_CHARACTERS = 4 * 1024 * 1024
 # SubRip has no escape syntax: players read <...> and {...} as styling, so use lookalikes.
 _SRT_TEXT = str.maketrans({'<': '\u2039', '>': '\u203a', '{': '(', '}': ')'})
 _VTT_TEXT = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
+
+# Unicode Default_Ignorable_Code_Point entries outside categories C and Z.
+# Keep them in the output so they can modify a visible character.
+_IGNORABLE = re.compile(r'[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u3164'
+                        r'\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]')
 
 
 def _production():
@@ -63,8 +69,8 @@ def _plain(text, asset):
     # Keep other spaces: a no-break or ideographic space is part of the authored line.
     spaced = ''.join(' ' if kinds[item] in ('Cc', 'Zl', 'Zp') else item for item in text)
     result = re.sub(' {2,}', ' ', spaced).strip(' ')
-    require(any(unicodedata.category(item)[0] not in 'CZ' for item in result), 'SUBTITLES_TEXT',
-            'A dialogue line or speaker name has no visible text.', asset=asset, stage='subtitles')
+    require(any(unicodedata.category(item)[0] not in 'CZ' and not _IGNORABLE.fullmatch(item) for item in result),
+            'SUBTITLES_TEXT', 'A dialogue line or speaker name has no visible text.', asset=asset, stage='subtitles')
     return result
 
 
@@ -186,7 +192,11 @@ def export_subtitles(project, destination, *, scene_id=None, shot_id=None, inclu
     contracts, _ = _production()
     project_error = None
     try:
-        bundle = contracts.load_project(project)
+        # Decoder warnings can print local paths before the CLI's JSON report.
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            warnings.simplefilter('error', contracts.Image.DecompressionBombWarning)
+            bundle = contracts.load_project(project)
     except Exception as exc:  # A damaged image can raise almost anything from its decoder.
         message = _with_reason('The project could not be read or is not valid.', exc)
         project_error = RigError('SUBTITLES_PROJECT', message, stage='subtitles',

@@ -9,11 +9,16 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+import warnings
+import zlib
+
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -240,6 +245,19 @@ class SubtitleTests(unittest.TestCase):
         self.say(0, 6, 3, 'a', 'bad \ud800')
         self.rejects('SUBTITLES_TEXT', self.export)
 
+    def test_default_ignorables_cannot_stand_alone_in_captions(self):
+        self.say(0, 0, 3, None, '\ufe0f')
+        self.rejects('SUBTITLES_TEXT', self.export, scene_id='first-scene', include_unattributed=True)
+        self.say(0, 3, 3, 'a', '\u2764\ufe0f')
+        for name in ('\ufe0f', '\U000e0100', '\u034f\u180b', '\u115f\u3164'):
+            with self.subTest(name=ascii(name)):
+                self.rename('a', name)
+                self.rejects('SUBTITLES_TEXT', self.export)
+        self.rename('a', 'Milo\ufe0f')
+        _, text, _ = self.export()
+        for kind, payload in text.items():
+            self.assertEqual(parse(payload, kind)[0][2], ['Milo\ufe0f: \u2764\ufe0f'])
+
     def test_sound_without_a_speaker_and_silent_lines(self):
         self.say(0, 0, 3, 'a', 'Hello.', gain=0.25)
         self.say(0, 6, 3, None, 'Door closes')
@@ -341,6 +359,46 @@ class SubtitleTests(unittest.TestCase):
         self.assertIn('usage:', result.stdout)
         for option in ('--project', '--scene', '--shot', '--destination'):
             self.assertIn(option, result.stdout)
+
+    def test_cli_oversized_png_error_is_only_path_free_json(self):
+        cast = self.read('cast.json')
+        image = cast['characters'][0]['components'][1]['drawings']['default']['image']
+        path = self.root / image['path']
+        png = bytearray(path.read_bytes())
+        # Change only the IHDR dimensions and checksum, without allocating a large image.
+        struct.pack_into('>II', png, 16, 10000, 10000)
+        struct.pack_into('>I', png, 29, zlib.crc32(png[12:29]))
+        path.write_bytes(png)
+        image['sha256'] = file_hash(path)
+        self.write('cast.json', cast)
+        destination = self.home / 'out'
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts' / 'production_subtitles.py'),
+                                 '--project', str(self.root), '--scene', 'first-scene',
+                                 '--destination', str(destination)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, '')
+        report = json.loads(result.stderr)
+        self.assertEqual(report['error']['code'], 'SUBTITLES_PROJECT')
+        for directory in (self.home, ROOT, sys.prefix):
+            self.assertNotIn(json.dumps(str(directory))[1:-1], result.stderr)
+        self.assertFalse(destination.exists())
+
+    def test_decoder_warning_policy_is_local_to_loading(self):
+        self.say(0, 0, 3)
+        with mock.patch.object(Image, 'MAX_IMAGE_PIXELS', 1200):
+            # The fixture's 40 by 40 body would otherwise load despite the warning.
+            self.rejects('SUBTITLES_PROJECT', self.export)
+
+        def noisy_load(project):
+            warnings.warn(str(project), UserWarning)
+            return load_project(project)
+
+        with warnings.catch_warnings(record=True) as emitted:
+            warnings.simplefilter('always')
+            with mock.patch('production_contracts.load_project', side_effect=noisy_load):
+                self.export()
+            warnings.warn('after export', UserWarning)
+        self.assertEqual([str(item.message) for item in emitted], ['after export'])
 
     def test_invalid_projects_and_folders(self):
         self.say(0, 0, 3)
