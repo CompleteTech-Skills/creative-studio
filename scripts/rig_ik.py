@@ -468,29 +468,32 @@ def _matched_nested_fold(points, target, pole):
     for i, (axis, length) in enumerate(zip(axes, lengths), 1):
         if length < 1e-8:
             continue
-        previous_error = _coordinate_resolution(points[i-1])
-        axis_error = _coordinate_resolution(points[i+1]) + previous_error + _coordinate_resolution(axis)
+        neighbors = (points[i-1], points[i+1])
+        errors = tuple(_coordinate_resolution(point) for point in neighbors)
+        axis_error = errors[0] + errors[1] + _coordinate_resolution(axis)
         if np.linalg.norm(axis_error) >= length * .01:
             return False
         axis = axis / length
         # The determinant uses the same divisor for each axis component, so
         # only the componentwise division error affects the coplanarity test.
         axis_error = axis_error / length + _coordinate_resolution(axis)
-        joint = points[i] - points[i-1]
-        toward = pole - points[i-1]
-        joint_error = _coordinate_resolution(points[i]) + previous_error + _coordinate_resolution(joint)
-        pole_error = _coordinate_resolution(pole) + previous_error + _coordinate_resolution(toward) + match_error
-        # Components parallel to the axis cancel in the determinant. Compute
-        # it from the offsets, and use the projections to scale the bound and
-        # check that the joint and pole point to the same side of the axis.
-        determinant, triple_error = _pole_determinant(axis, joint, toward, axis_error, joint_error, pole_error)
-        joint, _ = _pole_projection(axis, joint)
-        toward, _ = _pole_projection(axis, toward)
-        jlen, plen = np.linalg.norm(joint), np.linalg.norm(toward)
-        if jlen == 0 or plen < POLE_PROJECTION_CUTOFF or np.dot(joint, toward) <= 0:
-            return False
-        if not abs(determinant) <= triple_error <= .01 * jlen * plen:
-            return False
+        # Changing the origin along the axis preserves the determinant.
+        # Long, nearly parallel offsets can inflate its rounding bound at
+        # one end, so require agreement from both neighbors independently.
+        for origin, origin_error in zip(neighbors, errors):
+            joint = points[i] - origin
+            toward = pole - origin
+            joint_error = _coordinate_resolution(points[i]) + origin_error + _coordinate_resolution(joint)
+            pole_error = _coordinate_resolution(pole) + origin_error + _coordinate_resolution(toward) + match_error
+            determinant, triple_error = _pole_determinant(
+                axis, joint, toward, axis_error, joint_error, pole_error)
+            joint, _ = _pole_projection(axis, joint)
+            toward, _ = _pole_projection(axis, toward)
+            jlen, plen = np.linalg.norm(joint), np.linalg.norm(toward)
+            if jlen == 0 or plen < POLE_PROJECTION_CUTOFF or np.dot(joint, toward) <= 0:
+                return False
+            if not abs(determinant) <= triple_error <= .01 * jlen * plen:
+                return False
     return True
 
 

@@ -120,6 +120,27 @@ class NestedFoldTests(unittest.TestCase):
                 self.assertAlmostEqual(after[normal], 0., delta=1e-8)
                 self.assertGreater(result.iterations, 0)
 
+    def test_oblique_parallel_offsets_do_not_hide_pole_mismatch(self):
+        skeleton = chain_skeleton(4)
+        declaration = chain(4)
+        normal = np.array([-2., 2., -1.]) / 3
+        scale = 2**20
+        for h in (-2**-12, 2**-12):
+            with self.subTest(h=h):
+                points = np.array([[0, 0, 0], [scale, 2*scale, 2*scale],
+                                   [2-2*h, 1+2*h, -2-h], [4, 2, -4]])
+                pose = neutral_pose(skeleton)
+                for i, offset in enumerate(np.diff(points, axis=0), 1):
+                    pose['bones'][f'b{i}'] = dict(translation=offset.tolist())
+                controls = match_fk_to_ik(skeleton, pose, declaration)
+                np.testing.assert_allclose(controls['pole'], [2., 4., 4.], rtol=0, atol=1e-12)
+                before = evaluate_fk(skeleton, pose)['b2'][:3, 3]
+                self.assertAlmostEqual(np.dot(before, normal), 3*h, delta=1e-12)
+                result = solve_ik(skeleton, pose, declaration, **controls)
+                after = evaluate_fk(skeleton, result.pose)['b2'][:3, 3]
+                self.assertAlmostEqual(np.dot(after, normal), 0., delta=1e-8)
+                self.assertGreater(result.iterations, 0)
+
     def test_translated_resolved_pole_mismatch_uses_solver(self):
         skeleton = chain_skeleton(4)
         declaration = chain(4)
