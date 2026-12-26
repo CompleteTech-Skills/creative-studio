@@ -383,9 +383,12 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         rest['bodies'].insert(1,self.body('second',rest['bodies'][0],dict(type='sphere',radius=.01),[0,.03,0],1))
         # Dynamic pairs use a time bound even when a fixed floor is present.
         error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(rest))
-        # Reach extends to the far side of a tall collider beside the falling body.
+        # The sphere starts supported at the center of the narrow pillar.
         pillar=self.drop(.01,.01,10.01,substeps=3)
         pillar['bodies'][1]=self.body('pillar',pillar['bodies'][1],dict(type='box',size=[.01,20,.01]),[0,0,0],0)
+        self.backend.validate_scene(pillar)
+        # Off the top face, the sphere can graze the edge and fall the full height.
+        pillar['bodies'][0]['transform']['translation'][0]=.012
         error_code(self,'PHYSICS_TIME_UNSUPPORTED',lambda:self.backend.validate_scene(pillar))
         # Speed still grows during the step that crosses the collider.
         heavy_gravity=self.drop(.05,.1,.25);heavy_gravity['solver']['fixed_step']=dict(numerator=1,denominator=120)
