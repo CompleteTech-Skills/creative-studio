@@ -497,9 +497,11 @@ def energy_gain(world, tracks, dt, periods, overlapping):
             # only coordinates seen through the interval being checked.
             magnitude = max(magnitude, max(abs(v) for track, _ in weights for v in track[k+1]))
             rounding = 2.**-22*magnitude
-            step_allowance = pull*step+rounding/dt
-            potential_rounding = pull*rounding
-            speed_padding = step_allowance/speed_scale+math.sqrt(2*potential_rounding)
+            # Squaring a speed with error dv adds speed*dv and dv**2/2.
+            speed_rounding = rounding/dt
+            step_allowance = pull*step+speed_rounding
+            rounding_energy = pull*rounding+speed_rounding**2/2
+            speed_padding = step_allowance/speed_scale+math.sqrt(2*rounding_energy)
             kinetic = sum(share*math.dist(track[k], track[k+1])**2 for track, share in weights)/(2*dt*dt)
             energy = max(potential[k+1], kinetic+(potential[k]+potential[k+1])/2-(pull*dt)**2/24)
             sampled_release = max(sampled_release, -potential[k+1])
@@ -511,7 +513,7 @@ def energy_gain(world, tracks, dt, periods, overlapping):
             # sqrt(2*release) to allow for a drop hidden between samples.
             speed = speed_offset+math.sqrt(speed_offset**2+2*(sampled_release+half_gravity_interval*speed_padding))
             released = speed**2/2
-            tolerance = ENERGY_GAIN_LIMIT*released+step_allowance*speed+potential_rounding
+            tolerance = ENERGY_GAIN_LIMIT*released+step_allowance*speed+rounding_energy
             if energy > tolerance:
                 if found is None or k < found[0]:
                     found = (k, f'Bodies gained at least {energy:.3g} J/kg in a world with gravity only',

@@ -517,6 +517,18 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertIn('gained at least',failure)
         self.assertEqual(frame,24)
 
+    def test_energy_check_accepts_float32_free_fall_far_from_origin(self):
+        fps=240
+        for start,gravity in [((0,10000,0),(0,-.2,0)),((10000,10000,10000),(-1,-1,-1))]:
+            with self.subTest(gravity=gravity):
+                ball=self.body('ball','dynamic',.25,start)
+                # Round exact positions to native precision before measuring motion.
+                path=[]
+                for k in range(fps+1):
+                    point=[x+g*(k/fps)**2/2 for x,g in zip(start,gravity)]
+                    path.append(struct.unpack('3f',struct.pack('3f',*point)))
+                self.assertIsNone(self.check([ball],dict(ball=path),fps=fps,step=fps,gravity=gravity))
+
     def test_later_fall_cannot_increase_rounding_allowance_for_a_bounce(self):
         heights=self.elastic(4.9543,.25,24,60,1.04)
         tail=[heights[-1]-9.81*(k/24)**2/2 for k in range(1,960)]
