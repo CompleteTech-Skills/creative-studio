@@ -36,6 +36,7 @@ MAX_PEAK = 29000
 MAX_CUES = 4096
 MAX_TRACK_SECONDS = 600
 MAX_SCENE_TRACKS = 32  # production_render mixes at most this many tracks
+STILL_PIXELS = .01
 
 
 def _fail_unless(condition, code, message, **details):
@@ -239,21 +240,27 @@ def _production():
 def shot_events(bundle, shot_id):
     """List the visible footfalls and prop handoffs of one shot, in frame order.
 
-    A footfall is the first frame of a foot contact. A foot that stays down
-    across a loop or a cut between clips does not land again. On the first frame
-    of a shot only a looping clip shows whether a foot just landed; a foot that
-    is already down in any other clip is standing.
+    A footfall is the first frame of a visible foot contact. At a cut from
+    a clip without foot contacts, or a delayed first clip, the contact must
+    also descend from its previous world position. Only a looping clip can
+    show a landing on the first frame of a shot.
     """
-    _, performance, _ = _production()
+    _, performance, render = _production()
     shot, result = bundle['shots'][shot_id], []
 
     def feet(contacts):
         return {(item['component'], item['anchor']) for item in contacts if item['kind'] == 'foot'}
 
     for instance in shot['instances']:
-        clips = [bundle['clips'][placement['clip']] for placement in instance['clips']]
-        if not any(feet(clip['contacts']) for clip in clips):
+        placements = instance['clips']
+        clips = [bundle['clips'][placement['clip']] for placement in placements]
+        marked = [any(contact['kind'] == 'foot' for contact in clip['contacts']) for clip in clips]
+        if not any(marked):
             continue
+        # At these entries the previous frame's empty contact set gives no
+        # evidence that a foot was raised.
+        unmarked_entries = {placement['start_frame'] for index, placement in enumerate(placements)
+                            if index == 0 or not marked[index - 1]}
         down = None
         for frame in range(shot['duration_frames']):
             state = performance.evaluate_instance_performance(bundle, shot, instance, frame)
@@ -262,13 +269,32 @@ def shot_events(bundle, shot_id):
                 loops = now and clips[0]['mode'] == 'loop'
                 last = clips[0]['duration_frames'] - 1
                 down = feet(performance.evaluate_clip(clips[0], last)['contacts']) if loops else now
-            if state['visible']:
-                result += [{'frame': frame, 'event': 'foot_contact', 'instance': instance['id'],
-                            'component': component, 'anchor': anchor} for component, anchor in sorted(now - down)]
+            new_contacts = now - down
             down = now
+            if not new_contacts or not state['visible']:
+                continue
+            _, actor = render._character_layers(bundle, shot, instance, frame, render.IDENTITY)
+            before = None
+            if frame and frame in unmarked_entries:
+                _, previous = render._character_layers(bundle, shot, instance, frame - 1, render.IDENTITY)
+                before = previous['components']
+            for component, anchor in sorted(new_contacts):
+                part = actor['components'][component]
+                if not part['visible']:
+                    continue
+                if before is not None:
+                    # World Y increases downwards. Ignore sideways slides and tiny drift.
+                    drop = part['anchors'][anchor][1] - before[component]['anchors'][anchor][1]
+                    if drop <= STILL_PIXELS:
+                        continue
+                result.append({'frame': frame, 'event': 'foot_contact', 'instance': instance['id'],
+                               'component': component, 'anchor': anchor})
     for prop in shot['props']:
-        result += [{'frame': change['frame'], 'event': 'handoff', 'prop': prop['id'], 'interaction': change['event']}
-                   for change in prop['ownership']]
+        visibility = prop.get('tracks', {}).get('visible')
+        for change in prop['ownership']:
+            frame = change['frame']
+            if performance.evaluate_track(visibility, frame, True):
+                result.append({'frame': frame, 'event': 'handoff', 'prop': prop['id'], 'interaction': change['event']})
     return sorted(result, key=lambda item: item['frame'])  # Stable: ties keep instance and prop order.
 
 

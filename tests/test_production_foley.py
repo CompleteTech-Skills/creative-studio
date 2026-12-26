@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -202,6 +203,9 @@ class CueTests(unittest.TestCase):
 
     def test_footfalls_follow_the_contacts_of_the_clip(self):
         self.feet((3, 6), (8, 12))
+        with self.edit('idle-a.json') as clip:
+            clip['contacts'].append({'start_frame': 5, 'end_frame': 7, 'kind': 'hand',
+                                     'target': 'cup', 'component': 'hand', 'anchor': 'grip'})
         self.assertEqual([3, 8], self.steps())
         self.assertEqual([], self.steps(actor='b'))
 
@@ -211,7 +215,7 @@ class CueTests(unittest.TestCase):
 
     def test_a_planted_foot_makes_no_sound(self):
         for spans, mode in ((((0, 12),), 'once'), (((0, 12),), 'loop'), (((9, 12), (0, 3)), 'loop'),
-                            (((0, 5), (5, 12)), 'once')):
+                            (((0, 5), (5, 12)), 'once'), (((0, 1),), 'once')):
             with self.subTest(spans=spans, mode=mode):
                 build_fixture_project(self.root)
                 self.feet(*spans, mode=mode)
@@ -230,12 +234,45 @@ class CueTests(unittest.TestCase):
             clip['contacts'][-1]['start_frame'] = 0
         self.assertEqual([], self.steps())
 
+    def test_an_unmarked_clip_entry_only_sounds_when_the_foot_comes_down(self):
+        idle = self.read('idle-a.json')
+        idle['id'] = 'prelude'
+        idle['interruptions'].update(policy='any', frames=[])
+        self.write('prelude.json', idle)  # Contains a hand contact, but no foot contacts.
+        with self.edit('project.json') as project:
+            project['clips'].append({'path': 'prelude.json', 'sha256': '0' * 64})
+        self.feet((0, 2), (4, 8))
+        for after_idle in (False, True):
+            with self.edit('second-scene.json') as scene:
+                clips = scene['shots'][0]['instances'][0]['clips']
+                clips[0]['start_frame'] = 4
+                if after_idle:
+                    clips.insert(0, {**clips[0], 'clip': 'prelude@1.0.0', 'start_frame': 0, 'end_frame': 4})
+            for offset, expected in (([0, 0], [8]), ([-.34, 0], [8]), ([0, 1], [8]),
+                                     ([0, -.005], [8]), ([-5, -.02], [4, 8])):
+                with self.subTest(after_idle=after_idle, prior_offset=offset):
+                    with self.edit('second-scene.json') as scene:
+                        scene['shots'][0]['instances'][0]['tracks'] = {'body': {'body': {'offset': {
+                            'interpolation': 'step', 'keys': [{'frame': 0, 'value': [0, 0]},
+                                {'frame': 3, 'value': offset}, {'frame': 4, 'value': [0, 0]}]}}}}
+                    self.assertEqual(expected, self.steps(shot='reuse'))
+
     def test_a_hidden_actor_makes_no_sound(self):
         self.feet((3, 6), (8, 12))
         with self.edit('first-scene.json') as scene:
             scene['shots'][0]['instances'][0]['tracks'] = {'root': {'visible': {
                 'interpolation': 'step', 'keys': [{'frame': 0, 'value': False}, {'frame': 5, 'value': True}]}}}
         self.assertEqual([8], self.steps())
+
+    def test_a_hidden_foot_or_its_hidden_parent_makes_no_sound(self):
+        self.feet((3, 6, 'hand', 'grip'), (8, 12, 'hand', 'grip'))
+        for component in ('hand', 'body'):
+            with self.subTest(component=component):
+                with self.edit('first-scene.json') as scene:
+                    scene['shots'][0]['instances'][0]['tracks'] = {'body': {component: {'visible': {
+                        'interpolation': 'step', 'keys': [{'frame': 0, 'value': True},
+                            {'frame': 2, 'value': False}, {'frame': 5, 'value': True}]}}}}
+                self.assertEqual([8], self.steps())
 
     def test_a_handoff_is_heard_when_the_prop_changes_owner(self):
         result, sheet, folder = self.export()
@@ -252,6 +289,16 @@ class CueTests(unittest.TestCase):
         self.assertEqual(alone, mixed[:len(alone)])
         self.assertFalse(any(mixed[len(alone):]))
 
+    def test_handoffs_use_prop_visibility_at_the_event_frame(self):
+        for visible in (False, True):
+            with self.subTest(visible_at_handoff=visible):
+                with self.edit('first-scene.json') as scene:
+                    scene['shots'][0]['props'][0]['tracks']['visible'] = {
+                        'interpolation': 'step', 'keys': [{'frame': 0, 'value': not visible},
+                                                         {'frame': 6, 'value': visible}]}
+                events = foley.shot_events(load_project(self.root), 'exchange')
+                self.assertEqual([6] if visible else [], [event['frame'] for event in events])
+
     def test_records_fit_the_contract_and_render_at_the_exact_samples(self):
         self.feet((3, 6), (8, 12))
         self.feet((3, 9), actor='b')
@@ -262,6 +309,8 @@ class CueTests(unittest.TestCase):
         result, sheet, folder = self.export(scene_id='first-scene', seed=9, footstep='footstep_stone')
         self.assertEqual({'exchange': 4, 'answer': 4}, result['cues'])
         self.assertEqual(24000, sheet['sample_rate'])  # follows the dialogue
+        self.assertIs(result['listened'], False)
+        self.assertIs(sheet['listened'], False)
         payloads = {name: (folder / name).read_bytes() for name in result['files'][1:]}
         self.assertEqual(2, len(payloads))
         with self.edit('first-scene.json') as scene:
@@ -270,6 +319,9 @@ class CueTests(unittest.TestCase):
                     validate_structure(record, 'audio')
                     self.assertEqual('synthetic-foley', record['provenance']['origin'])
                     self.assertEqual('synthetic-foley', record['provenance']['operation']['kind'])
+                    self.assertIs(record['provenance']['fixture'], True)
+                    self.assertEqual(9, json.loads(record['provenance']['operation']['note'])['seed'])
+                    self.assertEqual(1, record['gain'])
                     self.assertIsNone(record['speaker'])
                     self.assertEqual('[footsteps, prop handoff]', record['text'])
                     shot['audio'].append(record)
@@ -314,6 +366,18 @@ class CueTests(unittest.TestCase):
         self.assertEqual((6, 6), (shot['audio'][0]['start_frame'], shot['audio'][0]['duration_frames']))
         self.assertEqual((44000, 4000), (shot['cues'][-1]['start_sample'], shot['cues'][-1]['sample_count']))
 
+    def test_the_track_keeps_a_long_step_that_outlasts_the_next_tap(self):
+        self.feet((5, 6))
+        _, sheet, folder = self.export(shot_id='exchange')
+        shot = sheet['shots']['exchange']
+        record = shot['audio'][0]
+        self.assertEqual([5, 6], [cue['frame'] for cue in shot['cues']])
+        self.assertEqual((5, 4), (record['start_frame'], record['duration_frames']))
+        with wave.open(str(folder / record['file']['path'])) as source:
+            self.assertEqual(16000, source.getnframes())
+            source.setpos(11680)  # The tap has ended, but the earlier step is still fading.
+            self.assertTrue(any(source.readframes(16000 - 11680)))
+
     def test_many_simultaneous_sounds_are_turned_down_not_cut_off(self):
         bundle = load_project(self.root)
         events = [{'frame': 2, 'event': 'foot_contact', 'instance': 'a', 'component': 'body', 'anchor': f'foot-{n}'}
@@ -348,18 +412,34 @@ class CueTests(unittest.TestCase):
         self.speak(rate=16000, identity='other', start=5)
         self.rejects('FOLEY_RATE', foley.cue_sheet, load_project(self.root), shot_id='exchange')
 
+    def test_a_single_shot_uses_audio_rates_from_the_whole_scene(self):
+        self.second_shot()
+        for rate in (24000, 16000, 44100):
+            with self.subTest(rate=rate):
+                with self.edit('first-scene.json') as scene:
+                    scene['shots'][1]['audio'] = []
+                self.speak(rate=rate, shot=1)
+                bundle = load_project(self.root)
+                if rate == 24000:
+                    sheet, _ = foley.cue_sheet(bundle, shot_id='exchange')
+                    self.assertEqual(rate, sheet['sample_rate'])
+                    self.rejects('FOLEY_RATE', foley.cue_sheet, bundle, shot_id='exchange', sample_rate=48000)
+                else:
+                    self.rejects('FOLEY_RATE', foley.cue_sheet, bundle, shot_id='exchange')
+
     def test_a_second_foley_track_and_a_full_scene_are_refused(self):
-        self.speak()
+        self.second_shot()
+        self.speak(shot=1)
         with self.edit('first-scene.json') as scene:
-            audio = scene['shots'][0]['audio']
+            audio = scene['shots'][1]['audio']
             audio += [{**audio[0], 'id': f'line-{index}'} for index in range(30)]
-        self.export()
+        self.export(shot_id='exchange')
         with self.edit('first-scene.json') as scene:
-            audio = scene['shots'][0]['audio']
+            audio = scene['shots'][1]['audio']
             audio.append({**audio[0], 'id': 'line-30'})
-        self.rejects('FOLEY_LIMIT', foley.cue_sheet, load_project(self.root), scene_id='first-scene')
+        self.rejects('FOLEY_LIMIT', foley.cue_sheet, load_project(self.root), shot_id='exchange')
         with self.edit('first-scene.json') as scene:
-            scene['shots'][0]['audio'] = [{**scene['shots'][0]['audio'][0], 'id': 'foley'}]
+            scene['shots'][1]['audio'] = [{**scene['shots'][1]['audio'][0], 'id': 'foley'}]
         self.rejects('FOLEY_EXISTS', foley.cue_sheet, load_project(self.root), scene_id='first-scene')
 
     def test_limits_on_events_and_track_length(self):
@@ -391,6 +471,16 @@ class CueTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {'production_contracts': None}):
             self.rejects('FOLEY_DEPENDENCY', foley.export_cues, self.root, target, shot_id='exchange')
 
+    if os.name == 'posix':
+        def test_a_dangling_destination_link_is_refused(self):
+            target = self.home / 'link'
+            missing = self.home / 'missing'
+            target.symlink_to(missing)
+            self.rejects('FOLEY_EXISTS', foley.write_sound, 'prop_handoff_tap', target)
+            self.rejects('FOLEY_EXISTS', foley.export_cues, self.root, target, shot_id='exchange')
+            self.assertEqual(missing, target.readlink())
+            self.assertFalse(missing.exists())
+
     def test_command_line(self):
         def run(*args):
             out, err = io.StringIO(), io.StringIO()
@@ -404,18 +494,32 @@ class CueTests(unittest.TestCase):
                    '--destination', str(target))
         status, result = run(*options)
         self.assertEqual((0, 38400), (status, result['sample_count']))
+        self.assertIs(result['listened'], False)
         self.assertEqual(result['sha256'], hashlib.sha256(target.read_bytes()).hexdigest())
         self.assertEqual(GOLDEN['chime_gentle', 24000], result['sha256'])
         with wave.open(str(target)) as source:
             self.assertEqual((1, 2, 24000, 38400), source.getparams()[:4])
         status, result = run(*options)
         self.assertEqual((2, 'FOLEY_EXISTS'), (status, result['error']['code']))
+        short = self.home / 'short.wav'
+        status, result = run(*options[:-1], str(short), '--duration-s', '0.25')
+        self.assertEqual((0, 6000), (status, result['sample_count']))
+        with wave.open(str(short)) as source:
+            self.assertEqual(6000, source.getnframes())
         status, result = run('cues', '--project', str(self.root), '--shot', 'exchange',
                              '--destination', str(self.home / 'cues'))
         self.assertEqual((0, {'exchange': 1}), (status, result['cues']))
         self.assertEqual({'cue-sheet.json', *result['files'][1:]},
                          {path.relative_to(self.home / 'cues').as_posix()
                           for path in (self.home / 'cues').rglob('*') if path.is_file()})
+        self.feet((3, 4))
+        destination = self.home / 'scene-cues'
+        status, result = run('cues', '--project', str(self.root), '--scene', 'second-scene',
+                             '--seed', '91', '--footstep', 'footstep_stone', '--destination', str(destination))
+        self.assertEqual((0, 'second-scene', 91, {'reuse': 1}),
+                         (status, result['scene_id'], result['seed'], result['cues']))
+        sheet = json.loads((destination / 'cue-sheet.json').read_text(encoding='utf-8'))
+        self.assertEqual('footstep_stone', sheet['shots']['reuse']['cues'][0]['sound'])
 
 
 if __name__ == '__main__':

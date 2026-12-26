@@ -197,8 +197,8 @@ The sounds are `footstep_soft`, `footstep_stone`, `prop_handoff_tap`, `servo_whi
 
 `cues` reads the project and never changes it. It writes a new folder with `cue-sheet.json` and one WAV per shot that has events. A shot gets a single track however many steps it has, because a render mixes at most 32 tracks for a whole scene.
 
-- **Footfalls:** a sound starts on the first frame of each `foot` contact of a visible character. A foot that stays down across a loop or a cut between clips does not sound again. A foot that is already down when a shot opens is silent, unless its looping clip shows that it has just landed.
-- **Handoffs:** `prop_handoff_tap` starts on the frame of each ownership change of a prop.
+- **Footfalls** start on the first frame of an authored `foot` contact when the character and foot component are visible. Add a contact to the clip for each landing you want to hear. A contact that continues across a loop or a cut between clips sounds only once. At a cut from a clip without foot contacts, or when the first clip starts after frame 0, a contact at the start of the incoming clip sounds only if its anchor came down by more than 0.01 world pixels since the previous frame. At frame 0, only a looping clip can cue a step, using the last frame of its cycle as the previous frame.
+- **Handoffs** use `prop_handoff_tap` on the frame of an ownership change when the prop is visible.
 - **Rate:** the WAVs use the rate of the audio already in the scene, or 48 kHz when it has none.
 - **Evidence:** `cues` in the sheet lists each event's frame, source, sound, seed and samples. Every track's provenance has the origin `synthetic-foley`.
 
