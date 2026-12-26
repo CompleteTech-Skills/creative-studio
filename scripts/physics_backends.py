@@ -698,7 +698,14 @@ def _admit_initial_overlap(world):
             continue
         depth = overlap(first, second)
         allowed = slop + min(step*MAX_OVERLAP_SPEED, min(thickness[first['id']], thickness[second['id']])*MAX_OVERLAP_SHARE)
-        require(depth <= allowed, 'PHYSICS_INITIAL_OVERLAP',
+        # Projection, quaternion normalization and subtraction each round. Use
+        # a small absolute error budget at the pair's geometric scale, not a
+        # percentage of the allowed penetration or of the world origin.
+        scale = max(allowed, *(abs(a-b) for a,b in zip(first['transform']['translation'], second['transform']['translation'])),
+                    *(dimension for body in (first, second) for dimension in
+                      (body['colliders'][0]['shape'].get('size') or [2*body['colliders'][0]['shape']['radius']])))
+        rounding = 64 * math.ulp(scale)
+        require(depth <= allowed + rounding, 'PHYSICS_INITIAL_OVERLAP',
                 'Bodies %s and %s start %.6g m inside each other; at most %.6g m is allowed at this solver step. Move them apart.' % (
                     first['id'], second['id'], depth, allowed), category='invalid-input')
 

@@ -364,6 +364,26 @@ class InitialOverlapTests(unittest.TestCase):
             self.admit(self.world(shape,[0,rest-.00019,0],rate=24,floor=floor))
             self.refuse(self.world(shape,[0,rest-.00021,0],rate=24,floor=floor))
 
+    def test_rounding_at_allowed_depth_on_both_backends(self):
+        # These binary floats have exactly 1/1024 m overlap, although summing
+        # the projected half sizes rounds the measured depth upward.
+        for backend in ('blender', 'pybullet'):
+            with self.subTest(backend=backend):
+                world=self.world(self.CUBE,[0,0.9990234375000003,0],backend=backend,rate=256)
+                world['fps']=dict(numerator=32,denominator=1)
+                ground=world['bodies'][1]
+                ground['colliders'][0]['shape']['size']=[1,1.0000000000000007,1]
+                ground['transform']['translation']=[0,0,0]
+                self.admit(world)
+                world['bodies'][0]['transform']['translation'][1]-=1e-10
+                self.refuse(world)
+                # The common floor example also rounds just beyond its limit.
+                floor_world=self.world(self.CUBE,[0,.499,0],backend=backend,rate=250)
+                floor_world['fps']=dict(numerator=25,denominator=1)
+                self.admit(floor_world)
+                floor_world['bodies'][0]['transform']['translation'][1]=.4989999999
+                self.refuse(floor_world)
+
     def test_declared_contact_tolerance_is_allowed_on_top(self):
         world=self.world(self.CUBE,[0,.45,0],backend='pybullet');self.refuse(world)
         world['solver']['stability']=dict(contact_penetration_tolerance=.05);self.admit(world)
