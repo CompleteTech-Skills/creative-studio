@@ -66,6 +66,8 @@ import behavior; this does not relax the skeletal rest-transform rules above.
 
 The canonical definitions live in `scripts/rig_contracts.py`. Generated Draft 2020-12 schemas under `profiles/rig*.schema.json` cover rigs, templates, clips, poses, retarget profiles, corrections, reviews, jobs and export receipts. Nested definitions cover skeletons, bones, skin bindings and controllers. JSON Schema checks structure and field types; the runtime also checks reference graphs, unit quaternions, bind reconstruction, source hashes and safe local resource paths. See the [contract acceptance audit](rig-contracts-acceptance.md) for the current compatibility baseline and requirement-to-test mapping.
 
+Helmets, armor, garments and props that several characters share use the separate [wardrobe contracts](wardrobe-contracts.md). They describe how an item sits on a reference bone and which items a rig wears; no command fits or equips them yet.
+
 ## Import, analyze, fit and bind
 
 ```bash
