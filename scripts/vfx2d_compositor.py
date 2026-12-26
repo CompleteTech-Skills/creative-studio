@@ -182,6 +182,34 @@ def drop_shadow(image, kind='ellipse', *, color='#000000', opacity=.35, blur_px=
                             'lean': lean, 'ground_y': float(ground)}
 
 
+def _pixel_facing(alpha, step, thickness):
+    """Visit every cell crossed by a ray from each pixel center, nearest first."""
+    dx, dy = step
+    x = y = 0
+    remaining = alpha
+    lit = Image.new('L', alpha.size)
+    while True:
+        # At a corner both coordinates change together. Cells touched only
+        # at that point do not interrupt the ray.
+        tx = (abs(x) + .5) / abs(dx) if dx else math.inf
+        ty = (abs(y) + .5) / abs(dy) if dy else math.inf
+        distance = min(tx, ty)
+        if distance > thickness and not math.isclose(distance, thickness, rel_tol=1e-13):
+            return lit
+        # Allow for roundoff when converting the azimuth to a direction.
+        corner = math.isclose(tx, ty, rel_tol=1e-13)
+        if tx < ty or corner:
+            x += 1 if dx > 0 else -1
+        if ty < tx or corner:
+            y += 1 if dy > 0 else -1
+        ahead = alpha.crop((x, y, alpha.width + x, alpha.height + y))
+        behind = alpha.crop((-x, -y, alpha.width - x, alpha.height - y))
+        # Exclude back exits first so simultaneous exits stay dark.
+        remaining = ImageChops.darker(remaining, behind)
+        lit = ImageChops.lighter(lit, ImageChops.subtract(remaining, ahead))
+        remaining = ImageChops.darker(remaining, ahead)
+
+
 def _facing(alpha, azimuth, thickness):
     """How much of each pixel, 0 to its alpha, lies within thickness of an edge that faces the light.
 
@@ -189,6 +217,8 @@ def _facing(alpha, azimuth, thickness):
     if the drawing ends on the light's side first.
     """
     angle = math.radians(azimuth)
+    if not any(alpha.histogram()[1:255]):
+        return _pixel_facing(alpha, (math.cos(angle), -math.sin(angle)), thickness)
     step = round(math.cos(angle), 12), -round(math.sin(angle), 12)
     away = alpha
     lit = Image.new('L', alpha.size)
@@ -220,8 +250,6 @@ def rim_light(image, azimuth_deg=45., *, thickness_px=3., color='#ffffff', stren
     lit = _facing(inside, azimuth, thickness)
     # Turning premultiplied into plain color divides by alpha: here, the lit part of each pixel.
     share = Image.merge('RGBa', (lit, lit, lit, inside)).convert('RGBA').getchannel(0)
-    if not any(alpha.histogram()[1:255]):       # pixel art keeps whole pixels
-        share = share.point([255 * (value >= 128) for value in range(256)])
     rgb = image.crop(box).convert('RGB')
     result = image.copy()
     piece = ImageChops.screen(rgb, Image.merge('RGB', _tint(_scaled(share, strength), fill)))

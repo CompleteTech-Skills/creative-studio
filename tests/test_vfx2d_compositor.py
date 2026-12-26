@@ -147,6 +147,34 @@ class RimTests(unittest.TestCase):
         result, _ = rim_light(block, 90, thickness_px=5, **FULL)
         self.assertEqual([y for y in range(128) if result.getpixel((50, y))[0]], [*range(20, 25), *range(62, 67)])
 
+    def test_pixel_art_rays_stop_at_a_diagonal_gap(self):
+        image = Image.new('RGBA', (64, 64))
+        for y in range(64):
+            for x in range(64):
+                if x + y <= 59 or 61 <= x + y <= 64:
+                    image.putpixel((x, y), (*BLACK, 255))
+        for angle, expected in ((320, [0, 0, 255, 255]), (140, [255, 255, 0, 0])):
+            with self.subTest(angle=angle):
+                result, _ = rim_light(image, angle, thickness_px=4, **FULL)
+                self.assertEqual([result.getpixel((x, 30))[0] for x in range(31, 35)], expected)
+
+    def test_pixel_art_rays_cross_corners_at_the_exact_band_distance(self):
+        image = Image.new('RGBA', (5, 5))
+        for i in range(1, 4):
+            image.putpixel((i, i), (*BLACK, 255))
+        for thickness, count in ((.7, 0), (.71, 1), (4, 1)):
+            result, record = rim_light(image, 315, thickness_px=thickness, **FULL)
+            self.assertEqual(record['lit_px'], count)
+            self.assertEqual(result.getpixel((3, 3))[0], 255 * count)
+
+    def test_shallow_ray_skips_cells_touched_only_at_a_corner(self):
+        image = Image.new('RGBA', (7, 5))
+        image.paste((*BLACK, 255), (2, 2, 5, 3))
+        image.putpixel((1, 1), (*BLACK, 255))
+        angle = -math.degrees(math.atan(1 / 3))
+        result, _ = rim_light(image, angle, thickness_px=2, **FULL)
+        self.assertEqual(result.getpixel((3, 2)), (*WHITE, 255))
+
     def test_half_transparent_drawings_are_lit_like_opaque_ones(self):
         for opacity in (40, 128, 255):
             result, _ = rim_light(drawing('rectangle', (40, 40, 90, 90), color=BLACK, opacity=opacity), 90, thickness_px=4, **FULL)
