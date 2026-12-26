@@ -138,7 +138,7 @@ def worker_trajectory_checks():
     """Load only the pure trajectory checks; importing the worker needs bpy."""
     source=(Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text(encoding='utf-8')
     names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','rotate','slab_faces','slab_detour','can_reach_slab_side',
-           'trajectory_motion','box_crossing_frame','static_box_crossing','dot','cross','initial_collider','colliders_overlap','initial_overlaps',
+           'trajectory_motion','first_possible_push','box_crossing_frame','static_box_crossing','dot','cross','initial_collider','colliders_overlap','initial_overlaps',
            'energy_gain','check_trajectories'}
     body=[node for node in ast.parse(source).body if getattr(node,'name',None) in names or
           isinstance(node,ast.Assign) and node.targets[0].id in names]
@@ -270,6 +270,63 @@ class TrajectoryCheckTests(unittest.TestCase):
         bodies=[self.body('ball','dynamic',.1,(-1,0,0)),self.body('wall','static',(.1,4,4),(0,0,0))]
         push=dict(vector=[1,0,0],strength=5)
         self.assertIn('passed through',self.check(bodies,dict(ball=[(x,0,0) for x in (-1,-.6,-.2,.2,.6)]),forces=[push])[0])
+
+    def test_hidden_pusher_and_wall_rebound_can_clear_the_slab(self):
+        # At 1 fps, x = 6*min(t,1-t) returns to zero after reflecting at
+        # x=3. While y=.1125-t*t/2 passes the slab, x stays above 2.7.
+        path=[(0,.1125,0),(0,-.3875,0)]
+        ball=self.body('ball','dynamic',.01,path[0])
+        slab=self.body('slab','static',(4,.025,4),(0,-.0125,0))
+        wall=self.body('wall','static',(.1,2,4),(3.06,0,0))
+        # A short paddle moving at 3 m/s can launch the ball elastically.
+        for x in (-.06,-100,2):
+            with self.subTest(x=x):
+                paddle=[(x,.1125,0),(x+3,.1125,0)]
+                pusher=self.body('pusher','kinematic',(.1,.05,.2),paddle[0])
+                result=self.check([ball,slab,wall,pusher],dict(ball=path,pusher=paddle),
+                                  fps=1,gravity=(0,-1,0))
+                if x == -.06:
+                    self.assertIsNone(result)
+                else:
+                    self.assertIn('passed through',result[0])
+
+    def test_push_uncertainty_starts_at_contact_and_persists(self):
+        ball=self.body('ball','dynamic',.01,(0,.2,0))
+        slab=self.body('slab','static',(4,.025,4),(0,-.0125,0))
+        paddle=self.body('paddle','kinematic',(.1,.05,.2),(-3,.2,0))
+        bodies=[ball,slab,paddle]
+        for step,accepted in [(240,True),(1,False)]:
+            with self.subTest(step=step):
+                paths=dict(ball=[(0,y,0) for y in (.2,.2,-.2)],paddle=[(x,.2,0) for x in (-3,0,0)])
+                result=self.check(bodies,paths,fps=1,step=step,gravity=(0,0,0))
+                self.assertEqual(result is None,accepted)
+        paths=dict(ball=[(0,y,0) for y in (.2,-.2,-.2)],paddle=[(x,.2,0) for x in (-3,-3,0)])
+        self.assertIn('passed through',self.check(bodies,paths,fps=1,gravity=(0,0,0))[0])
+
+    def test_separation_impulse_can_hide_a_detour_but_does_not_exempt_distant_bounces(self):
+        ball=self.body('ball','dynamic',.01,(0,.2,0))
+        wall=self.body('wall','static',(.1,1,1),(-.055,.2,0))
+        slab=self.body('slab','static',(4,.025,4),(0,-.0125,0))
+        self.assertIsNone(self.check([ball,wall,slab],dict(ball=[(0,.2,0),(0,-.2,0)]),fps=1,gravity=(0,0,0)))
+        far=self.body('far','dynamic',.25,(100,2,0))
+        failure=self.trajectory_failure([ball,wall,far],dict(far=[(100,y,0) for y in self.BOUNCE_1]))
+        self.assertEqual(failure.body_ids,['far'])
+
+    def test_possible_impact_transfers_the_heavy_body_travel_budget(self):
+        path=[(0,.6125,0),(0,.1125,0),(0,-1.3875,0)]
+        ball=self.body('ball','dynamic',.01,path[0])
+        slab=self.body('slab','static',(4,.025,4),(0,-.0125,0))
+        # A heavier falling body can supply kinetic energy between outputs.
+        # A distant body cannot. Isolate the crossing check from energy gain.
+        for x in (.12,100):
+            with self.subTest(x=x):
+                heavy=self.body('heavy','dynamic',.1,(x,.6125,0),mass=100)
+                result=self.check([ball,heavy,slab],dict(ball=path),fps=1,gravity=(0,-1,0),
+                                  forces=[dict(vector=[0,0,0],strength=0)])
+                if x == .12:
+                    self.assertIsNone(result)
+                else:
+                    self.assertIn('passed through',result[0])
 
     def test_force_can_make_travel_around_the_edge_possible(self):
         path=[(0,y,0) for y in (.5,.3,-.3,-.5)]

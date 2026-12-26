@@ -218,23 +218,83 @@ def can_reach_slab_side(start, end, half, axis, travel):
     return False
 
 
-def trajectory_motion(world, tracks):
-    """Seconds per output frame and each body's possible travel per interval.
-
-    An interval that hides a bounce has a short chord, but the speed on either
-    side shows in the neighboring chords. Gravity and forces add one term.
-    """
+def trajectory_motion(world, tracks, colliders, overlapping):
+    """Bound interval travel, including energy transferred by passive impacts."""
     dt = world['fps']['denominator']/world['fps']['numerator']
+    mass = {b['id']: b['mass']['kilograms'] for b in world['bodies'] if b['mode'] == 'dynamic'}
+    radius = {name: math.hypot(*half) for name, (_, half, _) in colliders.items()}
+    gravity = math.hypot(*world['gravity'])
+    force = sum(math.hypot(*f['vector'])*abs(f['strength']) for f in world['forces'])
+    acceleration = {name: gravity+force/kg for name, kg in mass.items()}
     travel = {}
-    for body in world['bodies']:
-        track = tracks[body['id']]
+    for name in mass:
+        track = tracks[name]
         chords = [math.dist(a, b) for a, b in zip(track, track[1:])]
-        push = math.hypot(*world['gravity'])
-        if body['mode'] == 'dynamic':
-            push += sum(math.hypot(*force['vector'])*abs(force['strength']) for force in world['forces']
-                        )/body['mass']['kilograms']
-        travel[body['id']] = [max(chords[max(0, k-1):k+2])+push*dt*dt for k in range(len(chords))]
-    return dt, travel
+        # Keep observed motion as a floor even for an unstable simulation.
+        travel[name] = [max(chords[max(0, k-1):k+2])+acceleration[name]*dt*dt for k in range(len(chords))]
+
+    # From rest, sqrt(2 * total kinetic energy) grows at most at the
+    # mass-weighted norm of the accelerations. Passive contacts can redirect
+    # all that energy (including spin) into any single member of the group.
+    group = {name: name for name in mass}
+    rate = {name: math.sqrt(kg)*acceleration[name] for name, kg in mass.items()}
+    names = list(mass)
+    pairs = [(a, b) for i, a in enumerate(names) for b in names[i+1:]]
+    intervals = len(next(iter(tracks.values())))-1
+    for k in range(intervals):
+        # A newly reachable contact can extend the reach of another body
+        # in this same interval. Recheck until no more groups can join.
+        changed = True
+        while changed:
+            changed = False
+            for name, kg in mass.items():
+                bound = rate[group[name]]*(k+1)*dt*dt/math.sqrt(kg)
+                travel[name][k] = max(travel[name][k], bound)
+            for a, b in pairs:
+                left, right = group[a], group[b]
+                if left == right:
+                    continue
+                gap = math.dist(tracks[a][k], tracks[b][k])-radius[a]-radius[b]
+                if gap <= travel[a][k]+travel[b][k]:
+                    rate[left] = math.hypot(rate[left], rate[right])
+                    group = {name: left if value == right else value for name, value in group.items()}
+                    changed = True
+
+    # With a single Bullet step the center travels along the observed
+    # segment. Otherwise an impulse can hide a detour and be relayed to
+    # other bodies before the next output. Keep the overlap exemption for
+    # energy local to the groups above.
+    solver = world['solver']
+    step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
+    if step < dt:
+        uncertain = 0 if overlapping else first_possible_push(world, tracks, radius, travel)
+        if uncertain is not None:
+            for name in mass:
+                travel[name][uncertain:] = [math.inf]*(intervals-uncertain)
+    return dt, travel, group
+
+
+def first_possible_push(world, tracks, radius, travel):
+    """First interval where a moving boundary could supply unknown energy."""
+    pushers = [b['id'] for b in world['bodies'] if b['mode'] == 'kinematic']
+    if not pushers:
+        return None
+    for k in range(len(tracks[pushers[0]])-1):
+        for pusher in pushers:
+            # Blender interpolates the kinematic frame transforms across
+            # Bullet substeps. Test the whole sweep against each body's reach.
+            start, end = tracks[pusher][k:k+2]
+            delta = tuple(b-a for a, b in zip(start, end))
+            squared = dot(delta, delta)
+            if not squared:
+                continue
+            for name, bounds in travel.items():
+                offset = tuple(a-b for a, b in zip(tracks[name][k], start))
+                t = min(1., max(0., dot(offset, delta)/squared))
+                distance = math.hypot(*(a-t*b for a, b in zip(offset, delta)))
+                if distance <= radius[name]+radius[pusher]+bounds[k]:
+                    return k
+    return None
 
 
 def box_crossing_frame(track, half, inner, travel):
@@ -386,7 +446,7 @@ def initial_overlaps(bodies, colliders):
     return overlapping
 
 
-def energy_gain(world, colliders, tracks, dt, travel):
+def energy_gain(world, tracks, dt, group, overlapping):
     """First unexplained energy gain in a world that only gravity drives.
 
     Every body starts at rest, so bodies that never come near another group
@@ -400,19 +460,8 @@ def energy_gain(world, colliders, tracks, dt, travel):
         return None
     bodies = [body for body in world['bodies'] if body['mode'] == 'dynamic']
     count = len(tracks[bodies[0]['id']])
-    group = {body['id']: body['id'] for body in bodies}
-    radius = {name: math.hypot(*colliders[name][1]) for name in group}
-    for index, left in enumerate(bodies):
-        for right in bodies[index+1:]:
-            a, b = left['id'], right['id']
-            if group[a] != group[b] and any(
-                    math.dist(tracks[a][k], tracks[b][k]) <= radius[a]+radius[b]+travel[a][k]+travel[b][k]
-                    for k in range(count-1)):
-                old, new = group[b], group[a]
-                group = {name: new if value == old else value for name, value in group.items()}
     solver = world['solver']
     step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
-    overlapping = initial_overlaps(world['bodies'], colliders)
     half_gravity_interval = pull*dt/2
     speed_scale = math.sqrt(1+ENERGY_GAIN_LIMIT)
     speed_offset = half_gravity_interval*speed_scale
@@ -460,9 +509,10 @@ def check_trajectories(world, states, half_extents):
     for sample in states:
         for pose in sample['bodies']:
             tracks[pose['id']].append(pose['translation'])
-    dt, travel = trajectory_motion(world, tracks)
+    overlapping = initial_overlaps(world['bodies'], colliders)
+    dt, travel, group = trajectory_motion(world, tracks, colliders, overlapping)
     faults = [fault for fault in (static_box_crossing(world, colliders, tracks, travel),
-                                  energy_gain(world, colliders, tracks, dt, travel)) if fault is not None]
+                                  energy_gain(world, tracks, dt, group, overlapping)) if fault is not None]
     if faults:
         frame, message, advice, body_ids = min(faults, key=lambda fault: fault[0])
         LAST_VALID_FRAME = frame

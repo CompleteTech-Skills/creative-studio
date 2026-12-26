@@ -231,6 +231,13 @@ derives from the mesh bounds.
   a gap, or sinking in briefly and returning to the entry side all pass. A
   sample exactly on the opposite face needs a later sample beyond that face
   with too little travel to have reached a side in the meantime.
+
+  The travel estimate allows for acceleration from rest and for passive impacts
+  to transfer a whole contact group's kinetic energy to one body. A moving
+  kinematic body can add energy, as can the solver when separating an initial
+  overlap. With multiple solver steps per output frame, the check stops ruling
+  out detours for all bodies from the first possible push or from an initial
+  overlap. Further impacts can relay that energy before the next sample.
 - **Energy gain:** in a world with gravity and no force, joint or kinematic body, a group
   of bodies that can touch each other gained more than 3% of the energy gravity
   could have released, with an allowance for one solver step of travel. The
