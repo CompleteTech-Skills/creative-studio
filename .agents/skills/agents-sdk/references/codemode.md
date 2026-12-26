@@ -1,5 +1,7 @@
 # Codemode (Experimental)
 
+*Creative Studio adapted this reference from Cloudflare's Agents SDK skill.*
+
 Fetch https://developers.cloudflare.com/agents/tools/codemode/api-reference/index.md for complete documentation.
 
 Codemode lets LLMs write and execute code that orchestrates your tools, instead of calling them one at a time. The LLM gets a single "write code" tool; generated JavaScript runs in an isolated Worker sandbox.
@@ -18,42 +20,57 @@ Codemode lets LLMs write and execute code that orchestrates your tools, instead 
 
 ### Wrangler Config
 
+Set a current `compatibility_date` in Wrangler for Worker Loaders.
+
 ```jsonc
 {
+  "ai": { "binding": "AI" },
   "worker_loaders": [{ "binding": "LOADER" }],
-  "compatibility_flags": ["nodejs_compat"]
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "MyAgent", "class_name": "MyAgent" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MyAgent"] }]
 }
 ```
 
 ### Install
 
 ```bash
-npm install @cloudflare/codemode ai zod
+npm install agents @cloudflare/ai-chat @cloudflare/codemode ai@^7 zod
 ```
 
 ## Usage
 
+Connect a chat client to `MyAgent` using the [chat agent setup](https://developers.cloudflare.com/agents/agent-class/communication-channels/chat/chat-agents/index.md).
+`AIChatAgent` invokes `onChatMessage` with the persisted message history available on `this.messages`.
+This example gives Code Mode two tools that convert temperatures.
+
 ```typescript
+import { AIChatAgent } from "@cloudflare/ai-chat";
 import { createCodeTool } from "@cloudflare/codemode/ai";
 import { DynamicWorkerExecutor } from "@cloudflare/codemode";
-import { streamText, tool, convertToModelMessages } from "ai";
+import { routeAgentRequest } from "agents";
+import { createAI } from "agents/models/ai-sdk";
+import { convertToModelMessages, stepCountIs, streamText, tool } from "ai";
 import { z } from "zod";
 
 const tools = {
-  getWeather: tool({
-    description: "Get weather for a location",
-    inputSchema: z.object({ location: z.string() }),
-    execute: async ({ location }) => `Weather: ${location} 72°F`
+  toCelsius: tool({
+    description: "Convert Fahrenheit to Celsius",
+    inputSchema: z.object({ fahrenheit: z.number() }),
+    execute: async ({ fahrenheit }) => (fahrenheit - 32) * 5 / 9
   }),
-  sendEmail: tool({
-    description: "Send an email",
-    inputSchema: z.object({ to: z.string(), subject: z.string(), body: z.string() }),
-    execute: async ({ to, subject, body }) => `Email sent to ${to}`
+  toFahrenheit: tool({
+    description: "Convert Celsius to Fahrenheit",
+    inputSchema: z.object({ celsius: z.number() }),
+    execute: async ({ celsius }) => celsius * 9 / 5 + 32
   })
 };
 
-export class MyAgent extends Agent<Env, State> {
+export class MyAgent extends AIChatAgent<Env> {
   async onChatMessage() {
+    const ai = createAI({ binding: this.env.AI });
     const executor = new DynamicWorkerExecutor({
       loader: this.env.LOADER
     });
@@ -61,15 +78,22 @@ export class MyAgent extends Agent<Env, State> {
     const codemode = createCodeTool({ tools, executor });
 
     const result = streamText({
-      model,
+      model: ai("@cf/zai-org/glm-4.7-flash"),
       system: "You are a helpful assistant.",
       messages: await convertToModelMessages(this.messages),
-      tools: { codemode }
+      tools: { codemode },
+      stopWhen: stepCountIs(5)
     });
 
     return result.toUIMessageStreamResponse();
   }
 }
+
+export default {
+  async fetch(request: Request, env: Env) {
+    return (await routeAgentRequest(request, env)) ?? new Response("Not found", { status: 404 });
+  }
+};
 ```
 
 ## With MCP Tools
@@ -105,6 +129,6 @@ const executor = new DynamicWorkerExecutor({
 ## Limitations
 
 - Experimental — API may change
-- `needsApproval` tools execute immediately in sandbox (no approval pause yet)
+- The stateless `createCodeTool()` excludes tools whose `needsApproval` is `true` or a function. Tools with `needsApproval: false` remain available. Use the [durable Code Mode runtime](https://developers.cloudflare.com/agents/tools/codemode/durable-runtime/index.md) with an AI SDK tool connector when execution needs to pause for approval.
 - JavaScript execution only
 - Requires `worker_loaders` binding

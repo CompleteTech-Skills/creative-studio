@@ -1,0 +1,444 @@
+"""Regression tests for the project-local Cloudflare Agents SDK skill."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import unittest
+
+
+SKILL = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "agents-sdk"
+DOCS = "https://developers.cloudflare.com/"
+
+
+def document(name):
+    path = SKILL / name if name == "SKILL.md" else SKILL / "references" / name
+    return path.read_text(encoding="utf-8")
+
+
+def example(name, marker, language="typescript"):
+    blocks = re.findall(rf"^```{language}\n(.*?)^```$", document(name), re.M | re.S)
+    for block in blocks:
+        if marker in block:
+            return block
+    raise AssertionError(f"Missing {language} example containing {marker!r} in {name}")
+
+
+class AgentsSdkReferenceTests(unittest.TestCase):
+    def test_stateless_code_mode_excludes_tools_requiring_approval(self):
+        text = document("codemode.md")
+        self.assertRegex(
+            text, r"`createCodeTool\(\)` excludes tools whose `needsApproval` is `true` or a function"
+        )
+        self.assertIn(DOCS + "agents/tools/codemode/durable-runtime/index.md", text)
+
+    def test_workers_ai_binding_is_declared_in_wrangler(self):
+        name = "configuration.md"
+        config = json.loads(example(name, '"ai"', language="jsonc"))
+        self.assertEqual(config["ai"]["binding"], "AI")
+        self.assertIn('`"remote": true` in the `ai` object', document(name))
+        self.assertNotIn(".dev.vars", document(name))
+        for name in (name, "SKILL.md"):
+            with self.subTest(name=name):
+                self.assertIn(DOCS + "workers-ai/configuration/bindings/index.md", document(name))
+                self.assertNotIn("/runtime/operations/configuration/", document(name))
+
+    def test_fiber_checkpoint_reference_distinguishes_reads_from_writes(self):
+        text = document("durable-execution.md")
+        self.assertIn("| `ctx.snapshot` | Read", text)
+        self.assertIn("`ctx.stash(data)` / `this.stash(data)` | Write", text)
+
+    def test_callable_introspection_uses_server_method(self):
+        text = document("callable.md")
+        self.assertIn("`this.getCallableMethods()` returns a `Map`", text)
+        self.assertNotIn('agent.call("getCallableMethods"', text)
+
+    def test_browser_tool_inventory_matches_legacy_ai_sdk_helper(self):
+        text = document("browse-the-web.md")
+        advertised = set(re.findall(r"^\| `(browser_\w+)` \|", text, re.M))
+        self.assertEqual(advertised, {
+            "browser_execute", "browser_markdown", "browser_extract",
+            "browser_links", "browser_scrape",
+        })
+        self.assertIn("Quick Action tools are enabled by default when a Browser Run binding is present", text)
+
+    def test_skill_documents_upstream_pin_and_local_changes(self):
+        text = document("SKILL.md")
+        self.assertIn("47dfc2ce969bf62acf8bc231198ade4bb02712e0/skills/agents-sdk", text)
+        self.assertIn("made local corrections", text)
+        self.assertTrue((SKILL / "LICENSE").is_file())
+
+
+class AgentsSdkExampleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        playwright = importlib.util.find_spec("playwright")
+        candidates = []
+        if playwright and playwright.origin:
+            binary = "node.exe" if os.name == "nt" else "node"
+            candidates.append(Path(playwright.origin).parent / "driver" / binary)
+        node_on_path = shutil.which("node")
+        if node_on_path:
+            candidates.append(Path(node_on_path))
+        for node in candidates:
+            if not node.is_file():
+                continue
+            probe = subprocess.run(
+                [str(node), "--input-type=module-typescript"],
+                input="import { DatabaseSync } from 'node:sqlite'; const check: number = 1;",
+                encoding="utf-8", capture_output=True, timeout=10,
+            )
+            if probe.returncode == 0:
+                cls.node = str(node)
+                return
+        raise unittest.SkipTest("The examples need Node.js 22.18 or later with node:sqlite")
+
+    def run_example(self, name, marker, setup, assertions):
+        # Fixture bindings stand in for Workers services. Node strips types and
+        # the test calls callable methods directly, without their decorators.
+        source = re.sub(r"^import .*\n|^ *@callable\(.*\)\n", "", example(name, marker), flags=re.M)
+        source = source.replace("export default {", "const worker = {")
+        script = 'import assert from "node:assert/strict";\n' + setup + source + assertions
+        result = subprocess.run(
+            [self.node, "--disable-warning=ExperimentalWarning", "--input-type=module-typescript"],
+            input=script, encoding="utf-8", capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_signed_webhook_waits_for_one_durable_enqueue(self):
+        self.run_example("webhooks-push.md", "getAgentByName", WEBHOOK_FIXTURE, r"""
+const event = { entityId: "team-1", eventId: "sample" };
+const raw = JSON.stringify(event, null, 2);
+const delivered = worker.fetch(delivery(raw), env);
+await writeStarted.promise;
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(await Promise.race([delivered, Promise.resolve("pending")]), "pending");
+assert.deepEqual(calls, ["verify", "get:team-1", "queue"]);
+assert.equal(writes.length, 0);
+finishWrite.resolve();
+assert.equal((await delivered).status, 202);
+assert.deepEqual(writes, [{ handler: "processWebhook", event }]);
+""")
+
+    def test_failed_webhook_enqueue_prevents_acknowledgment(self):
+        self.run_example("webhooks-push.md", "getAgentByName", WEBHOOK_FIXTURE, r"""
+const delivered = worker.fetch(delivery('{"entityId":"team-1"}'), env);
+await writeStarted.promise;
+finishWrite.reject(new Error("queue unavailable"));
+await assert.rejects(delivered, /queue unavailable/);
+assert.equal(writes.length, 0);
+""")
+
+    def test_webhook_rejects_bad_signatures_and_mismatched_entities_before_lookup(self):
+        self.run_example("webhooks-push.md", "getAgentByName", WEBHOOK_FIXTURE, r"""
+const valid = '{"entityId":"team-1"}';
+const cases = [
+  [delivery(valid, "/unrelated"), 404],
+  [new Request("https://example.invalid/webhooks/team-1"), 405],
+  [delivery("invalid JSON", "/webhooks/team-1", "invalid"), 401],
+  [delivery("invalid JSON"), 400],
+  [delivery('{"entityId":123}'), 400],
+  [delivery('{"eventId":"unknown-entity"}'), 400],
+  [delivery(valid, "/webhooks/team-2"), 403],
+];
+for (const [request, status] of cases) {
+  assert.equal((await worker.fetch(request, env)).status, status);
+}
+assert.deepEqual(calls, Array(5).fill("verify"));
+assert.equal(writes.length, 0);
+""")
+
+    def test_async_agent_routes_respond_to_matches_and_misses(self):
+        examples = (
+            ("SKILL.md", "class Counter"),
+            ("routing.md", 'import { routeAgentRequest }'),
+            ("routing.md", "agent.fetch(req)"),
+            ("email.md", "routeAgentEmail(message"),
+            ("codemode.md", "class MyAgent"),
+            ("think.md", "export default"),
+            ("voice.md", "const VoiceAgentBase"),
+        )
+        for name, marker in examples:
+            with self.subTest(name=name, marker=marker):
+                self.run_example(name, marker, r"""
+class Agent {}
+class AIChatAgent {}
+class Think {}
+const withVoice = (Base) => Base;
+const tool = (definition) => definition;
+const z = { object: (schema) => schema, number: () => "number" };
+const bound = {};
+const routeAgentRequest = async (req) => new URL(req.url).pathname === "/agents/match"
+  ? new Response("matched") : null;
+const getAgentByName = async (binding, name) => {
+  assert.equal(binding, bound);
+  assert.equal(name, "singleton");
+  return { fetch: async (req) => new Response(new URL(req.url).pathname) };
+};
+""", r"""
+const env = { MyAgent: bound };
+const base = "https://example.invalid";
+const response = await worker.fetch(new Request(base + "/agents/match"), env);
+assert.equal(await response.text(), "matched");
+assert.equal((await worker.fetch(new Request(base + "/missing"), env)).status, 404);
+""" + (r"""
+assert.equal(await (await worker.fetch(new Request(base + "/api/example"), env)).text(), "/api/example");
+""" if marker == "agent.fetch(req)" else ""))
+
+    def test_code_mode_chat_uses_history_and_read_only_tools(self):
+        self.run_example("codemode.md", "class MyAgent", r"""
+const env = { AI: {}, LOADER: {} };
+const submitted = [{ role: "user", content: "Convert 68 Fahrenheit to Celsius." }];
+class AIChatAgent {
+  env = env;
+  async chat(messages) {
+    this.messages = messages;
+    return this.onChatMessage();
+  }
+}
+const createAI = ({ binding }) => {
+  assert.equal(binding, env.AI);
+  return () => "fixture model";
+};
+class DynamicWorkerExecutor {
+  constructor({ loader }) { assert.equal(loader, env.LOADER); }
+}
+const tool = (definition) => definition;
+const z = { object: (schema) => schema, number: () => "number" };
+const createCodeTool = ({ tools }) => ({ tools });
+const convertToModelMessages = async (messages) => messages;
+const stepCountIs = (steps) => steps;
+const streamText = ({ messages, tools, stopWhen }) => {
+  assert.deepEqual(messages, submitted);
+  assert.ok(stopWhen > 1);
+  assert.deepEqual(Object.keys(tools.codemode.tools).sort(), ["toCelsius", "toFahrenheit"]);
+  return { toUIMessageStreamResponse: () => new Response("chat stream") };
+};
+const routeAgentRequest = async (request) => new MyAgent().chat(await request.json());
+""", r"""
+const response = await worker.fetch(new Request("https://example.invalid/agents/my-agent/test", {
+  method: "POST", body: JSON.stringify(submitted),
+}), env);
+assert.equal(await response.text(), "chat stream");
+assert.equal(await tools.toCelsius.execute({ fahrenheit: 68 }), 20);
+assert.equal(await tools.toFahrenheit.execute({ celsius: 20 }), 68);
+""")
+
+    def test_push_subscriptions_remain_private_and_scoped_to_the_user(self):
+        self.run_example("webhooks-push.md", "class NotifyAgent", r"""
+import { DatabaseSync } from "node:sqlite";
+const database = new DatabaseSync(":memory:");
+class Agent {
+  env = {};
+  setState() { assert.fail("subscription records must stay server-side"); }
+  sql(strings, ...args) {
+    const sql = strings.join("?");
+    const statement = database.prepare(sql);
+    return sql.trim().startsWith("SELECT") ? statement.all(...args) : statement.run(...args);
+  }
+}
+const sent = [];
+class WebPushError extends Error {
+  constructor(statusCode) {
+    super("Push service error");
+    this.statusCode = statusCode;
+  }
+}
+const webpush = {
+  WebPushError,
+  async sendNotification(subscription, body) {
+    sent.push([subscription.endpoint, JSON.parse(body).body]);
+    if (subscription.endpoint.endsWith("/expired")) throw new WebPushError(410);
+  },
+};
+""", r"""
+const agent = new NotifyAgent();
+agent.onStart();
+const subscription = (device) => ({
+  endpoint: "https://push.example.invalid/" + device, keys: { p256dh: "fixture", auth: "fixture" },
+});
+await agent.registerSubscription("owner-a", subscription("a"));
+await agent.registerSubscription("owner-a", subscription("expired"));
+await agent.registerSubscription("owner-b", subscription("b"));
+await agent.sendReminder({ userId: "owner-a", message: "Reminder for A" });
+await agent.sendReminder({ userId: "owner-b", message: "Reminder for B" });
+assert.deepEqual(sent.sort(), [
+  [subscription("a").endpoint, "Reminder for A"],
+  [subscription("b").endpoint, "Reminder for B"],
+  [subscription("expired").endpoint, "Reminder for A"],
+]);
+const rows = database.prepare("SELECT endpoint FROM push_subscriptions ORDER BY endpoint").all();
+assert.deepEqual(rows.map((row) => row.endpoint), [subscription("a").endpoint, subscription("b").endpoint]);
+""")
+
+    def test_email_logs_events_without_sender_subject_or_rejection_details(self):
+        self.run_example("email.md", "onEmail(email: AgentEmail)", r"""
+const entries = [];
+const console = { log: (...values) => entries.push(values) };
+const email = { from: "customer@example.invalid", getRaw: async () => "raw message" };
+const PostalMime = { parse: async () => ({ subject: "Fixture account details" }) };
+class Agent {
+  async replyToEmail(message, reply) {
+    assert.equal(reply.subject, "Re: Fixture account details");
+  }
+}
+""", r"""
+await new EmailAgent().onEmail(email);
+assert.deepEqual(entries, [["Inbound email received"]]);
+""")
+        self.run_example("email.md", "onInvalidSignature:", r"""
+const entries = [];
+const console = { warn: (...values) => entries.push(values) };
+const env = { EMAIL_SECRET: "" };
+const createSecureReplyEmailResolver = (secret, { onInvalidSignature }) => onInvalidSignature;
+""", r"""
+resolver({ from: "customer@example.invalid" }, "Fixture rejection detail");
+assert.deepEqual(entries, [["Email reply signature rejected"]]);
+""")
+
+    def test_fiber_recovery_handles_empty_and_both_saved_steps(self):
+        self.run_example("durable-execution.md", "class MyAgent", r"""
+const snapshots = [];
+const transforms = [];
+class Agent {
+  state = { preserved: true };
+  setState(state) { this.state = state; }
+  async runFiber(name, callback) {
+    assert.equal(name, "process-data");
+    await callback({ stash: (snapshot) => snapshots.push(snapshot) });
+  }
+}
+const fetchData = async () => "input";
+const transform = async (data) => {
+  transforms.push(data);
+  return data.toUpperCase();
+};
+""", r"""
+await new MyAgent().onRequest(new Request("https://example.invalid/"));
+assert.deepEqual(snapshots, [{ step: 1, data: "input" }, { step: 2, result: "INPUT" }]);
+const agent = new MyAgent();
+await agent.onFiberRecovered({ name: "process-data", snapshot: null });
+await agent.onFiberRecovered({ name: "unrelated", snapshot: snapshots[0] });
+assert.deepEqual(agent.state, { preserved: true });
+await agent.onFiberRecovered({ name: "process-data", snapshot: snapshots[0] });
+assert.deepEqual(agent.state, { preserved: true, result: "INPUT" });
+const recovered = new MyAgent();
+await recovered.onFiberRecovered({ name: "process-data", snapshot: snapshots[1] });
+assert.deepEqual(recovered.state, agent.state);
+assert.deepEqual(transforms, ["input", "input"]);
+""")
+
+    def test_both_callable_streams_deliver_completion(self):
+        self.run_example("callable.md", "streamResults(stream:", r"""
+class Agent {}
+async function* fetchResults(query) { yield query; yield "last"; }
+class StreamingResponse {
+  events = [];
+  send(chunk) { this.events.push(JSON.parse(chunk)); }
+  end() { this.onDone(); }
+  onDone() { this.events.push("done"); }
+  error(message) { assert.fail(message); }
+}
+""", r"""
+const agent = new MyAgent();
+const results = new StreamingResponse();
+await agent.streamResults(results, "first");
+assert.deepEqual(results.events, ["first", "last", "done"]);
+const guarded = new StreamingResponse();
+await agent.streamWithError(guarded);
+assert.deepEqual(guarded.events, ["done"]);
+""")
+
+    def test_observability_subscribes_to_typed_rpc_and_state_keys(self):
+        self.run_example("observability.md", 'import { subscribe }', r"""
+import { channel } from "node:diagnostics_channel";
+const entries = [];
+const console = { log: (entry) => entries.push(entry) };
+const subscribe = (key, callback) => channel("agents:" + key).subscribe(callback);
+""", r"""
+channel("agents:rpc").publish({ type: "rpc", payload: { method: "fixture" } });
+channel("agents:state").publish({ agent: "counter" });
+assert.deepEqual(entries, ["RPC call: fixture", "State change on counter"]);
+""")
+
+    def test_voice_turn_returns_text_stream_with_history_and_abort_signal(self):
+        self.assertIn('from "agents/voice";', example("voice.md", "async onTurn"))
+        self.run_example("voice.md", "async onTurn", r"""
+const binding = {};
+class Agent { env = { AI: binding }; }
+const withVoice = (Base) => Base;
+class WorkersAIFluxSTT {
+  constructor(ai) { assert.equal(ai, binding); }
+}
+class WorkersAITTS extends WorkersAIFluxSTT {}
+const createAI = ({ binding: actual }) => {
+  assert.equal(actual, binding);
+  return () => "fixture model";
+};
+const options = [];
+const textStream = { chunks: ["hello"] };
+const streamText = (input) => {
+  options.push(input);
+  return { textStream };
+};
+""", r"""
+const voice = new VoiceAgent();
+const signal = new AbortController().signal;
+const history = [{ role: "assistant", content: "Earlier reply" }];
+assert.equal(await voice.onTurn("First", { messages: [], signal }), textStream);
+assert.equal(await voice.onTurn("Second", { messages: history, signal }), textStream);
+assert.deepEqual(options.map(({ messages }) => messages), [
+  [{ role: "user", content: "First" }],
+  [...history, { role: "user", content: "Second" }],
+]);
+assert.ok(options.every(({ abortSignal }) => abortSignal === signal));
+""")
+
+    def test_think_tool_uses_ai_sdk_input_schema(self):
+        self.run_example("think.md", "getWeather: tool", r"""
+class Think {}
+const z = { object: (schema) => schema, string: () => "string" };
+const tool = (definition) => {
+  assert.deepEqual(definition.inputSchema, { city: "string" });
+  assert.equal("parameters" in definition, false);
+  return definition;
+};
+""", r"""
+const { getWeather } = new MyAgent().getTools();
+assert.match(await getWeather.execute({ city: "Sample City" }), /Sample City/);
+""")
+
+
+WEBHOOK_FIXTURE = r"""
+import { createHmac } from "node:crypto";
+const env = { WEBHOOK_SECRET: "synthetic fixture", WebhookAgent: {} };
+const calls = [];
+const writes = [];
+const writeStarted = Promise.withResolvers();
+const finishWrite = Promise.withResolvers();
+const sign = (raw, secret = env.WEBHOOK_SECRET) => createHmac("sha256", secret).update(raw).digest("hex");
+const delivery = (raw, path = "/webhooks/team-1", signature = sign(raw)) =>
+  new Request("https://example.invalid" + path, {
+    method: "POST", body: raw, headers: { "X-Signature": signature },
+  });
+const verifyWebhook = async (body, headers, secret) => {
+  calls.push("verify");
+  return headers.get("X-Signature") === sign(Buffer.from(body), secret);
+};
+const getAgentByName = async (namespace, name) => {
+  assert.equal(namespace, env.WebhookAgent);
+  calls.push("get:" + name);
+  return new WebhookAgent();
+};
+class Agent {
+  async queue(handler, event) {
+    calls.push("queue");
+    writeStarted.resolve();
+    await finishWrite.promise;
+    writes.push({ handler, event });
+  }
+}
+"""

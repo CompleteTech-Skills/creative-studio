@@ -1,32 +1,51 @@
 # Think (Experimental)
 
+*Creative Studio adapted this reference from Cloudflare's Agents SDK skill.*
+
 Fetch https://developers.cloudflare.com/agents/harnesses/think/index.md for complete documentation.
 
 `@cloudflare/think` — a higher-level chat agent class that handles the `streamText` loop, tool execution, and message persistence for you. You provide `getModel()` and `getSystemPrompt()`; Think handles the rest.
 
 ```bash
-npm install @cloudflare/think
+npm install @cloudflare/think @cloudflare/computer agents ai@^7 zod @ai-sdk/provider@^4
 ```
 
-## Minimal Agent
+## Agent with a Custom Tool
+
+Think uses AI SDK 7 tool definitions. This example returns fixed weather data
+as a fixture for the `getTools()` hook.
 
 ```typescript
 import { Think } from "@cloudflare/think";
-import { createWorkersAI } from "workers-ai-provider";
 import { routeAgentRequest } from "agents";
+import { createAI } from "agents/models/ai-sdk";
+import { tool } from "ai";
+import { z } from "zod";
 
 export class MyAgent extends Think<Env> {
   getModel() {
-    return createWorkersAI({ binding: this.env.AI })("@cf/meta/llama-4-scout-17b-16e-instruct");
+    return createAI({ binding: this.env.AI })("@cf/zai-org/glm-4.7-flash");
   }
 
   getSystemPrompt() {
     return "You are a helpful assistant.";
   }
+
+  getTools() {
+    return {
+      getWeather: tool({
+        description: "Get sample weather for a city",
+        inputSchema: z.object({ city: z.string() }),
+        execute: async ({ city }) => `72°F in ${city}`
+      })
+    };
+  }
 }
 
 export default {
-  fetch: (req, env) => routeAgentRequest(req, env)
+  async fetch(req: Request, env: Env) {
+    return (await routeAgentRequest(req, env)) ?? new Response("Not found", { status: 404 });
+  }
 };
 ```
 
@@ -34,33 +53,12 @@ export default {
 
 ```jsonc
 {
-  "compatibility_flags": ["nodejs_compat", "experimental"],
+  "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
     "bindings": [{ "name": "MyAgent", "class_name": "MyAgent" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MyAgent"] }],
   "ai": { "binding": "AI" }
-}
-```
-
-**Note:** Think requires the `experimental` compatibility flag.
-
-## Custom Tools
-
-```typescript
-import { tool } from "ai";
-import { z } from "zod";
-
-export class MyAgent extends Think<Env> {
-  getTools() {
-    return {
-      getWeather: tool({
-        description: "Get weather",
-        parameters: z.object({ city: z.string() }),
-        execute: async ({ city }) => `72°F in ${city}`
-      })
-    };
-  }
 }
 ```
 
@@ -94,11 +92,14 @@ await child.chat("Analyze this data...", (chunk) => {
 
 ## Client
 
-Same React hooks as `AIChatAgent`:
+Install `react` and `@ai-sdk/react@^4` for the React client. Think provides its own `useAgentChat` hook.
 
 ```tsx
+import { useAgent } from "agents/react";
+import { useAgentChat } from "@cloudflare/think/react";
+
 const agent = useAgent({ agent: "MyAgent", name: "session-1" });
-const { messages, input, handleInputChange, handleSubmit } = useAgentChat({ agent });
+const { messages, sendMessage, status } = useAgentChat({ agent });
 ```
 
 ## Think vs AIChatAgent

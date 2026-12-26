@@ -1,6 +1,8 @@
 # Callable Methods
 
-Fetch https://developers.cloudflare.com/agents/runtime/lifecycle/callable-methods/index.md for complete documentation.
+*Creative Studio adapted this reference from Cloudflare's Agents SDK skill.*
+
+Fetch https://developers.cloudflare.com/agents/agent-class/callable-methods/index.md for complete documentation.
 
 ## Overview
 
@@ -46,7 +48,7 @@ export class MyAgent extends Agent<Env, State> {
     for await (const item of fetchResults(query)) {
       stream.send(JSON.stringify(item));
     }
-    stream.close();
+    stream.end();
   }
 
   @callable({ streaming: true })
@@ -54,10 +56,10 @@ export class MyAgent extends Agent<Env, State> {
     try {
       // ... work
     } catch (error) {
-      stream.error(error.message);  // Signal error to client
+      stream.error(error instanceof Error ? error.message : String(error));
       return;
     }
-    stream.close();
+    stream.end();
   }
 }
 ```
@@ -76,11 +78,8 @@ await agent.call("streamResults", ["search term"], {
 
 ## Introspection
 
-```typescript
-// Get list of callable methods on an agent
-const methods = await agent.call("getCallableMethods", []);
-// Returns: ["greet", "processData", "streamResults", ...]
-```
+On the server, `this.getCallableMethods()` returns a `Map` of callable method
+names to metadata, including descriptions supplied to `@callable()`.
 
 ## When to Use
 
@@ -89,4 +88,4 @@ const methods = await agent.call("getCallableMethods", []);
 | Browser/mobile calling agent | `@callable()` |
 | External service calling agent | `@callable()` |
 | Worker calling agent (same codebase) | DO RPC directly |
-| Agent calling another agent | `getAgentByName()` + DO RPC |
+| Agent calling another agent | `await getAgentByName()` + DO RPC |

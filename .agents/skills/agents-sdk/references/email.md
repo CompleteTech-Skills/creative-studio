@@ -1,6 +1,8 @@
 # Email Handling
 
-Fetch https://developers.cloudflare.com/agents/communication-channels/email/index.md for complete documentation.
+*Creative Studio adapted this reference from Cloudflare's Agents SDK skill.*
+
+Fetch https://developers.cloudflare.com/agents/agent-class/communication-channels/email/index.md for complete documentation.
 
 ## Overview
 
@@ -32,8 +34,7 @@ export class EmailAgent extends Agent<Env, State> {
     const raw = await email.getRaw();
     const parsed = await PostalMime.parse(raw);
 
-    console.log("From:", email.from);
-    console.log("Subject:", parsed.subject);
+    console.log("Inbound email received");
 
     await this.replyToEmail(email, {
       fromName: "My Agent",
@@ -57,8 +58,8 @@ export default {
     });
   },
 
-  async fetch(request, env) {
-    return routeAgentRequest(request, env) ?? new Response("Not found", { status: 404 });
+  async fetch(request: Request, env: Env) {
+    return (await routeAgentRequest(request, env)) ?? new Response("Not found", { status: 404 });
   }
 };
 ```
@@ -86,8 +87,8 @@ import { createSecureReplyEmailResolver } from "agents/email";
 
 const resolver = createSecureReplyEmailResolver(env.EMAIL_SECRET, {
   maxAge: 7 * 24 * 60 * 60, // 7 days (default: 30 days)
-  onInvalidSignature: (email, reason) => {
-    console.warn(`Invalid signature from ${email.from}: ${reason}`);
+  onInvalidSignature: () => {
+    console.warn("Email reply signature rejected");
   }
 });
 ```

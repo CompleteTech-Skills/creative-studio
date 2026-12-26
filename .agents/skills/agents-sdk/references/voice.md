@@ -1,39 +1,56 @@
 # Voice (Experimental)
 
-Fetch https://developers.cloudflare.com/agents/communication-channels/voice/index.md for complete documentation.
+*Creative Studio adapted this reference from Cloudflare's Agents SDK skill.*
 
-`@cloudflare/voice` — real-time speech-to-text and text-to-speech for agents. Audio streams over WebSocket.
+Fetch https://developers.cloudflare.com/agents/agent-class/communication-channels/voice/index.md for complete documentation.
+
+`agents/voice` provides real-time speech-to-text and text-to-speech for agents over WebSocket.
 
 ```bash
-npm install @cloudflare/voice
+npm install agents ai@^7
 ```
 
 ## Server
 
-```typescript
-import { Agent } from "agents";
-import { withVoice, WorkersAITTS, WorkersAINova3STT } from "@cloudflare/voice";
+Declare `"ai": { "binding": "AI" }` in Wrangler for speech recognition, synthesis,
+and the language model. Add a Durable Object binding and SQLite migration for
+`VoiceAgent`, and forward its WebSocket requests with `routeAgentRequest`.
 
-export class VoiceAgent extends withVoice(Agent)<Env> {
-  transcriber = new WorkersAINova3STT(this);
-  tts = new WorkersAITTS(this);
+```typescript
+import { Agent, routeAgentRequest } from "agents";
+import { createAI } from "agents/models/ai-sdk";
+import { withVoice, WorkersAIFluxSTT, WorkersAITTS, type VoiceTurnContext } from "agents/voice";
+import { streamText } from "ai";
+
+const VoiceAgentBase = withVoice(Agent);
+
+export class VoiceAgent extends VoiceAgentBase<Env> {
+  transcriber = new WorkersAIFluxSTT(this.env.AI);
+  tts = new WorkersAITTS(this.env.AI);
 
   async onTurn(transcript: string, context: VoiceTurnContext) {
+    const ai = createAI({ binding: this.env.AI });
     const result = streamText({
-      model: createWorkersAI({ binding: this.env.AI })("@cf/meta/llama-4-scout-17b-16e-instruct"),
+      model: ai("@cf/zai-org/glm-4.7-flash"),
+      system: "You are a voice assistant. Keep responses concise.",
       messages: [
-        { role: "system", content: "You are a voice assistant." },
-        ...context.conversationHistory,
+        ...context.messages.flatMap(({ role, content }) =>
+          role === "user" || role === "assistant" ? [{ role, content }] : []
+        ),
         { role: "user", content: transcript }
-      ]
+      ],
+      abortSignal: context.signal
     });
 
-    for await (const chunk of result.textStream) {
-      if (context.signal.aborted) break;
-      context.speak(chunk);
-    }
+    return result.textStream;
   }
 }
+
+export default {
+  async fetch(request: Request, env: Env) {
+    return (await routeAgentRequest(request, env)) ?? new Response("Not found", { status: 404 });
+  }
+};
 ```
 
 ## Lifecycle Hooks
@@ -44,21 +61,21 @@ export class VoiceAgent extends withVoice(Agent)<Env> {
 | `beforeCallStart(conn)` | Auth/validation before call starts |
 | `onCallStart(conn)` | Call connected |
 | `onCallEnd(conn)` | Call disconnected |
-| `onInterrupt()` | User interrupted agent speech |
+| `onInterrupt(conn)` | User interrupted agent speech |
 
 ## Client (React)
 
 ```tsx
-import { useVoiceAgent } from "@cloudflare/voice/react";
+import { useVoiceAgent } from "agents/voice/react";
 
 function VoiceUI() {
-  const { isConnected, isSpeaking, connect, disconnect } = useVoiceAgent({
+  const { status, startCall, endCall } = useVoiceAgent({
     agent: "VoiceAgent",
     name: "session-1"
   });
 
-  return <button onClick={isConnected ? disconnect : connect}>
-    {isConnected ? "End Call" : "Start Call"}
+  return <button onClick={status === "idle" ? startCall : endCall}>
+    {status === "idle" ? "Start Call" : "End Call"}
   </button>;
 }
 ```

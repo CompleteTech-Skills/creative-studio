@@ -1,6 +1,8 @@
 # Routing
 
-Fetch https://developers.cloudflare.com/agents/runtime/communication/routing/index.md for complete documentation.
+*Creative Studio adapted this reference from Cloudflare's Agents SDK skill.*
+
+Fetch https://developers.cloudflare.com/agents/agent-class/routing/index.md for complete documentation.
 
 ## Default URL Pattern
 
@@ -10,8 +12,9 @@ Fetch https://developers.cloudflare.com/agents/runtime/communication/routing/ind
 import { routeAgentRequest } from "agents";
 
 export default {
-  fetch: (req, env) =>
-    routeAgentRequest(req, env) ?? new Response("Not found", { status: 404 })
+  async fetch(req: Request, env: Env) {
+    return (await routeAgentRequest(req, env)) ?? new Response("Not found", { status: 404 });
+  }
 };
 ```
 
@@ -26,16 +29,16 @@ Subpaths after the instance name (e.g. `/agents/my-agent/default/api/data`) rout
 ## Custom Routing with `getAgentByName`
 
 ```typescript
-import { getAgentByName } from "agents";
+import { getAgentByName, routeAgentRequest } from "agents";
 
 export default {
-  async fetch(req, env) {
+  async fetch(req: Request, env: Env) {
     const url = new URL(req.url);
     if (url.pathname.startsWith("/api/")) {
-      const agent = getAgentByName(env.MyAgent, "singleton");
+      const agent = await getAgentByName(env.MyAgent, "singleton");
       return agent.fetch(req);
     }
-    return routeAgentRequest(req, env);
+    return (await routeAgentRequest(req, env)) ?? new Response("Not found", { status: 404 });
   }
 };
 ```

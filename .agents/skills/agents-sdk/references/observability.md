@@ -1,6 +1,8 @@
 # Observability
 
-Fetch https://developers.cloudflare.com/agents/runtime/operations/observability/index.md for complete documentation.
+*Creative Studio adapted this reference from Cloudflare's Agents SDK skill.*
+
+Fetch https://developers.cloudflare.com/agents/runtime/observability/diagnostics-channels/index.md for complete documentation.
 
 Agents emit structured events via Node.js `diagnostics_channel`. Subscribe in development or forward via Tail Workers in production.
 
@@ -9,16 +11,18 @@ Agents emit structured events via Node.js `diagnostics_channel`. Subscribe in de
 ```typescript
 import { subscribe } from "agents/observability";
 
-subscribe("agents:rpc", (event) => {
-  console.log(`RPC call: ${event.payload.method}`);
+subscribe("rpc", (event) => {
+  if (event.type === "rpc") console.log(`RPC call: ${event.payload.method}`);
 });
 
-subscribe("agents:state", (event) => {
+subscribe("state", (event) => {
   console.log(`State change on ${event.agent}`);
 });
 ```
 
 ## Available Channels
+
+Use the `agents:` prefix shown below when subscribing through `node:diagnostics_channel`. The typed `agents/observability` helper adds that prefix for you.
 
 | Channel | Events |
 |---------|--------|

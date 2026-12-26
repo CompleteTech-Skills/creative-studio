@@ -1,6 +1,8 @@
 # Configuration
 
-Fetch https://developers.cloudflare.com/agents/runtime/operations/configuration/index.md for complete documentation.
+*Creative Studio adapted this reference from Cloudflare's Agents SDK skill.*
+
+See [Wrangler configuration](https://developers.cloudflare.com/workers/wrangler/configuration/index.md) and [Workers AI binding setup](https://developers.cloudflare.com/workers-ai/configuration/bindings/index.md).
 
 ## Wrangler Config (`wrangler.jsonc`)
 
@@ -35,7 +37,7 @@ Fetch https://developers.cloudflare.com/agents/runtime/operations/configuration/
 - `nodejs_compat` is required
 - Never edit old migrations — add a new tag (e.g. `v2`) for new classes
 - Do NOT enable `experimentalDecorators` in tsconfig — it breaks `@callable`
-- For Workers AI locally, set `"ai": { "binding": "AI", "remote": true }` in `.dev.vars` or config
+- Declare the Workers AI binding in `wrangler.jsonc` as shown above. Set `"remote": true` in the `ai` object to explicitly enable remote inference during `wrangler dev`.
 - Use `wrangler secret put` for secrets, never hardcode them
 
 ## Vite Setup
