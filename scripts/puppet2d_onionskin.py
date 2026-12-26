@@ -13,15 +13,18 @@ import argparse
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import errno
 import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
+import uuid
 
 from PIL import Image, ImageDraw
 
@@ -35,6 +38,9 @@ MAX_RECEIPT_BYTES = 16 * 1024 * 1024
 MAX_POINTS_BYTES = 4 * 1024 * 1024
 MAX_COORDINATE = 65536
 REPORT_NAME = 'onion-skin.json'
+_SPACE_ERRNOS = frozenset(value for name in ('ENOSPC', 'EDQUOT')
+                          if (value := getattr(errno, name, None)) is not None)
+_WINDOWS_SPACE_ERRORS = frozenset((39, 112))  # ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
 
 
 def _rgb(value, label):
@@ -392,6 +398,28 @@ def _hatch_receipt(path):
             and {'profile.json', 'animation.json'} <= files.keys())
 
 
+def _legacy_pet_package(directory):
+    """Identify a legacy Codex pet package by its manifest and sprite."""
+    manifest = directory / 'pet.json'
+    try:
+        if not manifest.is_file():
+            return False
+    except OSError:
+        return False
+    try:
+        data = _read_bounded_input(manifest, MAX_RECEIPT_BYTES, 'cannot safely read pet manifest')
+    except (OSError, ValueError):
+        return any((directory / name).is_file() for name in ('spritesheet.webp', 'spritesheet.png'))
+    try:
+        value = json.loads(data.decode('utf-8'))
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(value, dict):
+        return False
+    sprite = value.get('spritesheetPath')
+    return sprite in ('spritesheet.webp', 'spritesheet.png') and (directory / sprite).is_file()
+
+
 def check_output(path, *, onion_skin=True, fresh_desk=None):
     """Check resolved destinations before creating any files or directories."""
     path = Path(path).resolve()
@@ -401,7 +429,8 @@ def check_output(path, *, onion_skin=True, fresh_desk=None):
         # A new review desk writes its own export receipt before adding previews.
         own_export = directory == fresh_desk and path == directory / 'onion-skin'
         if (_hatch_receipt(directory / 'receipt.json') or
-                (not own_export and _hatch_receipt(directory / 'export-receipt.json'))):
+                (not own_export and _hatch_receipt(directory / 'export-receipt.json')) or
+                _legacy_pet_package(directory)):
             raise ValueError('choose a destination outside the Hatch package or export')
     return path
 
@@ -442,33 +471,120 @@ def render_sequence(paths, destination, options=OnionSkinOptions(), *, arc=None,
         return _render(paths, stage, options, arc, points, only)
 
 
+def _storage_error(exc):
+    return exc.strerror or type(exc).__name__
+
+
+def _preview_error(exc):
+    return {'folder': None, 'states': {}, 'error': _storage_error(exc)}
+
+
+def _is_space_error(exc):
+    return (exc.errno in _SPACE_ERRNOS
+            or getattr(exc, 'winerror', None) in _WINDOWS_SPACE_ERRORS)
+
+
+@contextmanager
+def _staged_text(path, text):
+    """Write text to a synced sibling temporary file and yield a publish callback."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        with temporary.open('w', encoding='utf-8') as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        yield lambda: os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _render_profile_stage(frames_root, profile, stage):
+    from profile_spec import indexed_frames
+    states = {}
+    for state in profile['states']:
+        name = state['id']
+        options = OnionSkinOptions(loop=state.get('playback', {}).get('mode', 'loop') == 'loop')
+        folder = stage / name
+        folder.mkdir()
+        try:
+            report = _render(indexed_frames(frames_root, name, state['frames']), folder, options, 'center', None)
+        except ValueError as exc:
+            shutil.rmtree(folder)
+            states[name] = {'skipped': str(exc)}
+            continue
+        states[name] = {'report': f'{name}/{REPORT_NAME}', 'warnings': report['warnings'],
+                        'previews': [f'{name}/{frame["preview"]}' for frame in report['frames']]}
+    return states
+
+
 def render_profile_states(frames_root, profile, destination, *, fresh_desk=None):
     """Render every state of an extracted run with center-of-mass arcs.
 
     Unusable states are skipped. If staging or publishing fails, return an
     error without preview paths so callers can still write their main output.
     """
-    from profile_spec import indexed_frames
-    states = {}
     try:
         destination = new_destination(destination, frames_root, fresh_desk=fresh_desk)
         with _published(destination) as stage:
-            for state in profile['states']:
-                name = state['id']
-                options = OnionSkinOptions(loop=state.get('playback', {}).get('mode', 'loop') == 'loop')
-                folder = stage / name
-                folder.mkdir()
-                try:
-                    report = _render(indexed_frames(frames_root, name, state['frames']), folder, options, 'center', None)
-                except ValueError as exc:
-                    shutil.rmtree(folder)
-                    states[name] = {'skipped': str(exc)}
-                    continue
-                states[name] = {'report': f'{name}/{REPORT_NAME}', 'warnings': report['warnings'],
-                                'previews': [f'{name}/{frame["preview"]}' for frame in report['frames']]}
+            states = _render_profile_stage(frames_root, profile, stage)
     except OSError as exc:
-        return {'folder': None, 'states': {}, 'error': exc.strerror or type(exc).__name__}
+        return _preview_error(exc)
     return {'folder': destination.name, 'states': states}
+
+
+def write_with_profile_states(primary_path, render_text, frames_root, profile, destination, *, fresh_desk=None):
+    """Stage previews, secure space for primary_path, then publish both atomically.
+
+    Previews stay staged until primary_path is written and synced to a sibling
+    temporary file. If staging previews, writing primary_path when out of
+    space, or publishing the preview folder fails, staged previews are
+    discarded and primary_path is written with a path-free preview error.
+    """
+    from atomic_publish import _rename_no_replace
+    destination = new_destination(destination, frames_root, fresh_desk=fresh_desk)
+    holder = None
+    preview_error = None
+    try:
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            holder = Path(tempfile.mkdtemp(prefix='.onion-skin-', dir=destination.parent))
+            stage = holder / 'payload'
+            stage.mkdir()
+            states = _render_profile_stage(frames_root, profile, stage)
+        except OSError as exc:
+            preview_error = _preview_error(exc)
+        else:
+            summary = {'folder': destination.name, 'states': states}
+            try:
+                with _staged_text(primary_path, render_text(summary)) as publish_primary:
+                    try:
+                        _rename_no_replace(stage, destination)
+                    except OSError as exc:
+                        preview_error = _preview_error(exc)
+                    else:
+                        try:
+                            publish_primary()
+                        except OSError as exc:
+                            shutil.rmtree(destination, ignore_errors=True)
+                            if _is_space_error(exc):
+                                preview_error = _preview_error(exc)
+                            else:
+                                raise
+                        else:
+                            return summary
+            except OSError as exc:
+                if _is_space_error(exc):
+                    preview_error = _preview_error(exc)
+                else:
+                    raise
+    finally:
+        if holder is not None:
+            shutil.rmtree(holder, ignore_errors=True)
+    with _staged_text(primary_path, render_text(preview_error)) as publish_primary:
+        publish_primary()
+    return preview_error
 
 
 def _hex_color(value):

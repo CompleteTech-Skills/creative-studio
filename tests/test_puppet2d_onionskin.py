@@ -478,6 +478,38 @@ class InspectionToggleTests(Workspace):
                 self.assertEqual(hatch.tree_hashes(delivery), original)
         self.assertEqual(hatch.verify_package(package), receipt)
 
+    def test_legacy_codex_packages_stay_installable(self):
+        for sprite in ('spritesheet.webp', 'spritesheet.png'):
+            with self.subTest(sprite=sprite):
+                legacy = self.home / ('legacy-' + sprite.split('.')[1])
+                legacy.mkdir()
+                hatch.atomic(legacy / 'pet.json', {'id': 'fox', 'spritesheetPath': sprite})
+                block(1).save(legacy / sprite)
+                hatch._existing_install(legacy)
+                original = hatch.tree_hashes(legacy)
+
+                code, result = self.run_cli('--frames', self.root / 'frames/jump',
+                                            '--output', legacy / 'inspection')
+                self.assertEqual(code, 1)
+                self.assertIn('outside', result['error'])
+                with self.assertRaisesRegex(ValueError, 'outside'):
+                    onion.new_destination(self.home / 'unused' / '..' / legacy.name / 'nested/previews',
+                                          self.root / 'frames')
+                for enabled in (True, False):
+                    with self.assertRaisesRegex(ValueError, 'outside'):
+                        build_review(self.root, self.data, legacy / 'desk', onion_skin=enabled)
+                    for target in (legacy / sprite, legacy / 'report.json'):
+                        argv = ['inspect_frames.py', '--frames-root', str(self.root / 'frames'),
+                                '--json-out', str(target)]
+                        if enabled:
+                            argv.append('--onion-skin')
+                        with mock.patch.object(sys, 'argv', argv), contextlib.redirect_stderr(io.StringIO()), \
+                                self.assertRaises(SystemExit) as stop:
+                            inspect_frames.main()
+                        self.assertEqual(stop.exception.code, 2)
+                self.assertEqual(hatch.tree_hashes(legacy), original)
+                hatch._existing_install(legacy)
+
     def test_unrelated_video_receipt_allows_validate_and_review_ui(self):
         receipt = {'schema_version': 1, 'kind': 'silent-video-verification',
                    'verified': True, 'path': 'clip.webm'}
@@ -501,6 +533,13 @@ class InspectionToggleTests(Workspace):
                     marker.write_text(content, encoding='utf-8')
                     onion.new_destination(self.home / 'preview', self.root / 'frames')
             marker.unlink()
+        pet_marker = self.home / 'pet.json'
+        for content in ('', '{}', '[]', json.dumps({'id': 'fox', 'spritesheetPath': 'other.png'}),
+                        json.dumps({'id': 'fox', 'spritesheetPath': 'spritesheet.webp'})):
+            with self.subTest(name='pet.json', content=content):
+                pet_marker.write_text(content, encoding='utf-8')
+                onion.new_destination(self.home / 'preview', self.root / 'frames')
+        pet_marker.unlink()
 
     def test_oversized_receipt_checks_for_delivery_files(self):
         marker = self.home / 'export-receipt.json'
@@ -509,6 +548,15 @@ class InspectionToggleTests(Workspace):
             onion.check_output(self.home / 'preview')
             for name in ('profile.json', 'animation.json'):
                 (self.home / name).touch()
+            with self.assertRaisesRegex(ValueError, 'outside'):
+                onion.check_output(self.home / 'preview')
+        for name in ('export-receipt.json', 'profile.json', 'animation.json'):
+            (self.home / name).unlink()
+        pet = self.home / 'pet.json'
+        pet.write_text('unrelated', encoding='utf-8')
+        with mock.patch.object(onion, 'MAX_RECEIPT_BYTES', 4):
+            onion.check_output(self.home / 'preview')
+            (self.home / 'spritesheet.webp').touch()
             with self.assertRaisesRegex(ValueError, 'outside'):
                 onion.check_output(self.home / 'preview')
 
@@ -594,6 +642,73 @@ class InspectionToggleTests(Workspace):
         self.assertFalse((self.home / 'review-onion-skin').exists())
         self.assertEqual(list(self.home.glob('.onion-skin-*')), [])
 
+    def test_inspection_report_survives_full_disk_on_primary_json_write(self):
+        _, plain = self.inspect('plain.json')
+        for phase in ('write', 'fsync'):
+            with self.subTest(phase=phase):
+                report_name = f'review-{phase}.json'
+                destination = self.home / f'review-{phase}-onion-skin'
+                real_open, real_fsync = Path.open, os.fsync
+                saved_pngs, enospc_hits = [0], [0]
+                real_save = Image.Image.save
+
+                def count_save(image, path, *args, **kwargs):
+                    result = real_save(image, path, *args, **kwargs)
+                    saved_pngs[0] += 1
+                    return result
+
+                def previews_present():
+                    return destination.exists() or any(self.home.glob('.onion-skin-*'))
+
+                def quota_open(path, mode='r', *args, **kwargs):
+                    if phase == 'write' and 'w' in mode and path.name.startswith(report_name) and previews_present():
+                        self.assertEqual(saved_pngs[0], 6)
+                        self.assertFalse(destination.exists())
+                        stream = real_open(path, mode, *args, **kwargs)
+
+                        class FullStream:
+                            def __enter__(self):
+                                return self
+
+                            def __exit__(self, exc_type, exc, tb):
+                                return stream.__exit__(exc_type, exc, tb)
+
+                            def write(self, data):
+                                stream.write(data[:16])
+                                stream.flush()
+                                enospc_hits[0] += 1
+                                raise OSError(errno.ENOSPC, 'No space left on device', str(path))
+
+                            def __getattr__(self, name):
+                                return getattr(stream, name)
+
+                        return FullStream()
+                    return real_open(path, mode, *args, **kwargs)
+
+                def quota_fsync(fd):
+                    if phase == 'fsync' and saved_pngs[0] == 6 and previews_present():
+                        self.assertFalse(destination.exists())
+                        enospc_hits[0] += 1
+                        raise OSError(errno.ENOSPC, 'No space left on device')
+                    return real_fsync(fd)
+
+                with mock.patch.object(Image.Image, 'save', autospec=True, side_effect=count_save), \
+                        mock.patch.object(Path, 'open', autospec=True, side_effect=quota_open), \
+                        mock.patch('os.fsync', side_effect=quota_fsync), \
+                        mock.patch('atomic_publish._rename_no_replace',
+                                   wraps=__import__('atomic_publish')._rename_no_replace) as rename:
+                    code, result = self.inspect(report_name, '--onion-skin')
+                self.assertEqual(saved_pngs[0], 6)
+                self.assertEqual(enospc_hits[0], 1)
+                rename.assert_not_called()
+                self.assertEqual(code, 0)
+                self.assertEqual(result.pop('onion_skin'),
+                                 {'folder': None, 'states': {}, 'error': 'No space left on device'})
+                self.assertEqual(result, plain)
+                self.assertFalse(destination.exists())
+                self.assertEqual(list(self.home.glob('.onion-skin-*')), [])
+                self.assertEqual(list(self.home.glob(report_name + '.*.tmp')), [])
+
     def test_existing_preview_folder_stops_before_the_report_changes(self):
         self.inspect('review.json', '--onion-skin')
         report = (self.home / 'review.json').read_bytes()
@@ -639,6 +754,70 @@ class InspectionToggleTests(Workspace):
             self.assertEqual((destination / name).read_bytes(), (self.home / 'plain' / name).read_bytes(), name)
         self.assertFalse((destination / 'onion-skin').exists())
         self.assertEqual(list(destination.glob('.onion-skin-*')), [])
+
+    def test_review_desk_survives_full_disk_on_primary_html_write(self):
+        plain = build_review(self.root, self.data, self.home / 'plain')
+        destination = self.home / 'desk'
+        previews = destination / 'onion-skin'
+        real_open, real_save = Path.open, Image.Image.save
+        saved_pngs, enospc_hits = [0], [0]
+
+        def count_save(image, path, *args, **kwargs):
+            result = real_save(image, path, *args, **kwargs)
+            if '.onion-skin-' in str(path):
+                saved_pngs[0] += 1
+            return result
+
+        def previews_present():
+            return previews.exists() or any(destination.glob('.onion-skin-*'))
+
+        def quota_open(path, mode='r', *args, **kwargs):
+            if 'w' in mode and path.parent == destination and path.name.startswith('review.html') and previews_present():
+                self.assertEqual(saved_pngs[0], 6)
+                self.assertFalse(previews.exists())
+                stream = real_open(path, mode, *args, **kwargs)
+
+                class FullStream:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, exc_type, exc, tb):
+                        return stream.__exit__(exc_type, exc, tb)
+
+                    def write(self, data):
+                        stream.write(data[:16])
+                        stream.flush()
+                        enospc_hits[0] += 1
+                        raise OSError(errno.ENOSPC, 'No space left on device', str(path))
+
+                    def __getattr__(self, name):
+                        return getattr(stream, name)
+
+                return FullStream()
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(Image.Image, 'save', autospec=True, side_effect=count_save), \
+                mock.patch.object(Path, 'open', autospec=True, side_effect=quota_open), \
+                mock.patch('atomic_publish._rename_no_replace',
+                           wraps=__import__('atomic_publish')._rename_no_replace) as rename:
+            result = build_review(self.root, self.data, destination, onion_skin=True)
+
+        self.assertEqual(saved_pngs[0], 6)
+        self.assertEqual(enospc_hits[0], 1)
+        rename.assert_not_called()
+
+        def review_data(review):
+            html = Path(review['review_ui']).read_text(encoding='utf-8')
+            return json.loads(html.split('const data=', 1)[1].split(', template=data.template;', 1)[0])
+
+        payload = review_data(result)
+        self.assertEqual(payload.pop('onion_skin'), {'folder': None, 'states': {}, 'error': 'No space left on device'})
+        self.assertEqual(payload, review_data(plain))
+        for name in ('review-template.json', 'animation.json', 'export-receipt.json'):
+            self.assertEqual((destination / name).read_bytes(), (self.home / 'plain' / name).read_bytes(), name)
+        self.assertFalse(previews.exists())
+        self.assertEqual(list(destination.glob('.onion-skin-*')), [])
+        self.assertEqual(list(destination.glob('review.html.*.tmp')), [])
 
     @unittest.skipUnless(importlib.util.find_spec('playwright'), 'Playwright is optional')
     def test_review_desk_slider_steps_through_previews(self):
