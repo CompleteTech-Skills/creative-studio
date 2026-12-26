@@ -1,13 +1,18 @@
 import importlib.util
 import json
+import shlex
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('skillevaluator_ci', ROOT / 'scripts/skillevaluator_ci.py')
 ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci)
+
+
+def relative_posix(path, root):
+    return path.relative_to(root).as_posix()
 
 
 def report(status='failed'):
@@ -22,6 +27,17 @@ def report(status='failed'):
 
 
 class SkillEvaluatorCI(unittest.TestCase):
+    def test_windows_relative_paths_use_forward_slashes(self):
+        root = PureWindowsPath('C:/checkout')
+        path = root / 'examples/keep/c'
+        self.assertEqual(relative_posix(path, root), 'examples/keep/c')
+
+    def test_workflow_installs_security_extra(self):
+        workflow = (ROOT / '.github/workflows/skillevaluator.yml').read_text(encoding='utf-8')
+        install = next(line.strip().removeprefix('run: ') for line in workflow.splitlines()
+                       if line.strip().startswith('run: python -m pip install '))
+        self.assertIn('skillevaluator[security]==1.5.0', shlex.split(install))
+
     def test_results_and_exit_must_agree(self):
         for status in ('passed', 'failed', 'incomplete'):
             ci.validate_report(report(status), 0 if status == 'passed' else 1)
@@ -60,7 +76,7 @@ class SkillEvaluatorCI(unittest.TestCase):
                 p.write_text(path)
             target = Path(tmp) / 'hatch-pet'
             ci.copy_security_tree(root, target)
-            self.assertEqual(sorted(str(p.relative_to(target)) for p in target.rglob('*') if p.is_file()), ['SKILL.md', 'examples/keep/c'])
+            self.assertEqual(sorted(relative_posix(p, target) for p in target.rglob('*') if p.is_file()), ['SKILL.md', 'examples/keep/c'])
 
 
 if __name__ == '__main__':
