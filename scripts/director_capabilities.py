@@ -107,8 +107,8 @@ def _executable(name, config):
 def _worker(argv, directory, timeout):
     """Bound output/runtime; do not persist subprocess text or inherited secrets."""
     output=Path(directory)/'worker-output.txt'
-    env={key:value for key,value in os.environ.items() if key in
-         ('PATH','SYSTEMROOT','WINDIR','LD_LIBRARY_PATH','DISPLAY','CUDA_VISIBLE_DEVICES')}
+    keep=('PATH','SYSTEMROOT','WINDIR','LD_LIBRARY_PATH','DISPLAY','CUDA_VISIBLE_DEVICES')
+    env={key:os.environ[key] for key in keep if key in os.environ}
     env.update(HOME=str(directory), TMPDIR=str(directory), PYTHONPATH=str(ROOT/'scripts'),
                PYTHONDONTWRITEBYTECODE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
     def limits():
