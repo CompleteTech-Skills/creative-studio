@@ -275,6 +275,68 @@ class NamedBlenderPartTests(unittest.TestCase):
                     self.args['base_color'], 'Clay', False)
 
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
+    def test_native_exports_reject_animation_and_skin_bindings(self):
+        roundtrip_named_part(self.geometry, self.dest, **self.args)
+        changed = self.dest.parent / 'changed.glb'
+
+        def add_accessor(document, binary, data, count, shape, component=5126, **bounds):
+            binary.extend(bytes(-len(binary) % 4))
+            view = len(document['bufferViews'])
+            document['bufferViews'].append(dict(buffer=0, byteOffset=len(binary), byteLength=len(data)))
+            binary.extend(data)
+            document['accessors'].append(dict(bufferView=view, componentType=component, count=count,
+                                              type=shape, **bounds))
+            return len(document['accessors']) - 1
+
+        def animate(document, binary):
+            body = next(i for i, node in enumerate(document['nodes']) if node['name'] == 'body')
+            times = add_accessor(document, binary, struct.pack('<2f', 0, 1), 2, 'SCALAR', min=[0], max=[1])
+            values = add_accessor(document, binary, struct.pack('<6f', 0, 0, 0, 1, 0, 0), 2, 'VEC3')
+            sampler = dict(input=times, output=values, interpolation='LINEAR')
+            channel = dict(sampler=0, target=dict(node=body, path='translation'))
+            document['animations'] = [dict(name='move', samplers=[sampler], channels=[channel])]
+
+        def add_skin(document, binary):
+            fin = next(i for i, node in enumerate(document['nodes']) if node['name'] == 'fin')
+            document['skins'] = [dict(joints=[fin])]
+
+        def add_binding(document, binary):
+            body = next(node for node in document['nodes'] if node['name'] == 'body')
+            body['skin'] = 0
+
+        def add_attributes(document, binary):
+            _, primitive = material_for_part(document, 'body')
+            attributes = primitive['attributes']
+            count = document['accessors'][attributes['POSITION']]['count']
+            attributes['JOINTS_0'] = add_accessor(document, binary, bytes(4 * count), count, 'VEC4', 5121)
+            weights = struct.pack('<4f', 1, 0, 0, 0) * count
+            attributes['WEIGHTS_0'] = add_accessor(document, binary, weights, count, 'VEC4')
+
+        def bind_skin(document, binary):
+            add_skin(document, binary)
+            add_binding(document, binary)
+            add_attributes(document, binary)
+
+        for filename, edited_part in [('reopened-source.glb', None), ('edited.glb', 'fin')]:
+            for mutation in (animate, bind_skin, add_skin, add_binding, add_attributes):
+                with self.subTest(export=filename, mutation=mutation.__name__):
+                    mutate_glb(self.dest / filename, changed, mutation)
+                    if mutation is animate:
+                        track, = load_character_model(changed).clips['move']['tracks']
+                        self.assertTrue(track['target'].endswith('-body'))
+                        self.assertEqual(track['path'], 'translation')
+                        self.assertEqual(track['interpolation'], 'LINEAR')
+                        self.assertEqual(track['times'], [0, 1])
+                        self.assertEqual(track['values'], [[0, 0, 0], [1, 0, 0]])
+                    elif mutation is bind_skin:
+                        joint, = load_character_model(changed).weights['body'].joints
+                        self.assertTrue(joint.endswith('-fin'))
+                    with self.assertRaises(RigError) as caught:
+                        _verify(changed, self.geometry, edited_part, np.array(self.args['offset_m']),
+                                self.args['base_color'], 'edited.fin', True)
+                    self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_VERIFY')
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
     def test_native_exports_reject_morph_targets_and_weights(self):
         roundtrip_named_part(self.geometry, self.dest, **self.args)
         changed = self.dest.parent / 'changed.glb'

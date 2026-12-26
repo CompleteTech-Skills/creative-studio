@@ -60,8 +60,8 @@ edited scene must span more than 1e-7 meters on at least one axis. Admission
 rejects faces that collapse or reverse during conversion or the translated edit.
 Verification permits exporter vertex renumbering and normal splits while
 checking every oriented triangle and its owning part. Both reopened exports
-must omit morph targets and mesh or node weights. The color and scalar
-material tolerance is 1e-6.
+must omit animations, skins, joint and weight attributes, morph targets and
+mesh or node weights. The color and scalar material tolerance is 1e-6.
 The raw output material check rejects vertex colors, textures, double-sided
 rendering, non-opaque alpha modes, emission and shader extensions, even when
 the name and numeric factors still match. Explicit default opaque/single-sided/zero

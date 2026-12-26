@@ -140,7 +140,13 @@ def _verify(path, geometry, part, delta, color, material_name, fixture):
             and all('mesh' in n and type(n.get('extras', {}).get('hatchFixture')) is bool
                     and n['extras']['hatchFixture'] == fixture for n in nodes),
             'MODEL3D_BLENDER_VERIFY', 'Exported node identity or fixture provenance changed.')
-    # The reader stores morph deltas separately from the base faces we compare.
+    # Rest faces alone cannot reveal animation, skinning or morph deformation.
+    require('animations' not in document and 'skins' not in document
+            and all('skin' not in node for node in nodes)
+            and all(not attribute.startswith(('JOINTS_', 'WEIGHTS_'))
+                    for mesh in document['meshes'] for primitive in mesh['primitives']
+                    for attribute in primitive['attributes']),
+            'MODEL3D_BLENDER_VERIFY', 'Static exports cannot contain animations or skinning data.')
     require(all('weights' not in node for node in nodes)
             and all('weights' not in mesh and all('targets' not in primitive for primitive in mesh['primitives'])
                     for mesh in document['meshes']),
