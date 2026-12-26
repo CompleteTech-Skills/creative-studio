@@ -129,6 +129,9 @@ class RigAnimationTests(unittest.TestCase):
                              times=[0.,1.],values=[[.1]*3,[.1]*3])]
         target.skeleton['bones'][2]['rest']['scale']=[5e-10]*3
         profile=build_retarget_profile(source,target)
+        with self.assertRaises(RigError) as caught:
+            retarget_pose(source, target, evaluate_animation(source, clip, 0.)['pose'], profile)
+        self.assertEqual(caught.exception.report['code'], 'RIG_SINGULAR_TRANSFORM')
         baked=retarget_animation(source,target,clip,profile=profile)['clip']
         self.assertFalse(any(t['target']=='b2' and t['path']=='scale' for t in baked['tracks']))
         self.assertEqual(evaluate_animation(target,baked,.5)['pose']['bones'].get('b2', {}).get('scale',
@@ -148,7 +151,7 @@ class RigAnimationTests(unittest.TestCase):
         self.assertFalse(any(track['path'] == 'scale' for track in baked['tracks']))
         evaluate_fk(target.skeleton, evaluate_animation(target, baked, .5)['pose'])
 
-    def test_partial_retarget_locks_rotation_before_unmapped_suffix_fk(self):
+    def _partial_chain(self):
         source = self.rig
         target = fixture(self.temp.name, name='partial-target')
         identity = [0., 0., 0., 1.]
@@ -179,6 +182,34 @@ class RigAnimationTests(unittest.TestCase):
         # The unmapped suffix then lifts the scale past float64 range.
         rotated = deepcopy(pose)
         rotated['bones'][terminal]['rotation'] = [.5, .5, .5, .5]
+        return source, target, pose, rotated, terminal
+
+    def test_retarget_pose_checks_unmapped_branch_in_either_sibling_order(self):
+        source, target, _, rotated, terminal = self._partial_chain()
+        sibling = deepcopy(target.skeleton['bones'][1])
+        sibling.update(id='sibling', role='sibling')
+        source.skeleton['bones'].append(sibling)
+        chain = target.skeleton['bones']
+        for position in (len(chain), len(source.skeleton['bones']) - 1):
+            with self.subTest(position=position), np.errstate(over='ignore'):
+                target.skeleton['bones'] = chain[:position] + [deepcopy(sibling)] + chain[position:]
+                profile = build_retarget_profile(source, target, partial=True)
+                with self.assertRaises(RigError) as caught:
+                    retarget_pose(source, target, rotated, profile)
+                self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+                self.assertEqual(caught.exception.report['asset'], chain[-1]['id'])
+
+        # The skipped branch must use the locked ancestor, even though the
+        # final mapped sibling has a different parent.
+        target.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='terminal-lock', bone=terminal, type='locked'),
+        ]
+        result = retarget_pose(source, target, rotated, profile)
+        evaluate_fk(target.skeleton, result)
+
+    def test_partial_retarget_locks_rotation_before_unmapped_suffix_fk(self):
+        source, target, pose, rotated, terminal = self._partial_chain()
+        bones = target.skeleton['bones']
         clip = clip_from_poses(source, 'partial-chain', [0., 1.], [pose, rotated], fps=1)
         profile = build_retarget_profile(source, target, partial=True)
         with self.subTest(rotation_locked=False), np.errstate(over='ignore'):

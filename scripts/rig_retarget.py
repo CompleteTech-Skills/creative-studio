@@ -42,6 +42,10 @@ def build_retarget_profile(source, target, *, partial=False, morph_mapping=None)
 
 
 def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
+    return _retarget_pose(source, target, pose, profile, baking=False)
+
+
+def _retarget_pose(source, target, pose, profile, *, baking):
     validate_contract(profile, 'RetargetProfile')
     require(profile['source_rig']==source.manifest['id'] and profile['target_rig']==target.manifest['id'],
             'RIG_RETARGET_ID','Retarget calibration targets different character identities.')
@@ -52,8 +56,8 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
     src_bones = {b['id']: b for b in source.skeleton['bones']};dst_bones = {b['id']: b for b in target.skeleton['bones']}
     require(set(mapping) <= set(src_bones) and set(reverse) <= set(dst_bones), 'RIG_RETARGET_MAPPING', 'Retarget mapping references missing joints.')
     source_world = evaluate_fk(source.skeleton, pose);result = neutral_pose(target.skeleton, pose['id']+'-retargeted')
-    # Parents come first and are final once visited. Leave the suffix after the
-    # final mapped joint for FK consumers of the constrained pose.
+    # Only earlier transforms can be read while mapping the final joint.
+    # Wait for constraints before placing that joint and the remaining branches.
     target_world, target_rotation = {}, {}
     order = hierarchy_order(target.skeleton)
     last_mapped = next((i for i in reversed(range(len(order))) if order[i] in reverse), -1)
@@ -102,28 +106,29 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
                 assigned_morphs.add(key)
                 result['morphs'].setdefault(mesh.id, {})[morph] = amount
     constrained, _ = apply_constraints(target.skeleton, result, target.manifest['controllers']['constraints'])
-    if last_mapped >= 0:
-        # Nothing reads the final joint during mapping. Limits can still make
-        # its world transform finite, including by moving an ancestor.
-        name = order[last_mapped]
+    # Animation checks unmapped branches after baking can omit near-rest scales.
+    # Standalone poses need every skipped branch checked here, even with no mapping.
+    start = max(last_mapped, 0)
+    stop = last_mapped + 1 if baking else len(order)
+    needed = set(order[start:stop])
+    for name in reversed(order):
+        if name in needed and dst_bones[name]['parent']:
+            needed.add(dst_bones[name]['parent'])
+
+    # Reuse cached ancestors unless constraints changed them or their parents.
+    updated = set()
+    for name in order:
+        if name not in needed:
+            continue
         bone = dst_bones[name]
-        ancestors = []
         parent = bone['parent']
-        while parent:
-            ancestors.append(parent)
-            parent = dst_bones[parent]['parent']
-        parent_world = None
-        changed = False
-        for ancestor in reversed(ancestors):
-            local = constrained['bones'].get(ancestor, {})
-            changed = changed or local != result['bones'].get(ancestor, {})
-            parent_world = (bone_world(dst_bones[ancestor], local, parent_world)
-                            if changed else target_world[ancestor])
-        values = constrained['bones'][name]
-        if 'scale' in values and np.all(np.isfinite(values['scale'])) and np.any(np.asarray(values['scale']) <= EPS):
-            # Baking may still omit a tiny near-rest scale.
+        values = constrained['bones'].get(name, {})
+        if name in target_world and parent not in updated and values == result['bones'].get(name, {}):
+            continue
+        if baking and 'scale' in values and np.all(np.isfinite(values['scale'])) and np.any(np.asarray(values['scale']) <= EPS):
             values = dict(values, scale=bone['rest']['scale'])
-        bone_world(bone, values, parent_world)
+        target_world[name] = bone_world(bone, values, target_world.get(parent))
+        updated.add(name)
     return constrained
 
 
@@ -136,7 +141,7 @@ def retarget_animation(source, target, clip: dict | str, *, profile=None, partia
     for t in times:
         evaluated = evaluate_animation(source, clip, t, _validated=True)
         source_error = max(source_error, max((r['residual_m'] for r in evaluated['contacts']), default=0.))
-        poses.append(retarget_pose(source, target, evaluated['pose'], profile))
+        poses.append(_retarget_pose(source, target, evaluated['pose'], profile, baking=True))
     source_chains = {c['id']: c for c in source.manifest['controllers']['ik']}
     target_chains = target.manifest['controllers']['ik'];sr, tr = evaluate_fk(source.skeleton), evaluate_fk(target.skeleton)
     contacts, omissions = [], profile['omissions'].copy()
