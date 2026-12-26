@@ -355,6 +355,10 @@ class ContractTests(unittest.TestCase):
     def test_listener_directions(self):
         def facing(forward, up):
             return edit(edit(room(), 'listener/forward', list(forward)), 'listener/up', list(up))
+        for name, axis in (('forward', 2), ('up', 1)):
+            path = f'listener/{name}/{axis}'
+            validate_contract(edit(room(), path, .999999))
+            self.rejects(edit(room(), path, math.nextafter(.999999, 0)), 'ACOUSTIC_DIRECTION', '/listener/' + name)
         half = .7071068
         for forward, up in (((0, 0, -1), (0, 1, 0)), ((half, 0, half), (0, 1, 0)), ((0, half, half), (0, half, -half))):
             validate_contract(facing(forward, up))
@@ -529,6 +533,23 @@ class ContractTests(unittest.TestCase):
         for times in check_room(room(air=air()), table(material(absorption=0))).values():
             for seconds, loss in zip(times, air_attenuation_db_per_m(air())):
                 self.assertAlmostEqual(seconds * 343 * loss, 60)
+
+    def test_impulse_prediction_tolerance_is_inclusive(self):
+        place = room()
+        for absorption in (.1, .999):
+            materials = table(material(absorption=absorption))
+            times = check_room(place, materials)
+            for name in times:
+                found = times[name][0]
+                tolerance = max(.01 * found, .001)
+                for sign in (-1, 1):
+                    bound = found + sign * tolerance
+                    path = f'predicted_rt60/{name}/0'
+                    with self.subTest(name=name, absorption=absorption, sign=sign):
+                        check_impulse(edit(impulse(times=times), path, bound), place, materials)
+                        outside = math.nextafter(bound, sign * math.inf)
+                        self.rejects(edit(impulse(times=times), path, outside), 'ACOUSTIC_RT60', '/' + path,
+                                     lambda item: check_impulse(item, place, materials))
 
     def test_impulse_states_the_prediction(self):
         place, materials = room(), table()
@@ -938,6 +959,20 @@ class CommandTests(unittest.TestCase):
                    'ACOUSTIC_LEVEL', '/applied_gain_db')
         self.fails(unnormalized.replace(b'"applied_gain_db": 0', b'"applied_gain_db": -1e-400', 1),
                    'ACOUSTIC_LEVEL', '/applied_gain_db')
+
+    def test_eyring_tiny_reflections_cli(self):
+        raw = json.dumps(table(material(absorption=.5))).encode()
+        for nines in (301, 400):
+            with self.subTest(nines=nines):
+                table_ref = self.write('table.json', raw.replace(b'0.5', b'0.' + b'9' * nines))
+                cube = room(geometry=box((60, 60, 60)), material_table=table_ref)
+                times = self.passes(cube, 'room.json')['predicted_rt60']
+                expected = 240 / (343 * nines)
+                self.assertAlmostEqual(times['eyring_s'][0], expected, places=14)
+                room_ref = file('room.json', (self.root / 'room.json').read_bytes())
+                self.passes(impulse(room=room_ref, times=dict(times, eyring_s=[expected] * 6)), 'impulse.json')
+                self.fails(impulse(room=room_ref, times=dict(times, eyring_s=[0] * 6)),
+                           'ACOUSTIC_RT60', '/predicted_rt60/eyring_s/0', 'impulse.json')
 
     def test_eyring_mixed_cube_cli_with_json_tokens(self):
         # Test both 16-nine float (< 1) and 17-nine JSON token (rounds to float 1.0) on one wall.

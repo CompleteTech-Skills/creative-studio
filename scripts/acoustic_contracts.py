@@ -234,19 +234,19 @@ def _compare_number(left, right):
     return 1 if smaller else -1
 
 
-def _remaining_reflection(absorption):
-    """Return 1 - absorption, preserving nonzero reflection when a JSON decimal rounds up to 1.0."""
-    if absorption < 1 or not isinstance(absorption, AcousticJsonFloat):
-        return 1 - absorption
-    sign, scale, digits = _decimal_order(absorption.decimal_token)
-    if sign != 1 or scale != -1:
-        return 0.
+def _log_reflection(absorption):
+    """Keep the exponent of 1 - absorption even when the reflection would underflow."""
+    if absorption < 1:
+        return math.log1p(-absorption)
+    if not isinstance(absorption, AcousticJsonFloat):
+        return -math.inf
+    _, scale, digits = _decimal_order(absorption.decimal_token)
+    if scale != -1:
+        return -math.inf
+    # Each leading nine divides the remaining reflection by ten. The tail starts below .9.
     nines = len(digits) - len(digits.lstrip('9'))
-    if nines > 300:
-        return 0.
-    tail = digits[nines:nines + 20]
-    with localcontext(Context(prec=25)):
-        return float((Decimal(1) - Decimal('0.' + (tail or '0'))).scaleb(-nines))
+    tail = float('0.' + digits[nines:nines + 20])
+    return math.log1p(-tail) - nines * math.log(10)
 
 
 def sample_count(duration_s, sample_rate):
@@ -308,10 +308,15 @@ def predicted_rt60(room, table):
         if mean < .5:
             eyring = seconds(-total * math.log1p(-mean) + air_area)
         else:
-            reflected = math.fsum(areas[name[0]] * _remaining_reflection(materials[room['surfaces'][name]][band])
-                                  for name in SURFACES)
-            ratio = reflected / total
-            eyring = seconds(-total * math.log(ratio) + air_area) if ratio > 0 else 0.
+            # Sum area-weighted reflections relative to the largest term to avoid underflow.
+            logs = [math.log(areas[name[0]] / total) + _log_reflection(materials[room['surfaces'][name]][band])
+                    for name in SURFACES]
+            largest = max(logs)
+            if largest == -math.inf:
+                eyring = 0.
+            else:
+                log_ratio = largest + math.log(math.fsum(math.exp(term - largest) for term in logs))
+                eyring = seconds(-total * log_ratio + air_area)
         result['eyring_s'].append(eyring)
     return result
 
@@ -355,7 +360,7 @@ def _room(value):
     forward, up = value['listener']['forward'], value['listener']['up']
     for name, vector in (('forward', forward), ('up', up)):
         length = math.hypot(*vector)
-        _check(abs(length - 1) <= UNIT_TOLERANCE, 'DIRECTION', 'A direction must have length 1.',
+        _check(1 - UNIT_TOLERANCE <= length <= 1 + UNIT_TOLERANCE, 'DIRECTION', 'A direction must have length 1.',
                '/listener/' + name, expected=1, observed=length)
     _check(abs(_dot(forward, up)) <= UNIT_TOLERANCE, 'DIRECTION', 'up must be at a right angle to forward.',
            '/listener/up')
@@ -406,7 +411,8 @@ def check_impulse(impulse, room, table):
     """Check a valid room impulse response record against its valid room and table."""
     for name, times in check_room(room, table).items():
         for band, (stated, found) in enumerate(zip(impulse['predicted_rt60'][name], times)):
-            _check(abs(stated - found) <= max(RT60_TOLERANCE * found, RT60_TOLERANCE_S), 'RT60',
+            tolerance = max(RT60_TOLERANCE * found, RT60_TOLERANCE_S)
+            _check(found - tolerance <= stated <= found + tolerance, 'RT60',
                    'This is not the time that follows from the room.', f'/predicted_rt60/{name}/{band}',
                    expected=found, observed=stated)
     delay = _last_direct_distance(room, impulse['output_mode']) / SPEED_OF_SOUND_M_S
