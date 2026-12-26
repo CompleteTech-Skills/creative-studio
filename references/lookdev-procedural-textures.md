@@ -53,9 +53,11 @@ shading come from `relief_meters` over the real texel size, so a material keeps 
 at another resolution. Relief above 128 texels is refused: steeper normals would lose
 their outward direction in 8 bits.
 
-Cavity shading looks along eight directions, up to `ao_radius` away, and takes the
-cosine-weighted share of sky above the highest point. It is an approximation from the
-height map alone and does not know the mesh.
+Cavity shading looks along eight directions and takes the cosine-weighted share of sky
+above the highest point in each direction. Zero `ao_radius` leaves the map fully open.
+A positive radius sets the reach as a fraction of the texture width, rounded down with a
+one-texel minimum. The shading samples at steps of 1, 2, 4 and so on within that reach.
+It is an approximation from the height map alone.
 
 ## Repeat and reproducibility
 

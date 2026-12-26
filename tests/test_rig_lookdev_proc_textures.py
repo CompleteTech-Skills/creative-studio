@@ -1,5 +1,6 @@
 """Procedural texture sets: exact repeat, fixed pixels, real records and safe failures."""
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from unittest import mock
 
@@ -82,6 +84,7 @@ class PixelTests(unittest.TestCase):
         for pattern, (_, maps) in self.sets.items():
             self.assertEqual(small(pattern)[1], maps)
             self.assertNotEqual(small(pattern, seed=6)[1]['base_color'].png, maps['base_color'].png)
+            self.assertNotEqual(small(pattern, seed=5 + 2**16)[1]['base_color'].png, maps['base_color'].png)
 
     def test_result_does_not_depend_on_the_band_size(self):
         for rows in (1, 7, 64, 65):
@@ -166,6 +169,16 @@ class PixelTests(unittest.TestCase):
         self.assertLess(joints[1], joints[0])
         self.assertLess(joints[0], 255)
 
+    def test_zero_cavity_radius_keeps_normals_and_leaves_all_texels_open(self):
+        parameters = dict(columns=4, rows=4, relief_meters=.01)
+        _, opened = small('grid_tile', width=64, height=64, parameters=dict(parameters, ao_radius=0))
+        _, shaded = small('grid_tile', width=64, height=64, parameters=dict(parameters, ao_radius=.001))
+        self.assertLess(decode(shaded['ao']).min(), 255)
+        np.testing.assert_array_equal(decode(opened['ao']), np.full((64, 64), 255, dtype=np.uint8))
+        self.assertGreater(np.ptp(decode(opened['normal'])[..., 0]), 0)
+        self.assertEqual(opened['normal'], shaded['normal'])
+        self.assertEqual(opened['height'], shaded['height'])
+
     def test_cavity_shading_matches_a_direct_calculation(self):
         parameters = dict(columns=1, rows=1, gap=.25, bevel=.0625, relief_meters=.0625, ao_radius=.0625)
         _, maps = small('grid_tile', width=64, height=64, tile_size_meters=1, parameters=parameters)
@@ -239,6 +252,13 @@ class RecipeTests(unittest.TestCase):
             for size in (512, 1024, 2048, 4096):
                 self.assertEqual(proc.recipe(pattern, width=size, height=size)['width'], size)
 
+    def test_minimum_size_is_16_texels_on_each_axis(self):
+        spec, maps = small('micro_noise', width=16, height=16)
+        self.assertEqual((spec['width'], spec['height']), (16, 16))
+        self.assertEqual(decode(maps['height']).shape, (16, 16))
+        self.refuses('NUMBER', width=15, height=16, parameters=dict(cells=1))
+        self.refuses('NUMBER', width=16, height=15, parameters=dict(cells=1))
+
     def test_bad_numbers_are_refused(self):
         for value in (float('nan'), float('inf'), -float('inf'), 10**400, -10**400, True, None, '8', [8], 8.5, 0, 4097):
             self.refuses('NUMBER', width=value)
@@ -281,16 +301,25 @@ class RecordTests(unittest.TestCase):
     def test_records_match_the_files_and_name_the_recipe(self):
         spec, maps = small('woven_fabric')
         records = proc.texture_records(spec, maps, 'canvas', folder='textures/canvas', created_at=TIME)
+        expected = {
+            'base_color': ('base-color', 'srgb', 3),
+            'normal': ('normal', 'data', 3),
+            'roughness': ('roughness', 'data', 1),
+            'metallic': ('metallic', 'data', 1),
+            'height': ('height', 'data', 1),
+            'ao': ('occlusion', 'data', 1),
+        }
+        self.assertEqual(records.keys(), expected.keys())
         for name, record in records.items():
             decoded = verify_texture_document(record, maps[name].png)
             self.assertEqual((decoded.width, decoded.height), (96, 64))
             self.assertEqual(record['file']['path'], 'textures/canvas/' + name + '.png')
-            self.assertEqual(record['wrap'], 'repeat')
+            self.assertEqual((record['role'], record['encoding'], record['channels']), expected[name])
+            self.assertEqual((record['wrap'], record['filter']), ('repeat', 'mipmap'))
             self.assertEqual(json.loads(record['description']), spec)
             self.assertEqual(record['provenance']['source_hashes'],
                              [hashlib.sha256(record['description'].encode('utf-8')).hexdigest()])
             self.assertEqual(record['provenance']['license']['identifier'], 'NOASSERTION')
-        self.assertEqual(records['ao']['role'], 'occlusion')
         self.assertEqual(records['normal']['normal_orientation'], 'opengl-positive-y')
         self.assertEqual(records, proc.texture_records(spec, maps, 'canvas', folder='textures/canvas', created_at=TIME))
 
@@ -331,8 +360,28 @@ class RecordTests(unittest.TestCase):
                 proc.texture_records(spec, maps, **{'name': 'tiles', 'created_at': TIME, **options})
             self.assertEqual(caught.exception.report['code'], 'PROC_TEXTURE_' + code, options)
             self.assertNotIn('secret', json.dumps(caught.exception.report))
-        with self.assertRaises(RigError):
-            proc.texture_records(spec, maps, 'tiles', created_at='2026-02-31T12:00:00Z')
+            self.assertNotIn('secret', ''.join(traceback.format_exception(caught.exception)))
+
+    def test_record_path_limit_includes_the_filename(self):
+        spec, maps = small('grid_tile')
+        prefix = 'private-folder/'
+        folder = prefix + 'a' * (4096 - len('/base_color.png') - len(prefix))
+        records = proc.texture_records(spec, maps, 'tiles', folder=folder, created_at=TIME)
+        self.assertEqual(len(records['base_color']['file']['path']), 4096)
+        with self.assertRaises(RigError) as caught:
+            proc.texture_records(spec, maps, 'tiles', folder=folder + 'a', created_at=TIME)
+        self.assertEqual(caught.exception.report['code'], 'PROC_TEXTURE_PATH')
+        self.assertNotIn(prefix, json.dumps(caught.exception.report))
+        self.assertNotIn(prefix, ''.join(traceback.format_exception(caught.exception)))
+
+    def test_invalid_calendar_time_is_refused_without_repeating_it(self):
+        spec, maps = small('grid_tile')
+        invalid = '2026-13-01T12:00:00Z'
+        with self.assertRaises(RigError) as caught:
+            proc.texture_records(spec, maps, 'tiles', created_at=invalid)
+        self.assertEqual(caught.exception.report['code'], 'PROC_TEXTURE_TIME')
+        self.assertNotIn(invalid, json.dumps(caught.exception.report))
+        self.assertNotIn(invalid, ''.join(traceback.format_exception(caught.exception)))
 
 
 class CommandTests(unittest.TestCase):
@@ -362,22 +411,33 @@ class CommandTests(unittest.TestCase):
 
     def test_generate_writes_a_complete_set(self):
         status, result = self.generate('--parameter', 'columns=2', '--parameter', 'rows=2', '--seed', '9',
+                                       '--tile-size-meters', '0.75',
                                        '--color-low', '0,0,0', '--color-high', '1,1,1', '--license', 'CC0-1.0',
                                        '--license-source', 'Chosen by the author', '--attribution', 'Example')
         self.assertEqual(status, 0, result)
         self.assertEqual(sorted(path.name for path in self.output.iterdir()),
                          sorted(name + suffix for name in proc.MAPS for suffix in ('.json', '.png')))
         self.assertEqual([path.name for path in self.root.iterdir()], ['set'])
-        self.assertEqual(result['recipe']['parameters']['columns'], 2)
+        self.assertEqual(result['recipe'], proc.recipe(
+            'grid_tile', width=96, height=64, seed=9, tile_size_meters=.75,
+            parameters=dict(columns=2, rows=2), color_low=(0, 0, 0), color_high=(1, 1, 1)))
         for name, item in result['maps'].items():
             record = json.loads((self.output / item['record']).read_bytes())
             verify_texture_document(record, (self.output / record['file']['path']).read_bytes())
             self.assertEqual((record['file'], record['id']), (item['file'], 'tiles-' + proc.MAPS[name].role))
             self.assertEqual(record['provenance']['license'],
                              dict(identifier='CC0-1.0', source='Chosen by the author'))
+            self.assertEqual(record['provenance']['attribution'], 'Example')
+            self.assertEqual(record['provenance']['created_at'], TIME)
             self.assertEqual(item['edge_delta'], 0)
         self.assertNotIn('private-folder', json.dumps(result))
         self.assertEqual(self.generate(output=self.root / 'other')[0], 0)
+
+    def test_generate_uses_the_default_recipe(self):
+        status, result = self.run_cli('generate', '--pattern', 'grid_tile', '--output', str(self.output),
+                                      '--name', 'tiles')
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result['recipe'], proc.recipe('grid_tile', width=512, height=512, seed=0))
 
     def test_an_existing_output_is_kept(self):
         self.output.mkdir()
@@ -397,10 +457,30 @@ class CommandTests(unittest.TestCase):
 
         with mock.patch.object(proc, '_rename_no_replace', late):
             status, result = self.generate()
+            other = self.root / 'other'
+            with self.assertRaises(RigError) as caught:
+                proc.write_set(other, {}, {})
         self.assertEqual((status, result['error']['code']), (2, 'PROC_TEXTURE_IO'), result)
         self.assertNotIn('private-folder', json.dumps(result))
-        self.assertEqual([path.name for path in self.output.iterdir()], ['mine'])
-        self.assertEqual([path.name for path in self.root.iterdir()], ['set'])
+        self.assertEqual(caught.exception.report['code'], 'PROC_TEXTURE_IO')
+        self.assertNotIn('private-folder', ''.join(traceback.format_exception(caught.exception)))
+        for destination in (self.output, other):
+            self.assertEqual([path.name for path in destination.iterdir()], ['mine'])
+            self.assertEqual((destination / 'mine').read_bytes(), b'mine')
+        self.assertEqual({path.name for path in self.root.iterdir()}, {'set', 'other'})
+
+    def test_output_preflight_and_staging_errors_hide_paths(self):
+        for owner, method in ((Path, 'is_dir'), (os.path, 'lexists'), (tempfile, 'TemporaryDirectory')):
+            with self.subTest(method=method):
+                failure = OSError(errno.EACCES, 'Permission denied', str(self.output))
+                with mock.patch.object(owner, method, side_effect=failure), self.assertRaises(RigError) as caught:
+                    proc.write_set(self.output, {}, {})
+                error = caught.exception
+                self.assertEqual(error.report['code'], 'PROC_TEXTURE_IO')
+                self.assertEqual(str(error), 'Permission denied')
+                self.assertNotIn('private-folder', json.dumps(error.report))
+                self.assertNotIn('private-folder', ''.join(traceback.format_exception(error)))
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_bad_output_locations_are_refused(self):
         (self.root / 'file').write_bytes(b'')
@@ -428,6 +508,10 @@ class CommandTests(unittest.TestCase):
                 ('NUMBER', '--color-low', '1,1,inf'),
                 ('NAME', '--name', '../secret'), ('TIME', '--created-at', 'secret'), ('NUMBER', '--width', '5000')):
             self.rejects('PROC_TEXTURE_' + code, *extra)
+
+    def test_argument_parser_errors_are_json_and_hide_input(self):
+        self.rejects('PROC_TEXTURE_ARGUMENT', '--width', 'secret')
+        self.rejects('PROC_TEXTURE_ARGUMENT', '--secret')
 
     def test_missing_libraries_are_reported(self):
         for library in ('numpy', 'PIL'):

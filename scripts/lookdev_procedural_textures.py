@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import namedtuple
+from datetime import datetime
 from decimal import Decimal, localcontext
 from functools import lru_cache
 import hashlib
@@ -328,13 +329,15 @@ _DIRECTIONS = tuple((row, column, 1.0 if 0 in (row, column) else 1.4142135623730
 def _band(np, spec, field, first, last):
     """8-bit maps for rows first..last-1 and columns 0..width inclusive."""
     values = spec['parameters']
-    reach = max(1, int(values['ao_radius'] * spec['width']))
-    rows, columns = np.arange(first - reach, last + reach), np.arange(-reach, spec['width'] + 1 + reach)
+    radius = values['ao_radius']
+    reach = max(1, int(radius * spec['width'])) if radius else 0
+    halo = max(1, reach)  # The normal derivatives always need adjacent texels.
+    rows, columns = np.arange(first - halo, last + halo), np.arange(-halo, spec['width'] + 1 + halo)
     surface, tone = field.pattern(rows, columns)
-    surface, tone = np.clip(surface, 0, 1), np.clip(tone, 0, 1)[reach:-reach, reach:-reach]
+    surface, tone = np.clip(surface, 0, 1), np.clip(tone, 0, 1)[halo:-halo, halo:-halo]
 
     def shifted(row, column):
-        return surface[reach + row:surface.shape[0] - reach + row, reach + column:surface.shape[1] - reach + column]
+        return surface[halo + row:surface.shape[0] - halo + row, halo + column:surface.shape[1] - halo + column]
 
     def codes(value):
         return np.rint(value * 255).astype(np.uint8)
@@ -352,19 +355,23 @@ def _band(np, spec, field, first, last):
     normal = np.stack((right / length, up / length, 1 / length), axis=-1)
 
     # Cavity shading: the share of cosine-weighted sky above the horizon in each direction.
-    sky = np.zeros_like(here)
-    for row, column, unit in _DIRECTIONS:
-        horizon, distance = np.zeros_like(here), 1
-        while distance <= reach:
-            rise = (shifted(row * distance, column * distance) - here) * (steepness / (unit * distance))
-            horizon = np.maximum(horizon, rise)
-            distance *= 2
-        sky += 1 / (1 + horizon * horizon)
+    if reach:
+        sky = np.zeros_like(here)
+        for row, column, unit in _DIRECTIONS:
+            horizon, distance = np.zeros_like(here), 1
+            while distance <= reach:
+                rise = (shifted(row * distance, column * distance) - here) * (steepness / (unit * distance))
+                horizon = np.maximum(horizon, rise)
+                distance *= 2
+            sky += 1 / (1 + horizon * horizon)
+        ao = codes(sky / len(_DIRECTIONS))
+    else:
+        ao = np.full(here.shape, 255, dtype=np.uint8)
 
     color = np.stack([np.searchsorted(np.array(_srgb_thresholds()), low + tone * (high - low), side='right')
                       for low, high in zip(spec['color_low'], spec['color_high'])], axis=-1).astype(np.uint8)
     return dict(base_color=color, normal=codes(normal * .5 + .5), roughness=blend('roughness'),
-                metallic=blend('metallic'), height=codes(here), ao=codes(sky / len(_DIRECTIONS)))
+                metallic=blend('metallic'), height=codes(here), ao=ao)
 
 
 def synthesize(pattern, **options):
@@ -418,6 +425,11 @@ def texture_records(spec, maps, name, *, folder='', created_at=None, attribution
     created_at = timestamp() if created_at is None else created_at
     _check(isinstance(created_at, str) and re.fullmatch(r'\d{4}(-\d\d){2}T\d\d(:\d\d){2}Z', created_at, re.ASCII),
            'TIME', 'Expected a UTC time like 2026-01-31T12:00:00Z.', 'created_at')
+    try:
+        datetime.strptime(created_at, '%Y-%m-%dT%H:%M:%SZ')
+    except ValueError:
+        raise RigError('PROC_TEXTURE_TIME', 'Expected a valid UTC date and time.', stage='lookdev',
+                       asset='created_at') from None
     provenance = dict(
         origin='procedural-fixture', tool=GENERATOR + ' ' + VERSION, created_at=created_at,
         # The recipe is the only source. Its text is the description, so the digest can be checked.
@@ -429,18 +441,20 @@ def texture_records(spec, maps, name, *, folder='', created_at=None, attribution
     if folder:
         try:
             portable_path(folder)
-        except RigError as exc:
+        except RigError:
             raise RigError('PROC_TEXTURE_PATH', 'Expected a portable relative folder.', stage='lookdev',
-                           asset='folder') from exc
+                           asset='folder') from None
     records = {}
     for key, item in maps.items():
         kind = MAPS[key]
+        path = (folder + '/' if folder else '') + key + '.png'
+        _check(len(path) <= 4096, 'PATH', 'The folder and file name together exceed the path limit.', 'folder',
+               expected=4096)
         records[key] = validate_resource(dict(
             schema_version=1, kind='texture3d', id=name + '-' + kind.role, version='1.0.0',
             description=recipe_text(spec), dependencies=[], capabilities=[], validation_status='unvalidated',
             provenance=provenance, role=kind.role, encoding=kind.encoding,
-            file=dict(path=(folder + '/' if folder else '') + key + '.png', bytes=len(item.png),
-                      sha256=hashlib.sha256(item.png).hexdigest()),
+            file=dict(path=path, bytes=len(item.png), sha256=hashlib.sha256(item.png).hexdigest()),
             width=spec['width'], height=spec['height'], channels=kind.channels, bit_depth=8,
             wrap='repeat', filter='mipmap',
             normal_orientation='opengl-positive-y' if key == 'normal' else 'not-applicable'))
@@ -449,18 +463,23 @@ def texture_records(spec, maps, name, *, folder='', created_at=None, attribution
 
 def write_set(destination, maps, records):
     """Publish all maps and records as one new folder; an existing path is never replaced."""
-    destination = Path(destination)
-    _check(destination.name not in ('', '..') and '\0' not in str(destination), 'OUTPUT',
-           'Choose a name for the new folder.', 'output')
-    _check(destination.parent.is_dir(), 'OUTPUT', 'The folder that will hold the new folder does not exist.', 'output')
-    _check(not os.path.lexists(destination), 'EXISTS', 'The output already exists; choose a new folder.', 'output')
-    with tempfile.TemporaryDirectory(prefix='.textures-', dir=destination.parent) as temporary:
-        stage = Path(temporary) / 'set'
-        stage.mkdir()
-        for name, item in maps.items():
-            (stage / (name + '.png')).write_bytes(item.png)
-            (stage / (name + '.json')).write_bytes(canonical_bytes(records[name]))
-        _rename_no_replace(stage, destination)
+    try:
+        destination = Path(destination)
+        _check(destination.name not in ('', '..') and '\0' not in str(destination), 'OUTPUT',
+               'Choose a name for the new folder.', 'output')
+        _check(destination.parent.is_dir(), 'OUTPUT',
+               'The folder that will hold the new folder does not exist.', 'output')
+        _check(not os.path.lexists(destination), 'EXISTS', 'The output already exists; choose a new folder.', 'output')
+        with tempfile.TemporaryDirectory(prefix='.textures-', dir=destination.parent) as temporary:
+            stage = Path(temporary) / 'set'
+            stage.mkdir()
+            for name, item in maps.items():
+                (stage / (name + '.png')).write_bytes(item.png)
+                (stage / (name + '.json')).write_bytes(canonical_bytes(records[name]))
+            _rename_no_replace(stage, destination)
+    except OSError as exc:
+        raise RigError('PROC_TEXTURE_IO', exc.strerror or 'File access failed.', stage='lookdev',
+                       asset='output') from None
 
 
 def patterns():
@@ -498,8 +517,15 @@ def _generate(args):
         edge_delta=item.edge_delta) for name, item in maps.items()}, network_calls=False)
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's message can quote user-supplied option names and values.
+        raise RigError('PROC_TEXTURE_ARGUMENT', 'Invalid command or option. Use --help for usage.',
+                       stage='lookdev') from None
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Write seamless procedural PBR texture sets.')
+    parser = _ArgumentParser(description='Write seamless procedural PBR texture sets.')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('patterns', help='List the patterns, their parameters and their defaults.')
     make = commands.add_parser('generate', help='Write six maps and their texture3d records to a new folder.')
@@ -517,8 +543,8 @@ def main(argv=None):
     make.add_argument('--attribution')
     make.add_argument('--license', help='License identifier for the records; default is ' + UNKNOWN + '.')
     make.add_argument('--license-source')
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         print(json.dumps(patterns() if args.command == 'patterns' else _generate(args), indent=2, allow_nan=False))
         return 0
     except RigError as exc:
