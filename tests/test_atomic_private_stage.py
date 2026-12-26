@@ -38,6 +38,34 @@ class PortablePublicationTests(unittest.TestCase):
                         self.assertNotIn(str(root),str(caught.exception))
                         self.assertEqual({p.name:p.read_bytes() for p in root.iterdir()},expected)
 
+    def test_mutable_path_is_normalized_once_for_each_publication_mode(self):
+        class ChangingPath(type(Path())):
+            def __fspath__(self):
+                self.calls += 1
+                return self.clean if self.calls == 1 else self.clean + '\0tail'
+
+        for mode in ('posix', 'relative', 'windows'):
+            for changed in ('source', 'target'):
+                with self.subTest(mode=mode, changed=changed):
+                    path = ChangingPath(changed)
+                    path.clean, path.calls = changed, 0
+                    source = path if changed == 'source' else 'source'
+                    target = path if changed == 'target' else 'target'
+                    operation = mock.Mock(return_value=0)
+                    library = mock.Mock(renameat2=operation)
+                    kwargs = dict(source_dir_fd=3, destination_dir_fd=4) if mode == 'relative' else {}
+                    with (mock.patch.object(atomic.os, 'name', 'nt' if mode == 'windows' else 'posix'),
+                          mock.patch.object(atomic.sys, 'platform', 'linux'),
+                          mock.patch.object(atomic.os, 'fstat', return_value=mock.Mock(st_mode=0o040700)),
+                          mock.patch.object(atomic.os, 'rename') as windows_rename,
+                          mock.patch.object(atomic.ctypes, 'CDLL', return_value=library)):
+                        atomic._rename_no_replace(source, target, **kwargs)
+                    self.assertEqual(path.calls, 1)
+                    if mode == 'windows':
+                        windows_rename.assert_called_once_with('source', 'target')
+                    else:
+                        self.assertEqual(operation.call_args.args[1::2], (b'source', b'target'))
+
     def test_unsupported_capability_never_creates_staging_or_falls_back(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);(root/'original').write_text('user data')
