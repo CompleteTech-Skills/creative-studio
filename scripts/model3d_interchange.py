@@ -104,13 +104,15 @@ def _obj_payloads(geometry, limits):
     return payloads
 
 
-def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', limits=None, editable=None, source_snapshot=None):
+def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', limits=None, editable=None, source_snapshot=None,
+                extensions=False):
     """Publish standalone native geometry as model.glb/.gltf or model.obj+MTL.
 
     No skin, animation, hierarchy or source polygon topology is implied by a
     Geometry value. Callers with those records must use their owning exporter.
     Native identities are additionally recorded in the hash-bound manifest;
     OBJ itself has object/material names rather than native mesh identifiers.
+    ``extensions=True`` checks extended PBR materials strictly (GLB/glTF only).
     """
     require(limits is None or isinstance(limits, dict), 'MODEL3D_EXPORT_LIMIT', 'Limits must be a mapping.')
     overrides = limits or {}
@@ -123,6 +125,7 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
         limits[key] = int(value)
     validate_geometry(geometry, limits)
     require(format in ('obj', 'glb', 'gltf'), 'MODEL3D_EXPORT_FORMAT', 'Choose obj, glb or gltf.')
+    require(not extensions or format != 'obj', 'MODEL3D_EXPORT_LOSS', 'OBJ cannot preserve glTF extensions.')
     require(geometry.vertex_count*2000 + geometry.triangle_count*500
             + sum(len(i.data)*2 for i in geometry.images) <= limits['memory_bytes'],
             'RIG_LIMIT_MEMORY', 'Export text/binary working estimate exceeds memory budget.')
@@ -148,7 +151,7 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
     try:
         if payloads is None:
             from rig_gltf import export_geometry
-            export_geometry(geometry, stage/('model.'+format))
+            export_geometry(geometry, stage/('model.'+format), extensions=extensions)
             payloads = {p.name:p.read_bytes() for p in stage.iterdir()}
         else:
             for name, data in payloads.items():(stage/name).write_bytes(data)

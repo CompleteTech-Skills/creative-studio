@@ -408,12 +408,16 @@ class GltfBuilder:
             atomic_bytes(destination, struct.pack('<4sII', b'glTF', 2, 12+len(chunks))+chunks)
 
 
-def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes=None, root_node=None):
+def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes=None, root_node=None, extensions=False):
     from rig_geometry import vertex_normals
     from rig_models import validate_geometry
     validate_geometry(geometry)
     builder.json['materials'] = deepcopy(geometry.materials)
-    if geometry.extensions_used:builder.json['extensionsUsed'] = geometry.extensions_used.copy()
+    used = geometry.extensions_used.copy()
+    if extensions:
+        from lookdev_gltf_pbr import check_extensions
+        used = check_extensions(geometry)
+    if used:builder.json['extensionsUsed'] = used
     if geometry.images:
         builder.json['images'] = [dict(name=i.name, mimeType=i.mime_type, bufferView=builder.view(i.data)) for i in geometry.images]
     if geometry.textures:builder.json['textures'] = deepcopy(geometry.textures)
@@ -453,19 +457,25 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
     return mesh_nodes
 
 
-def export_geometry(geometry, destination: str | Path, *, provenance=None) -> dict:
-    """Export actual unrigged input geometry for reproducible import demonstrations."""
+def export_geometry(geometry, destination: str | Path, *, provenance=None, extensions=False) -> dict:
+    """Export actual unrigged input geometry for reproducible import demonstrations.
+
+    ``extensions=True`` checks extended PBR materials strictly and declares exactly what they use.
+    """
     from rig_errors import sha256
     builder = GltfBuilder()
-    nodes = _export_geometry(builder, geometry)
+    nodes = _export_geometry(builder, geometry, extensions=extensions)
     builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
     if provenance:builder.json['asset']['extras'] = dict(hatchSource=provenance)
     builder.write(destination)
     return dict(path=str(destination), sha256=sha256(destination), vertices=geometry.vertex_count, skinned=False)
 
 
-def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
-    """Export evaluated channels; Blender/IK constraints are not claimed to survive."""
+def export_gltf(rig, destination: str | Path, *, bake=True, extensions=False) -> dict:
+    """Export evaluated channels; Blender/IK constraints are not claimed to survive.
+
+    ``extensions`` works as in export_geometry.
+    """
     from rig_animation import bake_clip, validate_animation
     from rig_errors import sha256
     from rig_models import rig_signature
@@ -485,7 +495,8 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
         if children:node['children'] = children
         builder.json['nodes'].append(node)
     root_node = bone_nodes[rig.skeleton['root']]
-    mesh_nodes = _export_geometry(builder, rig.geometry, weights=rig.weights, bone_nodes=bone_nodes, root_node=root_node)
+    mesh_nodes = _export_geometry(builder, rig.geometry, weights=rig.weights, bone_nodes=bone_nodes, root_node=root_node,
+                                  extensions=extensions)
     builder.json['scenes'] = [dict(nodes=[root_node, *mesh_nodes.values()])]
     key_count = 0
     for clip in rig.clips.values():

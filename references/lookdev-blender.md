@@ -65,6 +65,8 @@ flat material. `gltf_material(plan)` emits core factors and supported extension
 fields for the existing native geometry exporter; it explicitly rejects native
 subsurface scattering because this subset has no corresponding glTF extension.
 Returning glTF fields alone does not establish a rendered export roundtrip.
+Textures and volumes go through [the extended glTF exporter](lookdev-gltf-pbr.md), which
+shares this mapping.
 
 ## Verification and limitations
 
