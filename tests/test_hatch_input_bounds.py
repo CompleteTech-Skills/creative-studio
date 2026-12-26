@@ -953,6 +953,231 @@ class HatchInputBoundsTests(unittest.TestCase):
                 self.assertEqual(oversize_path.stat().st_size, MAX_SOURCE_BYTES + 1)
                 self.assertFalse(backup.exists())
 
+    def test_install_bounds_package_profile_once_without_digest(self):
+        from asset_library import read_source_at
+
+        run = self.home / 'profile-install-run'
+        package = self.home / 'profile-install-source'
+        target = self.home / 'profile-install-target'
+        with in_process_scripts():
+            data = build_run(run)
+            record_fixture_review(run, data)
+            hatch.package(run, data, package)
+        profile_path = package / 'profile.json'
+        profile_bytes = profile_path.read_bytes()
+        args = ('install', '--run-dir', run, '--package-path', package, '--destination', target, '--test-destination')
+        before = snapshot(run)
+        actual_digest = hatch.digest
+
+        def forbid_profile_digest(path):
+            resolved = Path(path).resolve()
+            if not resolved.is_relative_to(run.resolve()) and resolved.name.lower() == 'profile.json':
+                raise AssertionError(f'digest saw profile: {path}')
+            return actual_digest(path)
+
+        with profile_path.open('wb') as stream:
+            stream.truncate(MAX_SOURCE_BYTES + 1)
+        with patch.object(hatch, 'digest', side_effect=forbid_profile_digest):
+            code, output, errors = self.cli(*args)
+        self.assertEqual((code, output), (1, ''))
+        self.assertIn('profile must be a regular file of at most', errors)
+        self.assertFalse(target.exists())
+        self.assertEqual(snapshot(run), before)
+
+        profile_path.write_bytes(profile_bytes)
+        source_reads = []
+
+        def replace_after_read(source, *read_args, **read_kwargs):
+            value = read_source_at(source, *read_args, **read_kwargs)
+            if source == profile_path:
+                source_reads.append(source)
+                profile_path.write_bytes(b'{}')
+            return value
+
+        with (patch.object(hatch, 'digest', side_effect=forbid_profile_digest),
+              patch('asset_library.read_source_at', side_effect=replace_after_read)):
+            code, output, errors = self.cli(*args)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(source_reads, [profile_path])
+        self.assertEqual((target / 'profile.json').read_bytes(), profile_bytes)
+        self.assertEqual(json.loads(output)['receipt_hash'], hashlib.sha256((package / 'receipt.json').read_bytes()).hexdigest())
+
+    def test_install_validates_mixed_case_metadata_aliases_with_matching_receipt(self):
+        run = self.home / 'mixed-case-run'
+        package = self.home / 'mixed-case-source'
+        with in_process_scripts():
+            data = build_run(run)
+            record_fixture_review(run, data)
+            hatch.package(run, data, package)
+        target = self.home / 'mixed-case-target'
+        target.mkdir()
+        manifest = target / 'PET.JSON'
+        receipt = target / 'receipt.json'
+        sprite = target / 'spritesheet.png'
+        Image.new('RGBA', (10, 10), 'blue').save(sprite)
+        args = ('install', '--run-dir', run, '--package-path', package, '--destination', target, '--test-destination')
+        before = snapshot(run)
+        actual_digest = hatch.digest
+
+        def forbid_metadata_digest(path):
+            resolved = Path(path).resolve()
+            if (not resolved.is_relative_to(run.resolve())
+                    and resolved.name.lower() in ('pet.json', 'profile.json', 'receipt.json')):
+                raise AssertionError(f'digest saw metadata: {path}')
+            return actual_digest(path)
+
+        def write_receipt(entries):
+            hatch.atomic(receipt, {'schema_version': 2, 'files': {
+                **entries, sprite.name: actual_digest(sprite)}})
+
+        valid = b'{"id":"old","spritesheetPath":"spritesheet.png"}'
+        duplicate = b'{"id":"old","id":"duplicate","spritesheetPath":"spritesheet.png"}'
+        for payload, reason in ((duplicate, 'duplicate JSON object key'), (b'null', 'expected object')):
+            with self.subTest(case=reason):
+                manifest.write_bytes(payload)
+                write_receipt({manifest.name: hashlib.sha256(payload).hexdigest()})
+                previous = snapshot(target)
+                with patch.object(hatch, 'digest', side_effect=forbid_metadata_digest):
+                    code, output, errors = self.cli(*args)
+                self.assertEqual((code, output), (1, ''))
+                self.assertIn(reason, errors)
+                self.assertEqual(snapshot(target), previous)
+                self.assertEqual(snapshot(run), before)
+                self.assertFalse(list(self.home.glob(target.name + '.previous-*')))
+
+        with self.subTest(case='oversized-mixed-case-manifest'):
+            with manifest.open('wb') as stream:
+                stream.truncate(MAX_SOURCE_BYTES + 1)
+            write_receipt({manifest.name: '0' * 64})
+            with patch.object(hatch, 'digest', side_effect=forbid_metadata_digest):
+                code, output, errors = self.cli(*args)
+            self.assertEqual((code, output), (1, ''))
+            self.assertIn('installed pet.json must be a regular file of at most', errors)
+            self.assertEqual(snapshot(run), before)
+
+        with self.subTest(case='duplicate-mixed-case-profile'):
+            manifest.write_bytes(valid)
+            profile_alias = target / 'PROFILE.JSON'
+            original_profile = (package / 'profile.json').read_bytes()
+            duplicate_profile = b'{"schema_version": 1,' + original_profile[1:]
+            profile_alias.write_bytes(duplicate_profile)
+            write_receipt({manifest.name: hashlib.sha256(valid).hexdigest(),
+                           profile_alias.name: hashlib.sha256(duplicate_profile).hexdigest()})
+            with patch.object(hatch, 'digest', side_effect=forbid_metadata_digest):
+                code, output, errors = self.cli(*args)
+            self.assertEqual((code, output), (1, ''))
+            self.assertIn('duplicate JSON object key', errors)
+            self.assertEqual(snapshot(run), before)
+            profile_alias.unlink()
+
+        manifest.write_bytes(valid)
+        write_receipt({manifest.name: hashlib.sha256(valid).hexdigest()})
+        with patch.object(hatch, 'digest', side_effect=forbid_metadata_digest):
+            code, output, errors = self.cli(*args)
+        self.assertEqual(code, 0, errors)
+        record = json.loads(output)
+        self.assertEqual(record['backup_hashes'][manifest.name], hashlib.sha256(valid).hexdigest())
+        self.assertEqual((Path(record['backup']) / manifest.name).read_bytes(), valid)
+
+    def test_install_succeeds_from_read_only_package_directory(self):
+        run = self.home / 'readonly-install-run'
+        package = self.home / 'readonly-install-source'
+        target = self.home / 'readonly-install-target'
+        with in_process_scripts():
+            data = build_run(run)
+            record_fixture_review(run, data)
+            hatch.package(run, data, package)
+        expected_receipt = (package / 'receipt.json').read_bytes()
+        expected_profile = (package / 'profile.json').read_bytes()
+        directories = sorted((p for p in (package, *package.rglob('*')) if p.is_dir()), reverse=True)
+        for directory in directories:
+            directory.chmod(0o555)
+        try:
+            if os.name == 'posix' and os.geteuid() != 0:
+                with self.assertRaises(PermissionError):
+                    (package / 'probe').write_bytes(b'x')
+            code, output, errors = self.cli('install', '--run-dir', run, '--package-path', package,
+                                            '--destination', target, '--test-destination')
+            self.assertEqual(code, 0, errors)
+            self.assertEqual((target / 'receipt.json').read_bytes(), expected_receipt)
+            self.assertEqual((target / 'profile.json').read_bytes(), expected_profile)
+            self.assertEqual(hatch.verify_package(target)['run_id'], data['run_id'])
+            self.assertEqual(json.loads(output)['receipt_hash'], hashlib.sha256(expected_receipt).hexdigest())
+        finally:
+            for root in (package, target):
+                if root.exists():
+                    for directory in sorted((p for p in (root, *root.rglob('*')) if p.is_dir())):
+                        directory.chmod(0o755)
+
+    def test_parent_resolution_refuses_missing_or_inaccessible_dotdot_components(self):
+        work = self.home / 'dotdot-parent'
+        work.mkdir()
+        constraints = work / 'constraints.json'
+        hatch.atomic(constraints, {'require': ['red body']})
+        notadir = work / 'notadir.txt'
+        notadir.write_text('not a folder', encoding='utf-8')
+        dangling = work / 'dangling-dir'
+        dangling.symlink_to(work / 'absent-target', target_is_directory=True)
+        cases = [('missing', work / 'missing' / '..' / constraints.name),
+                 ('notadir', notadir / '..' / constraints.name),
+                 ('dangling', dangling / '..' / constraints.name)]
+        noaccess = work / 'noaccess'
+        if os.name == 'posix' and os.geteuid() != 0:
+            noaccess.mkdir()
+            noaccess.chmod(0o000)
+            cases.append(('noaccess', noaccess / '..' / constraints.name))
+        try:
+            for name, supplied in cases:
+                run = self.home / f'never-created-dotdot-{name}'
+                with self.subTest(case=name), in_process_scripts():
+                    code, output, errors = self.cli('prepare', '--run-dir', run, '--fixture-mode',
+                                                    '--pet-name', 'Fixture', '--profile', self.profile,
+                                                    '--constraints', supplied)
+                    self.assertEqual((code, output), (1, ''))
+                    self.assertIn('constraints folder cannot be resolved safely', errors)
+                    self.assertNotIn(str(work), errors)
+                    self.assertNotIn(constraints.name, errors)
+                    self.assertNotIn('Traceback', errors)
+                    self.assertFalse(run.exists())
+            previous_cwd = Path.cwd()
+            os.chdir(work)
+            try:
+                run = self.home / 'never-created-dotdot-relative'
+                with self.subTest(case='relative-missing'), in_process_scripts():
+                    code, output, errors = self.cli('prepare', '--run-dir', run, '--fixture-mode',
+                                                    '--pet-name', 'Fixture', '--profile', self.profile,
+                                                    '--constraints', os.path.join('missing', '..', constraints.name))
+                    self.assertEqual((code, output), (1, ''))
+                    self.assertIn('constraints folder cannot be resolved safely', errors)
+                    self.assertNotIn(str(work), errors)
+                    self.assertNotIn(constraints.name, errors)
+                    self.assertFalse(run.exists())
+            finally:
+                os.chdir(previous_cwd)
+            with self.subTest(case='analysis-missing-dotdot'), in_process_scripts():
+                before = snapshot(self.parts)
+                code, output, errors = self.cli('decompose-analysis-ingest', '--run-dir', self.parts,
+                                                '--job', self.analysis_job,
+                                                '--receipt', work / 'missing' / '..' / constraints.name)
+                self.assertEqual((code, output), (1, ''))
+                self.assertIn('analysis response folder cannot be resolved safely', errors)
+                self.assertNotIn(str(work), errors)
+                self.assertEqual(snapshot(self.parts), before)
+            linked = self.home / 'dotdot-linked'
+            linked.symlink_to(work, target_is_directory=True)
+            sub = work / 'existing-sub'
+            sub.mkdir()
+            valid_run = self.home / 'dotdot-linked-run'
+            with self.subTest(case='valid-linked-parent-dotdot'), in_process_scripts():
+                code, _, errors = self.cli('prepare', '--run-dir', valid_run, '--fixture-mode',
+                                           '--pet-name', 'Fixture', '--profile', self.profile,
+                                           '--constraints', linked / sub.name / '..' / constraints.name)
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(hatch.read(valid_run / 'pet_request.json')['constraints']['require'], ['red body'])
+        finally:
+            if noaccess.exists():
+                noaccess.chmod(0o700)
+
     def test_guide_declares_reader_and_recovery_scope(self):
         guide = (ROOT / 'references/portability-and-operations.md').read_text(encoding='utf-8')
         scope = next(paragraph for paragraph in guide.split('\n\n') if 'nonfinite numbers' in paragraph)

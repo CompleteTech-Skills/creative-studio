@@ -17,7 +17,7 @@ import uuid
 import zipfile
 
 from PIL import Image
-from profile_spec import load_profile
+from profile_spec import load_profile, parse_profile_bytes
 from asset_contracts import (MAX_SOURCE_BYTES, REVIEW_DIMENSIONS, check_image, extraction_projection,
     generation_projection, hash_object, input_entry_exists, parse_input_json, read_input_bytes,
     read_input_json, read_input_object, require_input_object, resolve_ref, versions)
@@ -1146,23 +1146,36 @@ def export(root, data, destination):
     return {'export': str(destination), 'accepted': _review_ok(root, data), 'fixture': data['fixture_mode']}
 
 
-def tree_hashes(root, exclude=(), *, metadata_hashes=None, validate_pet_manifest=False):
+_PACKAGE_METADATA_LABELS = {
+    'receipt.json': 'package receipt',
+    'pet.json': 'installed pet.json',
+    'profile.json': 'profile',
+}
+
+
+def tree_hashes(root, exclude=(), *, metadata_hashes=None, validate_metadata=False,
+                captured_metadata=None):
     files = {}
     metadata_hashes = metadata_hashes or {}
-    labels = {'receipt.json': 'package receipt', 'pet.json': 'installed pet.json'}
     for p in sorted(root.rglob('*')):
         if p.is_symlink() or (hasattr(p, 'is_junction') and p.is_junction()):
             raise ValueError('package/archive trees cannot contain links')
         relative = p.relative_to(root).as_posix()
         if relative in exclude:
             continue
+        canonical = relative.lower()
         if relative in metadata_hashes:
             files[relative] = metadata_hashes[relative]
-        elif relative in labels:
-            label = labels[relative]
+        elif canonical in _PACKAGE_METADATA_LABELS:
+            label = _PACKAGE_METADATA_LABELS[canonical]
             payload = read_input_bytes(p, label)
-            if validate_pet_manifest and relative == 'pet.json':
-                require_input_object(parse_input_json(payload, label), label)
+            if validate_metadata:
+                if canonical == 'profile.json':
+                    parsed = parse_profile_bytes(payload)
+                    if captured_metadata is not None and relative == 'profile.json':
+                        captured_metadata['profile.json'] = (payload, parsed)
+                else:
+                    require_input_object(parse_input_json(payload, label), label)
             files[relative] = hashlib.sha256(payload).hexdigest()
         elif p.is_file():
             files[relative] = digest(p)
@@ -1211,7 +1224,8 @@ _NO_RECEIPT_HASH = object()
 
 
 def verify_package(package, *, payload=None, expected_hash=_NO_RECEIPT_HASH,
-                   mismatch='package receipt hash differs from recorded hash'):
+                   mismatch='package receipt hash differs from recorded hash',
+                   metadata=None):
     package = Path(package).resolve()
     if payload is None:
         payload = _package_receipt_bytes(package)
@@ -1220,7 +1234,7 @@ def verify_package(package, *, payload=None, expected_hash=_NO_RECEIPT_HASH,
     receipt = require_input_object(parse_input_json(payload, 'package receipt'), 'package receipt')
     if receipt.get('schema_version') != 2 or not isinstance(receipt.get('files'), dict) or not receipt['files']:
         raise ValueError('missing or unsupported package receipt')
-    if tree_hashes(package, ('receipt.json',), validate_pet_manifest=True) != receipt['files']:
+    if tree_hashes(package, ('receipt.json',), validate_metadata=True, captured_metadata=metadata) != receipt['files']:
         raise ValueError('package file hashes/contents differ from receipt')
     return receipt
 
@@ -1302,13 +1316,18 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
     if not record or Path(record['path']) != package_path:
         raise ValueError('package not bound to this reviewed run')
     payload = _package_receipt_bytes(package_path)
+    metadata = {}
     receipt = verify_package(package_path, payload=payload, expected_hash=record['receipt_hash'],
-                             mismatch='package not bound to this reviewed run')
+                             mismatch='package not bound to this reviewed run', metadata=metadata)
     if receipt['artifacts'] != artifact_hashes(root):
         raise ValueError('stale package')
     if receipt['fixture'] and not allow_fixture:
         raise ValueError('fixture package may only be installed with explicit --test-destination')
-    profile = load_profile(package_path / 'profile.json')
+    if 'profile.json' in metadata:
+        profile_bytes, profile = metadata['profile.json']
+    else:
+        profile_bytes = read_input_bytes(package_path / 'profile.json', 'profile')
+        profile = parse_profile_bytes(profile_bytes)
     if not profile['export'].get('codex_compatible') and not allow_fixture:
         raise ValueError('custom profile is an asset export, not a Codex pet')
     destination = Path(destination).resolve()
@@ -1330,13 +1349,14 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
     journal = destination.parent / ('.' + destination.name + '.install.json')
     with tempfile.TemporaryDirectory(prefix='.' + destination.name + '-stage-', dir=destination.parent) as temporary:
         stage = Path(temporary)
-
-        def skip_receipt(directory, _names):
-            return {'receipt.json'} if Path(directory) == package_path else set()
-
-        shutil.copytree(package_path, stage, dirs_exist_ok=True, ignore=skip_receipt)
         (stage / 'receipt.json').write_bytes(payload)
-        verify_package(stage, payload=payload)
+        (stage / 'profile.json').write_bytes(profile_bytes)
+
+        def skip_staged(directory, _names):
+            return {'receipt.json', 'profile.json'} if Path(directory) == package_path else set()
+
+        shutil.copytree(package_path, stage, dirs_exist_ok=True, ignore=skip_staged)
+        verify_package(stage, expected_hash=record['receipt_hash'])
         changed = 'installation destination changed before promotion. Previous files were preserved.'
         current_hashes = tree_hashes(destination) if destination.exists() else None
         if current_hashes != previous_hashes:

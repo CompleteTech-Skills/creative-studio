@@ -7,7 +7,7 @@ import json
 import math
 import re
 from pathlib import Path
-from asset_contracts import InputFileError, RESAMPLING, check_resources, read_input_json, strict_keys
+from asset_contracts import InputFileError, RESAMPLING, check_resources, parse_input_json, read_input_bytes, strict_keys
 
 DEFAULT_PROFILE = Path(__file__).resolve().parents[1] / 'profiles' / 'codex-v1.json'
 FORMATS = {'frames', 'atlas', 'gif', 'webp', 'browser', 'cards', 'flipbook', 'board', 'stimuli', 'cursor', 'craft'}
@@ -265,15 +265,19 @@ def validate_export_options(p):
             raise ValueError('craft grids are limited to 128 cells per side')
 
 
+def parse_profile_bytes(payload: bytes) -> dict:
+    value = parse_input_json(payload, 'profile')
+    try:
+        return validate_profile(value)
+    except ValueError as exc:
+        raise InputFileError(str(exc)) from None
+
+
 def load_profile(path=None) -> dict:
     if isinstance(path, dict):
         return validate_profile(path)
     if path:
-        value = read_input_json(path, 'profile')
-        try:
-            return validate_profile(value)
-        except ValueError as exc:
-            raise InputFileError(str(exc)) from None
+        return parse_profile_bytes(read_input_bytes(path, 'profile'))
     return validate_profile(json.loads(DEFAULT_PROFILE.read_text(encoding='utf-8')))
 
 

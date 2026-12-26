@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import platform
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -30,7 +32,17 @@ class InputFileError(ValueError):
 def resolve_input_parent(path, label):
     """Resolve only the folder, which may be reached through a link."""
     try:
-        return Path(path).parent.resolve()
+        parent = Path(path).parent
+        if '..' in parent.parts:
+            start = 1 if parent.anchor else 0
+            prefix = Path(parent.anchor) if parent.anchor else Path('.')
+            for part in parent.parts[start:]:
+                if part == '..' and not stat.S_ISDIR(os.stat(prefix).st_mode):
+                    raise NotADirectoryError()
+                prefix = prefix / part
+        if not stat.S_ISDIR(os.stat(parent).st_mode):
+            raise NotADirectoryError()
+        return parent.resolve(strict=True)
     except (OSError, RuntimeError):
         raise InputFileError(label + ' folder cannot be resolved safely') from None
 
