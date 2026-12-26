@@ -178,7 +178,7 @@ def file_references(value):
 
 
 class AcousticJsonFloat(float):
-    """Keep the decimal spelling for frame rounding while validating floats as usual."""
+    """Keep the decimal spelling for exact range checks and frame/arrival rounding."""
 
     def __new__(cls, token):
         value = super().__new__(cls, token)
@@ -188,6 +188,65 @@ class AcousticJsonFloat(float):
 
 def _decimal_token(value):
     return value.decimal_token if isinstance(value, AcousticJsonFloat) else str(value)
+
+
+def _decimal_order(token):
+    """Return a canonical (sign, scale, digits) key for a finite decimal string without expanding huge exponents."""
+    text = token.strip()
+    negative = text.startswith('-')
+    if negative or text.startswith('+'):
+        text = text[1:]
+    mantissa, _, exponent = text.lower().partition('e')
+    whole, _, fraction = mantissa.partition('.')
+    raw = whole + fraction
+    stripped = raw.lstrip('0')
+    if not stripped:
+        return 0, 0, ''
+    digits = stripped.rstrip('0')
+    shift = len(whole) - (len(raw) - len(stripped)) - 1
+    if exponent:
+        exp_negative = exponent.startswith('-')
+        exp_digits = exponent.lstrip('+-').lstrip('0')
+        if len(exp_digits) > 100:
+            scale = -math.inf if exp_negative else math.inf
+        else:
+            exp_value = int(exp_digits or '0')
+            scale = (-exp_value if exp_negative else exp_value) + shift
+    else:
+        scale = shift
+    return (-1 if negative else 1), scale, digits
+
+
+def _compare_number(left, right):
+    if not isinstance(left, AcousticJsonFloat) and not isinstance(right, AcousticJsonFloat):
+        return -1 if left < right else (1 if left > right else 0)
+    left_sign, left_scale, left_digits = _decimal_order(_decimal_token(left))
+    right_sign, right_scale, right_digits = _decimal_order(_decimal_token(right))
+    if left_sign != right_sign:
+        return -1 if left_sign < right_sign else 1
+    if left_sign == 0:
+        return 0
+    if (left_scale, left_digits) == (right_scale, right_digits):
+        return 0
+    smaller = (left_scale, left_digits) < (right_scale, right_digits)
+    if left_sign > 0:
+        return -1 if smaller else 1
+    return 1 if smaller else -1
+
+
+def _remaining_reflection(absorption):
+    """Return 1 - absorption, preserving nonzero reflection when a JSON decimal rounds up to 1.0."""
+    if absorption < 1 or not isinstance(absorption, AcousticJsonFloat):
+        return 1 - absorption
+    sign, scale, digits = _decimal_order(absorption.decimal_token)
+    if sign != 1 or scale != -1:
+        return 0.
+    nines = len(digits) - len(digits.lstrip('9'))
+    if nines > 300:
+        return 0.
+    tail = digits[nines:nines + 20]
+    with localcontext(Context(prec=25)):
+        return float((Decimal(1) - Decimal('0.' + (tail or '0'))).scaleb(-nines))
 
 
 def sample_count(duration_s, sample_rate):
@@ -246,7 +305,14 @@ def predicted_rt60(room, table):
         mean = absorbed / total
         air_area = 4 * width * height * depth * loss_db * math.log(10) / 10
         result['sabine_s'].append(seconds(absorbed + air_area))
-        result['eyring_s'].append(seconds(-total * math.log1p(-mean) + air_area) if mean < 1 else 0.)
+        if mean < .5:
+            eyring = seconds(-total * math.log1p(-mean) + air_area)
+        else:
+            reflected = math.fsum(areas[name[0]] * _remaining_reflection(materials[room['surfaces'][name]][band])
+                                  for name in SURFACES)
+            ratio = reflected / total
+            eyring = seconds(-total * math.log(ratio) + air_area) if ratio > 0 else 0.
+        result['eyring_s'].append(eyring)
     return result
 
 
@@ -301,14 +367,14 @@ def _impulse(value):
            expected=list(OUTPUT_MODES[value['output_mode']]))
     times = value['predicted_rt60']
     for band, (sabine, eyring) in enumerate(zip(times['sabine_s'], times['eyring_s'])):
-        _check(eyring <= sabine, 'RT60', 'The time after Eyring never exceeds the one after Sabine.',
+        _check(_compare_number(eyring, sabine) <= 0, 'RT60', 'The time after Eyring never exceeds the one after Sabine.',
                f'/predicted_rt60/eyring_s/{band}', expected=dict(maximum=sabine), observed=eyring)
     _check(value['sample_format'] != 'int16' or value['peak_dbfs'] is not None, 'LEVEL',
            'int16 cannot hold a pressure above 1, so it needs peak_dbfs.', '/peak_dbfs')
     gain = value['applied_gain_db']
     _check((gain is None) == (value['wav_ref'] is None), 'LEVEL',
            'applied_gain_db belongs to a finished file: both are null or none is.', '/applied_gain_db')
-    _check(gain is None or value['peak_dbfs'] is not None or gain == 0, 'LEVEL',
+    _check(gain is None or value['peak_dbfs'] is not None or _compare_number(gain, 0) == 0, 'LEVEL',
            'Without peak_dbfs the file keeps the true pressure, so the gain is 0.', '/applied_gain_db', expected=0,
            observed=gain)
     wav = value['wav_ref']
@@ -396,7 +462,7 @@ def _last_direct_distance(room, mode):
 
 def _schema_check(value, kind):
     try:
-        from jsonschema import Draft202012Validator, validators
+        from jsonschema import Draft202012Validator, ValidationError, validators
     except ImportError as exc:
         raise RigError('ACOUSTIC_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
                        stage=STAGE) from exc
@@ -404,7 +470,18 @@ def _schema_check(value, kind):
     strict = Draft202012Validator.TYPE_CHECKER.redefine_many(dict(
         integer=lambda checker, item: type(item) is int,
         number=lambda checker, item: isinstance(item, (int, float)) and not isinstance(item, bool)))
-    validator = validators.extend(Draft202012Validator, type_checker=strict)(schemas()[kind + '.schema.json'])
+
+    def minimum(validator, low, instance, schema):
+        if validator.is_type(instance, 'number') and _compare_number(instance, low) < 0:
+            yield ValidationError('Value is below the minimum.')
+
+    def maximum(validator, high, instance, schema):
+        if validator.is_type(instance, 'number') and _compare_number(instance, high) > 0:
+            yield ValidationError('Value is above the maximum.')
+
+    validator = validators.extend(
+        Draft202012Validator, validators=dict(minimum=minimum, maximum=maximum),
+        type_checker=strict)(schemas()[kind + '.schema.json'])
     try:
         error = next(validator.iter_errors(value), None)
     except ValueError as exc:

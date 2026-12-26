@@ -473,6 +473,44 @@ class ContractTests(unittest.TestCase):
         for index, seconds in enumerate(found):
             self.assertAlmostEqual(seconds, .1611139 * 60 / 94 / (.1 * (index + 1)), places=5)
 
+    def test_eyring_near_full_absorption_uses_remaining_reflection(self):
+        near_one = .9999999999999999
+        materials = table(material('dead', 1), material('almost', near_one))
+        surfaces = dict(dict.fromkeys(SIDES, 'dead'), z_max='almost')
+        cube = room(geometry=box((10, 10, 10)), surfaces=surfaces, air=None)
+        found = predicted_rt60(cube, materials)
+        # Five 100 m^2 faces absorb all energy, one reflects 100 * (1 - near_one) m^2.
+        expected_eyring = 24 * math.log(10) / 343 * 1000 / (-600 * math.log(100 * (1 - near_one) / 600))
+        self.assertGreater(expected_eyring, .006)
+        for seconds in found['eyring_s']:
+            self.assertAlmostEqual(seconds, expected_eyring, places=12)
+        check_impulse(impulse(times=found), cube, materials)
+        self.rejects(impulse(times=dict(found, eyring_s=[0] * 6)), 'ACOUSTIC_RT60', '/predicted_rt60/eyring_s/0',
+                     lambda item: check_impulse(item, cube, materials))
+        # Air loss adds to the same non-zero wall absorption term.
+        with_air = room(geometry=box((10, 10, 10)), surfaces=surfaces, air=air())
+        air_found = predicted_rt60(with_air, materials)
+        for loss_db, actual in zip(air_attenuation_db_per_m(air()), air_found['eyring_s']):
+            air_area = 4 * 1000 * loss_db * math.log(10) / 10
+            expected = 24 * math.log(10) / 343 * 1000 / (-600 * math.log(100 * (1 - near_one) / 600) + air_area)
+            self.assertAlmostEqual(actual, expected, places=12)
+        # An asymmetric room whose tiny reflecting face vanishes in the absorbed sum.
+        thin = room(geometry=box((200, 200, .1)),
+                    surfaces=dict(dict.fromkeys(SIDES, 'dead'), x_min='almost'), air=None)
+        thin_eyring = predicted_rt60(thin, materials)['eyring_s'][0]
+        self.assertAlmostEqual(thin_eyring,
+                               24 * math.log(10) / 343 * 4000 / (-80080 * math.log(20 * (1 - near_one) / 80080)),
+                               places=12)
+        # When no wall reflects any energy, Eyring stays zero with or without air loss.
+        for loss in (None, air()):
+            all_dead = room(geometry=box((10, 10, 10)), surfaces=dict.fromkeys(SIDES, 'dead'), air=loss)
+            self.assertEqual(predicted_rt60(all_dead, materials)['eyring_s'], [0.] * 6)
+        # Crossing mean = 0.5 stays continuous.
+        for absorption in (.49, .5, .51):
+            mid = predicted_rt60(room(geometry=box((10, 10, 10)), air=None), table(material(absorption=absorption)))
+            self.assertAlmostEqual(mid['eyring_s'][0],
+                                   24 * math.log(10) / 343 * 1000 / (-600 * math.log(1 - absorption)), places=12)
+
     def test_rooms_need_their_materials(self):
         materials = table()
         for side in SIDES:
@@ -825,6 +863,99 @@ class CommandTests(unittest.TestCase):
         self.passes(payload.replace(b'1.005', b'1.004999999999999999999999999999999'), 'below.json')
         self.fails(payload, 'ACOUSTIC_WAV_SIZE', '/wav_ref/bytes')
         self.fails(payload.replace(b'1.005', b'1005e-3'), 'ACOUSTIC_WAV_SIZE', '/wav_ref/bytes')
+
+    def test_coefficient_bounds_use_json_decimal_tokens(self):
+        template = json.dumps(table(material('probe', .25, .75))).encode()
+        out_of_range = (
+            (b'-1e-400', dict(minimum=0)),
+            (b'-1e-9999999999999999999999', dict(minimum=0)),
+            (b'-1e-' + b'9' * 5000, dict(minimum=0)),
+            (b'1.0000000000000001', dict(maximum=1)),
+            (b'1.0000000000000000000000000000001', dict(maximum=1)),
+            (b'1000000000000000000001e-21', dict(maximum=1)),
+        )
+        in_range = (
+            b'0', b'0.0', b'-0.0', b'0e-9999999999999999999999', b'-0e-' + b'9' * 5000,
+            b'0e' + b'9' * 5000, b'1e-400', b'1e-9999999999999999999999', b'1e-' + b'9' * 5000,
+            b'0.9999999999999999', b'0.999999999999999999999999', b'1', b'1.0', b'10e-1', b'0.1e1', b'100e-2',
+        )
+        for field, marker in (('absorption', b'0.25'), ('scattering', b'0.75')):
+            for token, expected in out_of_range:
+                with self.subTest(field=field, rejected=token[:32]):
+                    error = self.fails(template.replace(marker, token, 1), 'ACOUSTIC_SCHEMA',
+                                       f'/materials/0/{field}/0')
+                    self.assertEqual(error['expected'], expected)
+            for token in in_range:
+                with self.subTest(field=field, accepted=token[:32]):
+                    self.passes(template.replace(marker, token, 1))
+        # The same exact token check applies to a linked material table.
+        base_table = (EXAMPLES / 'standard-materials.json').read_bytes()
+        for target, replacement, asset in (
+                (b'"absorption": [0.01', b'"absorption": [1.0000000000000001',
+                 '/material_table#/materials/0/absorption/0'),
+                (b'"scattering": [0.02', b'"scattering": [-1e-400',
+                 '/material_table#/materials/0/scattering/0')):
+            with self.subTest(linked=asset):
+                bad_table = self.write('table.json', base_table.replace(target, replacement, 1))
+                linked_room = dict(room('concrete'), material_table=bad_table)
+                self.fails(linked_room, 'ACOUSTIC_SCHEMA', asset)
+
+    def test_other_numeric_bounds_use_json_decimal_tokens(self):
+        # Room size and enclosure yaw bounds.
+        enclosed = room(geometry=box((4, 3, 5), scene=enclosure(turn_deg=45)))
+        enclosed['material_table'] = self.write('table.json', table())
+        self.write('scene.json', b'scene')
+        room_bytes = json.dumps(enclosed).encode()
+        for target, token, asset in (
+                (b'[4, 3, 5]', b'[0.099999999999999999, 3, 5]', '/geometry/size_m/0'),
+                (b'[4, 3, 5]', b'[200.00000000000001, 3, 5]', '/geometry/size_m/0'),
+                (b'"turn_deg": 45', b'"turn_deg": -180.00000000000001', '/geometry/scene/turn_deg'),
+                (b'"turn_deg": 45', b'"turn_deg": 180.00000000000001', '/geometry/scene/turn_deg')):
+            with self.subTest(asset=asset, token=token):
+                self.fails(room_bytes.replace(target, token, 1), 'ACOUSTIC_SCHEMA', asset)
+        # Impulse duration, peak_dbfs, rt60 and unnormalized gain bounds.
+        wav = io.BytesIO()
+        with wave.open(wav, 'wb') as stream:
+            stream.setparams((1, 4, 48000, 0, 'NONE', 'not compressed'))
+            stream.writeframes(bytes(48000 * 4))
+        wav_ref = self.write('out.wav', wav.getvalue())
+        finished = self.project(peak_dbfs=-1, wav_ref=wav_ref, applied_gain_db=0)
+        impulse_bytes = json.dumps(finished).encode()
+        for target, token, asset in (
+                (b'"duration_s": 1', b'"duration_s": 0.00099999999999999999', '/duration_s'),
+                (b'"duration_s": 1', b'"duration_s": 60.000000000000001', '/duration_s'),
+                (b'"peak_dbfs": -1', b'"peak_dbfs": 1e-400', '/peak_dbfs')):
+            with self.subTest(asset=asset, token=token):
+                self.fails(impulse_bytes.replace(target, token, 1), 'ACOUSTIC_SCHEMA', asset)
+        self.passes(impulse_bytes.replace(b'"peak_dbfs": -1', b'"peak_dbfs": -0.0', 1))
+        bad_rt60 = json.dumps(impulse(times=dict(sabine_s=[.5] * 6, eyring_s=[.5] * 6))).encode()
+        self.fails(bad_rt60.replace(b'"eyring_s": [0.5', b'"eyring_s": [-1e-400', 1),
+                   'ACOUSTIC_SCHEMA', '/predicted_rt60/eyring_s/0')
+        self.fails(bad_rt60.replace(b'"eyring_s": [0.5', b'"eyring_s": [0.50000000000000004', 1),
+                   'ACOUSTIC_RT60', '/predicted_rt60/eyring_s/0')
+        unnormalized = json.dumps(self.project(peak_dbfs=None, wav_ref=wav_ref, applied_gain_db=0)).encode()
+        self.fails(unnormalized.replace(b'"applied_gain_db": 0', b'"applied_gain_db": 1e-400', 1),
+                   'ACOUSTIC_LEVEL', '/applied_gain_db')
+        self.fails(unnormalized.replace(b'"applied_gain_db": 0', b'"applied_gain_db": -1e-400', 1),
+                   'ACOUSTIC_LEVEL', '/applied_gain_db')
+
+    def test_eyring_mixed_cube_cli_with_json_tokens(self):
+        # Test both 16-nine float (< 1) and 17-nine JSON token (rounds to float 1.0) on one wall.
+        base_table = json.dumps(table(material('dead', 1), material('almost', .5))).encode()
+        surfaces = dict(dict.fromkeys(SIDES, 'dead'), z_max='almost')
+        for token, expected_reflected in ((b'0.9999999999999999', 1 - .9999999999999999),
+                                          (b'0.99999999999999999', 1e-17)):
+            with self.subTest(token=token):
+                table_ref = self.write('table.json', base_table.replace(b'0.5', token))
+                cube = room(geometry=box((10, 10, 10)), surfaces=surfaces, air=None, material_table=table_ref)
+                report = self.passes(cube, 'room.json')
+                expected = 24 * math.log(10) / 343 * 1000 / (-600 * math.log(100 * expected_reflected / 600))
+                self.assertAlmostEqual(report['predicted_rt60']['eyring_s'][0], expected, places=9)
+                times = report['predicted_rt60']
+                room_ref = file('room.json', (self.root / 'room.json').read_bytes())
+                self.passes(impulse(room=room_ref, times=times), 'impulse.json')
+                self.fails(impulse(room=room_ref, times=dict(times, eyring_s=[0] * 6)),
+                           'ACOUSTIC_RT60', '/predicted_rt60/eyring_s/0', 'impulse.json')
 
     def test_linked_file_inventory_rejects_disagreements_before_opening_payloads(self):
         shared = self.write('notes.txt', b'notes')
