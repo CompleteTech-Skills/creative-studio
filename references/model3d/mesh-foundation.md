@@ -32,6 +32,8 @@ Every export reimports the encoded artifact before publication. Nondegenerate fa
 
 OBJ preserves semantic object/material names, UV0, normals, explicit diffuse color/opacity and raw texture bytes. Unsupported PBR, morphs, tangent/color/secondary-UV/sampler losses are rejected. Referenced materials require explicit metallic=0/roughness=.65; implicit glTF PBR defaults are not reinterpreted. Unreferenced material slots are omitted with an explicit mapping in the export manifest. Native IDs/regions/source-node indices are recorded in the manifest because OBJ cannot carry their native semantics. Geometry-only GLB/glTF exports do not imply preservation of source scene hierarchy or rig channels.
 
+To put pictures on a mesh, see [Put pictures on a model](textures.md).
+
 ## Requirement-to-test traceability
 
 | Foundation requirement | Evidence suite |
