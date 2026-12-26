@@ -44,7 +44,9 @@ def _plain(pose):
     """
     try:
         return json.loads(json.dumps(validate_contract(pose, 'Pose'), default=float))
-    except (ArithmeticError, TypeError) as exc:
+    except RigError:
+        raise
+    except (ArithmeticError, TypeError, ValueError) as exc:
         raise RigError('RIG_SCHEMA', 'Pose values must be finite real numbers.', stage='Pose') from exc
 
 
@@ -277,7 +279,8 @@ def _twist_phases(start, tangent, length):
     # The native swing-twist decomposition uses identity twist when its
     # projection has length <= EPS. Split the arc at that circle as well.
     peak = _projection_peak(start, tangent)
-    trough = (peak + math.pi/2) % math.pi
+    # Compute the minimum directly. Adding pi/2 loses precision on tiny arcs.
+    trough = _projection_peak(tangent, -start) % math.pi
     smallest = math.hypot(*_arc_point(start, tangent, trough))
     largest = math.hypot(*_arc_point(start, tangent, peak))
     fallback_edges = set()
@@ -417,6 +420,7 @@ def _rotation_arc(first, last, rest):
     difference = end - start
     tangent = difference - start*np.dot(start, difference)
     sine = math.hypot(*tangent)
+    # Even a tiny nonzero arc can cross the identity twist threshold.
     length = math.atan2(sine, np.dot(start, end))
     inverse = qinverse(rest)
     tangent = tangent/sine if sine else tangent
@@ -458,7 +462,7 @@ def _correction_bound(start, tangent, end, length, limit, prior):
     # Measure both projections to retain precision at zero and half a turn.
     cross = [q[:3] - axis*(q[:3] @ axis) for q in (start, tangent)]
     projected = [np.array([q[:3] @ axis, q[3]]) for q in (start, tangent)]
-    trough = (_projection_peak(*projected) + math.pi/2) % math.pi
+    trough = _projection_peak(projected[1], -projected[0]) % math.pi
     phases = (0., trough, length) if 0 < trough < length else (0., length)
     radius = min(math.hypot(*_arc_point(*projected, phase)) for phase in phases)
     swing = min(math.pi, 2*math.atan2(_max_projection(*cross, length), radius) + prior)
@@ -491,7 +495,7 @@ def _check_combined_rotations(rig, clip, limits):
         groups = _rotation_groups(local)
         for first, last in zip(track['values'], track['values'][1:]):
             arc = _rotation_arc(first, last, rests[name])
-            if arc[-1] <= QUATERNION_ROUNDOFF:
+            if arc[-1] == 0.:
                 continue
             # Carry each correction forward in playback order. Independent
             # maxima alone do not bound a clamp applied to a changed input.
@@ -515,7 +519,7 @@ def _check_transition_limits(rig, source, target, locked):
         first = {**rest, **source['bones'].get(name, {})}
         last = target['bones'][name]
         arc = _rotation_arc(first['rotation'], last['rotation'], rest['rotation'])
-        if arc[-1] <= QUATERNION_ROUNDOFF and np.array_equal(first['translation'], last['translation']):
+        if arc[-1] == 0. and np.array_equal(first['translation'], last['translation']):
             # A joint held still keeps the same rest exemption as a stored pose.
             continue
 

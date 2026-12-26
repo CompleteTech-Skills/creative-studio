@@ -180,6 +180,10 @@ class CheckTests(PoseCase):
         for wrong in (None, [], 'pose', {}):
             self.refuses('RIG_SCHEMA', validate_pose, self.rig, wrong)
 
+    def test_integer_beyond_the_decimal_conversion_limit_has_a_schema_error(self):
+        self.refuses('RIG_SCHEMA', edit_pose, self.rig, self.pose,
+                     bones={'b0': {'translation': [10**5000, 0, 0]}})
+
     def test_wrong_arguments_have_typed_failures(self):
         rig, pose = self.rig, self.pose
         for code, function, arguments, options in (
@@ -463,6 +467,33 @@ class TransitionTests(PoseCase):
         for source, target in ((first, second), (second, first)):
             with self.subTest(source=source['bones']):
                 self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, source, target)
+
+    def test_tiny_arc_crosses_the_identity_twist_fallback(self):
+        a, d = 7.071067811794764e-11, 5e-16
+        for combined in (False, True):
+            with self.subTest(combined=combined):
+                self.limit(bone='b0', type='swing-twist', minimum=1., maximum=2.,
+                           axis=[0, 1, 0])
+                if combined:
+                    # Only the preceding twist brings the projection near the fallback.
+                    self.rig.manifest['controllers']['constraints'].insert(0, dict(
+                        schema_version=1, id='first', bone='b0', type='swing-twist', axis=[0, 0, 1], minimum=2e-11, maximum=1.))
+
+                def key(delta):
+                    rotation = [1., a+delta+(1e-11 if combined else 0.), 0., a-delta]
+                    return edit_pose(self.rig, self.pose, bones={'b0': {'rotation': rotation}})
+
+                first, last = key(-d), key(d)
+                clip = clip_from_poses(self.rig, 'tiny', [0., 1.], [first, last])
+                for time in (0., .5, 1.):
+                    raw = evaluate_animation(self.rig, clip, time, constraints=False)['pose']
+                    played = evaluate_animation(self.rig, clip, time)['pose']
+                    change = qangle(raw['bones']['b0']['rotation'], played['bones']['b0']['rotation'])
+                    if time == .5:
+                        self.assertAlmostEqual(change, 1.)
+                    else:
+                        self.assertLess(change, 1e-6)
+                self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, last, samples=2)
 
     def test_twist_limits_apply_just_outside_the_identity_fallback(self):
         self.limit(bone='b0', type='swing-twist', minimum=-.2, maximum=.2)
