@@ -27,8 +27,10 @@ from production_sources import _path as delivery_path
 LOCAL_PATH = re.compile(
     r'(?<![\w./\\-])(?:'
     # The documented assistant:/root reviewer and its sub-agents are IDs.
-    r'(?<!\bassistant:)/root(?:/|$)'
-    r'|/(?:home|Users|tmp|var|opt|mnt|private|Volumes|etc|usr|workspace)(?:/|$)'
+    r'(?:(?<!\bassistant:)/root'
+    r'|/(?:home|Users|tmp|var|opt|mnt|private|Volumes|etc|usr|workspace))'
+    # Allow prose delimiters without treating a filename extension as a full stop.
+    r"(?=$|[/\s,;:!?)}\]>\"'`’”]|\.(?!\w))"
     r'|[A-Za-z]:[/\\]|\\\\[^\\\s]+\\'
     r"|(?<!:)//[^/\\\s<>\"'`]+/[^/\\\s<>\"'`]+"
     r"|file:(?://[^/\\\s<>\"'`]*/|/(?!/))"
@@ -251,6 +253,16 @@ class EvidenceAuditBehavior(unittest.TestCase):
         self.assertTrue(contains_local_path({'note': 'file://' + '/home/' + 'operator/item'}))
         self.assertTrue(contains_local_path(['C:' + '\\' + 'Users' + '\\' + 'operator' + '\\item']))
         self.assertFalse(contains_local_path({'url': 'https://example.org/a', 'path': 'examples/a.json'}))
+
+    def test_root_directories_in_prose(self):
+        for note in ("Output directory: /tmp.", "Saved in (/" + "home)",
+                     "Saved in /tmp today", "See /root, then retry", "Use [/Volumes]"):
+            with self.subTest(note=note):
+                self.assertTrue(contains_local_path({"note": note}))
+        for note in ("See https://example.invalid/tmp.", "Reviewed by (assistant:/root)",
+                     "Reviewed by assistant:/root/validation.", "Use /tmp-cache or /tmp.json"):
+            with self.subTest(note=note):
+                self.assertFalse(contains_local_path({"note": note}))
 
     def test_colon_delimited_receipt_paths(self):
         reviewer = 'assistant:/root'
