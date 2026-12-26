@@ -444,6 +444,21 @@ class InputTests(unittest.TestCase):
         self.assertEqual(result.tobytes(), image.tobytes())
         self.assertEqual(summary['warnings'], [])
 
+    def test_area_correction_at_the_pixel_limit(self):
+        image = Image.new('RGBA', (1000, 2000), (*RED, 255))
+        # Correcting the stretched width gives 1159 * (1000 / 1159), one ulp above 1000.
+        lattice = [[(0, 0), (159, 0)]] * 2
+        result, _ = squash(image, 1, pivot_xy=(0, 0), lattice=lattice)
+        self.assertEqual(result.tobytes(), image.tobytes())
+        # Even a small real shear pushes the lower right corner beyond the budget.
+        with self.assertRaisesRegex(ValueError, 'cover more than'):
+            squash(image, 1, pivot_xy=(0, 0), lattice=lattice, shear_x=-1e-10)
+
+    def test_bounds_snap_roundoff_on_all_sides(self):
+        points = [(math.nextafter(-2., -math.inf), -math.ulp(1.)),
+                  (math.nextafter(3., math.inf), math.nextafter(8., math.inf))]
+        self.assertEqual(vfx2d_squash._bounds(points), (-2, 0, 3, 8))
+
     def test_sheared_l_at_the_pixel_limit(self):
         image = Image.new('RGBA', (1000, 2000))
         image.paste((*RED, 255), (0, 0, 40, 2000))

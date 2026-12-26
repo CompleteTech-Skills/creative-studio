@@ -172,6 +172,12 @@ def _triangle_ink(alpha, cell):
     return first, total - first
 
 
+def _snap_edge(value):
+    """Ignore a few steps of transform roundoff, using one pixel as the scale near zero."""
+    nearest = round(value)
+    return nearest if abs(value - nearest) <= 4 * math.ulp(max(1., abs(value))) else value
+
+
 def _bounds(points):
     """Round outward without storing all the transformed points."""
     points = iter(points)
@@ -179,7 +185,7 @@ def _bounds(points):
     for x, y in points:
         left, top = min(left, x), min(top, y)
         right, bottom = max(right, x), max(bottom, y)
-    return math.floor(left), math.floor(top), math.ceil(right), math.ceil(bottom)
+    return _pixel_box(map(_snap_edge, (left, top, right, bottom)))
 
 
 def _row_corners(alpha, transform):
