@@ -19,7 +19,7 @@ from rig_test_helpers import fixture
 from animation3d_poses import (PoseLibrary, blend_pose, compare_poses, duplicate_pose, edit_pose,
                                load_pose, mirror_pose, pose_transition, reset_pose, save_pose, transition_samples,
                                validate_pose)
-from rig_animation import evaluate_animation
+from rig_animation import clip_from_poses, evaluate_animation
 from rig_errors import RigError, object_hash
 from rig_facial import apply_expressions
 from rig_math import axis_angle, qangle, qmul
@@ -142,6 +142,20 @@ class EditingTests(PoseCase):
 
 
 class CheckTests(PoseCase):
+    def test_each_limit_is_checked_against_the_original_pose(self):
+        for kind, options, channels in (('translation', {'axes': [0]}, {'translation': [-1, 0, 0]}),
+                                       ('hinge', {}, {'rotation': axis_angle([0, 1, 0], -1).tolist()})):
+            with self.subTest(kind=kind):
+                self.rig.manifest['controllers']['constraints'] = [
+                    dict(schema_version=1, id='a', bone='b0', type=kind, minimum=1, maximum=2, **options),
+                    dict(schema_version=1, id='b', bone='b0', type=kind, minimum=-2, maximum=-1, **options),
+                ]
+                posed = {**self.pose, 'bones': {'b0': channels}}
+                report = self.refuses('ANIMATION_POSE_LIMIT', validate_pose, self.rig, posed)
+                self.assertEqual((report['asset'], report['observed']), ('b0', ['a']))
+                validate_pose(self.rig, self.pose)
+                validate_pose(self.rig, {**self.pose, 'bones': {'b0': {}}})
+
     def test_a_pose_that_does_not_fit_the_rig_is_refused(self):
         for code, change in (('RIG_POSE_VERSION', dict(rig_version='2.0.0')),
                              ('RIG_POSE_REFERENCE', dict(bones={'absent': {}})),
@@ -304,10 +318,59 @@ class TransitionTests(PoseCase):
                 report = self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, source, target)
                 self.assertEqual((report['asset'], report['observed']), ('b0', ['limit']))
 
-        # An exempt joint may stay at rest while another joint moves.
+    def test_a_held_joint_must_fit_its_limits_in_default_playback(self):
+        self.limit(bone='b0', type='translation', minimum=.01, maximum=2, axes=[0])
+        moved = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}})
         other = edit_pose(self.rig, self.pose, bones={'b1': {'translation': [0, 2, 0]}})
-        pose_transition(self.rig, self.pose, other)
-        pose_transition(self.rig, self.pose, moved, locked_bones=['b0'])
+        for target, locked in ((other, []), (moved, ['b0'])):
+            with self.subTest(locked=locked):
+                poses = transition_samples(self.rig, self.pose, target, locked_bones=locked)
+                clip = clip_from_poses(self.rig, 'held', [0., 1.], poses)
+                played = evaluate_animation(self.rig, clip, .5)['pose']
+                self.assertEqual(played['bones']['b0']['translation'], [.01, 0., 0.])
+                report = self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig,
+                                      self.pose, target, locked_bones=locked)
+                self.assertEqual((report['asset'], report['observed']), ('b0', ['limit']))
+
+        self.limit(bone='b0', type='translation', minimum=0, maximum=2, axes=[0])
+        for target, locked in ((other, []), (moved, ['b0'])):
+            with self.subTest(locked=locked):
+                clip = pose_transition(self.rig, self.pose, target, locked_bones=locked)
+                for time in (0., .5, 1.):
+                    pose = evaluate_animation(self.rig, clip, time)['pose']
+                    self.assertEqual(pose['bones']['b0']['translation'], [0., 0., 0.])
+
+    def test_hard_limits_cannot_accumulate_playback_corrections_on_a_held_joint(self):
+        self.rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id=name, bone='b0', type='locked', axes=[axis])
+            for axis, name in enumerate(('x', 'y'))
+        ]
+        held = edit_pose(self.rig, self.pose, bones={'b0': {
+            'rotation': axis_angle([1, 1, 0], 1.1e-6).tolist(),
+        }})
+        target = edit_pose(self.rig, held, bones={'b1': {'translation': [0, 2, 0]}})
+        report = self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, held, target)
+        self.assertEqual((report['asset'], report['observed']), ('b0', ['x', 'y']))
+
+    def test_swing_and_twist_peaks_at_different_times_can_pass(self):
+        self.limit(bone='b0', type='swing-twist', minimum=-.5, maximum=.4999992, swing=.4999992)
+        first, second = (edit_pose(self.rig, self.pose, bones={'b0': {
+            'rotation': axis_angle(axis, .5).tolist(),
+        }}) for axis in ([0, 1, 0], [1, 0, 0]))
+        for step in range(33):
+            blend_pose(self.rig, first, second, step/32)
+        for samples in (2, 5):
+            with self.subTest(samples=samples):
+                pose_transition(self.rig, first, second, samples=samples)
+
+    def test_small_swing_and_twist_corrections_can_exceed_tolerance_together(self):
+        self.limit(bone='b0', type='swing-twist', minimum=-math.pi, maximum=math.pi-8e-7, swing=.5-8e-7)
+        swing = axis_angle([1, 0, 0], .5)
+        first, second = (edit_pose(self.rig, self.pose, bones={'b0': {
+            'rotation': qmul(swing, axis_angle([0, 1, 0], angle)).tolist(),
+        }}) for angle in (math.pi-.1, -math.pi+.1))
+        self.refuses('ANIMATION_POSE_LIMIT', blend_pose, self.rig, first, second, .5-2.5e-7)
+        self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, second)
 
     def test_a_short_hinge_gap_at_rest_is_refused_in_both_directions(self):
         self.limit(bone='b0', type='hinge', axis=[0, 0, 1], minimum=.01, maximum=2)
@@ -422,11 +485,16 @@ class FileTests(PoseCase):
         self.assertEqual(path.read_bytes(), before)
         save_pose(self.rig, path, self.pose, replace=True)
         self.assertEqual(load_pose(self.rig, path), self.pose)
+        path.write_text(json.dumps({**self.pose, 'rig_version': '9.0.0'}))
+        save_pose(self.rig, path, moved, replace=True)
+        self.assertEqual(load_pose(self.rig, path), moved)
 
     def test_no_other_file_is_ever_replaced(self):
         rig = fixture(self.root/'animated', animated=True)
         damaged = self.root/'damaged.json'
         damaged.write_text('{"kind": "hatch-3d-pose"')
+        impostor = self.root/'impostor.json'
+        impostor.write_text('{"kind": "hatch-3d-pose", "notes": "keep me"}')
         before = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in self.root.rglob('*') if path.is_file()}
         self.assertGreater(len(before), 8)
         for path in [*before, rig.root]:
