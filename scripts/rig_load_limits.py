@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import hashlib
 import math
+import re
 from pathlib import Path
 import struct
 import binascii
@@ -22,6 +23,25 @@ from rig_errors import RigError, MAX_JSON_BYTES, decode_json, require, open_payl
 # Includes streamed hash buffers, ZIP/header probes and the image header reader.
 _IO_RESERVE = 2 * 1024**2
 _JSON_FACTOR = 64
+
+# Counts include the frame marker. Large metadata segments are skipped by length.
+JPEG_IMAGE_SEGMENTS = 4096
+JPEG_LOAD_SEGMENTS = 16384
+_JPEG_FILL = re.compile(b'\xff+')
+
+
+class JpegWork:
+    def __init__(self):
+        self.segments = 0
+
+    def charge(self, image_segments):
+        self.segments += 1
+        require(image_segments <= JPEG_IMAGE_SEGMENTS and self.segments <= JPEG_LOAD_SEGMENTS,
+                'RIG_LIMIT_JPEG_SEGMENTS', 'JPEG header segment limit exceeded.',
+                asset='jpeg_header_segments',
+                expected=JPEG_IMAGE_SEGMENTS if image_segments > JPEG_IMAGE_SEGMENTS else JPEG_LOAD_SEGMENTS,
+                observed=image_segments if image_segments > JPEG_IMAGE_SEGMENTS else self.segments)
+
 
 
 def effective_limits(declared: dict, requested: dict | None) -> dict:
@@ -54,6 +74,7 @@ class LoadBudget:
         self.json_bytes = 0
         self.array_bytes = 0
         self.texture_rgba_bytes = 0
+        self.jpeg_work = JpegWork()
         self.add(_IO_RESERVE, 'streaming/header scratch reserve')
 
     def add(self, amount: int, asset: str) -> None:
@@ -156,7 +177,7 @@ def _zip_directory(payload: bytes, budget: LoadBudget):
     budget.add(actual_count * 1024 + directory_size * 2, 'ZIP directory')
 
 
-def image_dimensions(payload: bytes) -> tuple[int, int]:
+def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple[int, int]:
     """Probe only bounded PNG/JPEG framing, never invoke an image decoder.
 
     PNG IHDR: W3C PNG section 11.2.2. JPEG frame header: ITU-T T.81 B.2.2.
@@ -175,12 +196,15 @@ def image_dimensions(payload: bytes) -> tuple[int, int]:
         return width, height
     require(payload.startswith(b'\xff\xd8'), 'RIG_TEXTURE_FORMAT', 'Expected PNG/JPEG native image bytes.')
     cursor = 2
+    jpeg_work = jpeg_work if jpeg_work is not None else JpegWork()
+    segments = 0
     frame_markers = {0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf}
     while cursor < len(payload):
         require(payload[cursor] == 0xff, 'RIG_TEXTURE_FORMAT', 'Invalid JPEG header marker.')
-        while cursor < len(payload) and payload[cursor] == 0xff:
-            cursor += 1
+        cursor = _JPEG_FILL.match(payload, cursor).end()
         require(cursor < len(payload), 'RIG_TEXTURE_FORMAT', 'Incomplete JPEG marker.')
+        segments += 1
+        jpeg_work.charge(segments)
         marker = payload[cursor]
         cursor += 1
         require(marker not in (0, 0xd8, 0xd9, 0xda), 'RIG_TEXTURE_FORMAT', 'JPEG has no bounded frame header.')
@@ -305,7 +329,7 @@ def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None
                     stream.read(offset)
                     payload = stream.read(shape[0] + 1)
                 require(len(payload) == shape[0], 'RIG_BINARY', 'Native image byte count changed.')
-                width, height = image_dimensions(payload)
+                width, height = image_dimensions(payload, budget.jpeg_work)
                 pixels = width * height * 4
                 budget.texture_rgba_bytes += pixels
                 budget.add(pixels * 4, name + ': decoded texture working set')

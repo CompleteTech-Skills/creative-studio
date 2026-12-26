@@ -159,7 +159,7 @@ def _image_admission(document,geometry_admission,limits):
         else:
             buffer,offset,length,_=document.view(item['bufferView'])
             payload=buffer[offset:offset+length]
-        width,height=image_dimensions(payload)
+        width,height=image_dimensions(payload,budget.jpeg_work)
         rgba=width*height*4
         # Same canonical decoded working-copy accounting as scan_bundle;
         # full PNG/JPEG integrity/pixel decoding stays with rig_import.
