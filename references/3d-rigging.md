@@ -160,6 +160,20 @@ python scripts/rig.py render --run-dir output/target-character --clip walk-retar
 
 Retarget profiles bind source/target identities and skeleton versions. Semantic roles map bones; calibrated rest orientations and measured proportions adapt motion. Root scale and limb/local translation adaptations are explicit. Compatible contact chains are re-solved on the target; missing roles are omissions only when partial retargeting was explicitly selected. Cross-archetype retargeting is not automatically considered valid. Inspect deformation and semantic suitability after numerical checks.
 
+### BVH motion capture
+
+```bash
+python scripts/rig.py import-bvh --file input/walk.bvh --units cm --destination output/walk.json
+python scripts/rig.py export-bvh --file output/walk.json --units cm --order ZXY --destination output/walk.bvh
+python scripts/rig.py export-bvh --run-dir output/character --clip walk --units cm --destination output/character-walk.bvh
+```
+
+`import-bvh` writes one JSON document with a canonical `skeleton` and `AnimationClip` (`+Y` up, `+Z` forward, meters, XYZW quaternions). It does not move a character by itself: matching mocap joint names to a rig is separate work. BVH states no unit and no axes, so `--units cm`, `m` or `inch` is required, and `--up` and `--forward` describe a file that is not `+Y` up and `+Z` forward (write a negative axis with an equals sign: `--up +Z --forward=-Y`). If the ROOT has both a nonzero `OFFSET` and position channels, programs disagree on its height. The import then stops until `--root-offset replace` (Blender) or `add` (the original format description) says which one applies. On other joints, position channels replace the `OFFSET`.
+
+Any rotation order is read, per joint. Neighbouring rotation keys stay in one quaternion hemisphere, so a capture that crosses 180 degrees does not spin. A capture faster than 60 frames per second keeps every key at its exact time; only the clip's nominal `fps` is capped at 60. Files are refused above 16 MiB, 32 joints deep, 256 joints, 120 seconds, or 250,000 motion values (frames times channels), and for any malformed header, missing or extra frame, or wrong number of values in a frame.
+
+`export-bvh` writes a saved document or a rig's own clip. Contacts and live constraints are baked first, and joint rest rotations move into the channels, because BVH has none. Keys that every track shares at even spacing are written as they are; anything else is sampled at the clip's `fps`. Angles, positions and offsets carry six decimals. Scaled bones are refused, and the receipt's `omitted` list names events and morph weights that BVH cannot hold.
+
 ## Catalog and optional 2D bridge
 
 ```bash

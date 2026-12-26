@@ -10,6 +10,7 @@ from rig_skeleton import evaluate_fk
 from rig_ik import solve_ik
 from rig_animation import evaluate_animation, blend_poses, crossfade, bake_clip
 from rig_retarget import retarget_animation
+from rig_bvh import import_bvh, export_bvh
 from rig_validation import validate_rig, test_motion_ranges
 from rig_render import render_rig_preview
 from rig_gltf import export_gltf

@@ -11,7 +11,7 @@ from rig_errors import RigError, atomic_json, read_json, require, timestamp
 def parser():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='command',required=True)
     sub.add_parser('doctor');t=sub.add_parser('templates');t.add_argument('action',choices=['list'],default='list',nargs='?')
-    commands=['import','analyze','auto','weights','validate','test-motion','status','resume','configure','inspect','bone-edit','weights-inspect',
+    commands=['import','import-bvh','export-bvh','analyze','auto','weights','validate','test-motion','status','resume','configure','inspect','bone-edit','weights-inspect',
               'correct','review-ui','review-apply','pose','solve-ik','animate','animation-import','animation-bake','retarget','state-map',
               'render','export','export-validate','archive','restore','compare','facial-controls','demo','serve']
     for name in commands:
@@ -33,6 +33,10 @@ def parser():
         if name in ('retarget','animation-import'):q.add_argument('--source',required=True)
         if name=='retarget':q.add_argument('--clip',required=True);q.add_argument('--profile');q.add_argument('--partial',action='store_true')
         if name=='animation-bake':q.add_argument('--clip',required=True);q.add_argument('--fps',type=int)
+        if name in ('import-bvh','export-bvh'):
+            q.add_argument('--units',choices=['cm','m','inch'],required=True);q.add_argument('--up',default='+Y');q.add_argument('--forward',default='+Z')
+        if name=='import-bvh':q.add_argument('--id');q.add_argument('--root-offset',choices=['replace','add'])
+        if name=='export-bvh':q.add_argument('--clip');q.add_argument('--order',choices=['XYZ','XZY','YXZ','YZX','ZXY','ZYX'],default='ZXY')
         if name=='state-map':q.add_argument('--state',action='append');q.add_argument('--pack');q.add_argument('--recipes');q.add_argument('--approved-prop',action='append',default=[])
         if name=='export':q.add_argument('--format',choices=['glb','gltf','blender','blend','frames'],default='glb');q.add_argument('--clip');q.add_argument('--fps',type=int,default=12)
         if name=='compare':q.add_argument('--other-run',required=True)
@@ -68,6 +72,14 @@ def dispatch(args):
     if name=='export-validate':
         from rig_interop import validate_gltf
         require(args.file,'RIG_ARGUMENT','--file is required.');return validate_gltf(args.file)
+    if name=='import-bvh':
+        from rig_bvh import import_bvh,save_motion
+        require(args.file and args.destination,'RIG_ARGUMENT','--file and --destination are required.')
+        return save_motion(import_bvh(args.file,units=args.units,up=args.up,forward=args.forward,
+                                      root_offset=args.root_offset,identifier=args.id),args.destination,source=args.file)
+    if name=='export-bvh':
+        from rig_bvh import export_command
+        return export_command(args)
     require(args.run_dir,'RIG_ARGUMENT','--run-dir is required.')
     if name=='import':
         from rig_jobs import create_run,status
