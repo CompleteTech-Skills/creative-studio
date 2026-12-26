@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import math
+import ntpath
 import os
 from pathlib import Path
 import sqlite3
@@ -66,6 +67,15 @@ def _bounded_integer(value: int | float, minimum: int, maximum: int, *,
     return int(value)
 
 
+def _windows_source_path(path: str) -> str:
+    path = ntpath.normcase(path)
+    if path.startswith('\\\\?\\unc\\'):
+        return '\\\\' + path[8:]
+    if path.startswith('\\\\?\\'):
+        return path[4:]
+    return path
+
+
 def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
                        *, allow_empty: bool = False) -> bytes:
     """Reject symlink/reparse components, bound allocation, detect changed files."""
@@ -115,12 +125,7 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
             length = operation(handle, buffer, len(buffer), 0)
             if not length or length >= len(buffer):
                 _fail('PATH', 'Cannot verify the canonical source handle location.', path)
-            actual = buffer.value
-            if actual.startswith('\\\\?\\UNC\\'):
-                actual = '\\\\' + actual[8:]
-            elif actual.startswith('\\\\?\\'):
-                actual = actual[4:]
-            if os.path.normcase(actual) != os.path.normcase(os.path.abspath(path)):
+            if _windows_source_path(buffer.value) != _windows_source_path(os.path.abspath(path)):
                 _fail('PATH', 'Source was redirected or does not use its canonical long path.', path)
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or not minimum <= before.st_size <= limit:

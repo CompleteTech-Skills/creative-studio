@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from PIL import Image
+
 from decomposition_fixtures import FIXTURE_ORIGIN, make_fixture
 from fixture_workflow import build_run, fixture_strip, hatch, record_fixture_review, small_profile
 from in_process_tools import in_process_scripts
@@ -313,6 +315,16 @@ class HatchInputBoundsTests(unittest.TestCase):
                 read_input_json(missing, 'profile')
         self.assertIsNone(caught.exception.__cause__)
 
+    def test_duplicate_profile_key_has_one_plain_stderr_line(self):
+        profile = self.home / 'duplicate-helper-profile.json'
+        key = 'first line\nsecond line\r\x1b' + 'x' * 1024
+        encoded = json.dumps(key)
+        profile.write_text(f'{{{encoded}: 1, {encoded}: 2}}', encoding='utf-8')
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/profile_spec.py'),
+                                 '--profile', str(profile)], capture_output=True, encoding='utf-8', timeout=15)
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+        self.assertEqual(result.stderr, 'profile is not acceptable JSON: duplicate JSON object key\n')
+
     def test_analysis_receipt_refuses_long_filename_without_path(self):
         path = self.home / ('long-' + 'x' * 260 + '.json')
         before = snapshot(self.parts)
@@ -402,12 +414,13 @@ class HatchInputBoundsTests(unittest.TestCase):
             self.assertIn('expected object', json.loads(errors)['error'])
 
     def test_search_only_parent_allows_a_known_profile(self):
-        if not (hasattr(os, 'O_PATH') or hasattr(os, 'O_SEARCH')) or os.geteuid() == 0:
-            self.skipTest('requires an unprivileged user and search-only directory descriptors')
         folder = self.home / 'search-only'
         folder.mkdir()
         profile = folder / 'profile.json'
         hatch.atomic(profile, small_profile())
+        self.assertEqual(load_profile(profile), small_profile())
+        if not (hasattr(os, 'O_PATH') or hasattr(os, 'O_SEARCH')) or os.geteuid() == 0:
+            return
         # As the owner, remove read for all classes to exercise the same
         # permission check as a non-owner traversing a mode 0711 directory.
         folder.chmod(0o111)
@@ -417,6 +430,54 @@ class HatchInputBoundsTests(unittest.TestCase):
             self.assertEqual(load_profile(profile), small_profile())
         finally:
             folder.chmod(0o700)
+
+    def test_styles_accepts_a_profile_with_a_windows_extended_path(self):
+        from asset_library import _windows_source_path
+
+        for ordinary, extended in ((r'C:\Temp\profile.json', r'\\?\c:\temp\profile.json'),
+                                   (r'\\server\share\profile.json', r'\\?\UNC\Server\Share\profile.json')):
+            with self.subTest(path=ordinary):
+                self.assertEqual(_windows_source_path(ordinary), _windows_source_path(extended))
+        ordinary = str(self.profile)
+        requested = ordinary
+        if os.name == 'nt':
+            requested = '\\\\?\\UNC\\' + ordinary[2:] if ordinary.startswith('\\\\') else '\\\\?\\' + ordinary
+        code, output, errors = self.cli('styles', '--profile', ordinary)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(self.cli('styles', '--profile', requested), (0, output, ''))
+
+    def test_duplicate_run_profile_cannot_consume_a_claim_or_budget(self):
+        run = self.home / 'unclaimed-run'
+        code, _, errors = self.cli('prepare', '--run-dir', run, '--fixture-mode', '--pet-name',
+                                   'Fixture', '--profile', self.profile)
+        self.assertEqual(code, 0, errors)
+        data = hatch.manifest(run)
+        profile = run / 'profile.json'
+        original = profile.read_text(encoding='utf-8')
+        profile.write_text('{"schema_version": 1,' + original[1:], encoding='utf-8')
+        before = snapshot(run)
+
+        with patch.object(hatch, '_native_budget', wraps=hatch._native_budget) as budget:
+            code, output, errors = self.cli('claim', '--run-dir', run, '--job', 'base')
+            self.assertEqual((code, output), (1, ''))
+            self.assertIn('duplicate JSON object key', errors)
+            self.assertEqual(snapshot(run), before)
+            # Native callers may have loaded the run before the profile changed.
+            with self.assertRaisesRegex(InputFileError, 'duplicate JSON object key'):
+                hatch.claim(run, data, 'base')
+            budget.assert_not_called()
+        self.assertEqual(snapshot(run), before)
+        job = hatch.job_for(hatch.read(run / 'imagegen-jobs.json'), 'base')
+        self.assertEqual((job['status'], job['attempts']), ('pending', 0))
+        self.assertNotIn('token', job)
+
+        profile.write_text(original, encoding='utf-8')
+        with patch.object(hatch, 'load_profile', wraps=load_profile) as reader:
+            handoff = hatch.claim(run, data, 'base')
+        reader.assert_called_once_with(profile)
+        self.assertEqual(handoff['attempt'], 1)
+        self.assertEqual(handoff['style_warnings'], hatch.style_warnings(run))
+        self.assertEqual(handoff['receipt_template']['input_hashes'], hatch.inputs(run, job))
 
     def test_guidance_and_preserved_brief_use_the_same_bytes(self):
         import prepare_pet_run
@@ -611,6 +672,89 @@ class HatchInputBoundsTests(unittest.TestCase):
         self.assertEqual(source_reads, [path])
         self.assertEqual((target / 'receipt.json').read_bytes(), payload)
         self.assertEqual(json.loads(output)['receipt_hash'], hashlib.sha256(payload).hexdigest())
+
+    def test_install_checks_the_admitted_legacy_manifest_before_replacing_it(self):
+        run = self.home / 'legacy-install-run'
+        package = self.home / 'legacy-install-source'
+        with in_process_scripts():
+            data = build_run(run)
+            record_fixture_review(run, data)
+            hatch.package(run, data, package)
+        target = self.home / 'legacy-install-target'
+        target.mkdir()
+        Image.new('RGBA', (10, 10), 'blue').save(target / 'spritesheet.png')
+        manifest = target / 'pet.json'
+        original = b'{"id":"old","spritesheetPath":"spritesheet.png"}'
+        replacement = b'{"id":"changed","spritesheetPath":"spritesheet.png"}'
+        before = snapshot(run)
+        copytree = shutil.copytree
+
+        for oversized in (False, True):
+            with self.subTest(oversized=oversized):
+                manifest.write_bytes(original)
+
+                def change_manifest_after_admission(source, *args, **kwargs):
+                    if source == package:
+                        if oversized:
+                            with manifest.open('wb') as stream:
+                                stream.truncate(MAX_SOURCE_BYTES + 1)
+                        else:
+                            manifest.write_bytes(replacement)
+                    return copytree(source, *args, **kwargs)
+
+                with patch.object(shutil, 'copytree', side_effect=change_manifest_after_admission):
+                    code, output, errors = self.cli('install', '--run-dir', run, '--package-path', package,
+                                                     '--destination', target, '--test-destination')
+                self.assertEqual((code, output), (1, ''))
+                self.assertIn('installed pet.json must be a regular file of at most' if oversized
+                              else 'installation destination changed', errors)
+                self.assertEqual(snapshot(run), before)
+                self.assertFalse((target / 'receipt.json').exists())
+                self.assertFalse(list(self.home.glob(target.name + '.previous-*')))
+                if oversized:
+                    self.assertEqual(manifest.stat().st_size, MAX_SOURCE_BYTES + 1)
+                else:
+                    self.assertEqual(manifest.read_bytes(), replacement)
+
+        manifest.write_bytes(original)
+        code, output, errors = self.cli('install', '--run-dir', run, '--package-path', package,
+                                         '--destination', target, '--test-destination')
+        self.assertEqual(code, 0, errors)
+        record = json.loads(output)
+        self.assertEqual(record['backup_hashes']['pet.json'], hashlib.sha256(original).hexdigest())
+        self.assertEqual((Path(record['backup']) / 'pet.json').read_bytes(), original)
+
+    def test_install_recovery_bounds_the_legacy_inventory_before_moving_it(self):
+        for phase in ('prior-destination', 'prior-backup', 'missing-stage', 'promoted'):
+            with self.subTest(phase=phase):
+                destination = self.home / phase
+                stage = self.home / ('.' + phase + '-stage-fixture')
+                backup = self.home / (phase + '.previous-fixture')
+                journal = self.home / ('.' + phase + '.install.json')
+                legacy = destination if phase == 'prior-destination' else backup
+                legacy.mkdir()
+                manifest = legacy / 'pet.json'
+                manifest.write_bytes(b'{"spritesheetPath":"spritesheet.png"}')
+                previous = hatch.tree_hashes(legacy)
+                with manifest.open('wb') as stream:
+                    stream.truncate(MAX_SOURCE_BYTES + 1)
+                receipt = b'{}'
+                if phase != 'missing-stage':
+                    package = destination if phase == 'promoted' else stage
+                    package.mkdir()
+                    art = b'fixture artifact'
+                    (package / 'asset').write_bytes(art)
+                    receipt = json.dumps({'schema_version': 2, 'files': {
+                        'asset': hashlib.sha256(art).hexdigest()}}).encode()
+                    (package / 'receipt.json').write_bytes(receipt)
+                hatch.atomic(journal, {'stage': str(stage), 'backup': str(backup), 'previous_hashes': previous,
+                                       'receipt_hash': hashlib.sha256(receipt).hexdigest()})
+                with self.assertRaisesRegex(InputFileError, 'installed pet.json must be a regular file of at most'):
+                    hatch.recover_install(destination)
+                self.assertTrue(journal.is_file())
+                self.assertEqual(manifest.stat().st_size, MAX_SOURCE_BYTES + 1)
+                self.assertEqual(destination.exists(), phase in ('prior-destination', 'promoted'))
+                self.assertEqual(stage.exists(), phase in ('prior-destination', 'prior-backup'))
 
     def test_install_recovery_checks_destination_and_both_stage_paths(self):
         import argparse

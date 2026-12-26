@@ -79,7 +79,7 @@ def parse_input_json(payload, label, limit=MAX_SOURCE_BYTES, *, allow_utf8_bom=T
     except (RigError, UnicodeError) as exc:
         detail = str(exc)
         if isinstance(exc, RigError) and exc.report['code'] == 'RIG_JSON_DUPLICATE':
-            detail = 'duplicate JSON object key: ' + detail.partition(': ')[2]  # The state catalog's wording.
+            detail = 'duplicate JSON object key'
         raise InputFileError(f'{label} is not acceptable JSON: {detail}') from None
 
 

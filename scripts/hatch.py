@@ -212,7 +212,7 @@ def manifest(root, *, recovery=False):
         raise ValueError('unsupported run schema; use hatch.py migrate --run-dir PATH for schema 2, or recover into a separate run')
     if recovery:
         return _recovery_manifest(result)
-    profile = load_profile(input_json(root / 'profile.json'))
+    profile = load_profile(root / 'profile.json')
     request = input_json(root / 'pet_request.json')
     from state_selection import prepared_selection
     prepared_selection(root, reader=input_bytes)
@@ -308,8 +308,10 @@ def job_for(data, name):
     raise ValueError('unknown job ' + str(name))
 
 
-def inputs(root, job):
+def inputs(root, job, *, profile=None):
     root = Path(root).resolve()
+    if profile is None:
+        profile = load_profile(root / 'profile.json')
     paths = ['pet_request.json']
     if not job.get('import_receipt'):
         paths.append(job['prompt_file'])
@@ -325,8 +327,7 @@ def inputs(root, job):
     for path in paths:
         inside(root, path)  # Preserve the native containment policy.
         hashes[path] = input_digest(root / path)
-    hashes['@generation-profile'] = object_hash(generation_projection(
-        load_profile(input_json(root / 'profile.json')), job['id']))
+    hashes['@generation-profile'] = object_hash(generation_projection(profile, job['id']))
     return hashes
 
 def revise_profile(root, data, path):
@@ -413,7 +414,7 @@ def release_budget(root, data, name, *, idempotency_key, outcome, evidence):
     return budget.release(job_for(data, name), idempotency_key=idempotency_key,
                           outcome=outcome, evidence=evidence)
 
-def reconcile(root, data):
+def reconcile(root, data, *, profile=None):
     """Invalidate stale work without ever launching or duplicating generation."""
     root = Path(root).resolve()
     budget = _native_budget(root, data, recovery=True)
@@ -424,7 +425,7 @@ def reconcile(root, data):
         if job['status'] not in ('generated', 'running'):
             continue
         try:
-            valid = inputs(root, job) == job['input_hashes']
+            valid = inputs(root, job, profile=profile) == job['input_hashes']
             if job['status'] == 'generated':
                 valid = valid and input_digest(inside(root, job['output_path'])) == job['output_hash']
                 if job['id'] == 'base':
@@ -443,7 +444,7 @@ def reconcile(root, data):
             if not job.get('stale'):
                 job['stale'] = True
                 try:
-                    current = inputs(root, job)
+                    current = inputs(root, job, profile=profile)
                     reasons = [key for key in set(current) | set(job['input_hashes']) if current.get(key) != job['input_hashes'].get(key)]
                 except (ValueError, OSError):
                     reasons = ['missing required input']
@@ -454,7 +455,7 @@ def reconcile(root, data):
             job['status'] = 'pending'
             previous = job.get('input_hashes', {})
             try:
-                current = inputs(root, job)
+                current = inputs(root, job, profile=profile)
                 reasons = [key for key in set(previous) | set(current) if previous.get(key) != current.get(key)]
             except (OSError, ValueError):
                 reasons = ['missing required input']
@@ -565,7 +566,8 @@ def recover_prepare(root):
 
 def claim(root, data, name):
     _require_current_authority(data)
-    reconcile(root, data)
+    profile = load_profile(root / 'profile.json')
+    reconcile(root, data, profile=profile)
     job = job_for(data, name)
     if job['status'] == 'running':
         raise ValueError('generation is already running; reconcile its existing token with ingest or fail')
@@ -590,7 +592,8 @@ def claim(root, data, name):
         raise ValueError('calibration changed outside configure; regenerate prompts with configure before claiming rows')
     for key in ('derived_from', 'derivation_receipt', 'import_receipt'):
         job.pop(key, None)
-    hashes = inputs(root, job)
+    hashes = inputs(root, job, profile=profile)
+    warnings = style_warnings(root, profile=profile)
     job.pop('stale', None)
     budget = _native_budget(root, data)
     token = budget.before_claim(job, hashes) if budget is not None else uuid.uuid4().hex
@@ -616,19 +619,20 @@ def claim(root, data, name):
             'previous_failures': [e for e in job['history'] if e.get('event') in ('failed', 'repair')],
             'identity': read(root / 'pet_request.json').get('identity', {}),
             'resolved_style': request.get('resolved_style'),
-            'style_warnings': style_warnings(root),
+            'style_warnings': warnings,
             'tool_arguments': {'transparent_background': read(root / 'extraction-settings.json').get('background') != 'chroma'} if name != 'base' else {'transparent_background': read(root / 'pet_request.json')['extraction']['background'] != 'chroma'},
             'attachment_rules': 'View local inputs before editing. Attach every input using referenced_image_paths when all are local; otherwise num_last_images_to_include (max 5). Never use both. A brand-new text-only base omits both.',
             'output_rules': 'Follow installed imagegen skill, including image output; return selected source and QA note. Do not mutate manifests.'}
 
-def select_base(root, data, source_origin=None):
+def select_base(root, data, source_origin=None, *, profile=None):
     """Calibrate from the actual selected image, never a text-only fallback guess."""
     root = Path(root).resolve()
     from prepare_pet_run import CHROMA_KEY_CANDIDATES, parse_hex_color, regenerate_prompts
     from extract_strip_frames import mask_background, pixels
     path = root / 'references/canonical-base.png'
     request = input_json(root / 'pet_request.json')
-    profile = load_profile(input_json(root / 'profile.json'))
+    if profile is None:
+        profile = load_profile(root / 'profile.json')
     with Image.open(path) as opened:
         image = opened.convert('RGBA')
     key = tuple(request['chroma_key']['rgb'])
@@ -732,7 +736,8 @@ def ingest(root, data, name, source, token, note, used_inputs, fixture=False):
         current = manifest(root)
         if current != data:
             raise ValueError('native journal changed before current-input validation')
-    if job.get('stale') or inputs(root, job) != job['input_hashes']:
+    profile = None if job.get('stale') else load_profile(root / 'profile.json')
+    if profile is None or inputs(root, job, profile=profile) != job['input_hashes']:
         raise ValueError('generation inputs changed; record failure before retrying')
     if budget is not None:
         budget.authorize_finalization(job, token, observation)
@@ -754,7 +759,7 @@ def ingest(root, data, name, source, token, note, used_inputs, fixture=False):
     os.replace(temp, output)
     if name == 'base':
         shutil.copy2(output, root / 'references/canonical-base.png')
-        select_base(root, data, source_origin='fixture' if fixture else 'imagegen')
+        select_base(root, data, source_origin='fixture' if fixture else 'imagegen', profile=profile)
         job['canonical_hash'] = digest(root / 'references/canonical-base.png')
     for field in ('derived_from', 'derivation_receipt', 'import_receipt'):
         job.pop(field, None)
@@ -1009,11 +1014,13 @@ def require_valid(root, data):
         raise ValueError('validation failed')
 
 
-def style_warnings(root):
+def style_warnings(root, *, profile=None):
     from style_registry import compatibility_warnings
     request = read(root / 'pet_request.json')
     settings = read(root / 'extraction-settings.json') if (root / 'extraction-settings.json').is_file() else request.get('extraction', {})
-    return compatibility_warnings(request.get('resolved_style'), load_profile(root / 'profile.json'),
+    if profile is None:
+        profile = load_profile(root / 'profile.json')
+    return compatibility_warnings(request.get('resolved_style'), profile,
                                   settings.get('background', 'auto'), settings.get('resampling'))
 
 
@@ -1126,16 +1133,20 @@ def export(root, data, destination):
     return {'export': str(destination), 'accepted': _review_ok(root, data), 'fixture': data['fixture_mode']}
 
 
-def tree_hashes(root, exclude=(), *, receipt_hash=None):
+def tree_hashes(root, exclude=(), *, metadata_hashes=None):
     files = {}
+    metadata_hashes = metadata_hashes or {}
+    labels = {'receipt.json': 'package receipt', 'pet.json': 'installed pet.json'}
     for p in sorted(root.rglob('*')):
         if p.is_symlink() or (hasattr(p, 'is_junction') and p.is_junction()):
             raise ValueError('package/archive trees cannot contain links')
         relative = p.relative_to(root).as_posix()
         if relative in exclude:
             continue
-        if relative == 'receipt.json':
-            files[relative] = receipt_hash if receipt_hash is not None else hashlib.sha256(_package_receipt_bytes(root)).hexdigest()
+        if relative in metadata_hashes:
+            files[relative] = metadata_hashes[relative]
+        elif relative in labels:
+            files[relative] = hashlib.sha256(read_input_bytes(p, labels[relative])).hexdigest()
         elif p.is_file():
             files[relative] = digest(p)
     return files
@@ -1211,14 +1222,15 @@ def recover_install(destination):
     destination_hash = hashlib.sha256(destination_payload).hexdigest() if destination_payload is not None else None
     promoted = destination_payload is not None and destination_hash == expected
     previous_hashes = value.get('previous_hashes')
+    if backup.exists() and tree_hashes(backup) != previous_hashes:
+        raise ValueError('interrupted installation backup changed; preserve it for inspection')
     if not promoted:
         if destination.exists():
-            if backup.exists() or tree_hashes(destination, receipt_hash=destination_hash) != previous_hashes:
+            known_hashes = {'receipt.json': destination_hash} if destination_hash is not None else {}
+            if backup.exists() or tree_hashes(destination, metadata_hashes=known_hashes) != previous_hashes:
                 raise ValueError('interrupted installation destination changed; all versions preserved')
         if not stage.is_dir():
             if not destination.exists() and backup.is_dir():
-                if tree_hashes(backup) != previous_hashes:
-                    raise ValueError('interrupted installation backup changed; preserve it for inspection')
                 os.replace(backup, destination)
                 journal.unlink()
                 return {'recovered': 'rolled-back', 'destination': str(destination)}
@@ -1226,12 +1238,12 @@ def recover_install(destination):
         verify_package(stage, expected_hash=expected, mismatch='interrupted installation stage changed; all versions preserved')
         if destination.exists():
             os.replace(destination, backup)
+            if tree_hashes(backup) != previous_hashes:
+                raise ValueError('interrupted installation backup changed; preserve it for inspection')
         os.replace(stage, destination)
         verify_package(destination, expected_hash=expected)
     else:
         verify_package(destination, payload=destination_payload)
-    if backup.exists() and tree_hashes(backup) != previous_hashes:
-        raise ValueError('interrupted installation backup changed; preserve both versions for inspection')
     if promoted and stage.exists():
         verify_package(stage, expected_hash=expected, mismatch='interrupted installation stage changed; preserved')
         shutil.rmtree(stage)
@@ -1241,19 +1253,29 @@ def recover_install(destination):
 
 
 def _existing_install(destination):
-    if not destination.exists() or not any(destination.iterdir()):
-        return
+    """Validate the previous installation and bind its inventory to admitted bytes."""
+    if not destination.exists():
+        return None
+    if not any(destination.iterdir()):
+        return {}
     if input_entry_exists(destination / 'receipt.json'):
-        verify_package(destination)
-        return
+        payload = _package_receipt_bytes(destination)
+        receipt = verify_package(destination, payload=payload)
+        return {**receipt['files'], 'receipt.json': hashlib.sha256(payload).hexdigest()}
     # Legacy Codex package: only the exact manifest and its sprite are replaceable.
     manifest_path = destination / 'pet.json'
-    value = read_input_object(manifest_path, 'installed pet.json') if input_entry_exists(manifest_path) else {}
+    label = 'installed pet.json'
+    payload = read_input_bytes(manifest_path, label) if input_entry_exists(manifest_path) else b'{}'
+    value = require_input_object(parse_input_json(payload, label), label)
     sprite = value.get('spritesheetPath')
     if sprite not in ('spritesheet.webp', 'spritesheet.png') or set(p.name for p in destination.iterdir()) != {'pet.json', sprite}:
         raise ValueError('destination contains unrecognized/unrelated files; choose an isolated package directory')
     with Image.open(destination / sprite) as image:
         image.verify()
+    inventory = tree_hashes(destination, metadata_hashes={'pet.json': hashlib.sha256(payload).hexdigest()})
+    if set(inventory) != {'pet.json', sprite}:
+        raise ValueError('installation destination changed during inspection')
+    return inventory
 
 
 def install(root, data, package_path, destination, allow_fixture=False, fail_after_backup=False, fail_after_promote=False):
@@ -1286,48 +1308,53 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
         event(data, 'install-recovered', **recovered)
         save(root, data)
         return recovered
-    _existing_install(destination)
-    stage = Path(tempfile.mkdtemp(prefix='.' + destination.name + '-stage-', dir=destination.parent))
+    previous_hashes = _existing_install(destination)
     backup = destination.with_name(destination.name + '.previous-' + uuid.uuid4().hex)
     journal = destination.parent / ('.' + destination.name + '.install.json')
-    promoted = False
-    try:
+    with tempfile.TemporaryDirectory(prefix='.' + destination.name + '-stage-', dir=destination.parent) as temporary:
+        stage = Path(temporary)
+
         def skip_receipt(directory, _names):
             return {'receipt.json'} if Path(directory) == package_path else set()
 
         shutil.copytree(package_path, stage, dirs_exist_ok=True, ignore=skip_receipt)
         (stage / 'receipt.json').write_bytes(payload)
         verify_package(stage, payload=payload)
-        data['pending_install'] = {'destination': str(destination)}
-        save(root, data)
-        atomic(journal, {'backup': str(backup), 'stage': str(stage), 'receipt_hash': record['receipt_hash'],
-                         'previous_hashes': tree_hashes(destination) if destination.exists() else None})
-        if destination.exists():
-            os.replace(destination, backup)
-        if fail_after_backup:
-            raise OSError('injected installation failure after backup')
-        os.replace(stage, destination)
-        promoted = True
-        if fail_after_promote:
-            raise OSError('injected installation failure after promotion')
-        verify_package(destination, expected_hash=record['receipt_hash'])
-        journal.unlink()
-    except BaseException:
-        if promoted and destination.exists():
-            failed = destination.with_name(destination.name + '.failed-' + uuid.uuid4().hex)
-            os.replace(destination, failed)
-        if backup.exists():
-            os.replace(backup, destination)
-        journal.unlink(missing_ok=True)
-        data.pop('pending_install', None)
-        event(data, 'installation-rolled-back', destination=str(destination))
-        save(root, data)
-        raise
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
+        changed = 'installation destination changed before promotion. Previous files were preserved.'
+        current_hashes = tree_hashes(destination) if destination.exists() else None
+        if current_hashes != previous_hashes:
+            raise ValueError(changed)
+        promoted = False
+        try:
+            data['pending_install'] = {'destination': str(destination)}
+            save(root, data)
+            atomic(journal, {'backup': str(backup), 'stage': str(stage), 'receipt_hash': record['receipt_hash'],
+                             'previous_hashes': previous_hashes})
+            if previous_hashes is not None:
+                os.replace(destination, backup)
+                if tree_hashes(backup) != previous_hashes:
+                    raise ValueError(changed)
+            if fail_after_backup:
+                raise OSError('injected installation failure after backup')
+            os.replace(stage, destination)
+            promoted = True
+            if fail_after_promote:
+                raise OSError('injected installation failure after promotion')
+            verify_package(destination, expected_hash=record['receipt_hash'])
+            journal.unlink()
+        except BaseException:
+            if promoted and destination.exists():
+                failed = destination.with_name(destination.name + '.failed-' + uuid.uuid4().hex)
+                os.replace(destination, failed)
+            if backup.exists():
+                os.replace(backup, destination)
+            journal.unlink(missing_ok=True)
+            data.pop('pending_install', None)
+            event(data, 'installation-rolled-back', destination=str(destination))
+            save(root, data)
+            raise
     data['gates']['installed'] = {'destination': str(destination), 'backup': str(backup) if backup.exists() else None,
-                                  'backup_hashes': tree_hashes(backup) if backup.exists() else None,
+                                  'backup_hashes': previous_hashes,
                                   'receipt_hash': record['receipt_hash'], 'app_integration_verified': False}
     data.pop('pending_install', None)
     event(data, 'installed', **data['gates']['installed'])
@@ -1346,11 +1373,10 @@ def rollback(root, data):
         recover_install(destination)
         if not backup.is_dir():
             raise ValueError('previous package is unavailable')
-        if record.get('backup_hashes') is None or tree_hashes(backup) != record['backup_hashes']:
+        if record.get('backup_hashes') is None or _existing_install(backup) != record['backup_hashes']:
             raise ValueError('previous backup is unbound or changed; refusing to restore it')
         if hashlib.sha256(_package_receipt_bytes(destination)).hexdigest() != record['receipt_hash']:
             raise ValueError('installation changed since this run; refusing to displace it')
-        _existing_install(backup)
         displaced = destination.with_name(destination.name + '.rolled-back-' + uuid.uuid4().hex)
         os.replace(destination, displaced)
         try:

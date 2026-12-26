@@ -67,12 +67,12 @@ def import_source(root, data, name, descriptor_path, note):
     hatch.os.replace(temporary, target)
     if name == 'base':
         hatch.shutil.copy2(target, root / 'references/canonical-base.png')
-        hatch.select_base(root, data, source_origin='import')
+        hatch.select_base(root, data, source_origin='import', profile=profile)
         job['canonical_hash'] = sha(root / 'references/canonical-base.png')
     for key in ('generation_receipt', 'derivation_receipt', 'derived_from', 'source_path', 'source_hash', 'model_call', 'generated_at', 'qa_note'):
         job.pop(key, None)
     job.update(import_receipt=receipt, source_origin='import')
-    job.update(status='generated', input_hashes=hatch.inputs(root, job), output_hash=sha(target))
+    job.update(status='generated', input_hashes=hatch.inputs(root, job, profile=profile), output_hash=sha(target))
     job['history'].append({'event': 'imported', 'time': hatch.time.time(), 'receipt': receipt,
                            'output_hash': job['output_hash']})
     hatch.save(root, data)
