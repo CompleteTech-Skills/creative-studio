@@ -181,6 +181,61 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                 else:
                     error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
 
+    def test_floor_edge_uses_normalized_rotation(self):
+        for backend in (self.backend, physics.PyBulletBackend('/missing')):
+            for z in (1, .999996):
+                with self.subTest(backend=backend.backend_id, z=z):
+                    world = self.drop(.001, .002, 2)
+                    world['solver']['backend'] = backend.backend_id
+                    world['frame_range']['end'] = 49
+                    ball, floor = world['bodies']
+                    ball['transform']['translation'][0] = 199.9985
+                    floor['colliders'][0]['shape']['size'][0] = 400
+                    floor['transform']['rotation'] = [0, 0, z, 0]
+                    error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+
+    def test_flat_plate_on_isolated_level_support(self):
+        for backend in (self.backend, physics.PyBulletBackend('/missing')):
+            with self.subTest(backend=backend.backend_id):
+                world = self.drop(.001, .002, .001)
+                world['solver']['backend'] = backend.backend_id
+                world['frame_range']['end'] = 49
+                ball, floor = world['bodies']
+                plate = self.body('plate', ball, dict(type='box', size=[1, .002, 1]), [0, .001, 0], 1)
+                world['bodies'] = [plate, floor]
+                backend.validate_scene(world)
+                coarse = deepcopy(world)
+                coarse['solver']['fixed_step'] = dict(numerator=1, denominator=24)
+                error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(coarse))
+
+                floor['transform']['rotation'] = [0, 0, .01, math.sqrt(.9999)]
+                error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                floor['transform']['rotation'] = [0, 0, 0, 1]
+                world['forces'] = [dict(id='push', type='force', bodies=['plate'], vector=[1, 0, 0],
+                    point=[0, 0, 0], application='center', frame_range=dict(start=0, end=24),
+                    strength=5, seed=0, categories=['rigid-body'])]
+                error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                world['forces'] = []
+                world['bodies'].append(self.body('incoming', ball, dict(type='sphere', radius=.5), [0, 2, 0], 1))
+                error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                self.assertIn('plate can travel', str(error))
+                self.assertIn('against floor', str(error))
+
+    def test_inclusive_step_travel_and_recommendation(self):
+        backend = physics.PyBulletBackend('/missing')
+        world = self.drop(.01, .01, .5)
+        world['solver'].update(backend='pybullet', fixed_step=dict(numerator=1, denominator=120))
+        world['gravity'] = [0, 0, 0]
+        world['materials'][0]['linear_damping'] = 0
+        velocity = world['bodies'][0]['linear_velocity']
+        velocity[1] = -4.8
+        error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+        self.assertIn('Use 2 substeps', str(error))
+        world['solver']['substeps'] = 2
+        backend.validate_scene(world)
+        velocity[1] = -4.800000000000001
+        error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+
     def test_unreachable_static_slab_does_not_block_a_fall(self):
         for backend in (self.backend, physics.PyBulletBackend('/missing')):
             with self.subTest(backend=backend.backend_id):

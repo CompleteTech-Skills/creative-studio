@@ -132,11 +132,11 @@ than the world schema.
   for an isolated dynamic body against static colliders and for pairs of isolated
   dynamic bodies when there are no kinematic colliders. Kinematic motion, spin and
   speed passed on by collisions are not predicted. Dynamic pairs use a time-based
-  bound, so long resting stacks can be refused conservatively. The pair check
-  skips separated, stationary spheres and flat boxes when each rests on a level
-  static box face with a centered mass and no applied forces or impulses. This
-  requires no other potential contact at either resting position and no
-  kinematic colliders. Common gravity
+  bound, so long resting stacks can be refused conservatively. A stationary
+  sphere or flat box resting on a level static box face is charged only one
+  step of gravity against its support. Two such bodies skip their pair check.
+  This requires centered mass, no applied forces or impulses, no other potential
+  contact at the resting position and no kinematic colliders. Common gravity
   cancels for pairs with equal linear damping and sleeping disabled when neither
   body can hit another collider first and there are no kinematic colliders. PyBullet checks
   its velocity limit after each step. Admission estimates travel independently of

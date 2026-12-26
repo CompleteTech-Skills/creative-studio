@@ -50,7 +50,7 @@ MAX_FRAMES = 1024
 MAX_DYNAMIC_MASS_RATIO = 20
 # Bullet tests for contact once per step. Above 1/2 of the two bodies' combined
 # thickness, a fall can tunnel or not depending on where its last step lands.
-MAX_STEP_TRAVEL = 2/3
+MAX_STEP_TRAVEL = Fraction(2, 3)
 LEGACY_WORKERS = {
     'blender':'bb5acec20ceb5210c48e29c1dc7f0247c82264d133c84b158ac867f68e58d7d5',
     'pybullet':'93536f325e1eac20343f8a99eca629a57b9dee8b00bc2dcbf7b8fa688f89fca0',
@@ -580,7 +580,9 @@ def _thickness(body):
 
 
 def _box_axes(body):
-    x, y, z, w = body['transform']['rotation']
+    rotation = body['transform']['rotation']
+    length = math.hypot(*rotation)
+    x, y, z, w = (component/length for component in rotation)
     return ((1-2*(y*y+z*z), 2*(x*y+z*w), 2*(x*z-y*w)),
             (2*(x*y-z*w), 1-2*(x*x+z*z), 2*(y*z+x*w)),
             (2*(x*z+y*w), 2*(y*z-x*w), 1-2*(x*x+y*y)))
@@ -683,10 +685,10 @@ def _step_travel_pairs(world):
                                       if key != identifier and _bounds_overlap(bounds, other)}
                          for identifier, bounds in swept.items()}
     # A level support alone cannot redirect a stationary body. Check its
-    # actual resting bounds against every other sweep before ignoring the
+    # actual resting bounds against every other sweep before discounting the
     # floor contact. Retain the full bound for stacks and incoming impacts.
-    resting = set()
-    if gravity_size and not has_kinematic and fixed and len(dynamic) > 1:
+    resting = {}
+    if gravity_size and not has_kinematic and fixed:
         up = [-x/gravity_size for x in gravity]
         forced = {key for force in world['forces'] for key in force['bodies']}
         static = {body['id']: body for body in fixed}
@@ -698,13 +700,17 @@ def _step_travel_pairs(world):
             bounds = (body['transform']['translation'], [_half_extent(body, axis) for axis in axes])
             contacts = [other for other in possible_contacts[key] if _bounds_overlap(bounds, contact_bounds[other])]
             if len(contacts) == 1 and contacts[0] in static and _level_support(body, static[contacts[0]], up):
-                resting.add(key)
+                resting[key] = static[contacts[0]]
     pairs = []
     for body in dynamic:
         identifier = body['id']
         # If any first contact is possible, a later contact can redirect the
         # body outside its free-flight sweep. Kinematic motion is unknown here.
         if not has_kinematic and not possible_contacts[identifier]:
+            continue
+        if identifier in resting:
+            # No fall distance on isolated support, only one gravity step.
+            pairs.append((body, resting[identifier], step*gravity_size))
             continue
         timed = driven[identifier] + gravity_gain
         for other in fixed:
@@ -735,7 +741,7 @@ def _step_travel_pairs(world):
                 extra = driven[a]+driven[b]-math.hypot(*body['linear_velocity'])-math.hypot(*other['linear_velocity'])
                 speed = min(speed, relative+extra)
             pairs.append((body, other, speed))
-    return step, pairs
+    return effective, pairs
 
 
 def _solver_states_byte_bound(world, effective, steps):
@@ -767,12 +773,19 @@ def _native_allocation(world, backend, steps, *, source_bytes=0, mesh_vertices=0
 
 
 def _admit_step_travel(world, backend):
+    # Compare decimal speeds and dimensions on the exact solver clock so
+    # rounding either product cannot turn equality into a refusal.
+    thicknesses = {body['id']: Fraction(str(_thickness(body))) for body in world['bodies']}
+
+    def exceeds_limit(step, body, other, speed):
+        combined = thicknesses[body['id']] + thicknesses[other['id']]
+        return Fraction(str(speed))*step > combined*MAX_STEP_TRAVEL
+
     step, pairs = _step_travel_pairs(world)
-    failures = [(body, other, speed) for body, other, speed in pairs
-                if speed*step > (_thickness(body)+_thickness(other))*MAX_STEP_TRAVEL]
-    if not failures:
+    failure = next((pair for pair in pairs if exceeds_limit(step, *pair)), None)
+    if failure is None:
         return
-    body, other, speed = failures[0]
+    body, other, speed = failure
     thickness = _thickness(body)+_thickness(other)
     # Re-evaluate all pairs at each legal setting: the speed bound itself depends
     # on the step, and clock, impulse and resource constraints also change.
@@ -802,7 +815,7 @@ def _admit_step_travel(world, backend):
         if backend == 'pybullet' and _solver_states_byte_bound(candidate, effective, steps) > MAX_DOCUMENT_BYTES:
             continue
         new_step, new_pairs = _step_travel_pairs(candidate)
-        if all(v*new_step <= (_thickness(a)+_thickness(b))*MAX_STEP_TRAVEL for a,b,v in new_pairs):
+        if not any(exceeds_limit(new_step, *pair) for pair in new_pairs):
             suggestion = count
             break
     remedy = ('Use %d substeps (subject to source resource estimates) or thicker colliders.' % suggestion
