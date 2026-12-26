@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "kind": "actuator-dynamics-profile",
+  "id": "two-joint-arm-actuators",
+  "version": "1.0.0",
+  "model": null,
+  "units": {
+    "revolute": {
+      "kp": "N*m/rad",
+      "kv": "N*m*s/rad",
+      "damping": "N*m*s/rad",
+      "armature": "kg*m^2",
+      "friction_loss": "N*m"
+    },
+    "prismatic": {
+      "kp": "N/m",
+      "kv": "N*s/m",
+      "damping": "N*s/m",
+      "armature": "kg",
+      "friction_loss": "N"
+    }
+  },
+  "joints": [
+    {
+      "joint": "shoulder",
+      "joint_type": "revolute",
+      "control_mode": "position",
+      "max_torque_nm": 12,
+      "max_velocity_rad_s": 3.1,
+      "kp": 80,
+      "kv": 4,
+      "damping": 0.6,
+      "armature": 0.02,
+      "gear_ratio": 50,
+      "friction_loss": 0.1
+    },
+    {
+      "joint": "gripper-slide",
+      "joint_type": "prismatic",
+      "control_mode": "torque",
+      "max_force_n": 40,
+      "max_velocity_m_s": 0.15,
+      "kp": null,
+      "kv": null,
+      "damping": 5,
+      "armature": null,
+      "gear_ratio": null,
+      "friction_loss": null
+    }
+  ]
+}

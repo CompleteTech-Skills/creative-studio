@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "kind": "synthetic-dataset-spec",
+  "id": "two-joint-arm-dataset",
+  "version": "1.0.0",
+  "scene": null,
+  "coordinate_system": {
+    "handedness": "right",
+    "right": "+X",
+    "up": "+Y",
+    "forward": "+Z",
+    "unit": "meter",
+    "angles": "radian",
+    "quaternion": "XYZW",
+    "matrices": "column-vectors",
+    "time": "second"
+  },
+  "camera": {
+    "axes": {
+      "right": "+X",
+      "up": "+Y",
+      "view": "-Z"
+    },
+    "intrinsics": {
+      "model": "pinhole",
+      "width_px": 640,
+      "height_px": 480,
+      "fx_px": 600,
+      "fy_px": 600,
+      "cx_px": 320,
+      "cy_px": 240
+    },
+    "extrinsics": {
+      "translation_m": [0.9, 0.7, 0.9],
+      "rotation_xyzw": [-0.201848085, 0.37343845, 0.0836082145, 0.90156017]
+    },
+    "near_m": 0.1,
+    "far_m": 10
+  },
+  "modalities": [
+    "rgb",
+    "depth_m_f32",
+    "semantic_mask",
+    "instance_mask",
+    "coco_bbox_2d",
+    "bbox_3d"
+  ],
+  "annotations": {
+    "pixel_origin": "top-left-corner-of-top-left-pixel",
+    "depth": "meters-along-view-axis",
+    "depth_no_surface_m": 0,
+    "mask_background_id": 0,
+    "bbox_2d": "x-y-width-height-in-pixels-around-visible-instance-mask-pixels",
+    "bbox_3d": "eight-oriented-box-corners-in-meters-in-world-axes"
+  },
+  "minimum_visible_fraction": 0.1,
+  "categories": [
+    {
+      "category_id": 1,
+      "name": "robot link"
+    },
+    {
+      "category_id": 2,
+      "name": "distractor"
+    }
+  ],
+  "instances": [
+    {
+      "node": "base",
+      "instance_id": 1,
+      "category_id": 1
+    },
+    {
+      "node": "upper-arm",
+      "instance_id": 2,
+      "category_id": 1
+    },
+    {
+      "node": "gripper",
+      "instance_id": 3,
+      "category_id": 1
+    }
+  ],
+  "randomization": {
+    "object_offset_m": {
+      "minimum": [-0.02, 0, -0.02],
+      "maximum": [0.02, 0, 0.02]
+    },
+    "object_rotation_max_rad": 0.1,
+    "base_color_linear": {
+      "minimum": [0.05, 0.05, 0.05],
+      "maximum": [0.8, 0.8, 0.8]
+    },
+    "roughness": {
+      "minimum": 0.2,
+      "maximum": 0.9
+    },
+    "light_direction_max_rad": 0.5,
+    "light_temperature_k": {
+      "minimum": 3000,
+      "maximum": 7500
+    },
+    "light_intensity_scale": {
+      "minimum": 0.5,
+      "maximum": 2
+    },
+    "camera": {
+      "target_m": [0, 0.1, 0],
+      "distance_m": {
+        "minimum": 0.8,
+        "maximum": 2
+      },
+      "azimuth_rad": {
+        "minimum": -3.1,
+        "maximum": 3.1
+      },
+      "elevation_rad": {
+        "minimum": 0.1,
+        "maximum": 1.2
+      }
+    },
+    "distractors": {
+      "count": {
+        "minimum": 0,
+        "maximum": 6
+      },
+      "region_m": {
+        "minimum": [-0.5, 0, -0.5],
+        "maximum": [0.5, 0.3, 0.5]
+      },
+      "clearance_m": 0.02,
+      "category_id": 2
+    }
+  }
+}
