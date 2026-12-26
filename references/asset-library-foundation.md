@@ -98,8 +98,10 @@ Failures are `RigError` reports that never show a local path. A missing or
 unreadable root reports `LIBRARY_ROOT` and an absent or unopenable database
 reports `LIBRARY_DATABASE`, so callers no longer see `FileNotFoundError` or
 `FileExistsError` when opening or creating a library. `LIBRARY_SOURCE` gives the
-system's reason, and `asset` holds only the source file's own name. Logical file
-paths inside a version stay complete.
+system's reason, and `asset` holds only the source file's own name when the path
+can be converted. Logical file paths inside a version stay complete. Database
+open and staged index SQLite failures report the SQLite error name when available,
+without exposing the original SQLite diagnostic.
 
 JSON Schema integer values retain their mathematical meaning: finite whole
 floating spellings such as `43.0` are accepted for byte counts and revision

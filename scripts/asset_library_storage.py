@@ -82,7 +82,7 @@ class Storage:
                 _os_fail('Canonical storage layout is incomplete; run upgrade_storage to finish migration', exc)
             if path == self.library.root and hasattr(self.library, '_root_identity') and (info.st_dev, info.st_ino) != self.library._root_identity:
                 _fail('Canonical library root was replaced.')
-            if (not stat.S_ISDIR(info.st_mode) or path.is_symlink() or
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or
                     getattr(info, 'st_file_attributes', 0) & 0x400 or
                     (os.name != 'nt' and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
                 _fail('Canonical storage directories must remain private, owned and free of aliases.')

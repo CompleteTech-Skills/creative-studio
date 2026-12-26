@@ -791,6 +791,7 @@ class PathFreeFailureTests(unittest.TestCase):
 
     def test_backup_and_index_recovery_failures_are_typed(self):
         self.fixture.register()
+        self.assert_path_free('LIBRARY_PATH', lambda: self.library.backup(self.private / 'null\0backup'))
         self.assert_path_free('LIBRARY_PATH', lambda: self.library.backup(self.private / 'absent' / 'backup'))
         # Python before 3.13 reports a symlink loop as RuntimeError.
         loop = RuntimeError('Symlink loop from ' + repr(str(self.private)))
@@ -806,6 +807,80 @@ class PathFreeFailureTests(unittest.TestCase):
         with patch('atomic_publish._rename_no_replace', side_effect=full):
             self.assert_path_free('LIBRARY_STORAGE', lambda: AssetLibrary.rebuild_index(root))
         self.assertEqual(AssetLibrary.rebuild_index(root)['versions'], 1)
+
+    def test_staged_index_sqlite_full_is_typed_for_rebuild_and_backup(self):
+        def fill_disk(storage, db):
+            pages = db.execute('PRAGMA page_count').fetchone()[0]
+            db.execute('PRAGMA max_page_count = %d' % pages)
+            db.execute('CREATE TABLE fill_disk(data BLOB)')
+            db.execute('INSERT INTO fill_disk VALUES(zeroblob(1048576))')
+
+        with patch('asset_library_storage.Storage.rebuild', fill_disk):
+            message = self.assert_path_free('LIBRARY_STORAGE', lambda: self.library.backup(self.private / 'backup'))
+            self.assertIn('SQLITE_FULL', message)
+            self.assertEqual(list(self.private.iterdir()), [])
+            self.library.database.unlink()
+            message = self.assert_path_free('LIBRARY_STORAGE', lambda: AssetLibrary.rebuild_index(self.library.root))
+            self.assertIn('SQLITE_FULL', message)
+            self.assertEqual(list(self.library.root.glob('.index-recovery-*')), [])
+            self.assertFalse(self.library.database.exists())
+
+    def test_failed_cleanup_preserves_primary_error(self):
+        primary = RigError('LIBRARY_CORRUPT', 'First failure')
+        denied = PermissionError(errno.EACCES, 'cleanup failed', str(self.private))
+        with patch('asset_library_storage.Storage.rebuild', side_effect=primary), \
+             patch('shutil.rmtree', side_effect=denied):
+            self.assert_path_free('LIBRARY_CORRUPT', lambda: self.library.backup(self.private / 'backup'))
+        for stage in self.private.iterdir():
+            shutil.rmtree(stage)
+        self.library.database.unlink()
+        original_unlink = Path.unlink
+        def fail_unlink(path, *args, **kwargs):
+            if path.name.startswith('.index-recovery-'):
+                raise denied
+            return original_unlink(path, *args, **kwargs)
+        with patch('asset_library_storage.Storage.rebuild', side_effect=primary), \
+             patch.object(Path, 'unlink', fail_unlink):
+            self.assert_path_free('LIBRARY_CORRUPT', lambda: AssetLibrary.rebuild_index(self.library.root))
+
+    def test_network_share_authority_is_not_reported(self):
+        original = Path.as_uri
+        def share_uri(path):
+            if path == self.library.database:
+                return 'file://private-marker/share/library.sqlite3'
+            return original(path)
+        failure = sqlite3.OperationalError('invalid uri authority: private-marker')
+        with patch.object(Path, 'as_uri', share_uri), \
+             patch('asset_library.sqlite3.connect', side_effect=failure):
+            self.assert_path_free('LIBRARY_DATABASE', lambda: AssetLibrary(self.library.root))
+
+    def test_metadata_checks_do_not_repeat_lstat(self):
+        original = Path.is_symlink
+        checked = {self.library.root, self.library.storage.root,
+                   *(self.library.storage.root / part for part in ('blobs', 'commits', 'staging'))}
+        def fail_second_lookup(path):
+            if path in checked:
+                raise PermissionError(errno.EACCES, 'metadata denied', str(path))
+            return original(path)
+        with patch.object(Path, 'is_symlink', fail_second_lookup):
+            AssetLibrary(self.library.root)
+            self.library.storage._check()
+            self.library.list_references()
+        with self.denied('lstat', 'records'):
+            self.assert_path_free('LIBRARY_DURABILITY', self.library.storage._check)
+        with self.denied('lstat', self.library.root.name):
+            self.assert_path_free('LIBRARY_ROOT', lambda: AssetLibrary(self.library.root))
+            self.assert_path_free('LIBRARY_ROOT', self.library.list_references)
+
+    def test_source_pathlike_conversion_failure_is_typed(self):
+        class MissingPath:
+            calls = 0
+            def __fspath__(self):
+                self.calls += 1
+                raise FileNotFoundError(errno.ENOENT, 'missing', 'private-marker')
+        source = MissingPath()
+        self.assert_path_free('LIBRARY_SOURCE', lambda: read_source_bytes(source))
+        self.assertEqual(source.calls, 1)
 
     def test_source_failures_name_only_the_file(self):
         plain = self.private / 'plain'
