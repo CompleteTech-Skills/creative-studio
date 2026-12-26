@@ -27,6 +27,7 @@ import tempfile
 import wave
 
 from PIL import Image, ImageChops, ImageDraw, PngImagePlugin, features, __version__ as PILLOW_VERSION
+from asset_contracts import LocationError
 from rig_errors import RigError
 
 RENDERER_VERSION = "1.0.1"
@@ -66,8 +67,14 @@ def _host_reason(exc):
     return type(exc).__name__
 
 
-def _validation_with_reason(error, reasons, links):
+def _validation_with_reason(error, reasons, links, message):
     """Keep validation details, including parser causes unrelated to host failures."""
+    causes = links[links.index(error) + 1:]
+    wraps_host = any(_host_failure(cause) for cause in causes)
+    # An arbitrary wrapper may have copied the host filename into its text.
+    # A host failure during later cleanup does not taint the original parser error.
+    if wraps_host and not isinstance(error, (RigError, LocationError)):
+        return ValueError(message + ": " + reasons)
     if isinstance(error, RigError):
         detail = str(error).removesuffix(".") + ": " + reasons
         error.args = (detail,)
@@ -77,11 +84,8 @@ def _validation_with_reason(error, reasons, links):
     else:
         error.args = (str(error) + ": " + reasons,)
 
-    # A wrapper around a host error may repeat its private filename. Only
-    # preserve causes when the host failure happened later, during cleanup.
-    causes = links[links.index(error) + 1:]
     error.__context__ = None
-    if any(_host_failure(cause) for cause in causes):
+    if wraps_host:
         error.__cause__ = None
     else:
         # Even a safe parser cause can carry the caller's active exception.
@@ -95,7 +99,7 @@ def _validation_with_reason(error, reasons, links):
     return error
 
 
-class NonRegularFileError(ValueError):
+class NonRegularFileError(LocationError):
     """A file location failed a regular-file check without a native exception."""
 
 
@@ -104,7 +108,7 @@ def path_free_errors(message):
 
     A failed cleanup can mask the error before it, so every reason is kept, oldest
     first, after the ValueError they belong to or else ``message``. Replacement
-    errors and regular-file rejections drop any active caller context.
+    errors and location rejections drop any active caller context.
     """
     def decorate(function):
         @wraps(function)
@@ -120,7 +124,7 @@ def path_free_errors(message):
                 reasons = "; then ".join(dict.fromkeys(
                     _host_reason(link) for link in reversed(links) if _host_failure(link)))
                 if not reasons or not isinstance(exc, ValueError) and not _host_failure(exc):
-                    if isinstance(exc, NonRegularFileError):
+                    if isinstance(exc, LocationError):
                         exc.__context__ = None
                     raise
                 validation = next((link for link in links
@@ -128,7 +132,7 @@ def path_free_errors(message):
                 if validation is None:
                     replacement = ValueError(message + ": " + reasons)
                 else:
-                    replacement = _validation_with_reason(validation, reasons, links)
+                    replacement = _validation_with_reason(validation, reasons, links, message)
                 if replacement is exc:
                     raise
             try:
@@ -224,10 +228,10 @@ def safe_path(root, relative):
     for part in value.parts:
         current = current/part
         if current.is_symlink():
-            raise ValueError("operational source/output path contains a symlink: " + relative)
+            raise LocationError("operational source/output path contains a symlink: " + relative)
     target = (root/value).resolve()
     if not target.is_relative_to(root):
-        raise ValueError("path escapes project/output: " + relative)
+        raise LocationError("path escapes project/output: " + relative)
     return target
 
 

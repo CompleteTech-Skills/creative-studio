@@ -161,6 +161,8 @@ class ProductionPathErrorTests(unittest.TestCase):
                         self.failing_file_open(name, self.host_error(number)):
                     self.assert_path_free(operation, os.strerror(number))
             for operation, location in self.entrypoints(drawing):
+                if operation is workflow.generation_status:
+                    location = project
                 with self.subTest(number=number, operation=operation.__name__), \
                         patch.object(Path, "stat", side_effect=self.host_error(number)(drawing)):
                     self.assert_path_free(lambda: operation(location), os.strerror(number))
@@ -465,6 +467,22 @@ class ProductionPathErrorTests(unittest.TestCase):
                 with self.subTest(reader=operation.__name__, name=name):
                     self.assert_path_free(lambda: operation(location), "OSError")
 
+    def test_path_provider_wrapping_host_failure_uses_reader_label(self):
+        private = self.private/"secret"
+
+        class Location:
+            def __fspath__(self):
+                try:
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(private))
+                except PermissionError as error:
+                    raise ValueError(str(error)) from error
+
+        labels = ("file", "OpenRaster file", "editor handoff", "production generation status")
+        for (operation, location), label in zip(self.entrypoints(Location()), labels):
+            with self.subTest(reader=operation.__name__):
+                message = self.assert_path_free(lambda: operation(location))
+                self.assertEqual(message, label + " cannot be read: " + os.strerror(errno.EACCES))
+
     def test_network_share_names_are_not_shown(self):
         # The last part of a share can be its server, so no part of it may appear.
         share = "\\\\private-marker\\private-marker"
@@ -597,6 +615,42 @@ class ProductionPathErrorTests(unittest.TestCase):
                             self.assertIn(os.strerror(errno.EACCES), self.cli_error(location))
                 finally:
                     self.private.chmod(0o700)
+
+        def test_symlink_rejections_drop_caller_host_context(self):
+            root, run = self.acquisition()
+            cast = root/json.loads((root/"project.json").read_bytes())["cast"]["path"]
+            (self.private/"handoff.json").symlink_to("missing")
+            try:
+                (self.private/"primary").read_bytes()
+            except FileNotFoundError:
+                self.assert_path_free(lambda: adapter.validate_handoff(self.private), "symlink")
+                for path in (cast, run):
+                    with self.subTest(path=path.name):
+                        original = path.rename(path.with_name("original"))
+                        path.symlink_to(original)
+                        self.assert_path_free(lambda: workflow.generation_status(root), "symlink")
+                        path.unlink()
+                        original.rename(path)
+                run.rename(self.home/"outside")
+                run.symlink_to(self.home/"outside")
+                self.assert_path_free(lambda: workflow.generation_status(root), "outside project")
+
+        def test_missing_component_before_parent_prevents_reconciliation(self):
+            root, _ = self.acquisition()
+            bundle = workflow._bundle(root)
+            handoff = self.copy("handoff")
+            reason = os.strerror(errno.ENOENT)
+            with self.subTest(location="handoff"):
+                self.assert_path_free(lambda: adapter.validate_handoff(handoff/"missing/.."), reason)
+            for location in (root/"missing/..", root):
+                if location == root:
+                    (root/"project.json").rename(root/"real.json")
+                    (root/"project.json").symlink_to("missing/../real.json")
+                for project in (None, bundle):
+                    with self.subTest(root=location.name, supplied=project is not None), \
+                            patch("hatch.reconcile") as reconcile:
+                        self.assert_path_free(lambda: workflow.generation_status(location, project), reason)
+                        reconcile.assert_not_called()
 
         def test_self_referencing_links_are_typed(self):
             loop = self.private/"loop"

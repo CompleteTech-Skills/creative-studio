@@ -16,7 +16,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from asset_contracts import MAX_SOURCE_PIXELS, MAX_WORK_BYTES
+from asset_contracts import LocationError, MAX_SOURCE_PIXELS, MAX_WORK_BYTES
 from production_render import open_regular_file, path_free_errors
 from rig_errors import open_payload_at, owned_directory_fd
 
@@ -341,7 +341,7 @@ def safe_path(root, relative, *, must_exist=True):
     for part in relative.split('/'):
         path = path / part
         if path.is_symlink():
-            raise ValueError('asset path must not traverse a symlink: ' + relative)
+            raise LocationError('asset path must not traverse a symlink: ' + relative)
     if must_exist and not path.is_file():
         raise ValueError('missing dependency: ' + relative + '; restore or import the exact referenced file')
     return path
@@ -823,7 +823,7 @@ def load_project(path, verify_hashes=True, *, allow_missing_assets=False, manife
     path = Path(path)
     manifest_label = path.name if manifest_only else None
     if manifest_only:
-        path = path_free_errors(manifest_label + ' cannot be read')(path.resolve)()
+        path = path_free_errors(manifest_label + ' cannot be read')(path.resolve)(strict=True)
     else:
         path = path.resolve()
     if not manifest_only and path.is_dir():
@@ -945,7 +945,7 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
                         _fail(label, 'character and prop drawings require straight alpha sources')
                     image.verify()
             except (OSError, Image.DecompressionBombError) as exc:
-                raise ValueError(label + ': invalid or excessive encoded image') from exc
+                raise LocationError(label + ': invalid or excessive encoded image') from exc
         return target
 
     def load_reference(record, label):

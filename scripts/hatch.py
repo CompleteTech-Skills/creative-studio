@@ -18,7 +18,7 @@ import zipfile
 
 from PIL import Image
 from profile_spec import load_profile
-from asset_contracts import versions, resolve_ref, check_image, hash_object, REVIEW_DIMENSIONS, generation_projection, extraction_projection, MAX_SOURCE_BYTES
+from asset_contracts import LocationError, versions, resolve_ref, check_image, hash_object, REVIEW_DIMENSIONS, generation_projection, extraction_projection, MAX_SOURCE_BYTES
 
 SCRIPTS = Path(__file__).resolve().parent
 SCHEMA = 3
@@ -41,7 +41,7 @@ def input_bytes(path):
     try:
         return read_source_bytes(path, MAX_SOURCE_BYTES)
     except RigError as exc:
-        raise ValueError('cannot safely read bounded native input: ' + exc.report['code']) from exc
+        raise LocationError('cannot safely read bounded native input: ' + exc.report['code']) from exc
 
 
 
@@ -173,7 +173,7 @@ def ownership(root, *, resolve_leaf=True):
                 import fcntl
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise ValueError('run is owned by another controller') from exc
+            raise LocationError('run is owned by another controller') from exc
         try:
             yield
         finally:

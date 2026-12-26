@@ -373,7 +373,7 @@ def _read_handoff_manifest(destination):
 @path_free_errors("editor handoff cannot be read")
 def validate_handoff(destination):
     """Verify retained source identity, actual animation timing, audio and ORA pixels."""
-    destination = Path(destination).resolve()
+    destination = Path(destination).resolve(strict=True)
     manifest = _read_handoff_manifest(destination)
     if manifest.get("schema_version") != 1 or manifest.get("kind") != "krita-portable-handoff":
         raise ValueError("unsupported editor handoff")

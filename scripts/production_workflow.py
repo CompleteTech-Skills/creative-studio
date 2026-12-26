@@ -18,7 +18,7 @@ import time
 import uuid
 import zipfile
 from PIL import Image
-from asset_contracts import check_image, hash_object, strict_keys, text
+from asset_contracts import LocationError, check_image, hash_object, strict_keys, text
 import hatch
 from portable_runs import MAX_ARCHIVE_BYTES, verify_archive
 from production_render import open_regular_file, path_free_errors
@@ -49,12 +49,12 @@ def safe_path(root, relative):
     root = Path(root).resolve()
     target = root.joinpath(*value.parts)
     if not target.resolve().is_relative_to(root):
-        raise ValueError('production reference resolves outside project: ' + relative)
+        raise LocationError('production reference resolves outside project: ' + relative)
     current = root
     for part in value.parts:
         current = current / part
         if current.is_symlink():
-            raise ValueError('production reference contains a symlink: ' + relative)
+            raise LocationError('production reference contains a symlink: ' + relative)
     return target
 
 
@@ -633,7 +633,7 @@ def _generation_bundle(root, project):
 
 @path_free_errors('production generation status cannot be read')
 def generation_status(root, project=None, reconcile=True):
-    root = Path(root).resolve()
+    root = path_free_errors('project.json cannot be read')(Path(root).resolve)(strict=True)
     bundle = _generation_bundle(root, project)
     state = _state(root, bundle)
     runs = _bound_runs(root, state)

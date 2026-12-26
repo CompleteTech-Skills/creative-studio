@@ -23,6 +23,10 @@ REVIEW_DIMENSIONS = ('identity', 'action', 'direction', 'loop', 'extraction', 'r
 REFERENCE_ROLES = {'identity', 'front', 'side', 'back', 'detail', 'style', 'edit-target'}
 
 
+class LocationError(ValueError):
+    """A file location failure with a portable diagnostic safe to show to users."""
+
+
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
