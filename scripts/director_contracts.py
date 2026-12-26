@@ -14,6 +14,7 @@ from functools import lru_cache
 import hashlib
 import json
 import math
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -430,8 +431,16 @@ def _read_json_file(path):
             data=stream.read(MAX_BYTES+1)
             _require(len(data)<=MAX_BYTES,'LIMIT','Document exceeds 32 MiB.')
             return data
+    except RigError:
+        raise
     except OSError as exc:
-        raise RigError('DIRECTOR_PATH','JSON input is missing or unsafe.',stage='director') from exc
+        reason = os.strerror(exc.errno) if exc.errno is not None else 'Operating system error'
+    except ValueError:
+        reason = 'Invalid path (embedded null or unsupported path value)'
+    # Raise outside the handler so neither cause nor context retains host paths.
+    # Split the drive first: for UNC paths it contains the server and share.
+    name = ntpath.basename(ntpath.splitdrive(os.fsdecode(path))[1]) or '<unnamed>'
+    raise RigError('DIRECTOR_PATH', f'JSON input {name!r}: {reason}.', stage='director')
 
 
 def _read_artifact(root, artifact):
