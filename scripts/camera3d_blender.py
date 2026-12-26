@@ -68,6 +68,8 @@ def optical_plan(optics, render, *, exposure=0.0, motion_blur=False, shutter_fra
     if not isinstance(motion_blur, bool):
         raise ValueError('camera3d motion_blur must be boolean')
     p, dof = optics['projection'], optics['depth_of_field']
+    if p['type'] == 'orthographic' and width <= 0:
+        raise ValueError('camera3d orthographic gate width must be positive')
     if p['type'] == 'orthographic' and dof['enabled']:
         raise ValueError('camera3d Blender orthographic physical DOF is unsupported')
     if dof['aperture_blades'] in (1, 2):
