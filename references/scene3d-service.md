@@ -138,6 +138,11 @@ derived prefab clips can be supplied as exact additional payloads/documents.
 When publishing a graph edit through the API, pass the exact source
 `project.json` digest from the bundle used to prepare the graph as
 `expected_project_sha256`. An unedited snapshot can omit this argument.
+Before staging, snapshots check the assembled output inventory for file/directory
+conflicts, case-insensitive path aliases, and components over 255 UTF-8 bytes.
+These inventory failures report `SCENE3D_SNAPSHOT_PATH` without creating a
+staging directory. Source loading happens earlier and can reject aliased
+referenced source paths with `SCENE3D_CONTRACT` before the inventory check.
 
 Publication uses the shared exclusive native rename. A racing file, symlink or
 empty directory remains intact. Unsupported exclusive filesystems fail closed.
@@ -171,7 +176,8 @@ project directory and selects exact scene and shot paths or unique IDs. Pass an
 integer or `Fraction` frame in the half-open shot interval. Scene3D tracks,
 published native rig clips and imported component transforms are evaluated
 through their existing owners. Graph constraints and visibility apply to the
-evaluated scene. Each evaluation preserves the authored input.
+evaluated scene. Each evaluation preserves the authored input. Animation3D node
+tracks play after [conversion to shot tracks](3d-animation-contracts.md#play-node-tracks-in-a-scene3d-shot).
 
 Pass `sample_geometry=True` to obtain world-space vertices and bounds for
 active native bindings. The evaluator checks exact native manifest and clip

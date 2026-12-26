@@ -55,11 +55,15 @@ def rewrite_zip(payload, method, *, replacements=None):
     return output.getvalue()
 
 
-def native_package(original, method, *, corrupt=None, metadata=None):
+def native_package(original, method, *, corrupt=None, metadata=None, array=None):
     with zipfile.ZipFile(io.BytesIO(original)) as source:
         payloads={name:source.read(name) for name in source.namelist()}
     manifest=json.loads(payloads['rig.json']);native=manifest['geometry']['data']['path']
-    replacements = None if metadata is None else {'metadata.json': metadata}
+    replacements = {} if metadata is None else {'metadata.json': metadata}
+    if array is not None:
+        with zipfile.ZipFile(io.BytesIO(payloads[native])) as source:
+            member = next(name for name in source.namelist() if name.endswith('.npy'))
+        replacements[member] = array
     payloads[native] = rewrite_zip(payloads[native], method, replacements=replacements)
     if corrupt is not None:
         if corrupt=='array':
@@ -178,6 +182,15 @@ class RestoreErrorTests(unittest.TestCase):
             with self.subTest(member=member):
                 self.reject_native(native_package(self.original,zipfile.ZIP_DEFLATED,corrupt=member),
                                    'native-deflate-'+member)
+
+    def test_damaged_header_in_deflated_native_array_is_binary(self):
+        stream = io.BytesIO()
+        np.save(stream, np.zeros(1, dtype='<f4'))
+        data = stream.getvalue()
+        self.assertIn(b'(1,)', data)
+        damaged = data.replace(b'(1,)', b'(\x00,1', 1)
+        payload = native_package(self.original, zipfile.ZIP_DEFLATED, array=damaged)
+        self.reject_native(payload, 'native-deflate-header')
 
     def test_native_metadata_errors_keep_specific_codes(self):
         with zipfile.ZipFile(io.BytesIO(self.original)) as package:

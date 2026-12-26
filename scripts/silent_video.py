@@ -11,6 +11,7 @@ import copy
 from contextlib import contextmanager, ExitStack
 from fractions import Fraction
 import hashlib
+import io
 import json
 import math
 import os
@@ -34,6 +35,9 @@ MAX_FRAMES = 18000
 MAX_SOURCE_BYTES = 2 * 1024**3
 MAX_FRAME_BYTES = 64 * 1024**2
 MAX_PIXELS = 4096 * 2160
+MAX_CONTAINER_HEADER_BYTES = 64 * 1024
+MAX_CONTAINER_BOXES = 4096
+MAX_EBML_HEADER_ELEMENTS = 4096
 DEFAULT_LIMITS = {'timeout_seconds': 300, 'max_output_bytes': 512 * 1024**2,
                   'max_log_bytes': 4 * 1024**2}
 PROFILES = {
@@ -160,6 +164,14 @@ def _image_unchecked(data, expected=None):
             data[8:16] != b'\x00\x00\x00\rIHDR' or
             data[24] != 8 or data[25] not in (2, 6)):
         raise ValueError('only 8-bit RGB/RGBA PNG masters are currently encodable')
+    # Pillow lets a later IHDR replace the one checked above. Follow the chunk
+    # lengths as Pillow does, and leave any other damage for it to report.
+    offset, kind = 8, b''
+    while kind != b'IEND' and offset + 8 <= len(data):
+        length, kind = int.from_bytes(data[offset:offset+4], 'big'), data[offset+4:offset+8]
+        if kind == b'IHDR' and offset != 8:
+            raise ValueError('PNG frame has more than one IHDR header')
+        offset += length + 12
     with Image.open(io.BytesIO(data)) as im:
         if im.format != 'PNG' or im.mode not in ('RGB', 'RGBA'):
             raise ValueError('only 8-bit RGB/RGBA PNG masters are currently encodable')
@@ -181,7 +193,8 @@ def _image_unchecked(data, expected=None):
 def _image(data, expected=None):
     try:
         return _image_unchecked(data, expected)
-    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+    # Pillow leaks IndexError for a cut-short iCCP chunk after the pixels.
+    except (OSError, SyntaxError, IndexError, Image.DecompressionBombError) as exc:
         raise ValueError('invalid or unsafe PNG frame') from exc
 
 
@@ -616,6 +629,224 @@ def _probe_json(transcript):
     return json.loads(transcript, object_pairs_hook=unique_members, parse_constant=invalid_constant)
 
 
+def _ebml_vint(read, end, max_width, *, size):
+    first = read(1, end)
+    if first[0] == 0:
+        raise ValueError('encoded container mismatch')
+    width = 9 - first[0].bit_length()
+    if width > max_width:
+        raise ValueError('encoded container mismatch')
+    value = int.from_bytes(first + read(width - 1, end), 'big')
+    if size:
+        marker = 1 << (7 * width)
+        value &= marker - 1
+        if value == marker - 1:
+            raise ValueError('encoded container mismatch')
+    return value
+
+
+def _webm_file_matches(stream, file_size):
+    remaining = MAX_CONTAINER_HEADER_BYTES
+
+    def read(length, end):
+        nonlocal remaining
+        if length > remaining or length > end - stream.tell():
+            raise ValueError('encoded container mismatch')
+        data = stream.read(length)
+        if len(data) != length:
+            raise ValueError('encoded container mismatch')
+        remaining -= length
+        return data
+
+    if read(4, file_size) != b'\x1a\x45\xdf\xa3':
+        return False
+    header_size = _ebml_vint(read, file_size, 8, size=True)
+    end = stream.tell() + header_size
+    if end > file_size:
+        return False
+    doc_type = None
+    for _ in range(MAX_EBML_HEADER_ELEMENTS):
+        if stream.tell() == end:
+            break
+        element = _ebml_vint(read, end, 4, size=False)
+        length = _ebml_vint(read, end, 8, size=True)
+        element_end = stream.tell() + length
+        if element_end > end:
+            return False
+        if element == 0x4282:
+            if doc_type is not None:
+                return False
+            doc_type = read(length, end).partition(b'\x00')[0]
+        else:
+            stream.seek(element_end)
+    if stream.tell() != end:
+        raise ValueError('encoded container mismatch')
+    return doc_type == b'webm'
+
+
+def _mp4_header_matches(header):
+    return _mp4_file_matches(io.BytesIO(header), len(header))
+
+
+def _mp4_file_matches(stream, file_size):
+    """Check MP4 identity with bounded reads from one open file."""
+    offset = 0
+    read_bytes = 0
+    boxes = 0
+    fragment_boxes = {b'styp': 0, b'sidx': 0, b'prft': 0, b'moof': 0, b'mdat': 0}
+    found_type = False
+    explicit_mp4 = False
+    finalized_iso = False
+    fragment_layout = (b'moov', b'moof', b'mdat')
+    layout_position = 0
+    movie = None
+    movie_count = 0
+    media_present = False
+
+    def read_at(position, length, *, metadata=True):
+        nonlocal read_bytes
+        if metadata and length > MAX_CONTAINER_HEADER_BYTES - read_bytes:
+            return None
+        stream.seek(position)
+        data = stream.read(length)
+        if metadata:
+            read_bytes += len(data)
+        return data if len(data) == length else None
+
+    def box_extent(offset, boundary, header, *, metadata=True):
+        size = int.from_bytes(header[:4], 'big')
+        payload = offset + 8
+        if size == 1:
+            if boundary - payload < 8:
+                return None
+            extended = read_at(payload, 8, metadata=metadata)
+            if extended is None:
+                return None
+            size = int.from_bytes(extended, 'big')
+            payload += 8
+        elif size == 0:
+            size = file_size - offset
+        if size < payload - offset or size > boundary - offset:
+            return None
+        return payload, offset + size
+
+    # A finalized movie has one track with populated descriptions, timing,
+    # sample-to-chunk mapping, sizes and chunk offsets in the same sample table.
+    # FFmpeg still checks the entries and media. Read only the entry counts here.
+    table_counts = {b'stsd': (b'stsd', 4), b'stts': (b'stts', 4), b'stsc': (b'stsc', 4),
+                    b'stsz': (b'stsz', 8), b'stz2': (b'stsz', 8),
+                    b'stco': (b'stco', 4), b'co64': (b'stco', 4)}
+
+    def has_sample_table(offset, boundary, box_path):
+        nonlocal boxes
+        populated = set()
+        while offset < boundary:
+            if boxes >= MAX_CONTAINER_BOXES or boundary - offset < 8:
+                return False
+            header = read_at(offset, 8)
+            if header is None:
+                return False
+            boxes += 1
+            extent = box_extent(offset, boundary, header)
+            if extent is None:
+                return False
+            payload, offset = extent
+            kind = header[4:8]
+            if box_path:
+                if kind == box_path[0] and has_sample_table(payload, offset, box_path[1:]):
+                    return True
+            elif kind in table_counts:
+                group, skip = table_counts[kind]
+                if group in populated or offset - payload < skip + 4:
+                    return False
+                count = read_at(payload + skip, 4)
+                if count is None or not any(count):
+                    return False
+                populated.add(group)
+        return len(populated) == 5
+
+    while offset < file_size:
+        if file_size - offset < 8:
+            return False
+        if not found_type and (boxes >= MAX_CONTAINER_BOXES or read_bytes + 8 > MAX_CONTAINER_HEADER_BYTES):
+            return False
+        header = read_at(offset, 8, metadata=False)
+        if header is None:
+            return False
+        kind = header[4:8]
+        # Each frame can have a moof/mdat pair, a DASH styp and sidx, and a
+        # prft producer timestamp. Only their headers use the per-type allowance.
+        fragment = (found_type and kind in fragment_boxes and
+                    (kind != b'mdat' or fragment_boxes[b'moof'] > 0))
+        if fragment:
+            fragment_boxes[kind] += 1
+            if fragment_boxes[kind] > MAX_FRAMES:
+                return False
+        else:
+            boxes += 1
+            read_bytes += 8
+            if boxes > MAX_CONTAINER_BOXES or read_bytes > MAX_CONTAINER_HEADER_BYTES:
+                return False
+        extent = box_extent(offset, file_size, header, metadata=not fragment)
+        if extent is None:
+            return False
+        payload, end = extent
+        if kind == b'ftyp':
+            if found_type or end - payload < 8 or (end - payload) % 4:
+                return False
+            type_data = read_at(payload, end - payload)
+            if type_data is None:
+                return False
+            major = type_data[:4]
+            compatible = {type_data[index:index + 4] for index in range(8, len(type_data), 4)}
+            mp4_versions = {b'mp41', b'mp42'}
+            fragment_iso_bases = {b'iso5', b'iso6', b'iso7', b'iso8', b'iso9'}
+            iso_bases = {b'isom', b'iso2', b'iso3', b'iso4'} | fragment_iso_bases
+            iso_major = major in iso_bases
+            explicit_mp4 = major in mp4_versions or (
+                (iso_major or major == b'avc1') and bool(compatible & mp4_versions))
+            if not (explicit_mp4 or iso_major or (major == b'avc1' and compatible & iso_bases)):
+                return False
+            # Recordings finalized after fragmentation can retain an ISO 5
+            # or later brand. Earlier generic ISO/AVC brands by themselves
+            # also describe ordinary 3GP with an overridden major brand.
+            finalized_iso = major in fragment_iso_bases or bool(compatible & fragment_iso_bases)
+            found_type = True
+        elif not found_type and kind not in (b'free', b'skip', b'wide'):
+            return False
+        else:
+            if layout_position < len(fragment_layout) and kind == fragment_layout[layout_position]:
+                layout_position += 1
+            if kind == b'moov':
+                movie_count += 1
+                movie = (payload, end)
+            elif kind == b'mdat' and payload < end:
+                media_present = True
+        offset = end
+    if not found_type:
+        return False
+    if explicit_mp4 or layout_position == len(fragment_layout):
+        return True
+    return (finalized_iso and movie_count == 1 and media_present and
+            has_sample_table(*movie, (b'trak', b'mdia', b'minf', b'stbl')))
+
+
+def _check_container_header(path, container):
+    # ffprobe reports broad demuxer families for both profiles. Read only the
+    # private snapshot's bounded format identity, never a file name or tags.
+    # Unbuffered reads keep the byte budget independent of skipped payloads.
+    with path.open('rb', buffering=0) as stream:
+        file_size = os.fstat(stream.fileno()).st_size
+        if container == 'mp4':
+            matches = _mp4_file_matches(stream, file_size)
+        elif container == 'webm':
+            matches = _webm_file_matches(stream, file_size)
+        else:
+            matches = False
+    if not matches:
+        raise ValueError('encoded container mismatch')
+
+
 def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, cancel=None, diagnostics=None):
     """Probe ALL streams, enumerate presentation timestamps and strictly decode."""
     validate_request(request)
@@ -711,6 +942,7 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
         raise ValueError('strict decode diagnostics were truncated')
     if decoded['stderr'].strip():
         raise ValueError('strict decode reported errors')
+    _check_container_header(path, profile['container'])
     pixel_checks = []
     if root is not None:
         _snapshot(request, root, None)
