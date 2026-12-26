@@ -15,6 +15,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import unicodedata
 import zipfile
 
 from asset_library import read_source_bytes
@@ -35,6 +36,23 @@ def version_patch(version):
 def _file_reference(document, payload, path):
     return dict(kind=document['kind'], id=document['id'], version=document['version'],
                 path=path, sha256=hashlib.sha256(payload).hexdigest())
+
+
+def _validate_snapshot_paths(paths):
+    """Reject inventories that cannot be stored as portable file trees."""
+    folded_paths = set()
+    for path in paths:
+        parts = portable_path(path).split('/')
+        require(all(len(part.encode('utf-8')) <= 255 for part in parts),
+                'Snapshot path component exceeds 255 UTF-8 bytes.', 'SCENE3D_SNAPSHOT_PATH')
+        folded = unicodedata.normalize('NFC', path).casefold()
+        require(folded not in folded_paths, 'Snapshot contains portable path aliases.',
+                'SCENE3D_SNAPSHOT_PATH')
+        folded_paths.add(folded)
+    for path in folded_paths:
+        parts = path.split('/')
+        require(all('/'.join(parts[:i]) not in folded_paths for i in range(1, len(parts))),
+                'Snapshot file path is also a directory.', 'SCENE3D_SNAPSHOT_PATH')
 
 
 def _admit_destination(destination):
@@ -383,6 +401,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
     total = sum(map(len, files.values()))
     require(total <= min(max_bytes, project['budgets']['max_bytes']) and len(files) <= project['budgets']['max_files'],
             'Snapshot exceeds project file/byte budgets.', 'SCENE3D_SNAPSHOT_LIMIT')
+    _validate_snapshot_paths(files)
     def snapshot_receipt():
         return dict(destination=str(destination), project_sha256=hashlib.sha256(files['project.json']).hexdigest(),
                     project_version=project['version'], active_scene=active_scene,

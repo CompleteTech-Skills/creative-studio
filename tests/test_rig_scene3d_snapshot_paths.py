@@ -1,0 +1,71 @@
+"""Snapshot path inventories must be representable before staging."""
+from copy import deepcopy
+import hashlib
+from pathlib import Path
+import tempfile
+import unittest
+
+from rig_errors import RigError
+from scene3d_example import build_example
+from scene3d_graph import SceneGraph
+from scene3d_snapshot import snapshot_project
+
+
+class SnapshotPaths(unittest.TestCase):
+    def test_invalid_new_paths_are_rejected_before_staging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'source'
+            bundle = build_example(source)
+            before = {p.relative_to(source): p.read_bytes() for p in source.rglob('*') if p.is_file()}
+            document = deepcopy(bundle['documents']['example-animation.json'])
+            document['version'] = '2.0.0'
+            cases = [
+                {'extra_payloads': {'triangle.obj/new.json': b'x'}},
+                {'extra_payloads': {'TRIANGLE.OBJ/new.json': b'x'}},
+                {'extra_payloads': {'x' * 305: b'x'}},
+                {'extra_payloads': {'x' * 256 + '/file': b'x'}},
+                {'extra_payloads': {'é' * 128: b'x'}},
+                {'extra_payloads': {'a': b'x', 'A/b': b'y'}},
+                {'extra_payloads': {'triangle.OBJ': b'x'}},
+                {'derived_documents': {'triangle.obj/new.json': document}},
+                {'derived_documents': {'x' * 305: document}},
+            ]
+            for kwargs in cases:
+                with self.subTest(kwargs=kwargs):
+                    with self.assertRaises(RigError) as caught:
+                        snapshot_project(source, root / 'rejected', **kwargs)
+                    self.assertEqual(caught.exception.report['code'], 'SCENE3D_SNAPSHOT_PATH')
+                    self.assertNotIn(str(root), str(caught.exception.report))
+                    self.assertEqual(sorted(p.name for p in root.iterdir()), ['source'])
+            self.assertEqual(before, {p.relative_to(source): p.read_bytes() for p in source.rglob('*') if p.is_file()})
+
+    def test_graph_generated_path_conflict_is_rejected_before_staging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'source'
+            bundle = build_example(source)
+            graph = SceneGraph.from_bundle(bundle, 'example-scene.json')
+            digest = hashlib.sha256((source / 'project.json').read_bytes()).hexdigest()
+            with self.assertRaises(RigError):
+                snapshot_project(source, root / 'rejected', graph, scene_path='example-scene.json',
+                                 expected_project_sha256=digest,
+                                 extra_payloads={'versions/example-scene/1.0.1.json/child': b'x'})
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ['source'])
+
+    def test_255_byte_component_and_existing_bytes_survive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'source'
+            bundle = build_example(source)
+            path = 'x' * 255
+            receipt = snapshot_project(source, root / 'published', extra_payloads={path: b'exact'})
+            self.assertEqual((root / 'published' / path).read_bytes(), b'exact')
+            for name in bundle['inventory']:
+                if name != 'project.json':
+                    self.assertEqual((root / 'published' / name).read_bytes(), (source / name).read_bytes())
+            self.assertEqual(receipt['inventory'][path]['sha256'], hashlib.sha256(b'exact').hexdigest())
+
+
+if __name__ == '__main__':
+    unittest.main()

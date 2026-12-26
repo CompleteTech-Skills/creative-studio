@@ -138,6 +138,9 @@ derived prefab clips can be supplied as exact additional payloads/documents.
 When publishing a graph edit through the API, pass the exact source
 `project.json` digest from the bundle used to prepare the graph as
 `expected_project_sha256`. An unedited snapshot can omit this argument.
+Before staging, snapshots reject file/directory conflicts and case-insensitive
+path aliases, and limit each path component to 255 UTF-8 bytes. These failures
+report `SCENE3D_SNAPSHOT_PATH` without creating a staging directory.
 
 Publication uses the shared exclusive native rename. A racing file, symlink or
 empty directory remains intact. Unsupported exclusive filesystems fail closed.
