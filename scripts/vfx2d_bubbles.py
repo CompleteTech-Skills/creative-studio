@@ -193,8 +193,7 @@ def _fit(paragraphs, area, font, size):
         raise ValueError('text is empty')
     top, bottom = max(inked) / font.unit, min(0, min(inked)) / font.unit
     width, height = area.right - area.left, area.bottom - area.top
-    largest = min(MAX_FONT, math.floor(height / max(.7, top - bottom)))
-    for each in range(largest, MIN_FONT - 1, -1) if size is None else (size,):
+    for each in range(MAX_FONT, MIN_FONT - 1, -1) if size is None else (size,):
         limit = width / each * font.unit
         lines = _wrap(paragraphs, font.widths, limit)
         if lines and ((len(lines) - 1) * LINE_HEIGHT + top - bottom) * each <= height:
@@ -256,6 +255,21 @@ def _rounded(rect, radius):
 
 def _circle(x, y, radius):
     return _rounded(Rect(x - radius, y - radius, x + radius, y + radius), radius)
+
+
+def _dot(x, y, radius):
+    """Use finer arcs for tail dots so their stroke reaches the computed tip."""
+    # Each control point is the intersection of the tangents at the arc ends.
+    # With 32 arcs the maximum radial error is below 0.002 px at a 120 px radius.
+    count = 32
+    angle = math.tau / count
+    control = radius / math.cos(angle / 2)
+    steps = []
+    for index in range(1, count + 1):
+        middle, end = (index - .5) * angle, index * angle
+        steps.append((x + control * math.cos(middle), y + control * math.sin(middle),
+                      x + radius * math.cos(end), y + radius * math.sin(end)))
+    return Ring(steps[-1][2:], tuple(steps))
 
 
 def _around(rect, radius, count):
@@ -403,7 +417,7 @@ def _tail(style, body, side, speaker, frame, outline):
     if biggest < smallest or front < outer + min_gap:
         raise ValueError('no room for the dots of a thought tail: move the bubble away from speaker_xy '
                          'or use a thinner outline')
-    rings = [_circle(*center, radius - outline) for center, radius in reversed(dots)]
+    rings = [_dot(*center, radius - outline) for center, radius in reversed(dots)]
     return rings, tip_from(*dots[0])
 
 

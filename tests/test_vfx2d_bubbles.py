@@ -155,6 +155,15 @@ class TailTests(unittest.TestCase):
                     before = [math.floor(160 + 85.5 * math.cos(angle)), math.floor(100 + 85.5 * math.sin(angle))]
                     self.assertGreater(max(alpha.crop((before[0] - 1, before[1] - 1, before[0] + 2, before[1] + 2)).tobytes()), 250)
 
+    def test_large_thought_dot_stroke_ends_at_the_speaker(self):
+        speaker = (1613, 1027)
+        svg, _, record = draw('Hm', style='thought', frame=(1800, 1100), bubble_rect=(0, 0, 1006, 1006),
+                              speaker_xy=speaker, outline=3)
+        self.assertEqual(record['tail_tip'], list(speaker))
+        stroke = ElementTree.fromstring(svg).find('{http://www.w3.org/2000/svg}path')
+        last_dot = paths(svg)[0][-1]
+        self.assertAlmostEqual(gap(edges([last_dot]), *speaker), float(stroke.get('stroke-width')) / 2, delta=.05)
+
     def test_thought_tail_uses_the_clearance_of_its_last_dot(self):
         frame, rect = (1280, 720), (900, 350, 1240, 700)
         for speaker in ((60, 700), (24, 711)):
@@ -295,7 +304,7 @@ class TextTests(unittest.TestCase):
 
     def test_chosen_size_is_the_largest_that_fits(self):
         for style in STYLES:
-            for text in (self.TEXT, 'Hi', 'jj', 'M\nM\nM'):
+            for text in (self.TEXT, 'Hi', 'jj', 'x', '.', 'M\nM\nM'):
                 size = draw(text, style=style)[2]['font_size']
                 self.assertEqual(draw(text, style=style, font_size=size)[2]['font_size'], size)
                 with self.assertRaisesRegex(ValueError, f'does not fit its bubble at font size {size + 1}'):
