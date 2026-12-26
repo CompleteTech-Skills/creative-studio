@@ -421,8 +421,12 @@ def master(signal, path, settings):
     message = ('The mix cannot reach the loudness target below the peak ceiling. '
                'Choose a lower target or a higher ceiling.')
     if gain_db == MAX_GAIN_DB and error > TOLERANCE_LU:
-        message = (f'The mix cannot reach the loudness target within the {MAX_GAIN_DB:g} dB gain limit. '
-                   'Choose a lower target.')
+        if min(edges) == UNITY:
+            message = (f'The mix cannot reach the loudness target within the {MAX_GAIN_DB:g} dB gain limit. '
+                       'Choose a lower target.')
+        elif before['lufs_approx'] + MAX_GAIN_DB < target - TOLERANCE_LU:
+            message = (f'The mix cannot reach the loudness target below the peak ceiling and within '
+                       f'the {MAX_GAIN_DB:g} dB gain limit. Choose a lower target.')
     _need(abs(error) <= TOLERANCE_LU, 'AUDIO_TARGET_UNREACHABLE',
           message, expected=target, observed=_rounded(loudness))
     return {'version': VERSION, 'processor_sha256': processor_sha256(),

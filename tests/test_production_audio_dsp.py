@@ -485,6 +485,43 @@ class AudioDspTests(unittest.TestCase):
         self.assertNotIn('higher ceiling', report['message'])
         self.assertFalse(output.exists())
 
+    def test_ceiling_blocked_target_names_the_peak_ceiling_and_suggests_a_higher_ceiling(self):
+        click = [0] * RATE
+        click[3000] = 20000
+        for name, values, target, ceiling in (
+            ('loud-tone', tone(997, 30000, 1), -5, -20),
+            ('sparse-click', click, -16, -1),
+        ):
+            with self.subTest(case=name):
+                source = write_wav(self.home / f'{name}.wav', values)
+                output = self.home / f'{name}-limited.wav'
+                with self.assertRaises(RigError) as caught:
+                    dsp.master_wav(source, output, target_lufs=target, ceiling_dbfs=ceiling)
+                report = caught.exception.report
+                self.assertEqual('AUDIO_TARGET_UNREACHABLE', report['code'])
+                self.assertIn('peak ceiling', report['message'])
+                self.assertIn('higher ceiling', report['message'])
+                self.assertNotIn('40 dB gain limit', report['message'])
+                self.assertFalse(output.exists())
+        quiet_spike = tone(997, 16, 1)
+        quiet_spike[3000] = 300
+        for name, values, target, ceiling in (
+            ('quiet-with-spike', quiet_spike, -16, -1),
+            ('quiet-low-ceiling', tone(997, 50, 1), -16, -20),
+        ):
+            with self.subTest(case=name):
+                source = write_wav(self.home / f'{name}.wav', values)
+                output = self.home / f'{name}-limited.wav'
+                with self.assertRaises(RigError) as caught:
+                    dsp.master_wav(source, output, target_lufs=target, ceiling_dbfs=ceiling)
+                report = caught.exception.report
+                self.assertEqual('AUDIO_TARGET_UNREACHABLE', report['code'])
+                self.assertIn('peak ceiling', report['message'])
+                self.assertIn('40 dB gain limit', report['message'])
+                self.assertIn('lower target', report['message'])
+                self.assertNotIn('higher ceiling', report['message'])
+                self.assertFalse(output.exists())
+
     def test_wav_duration_limit_applies_to_both_commands(self):
         short = write_wav(self.home / 'short.wav', [0] * RATE)
         long = write_wav(self.home / 'long.wav', [0] * (RATE + 1))
@@ -710,6 +747,9 @@ class ProductionMasteringTests(unittest.TestCase):
                                       '--target-lufs', '-5', '--ceiling-dbfs', '-20')
         self.assertEqual(2, status)
         self.assertIn('cannot reach the loudness target', errors)
+        self.assertIn('peak ceiling', errors)
+        self.assertIn('higher ceiling', errors)
+        self.assertNotIn('40 dB gain limit', errors)
         self.assertNotIn(self.home.name, errors)
         self.assertEqual('partial', self.manifest(output)['status'])
         self.assertFalse((output / 'audio.wav.partial').exists())
