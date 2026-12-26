@@ -117,7 +117,7 @@
   },
   "api_probe_count": 14,
   "crlf_summary": "crlf-summary.json",
-  "crlf_summary_sha256": "d4d9716b02715532ba18a59c6b913dfee320ae3340b3fb45e074045744c8895c",
+  "crlf_summary_sha256": "392be0ffa2364ae2718fcbe3b7d0415e9777d5d1bdbf5c8a7640ea4a580f0a95",
   "runtime_source_unchanged_from": "7cff19f4d3d7c3c4c83f1a309f3a9300b6f9d941",
   "previous_ci_history": {
     "head": "7cff19f4d3d7c3c4c83f1a309f3a9300b6f9d941",
@@ -130,5 +130,10 @@
   "actual_native_windows_execution": false,
   "actual_solver_execution": null,
   "fresh_exact_head_review": "pending",
-  "new_head_ci": "not published; pending separate push lease"
+  "new_head_ci": "not published; pending separate push lease",
+  "original_crlf_summary": {
+    "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+    "sha256": "d4d9716b02715532ba18a59c6b913dfee320ae3340b3fb45e074045744c8895c"
+  },
+  "sanitization_receipt": "tests/results/evidence-path-sanitization-1185.json"
 }

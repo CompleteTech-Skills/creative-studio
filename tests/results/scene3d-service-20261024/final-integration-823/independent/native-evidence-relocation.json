@@ -9,12 +9,17 @@
     {
       "original": "tests/results/scene3d-service-20261024/final-integration-823/independent/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_blender_reopens_and_deforms/blender.json",
       "relocated": "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/blender-reopen/blender.json",
-      "sha256": "284a22b0b99a318c44a1a1f31c61945fd163e3e75b87a50a6814f506fab451fd"
+      "sha256": "049b4142be6ce450e68bae17bbf7d8ef4741f8d8392e807cc663cc145c04b695",
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "284a22b0b99a318c44a1a1f31c61945fd163e3e75b87a50a6814f506fab451fd"
+      }
     },
     {
       "original": "tests/results/scene3d-service-20261024/final-integration-823/independent/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_threejs_vertex_comparison/browser-rest.json",
       "relocated": "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/browser-vertices/browser-rest.json",
       "sha256": "6d4e82c89549250140bed61149a1fae7b07d0124e829a0a555b87aba3f306304"
     }
-  ]
+  ],
+  "sanitization_receipt": "tests/results/evidence-path-sanitization-1185.json"
 }

@@ -171,9 +171,13 @@
       ],
       "exit_code": 0,
       "elapsed_seconds": 14.279823872027919,
-      "log": "tests/results/physics-backends-20261024/blender-probe.log",
-      "sha256": "81a92af8d397a98972651e8adc5bb79cba4972a6dce551f29092a6e0d4177aac",
-      "bytes": 9005
+      "log": "tests/results/physics-backends-20261024/historical-acf0531/blender-probe.log",
+      "sha256": "0607e68f653def5d3ab01cf4685017341054b73dbee5a0165b04fd0f48aa29b0",
+      "bytes": 9005,
+      "original_log": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "81a92af8d397a98972651e8adc5bb79cba4972a6dce551f29092a6e0d4177aac"
+      }
     },
     {
       "name": "pybullet-probe",
@@ -190,9 +194,13 @@
       ],
       "exit_code": 0,
       "elapsed_seconds": 5.21375915594399,
-      "log": "tests/results/physics-backends-20261024/pybullet-probe.log",
-      "sha256": "845798b83d7985008f73c39db78b0eb42a6977e9f63c166e388523afd06dbb36",
-      "bytes": 5853
+      "log": "tests/results/physics-backends-20261024/historical-acf0531/pybullet-probe.log",
+      "sha256": "d322ab57322b7135e1b4d5f17b820e23f30ed9308a464a3020d4a07ddfb64e20",
+      "bytes": 5853,
+      "original_log": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "845798b83d7985008f73c39db78b0eb42a6977e9f63c166e388523afd06dbb36"
+      }
     },
     {
       "name": "blender-demo",
@@ -324,5 +332,6 @@
     "Unsigned retained execution evidence; no human or production-art approval.",
     "Solver continuation/checkpoint restart unsupported.",
     "Other physics categories and generalized rigid-body requirements remain open."
-  ]
+  ],
+  "sanitization_receipt": "tests/results/evidence-path-sanitization-1185.json"
 }

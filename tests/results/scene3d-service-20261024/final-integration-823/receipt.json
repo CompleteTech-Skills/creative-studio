@@ -51,6 +51,7 @@
     "python": "/tmp/hatch-strict-jpeg-env/bin/python",
     "three": "0.180.0"
   },
+  "sanitization_receipt": "tests/results/evidence-path-sanitization-1185.json",
   "schema_version": 1,
   "source_sha256": {
     ".github/workflows/scene3d-service.yml": "b8347861e0c53824fb11c42cdc555b19936f998ea5e86e5c583fbd32e633cbab",
@@ -87,12 +88,20 @@
     "astra-review.md": {
       "bytes": 7919,
       "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823.md",
-      "sha256": "e8e97688c0fb1c712a2efa6ac4d0bc1f88e5493328774481627f7c7617a57ab1"
+      "sha256": "01f85f60afa87d211a802f5be36bc7f4d1c4b983f73a2df8d3d180ad936897b8",
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "e8e97688c0fb1c712a2efa6ac4d0bc1f88e5493328774481627f7c7617a57ab1"
+      }
     },
     "astra-verification.json": {
       "bytes": 7278,
       "original_path": "/tmp/xxxxxxxxxxx/review-scene60-823-verification.json",
-      "sha256": "b7e06639aaa103fe27161def541ab94ba968165894920a7e5e91462eab68f4b3"
+      "sha256": "f0a8d2717f2b126e7213585a6f617dc7afcd385375610fbd94a5f4c85e1c6c0f",
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "b7e06639aaa103fe27161def541ab94ba968165894920a7e5e91462eab68f4b3"
+      }
     },
     "independent/review-scene60-823-depth.json": {
       "bytes": 284,

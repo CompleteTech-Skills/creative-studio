@@ -49,7 +49,8 @@ CI checks added text lines for absolute home-directory paths, including any
 added lines in existing receipts.
 The evidence path guard also supports `python scripts/check_evidence_paths.py --tracked`
 to scan tracked working-tree files for restricted folder names, including raw binary
-content and ZIP, TAR and gzip members. Zstandard-compressed Blender data needs a
+content and ZIP, TAR and gzip members. It checks symbolic link targets as text
+and scans submodule entries by name. Zstandard-compressed Blender data needs a
 separate decompression check; the standard-library guard cannot inspect it.
 
 The existing workflow files define independent 2D, rig/native and Model3D gates.

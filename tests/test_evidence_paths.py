@@ -1,20 +1,36 @@
-"""Exercise the CLI against synthetic commits in an isolated Git repository."""
+"""Exercise the guard against synthetic files and commits in an isolated Git repository."""
 
+import binascii
+from contextlib import chdir, redirect_stderr
+import hashlib
+import io
+import json
 from pathlib import Path
-import zipfile
+import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+import zipfile
 
 
 CHECK = Path(__file__).resolve().parents[1] / "scripts" / "check_evidence_paths.py"
+sys.path.insert(0, str(CHECK.parent))
+import check_evidence_paths as guard
+
+
+SYNTHETIC_NAMES = (b"faux-folder", b"mocked-build-evidence-cache")
 RECEIPT = "tests/results/synthetic/receipt.log"
 ACCOUNT = "synthetic-operator"
 LINUX = "/home/" + ACCOUNT + "/artifact"
 MACOS = "/Users/" + ACCOUNT + "/artifact"
 ROOT = "/root" + "/" + "synthetic-artifact"
 WINDOWS = "\\".join(("C:", "Users", ACCOUNT, "artifact"))
+ROOT_DIR = CHECK.parent.parent
+RESULTS = ROOT_DIR / "tests" / "results"
+SANITIZATION = RESULTS / "evidence-path-sanitization-1185.json"
 
 
 class EvidencePathGuard(unittest.TestCase):
@@ -49,6 +65,14 @@ class EvidencePathGuard(unittest.TestCase):
             [sys.executable, str(CHECK), base, head], cwd=self.repo,
             capture_output=True, text=True, check=False,
         )
+
+    def scan_tracked(self, directory=None):
+        digests = {name[:1]: {len(name): hashlib.sha256(name).digest()} for name in SYNTHETIC_NAMES}
+        errors = io.StringIO()
+        with chdir(self.repo if directory is None else directory), redirect_stderr(errors):
+            with patch.object(guard, "FOLDER_DIGESTS", digests), patch.object(sys, "argv", [str(CHECK), "--tracked"]):
+                status = guard.main()
+        return status, errors.getvalue()
 
     def test_rejects_added_local_paths_across_committed_files(self):
         escaped_windows = WINDOWS.replace("\\", "\\\\")
@@ -89,29 +113,90 @@ class EvidencePathGuard(unittest.TestCase):
         self.assertNotIn(ACCOUNT, result.stderr)
 
     def test_tracked_scan_rejects_names_without_disclosing_them(self):
-        names = [bytes.fromhex(value) for value in (
-            "68617463682d666c656574", "68617463682d636f6f7264696e6174696f6e2d3230323631313132")]
-        for name in names:
+        self.write("blob.bin", "clean")
+        self.git("add", "blob.bin")
+        for name in SYNTHETIC_NAMES:
             with self.subTest(length=len(name)):
                 path = self.repo / "blob.bin"
-                path.write_bytes(b"prefix" + name + b"suffix")
-                self.git("add", "blob.bin")
-                result = subprocess.run([sys.executable, str(CHECK), "--tracked"], cwd=self.repo,
-                                        capture_output=True)
-                self.assertEqual(result.returncode, 1)
-                self.assertNotIn(name, result.stdout + result.stderr)
-                path.write_bytes(b"clean")
-                self.git("add", "blob.bin")
+                path.write_bytes(b"\x00prefix" + name + b"suffix")
+                status, errors = self.scan_tracked()
+                self.assertEqual(status, 1, errors)
+                self.assertNotIn(name.decode(), errors)
+
+    def test_fixtures_do_not_encode_restricted_names_in_hex(self):
+        source = Path(__file__).read_bytes()
+        for literal in re.findall(rb"""(?i)["']((?:[0-9a-f]{2})+)["']""", source):
+            self.assertFalse(guard.contains_folder(binascii.unhexlify(literal)),
+                             "Fixture source contains an encoded restricted name.")
 
     def test_tracked_scan_checks_compressed_members(self):
-        name = bytes.fromhex("68617463682d666c656574")
+        name = SYNTHETIC_NAMES[0]
         with zipfile.ZipFile(self.repo / "evidence.zip", "w", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("receipt.txt", b"path/" + name)
         self.git("add", "evidence.zip")
-        result = subprocess.run([sys.executable, str(CHECK), "--tracked"], cwd=self.repo,
-                                capture_output=True)
-        self.assertEqual(result.returncode, 1)
-        self.assertNotIn(name, result.stdout + result.stderr)
+        self.assertNotIn(name, (self.repo / "evidence.zip").read_bytes())
+        status, errors = self.scan_tracked()
+        self.assertEqual(status, 1, errors)
+        self.assertNotIn(name.decode(), errors)
+
+    def test_tracked_scan_checks_compressed_tar_link_targets(self):
+        name = SYNTHETIC_NAMES[0].decode()
+        for link_type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+            with self.subTest(link_type=link_type):
+                with tarfile.open(self.repo / "evidence.tar.gz", "w:gz") as archive:
+                    link = tarfile.TarInfo("receipt.txt")
+                    link.type = link_type
+                    link.linkname = f"{name}/missing.txt"
+                    archive.addfile(link)
+                self.git("add", "evidence.tar.gz")
+                status, errors = self.scan_tracked()
+                self.assertEqual(status, 1, errors)
+                self.assertNotIn(name, errors)
+
+    def test_tracked_scan_uses_symlink_target_text_for_dangling_link(self):
+        self.git("config", "core.symlinks", "true")
+        link = self.repo / "receipt-link"
+        try:
+            link.symlink_to("missing.txt")
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"Symlink creation unavailable: {exc}")
+        self.git("add", "receipt-link")
+        self.assertEqual(self.scan_tracked(), (0, ""))
+
+        name = SYNTHETIC_NAMES[0].decode()
+        link.unlink()
+        link.symlink_to(f"{name}/missing.txt")
+        status, errors = self.scan_tracked()
+        self.assertEqual(status, 1, errors)
+        self.assertNotIn(name, errors)
+
+    def test_tracked_scan_checks_plain_file_symlink_checkout(self):
+        self.git("config", "core.symlinks", "false")
+        name = SYNTHETIC_NAMES[0].decode()
+        target = f"{name}/missing.txt"
+        self.write("receipt-link", target)
+        oid = self.git("hash-object", "-w", "receipt-link")
+        self.git("update-index", "--add", "--cacheinfo", f"120000,{oid},receipt-link")
+        self.git("checkout-index", "--force", "receipt-link")
+        self.assertFalse((self.repo / "receipt-link").is_symlink())
+        status, errors = self.scan_tracked()
+        self.assertEqual(status, 1, errors)
+        self.assertNotIn(name, errors)
+
+    def test_tracked_scan_checks_whole_checkout_from_subdirectory(self):
+        self.write("root-receipt.txt", SYNTHETIC_NAMES[0].decode())
+        self.git("add", "root-receipt.txt")
+        status, errors = self.scan_tracked(self.repo / "tests")
+        self.assertEqual(status, 1, errors)
+
+    def test_tracked_scan_checks_submodule_name_without_opening_it(self):
+        name = SYNTHETIC_NAMES[0].decode()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{self.base},clean-module")
+        self.assertEqual(self.scan_tracked(), (0, ""))
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{self.base},{name}")
+        status, errors = self.scan_tracked()
+        self.assertEqual(status, 1, errors)
+        self.assertNotIn(name, errors)
 
     def test_tracked_scan_accepts_clean_repository(self):
         result = subprocess.run([sys.executable, str(CHECK), "--tracked"], cwd=self.repo,
@@ -122,3 +207,83 @@ class EvidencePathGuard(unittest.TestCase):
         result = self.scan("synthetic-missing-ref")
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("synthetic-missing-ref", result.stderr)
+
+
+class SanitizedEvidenceBindings(unittest.TestCase):
+    def setUp(self):
+        receipt = self.load_json(SANITIZATION)
+        self.base = receipt["base_commit"]
+        self.receipt_files = {item["path"]: item for item in receipt["files"]}
+
+    def load_json(self, path):
+        return json.loads(path.read_bytes())
+
+    def assert_binding(self, record, path, digest, original):
+        relative = path.relative_to(ROOT_DIR).as_posix()
+        data = path.read_bytes()
+        actual_digest = hashlib.sha256(data).hexdigest()
+        self.assertEqual(digest, actual_digest, relative)
+        self.assertEqual(record["sanitization_receipt"], SANITIZATION.relative_to(ROOT_DIR).as_posix())
+        entry = self.receipt_files[relative]
+        self.assertEqual((entry["after_sha256"], entry["after_bytes"]), (actual_digest, len(data)))
+        self.assertEqual(original, {"commit": self.base, "sha256": entry["before_sha256"]})
+
+    def test_relocation_record_verifies_each_retained_file(self):
+        path = RESULTS / "scene3d-service-20261024/final-integration-823/independent/native-evidence-relocation.json"
+        record = self.load_json(path)
+        for entry in record["files"]:
+            with self.subTest(path=entry["relocated"]):
+                evidence = ROOT_DIR / entry["relocated"]
+                if entry["relocated"].endswith("/blender-reopen/blender.json"):
+                    self.assert_binding(record, evidence, entry["sha256"], entry.get("original_evidence"))
+                else:
+                    self.assertEqual(entry["sha256"], hashlib.sha256(evidence.read_bytes()).hexdigest())
+
+    def test_pybullet_acceptance_binds_adjacent_manifest(self):
+        physics = RESULTS / "physics-backends-20261024"
+        for folder in (physics, physics / "historical-acf0531"):
+            with self.subTest(folder=folder.name):
+                demo = folder / "pybullet-demo"
+                record = self.load_json(demo / "acceptance.json")
+                self.assert_binding(record, demo / "cache/cache.json", record["cache_manifest_sha256"],
+                                    record.get("original_cache_manifest"))
+
+    def test_physics_validation_binds_retained_probe_logs(self):
+        physics = RESULTS / "physics-backends-20261024"
+        for folder in (physics, physics / "historical-acf0531"):
+            record = self.load_json(folder / "validation.json")
+            for name in ("blender-probe", "pybullet-probe"):
+                with self.subTest(folder=folder.name, probe=name):
+                    log = folder / f"{name}.log"
+                    item = next(entry for entry in record["results"] if entry["name"] == name)
+                    self.assert_binding(record, log, item["sha256"], item.get("original_log"))
+                    self.assertEqual(ROOT_DIR / item["log"], log)
+                    self.assertEqual(item["bytes"], log.stat().st_size)
+
+    def test_scene_receipt_binds_retained_review_records(self):
+        scene = RESULTS / "scene3d-service-20261024/final-integration-823"
+        record = self.load_json(scene / "receipt.json")
+        for name in ("astra-review.md", "astra-verification.json"):
+            with self.subTest(name=name):
+                entry = record["stored_evidence"][name]
+                self.assert_binding(record, scene / name, entry["sha256"], entry.get("original_evidence"))
+
+    def test_native_texture_verification_binds_retained_input_inventory(self):
+        texture = RESULTS / "native-texture-integrity-20261024"
+        inventory = texture / "png-corrected-frozen-inputs.json"
+        for name in ("png-corrected-verification.json", "verification.json"):
+            with self.subTest(name=name):
+                record = self.load_json(texture / name)
+                entry = record["artifacts"][inventory.relative_to(ROOT_DIR).as_posix()]
+                self.assert_binding(record, inventory, entry["sha256"], entry.get("original_evidence"))
+        artifact = texture / "png-corrected-verification.json"
+        record = self.load_json(texture / "verification.json")
+        entry = record["artifacts"][artifact.relative_to(ROOT_DIR).as_posix()]
+        self.assert_binding(record, artifact, entry["sha256"], entry.get("original_evidence"))
+        self.assertEqual(entry["bytes"], artifact.stat().st_size)
+
+    def test_physics_provenance_binds_retained_crlf_summary(self):
+        folder = RESULTS / "physics-contracts-20261024/provenance-integration"
+        record = self.load_json(folder / "verification.json")
+        self.assert_binding(record, folder / record["crlf_summary"], record["crlf_summary_sha256"],
+                            record.get("original_crlf_summary"))
