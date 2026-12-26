@@ -4,7 +4,7 @@
 Example: python scripts/groom_textures.py output --seed 7 --strand-count 80
 The PNG top row is the root (v=0); the bottom row is the tip. Opacity and
 root_tip_id are 8-bit grayscale; the other maps are RGB. Flow encodes the
-root-to-tip direction in image coordinates (R=x, G=y, B=0), remapped from
+root-to-tip direction in image-pixel coordinates (R=x, G=y, B=0), remapped from
 [-1,1] to [0,1]. The normal is tangent-space OpenGL (+Y green), with +Y
 opposite image-down. Treat these three maps as linear data. Albedo is an sRGB
 brown gradient with a darker root; use opacity separately for the cutout.
@@ -13,11 +13,14 @@ PNG compression bytes can differ between library versions or platforms.
 Width must be at least 3. If the sampled strands produce no visible 8-bit
 opacity, generation fails; increase the resolution or strand count, or try
 another seed.
+The CLI refuses existing output names, including symlinks. A write error can
+leave a partial set; remove those files before retrying.
 """
 from __future__ import annotations
 
 import argparse
 import io
+import os
 from pathlib import Path
 
 import numpy as np
@@ -82,6 +85,7 @@ def generate_textures(*, width=256, height=512, seed=0, strand_count=80):
     if not np.any(np.rint(np.clip(opacity, 0, 1) * 255)):
         raise ValueError('sampled strands produce empty opacity; increase resolution or strand count, or try another seed')
     slope = np.divide(slope_sum, weight, out=np.zeros_like(weight), where=weight > 1e-12)
+    slope *= (width - 1) / (height - 1)
     length = np.sqrt(1 + slope * slope)
     flow = np.stack((.5 + .5 * slope / length, .5 + .5 / length,
                      np.full_like(opacity, .5)), axis=2)
@@ -113,9 +117,17 @@ def main():
         maps = generate_textures(width=args.width, height=args.height, seed=args.seed, strand_count=args.strand_count)
     except ValueError as exc:
         parser.error(str(exc))
-    args.output.mkdir(parents=True, exist_ok=True)
-    for name, data in maps.items():
-        (args.output / (name + '.png')).write_bytes(data)
+    try:
+        args.output.mkdir(parents=True, exist_ok=True)
+        paths = {args.output / (name + '.png'): data for name, data in maps.items()}
+        for path in paths:
+            if os.path.lexists(path):
+                raise FileExistsError(f'output already exists: {path}')
+        for path, data in paths.items():
+            with path.open('xb') as output:
+                output.write(data)
+    except OSError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == '__main__':

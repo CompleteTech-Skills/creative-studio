@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -22,6 +23,64 @@ def pixels(data):
 
 
 class GroomTextureTests(unittest.TestCase):
+    def test_flow_follows_strand_in_image_pixels(self):
+        for width, height in ((1024, 64), (128, 512)):
+            with self.subTest(width=width, height=height):
+                maps = groom.generate_textures(width=width, height=height, seed=0, strand_count=1)
+                alpha = pixels(maps['alpha_opacity'])
+                flow = pixels(maps['flow_map'])
+                column = int(alpha[0].argmax())
+                self.assertGreater(alpha[0, column], 0)
+                rng = np.random.default_rng(0)
+                rng.uniform(.08, .92)  # center
+                bend = rng.uniform(-.10, .10)
+                wave = rng.uniform(-.025, .025)
+                phase = rng.uniform(0, 2 * np.pi)
+                slope = (bend + np.pi * wave * np.cos(phase)) * (width - 1) / (height - 1)
+                expected = np.array([slope, 1]) / np.hypot(slope, 1)
+                encoded = flow[0, column, :2].astype(float) / 127.5 - 1
+                np.testing.assert_allclose(encoded, expected, atol=1 / 127.5)
+
+    def test_cli_rejects_existing_outputs_and_symlinks(self):
+        for kind in ('file', 'symlink', 'dangling symlink'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'maps'
+                output.mkdir()
+                target = Path(tmp) / 'source.png'
+                target.write_bytes(b'original source')
+                collision = output / 'normal_opengl.png'
+                if kind == 'file':
+                    collision.write_bytes(b'existing output')
+                else:
+                    try:
+                        collision.symlink_to(target if kind == 'symlink' else Path(tmp) / 'missing.png')
+                    except (OSError, NotImplementedError) as exc:
+                        self.skipTest(f'symlinks unavailable: {exc}')
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / 'scripts/groom_textures.py'), str(output),
+                     '--width', '32', '--height', '64', '--seed', '5', '--strand-count', '12'],
+                    capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(target.read_bytes(), b'original source')
+                self.assertEqual(list(output.iterdir()), [collision])
+                if kind == 'file':
+                    self.assertEqual(collision.read_bytes(), b'existing output')
+                else:
+                    self.assertTrue(collision.is_symlink())
+                    self.assertFalse((Path(tmp) / 'missing.png').exists())
+
+    def test_cli_exclusive_creation_handles_collision_after_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            collision = output / 'alpha_opacity.png'
+            collision.write_bytes(b'concurrent output')
+            argv = ['groom_textures.py', str(output), '--width', '32', '--height', '64',
+                    '--seed', '5', '--strand-count', '12']
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(groom.os.path, 'lexists', return_value=False):
+                with mock.patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit):
+                    groom.main()
+            self.assertEqual(collision.read_bytes(), b'concurrent output')
+
     def test_empty_opacity_is_rejected(self):
         # Two columns contain only the transparent card edges. Even with more
         # columns, a sparse strand can miss every sample after PNG rounding.
