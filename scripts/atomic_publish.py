@@ -6,6 +6,14 @@ import sys
 import stat
 
 
+def _validate_publication_path(path):
+    """Reject null bytes in the exact encoded path used for publication."""
+    encoded = os.fsencode(path)
+    if b'\0' in encoded:
+        raise ValueError('publication path must not contain a null byte')
+    return encoded
+
+
 def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_dir_fd=None):
     """Publish atomically without replacing even a racing empty directory.
 
@@ -15,7 +23,10 @@ def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_di
     macOS: Apple's sys/stdio.h and renamex_np(2) (RENAME_EXCL).
     Optional directory descriptors pin both parents across path replacement;
     this mode accepts basenames only and fails closed where unsupported.
+    A null byte in either path is refused on every platform: the system call
+    reads a C string, so it would silently use the shortened name instead.
     """
+    stage, destination = os.fspath(stage), os.fspath(destination)
     relative = source_dir_fd is not None or destination_dir_fd is not None
     if relative:
         if source_dir_fd is None or destination_dir_fd is None:
@@ -24,16 +35,16 @@ def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_di
             if type(descriptor) is not int or descriptor < 0 or not stat.S_ISDIR(os.fstat(descriptor).st_mode):
                 raise ValueError('publication descriptor must identify an open directory')
         for name in (stage, destination):
-            raw = os.fspath(name)
+            raw = name
             if not isinstance(raw, str) or raw in ('', '.', '..') or '/' in raw or '\\' in raw or '\0' in raw:
                 raise ValueError('descriptor-relative publication requires a single filename')
+    old, new = _validate_publication_path(stage), _validate_publication_path(destination)
     if os.name == 'nt':
         if relative:
             raise OSError(errno.ENOTSUP, 'descriptor-relative publication is unavailable on Windows')
         os.rename(stage, destination)
         return
     library = ctypes.CDLL(None, use_errno=True)
-    old, new = os.fsencode(stage), os.fsencode(destination)
     if sys.platform.startswith('linux') and hasattr(library, 'renameat2'):
         operation = library.renameat2
         operation.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
