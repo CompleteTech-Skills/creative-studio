@@ -21,6 +21,7 @@ from PIL import Image
 from asset_contracts import check_image, hash_object, strict_keys, text
 import hatch
 from portable_runs import MAX_ARCHIVE_BYTES, verify_archive
+from production_render import path_free_errors, require_regular_file
 
 WORKFLOW_VERSION = 2
 WORKFLOW_FILE = 'production-workflow.json'
@@ -602,8 +603,10 @@ def _generation_report(bundle, state, runs):
             'accounting': 'Every recorded hatch claim counts, including failed or uncertain attempts; repair does not erase call history.'}
 
 
+@path_free_errors('production generation status cannot be read')
 def generation_status(root, project=None, reconcile=True):
     root = Path(root).resolve()
+    require_regular_file(root / 'project.json', 'project.json')
     bundle = _bundle(root, project, verify_hashes=False)
     state = _state(root, bundle)
     runs = _bound_runs(root, state)

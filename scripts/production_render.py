@@ -12,6 +12,7 @@ from collections import OrderedDict
 from contextlib import ExitStack
 import errno
 from fractions import Fraction
+from functools import wraps
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ import os
 import platform
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,7 +51,70 @@ def object_hash(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
+def _host_failure(exc):
+    # Path.resolve reports a symlink loop as RuntimeError before Python 3.13.
+    return isinstance(exc, OSError) or type(exc) is RuntimeError and str(exc).startswith("Symlink loop")
+
+
+def _host_reason(exc):
+    """Describe a host failure without its text, which can hold a local path."""
+    if type(exc) is RuntimeError:
+        return os.strerror(errno.ELOOP)
+    if type(exc.errno) is int:
+        return os.strerror(exc.errno)
+    text = str(exc)
+    return type(exc).__name__ if not text or "/" in text or "\\" in text else text
+
+
+def path_free_errors(message):
+    """Report host failures as ValueError with their reasons but no local path.
+
+    A failed cleanup can mask the error before it, so every reason is kept, oldest
+    first, after the ValueError they belong to or else ``message``. Raising after
+    the handler, not inside it, also keeps the native exceptions and their
+    filenames out of ``__context__``.
+    """
+    def decorate(function):
+        @wraps(function)
+        def guarded(*args, **kwargs):
+            outer = sys.exc_info()[1]
+            try:
+                return function(*args, **kwargs)
+            except (ValueError, OSError, RuntimeError) as exc:
+                links, link = [], exc
+                while link is not None and link is not outer:
+                    links.append(link)
+                    link = link.__cause__ or link.__context__
+                reasons = "; then ".join(dict.fromkeys(
+                    _host_reason(link) for link in reversed(links) if _host_failure(link)))
+                if not reasons or not isinstance(exc, ValueError) and not _host_failure(exc):
+                    raise
+                if not _host_failure(exc):
+                    if type(exc) is ValueError:
+                        exc.args = (str(exc) + ": " + reasons,)
+                    exc.__cause__ = exc.__context__ = None
+                    raise
+                report = next((str(link) for link in links
+                               if isinstance(link, ValueError) and not _host_failure(link)), message)
+            raise ValueError(report + ": " + reasons)
+        return guarded
+    return decorate
+
+
+def require_regular_file(path, label):
+    """Refuse folders and pipes, which cannot be read or would block forever."""
+    try:
+        regular = stat.S_ISREG(Path(path).stat().st_mode)
+        reason = "not a regular file"
+    except OSError as exc:
+        regular, reason = False, _host_reason(exc)
+    if not regular:
+        raise ValueError(label + " cannot be read: " + reason)
+
+
+@path_free_errors("file cannot be read")
 def file_hash(path):
+    require_regular_file(path, "file")
     result = hashlib.sha256()
     with Path(path).open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):

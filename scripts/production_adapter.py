@@ -22,7 +22,7 @@ from PIL import Image, ImageChops
 
 from production_render import (MAX_FRAME_PIXELS, MAX_RENDER_FRAMES, _color,
     _output_record_valid, _wave_info, atomic_json, file_hash, fps_fraction,
-    safe_path, sample_at_frame, validate_render)
+    path_free_errors, require_regular_file, safe_path, sample_at_frame, validate_render)
 
 ADAPTER_VERSION = "1.0.0"
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
@@ -125,6 +125,7 @@ def _member_path(value):
     return path
 
 
+@path_free_errors("OpenRaster file cannot be read")
 def read_openraster(source):
     """Validate a bounded source-over ORA and reconstruct it without extraction.
 
@@ -132,6 +133,7 @@ def read_openraster(source):
     Unsupported blending/effects fail instead of being silently approximated.
     """
     source = Path(source)
+    require_regular_file(source, "OpenRaster file")
     if source.stat().st_size > MAX_ARCHIVE_BYTES:
         raise ValueError("OpenRaster file exceeds 1 GiB bound")
     try:
@@ -322,10 +324,13 @@ neither import reconstructs the source rig or an editable transform timeline.
     return result
 
 
+@path_free_errors("editor handoff cannot be read")
 def validate_handoff(destination):
     """Verify retained source identity, actual animation timing, audio and ORA pixels."""
     destination = Path(destination).resolve()
-    manifest = json.loads(safe_path(destination, "handoff.json").read_text("utf-8"))
+    handoff = safe_path(destination, "handoff.json")
+    require_regular_file(handoff, "handoff.json")
+    manifest = json.loads(handoff.read_text("utf-8"))
     if manifest.get("schema_version") != 1 or manifest.get("kind") != "krita-portable-handoff":
         raise ValueError("unsupported editor handoff")
     actual = set()
