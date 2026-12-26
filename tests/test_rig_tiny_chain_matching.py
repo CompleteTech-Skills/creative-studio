@@ -34,6 +34,14 @@ def bent_pose(skeleton, bend, *, translation=None):
 
 
 class RigTinyChainMatchingTests(unittest.TestCase):
+    def test_animation_gate_keeps_both_matching_and_twist_regressions(self):
+        from test_rig_gate import GROUPS
+
+        gate = GROUPS['animation-ik']
+        for module in ('test_rig_tiny_chain_matching.py', 'test_rig_constraint_circle.py'):
+            with self.subTest(module=module):
+                self.assertEqual(gate.count(module), 1)
+
     def test_multisegment_backfold_keeps_both_interior_joints(self):
         scale = 2.**-27
         heads = [np.array([0., y, z])*scale for y, z in ((0, 0), (3, 1), (1, 1), (4, 0))]

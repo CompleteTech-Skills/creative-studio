@@ -47,6 +47,8 @@ The gate uses only this checkout's pilot, refuses private-pilot environment over
 
 For a workstation with limited disk space, `--compact` retains full-frame/audio validation, reports, storyboards, movies and one layered drawing per scene, then removes completed frame trees. It explicitly does **not** claim the complete editor-handoff gate. CI runs the normal complete mode on Linux, Windows and macOS. A new destination is required for another run.
 
+The regression tests run in 4 to 6 worker processes, depending on the number of processors, and both scenes render side by side. Use `--test-workers N` to choose the number; `--test-workers 1` runs every file one after another. A new `tests/test_*.py` file is picked up without registration. The gate compares the tests that the workers started with the tests that discovery finds, so a missing test, a crashed or hung worker, a file that cannot be imported and an unexpected skip each fail it. `tests.log` always follows file name order. Test files must therefore not depend on another test file having run before them. A file whose tests allow a real child process less than about 5 seconds belongs in `EXCLUSIVE_MODULES` in `scripts/verify_public_delivery.py`, which runs its files alone after the shared work.
+
 `restore-pilot` preserves historical inspection sheets under `evidence/` and sampled historical frames under `historical/renders/`, with a path map in `delivery-restoration.json`. This keeps those samples inspectable without creating incomplete current render destinations. The original ledger remains unchanged. Current final-shot review freshness is assessed separately after complete rendering.
 
 ## Render and inspect both scenes
