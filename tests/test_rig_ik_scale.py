@@ -11,7 +11,7 @@ from test_rig_math import chain_skeleton
 from rig_errors import RigError
 from rig_ik import (_ik_distance, _placement_error, _scaled_segment_rotation, _scales_uniformly,
                     match_fk_to_ik, solve_ik)
-from rig_math import axis_angle, decompose
+from rig_math import axis_angle, decompose, qangle
 from rig_skeleton import evaluate_fk, neutral_pose, skeleton_from_heads
 from test_rig_controls import ik_chain
 
@@ -28,6 +28,22 @@ def scaled_pose(skeleton, scales, bends=()):
 
 
 class RigIkScaleTests(unittest.TestCase):
+    def test_scaled_ik_clamps_endpoint_twist_across_half_turn(self):
+        skeleton = chain_skeleton()
+        pose = scaled_pose(skeleton, dict(b0=[1, 1, 2]))
+        axis = [0, 0, 1]
+        limit = dict(schema_version=1, id='limit', bone='b2', type='hinge', axis=axis,
+                     minimum=0, maximum=math.radians(150))
+        goal = axis_angle(axis, math.radians(190)).tolist()
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                result = solve_ik(skeleton, pose, ik_chain(solver=solver), [0, 2, 0],
+                                  orientation=goal, constraints=[limit])
+                self.assertAlmostEqual(result.residual_m, 0.)
+                self.assertAlmostEqual(result.orientation_residual_rad, math.radians(40))
+                self.assertLess(qangle(result.pose['bones']['b2']['rotation'],
+                                       axis_angle(axis, limit['maximum'])), 1e-8)
+
     def test_fabrik_translation_limit_shortens_reach_without_scale_error(self):
         skeleton = chain_skeleton()
         chain = dict(ik_chain(solver='fabrik'), iterations=4)
