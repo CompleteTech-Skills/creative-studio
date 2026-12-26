@@ -272,6 +272,23 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
             with self.subTest(state=state),patch.object(Path,'read_text',return_value='Name:\tpython\nState:\t'+state+'\n'):
                 self.assertIs(self.living(1),expected)
 
+    @unittest.skipUnless(Path('/proc/self/status').is_file(),'Requires Linux procfs.')
+    def test_exit_race_test_never_signals_a_reaped_child(self):
+        reaped=set()
+        original_wait=subprocess.Popen.wait
+        original_kill=os.kill
+        def wait(process,*args,**kwargs):
+            result=original_wait(process,*args,**kwargs)
+            reaped.add(process.pid)
+            return result
+        def kill(pid,sig):
+            self.assertNotIn(pid,reaped,'The race test signalled a released PID.')
+            return original_kill(pid,sig)
+        case=type(self)('test_process_exit_during_status_check_is_not_a_survivor')
+        result=unittest.TestResult()
+        with patch.object(subprocess.Popen,'wait',wait),patch.object(os,'kill',kill):case.run(result)
+        self.assertTrue(result.wasSuccessful(),str(result.errors+result.failures))
+
     def test_owned_descendant_is_killed_even_when_leader_exits_on_term(self):
         for mode in ('timeout','cancel'):
             folder=self.root/mode;folder.mkdir()
