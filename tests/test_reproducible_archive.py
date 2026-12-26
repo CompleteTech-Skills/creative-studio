@@ -1,5 +1,6 @@
 """Archives depend only on content, and hostile ones never reach the destination."""
 import contextlib
+import errno
 import gzip
 import hashlib
 import io
@@ -81,13 +82,21 @@ class ReproducibleArchiveTests(unittest.TestCase):
         path.write_bytes(payload)
         return path
 
-    def refuses(self, code, operation, *args, **options):
-        """The operation fails with this code and leaves the folder as it was."""
-        before = sorted(self.root.rglob('*'))
+    def refuses(self, code, operation, *args, allow_empty_stage=True, **options):
+        """The operation fails with this code and publishes nothing."""
+        before = set(self.root.rglob('*'))
         with self.assertRaises(RigError) as caught:
             operation(*args, **options)
         self.assertEqual(caught.exception.report['code'], code, caught.exception)
-        self.assertEqual(sorted(self.root.rglob('*')), before)
+        after = set(self.root.rglob('*'))
+        self.assertFalse(before - after)
+        added = after - before
+        if not allow_empty_stage:
+            self.assertEqual(added, set())
+        else:
+            for path in added:
+                self.assertTrue(path.is_dir() and path.name.startswith(('.archive-', '.file-'))
+                                and not any(path.iterdir()), f'Unexpected path left behind: {path}')
         return caught.exception.report
 
     def refuses_archive(self, code, payload, *, destination='out', **options):
@@ -288,14 +297,260 @@ class ReproducibleArchiveTests(unittest.TestCase):
 
     def test_invalid_destinations_are_refused_before_creating_parents(self):
         archive = self.write(zip_bytes([('file', b'content')]))
+        source = self.tree('source')
         missing = self.root / 'missing'
         for destination in (missing / '..', missing / 'out\0tail', Path('.'),
                             missing / 'bad\0parent' / 'out'):
-            with self.subTest(destination=destination):
-                self.refuses('ARCHIVE_DESTINATION', archives.extract, archive, destination)
+            with self.subTest(operation='extract', destination=destination):
+                self.refuses('ARCHIVE_DESTINATION', archives.extract, archive, destination, allow_empty_stage=False)
                 self.assertFalse(missing.exists())
-        self.refuses('ARCHIVE_DESTINATION', archives.pack, self.tree('source'),
-                     missing / 'bad\0parent' / 'out.zip')
+        self.refuses('ARCHIVE_DESTINATION', archives.pack, source,
+                     missing / 'bad\0parent' / 'out.zip', allow_empty_stage=False)
+        self.assertFalse(missing.exists())
+
+        seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
+        for sep_index, sep in enumerate(seps):
+            pack_cases = (
+                (f'{self.root / f"release-{sep_index}-0.zip"}{sep}.', self.root / f'release-{sep_index}-0.zip'),
+                (f'{self.root / f"release-{sep_index}-1.zip"}{sep}', self.root / f'release-{sep_index}-1.zip'),
+                (f'{self.root / f"release-{sep_index}-2.zip"}{sep}{sep}', self.root / f'release-{sep_index}-2.zip'),
+                (f'{self.root / f"release-{sep_index}-3.zip"}{sep}.{sep}', self.root / f'release-{sep_index}-3.zip'),
+                (f'{missing / f"release-{sep_index}-4.zip"}{sep}.', missing),
+                (f'{missing / f"release-{sep_index}-5.zip"}{sep}', missing),
+                (f'{missing / f"release-{sep_index}-6.zip"}{sep}.{sep}', missing),
+                (f'{missing}{sep}..', missing),
+                (f'{missing}{sep}..{sep}', missing),
+                ('.', None), (f'.{sep}', None), ('', None), (sep, None),
+            )
+            for raw, absent in pack_cases:
+                with self.subTest(operation='pack', raw=raw):
+                    self.refuses('ARCHIVE_DESTINATION', archives.pack, source, raw, allow_empty_stage=False)
+                    if absent is not None:
+                        self.assertFalse(absent.exists())
+
+            extract_cases = (
+                (f'{self.root / f"missing-{sep_index}-0"}{sep}.', self.root / f'missing-{sep_index}-0'),
+                (f'{self.root / f"missing-{sep_index}-1"}{sep}.{sep}', self.root / f'missing-{sep_index}-1'),
+                (f'{missing / f"out-{sep_index}-2"}{sep}.', missing),
+                (f'{missing / f"out-{sep_index}-3"}{sep}.{sep}', missing),
+                (f'{missing}{sep}..', missing),
+                (f'{missing}{sep}..{sep}', missing),
+                ('.', None), (f'.{sep}', None), ('', None), (sep, None),
+            )
+            for raw, absent in extract_cases:
+                with self.subTest(operation='extract-raw', raw=raw):
+                    self.refuses('ARCHIVE_DESTINATION', archives.extract, archive, raw, allow_empty_stage=False)
+                    if absent is not None:
+                        self.assertFalse(absent.exists())
+
+            for index, raw_archive in enumerate((f'{archive}{sep}.', f'{archive}{sep}', f'{archive}{sep}.{sep}')):
+                with self.subTest(operation='extract-archive', raw=raw_archive):
+                    self.refuses('ARCHIVE_PATH', archives.extract, raw_archive, missing / f'out-{sep_index}-{index}',
+                                 allow_empty_stage=False)
+                    self.assertFalse(missing.exists())
+
+        for index, suffix in enumerate(('/.', '/')):
+            target = self.root / f'cli-release-{index}.zip'
+            raw = f'{target}{suffix}'
+            with self.subTest(operation='cli-pack', raw=raw):
+                code, output, errors = self.run_cli('pack', source, raw)
+                self.assertEqual((code, output, json.loads(errors)['error']['code']), (2, '', 'ARCHIVE_DESTINATION'))
+                self.assertFalse(target.exists())
+
+        # Trailing separator is valid for an extraction directory destination.
+        result = archives.extract(archive, f'{self.root / "folder-out"}{os.sep}')
+        self.assertEqual(result['files'][0]['path'], 'file')
+        self.assertEqual((self.root / 'folder-out' / 'file').read_bytes(), b'content')
+
+    def test_outer_stage_replacement_between_verification_and_publication(self):
+        source = self.tree('source')
+        original_read = archives._read
+
+        for suffix in FORMATS:
+            out_dir = self.root / ('pack-swap-' + suffix.strip('.'))
+            out_dir.mkdir()
+            destination = out_dir / ('release' + suffix)
+            swapped = False
+
+            def swap_pack_stage(*args, **kwargs):
+                nonlocal swapped
+                result = original_read(*args, **kwargs)
+                wrapper = next(p for p in out_dir.iterdir() if p.name.startswith(('.archive-', '.file-')))
+                if os.name == 'nt':
+                    with self.assertRaises(PermissionError):
+                        wrapper.rename(out_dir / 'moved-wrapper')
+                else:
+                    wrapper.rename(out_dir / 'moved-wrapper')
+                    wrapper.mkdir()
+                    (wrapper / 'payload').write_bytes(b'UNVERIFIED EVIL ARCHIVE')
+                swapped = True
+                return result
+
+            with self.subTest(operation='pack', suffix=suffix):
+                with mock.patch.object(archives, '_read', side_effect=swap_pack_stage):
+                    packed = archives.pack(source, destination)
+                self.assertTrue(swapped)
+                published = destination.read_bytes()
+                self.assertEqual(hashlib.sha256(published).hexdigest(), packed['sha256'])
+                if os.name != 'nt':
+                    foreign = next(p for p in out_dir.iterdir() if p.name.startswith('.archive-'))
+                    self.assertEqual((foreign / 'payload').read_bytes(), b'UNVERIFIED EVIL ARCHIVE')
+                    self.assertEqual(list((out_dir / 'moved-wrapper').iterdir()), [])
+
+            clean_archive = self.root / ('clean' + suffix)
+            clean_packed = archives.pack(source, clean_archive)
+            extract_dir = self.root / ('extract-swap-' + suffix.strip('.'))
+            extract_dir.mkdir()
+            extracted_dest = extract_dir / 'extracted'
+            swapped = False
+
+            def swap_extract_stage(*args, **kwargs):
+                nonlocal swapped
+                result = original_read(*args, **kwargs)
+                wrapper = next(p for p in extract_dir.iterdir() if p.name.startswith(('.archive-', '.file-')))
+                if os.name == 'nt':
+                    with self.assertRaises(PermissionError):
+                        wrapper.rename(extract_dir / 'moved-wrapper')
+                else:
+                    wrapper.rename(extract_dir / 'moved-wrapper')
+                    (wrapper / 'payload').mkdir(parents=True)
+                    (wrapper / 'payload' / 'evil.txt').write_bytes(b'UNVERIFIED EVIL CONTENT')
+                swapped = True
+                return result
+
+            with self.subTest(operation='extract', suffix=suffix):
+                with mock.patch.object(archives, '_read', side_effect=swap_extract_stage):
+                    result = archives.extract(clean_archive, extracted_dest, expected_sha256=clean_packed['sha256'])
+                self.assertTrue(swapped)
+                self.assertEqual(result['sha256'], clean_packed['sha256'])
+                self.assertEqual({p.relative_to(extracted_dest).as_posix(): p.read_bytes()
+                                  for p in extracted_dest.rglob('*') if p.is_file()}, CONTENT)
+                if os.name != 'nt':
+                    foreign = next(p for p in extract_dir.iterdir() if p.name.startswith('.archive-'))
+                    self.assertEqual((foreign / 'payload' / 'evil.txt').read_bytes(), b'UNVERIFIED EVIL CONTENT')
+                    self.assertEqual(list((extract_dir / 'moved-wrapper').iterdir()), [])
+
+        if os.name != 'nt':
+            fail_dir = self.root / 'fail-swap'
+            fail_dir.mkdir()
+            def swap_then_fail(*args, **kwargs):
+                result = original_read(*args, **kwargs)
+                wrapper = next(p for p in fail_dir.iterdir() if p.name.startswith('.archive-'))
+                wrapper.rename(fail_dir / 'moved-wrapper')
+                wrapper.mkdir()
+                (wrapper / 'foreign.txt').write_bytes(b'keep foreign')
+                return dict(result, files=[])
+
+            with mock.patch.object(archives, '_read', side_effect=swap_then_fail):
+                with self.assertRaises(RigError) as caught:
+                    archives.pack(source, fail_dir / 'bad.zip')
+            self.assertEqual(caught.exception.report['code'], 'ARCHIVE_VERIFY')
+            self.assertFalse((fail_dir / 'bad.zip').exists())
+            foreign = next(p for p in fail_dir.iterdir() if p.name.startswith('.archive-'))
+            self.assertEqual((foreign / 'foreign.txt').read_bytes(), b'keep foreign')
+            self.assertEqual(list((fail_dir / 'moved-wrapper').iterdir()), [])
+
+            extract_fail_dir = self.root / 'extract-fail-swap'
+            extract_fail_dir.mkdir()
+            clean_zip = self.root / 'clean.zip'
+
+            def swap_extract_then_fail(*args, **kwargs):
+                wrapper = next(p for p in extract_fail_dir.iterdir() if p.name.startswith('.archive-'))
+                wrapper.rename(extract_fail_dir / 'moved-wrapper')
+                (wrapper / 'payload').mkdir(parents=True)
+                (wrapper / 'payload' / 'foreign.txt').write_bytes(b'keep foreign extract')
+                return original_read(*args, **kwargs)
+
+            with mock.patch.object(archives, '_read', side_effect=swap_extract_then_fail):
+                with self.assertRaises(RigError) as caught:
+                    archives.extract(clean_zip, extract_fail_dir / 'out', expected_sha256='0' * 64)
+            self.assertEqual(caught.exception.report['code'], 'ARCHIVE_HASH')
+            self.assertFalse((extract_fail_dir / 'out').exists())
+            foreign = next(p for p in extract_fail_dir.iterdir() if p.name.startswith('.archive-'))
+            self.assertEqual((foreign / 'payload' / 'foreign.txt').read_bytes(), b'keep foreign extract')
+            self.assertEqual(list((extract_fail_dir / 'moved-wrapper').iterdir()), [])
+
+    def test_windows_staging_contract_uses_protected_helpers(self):
+        if os.name == 'nt':
+            return
+        import atomic_publish as atomic
+        import atomic_windows as windows
+        source = self.tree('win-source', {'a/b.txt': b'hello'})
+        out_dir = self.root / 'win-out'
+        out_dir.mkdir()
+        published_file = out_dir / 'packed.zip'
+        published_dir = out_dir / 'extracted'
+        events = []
+
+        @contextlib.contextmanager
+        def fake_pin(parent):
+            events.append(('pin', Path(parent)))
+            yield mock.Mock(path=Path(parent))
+
+        @contextlib.contextmanager
+        def fake_private_file(parent):
+            events.append(('private_file', Path(parent)))
+            stage_file = Path(parent) / '.win-stage-file'
+            fd = os.open(stage_file, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                def publish_to(dest):
+                    events.append(('publish_file', Path(dest)))
+                    os.rename(stage_file, dest)
+                yield mock.Mock(fd=fd, publish_to=publish_to)
+            finally:
+                os.close(fd)
+                stage_file.unlink(missing_ok=True)
+
+        @contextlib.contextmanager
+        def fake_private_stage(parent, **policies):
+            events.append(('private_stage', Path(parent), policies.get('prefix')))
+            stage_dir = Path(parent) / '.win-stage-dir'
+            stage_dir.mkdir()
+            def publish_to(dest):
+                events.append(('publish_dir', Path(dest)))
+                os.rename(stage_dir, dest)
+            yield mock.Mock(path=stage_dir, publish_to=publish_to)
+
+        with (mock.patch.object(archives, '_is_windows', return_value=True),
+              mock.patch.object(atomic, 'windows_private_stage_supported', return_value=True),
+              mock.patch.object(windows, 'pinned_directory', fake_pin),
+              mock.patch.object(windows, 'private_file', fake_private_file),
+              mock.patch.object(archives, 'windows_private_stage', fake_private_stage)):
+            packed = archives.pack(source, published_file)
+            extracted = archives.extract(published_file, published_dir, expected_sha256=packed['sha256'])
+        self.assertEqual(extracted['sha256'], packed['sha256'])
+        self.assertEqual((published_dir / 'a' / 'b.txt').read_bytes(), b'hello')
+        self.assertIn(('private_file', out_dir.resolve()), events)
+        self.assertIn(('publish_file', published_file.resolve()), events)
+        self.assertIn(('private_stage', out_dir.resolve(), '.archive-'), events)
+        self.assertIn(('publish_dir', published_dir.resolve()), events)
+
+    def test_staging_fails_closed_when_protected_staging_is_unavailable(self):
+        import atomic_publish as atomic
+        source = self.tree('source', {'a.txt': b'hello'})
+        archive = self.write(zip_bytes([('a.txt', b'hello')]))
+        out_dir = self.root / 'unsupported'
+        out_dir.mkdir()
+        if os.name == 'nt':
+            import atomic_windows as windows
+            windows._api.cache_clear()
+            try:
+                with mock.patch.object(windows, 'supported', return_value=False):
+                    for op, args in ((archives.pack, (source, out_dir / 'missing' / 'o.zip')),
+                                     (archives.extract, (archive, out_dir / 'missing' / 'out'))):
+                        with self.assertRaises(OSError) as caught:
+                            op(*args)
+                        self.assertEqual(caught.exception.errno, errno.ENOTSUP)
+            finally:
+                windows._api.cache_clear()
+        else:
+            with mock.patch.object(atomic, 'private_stage_fd_supported', return_value=False):
+                for op, args in ((archives.pack, (source, out_dir / 'missing' / 'o.zip')),
+                                 (archives.extract, (archive, out_dir / 'missing' / 'out'))):
+                    with self.assertRaises(OSError) as caught:
+                        op(*args)
+                    self.assertEqual(caught.exception.errno, errno.ENOTSUP)
+        self.assertEqual(list(out_dir.iterdir()), [])
 
     def test_pack_refuses_nonportable_archive_names(self):
         source = self.tree('source', {'file': b'content'})

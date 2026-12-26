@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import errno
 import gzip
 import hashlib
 import json
@@ -21,13 +22,14 @@ import stat
 import struct
 import sys
 import tarfile
-import tempfile
 import time
 import unicodedata
 import zipfile
 import zlib
 
-from atomic_publish import _rename_no_replace, _validate_publication_path
+import atomic_publish
+from atomic_publish import (_validate_publication_path, pinned_directory_fd, private_stage_fd,
+                            rename_no_replace_at, windows_private_stage)
 from rig_errors import RigError, object_hash, open_payload, portable_name, require
 
 VERSION = 1
@@ -107,19 +109,67 @@ def _epoch(value):
     return value
 
 
-def _new_destination(path):
-    path = Path(path)
+def _raw_path(path, *, code, allow_trailing_sep):
+    raw = os.fspath(path)
+    require(isinstance(raw, str), code, 'Invalid path.', stage=STAGE)
     try:
-        _validate_publication_path(path)
+        _validate_publication_path(raw)
     except ValueError as exc:
-        raise RigError('ARCHIVE_DESTINATION', 'Invalid destination path.', stage=STAGE) from exc
-    require(path.name not in ('', '.', '..'), 'ARCHIVE_DESTINATION',
-            'Choose a destination with a file or folder name.', stage=STAGE)
+        raise RigError(code, 'Invalid path.', stage=STAGE) from exc
+    seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
+    require(bool(raw), code, 'Choose a path with a file or folder name.', stage=STAGE)
+    if not allow_trailing_sep:
+        require(not raw.endswith(seps), code, 'Choose a file path, not a directory path.', stage=STAGE)
+    stripped = raw.rstrip(''.join(seps))
+    if os.name == 'nt' and len(stripped) >= 2 and stripped[1] == ':' and not any(sep in stripped[2:] for sep in seps):
+        leaf = stripped[2:]
+    else:
+        leaf = stripped[max((stripped.rfind(sep) for sep in seps), default=-1) + 1:]
+    require(leaf not in ('', '.', '..'), code, 'Choose a path with a file or folder name.', stage=STAGE)
+    result = Path(raw)
+    require(result.name not in ('', '.', '..'), code, 'Choose a path with a file or folder name.', stage=STAGE)
+    return result
+
+
+def _new_destination(path, *, directory=False, portable=False):
+    path = _raw_path(path, code='ARCHIVE_DESTINATION', allow_trailing_sep=directory)
+    if portable:
+        portable_name(path.name)
     # On POSIX, a directory link must be followed before a subsequent "..".
     path = path.parent.resolve() / path.name
     require(not os.path.lexists(path), 'ARCHIVE_EXISTS', 'Choose a new destination; existing files are preserved.',
             asset=path.name, stage=STAGE)
     return path
+
+
+def _is_windows():
+    return os.name == 'nt'
+
+
+def _require_staging_support():
+    if _is_windows():
+        if not atomic_publish.windows_private_stage_supported():
+            raise OSError(errno.ENOTSUP, 'Windows handle-pinned publication is unavailable')
+    elif not atomic_publish.private_stage_fd_supported():
+        raise OSError(errno.ENOTSUP, 'descriptor-only private staging is unavailable')
+
+
+@contextmanager
+def _owned_fd(descriptor):
+    primary = None
+    try:
+        yield descriptor
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError as close_error:
+            if primary is None:
+                raise
+            if hasattr(primary, 'add_note'):
+                primary.add_note('Descriptor close also failed: ' + str(close_error))
 
 
 def _is_link(info):
@@ -195,6 +245,28 @@ def _tar_writer(output, epoch):
         yield add
 
 
+def _write_archive(output, kind, epoch, root, found, max_bytes):
+    records, total = [], 0
+    with (_zip_writer if kind == 'zip' else _tar_writer)(output, epoch) as add:
+        for name, relative in found:
+            # open_payload rejects a file that was swapped or changed meanwhile.
+            with open_payload(root, relative) as (stream, info):
+                require(info.st_nlink <= 1, 'ARCHIVE_LINK', 'Hard links cannot be archived.',
+                        asset=relative, stage=STAGE)
+                total += info.st_size
+                require(total <= max_bytes, 'ARCHIVE_LIMIT', 'Files exceed the byte limit.',
+                        asset=name, stage=STAGE, expected=max_bytes)
+                # Windows derives this permission from the file extension.
+                executable = os.name != 'nt' and bool(info.st_mode & stat.S_IXUSR)
+                reader = _HashingReader(stream, info.st_size)
+                add(name, executable, info.st_size, reader)
+            records.append(dict(path=name, sha256=reader.digest.hexdigest(), bytes=info.st_size,
+                                executable=executable))
+    output.flush()
+    os.fsync(output.fileno())
+    return records
+
+
 def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, max_bytes=MAX_BYTES):
     """Archive every regular file under source as the new file destination.
 
@@ -203,44 +275,58 @@ def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, ma
     TAR. Nothing is published unless the finished archive reads back unchanged.
     """
     _limits(max_files, max_bytes)
-    source, destination = Path(source), Path(destination)
-    portable_name(destination.name)
-    destination = _new_destination(destination)
+    destination = _new_destination(destination, directory=False, portable=True)
     kind, epoch = _format(destination), _epoch(source_date_epoch)
     if kind == 'zip':
         epoch = max(epoch, ZIP_EPOCH) // 2 * 2
+    try:
+        raw_source = os.fspath(source)
+        require(isinstance(raw_source, str), 'ARCHIVE_SOURCE', 'Choose an existing folder, not a link.', stage=STAGE)
+        _validate_publication_path(raw_source)
+        source = Path(raw_source)
+    except ValueError as exc:
+        if isinstance(exc, RigError):
+            raise
+        raise RigError('ARCHIVE_SOURCE', 'Choose an existing folder, not a link.', stage=STAGE) from exc
     require(source.is_dir() and not _is_link(source.lstat()), 'ARCHIVE_SOURCE', 'Choose an existing folder, not a link.',
             asset=source.name, stage=STAGE)
     root = source.resolve()
     require(not destination.is_relative_to(root), 'ARCHIVE_DESTINATION', 'Write the archive outside its source folder.',
             asset=destination.name, stage=STAGE)
     found, empty = _scan(root, max_files)
-    records, total = [], 0
+    _require_staging_support()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.archive-', dir=destination.parent, ignore_cleanup_errors=True) as stage:
-        staged = Path(stage).resolve() / 'payload'
-        with open(staged, 'xb') as output:
-            with (_zip_writer if kind == 'zip' else _tar_writer)(output, epoch) as add:
-                for name, relative in found:
-                    # open_payload rejects a file that was swapped or changed meanwhile.
-                    with open_payload(root, relative) as (stream, info):
-                        require(info.st_nlink <= 1, 'ARCHIVE_LINK', 'Hard links cannot be archived.',
-                                asset=relative, stage=STAGE)
-                        total += info.st_size
-                        require(total <= max_bytes, 'ARCHIVE_LIMIT', 'Files exceed the byte limit.',
-                                asset=name, stage=STAGE, expected=max_bytes)
-                        # Windows derives this permission from the file extension.
-                        executable = os.name != 'nt' and bool(info.st_mode & stat.S_IXUSR)
-                        reader = _HashingReader(stream, info.st_size)
-                        add(name, executable, info.st_size, reader)
-                    records.append(dict(path=name, sha256=reader.digest.hexdigest(), bytes=info.st_size,
-                                        executable=executable))
-            output.flush()
-            os.fsync(output.fileno())
-        result = _read(staged, max_files, max_bytes)
-        require(result['files'] == records, 'ARCHIVE_VERIFY', 'The finished archive does not match its source.',
-                stage=STAGE)
-        _rename_no_replace(staged, destination)
+    if _is_windows():
+        from atomic_windows import pinned_directory as windows_pinned_directory, private_file as windows_private_file
+        try:
+            with windows_pinned_directory(destination.parent) as parent:
+                with windows_private_file(parent.path) as staged:
+                    with os.fdopen(staged.fd, 'wb', closefd=False) as output:
+                        records = _write_archive(output, kind, epoch, root, found, max_bytes)
+                    result = _read(staged.fd, max_files, max_bytes)
+                    require(result['files'] == records, 'ARCHIVE_VERIFY',
+                            'The finished archive does not match its source.', stage=STAGE)
+                    staged.publish_to(parent.path / destination.name)
+        except RigError:
+            raise
+        except ValueError as exc:
+            raise RigError('ARCHIVE_DESTINATION', str(exc), stage=STAGE) from exc
+    else:
+        with pinned_directory_fd(destination.parent) as parent_fd:
+            with private_stage_fd(parent_fd, prefix='.archive-') as stage_fd:
+                flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                with _owned_fd(os.open('payload', flags, 0o666, dir_fd=stage_fd)) as payload_fd:
+                    with os.fdopen(payload_fd, 'wb', closefd=False) as output:
+                        records = _write_archive(output, kind, epoch, root, found, max_bytes)
+                    result = _read(payload_fd, max_files, max_bytes)
+                    require(result['files'] == records, 'ARCHIVE_VERIFY',
+                            'The finished archive does not match its source.', stage=STAGE)
+                    held = os.fstat(payload_fd)
+                    named = os.stat('payload', dir_fd=stage_fd, follow_symlinks=False)
+                    require(stat.S_ISREG(named.st_mode)
+                            and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino),
+                            'ARCHIVE_VERIFY', 'The staged archive changed before publication.', stage=STAGE)
+                    rename_no_replace_at(stage_fd, 'payload', parent_fd, destination.name)
     return dict(result, archive=destination.name, mtime=epoch, empty_folders_omitted=empty,
                 zlib=zlib.ZLIB_RUNTIME_VERSION)
 
@@ -374,6 +460,31 @@ def _tar_members(stream, max_files, max_bytes):
             require(not block.strip(b'\0'), 'ARCHIVE_INVALID', 'Data follows the end of the TAR.', stage=STAGE)
 
 
+def _open_stage_file_fd(root_fd, name, executable):
+    parts = PurePosixPath(name).parts
+    directory = root_fd
+    try:
+        for part in parts[:-1]:
+            try:
+                os.mkdir(part, dir_fd=directory)
+            except FileExistsError:
+                pass
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            previous, directory = directory, child
+            if previous != root_fd:
+                os.close(previous)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, 'O_BINARY', 0)
+        descriptor = os.open(parts[-1], flags, 0o755 if executable else 0o644, dir_fd=directory)
+        try:
+            return os.fdopen(descriptor, 'wb')
+        except BaseException:
+            os.close(descriptor)
+            raise
+    finally:
+        if directory != root_fd:
+            os.close(directory)
+
+
 def _unpack(members, stream, max_files, max_bytes, target):
     """Check every member and return the inventory; write files only if target is given."""
     names, records, total = _Names(max_files), [], 0
@@ -384,11 +495,14 @@ def _unpack(members, stream, max_files, max_bytes, target):
                 expected=max_bytes)
         output = None
         if target is not None:
-            path = target / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            # The umask applies, as it does to any other new file.
-            output = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0),
-                                       0o755 if executable else 0o644), 'wb')
+            if type(target) is int:
+                output = _open_stage_file_fd(target, name, executable)
+            else:
+                path = target / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # The umask applies, as it does to any other new file.
+                output = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0),
+                                           0o755 if executable else 0o644), 'wb')
         digest, written = hashlib.sha256(), 0
         try:
             while block := source.read(CHUNK):
@@ -406,18 +520,41 @@ def _unpack(members, stream, max_files, max_bytes, target):
     return sorted(records, key=lambda record: record['path'])
 
 
+@contextmanager
+def _open_archive_fd(descriptor):
+    """Borrow an already-open regular file descriptor and verify it stays unchanged."""
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    before = os.fstat(descriptor)
+    require(stat.S_ISREG(before.st_mode), 'RIG_PAYLOAD_TYPE', 'Payload must be a regular file.',
+            asset='payload', stage=STAGE)
+
+    def fingerprint(info):
+        fields = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        return fields if os.name == 'nt' else fields + (info.st_ctime_ns,)
+
+    with os.fdopen(descriptor, 'rb', closefd=False) as stream:
+        yield stream, before
+    after = os.fstat(descriptor)
+    require(fingerprint(before) == fingerprint(after), 'RIG_PAYLOAD_CHANGED',
+            'Payload changed during reading.', asset='payload', stage=STAGE)
+
+
 def _read(path, max_files, max_bytes, *, target=None, expected=None):
-    path = Path(path)
+    if type(path) is int:
+        name, opener = 'payload', _open_archive_fd(path)
+    else:
+        path = _raw_path(path, code='ARCHIVE_PATH', allow_trailing_sep=False)
+        name, opener = path.name, open_payload(path.parent.resolve(), path.name)
     # One open file is hashed and unpacked, and open_payload rejects changes to it.
-    with open_payload(path.parent.resolve(), path.name) as (stream, info):
+    with opener as (stream, info):
         require(info.st_size <= _container_limit(max_files, max_bytes), 'ARCHIVE_LIMIT',
-                'Archive file is too large.', asset=path.name, stage=STAGE)
+                'Archive file is too large.', asset=name, stage=STAGE)
         digest = hashlib.sha256()
         while block := stream.read(CHUNK):
             digest.update(block)
         digest = digest.hexdigest()
         require(expected in (None, digest), 'ARCHIVE_HASH', 'Archive does not match the expected SHA-256.',
-                asset=path.name, stage=STAGE, expected=expected, observed=digest)
+                asset=name, stage=STAGE, expected=expected, observed=digest)
         stream.seek(0)
         kind, members = ('tar.gz', _tar_members) if stream.read(2) == b'\x1f\x8b' else ('zip', _zip_members)
         stream.seek(0)
@@ -427,9 +564,9 @@ def _read(path, max_files, max_bytes, *, target=None, expected=None):
             raise
         except _MALFORMED as exc:
             raise RigError('ARCHIVE_INVALID', 'Damaged or unsupported archive: ' + str(exc),
-                           asset=path.name, stage=STAGE) from exc
+                           asset=name, stage=STAGE) from exc
     # inventory_sha256 identifies the content whatever the format or zlib build.
-    return dict(ok=True, schema_version=VERSION, kind=KIND, archive=path.name, format=kind, sha256=digest,
+    return dict(ok=True, schema_version=VERSION, kind=KIND, archive=name, format=kind, sha256=digest,
                 bytes=info.st_size, inventory_sha256=object_hash(records), files=records)
 
 
@@ -440,13 +577,36 @@ def extract(archive, destination, *, expected_sha256=None, max_files=MAX_FILES, 
     member has passed the path, type, size and checksum guards.
     """
     _limits(max_files, max_bytes)
-    destination = _new_destination(destination)
+    destination = _new_destination(destination, directory=True)
+    archive = _raw_path(archive, code='ARCHIVE_PATH', allow_trailing_sep=False)
+    _require_staging_support()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.archive-', dir=destination.parent, ignore_cleanup_errors=True) as stage:
-        payload = Path(stage) / 'payload'
-        payload.mkdir()
-        result = _read(archive, max_files, max_bytes, target=payload, expected=expected_sha256)
-        _rename_no_replace(payload, destination)
+    if _is_windows():
+        from atomic_windows import pinned_directory as windows_pinned_directory
+        try:
+            with windows_pinned_directory(destination.parent) as parent:
+                with windows_private_stage(parent.path, prefix='.archive-',
+                                           cleanup_max_depth=512,
+                                           cleanup_max_entries=2 * max_files) as stage:
+                    result = _read(archive, max_files, max_bytes, target=stage.path, expected=expected_sha256)
+                    stage.publish_to(parent.path / destination.name)
+        except RigError:
+            raise
+        except ValueError as exc:
+            raise RigError('ARCHIVE_DESTINATION', str(exc), stage=STAGE) from exc
+    else:
+        with pinned_directory_fd(destination.parent) as parent_fd:
+            with private_stage_fd(parent_fd, prefix='.archive-') as stage_fd:
+                os.mkdir('payload', 0o777, dir_fd=stage_fd)
+                with _owned_fd(os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                       dir_fd=stage_fd)) as payload_fd:
+                    payload_info = os.fstat(payload_fd)
+                    result = _read(archive, max_files, max_bytes, target=payload_fd, expected=expected_sha256)
+                    current = os.stat('payload', dir_fd=stage_fd, follow_symlinks=False)
+                    require(stat.S_ISDIR(current.st_mode)
+                            and (current.st_dev, current.st_ino) == (payload_info.st_dev, payload_info.st_ino),
+                            'ARCHIVE_VERIFY', 'The staged extraction changed before publication.', stage=STAGE)
+                    rename_no_replace_at(stage_fd, 'payload', parent_fd, destination.name)
     return result
 
 
