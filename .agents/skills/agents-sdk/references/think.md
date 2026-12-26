@@ -110,4 +110,5 @@ const { messages, sendMessage, status } = useAgentChat({ agent });
 | Tool execution | Automatic | You wire it |
 | Customization | Override hooks | Full control in `onChatMessage` |
 | Built-in tools | Workspace, execute, browser | None |
-| Compatibility flag | Requires `experimental` | Standard |
+
+The Think API is experimental and may change. This example requires only `nodejs_compat`.

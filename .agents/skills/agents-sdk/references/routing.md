@@ -6,7 +6,7 @@ Fetch https://developers.cloudflare.com/agents/agent-class/routing/index.md for 
 
 ## Default URL Pattern
 
-`/agents/{kebab-class-name}/{instance-name}`
+`/agents/{kebab-case-binding-name}/{instance-name}`
 
 ```typescript
 import { routeAgentRequest } from "agents";
@@ -18,8 +18,8 @@ export default {
 };
 ```
 
-| Class | URL |
-|-------|-----|
+| Binding name | URL |
+|--------------|-----|
 | `Counter` | `/agents/counter/user-123` |
 | `ChatRoom` | `/agents/chat-room/lobby` |
 | `MyAgent` | `/agents/my-agent/default` |
@@ -48,7 +48,7 @@ export default {
 ```typescript
 routeAgentRequest(req, env, {
   cors: true,
-  prefix: "/api/agents",
+  prefix: "api/agents",
   locationHint: "enam",
   jurisdiction: "eu",
   props: { userId: "123" },
@@ -61,18 +61,20 @@ routeAgentRequest(req, env, {
 
 ## Client Side
 
+A custom `basePath` replaces the generated route. Include the Worker prefix, the kebab-case binding name and the instance name. The client appends `path` to reach `/api/agents/my-agent/instance-1/custom-subpath`.
+
 ```tsx
 useAgent({
   agent: "MyAgent",
   name: "instance-1",
   host: "https://my-worker.workers.dev",
-  basePath: "/api/agents",
-  path: "/custom-subpath"
+  basePath: "api/agents/my-agent/instance-1",
+  path: "custom-subpath"
 });
 ```
 
 ## Common Mistakes
 
-- Class name `MyAgent` becomes kebab `my-agent` in URLs — match exactly
-- "Namespace not found" error = the `class_name` in wrangler doesn't match your exported class
+- Wrangler’s binding `name` determines the URL. A binding named `MyAgent` maps to `my-agent` even if its `class_name` is `Counter`.
+- For "Namespace not found", check that the route matches a binding in the Worker environment.
 - If `sendIdentityOnConnect: false`, the `ready` promise on the client may never resolve — use state sync instead

@@ -59,7 +59,7 @@ export default defineConfig({
 npx wrangler types
 ```
 
-This generates `env.d.ts` with typed bindings. Regenerate after changing `wrangler.jsonc`.
+By default, Wrangler writes the typed `Env` bindings to `worker-configuration.d.ts` at the project root. Regenerate after changing `wrangler.jsonc`.
 
 ## tsconfig
 
@@ -68,7 +68,7 @@ Extend the agents tsconfig for correct settings:
 ```jsonc
 {
   "extends": ["agents/tsconfig"],
-  "include": ["src/**/*.ts", "src/**/*.tsx"],
+  "include": ["worker-configuration.d.ts", "src/**/*.ts", "src/**/*.tsx"],
   "compilerOptions": { "paths": { "~/*": ["./src/*"] } }
 }
 ```

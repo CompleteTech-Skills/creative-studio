@@ -94,9 +94,9 @@ npm install agents @cloudflare/ai-chat ai @ai-sdk/react
 {
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
-    "bindings": [{ "name": "MyAgent", "class_name": "MyAgent" }]
+    "bindings": [{ "name": "Counter", "class_name": "Counter" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MyAgent"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }]
 }
 ```
 
@@ -120,7 +120,7 @@ export class Counter extends Agent<Env, State> {
     if (nextState.count < 0) throw new Error("Count cannot be negative");
   }
 
-  onStateUpdate(state: State, source: Connection | "server") {
+  onStateChanged(state: State, source: Connection | "server") {
     console.log("State updated:", state);
   }
 
@@ -140,16 +140,16 @@ export default {
 
 ## Routing
 
-Requests route to `/agents/{agent-name}/{instance-name}`:
+The default route is `/agents/{kebab-case-binding-name}/{instance-name}`. Use the Durable Object binding name from Wrangler.
 
-| Class | URL |
-|-------|-----|
+| Binding name | URL |
+|--------------|-----|
 | `Counter` | `/agents/counter/user-123` |
 | `ChatRoom` | `/agents/chat-room/lobby` |
 
 Client: `useAgent({ agent: "Counter", name: "user-123" })`
 
-Custom routing: use `const agent = await getAgentByName(env.MyAgent, "instance-id")` then `agent.fetch(request)`.
+Custom routing: use `const agent = await getAgentByName(env.Counter, "instance-id")` then `agent.fetch(request)`.
 
 ## Core APIs
 

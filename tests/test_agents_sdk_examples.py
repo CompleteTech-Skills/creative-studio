@@ -46,6 +46,32 @@ class AgentsSdkReferenceTests(unittest.TestCase):
                 self.assertIn(DOCS + "workers-ai/configuration/bindings/index.md", document(name))
                 self.assertNotIn("/runtime/operations/configuration/", document(name))
 
+    def test_tsconfig_includes_default_wrangler_types(self):
+        name = "configuration.md"
+        self.assertEqual(example(name, "wrangler types", "bash").strip(), "npx wrangler types")
+        self.assertIn("`worker-configuration.d.ts`", document(name))
+        config = json.loads(example(name, '"include"', "jsonc"))
+        self.assertIn("worker-configuration.d.ts", config["include"])
+
+    def test_think_experimental_api_uses_node_compatibility(self):
+        config = json.loads(example("think.md", "compatibility_flags", "jsonc"))
+        self.assertEqual(config["compatibility_flags"], ["nodejs_compat"])
+        text = document("think.md")
+        self.assertIn("Think (Experimental)", text)
+        self.assertNotIn("`experimental`", text)
+
+    def test_counter_binding_matches_the_routing_example(self):
+        config = json.loads(example("SKILL.md", "durable_objects", "jsonc"))
+        self.assertIn({"name": "Counter", "class_name": "Counter"},
+                      config["durable_objects"]["bindings"])
+        self.assertIn("Counter", config["migrations"][0]["new_sqlite_classes"])
+
+    def test_routes_use_binding_names(self):
+        for name in ("SKILL.md", "routing.md"):
+            with self.subTest(name=name):
+                self.assertIn("| Binding name | URL |", document(name))
+                self.assertNotIn("{kebab-class-name}", document(name))
+
     def test_fiber_checkpoint_reference_distinguishes_reads_from_writes(self):
         text = document("durable-execution.md")
         self.assertIn("| `ctx.snapshot` | Read", text)
@@ -187,6 +213,49 @@ assert.equal((await worker.fetch(new Request(base + "/missing"), env)).status, 4
 """ + (r"""
 assert.equal(await (await worker.fetch(new Request(base + "/api/example"), env)).text(), "/api/example");
 """ if marker == "agent.fetch(req)" else ""))
+
+    def test_custom_client_url_matches_worker_options(self):
+        client = example("routing.md", "useAgent(", "tsx")
+        self.run_example("routing.md", "prefix:", r"""
+let options;
+const useAgent = (config) => { options = config; };
+""" + client + r"""
+const url = new URL(options.host);
+url.pathname = [options.basePath, options.path].join("/");
+const req = new Request(url);
+const env = { MyAgent: {} };
+let route;
+function routeAgentRequest(request, bindings, { prefix }) {
+  assert.equal(prefix, "api/agents");
+  const pathname = new URL(request.url).pathname;
+  assert.ok(pathname.startsWith('/' + prefix + '/'));
+  route = pathname.slice(prefix.length + 2).split('/');
+  assert.ok(bindings[options.agent]);
+}
+""", r"""
+assert.equal(options.agent, "MyAgent");
+assert.equal(options.name, "instance-1");
+const binding = options.agent.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase();
+assert.deepEqual(route, [binding, options.name, "custom-subpath"]);
+""")
+
+    def test_counter_logs_accepted_server_change(self):
+        self.run_example("SKILL.md", "class Counter", r"""
+class Agent {
+  setState(next) {
+    this.validateStateChange(next, "server");
+    this.state = next;
+    this.onStateChanged(next, "server");
+  }
+}
+""", r"""
+const counter = new Counter();
+counter.state = counter.initialState;
+const logs = [];
+console.log = (...args) => logs.push(args);
+assert.equal(counter.increment(), 1);
+assert.deepEqual(logs, [["State updated:", { count: 1 }]]);
+""")
 
     def test_code_mode_chat_uses_history_and_read_only_tools(self):
         self.run_example("codemode.md", "class MyAgent", r"""
