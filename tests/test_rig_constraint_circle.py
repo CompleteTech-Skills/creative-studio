@@ -76,3 +76,82 @@ class CircularJointLimitsTests(unittest.TestCase):
             pose['bones']['b1'] = {'rotation': (sign * rotation).tolist()}
             result, _ = apply_constraints(self.rig.skeleton, pose, [self.constraint('swing-twist', 0, 150)])
             self.assertLess(qangle(result['bones']['b1']['rotation'], expected), 1e-8)
+
+    def test_tie_is_independent_of_quaternion_sign_at_seam_and_elsewhere(self):
+        self.bone['rest']['rotation'] = [0, 0, 0, 1]
+        for kind in ('hinge', 'swing-twist'):
+            for rotation, lo, hi, expected in [([1, 0, 0, 2e-16], -90, 90, None),
+                    ([1, 0, 0, 0], -90, 90, -90),
+                    ([-0.9920049496797153, 0, 0, 0.12619896913582748], 0, 29, 0)]:
+                results = []
+                for sign in (1, -1):
+                    with self.subTest(kind=kind, rotation=rotation, sign=sign):
+                        pose = neutral_pose(self.rig.skeleton)
+                        pose['bones']['b1'] = {'rotation': [sign*x for x in rotation]}
+                        result, _ = apply_constraints(self.rig.skeleton, pose, [self.constraint(kind, lo, hi)])
+                        actual = result['bones']['b1']['rotation']
+                        results.append(actual)
+                        if expected is not None:
+                            self.assertLess(qangle(actual, axis_angle(self.axis, math.radians(expected))), 1e-8)
+                self.assertLess(qangle(*results), 1e-8)
+
+    def test_bake_rejects_forbidden_interpolation_and_export_does_too(self):
+        from pathlib import Path
+        from rig_animation import bake_clip
+        from rig_gltf import export_gltf
+        self.rest = [0, 0, 0, 1]
+        self.bone['rest']['rotation'] = self.rest
+        for kind in ('hinge', 'swing-twist'):
+            with self.subTest(kind=kind):
+                self.rig.manifest['controllers']['constraints'] = [self.constraint(kind, -100, 150)]
+                clip = clip_from_poses(self.rig, 'jump', [0., 1.], [self.pose(-156), self.pose(-154)], fps=1)
+                for action in (lambda: bake_clip(self.rig, clip),
+                               lambda: export_gltf(self.rig, Path(self.temp.name) / 'jump.glb')):
+                    self.rig.clips = {'jump': clip}
+                    with self.assertRaises(RigError) as error:
+                        action()
+                    self.assertEqual(error.exception.report['code'], 'RIG_BAKE_TWIST')
+                safe = clip_from_poses(self.rig, 'safe', [0., 1.], [self.pose(-80), self.pose(80)], fps=1)
+                baked = bake_clip(self.rig, safe)
+                middle = evaluate_animation(self.rig, baked, .5, constraints=False)['pose']
+                self.assert_rotation(middle, 0)
+
+    def test_browser_hinge_matches_native_circular_limits(self):
+        import json
+        import shutil
+        import subprocess
+        from pathlib import Path
+        from playwright._impl._driver import compute_driver_executable
+
+        root = Path(__file__).resolve().parents[1]
+        temp = Path(self.temp.name)
+        build = root / 'assets/rig-viewer/vendor/build'
+        for name in ('three.module.min.js', 'three.core.min.js'):
+            shutil.copy(build / name, temp / name)
+        (temp / 'package.json').write_text('{"type":"module"}')
+        source = (root / 'assets/rig-viewer/viewer-ik.js').read_text().replace("from 'three'", "from './three.module.min.js'")
+        (temp / 'viewer-ik.js').write_text(source)
+        script = '''import * as THREE from './three.module.min.js';
+import {clampLocal} from './viewer-ik.js';
+let data=''; for await (const chunk of process.stdin) data+=chunk;
+const cases=JSON.parse(data), out=[];
+for(const c of cases){const node=new THREE.Object3D();node.quaternion.fromArray(c.rotation);
+  clampLocal(node,c.bone,[c.constraint]);out.push(node.quaternion.toArray());}
+console.log(JSON.stringify(out));'''
+        (temp / 'test.mjs').write_text(script)
+        self.bone['rest']['rotation'] = [0, 0, 0, 1]
+        cases = []
+        for rotation, lo, hi in [(axis_angle(self.axis, math.radians(-170)).tolist(), 0, 150),
+                                 ([1, 0, 0, 2e-16], -90, 90),
+                                 ([-0.9920049496797153, 0, 0, 0.12619896913582748], 0, 29)]:
+            for sign in (1, -1):
+                cases.append(dict(rotation=[sign*x for x in rotation], bone=self.bone,
+                                  constraint=self.constraint('hinge', lo, hi)))
+        node, _ = compute_driver_executable()
+        result = subprocess.run([str(node), str(temp / 'test.mjs')], input=json.dumps(cases), text=True,
+                                capture_output=True, check=True, cwd=temp)
+        for case, actual in zip(cases, json.loads(result.stdout)):
+            pose = neutral_pose(self.rig.skeleton)
+            pose['bones']['b1'] = {'rotation': case['rotation']}
+            expected, _ = apply_constraints(self.rig.skeleton, pose, [case['constraint']])
+            self.assertLess(qangle(actual, expected['bones']['b1']['rotation']), 1e-8)
