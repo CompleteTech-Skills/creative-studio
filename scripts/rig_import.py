@@ -18,6 +18,15 @@ from rig_math import decompose, transform_points
 from rig_models import Geometry, Mesh, SkinWeights, TextureImage, validate_geometry
 from rig_skeleton import validate_skeleton
 
+# Blender builds a bone's axes in float32 and divides by 1 + y, its unit direction's
+# Y component, down to 1 + y = 6.1e-3. Rounding there stretches one axis by up to
+# 6e-5, and a local scale combines the errors of a bone and its parent. The largest
+# spread in 20 million simulated worst-case pairs was 9.2e-5.
+SCALE_NOISE = 1e-4
+# The most that evening out such scales may move one bone's world axes in total.
+# Simulated 12-bone chains made only of worst-case bones reached 1.2e-4.
+AXIS_DRIFT = 5e-4
+
 
 @dataclass
 class ImportedModel:
@@ -215,10 +224,44 @@ def skeleton_nodes(document: GltfDocument, parents, world, order):
     return needed, deform, root_count > 1
 
 
+def _even_scales(scales: np.ndarray) -> np.ndarray:
+    """Replace each XYZ scale that is uniform within export noise with its mean."""
+    low, high = scales.min(axis=-1, keepdims=True), scales.max(axis=-1, keepdims=True)
+    return np.where((low > 0) & (high - low <= SCALE_NOISE*low), scales.mean(axis=-1, keepdims=True), scales)
+
+
+def _rest_worlds(nodes, parents, order, source):
+    """Return bone rest worlds without exporter scale noise, and whether any was removed.
+
+    A rotated child turns its parent's uneven scale into shear, so noise that is
+    harmless on one bone can fail ``decompose`` further down the chain. Only a
+    skeleton that would be refused is changed, and every joint keeps its source
+    position. Larger scale differences and reflections stay, so they are still refused.
+    """
+    try:
+        for i in order:decompose(source[i])
+        return source, False
+    except RigError as exc:
+        if exc.report['code'] != 'RIG_SHEAR':raise
+    result = {}
+    for i in order:
+        linear = node_matrix(nodes[i])[:3, :3]
+        lengths = np.linalg.norm(linear, axis=0)
+        # A root's source world already holds the import unit scale.
+        axes = result[parents[i]][:3, :3] @ linear if i in parents else source[i][:3, :3]
+        clean = source[i].copy()
+        clean[:3, :3] = axes/lengths*_even_scales(lengths)
+        moved = np.linalg.norm(clean[:3, :3]-source[i][:3, :3], axis=0)
+        # Written so that an overflow to NaN also keeps the source, which is then refused.
+        if not np.all(moved <= AXIS_DRIFT*np.linalg.norm(source[i][:3, :3], axis=0)):return source, False
+        result[i] = clean
+    return result, True
+
+
 def _import_skeleton(document: GltfDocument, parents, world, order, scale):
     nodes = document.json['nodes']
     needed, deform, virtual = skeleton_nodes(document, parents, world, order)
-    if not needed:return None, {}, world
+    if not needed:return None, {}, world, False
     order = [i for i in order if i in needed]
     ids, used = {}, set()
     for i in order:
@@ -227,7 +270,8 @@ def _import_skeleton(document: GltfDocument, parents, world, order, scale):
         require(isinstance(name, str) and name not in used, 'RIG_DUPLICATE_BONE', 'Imported bone identity is repeated.')
         ids[i] = name;used.add(name)
     roots = [i for i in order if i not in parents]
-    normalized = {i: np.diag([scale, scale, scale, 1.]) @ world[i] for i in order}
+    normalized, evened = _rest_worlds(nodes, parents, order,
+                                      {i: np.diag([scale, scale, scale, 1.]) @ world[i] for i in order})
     bones = []
     if virtual:
         require('import-root' not in used, 'RIG_DUPLICATE_BONE', 'Reserved import root collides with source bone.')
@@ -253,10 +297,10 @@ def _import_skeleton(document: GltfDocument, parents, world, order, scale):
     result = dict(schema_version=1, id='imported-skeleton', version='1.0.0',
                   root='import-root' if virtual else ids[roots[0]], bones=bones)
     validate_skeleton(result, document.limits)
-    return result, ids, normalized
+    return result, ids, normalized, evened
 
 
-def _animations(document, ids, node_meshes, geometry, parents, scale):
+def _animations(document, ids, node_meshes, geometry, parents, scale, even_scales=False):
     clips = {};total_keys = 0
     for index, animation in enumerate(document.json.get('animations', [])):
         require(index < document.limits['clips'], 'RIG_LIMIT_CLIPS', 'Imported animation clip budget exceeded.')
@@ -285,6 +329,10 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
                 require(width > 0 and raw.size == len(times)*width*(3 if interpolation == 'CUBICSPLINE' else 1),
                         'RIG_ANIMATION_VALUES', 'Animation output count does not match its target/time base.')
                 values = raw.reshape(len(times), 3, width) if interpolation == 'CUBICSPLINE' else raw.reshape(len(times), width)
+                if path == 'scale' and even_scales:
+                    # Sampled poses repeat the rest noise and would bring the shear back.
+                    if interpolation == 'CUBICSPLINE':values[:, 1] = _even_scales(values[:, 1])
+                    else:values = _even_scales(values)
                 if path in ('translation', 'scale') and node not in parents:values = values*scale
                 item = dict(schema_version=1, target=destination, path=path, interpolation=interpolation, times=times.tolist())
                 if interpolation == 'CUBICSPLINE':
@@ -306,7 +354,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
     document = read_gltf(path, limits, source_reader=source_reader)
     require(np.isfinite(scale) and 0 < scale <= 10000, 'RIG_SCALE', 'Import scale must be finite and positive.')
     parents, world, order = scene_graph(document, import_scale=scale)
-    skeleton, ids, normalized = _import_skeleton(document, parents, world, order, scale)
+    skeleton, ids, normalized, evened = _import_skeleton(document, parents, world, order, scale)
     geometry = Geometry([], deepcopy(document.json.get('materials', [])), _images(document),
                         deepcopy(document.json.get('textures', [])), deepcopy(document.json.get('samplers', [])),
                         [x for x in document.json.get('extensionsUsed', []) if x in document.json.get('extensionsRequired', []) or x.startswith('KHR_materials') or x == 'KHR_texture_transform'])
@@ -339,7 +387,8 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                 matrices = document.accessor(original['inverseBindMatrices']).reshape(-1, 4, 4).transpose(0, 2, 1) if 'inverseBindMatrices' in original else np.tile(np.eye(4), (len(joints), 1, 1))
                 require(len(matrices) >= len(joints), 'RIG_BIND_MATRIX', 'Imported inverse bind array is incomplete.')
                 matrices = matrices[:len(joints)]
-                bind_shapes = np.array([normalized[j] @ m for j, m in zip(joints, matrices)])
+                # Inverse binds belong to the source axes, so compare them before any noise was removed.
+                bind_shapes = np.array([np.diag([scale, scale, scale, 1.]) @ world[j] @ m for j, m in zip(joints, matrices)])
                 require(np.allclose(bind_shapes, bind_shapes[0], atol=1e-4), 'RIG_BIND_SHAPE',
                         'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
                 matrix = bind_shapes[0]
@@ -410,7 +459,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
     if weights:
         from rig_skinning import validate_skin
         for mesh in geometry.meshes:validate_skin(weights[mesh.id], mesh, skeleton, document.limits)
-    clips = _animations(document, ids, node_meshes, geometry, parents, scale)
+    clips = _animations(document, ids, node_meshes, geometry, parents, scale, evened)
     report = analyze_geometry(geometry, document.limits)
     report.update(import_format=Path(path).suffix.lower(), scale_conversion=scale,
                   preserved_existing_rig=skeleton is not None, preserved_animation_clips=len(clips),
