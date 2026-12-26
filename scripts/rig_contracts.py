@@ -20,7 +20,12 @@ def merge_limits(limits: dict | None = None) -> dict:
     result = dict(DEFAULT_LIMITS)
     require(limits is None or isinstance(limits, dict), 'RIG_LIMIT', 'Limits must be an object.')
     for key, value in (limits or {}).items():
-        require(key in result, 'RIG_LIMIT', 'Unknown resource limit.', asset=str(key))
+        if key not in result:
+            try:
+                label = str(key)
+            except Exception:
+                label = '<unprintable limit>'
+            raise RigError('RIG_LIMIT', 'Unknown resource limit.', asset=label)
         require(type(value) in (int, float) and value > 0
                 and (type(value) is int or math.isfinite(value) and value.is_integer()),
                 'RIG_LIMIT', 'Resource limits must be positive whole numbers.', asset=key)

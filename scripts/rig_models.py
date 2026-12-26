@@ -295,6 +295,12 @@ def _materialize_array(payload, shape, dtype, offset, fortran):
 def _read_bundle(path: Path, limits: dict, budget=None, kind=None, expected_hash=None, descriptor=None,
                  max_total_morph_targets=None) -> tuple[dict, dict]:
     from rig_load_limits import LoadBudget, scan_bundle, read_bundle_member
+    if budget is not None:
+        # scan_bundle uses these budget ceilings before or during admission.
+        for key in ('dependency_bytes', 'memory_bytes', 'archive_files'):
+            require(budget.limits[key] <= limits[key], 'RIG_LIMIT',
+                    'Shared load budget exceeds the requested limit.', asset=key,
+                    expected=limits[key], observed=budget.limits[key])
     budget = budget if budget is not None else LoadBudget(limits)
     metadata, headers, snapshot = scan_bundle(path, limits, budget, expected_hash)
     _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_morph_targets)

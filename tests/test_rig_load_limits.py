@@ -762,6 +762,39 @@ class PartialLimitTests(unittest.TestCase):
                     report = self.assert_code('RIG_LIMIT', reader, {'bones': 64, key: 5})
                     self.assertEqual(report['asset'], str(key))
 
+    def test_unprintable_unknown_keys_are_structured_errors(self):
+        class Unprintable:
+            def __str__(self):
+                raise RuntimeError('cannot format')
+
+        for reader in self.readers.values():
+            for key in (10**5000, Unprintable()):
+                report = self.assert_code('RIG_LIMIT', reader, {key: 1})
+                # Integer conversion may be unlimited on some Python builds.
+                if isinstance(key, Unprintable):
+                    self.assertEqual(report['asset'], '<unprintable limit>')
+                else:
+                    self.assertTrue(report['asset'])
+
+    def test_shared_budget_cannot_relax_bundle_admission_limits(self):
+        manifest = self.rig.manifest
+        for loader, descriptor in ((load_geometry, manifest['geometry']),
+                                   (load_weights, manifest['skins'][0])):
+            for key in ('dependency_bytes', 'memory_bytes', 'archive_files'):
+                with self.subTest(loader=loader.__name__, key=key):
+                    budget = LoadBudget(dict(DEFAULT_LIMITS))
+                    with patch('rig_load_limits.scan_bundle') as scan:
+                        with self.assertRaises(RigError) as caught:
+                            loader(self.root, descriptor, {key: 1}, budget=budget)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT')
+                    self.assertEqual(caught.exception.report['asset'], key)
+                    scan.assert_not_called()
+            # A budget with equal or tighter ceilings remains usable.
+            budget = LoadBudget(dict(DEFAULT_LIMITS))
+            loader(self.root, descriptor, {'fps': 24}, budget=budget)
+            budget = LoadBudget(dict(DEFAULT_LIMITS, dependency_bytes=DEFAULT_LIMITS['dependency_bytes'] - 1))
+            loader(self.root, descriptor, {'fps': 24}, budget=budget)
+
     def test_invalid_values_are_structured_errors(self):
         for name, reader in self.readers.items():
             for value in (0, -1, -.5, 1.5, True, False, None, '64', [64], float('nan'), float('inf'), -float('inf')):
