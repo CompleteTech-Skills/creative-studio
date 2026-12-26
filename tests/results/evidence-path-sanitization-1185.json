@@ -20,9 +20,9 @@
     {
       "path": "scripts/check_evidence_paths.py",
       "before_sha256": "2e5bea687930eea207b446f00eba7d3dc77f686aacaa413429a896e8a0b64fec",
-      "after_sha256": "60793731776fa0ef35974dc243295db019588fc58255c8a024a89e73f6f4cbc2",
+      "after_sha256": "143b8d0d0042502b8693e08de1197871856430694ee0011f4c16944aa3084b25",
       "before_bytes": 3151,
-      "after_bytes": 9125
+      "after_bytes": 9051
     },
     {
       "path": "scripts/model3d_mesh_asset.py",
@@ -524,9 +524,9 @@
     {
       "path": "tests/test_evidence_paths.py",
       "before_sha256": "cced63cb044ff8892e19613e181758301484c7fac6d2df0a02aa821074a9522a",
-      "after_sha256": "66d21aba46fa3f56c5cd389099a721401b55f01683aa08e41862b0f23f01f8cb",
+      "after_sha256": "eee5ce60b78cdc608bb7ed78a113450786b4a67bf445c3b07a05d0fa23e92fb5",
       "before_bytes": 3925,
-      "after_bytes": 18524
+      "after_bytes": 20286
     },
     {
       "path": "tests/test_model3d_mesh_asset.py",

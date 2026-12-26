@@ -272,6 +272,28 @@ class SanitizedEvidenceBindings(unittest.TestCase):
         self.assertEqual((entry["after_sha256"], entry["after_bytes"]), (actual_digest, len(data)))
         self.assertEqual(original, {"commit": self.base, "sha256": entry["before_sha256"]})
 
+    def test_sanitization_receipt_matches_git_snapshots(self):
+        if not (ROOT_DIR / ".git").exists():
+            self.skipTest("Receipt verification requires Git history")
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=ROOT_DIR)
+
+        if git("rev-parse", "--is-shallow-repository").strip() == b"true":
+            self.skipTest("Receipt verification requires full history")
+
+        # Later changes to source files must not invalidate historical evidence.
+        receipt_path = SANITIZATION.relative_to(ROOT_DIR).as_posix()
+        revision = git("log", "-1", "--format=%H", "--", receipt_path).decode().strip()
+        for entry in self.load_json(SANITIZATION)["files"]:
+            for side, commit in (("before", self.base), ("after", revision)):
+                with self.subTest(path=entry["path"], side=side):
+                    data = git("cat-file", "blob", f"{commit}:{entry['path']}")
+                    self.assertEqual(
+                        (entry[f"{side}_bytes"], entry[f"{side}_sha256"]),
+                        (len(data), hashlib.sha256(data).hexdigest()),
+                    )
+
     def test_relocation_record_verifies_each_retained_file(self):
         path = RESULTS / "scene3d-service-20261024/final-integration-823/independent/native-evidence-relocation.json"
         record = self.load_json(path)
