@@ -90,7 +90,9 @@ exact versions, cross-document story/beat links and dependency cycles. With
 `root`, it also checks exact regular-file bytes and ensures referenced Director
 document bytes equal the supplied document. It uses descriptor-relative,
 no-follow reads; platforms without those primitives return a typed unsupported
-platform error. This is a read-only snapshot, not a transactional store or a
+platform error. A file or root that cannot be opened or read is `DIRECTOR_PATH`:
+the message gives the artifact's relative path and the system's reason, never
+the local root. This is a read-only snapshot, not a transactional store or a
 native-format decoder. Native asset acceptance must still come from the
 appropriate importer/validator; a hash alone is not valid geometry or a review.
 
