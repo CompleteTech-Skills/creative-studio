@@ -44,6 +44,30 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(len(data), manifest['bytes'])
         self.assertEqual(report['sha256'], manifest['sha256'])
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() != 0,
+                         'requires unprivileged Linux permissions')
+    def test_search_only_ancestor(self):
+        run = self.root / 'run'
+        run.mkdir(mode=0o700)
+        occupied = run / 'occupied'
+        occupied.mkdir()
+        (occupied / 'existing').write_bytes(b'keep')
+        self.addCleanup(self.root.chmod, 0o700)
+        self.root.chmod(0o100)
+
+        with self.subTest(destination='fresh'):
+            self.dest = run / 'out'
+            report = self.export()
+            self.assertEqual(report['destination'], str(self.dest))
+            self.assertTrue((self.dest / 'transforms.json').is_file())
+
+        with self.subTest(destination='occupied'):
+            self.dest = occupied
+            with self.assertRaises(physics.BackendError) as error:
+                self.export()
+            self.assertEqual(error.exception.report['code'], 'PHYSICS_DESTINATION_EXISTS')
+            self.assertEqual((occupied / 'existing').read_bytes(), b'keep')
+
     def test_outer_stage_replaced(self):
         rename = publication.rename_no_replace_at
         def swap(source_fd, source, dest_fd, dest):

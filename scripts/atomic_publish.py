@@ -394,11 +394,16 @@ def _pinned_directory_common(path):
     if any(part == '..' for part in path.parts):
         raise ValueError('pinned directory path must not contain parent traversal')
     path = macos_system_path(path)
-    descriptor = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    # Traversal needs only search permission. Keep the borrowed leaf readable.
+    parts = path.parts[1:]
+    search = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', os.O_RDONLY))
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open('/', flags | (search if parts else os.O_RDONLY))
     error = None
     try:
-        for part in path.parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+        for index, part in enumerate(parts, 1):
+            access = os.O_RDONLY if index == len(parts) else search
+            child = os.open(part, flags | access, dir_fd=descriptor)
             previous, descriptor = descriptor, child
             # Transfer ownership before closing: even if close reports failure,
             # the new descriptor is closed and the old one is never retried.
