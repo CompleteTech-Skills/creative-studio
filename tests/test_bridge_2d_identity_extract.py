@@ -80,6 +80,47 @@ class ExtractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'IHDR'):
             extract_reference(self.path)
 
+    def test_png_color_declarations(self):
+        self.save(Image.new('RGBA', (1, 1), (128, 128, 128, 255)))
+        original = self.path.read_bytes()
+
+        def chunk(kind, data):
+            return (struct.pack('>I', len(data)) + kind + data +
+                    struct.pack('>I', zlib.crc32(kind + data)))
+
+        def with_chunks(*chunks):
+            self.path.write_bytes(original[:33] + b''.join(chunks) + original[33:])
+
+        # The midtone is already linear; matching it to #808080 would be wrong.
+        incompatible = [
+            (b'gAMA', struct.pack('>I', 100000)),
+            (b'cHRM', struct.pack('>8I', 31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000)),
+            (b'cICP', bytes((1, 8, 0, 1))),
+            (b'iCCP', b'profile\0\0' + zlib.compress(b'unknown profile')),
+            (b'mDCV', bytes(24)),
+            (b'cLLI', bytes(8)),
+        ]
+        for kind, value in incompatible:
+            with self.subTest(kind=kind):
+                with_chunks(chunk(kind, value))
+                with self.assertRaisesRegex(ValueError, 'convert .*sRGB'):
+                    extract_reference(self.path, {'coat': '#808080'})
+        # Explicit sRGB and conventional equivalent declarations remain usable.
+        with_chunks(chunk(b'sRGB', b'\x00'), chunk(b'gAMA', struct.pack('>I', 45455)),
+                    chunk(b'cHRM', struct.pack('>8I', 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000)),
+                    chunk(b'cICP', bytes((1, 13, 0, 1))))
+        result = extract_reference(self.path, {'coat': '#808080'})
+        self.assertEqual(result['histogram'], [{'hex': '#808080', 'count': 1}])
+        self.assertEqual(len(result['suggested_colors']), 1)
+        self.assertAlmostEqual(result['suggested_colors'][0]['linear_srgb'][0], 0.2158605001)
+        # Conflicting or malformed declarations must never be silently ignored.
+        with_chunks(chunk(b'gAMA', struct.pack('>I', 45455)), chunk(b'gAMA', struct.pack('>I', 100000)))
+        with self.assertRaises(ValueError):
+            extract_reference(self.path)
+        with_chunks(chunk(b'gAMA', b'\x00'))
+        with self.assertRaises(ValueError):
+            extract_reference(self.path)
+
     def test_empty_rejected(self):
         with self.assertRaisesRegex(ValueError, 'visible'):
             extract_reference(self.save(Image.new('RGBA', (2, 2), (1, 2, 3, 0))))

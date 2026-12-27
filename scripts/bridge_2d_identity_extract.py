@@ -3,7 +3,9 @@
 
 Pixels with alpha greater than zero are foreground, each counted once without
 alpha weighting. Bounds use Pillow's (left, top, right, bottom) pixel-edge
-convention. The ground line is the lower image edge. No review is recorded.
+convention. The ground line is the lower image edge. Untagged PNGs are assumed
+to be sRGB. ICC profiles and non-sRGB declarations require conversion to sRGB
+before extraction. No review is recorded.
 """
 from __future__ import annotations
 
@@ -20,6 +22,21 @@ MAX_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_SOURCE_PIXELS = 2_000_000
 MAX_PALETTE_BYTES = 1024 * 1024
 _HEX = re.compile(r'#[0-9a-fA-F]{6}\Z')
+_SRGB_NUMBERS = {b'gAMA': ((45455,), 1000),
+                 b'cHRM': ((31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000), 100)}
+_COLOR_CHUNKS = {b'sRGB', b'cICP', b'iCCP', b'mDCV', b'mDCv', b'cLLI', b'cLLi', *_SRGB_NUMBERS}
+
+
+def _check_color_chunk(kind, value):
+    if kind == b'sRGB':
+        return len(value) == 1 and value[0] <= 3
+    if kind == b'cICP':
+        return value == bytes((1, 13, 0, 1))
+    expected, tolerance = _SRGB_NUMBERS.get(kind, ((), 0))
+    return bool(expected) and len(value) == 4 * len(expected) and all(
+        abs(int.from_bytes(value[4*i:4*i+4], 'big') - number) <= tolerance
+        for i, number in enumerate(expected))
+
 
 
 def srgb_to_linear(color):
@@ -67,11 +84,18 @@ def extract_reference(path, identity_palette=None):
         raise ValueError('reference must be a single-frame 8-bit RGBA PNG')
     # Pillow can replace the initial header with a subsequent IHDR.
     offset, kind = 8, b''
+    seen_colors = set()
     while kind != b'IEND' and offset + 8 <= len(data):
         length = int.from_bytes(data[offset:offset + 4], 'big')
         kind = data[offset + 4:offset + 8]
+        if offset + length + 12 > len(data):
+            raise ValueError('invalid or truncated PNG chunk')
         if kind == b'IHDR' and offset != 8:
             raise ValueError('reference PNG has more than one IHDR header')
+        if kind in _COLOR_CHUNKS:
+            if kind in seen_colors or not _check_color_chunk(kind, data[offset + 8:offset + 8 + length]):
+                raise ValueError(f'unsupported PNG {kind.decode()} color declaration; convert reference to sRGB first')
+            seen_colors.add(kind)
         offset += length + 12
     with Image.open(io.BytesIO(data), formats=('PNG',)) as image:
         if image.format != 'PNG' or image.mode != 'RGBA' or getattr(image, 'n_frames', 1) != 1:
