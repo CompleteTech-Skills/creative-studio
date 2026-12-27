@@ -165,6 +165,29 @@ class FacialIdleTests(unittest.TestCase):
         self.assertAlmostEqual(peak[1], 1.)
         self.assertAlmostEqual(tracks['lid.right']['values'][2][0], 1.)
 
+    def test_qualified_blink_name_inside_another_morph(self):
+        rig = fixture()
+        left = rig.geometry.by_id()['lid.left']
+        left.morphs['lid.right::blink'] = deepcopy(left.morphs['lift'])
+        rig.manifest['facial']['expressions']['blink']['morphs'] = {
+            'lid.right::blink': .4, 'lid.left::lid.right::blink': .6}
+        clip = facial_idle_clip(rig, duration=.2, seed=3, blink_rate_hz=100, reduced_motion=True)
+        tracks = {t['target']: t for t in clip['tracks']}
+        for mesh, morph, peak in (('lid.right', 'blink', .4), ('lid.left', 'lid.right::blink', .6)):
+            index = list(rig.geometry.by_id()[mesh].morphs).index(morph)
+            self.assertAlmostEqual(max(row[index] for row in tracks[mesh]['values']), peak)
+
+    def test_normalized_locked_eye_does_not_consume_keys(self):
+        rig = fixture()
+        eye = next(b for b in rig.skeleton['bones'] if b['id'] == 'eye.left')
+        eye['rest']['rotation'] = axis_angle([7, -2, 1], .6).tolist()
+        rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='lock', bone='eye.left', type='locked')]
+        rig.manifest['limits']['keyframes'] = 8
+        clip = facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=0)
+        self.assertEqual({t['target']: len(t['times']) for t in clip['tracks']},
+                         {'eye.right': 4, 'lid.left': 4})
+
     def test_moving_eye_playback_matches_baked_lid(self):
         for amplitude, seed, locked in ((3., 0, False), (1e-8, 0, False), (3e-7, 6, True), (1e-8, 6, True)):
             with self.subTest(amplitude=amplitude, locked=locked):

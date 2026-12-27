@@ -21,7 +21,7 @@ from rig_constraints import apply_constraints
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
 from rig_facial import apply_expressions, refresh_gaze_eyelids
-from rig_math import axis_angle, qmul
+from rig_math import axis_angle, qmul, quaternion
 from rig_skeleton import neutral_pose, rotate_bone
 
 
@@ -48,14 +48,20 @@ def _blink_curves(rig, blink, blinks, key_times, gaze_channels):
     blink_curves = {}
     active = set()
     curves = {}
-    weights = blink['morphs']
+    # A qualified morph can itself contain '::'. Only the first separator
+    # identifies the mesh, just as in apply_expressions.
+    weights = {}
+    for key, weight in blink['morphs'].items():
+        mesh, separator, morph = key.partition('::')
+        target = (mesh, morph) if separator else (None, key)
+        weights[target] = weight
     for mesh_id, channels in peak['morphs'].items():
         blink_curves[mesh_id] = {}
         for name in channels:
             target = mesh_id + '::' + name
             require((mesh_id, name) not in gaze_channels, 'RIG_FACIAL_IDLE_BLINK',
                     'Blink and gaze cannot drive the same eyelid morph.', asset=target)
-            pair = (weights.get(name, 0.), weights.get(target, 0.))
+            pair = (weights.get((None, name), 0.), weights.get((mesh_id, name), 0.))
             if pair not in curves:
                 # Scale before adding, as in apply_expressions.
                 samples = [pair[0] * amount + pair[1] * amount for amount in amounts]
@@ -176,7 +182,13 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
             for i in range(1, len(values)):
                 if np.dot(values[i], values[i-1]) < 0:
                     values[i] *= -1
-            if np.any(values != np.asarray(bone['rest']['rotation'])):
+            # A lock may normalize rest. Compare both signs exactly so even
+            # tiny rotations that drive sensitive eyelids retain their keys.
+            rest = np.asarray(bone['rest']['rotation'])
+            normalized = quaternion(rest)
+            neutral = (np.all(values == rest, axis=1) | np.all(values == -rest, axis=1)
+                       | np.all(values == normalized, axis=1) | np.all(values == -normalized, axis=1))
+            if not np.all(neutral):
                 reserve(len(key_times))
                 tracks.append(dict(schema_version=1, target=bone['id'], path='rotation',
                                    interpolation='LINEAR', times=key_times, values=values.tolist()))
