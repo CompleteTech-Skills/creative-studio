@@ -413,21 +413,26 @@ class SetupPoseTests(SpineCase):
 
 class AnimationTests(SpineCase):
     def test_every_clip_frame_matches_the_production_renderer(self):
-        code, _, stderr = self.command('--project', self.project, '--character', CHARACTER)
+        def move(root, actor, records):
+            next(part for part in actor['components'] if part['parent'] is None)['offset'] = [14, -7]
+
+        shifted = build_project(self.home / 'shifted', self.run_dir, change=move)
+        for project in (self.project, shifted):
+            with self.subTest(project=project.name):
+                self.check_clip_frames(project, self.home / (project.name + '-out'))
+
+    def check_clip_frames(self, project, out):
+        code, _, stderr = self.command('--project', project, '--character', CHARACTER, destination=out)
         self.assertEqual(code, 0, stderr)
-        document, report = self.read()
-        bundle = load_project(self.project)
+        document, report = self.read(out)
+        bundle = load_project(project)
         actor = bundle['characters'][CHARACTER]
-        base = next(part for part in actor['components'] if part['parent'] is None)
-        pivot = next(item['pivot'] for item in self.manifest['components'] if item['id'] == base['id'])
         scale = actor['relative_scale']
         self.assertEqual(scale, 1.5)
         self.assertEqual(document['skeleton']['fps'], 24000 / 1001)
-        self.assertEqual(report['production']['project_sha256'], file_sha(self.project / 'project.json'))
-        images = tree(self.out / 'images')
+        self.assertEqual(report['production']['project_sha256'], file_sha(project / 'project.json'))
+        images = tree(out / 'images')
 
-        def convert(point):
-            return [point[i] / scale - base['offset'][i] + pivot[i] for i in (0, 1)]
         self.assertEqual(set(document['animations']), {'idle', 'walk', 'leave', 'nod', 'freeze', 'vanish', 'stay'})
         for record in bundle['clips'].values():
             length = record['duration_frames']
@@ -447,12 +452,12 @@ class AnimationTests(SpineCase):
                     actual = spine_pose(document, record['id'], frame * 1001 / 24000)
                     self.assertEqual(len(actual), len(expected))
                     for (name, corners), layer in zip(actual, expected):
-                        self.assertEqual(images[name + '.png'], (self.project / layer['image']['path']).read_bytes())
+                        self.assertEqual(images[name + '.png'], (project / layer['image']['path']).read_bytes())
                         width, height = layer['image']['size']
                         for corner, local in zip(corners, ((0, 0), (width, 0), (width, height), (0, height))):
-                            x, y = convert(transform_point(layer['world_matrix'], local))
-                            self.assertAlmostEqual(corner[0], x - 16, places=3)
-                            self.assertAlmostEqual(corner[1], 40 - y, places=3)
+                            x, y = transform_point(layer['world_matrix'], local)
+                            self.assertAlmostEqual(corner[0] * scale, x, places=3)
+                            self.assertAlmostEqual(-corner[1] * scale, y, places=3)
 
         self.assertNotIn('anatomical-right-leg', document['animations']['walk']['bones'])
         # Returning to the start is a cut after the last frame, not a movement during it.
@@ -704,6 +709,32 @@ class AnimationTests(SpineCase):
         document, report = self.read(other)
         self.assertEqual(list(document['animations']), ['idle@1.0.0', 'walk', 'idle@2.0.0'])
         self.assertEqual([item['animation'] for item in report['production']['clips']], list(document['animations']))
+
+    def test_long_production_keys_survive_export(self):
+        version = '1' * 260 + '.0.0'
+        character = 'robot@' + version
+
+        def update(root, actor, records):
+            actor['version'] = version
+            for record in records:
+                record['character'] = character
+
+        records = [clips()[0], clip('idle', 3, 'hold', 'hold', {}, version=version)]
+        project = build_project(self.home / 'project', self.run_dir, records, update)
+        path = project / 'project.json'
+        manifest = json.loads(path.read_bytes())
+        manifest['version'] = version
+        write_json(path, manifest)
+        code, _, stderr = self.command('--project', project, '--character', character)
+        self.assertEqual(code, 0, stderr)
+        document, report = self.read()
+        production = report['production']
+        self.assertEqual(production['project'], 'robot-project@' + version)
+        self.assertEqual(production['character'], character)
+        key = 'idle@' + version
+        self.assertIn(key, document['animations'])
+        self.assertEqual(production['clips'][1]['clip'], key)
+        self.assertEqual(production['clips'][1]['animation'], key)
 
     def test_costume_drawings_replace_the_setup_picture(self):
         def change(root, actor, records):

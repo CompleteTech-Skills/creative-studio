@@ -329,8 +329,9 @@ python scripts/export_spine_json.py \
   --project ./my-production --character creature@1.0.0 --clip walk@1.0.0
 ```
 
-Each part in the production character must have a matching component ID, parent and resting joint position in the decomposition. The matching parts must also have the same draw order. Leave out `--clip` to export every clip of the character. `--costume` picks a costume; the first one is the default.
+Each part in the production character must have a matching component ID and parent in the decomposition. Child joints must rest at the same position relative to their parents. The matching parts must also have the same draw order. Leave out `--clip` to export every clip of the character. `--costume` picks a costume; the first one is the default.
 
+- The setup pose uses the canvas bottom center as its origin. Each animation shifts the skeleton so the top-level part rests at its production offset from the actor. Place the skeleton at the actor position and apply the character's `relative_scale`. The exporter divides clip root motion by this scale to preserve its distance in world pixels.
 - Rotations, offsets, root motion, drawing changes, visibility and event markers become keys at the clip's own frame times. Hiding a part also hides its children, as in production.
 - Decomposition-only parts keep their local setup pose. They follow their ancestors' motion and visibility and hide when a clip exits.
 - Each animation lasts exactly the clip's frame count. A `once` clip ends in its completion state: held, back at the start, or hidden.

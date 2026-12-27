@@ -43,6 +43,9 @@ def _nullable(value):
 
 
 NAME = {'type': 'string', 'minLength': 1, 'maxLength': 256, 'pattern': r'^[A-Za-z0-9_@./-]+(?![\s\S])'}
+# Mirror production_contracts without importing Pillow for schema-only callers.
+PRODUCTION_ID = {'type': 'string', 'pattern': r'^[a-z][a-z0-9_-]{0,63}(?![\s\S])'}
+PRODUCTION_KEY = {'type': 'string', 'pattern': r'^[a-z][a-z0-9_-]{0,63}@(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?![\s\S])'}
 TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 1024}
 DIGEST = {'type': 'string', 'pattern': r'^[0-9a-f]{64}(?![\s\S])'}
 NUMBER = {'type': 'number', 'minimum': -1e9, 'maximum': 1e9}
@@ -73,15 +76,16 @@ def _definitions():
     kept = {'feature': NAME, 'disposition': {'const': 'preserved'}, 'count': COUNT}
     # A changed or dropped feature has to say why; silence is not a report.
     lost = {'feature': NAME, 'disposition': {'enum': ['approximated', 'unsupported']}, 'count': COUNT, 'reason': TEXT}
-    clip = _obj({'clip': NAME, 'animation': NAME, 'mode': {'enum': ['loop', 'once', 'hold']},
+    clip = _obj({'clip': PRODUCTION_KEY, 'animation': {'anyOf': [PRODUCTION_ID, PRODUCTION_KEY]},
+                 'mode': {'enum': ['loop', 'once', 'hold']},
                  'completion': {'enum': ['hold', 'loop', 'return-to-start', 'exit']}, 'frames': COUNT})
     report = _obj({
         'schema_version': {'const': 1}, 'kind': {'const': REPORT}, 'id': NAME, 'version': {'const': VERSION},
         'direction': {'const': 'export'}, 'format': {'const': FORMAT},
         'source': _obj({'decomposition_sha256': DIGEST, 'artwork_sha256': DIGEST, 'fixture': {'type': 'boolean'},
                         'semantic_status': {'enum': ['pending', 'approved', 'rejected']}}),
-        'production': _nullable(_obj({'project': NAME, 'project_sha256': DIGEST, 'fixture': {'type': 'boolean'},
-                                      'character': NAME, 'costume': NAME,
+        'production': _nullable(_obj({'project': PRODUCTION_KEY, 'project_sha256': DIGEST, 'fixture': {'type': 'boolean'},
+                                      'character': PRODUCTION_KEY, 'costume': NAME,
                                       'fps': _obj({'numerator': COUNT, 'denominator': COUNT}), 'clips': _arr(clip, 1)})),
         'target': FILE, 'images': _arr(FILE, 1, MAX_IMAGES),
         'features': _arr({'anyOf': [_obj(kept), _obj(lost)]}, 1),

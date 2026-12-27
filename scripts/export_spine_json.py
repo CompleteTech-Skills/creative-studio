@@ -251,6 +251,11 @@ class Animator:
     def __init__(self, bundle, actor, costume, skeleton):
         self.actor, self.costume, self.skeleton = actor, costume, skeleton
         self.parts = _match_rest_pose(skeleton, actor)
+        # Align the canvas-based setup pose with the actor origin in local Y-up pixels.
+        base = next(part for part in self.parts.values() if part['parent'] is None)
+        x, y = skeleton.pivots[base['id']]
+        self.origin_x = base['offset'][0] - (x - skeleton.canvas['width'] / 2)
+        self.origin_y = -base['offset'][1] - (skeleton.canvas['height'] - y)
         self.files, self.shown = bundle['root'], {}
         rate = bundle['project']['render']['fps']
         self.rate, self.fps = rate, rate['numerator'] / rate['denominator']
@@ -357,7 +362,8 @@ class Animator:
         scale = self.actor['relative_scale']
         path = clip['root'].get('offset', {'interpolation': 'linear', 'keys': [{'frame': 0, 'value': [0, 0]}]})
         root = self.numeric(dict(clip, completion='hold'), path,
-                            lambda value: {'x': _number(value[0] / scale), 'y': _number(-value[1] / scale)}, length)
+                            lambda value: {'x': _number(self.origin_x + value[0] / scale),
+                                           'y': _number(self.origin_y - value[1] / scale)}, length)
         if root[-1]['time'] < self.time(length):
             # A Spine animation ends at its last key, so the root always holds the clip's full length.
             root.append({**{key: root[-1][key] for key in ('x', 'y')}, 'time': self.time(length)})

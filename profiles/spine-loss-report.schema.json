@@ -64,9 +64,7 @@
           "properties": {
             "project": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 256,
-              "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+              "pattern": "^[a-z][a-z0-9_-]{0,63}@(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
             },
             "project_sha256": {
               "type": "string",
@@ -77,9 +75,7 @@
             },
             "character": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 256,
-              "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+              "pattern": "^[a-z][a-z0-9_-]{0,63}@(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
             },
             "costume": {
               "type": "string",
@@ -115,15 +111,19 @@
                 "properties": {
                   "clip": {
                     "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256,
-                    "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+                    "pattern": "^[a-z][a-z0-9_-]{0,63}@(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
                   },
                   "animation": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 256,
-                    "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_-]{0,63}@(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+                      }
+                    ]
                   },
                   "mode": {
                     "enum": [
