@@ -10,7 +10,9 @@ import codecs
 import copy
 from contextlib import contextmanager, ExitStack
 from fractions import Fraction
+from functools import lru_cache
 import hashlib
+import io
 import json
 import math
 import os
@@ -18,12 +20,14 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageCms, features
 from atomic_publish import (_rename_no_replace, pinned_directory, private_stage,
                             private_stage_supported)
 from production_contracts import _structural, read_json
@@ -34,6 +38,9 @@ MAX_FRAMES = 18000
 MAX_SOURCE_BYTES = 2 * 1024**3
 MAX_FRAME_BYTES = 64 * 1024**2
 MAX_PIXELS = 4096 * 2160
+MAX_CONTAINER_HEADER_BYTES = 64 * 1024
+MAX_CONTAINER_BOXES = 4096
+MAX_EBML_HEADER_ELEMENTS = 4096
 DEFAULT_LIMITS = {'timeout_seconds': 300, 'max_output_bytes': 512 * 1024**2,
                   'max_log_bytes': 4 * 1024**2}
 PROFILES = {
@@ -152,7 +159,6 @@ def _read_frame(root, relative, *, index=None):
 
 
 def _image_unchecked(data, expected=None):
-    import io
     # Pillow exposes 16-bit RGB/RGBA PNGs as 8-bit RGB/RGBA. Inspect the
     # encoded IHDR before decoding so this boundary cannot silently discard
     # precision (or round nonopaque 16-bit alpha up to opaque).
@@ -160,6 +166,14 @@ def _image_unchecked(data, expected=None):
             data[8:16] != b'\x00\x00\x00\rIHDR' or
             data[24] != 8 or data[25] not in (2, 6)):
         raise ValueError('only 8-bit RGB/RGBA PNG masters are currently encodable')
+    # Pillow lets a later IHDR replace the one checked above. Follow the chunk
+    # lengths as Pillow does, and leave any other damage for it to report.
+    offset, kind = 8, b''
+    while kind != b'IEND' and offset + 8 <= len(data):
+        length, kind = int.from_bytes(data[offset:offset+4], 'big'), data[offset+4:offset+8]
+        if kind == b'IHDR' and offset != 8:
+            raise ValueError('PNG frame has more than one IHDR header')
+        offset += length + 12
     with Image.open(io.BytesIO(data)) as im:
         if im.format != 'PNG' or im.mode not in ('RGB', 'RGBA'):
             raise ValueError('only 8-bit RGB/RGBA PNG masters are currently encodable')
@@ -181,8 +195,151 @@ def _image_unchecked(data, expected=None):
 def _image(data, expected=None):
     try:
         return _image_unchecked(data, expected)
-    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+    # Pillow leaks IndexError for a cut-short iCCP chunk after the pixels.
+    except (OSError, SyntaxError, IndexError, Image.DecompressionBombError) as exc:
         raise ValueError('invalid or unsafe PNG frame') from exc
+
+
+# PNG stores these times 100000. The values are the ones the PNG specification
+# gives for sRGB; some writers round them differently in the last digits.
+# Allow coarser rounding for gamma, including ImageReady's 0.45.
+SRGB_NUMBERS = {b'gAMA': ((45455,), 1000),
+                b'cHRM': ((31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000), 100)}
+# The mastering and light-level chunks only describe HDR pictures. The second
+# spelling of each is from the draft of the specification.
+COLOR_CHUNKS = {b'sRGB', b'cICP', b'iCCP', b'mDCV', b'mDCv', b'cLLI', b'cLLi', *SRGB_NUMBERS}
+MAX_ICC_BYTES = 1024**2
+
+
+@lru_cache(maxsize=8)
+def _srgb_transforms(profile):
+    """Keep transforms that preserve the reference grid for reuse across frames."""
+    levels = range(0, 256, 15)
+    try:
+        source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        srgb = ImageCms.createProfile('sRGB')
+        relative = ImageCms.Intent.RELATIVE_COLORIMETRIC
+        declared = ImageCms.Intent(ImageCms.getDefaultIntent(source))
+        intents = (relative,) if declared == relative else (relative, declared)
+        transforms = []
+        with Image.new('RGB', (len(levels)**2, len(levels))) as colors:
+            colors.putdata([(r, g, b) for r in levels for g in levels for b in levels])
+            for intent in intents:
+                transform = ImageCms.buildTransform(source, srgb, 'RGB', 'RGB', renderingIntent=intent)
+                if not _colors_match(colors, transform):
+                    return None
+                transforms.append(transform)
+        return tuple(transforms)
+    except (ImageCms.PyCMSError, OSError, TypeError, ValueError):
+        return None
+
+
+def _colors_match(colors, transform):
+    with ImageCms.applyTransform(colors, transform) as converted:
+        with ImageChops.difference(colors, converted) as difference:
+            return all(high <= 2 for _, high in difference.getextrema())
+
+
+def _icc_chunk_transforms(compressed):
+    inflate = zlib.decompressobj()
+    try:
+        profile = inflate.decompress(compressed, MAX_ICC_BYTES)
+    except zlib.error:
+        return None
+    return _srgb_transforms(profile) if inflate.eof else None
+
+
+def _chunk_is_srgb(kind, value):
+    if kind == b'sRGB':
+        return len(value) == 1 and value[0] <= 3
+    if kind == b'cICP':
+        # Code 2 leaves primaries or transfer unspecified. The matrix and
+        # range still have to describe full-range RGB.
+        return (len(value) == 4 and value[0] in (1, 2) and value[1] in (13, 2)
+                and value[2:] == b'\0\1')
+    expected, tolerance = SRGB_NUMBERS.get(kind, ((), 0))
+    return bool(expected) and len(value) == 4*len(expected) and all(
+        abs(int.from_bytes(value[4*i:4*i+4], 'big') - number) <= tolerance
+        for i, number in enumerate(expected))
+
+
+def _png_chunks(data):
+    offset = 8
+    while offset + 8 <= len(data):
+        length, kind = struct.unpack_from('>I4s', data, offset)
+        end = offset + 12 + length
+        yield kind, offset, end
+        if kind == b'IEND':
+            break
+        offset = end
+
+
+def _color_error(index, kind):
+    return ValueError(f'source frame color is not sRGB at index {index} '
+                      f'(PNG {kind.decode()} chunk); convert it to sRGB first')
+
+
+def _check_png_color(data, index):
+    icc_bounds = None
+    view = memoryview(data)
+    for kind, offset, end in _png_chunks(data):
+        if kind == b'iCCP':
+            if icc_bounds is not None:
+                raise ValueError(f'source frame at index {index} has a duplicate PNG iCCP chunk')
+            icc_bounds = (offset + 8, end - 4)
+        elif kind in COLOR_CHUNKS and not _chunk_is_srgb(kind, view[offset + 8:end - 4]):
+            raise _color_error(index, kind)
+    if icc_bounds is None:
+        return ()
+    # A truncated PNG chunk is invalid even when Little CMS is unavailable.
+    start, end = icc_bounds
+    separator = data.find(b'\0', start, end)
+    if end + 4 > len(data) or separator <= start or separator + 2 >= end:
+        raise ValueError('invalid or unsafe PNG frame')
+    if data[separator + 1] != 0:
+        raise _color_error(index, b'iCCP')
+    try:
+        if not features.check_module('littlecms2'):
+            raise ImportError('littlecms2')
+        transforms = _icc_chunk_transforms(view[separator + 2:end])
+    except ImportError as exc:
+        raise ValueError(f'source frame at index {index} (PNG iCCP chunk) '
+                         'requires Pillow with Little CMS support') from exc
+    if transforms is None:
+        raise _color_error(index, b'iCCP')
+    return transforms
+
+
+def _source_image(data, index, expected=None):
+    # Check metadata before Pillow can refuse an oversized ICC profile without
+    # naming the chunk. A profile can still change colors between grid probes.
+    transforms = _check_png_color(data, index)
+    image = _image(data, expected)
+    if transforms:
+        try:
+            for top in range(0, image.height, 64):
+                with image.crop((0, top, image.width, min(top + 64, image.height))) as rows:
+                    if not all(_colors_match(rows, transform) for transform in transforms):
+                        raise _color_error(index, b'iCCP')
+        except ValueError:
+            image.close()
+            raise
+    return image
+
+
+def _encoder_png_parts(data):
+    """Yield contiguous runs of the PNG header, compressed pixels and end chunk."""
+    view = memoryview(data)
+    start, stop = 0, 8
+    for kind, _, end in _png_chunks(data):
+        if kind in (b'IHDR', b'IDAT', b'IEND'):
+            stop = end
+        else:
+            if start < stop:
+                yield view[start:stop]
+            start = end
+    if start < stop:
+        yield view[start:stop]
 
 
 def validate_source(source):
@@ -226,7 +383,7 @@ def build_source(root, frame_paths, fps, origin='synthetic'):
         total += len(data)
         if total > MAX_SOURCE_BYTES:
             raise ValueError('source inventory exceeds byte budget')
-        im = _image(data, size)
+        im = _source_image(data, index, size)
         size = im.size
         im.close()
         frames.append({'index': index, 'path': relative, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)})
@@ -518,15 +675,24 @@ def capabilities(*, ffmpeg=None, ffprobe=None):
 
 
 def _snapshot(request, root, directory):
-    source = request['source']
+    """Check every source frame; with a directory, also write the encoder's copies."""
+    source, written = request['source'], []
     for frame in source['frames']:
         data = _read_frame(root, frame['path'], index=frame['index'])
         if len(data) != frame['bytes'] or hashlib.sha256(data).hexdigest() != frame['sha256']:
             raise ValueError('source frame missing/stale at index '+str(frame['index']))
-        im = _image(data, (source['width'], source['height']))
+        im = _source_image(data, frame['index'], (source['width'], source['height']))
         im.close()
         if directory is not None:
-            (directory / ('%06d.png' % frame['index'])).write_bytes(data)
+            name = '%06d.png' % frame['index']
+            digest, size = hashlib.sha256(), 0
+            with (directory / name).open('wb') as stream:
+                for part in _encoder_png_parts(data):
+                    stream.write(part)
+                    digest.update(part)
+                    size += len(part)
+            written.append({'path': name, 'bytes': size, 'sha256': digest.hexdigest()})
+    return written
 
 
 def _input_snapshot_state(root, expected, *, hash_bytes=True):
@@ -614,6 +780,224 @@ def _probe_json(transcript):
     def invalid_constant(value):
         raise ValueError('nonstandard numeric constant in probe JSON')
     return json.loads(transcript, object_pairs_hook=unique_members, parse_constant=invalid_constant)
+
+
+def _ebml_vint(read, end, max_width, *, size):
+    first = read(1, end)
+    if first[0] == 0:
+        raise ValueError('encoded container mismatch')
+    width = 9 - first[0].bit_length()
+    if width > max_width:
+        raise ValueError('encoded container mismatch')
+    value = int.from_bytes(first + read(width - 1, end), 'big')
+    if size:
+        marker = 1 << (7 * width)
+        value &= marker - 1
+        if value == marker - 1:
+            raise ValueError('encoded container mismatch')
+    return value
+
+
+def _webm_file_matches(stream, file_size):
+    remaining = MAX_CONTAINER_HEADER_BYTES
+
+    def read(length, end):
+        nonlocal remaining
+        if length > remaining or length > end - stream.tell():
+            raise ValueError('encoded container mismatch')
+        data = stream.read(length)
+        if len(data) != length:
+            raise ValueError('encoded container mismatch')
+        remaining -= length
+        return data
+
+    if read(4, file_size) != b'\x1a\x45\xdf\xa3':
+        return False
+    header_size = _ebml_vint(read, file_size, 8, size=True)
+    end = stream.tell() + header_size
+    if end > file_size:
+        return False
+    doc_type = None
+    for _ in range(MAX_EBML_HEADER_ELEMENTS):
+        if stream.tell() == end:
+            break
+        element = _ebml_vint(read, end, 4, size=False)
+        length = _ebml_vint(read, end, 8, size=True)
+        element_end = stream.tell() + length
+        if element_end > end:
+            return False
+        if element == 0x4282:
+            if doc_type is not None:
+                return False
+            doc_type = read(length, end).partition(b'\x00')[0]
+        else:
+            stream.seek(element_end)
+    if stream.tell() != end:
+        raise ValueError('encoded container mismatch')
+    return doc_type == b'webm'
+
+
+def _mp4_header_matches(header):
+    return _mp4_file_matches(io.BytesIO(header), len(header))
+
+
+def _mp4_file_matches(stream, file_size):
+    """Check MP4 identity with bounded reads from one open file."""
+    offset = 0
+    read_bytes = 0
+    boxes = 0
+    fragment_boxes = {b'styp': 0, b'sidx': 0, b'prft': 0, b'moof': 0, b'mdat': 0}
+    found_type = False
+    explicit_mp4 = False
+    finalized_iso = False
+    fragment_layout = (b'moov', b'moof', b'mdat')
+    layout_position = 0
+    movie = None
+    movie_count = 0
+    media_present = False
+
+    def read_at(position, length, *, metadata=True):
+        nonlocal read_bytes
+        if metadata and length > MAX_CONTAINER_HEADER_BYTES - read_bytes:
+            return None
+        stream.seek(position)
+        data = stream.read(length)
+        if metadata:
+            read_bytes += len(data)
+        return data if len(data) == length else None
+
+    def box_extent(offset, boundary, header, *, metadata=True):
+        size = int.from_bytes(header[:4], 'big')
+        payload = offset + 8
+        if size == 1:
+            if boundary - payload < 8:
+                return None
+            extended = read_at(payload, 8, metadata=metadata)
+            if extended is None:
+                return None
+            size = int.from_bytes(extended, 'big')
+            payload += 8
+        elif size == 0:
+            size = file_size - offset
+        if size < payload - offset or size > boundary - offset:
+            return None
+        return payload, offset + size
+
+    # A finalized movie has one track with populated descriptions, timing,
+    # sample-to-chunk mapping, sizes and chunk offsets in the same sample table.
+    # FFmpeg still checks the entries and media. Read only the entry counts here.
+    table_counts = {b'stsd': (b'stsd', 4), b'stts': (b'stts', 4), b'stsc': (b'stsc', 4),
+                    b'stsz': (b'stsz', 8), b'stz2': (b'stsz', 8),
+                    b'stco': (b'stco', 4), b'co64': (b'stco', 4)}
+
+    def has_sample_table(offset, boundary, box_path):
+        nonlocal boxes
+        populated = set()
+        while offset < boundary:
+            if boxes >= MAX_CONTAINER_BOXES or boundary - offset < 8:
+                return False
+            header = read_at(offset, 8)
+            if header is None:
+                return False
+            boxes += 1
+            extent = box_extent(offset, boundary, header)
+            if extent is None:
+                return False
+            payload, offset = extent
+            kind = header[4:8]
+            if box_path:
+                if kind == box_path[0] and has_sample_table(payload, offset, box_path[1:]):
+                    return True
+            elif kind in table_counts:
+                group, skip = table_counts[kind]
+                if group in populated or offset - payload < skip + 4:
+                    return False
+                count = read_at(payload + skip, 4)
+                if count is None or not any(count):
+                    return False
+                populated.add(group)
+        return len(populated) == 5
+
+    while offset < file_size:
+        if file_size - offset < 8:
+            return False
+        if not found_type and (boxes >= MAX_CONTAINER_BOXES or read_bytes + 8 > MAX_CONTAINER_HEADER_BYTES):
+            return False
+        header = read_at(offset, 8, metadata=False)
+        if header is None:
+            return False
+        kind = header[4:8]
+        # Each frame can have a moof/mdat pair, a DASH styp and sidx, and a
+        # prft producer timestamp. Only their headers use the per-type allowance.
+        fragment = (found_type and kind in fragment_boxes and
+                    (kind != b'mdat' or fragment_boxes[b'moof'] > 0))
+        if fragment:
+            fragment_boxes[kind] += 1
+            if fragment_boxes[kind] > MAX_FRAMES:
+                return False
+        else:
+            boxes += 1
+            read_bytes += 8
+            if boxes > MAX_CONTAINER_BOXES or read_bytes > MAX_CONTAINER_HEADER_BYTES:
+                return False
+        extent = box_extent(offset, file_size, header, metadata=not fragment)
+        if extent is None:
+            return False
+        payload, end = extent
+        if kind == b'ftyp':
+            if found_type or end - payload < 8 or (end - payload) % 4:
+                return False
+            type_data = read_at(payload, end - payload)
+            if type_data is None:
+                return False
+            major = type_data[:4]
+            compatible = {type_data[index:index + 4] for index in range(8, len(type_data), 4)}
+            mp4_versions = {b'mp41', b'mp42'}
+            fragment_iso_bases = {b'iso5', b'iso6', b'iso7', b'iso8', b'iso9'}
+            iso_bases = {b'isom', b'iso2', b'iso3', b'iso4'} | fragment_iso_bases
+            iso_major = major in iso_bases
+            explicit_mp4 = major in mp4_versions or (
+                (iso_major or major == b'avc1') and bool(compatible & mp4_versions))
+            if not (explicit_mp4 or iso_major or (major == b'avc1' and compatible & iso_bases)):
+                return False
+            # Recordings finalized after fragmentation can retain an ISO 5
+            # or later brand. Earlier generic ISO/AVC brands by themselves
+            # also describe ordinary 3GP with an overridden major brand.
+            finalized_iso = major in fragment_iso_bases or bool(compatible & fragment_iso_bases)
+            found_type = True
+        elif not found_type and kind not in (b'free', b'skip', b'wide'):
+            return False
+        else:
+            if layout_position < len(fragment_layout) and kind == fragment_layout[layout_position]:
+                layout_position += 1
+            if kind == b'moov':
+                movie_count += 1
+                movie = (payload, end)
+            elif kind == b'mdat' and payload < end:
+                media_present = True
+        offset = end
+    if not found_type:
+        return False
+    if explicit_mp4 or layout_position == len(fragment_layout):
+        return True
+    return (finalized_iso and movie_count == 1 and media_present and
+            has_sample_table(*movie, (b'trak', b'mdia', b'minf', b'stbl')))
+
+
+def _check_container_header(path, container):
+    # ffprobe reports broad demuxer families for both profiles. Read only the
+    # private snapshot's bounded format identity, never a file name or tags.
+    # Unbuffered reads keep the byte budget independent of skipped payloads.
+    with path.open('rb', buffering=0) as stream:
+        file_size = os.fstat(stream.fileno()).st_size
+        if container == 'mp4':
+            matches = _mp4_file_matches(stream, file_size)
+        elif container == 'webm':
+            matches = _webm_file_matches(stream, file_size)
+        else:
+            matches = False
+    if not matches:
+        raise ValueError('encoded container mismatch')
 
 
 def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, cancel=None, diagnostics=None):
@@ -711,10 +1095,11 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
         raise ValueError('strict decode diagnostics were truncated')
     if decoded['stderr'].strip():
         raise ValueError('strict decode reported errors')
+    _check_container_header(path, profile['container'])
     pixel_checks = []
     if root is not None:
         _snapshot(request, root, None)
-        from PIL import ImageChops, ImageStat
+        from PIL import ImageStat
         with tempfile.TemporaryDirectory(prefix='silent-pixels-') as tmp:
             for index in sorted({0, expected_count//2, expected_count-1}):
                 output = Path(tmp)/('decoded-%d.png' % index)
@@ -913,15 +1298,12 @@ def _encode_pinned(request, root, destination, parent_fd, *, ffmpeg=None, ffprob
         raise ValueError('insufficient free storage for bounded snapshot and output')
     with _private_stage(parent_fd) as (stage, source_fd), ExitStack() as input_scope:
         inputs = stage/'frames'; inputs.mkdir()
-        _snapshot(request, root, inputs)
+        expected_inputs = _snapshot(request, root, inputs)
         # The codec and guard use this same held directory, so replacing the
         # public frames basename cannot redirect codec reads away from the guard.
         input_fd = input_scope.enter_context(pinned_directory(inputs))
         input_authority = input_scope.enter_context(directory_capability(input_fd))
         inputs = input_authority.path
-        expected_inputs = [{'path': '%06d.png' % index, 'bytes': frame['bytes'],
-                            'sha256': frame['sha256']}
-                           for index, frame in enumerate(request['source']['frames'])]
         input_state = _input_snapshot_state(inputs, expected_inputs)
         output = stage/('output.partial'+profile['extension'])
         fps = fps_fraction(request['source']['fps'])

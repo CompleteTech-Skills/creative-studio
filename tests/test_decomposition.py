@@ -234,6 +234,20 @@ class DecompositionTests(unittest.TestCase):
         self.assertTrue(manifest['foreground']['warnings'])
         self.assertEqual(manifest['validation']['semantic_status'], 'pending')
 
+    def test_uniform_auto_background_is_retained_for_manual_review(self):
+        source = self.home / 'uniform.png'
+        Image.new('RGBA', (32, 32), (90, 90, 90, 255)).save(source)
+        before = source.read_bytes()
+        manifest = decomposition.create_decomposition(source, self.root, fixture=True, origin=FIXTURE_ORIGIN)
+        self.assertEqual(manifest['foreground']['method'], 'unresolved-complex-background')
+        self.assertEqual(manifest['foreground']['confidence'], 0)
+        self.assertTrue(manifest['foreground']['review_required'])
+        self.assertTrue(manifest['foreground']['warnings'])
+        self.assertEqual(manifest['validation']['semantic_status'], 'pending')
+        with Image.open(self.root / 'foreground.png') as foreground:
+            self.assertEqual(foreground.getpixel((0, 0)), (90, 90, 90, 255))
+        self.assertEqual(source.read_bytes(), before)
+
     def test_solid_edge_background_is_removed_without_repainting_foreground(self):
         fixture = self.fixture()
         source = self.home / 'solid-background.png'

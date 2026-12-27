@@ -2,6 +2,7 @@
 """Build/verify the actual three-character + mechanical + retarget acceptance set."""
 from __future__ import annotations
 import argparse
+from contextlib import nullcontext
 import importlib.metadata
 from pathlib import Path
 import platform
@@ -38,6 +39,29 @@ def generate(root,*,fps=12):
         result=retarget_animation(source,target,'walk');target.clips[result['clip']['id']]=result['clip'];save_rig(target,operation='proportion-aware-retarget')
         atomic_json(target.root/'rig/retarget-profile.json',result['profile']);atomic_json(target.root/'validation/retarget.json',result['report'])
         print('retargeted '+name,flush=True)
+
+
+def verify_demo_browser(rig):
+    """Compare fresh baked motion, retaining any previous viewer and its evidence."""
+    from rig_viewer import create_review_ui
+    from rig_browser import verify_browser
+    destination=rig.root/'review-ui'
+    report_path=rig.root/'validation/threejs.json'
+    screenshot=rig.root/'preview/browser.png'
+    retained=destination.exists()
+    with tempfile.TemporaryDirectory(prefix='hatch-demo-browser-') if retained else nullcontext() as temporary:
+        viewer=Path(temporary)/'review-ui' if retained else destination
+        create_review_ui(rig,viewer)
+        if retained or report_path.exists() or screenshot.exists():
+            report_path.parent.mkdir(parents=True,exist_ok=True)
+            evidence=Path(tempfile.mkdtemp(prefix='threejs-reverification-',dir=report_path.parent))
+            report_path=evidence/'threejs.json'
+            screenshot=evidence/'browser.png'
+        report=verify_browser(rig,viewer,screenshot=screenshot)
+        # A completed comparison is diagnostic evidence even when it fails.
+        atomic_json(report_path,report)
+        require(report['ok'],'RIG_DEMO_BROWSER','Independent Three.js comparison failed.',observed=report.get('max_vertex_error_m'))
+    return report,report_path
 
 
 def verify(root,*,blender=False,browser=False,validator=False,render=False,archives=False):
@@ -91,14 +115,17 @@ def verify(root,*,blender=False,browser=False,validator=False,render=False,archi
             if not destination.exists():render_frame_sequence(rig,destination,clip=clip,fps=12,width=256,height=256)
             entry['artifacts']['pose_sheet']=f'{name}/preview/pose-sheet.png';entry['artifacts']['animation']=f'{name}/preview/frames/animation.webp'
         if browser and name in ARCHETYPES:
-            from rig_viewer import create_review_ui
-            from rig_browser import verify_browser
-            destination=rig.root/'review-ui'
-            if not destination.exists():create_review_ui(rig,destination)
-            report=verify_browser(rig,destination,screenshot=rig.root/'preview/browser.png');atomic_json(rig.root/'validation/threejs.json',report)
-            require(report['ok'],'RIG_DEMO_BROWSER','Independent Three.js comparison failed.',asset=name,observed=report.get('max_vertex_error_m'))
+            from rig_viewer import review_ui_complete
+            retained_viewer = (rig.root/'review-ui').exists()
+            report,report_path=verify_demo_browser(rig)
             entry['threejs']=dict(version=report['version'],browser=report['browser'],max_vertex_error_m=report['max_vertex_error_m'])
-            entry['artifacts']['viewer']=f'{name}/review-ui/index.html'
+            entry['threejs']['comparison_viewer']='fresh temporary viewer' if retained_viewer else 'review-ui'
+            entry['threejs']['report']=(Path(name)/report_path.relative_to(rig.root)).as_posix()
+            screenshot_path = report_path.parent/'browser.png' if report_path.parent != rig.root/'validation' else rig.root/'preview/browser.png'
+            entry['threejs']['screenshot']=(Path(name)/screenshot_path.relative_to(rig.root)).as_posix()
+            if review_ui_complete(rig.root/'review-ui'):
+                label = 'retained_viewer' if retained_viewer else 'viewer'
+                entry['artifacts'][label]=f'{name}/review-ui/index.html'
         job=read_json(rig.root/'job.json');job['rig_sha256']=rig_signature(rig.manifest)
         if blender and browser and validator and name in ARCHETYPES:job['status']='roundtrip-verified'
         elif job['status']!='roundtrip-verified':job['status']='animation-ready'

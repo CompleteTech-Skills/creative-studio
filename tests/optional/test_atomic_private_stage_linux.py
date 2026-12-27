@@ -217,7 +217,7 @@ class PrivateStageTests(unittest.TestCase):
 
     def test_relative_rename_rejects_escaping_or_unpaired_descriptors(self):
         with atomic.pinned_directory(self.root) as parent:
-            for source,destination in (('../escape','out'),('file','../out'),('/absolute','out'),('','out')):
+            for source,destination in (('../escape','out'),('file','../out'),('/absolute','out'),('','out'),('file\0tail','out'),('file','out\0tail')):
                 with self.assertRaises(ValueError):atomic._rename_no_replace(source,destination,source_dir_fd=parent,destination_dir_fd=parent)
             with self.assertRaises(ValueError):atomic._rename_no_replace('file','out',source_dir_fd=parent)
 

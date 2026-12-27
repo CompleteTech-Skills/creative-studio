@@ -1,0 +1,1141 @@
+{
+  "kind": "local-path-replacement",
+  "issue": 1158,
+  "base_commit": "aa8a755f4df798e0e0c8a66270d74383c4ea1c6d",
+  "date": "2026-12-25",
+  "summary": "Local home and cache paths were redacted in tracked evidence. Related checksums, sizes and preservation claims were updated. No measured result, picture, .blend file or archive changed. No evidence was rerun.",
+  "original_receipt_commit": "938c06c809bc6c5d81df4348701a4368e1d26b5c",
+  "sanitization_receipt": "tests/results/evidence-path-sanitization-1185.json",
+  "update": "The original receipt and its intermediate checksums are at original_receipt_commit. The after values now identify the retained files following #1185. The placeholder descriptions below describe the first scrub. No new execution or approval is claimed.",
+  "placeholders": {
+    "<cache-dir>/": "the cache folder in a contributor's or container's home folder",
+    "<local-work-dir>/": "any other local folder: the rest of a home folder, a CI runner's work folder or its temporary folder",
+    "/<local-cache-folder>/": "the same as <cache-dir>/, used only inside the ten retained physics caches. Their verifier needs a module path that starts with a slash, and each cache states the exact size of its files, so this placeholder has the length of the text it replaces."
+  },
+  "limits": "Older commits still contain the original text. Working folders outside a home folder, such as temporary folders, were not changed.",
+  "corrected_claims": [
+    {
+      "path": "tests/results/asset-library-baseline-20261022/evidence-index.json",
+      "field": "preserved_byte_for_byte",
+      "change": "false for the two files listed below, which are no longer exact copies"
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-index.json",
+      "field": "original_bytes_unchanged",
+      "change": "false, because eight of the archived files are listed below"
+    },
+    {
+      "path": "tests/results/asset-library-baseline-20261022/evidence-index.json",
+      "field": "raw_reports_and_logs_preserved_byte_for_byte",
+      "change": "false because two indexed files changed"
+    },
+    {
+      "path": "tests/results/continuity-contracts/windows-constructor-close/verification.json",
+      "field": "logs_original_bytes",
+      "change": "false because the Windows report and log changed"
+    }
+  ],
+  "kept_matches": [
+    {
+      "path": "examples/production-pilot/evidence/final-diff-review.json",
+      "reason": "Two reviewer IDs that look like a root path. They are not files, and the production delivery manifest fixes the checksum of this record."
+    },
+    {
+      "path": "tests/results/native-texture-integrity-ci-correction-20261024/review-16c8cea-changes-required.md",
+      "reason": "One reviewer ID that looks like a root path. Its real local path was replaced."
+    },
+    {
+      "path": "tests/results/asset-library-baseline-20261022/blender-version.stdout.log",
+      "reason": "Blender's own build path, printed by every copy of that official release."
+    },
+    {
+      "path": "tests/results/asset-library-baseline-20261022/test-runtime-versions.json",
+      "reason": "The same Blender output. The local cache path in this file was replaced."
+    }
+  ],
+  "records_with_earlier_checksums": {
+    "reason": "Use the digest recorded in each historical record for its tested revision. The before values in changed_files describe base_commit only. The Windows report at de8a7d0 records an earlier asset-library audit.",
+    "files": {
+      "tests/results/asset-library-baseline-20261022/baseline-source-hashes.json": [
+        "tests/results/public-delivery-ci.json",
+        "tests/results/public-delivery-linux.json",
+        "tests/results/public-delivery-macos.json"
+      ],
+      "tests/results/asset-library-baseline-20261022/public-delivery-report.json": [
+        "tests/results/public-delivery-ci.json",
+        "tests/results/public-delivery-linux.json",
+        "tests/results/public-delivery-macos.json"
+      ],
+      "tests/results/continuity-contracts/windows-constructor-close/native-windows-report.json": [
+        "references/asset-library-audit.md",
+        "tests/results/asset-library-baseline-20261022/browser-recovery-report.json",
+        "tests/results/asset-library-baseline-20261022/evidence-index.json",
+        "tests/results/asset-library-baseline-20261022/test-runtime-versions.json",
+        "tests/results/continuity-baseline.json",
+        "tests/results/director-baseline.json",
+        "tests/results/public-delivery-ci.json",
+        "tests/results/public-delivery-linux.json",
+        "tests/results/public-delivery-macos.json"
+      ],
+      "tests/results/continuity-source-delivery.json": [
+        "tests/results/public-delivery-ci.json",
+        "tests/results/public-delivery-linux.json",
+        "tests/results/public-delivery-macos.json"
+      ],
+      "tests/results/director-baseline-delivery.json": [
+        "tests/results/public-delivery-ci.json",
+        "tests/results/public-delivery-linux.json",
+        "tests/results/public-delivery-macos.json"
+      ],
+      "tests/results/media-core-release-20261114/integration.json": [
+        "tests/results/cinematics3d-contracts/receipt.json",
+        "tests/results/media-foundations-integration/receipt-capability-20261113.json",
+        "tests/results/media-foundations-integration/receipt-stdlib-20261113.json",
+        "tests/results/silent-video-foundations.json"
+      ],
+      "tests/results/native-texture-integrity-20261024/native-texture-final-regression.json": [
+        "tests/results/asset-library-baseline-20261022/browser-recovery-report.json",
+        "tests/results/asset-library-baseline-20261022/evidence-index.json",
+        "tests/results/asset-library-baseline-20261022/test-runtime-versions.json",
+        "tests/results/continuity-baseline.json",
+        "tests/results/director-baseline.json",
+        "tests/results/native-texture-integrity-20261024/png-corrected-frozen-inputs.json",
+        "tests/results/native-texture-integrity-20261024/png-corrected-verification.json",
+        "tests/results/public-delivery-ci.json",
+        "tests/results/public-delivery-linux.json",
+        "tests/results/public-delivery-macos.json"
+      ],
+      "tests/results/native-texture-integrity-20261024/png-corrected-frozen-inputs.json": [
+        "tests/results/asset-library-baseline-20261022/browser-recovery-report.json",
+        "tests/results/asset-library-baseline-20261022/evidence-index.json",
+        "tests/results/asset-library-baseline-20261022/test-runtime-versions.json",
+        "tests/results/continuity-baseline.json",
+        "tests/results/director-baseline.json",
+        "tests/results/public-delivery-ci.json",
+        "tests/results/public-delivery-linux.json",
+        "tests/results/public-delivery-macos.json"
+      ],
+      "tests/results/scene3d-service-20261024/final-integration-823/astra-verification.json": [
+        "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/blender-reopen/blender.json"
+      ],
+      "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence-relocation.json": [
+        "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/blender-reopen/blender.json"
+      ]
+    },
+    "older_than_base": {
+      "tests/results/continuity-contracts/windows-constructor-close/native-windows-report.json": {
+        "references/asset-library-audit.md": "7c662e313bd463d7e8f77b078a4771c68332672769f478d1d16394e7bc442327"
+      }
+    }
+  },
+  "changed_files": [
+    {
+      "path": "references/asset-library-audit.md",
+      "change": "path-text and dated note",
+      "before": {
+        "sha256": "098cd8e84b0bf383318a5ac8f6f2cb1f265b26bcbb9be28afade75eb059e99b5",
+        "bytes": 31936
+      },
+      "after": {
+        "sha256": "852f815d4938f7df7f22fa417dfc7e73b89223e09ac6207e869d88e269a10e81",
+        "bytes": 32162
+      }
+    },
+    {
+      "path": "references/production-public-validation.md",
+      "change": "dated provenance note",
+      "before": {
+        "sha256": "63a432d67e779720af544ecadb75d9a2d7dd4de33d29f8d38f1bfb2be37bc16c",
+        "bytes": 11116
+      },
+      "after": {
+        "sha256": "c26033d6c0f110939e1566bfd442484a1ee973414ffb96b5f0d96f5056c73c45",
+        "bytes": 11342
+      }
+    },
+    {
+      "path": "tests/results/asset-library-baseline-20261022/browser-recovery-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "84a6ce0b82763d6998b2932a5dbe34e244518f03e003df1c2f28515d2b616628",
+        "bytes": 3625
+      },
+      "after": {
+        "sha256": "8b8f93bc90dd12b96e387403cd02b2e0f895e4d69389eef779595b188a982b64",
+        "bytes": 3622
+      }
+    },
+    {
+      "path": "tests/results/asset-library-baseline-20261022/evidence-index.json",
+      "change": "path-text and checksum-reference and provenance correction",
+      "before": {
+        "sha256": "3514fa55e5f25b766d732050b6255f03474ad91fc52b4179bcd9e416e6d02131",
+        "bytes": 32227
+      },
+      "after": {
+        "sha256": "d3b01e876874e98b9ad4aa1ebf6dcbae5ee02fc7126937683875fab071b5ad21",
+        "bytes": 32414
+      }
+    },
+    {
+      "path": "tests/results/asset-library-baseline-20261022/test-runtime-versions.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "425678fc1345e9d418eeb7591114fce43a1e7a2b476515625a26a66ff4686ad8",
+        "bytes": 6477
+      },
+      "after": {
+        "sha256": "9d48aa028a6af7dcf21a08c39de3765db9b09111fdb0e1e2b875111e28ee1295",
+        "bytes": 6476
+      }
+    },
+    {
+      "path": "tests/results/camera3d-contracts/main-model3d-integration/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "0fcf0f1d214acd0840cb2985332d22e5fbf23b3593eb1b9dcfe3f5d3b2eb9f58",
+        "bytes": 4269
+      },
+      "after": {
+        "sha256": "c690c00c437ffc01fc7709831f78afcb515efb9fe7d1c499430b94a84e1030a0",
+        "bytes": 4239
+      }
+    },
+    {
+      "path": "tests/results/cinematics3d-contracts/receipt.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "20274868c278895e97a44ecf43dbe2110aab465174b7bdc7f2702ac8da6fb3e4",
+        "bytes": 5879
+      },
+      "after": {
+        "sha256": "c2bb93f23364bacc03e9c4c6c22d137d2aec1f498bd58125ac59c7673ef350f6",
+        "bytes": 5869
+      }
+    },
+    {
+      "path": "tests/results/continuity-baseline.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "4dc5c94338b39cb5627bfb72dfc88f8bcdadfced5de3ff104dc8f3823afb8fbc",
+        "bytes": 20515
+      },
+      "after": {
+        "sha256": "02f0067f62adaf6b06956800abc45c23610bee0121bb6e237e82cafa6cc8a994",
+        "bytes": 20513
+      }
+    },
+    {
+      "path": "tests/results/continuity-contracts/windows-constructor-close/README.md",
+      "change": "dated provenance note",
+      "before": {
+        "sha256": "75d2d51daa67bc8beafadd3aebf64d4fde1bb85b6fcbbf9737f99b3e8dd6de8e",
+        "bytes": 2222
+      },
+      "after": {
+        "sha256": "7243763389d6bdae50962d153f15d05354e1b111122d0cd3eab5ac018ba41d4a",
+        "bytes": 2492
+      }
+    },
+    {
+      "path": "tests/results/continuity-contracts/windows-constructor-close/native-windows-report.json",
+      "change": "path-text and checksum-reference",
+      "before": {
+        "sha256": "8ef6f22f1ce770775ecacfb55956c56d324244032956a62c3536bc2986b9468a",
+        "bytes": 262863
+      },
+      "after": {
+        "sha256": "cd8d83299bbf65808b95fe8bfeea632f45580b2a0ee3d8f8a4cf1efd8af86408",
+        "bytes": 262793
+      }
+    },
+    {
+      "path": "tests/results/continuity-contracts/windows-constructor-close/native-windows-tests.log",
+      "change": "path-text",
+      "before": {
+        "sha256": "96d3b64a256fddde3588bdef1ecabd813bd21501581463a4ed8f521e953b7854",
+        "bytes": 145901
+      },
+      "after": {
+        "sha256": "df2bb5dbe32b0987ebb2149a7beffb191dd9b425ec1950b54f0bde35dc1945dd",
+        "bytes": 145851
+      }
+    },
+    {
+      "path": "tests/results/continuity-contracts/windows-constructor-close/verification.json",
+      "change": "checksum-reference and provenance correction",
+      "before": {
+        "sha256": "aff61534f3d48ada7205855e34ced87ed21ec443405b975f86174e9a458fafab",
+        "bytes": 15150
+      },
+      "after": {
+        "sha256": "e7a567ea571a9ddd7672f5cbe880a5f1f9180486bf84c67024f2772c539ad6e9",
+        "bytes": 15344
+      }
+    },
+    {
+      "path": "tests/results/director-baseline.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "ee11c1b92d05d26b707a68fb2203a8f77d601318b8afdc16972bf46853c97d41",
+        "bytes": 13653
+      },
+      "after": {
+        "sha256": "142fa0a688718bebffbb68c0e5747d9f700391e02194c1dffad3f79a2d08031f",
+        "bytes": 13651
+      }
+    },
+    {
+      "path": "tests/results/director-graph-20261113/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "5523a3e995857ef9ec30091eb1cd51efae4b3500f8addb4aa83510310ca414a3",
+        "bytes": 2006
+      },
+      "after": {
+        "sha256": "e13aeafe15b363e9987a5ca687a0c0feedf1de372e7fe87b99841ae30e472d45",
+        "bytes": 2006
+      }
+    },
+    {
+      "path": "tests/results/director-planner-20261113/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "4662bb29b60df036fe4d08b801c556902a0ab1f5cc1731fe239dfe3665e9d918",
+        "bytes": 1494
+      },
+      "after": {
+        "sha256": "b5384ac269b0b71882e68b31da05ef9692b01da03c5e042035f07a904b2f1284",
+        "bytes": 1494
+      }
+    },
+    {
+      "path": "tests/results/media-core-release-20261114/README.md",
+      "change": "dated provenance note",
+      "before": {
+        "sha256": "28872285b98a3b864534052bf7c4e273746390ce32d786a45e97801d0f056c19",
+        "bytes": 2675
+      },
+      "after": {
+        "sha256": "ede626b4c71e1f0deb2af814c4acc70d0ea592eee1a391acdfd33d6774f39ad3",
+        "bytes": 2944
+      }
+    },
+    {
+      "path": "tests/results/media-core-release-20261114/receipt.json",
+      "change": "path-text and provenance correction",
+      "before": {
+        "sha256": "82cc7cc8c6f228afbd8e447e858baa9f0d7c255b95e819343d6d762871908ed2",
+        "bytes": 4427
+      },
+      "after": {
+        "sha256": "cf07521133257428e41e925f9d3ca6fa190f0710013e6890eda1f28c6512b57f",
+        "bytes": 4623
+      }
+    },
+    {
+      "path": "tests/results/media-foundations-integration/receipt-capability-20261113.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "a99190cc6769dcac8849e12db0975e06cd714a062742dd25b20c99d5fa23ee74",
+        "bytes": 9508
+      },
+      "after": {
+        "sha256": "d166c5d06e823e73ba06ce3f32ab6f01c924b0b2941e1200812fdadf5484a334",
+        "bytes": 9508
+      }
+    },
+    {
+      "path": "tests/results/media-foundations-integration/receipt-stdlib-20261113.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "5768c6c2dc09ebcc1b5bd86bd97302ff982407622161fba6a2a80375c2680ca1",
+        "bytes": 11104
+      },
+      "after": {
+        "sha256": "c2d2ecb66846e54b963204b8e3f67565eecd768b7fcc954cfad68ef8052a80ef",
+        "bytes": 11104
+      }
+    },
+    {
+      "path": "tests/results/native-material-safety-verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "79c935111f837c4f7af574a328d1fd0bde1ab09101823dd4d93b0cfe6db0494e",
+        "bytes": 3872
+      },
+      "after": {
+        "sha256": "7d25d430b37a3943d3298b2c88787d33fa6ceea390d3897169ed851ab25160c6",
+        "bytes": 3872
+      }
+    },
+    {
+      "path": "tests/results/native-texture-integrity-20261024/png-corrected-frozen-inputs.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "c92e146e4bee9b7c204d2c28d7139adf40f978eefa35cabef094ef907da7d70d",
+        "bytes": 71469
+      },
+      "after": {
+        "sha256": "6e4a676e5fb59c37e696e110f19f19d977339dc01a89af27c310698bb2dd96d3",
+        "bytes": 71469
+      }
+    },
+    {
+      "path": "tests/results/native-texture-integrity-20261024/png-corrected-verification.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "04eb1e796f7b8d69be6147d34f5d7e628b1c424f81c6c9664e856899706234b5",
+        "bytes": 7279
+      },
+      "after": {
+        "sha256": "caffc8a01c5a4d98885de294384dd5fd5c2b814a914d65cdd4446b88e0bda456",
+        "bytes": 7544
+      }
+    },
+    {
+      "path": "tests/results/native-texture-integrity-20261024/verification.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "fa135f3ae130db9e52ff3632ad393707b53e3193d51e13301044441651f3f2f3",
+        "bytes": 11477
+      },
+      "after": {
+        "sha256": "82f33122d1d65eefae29e36ffc54b7bfeb1c2793a8f67ca857f00139835ace15",
+        "bytes": 11927
+      }
+    },
+    {
+      "path": "tests/results/native-texture-integrity-ci-correction-20261024/review-16c8cea-changes-required.md",
+      "change": "path-text",
+      "before": {
+        "sha256": "6d7c99134a4aae3925be69ffd2812b0d7880689990afe486cb06c8849d473fa8",
+        "bytes": 6221
+      },
+      "after": {
+        "sha256": "b13981465144409af08de663d3a0789ca17ec978305f7b2e54759a1dd82bc6c0",
+        "bytes": 6221
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/README.md",
+      "change": "dated provenance note",
+      "before": {
+        "sha256": "41121f38f2502b21fab9bb01a0b1aff46c3fe1adacf001d3cbdb7d4514926ba8",
+        "bytes": 977
+      },
+      "after": {
+        "sha256": "3fc0a418263a75865054833f38e20d0696f8862ba68237ab79e76b691b8e222b",
+        "bytes": 1296
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/blender-probe.log",
+      "change": "path-text",
+      "before": {
+        "sha256": "65a2b69a4877d245cfc813056056d09d2b12c5b45ec33d905541fa2a90e5e95c",
+        "bytes": 9007
+      },
+      "after": {
+        "sha256": "79e284fb25392d9adab460747d47b410be90edc9b8163186f688e370972167cc",
+        "bytes": 9007
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-acf0531/blender-probe.log",
+      "change": "path-text",
+      "before": {
+        "sha256": "81a92af8d397a98972651e8adc5bb79cba4972a6dce551f29092a6e0d4177aac",
+        "bytes": 9005
+      },
+      "after": {
+        "sha256": "0607e68f653def5d3ab01cf4685017341054b73dbee5a0165b04fd0f48aa29b0",
+        "bytes": 9005
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-acf0531/pybullet-demo/acceptance.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "9bdc15fcb18abb660f9be9d32746efa019e38cd1104bb66a0e84225c4071d42e",
+        "bytes": 2219
+      },
+      "after": {
+        "sha256": "a709dced563624365829c70aef52538f82e7d2545b9ee8db00905a6505b2b4fc",
+        "bytes": 2452
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-acf0531/pybullet-demo/cache/cache.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "4b0e89e34f8e5cbd4f718c06a17f71f4d49fd399b8423da89aa82683d7dd82e7",
+        "bytes": 3332
+      },
+      "after": {
+        "sha256": "19df90cf2ae7926b59efa39770f9678f1b7a427058d797c6e351f12074092833",
+        "bytes": 3332
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-acf0531/pybullet-demo/cache/simulation-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "79b86a561b4d32823c5daae2cae4b269fe332e5cff82fcd711513b45dcb68715",
+        "bytes": 966
+      },
+      "after": {
+        "sha256": "c9335bdad3b6e0bcd9399b62ea48cac778b4fd464d4b3517b5662f1c83436ec0",
+        "bytes": 966
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-acf0531/pybullet-demo/cache/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "e8b1518241bf1e8706febfde023d5b81ec665775a0f85be3e0e561a63bc43561",
+        "bytes": 1871
+      },
+      "after": {
+        "sha256": "fd45b9b138bdc217f022596b3c5c2555c201cfc991fb2128aecf75b671ccc9ef",
+        "bytes": 1871
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-acf0531/pybullet-demo/cache/worker-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "79b86a561b4d32823c5daae2cae4b269fe332e5cff82fcd711513b45dcb68715",
+        "bytes": 966
+      },
+      "after": {
+        "sha256": "c9335bdad3b6e0bcd9399b62ea48cac778b4fd464d4b3517b5662f1c83436ec0",
+        "bytes": 966
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-acf0531/pybullet-probe.log",
+      "change": "path-text",
+      "before": {
+        "sha256": "845798b83d7985008f73c39db78b0eb42a6977e9f63c166e388523afd06dbb36",
+        "bytes": 5853
+      },
+      "after": {
+        "sha256": "d322ab57322b7135e1b4d5f17b820e23f30ed9308a464a3020d4a07ddfb64e20",
+        "bytes": 5853
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-acf0531/validation.json",
+      "change": "path-text and checksum-reference",
+      "before": {
+        "sha256": "ef45158aaa5f0cf153f4499d45cd0e0582f01bc0309182ae82f9aa2eb4536195",
+        "bytes": 10507
+      },
+      "after": {
+        "sha256": "05be3478cd029e35ad3af3bdceb514fb5d0c2e81acce1b914c73a1066964c8b0",
+        "bytes": 10947
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/historical-index.json",
+      "change": "checksum-reference and provenance correction",
+      "before": {
+        "sha256": "034b7e3fe1c6f022cd939a951c41f03f016471a9a3acd89c45240c7c41dd75f9",
+        "bytes": 13102
+      },
+      "after": {
+        "sha256": "38d5466b9b287e32a7a2ae665d7a24e3bdb2d5fa420813c63cefe8a420a1aaf3",
+        "bytes": 15004
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/integrated-final/lifecycle-contention.log",
+      "change": "path-text",
+      "before": {
+        "sha256": "0ae965049ec7e25423dfa1f70df7cee0a85f3aa7ea5ec5cff9415f58702a156f",
+        "bytes": 12592
+      },
+      "after": {
+        "sha256": "e2e62d459559352670abcfdeb64f9d8336d8aab4192a6e693fdb48466f10634d",
+        "bytes": 12596
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/integrated-final/validation.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "ef1fdf87acdf6d6fb611bf192baa2b3d92a51e05c4744f7a73bb459a68c171ed",
+        "bytes": 1825
+      },
+      "after": {
+        "sha256": "9438dcbe060783405fa0ef765a7ef3b622419f0f0cd83adbfddec4703662513e",
+        "bytes": 1825
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/pybullet-demo/acceptance.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "70454224b15a9584f875c1d34fe1b681024db0261d07110993e6ff98ed22a05d",
+        "bytes": 2220
+      },
+      "after": {
+        "sha256": "4902ac83237a441539f8d455b2b9eef7aa25ad51830958e745783b6ff4068edb",
+        "bytes": 2453
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/pybullet-demo/cache/cache.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "7f2c9e0dc9ea2c4346471276131749dcbcf42cdff62231f9a918315ade365814",
+        "bytes": 3333
+      },
+      "after": {
+        "sha256": "8e76628b63cac92128a636183a963c4c72a0dd185b52de3867a88fd24ce98f28",
+        "bytes": 3333
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/pybullet-demo/cache/simulation-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "0eb91559ec9f19c2aff6291798543dd0bb57e9cd018213a81a76f83ace673f4f",
+        "bytes": 985
+      },
+      "after": {
+        "sha256": "23fc90f13d37bbcd6df72c0565eb9d45ea9f84448d78b7a53f14c2116d288d8a",
+        "bytes": 985
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/pybullet-demo/cache/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "2a1277d38c199a00568e1ed6ae569c3d58e5864694d1cac815e5f31f29694a2e",
+        "bytes": 2394
+      },
+      "after": {
+        "sha256": "34acf46d704603200415c499b36b76ce658e606062817e8b55c506b47fe12878",
+        "bytes": 2394
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/pybullet-demo/cache/worker-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "0eb91559ec9f19c2aff6291798543dd0bb57e9cd018213a81a76f83ace673f4f",
+        "bytes": 985
+      },
+      "after": {
+        "sha256": "23fc90f13d37bbcd6df72c0565eb9d45ea9f84448d78b7a53f14c2116d288d8a",
+        "bytes": 985
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/pybullet-probe.log",
+      "change": "path-text",
+      "before": {
+        "sha256": "3c8152b9b52ccd3e361fe33e48eab8838358397791af09cad2ad97b0a6da3d90",
+        "bytes": 5881
+      },
+      "after": {
+        "sha256": "c291b9bb7f3d61e5fe7295b4845acfd6ad4f02c0e4558755bfe50b5b452ee527",
+        "bytes": 5881
+      }
+    },
+    {
+      "path": "tests/results/physics-backends-20261024/validation.json",
+      "change": "path-text and checksum-reference",
+      "before": {
+        "sha256": "ff3d2d9ea8fed563dc27f5c35b8774b8d5bd4e1b5a77cfb1472beeede1db608f",
+        "bytes": 10508
+      },
+      "after": {
+        "sha256": "c3e43ce474a61cc483d96a073fdbc8a50830641c46573091fb5567d1cb56c7cd",
+        "bytes": 10948
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/README.md",
+      "change": "path-text",
+      "before": {
+        "sha256": "227aef47104c4b32bd27ddd254819eca5e3979109df652ef001657f1494bacf1",
+        "bytes": 4056
+      },
+      "after": {
+        "sha256": "e219efce53dd5162d8fa6ccd12fde2f888d67302be190f71cf37a8e1ac381ed1",
+        "bytes": 4056
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/24-1-0/cache.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "5acf8f5840ad818fd27812cea0c820938c82de06f589fc972de70f56a54f8f24",
+        "bytes": 3571
+      },
+      "after": {
+        "sha256": "0de04d27df34a31f61432d5812021e1cf6c820b9404f890801a12778203107f6",
+        "bytes": 3571
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/24-1-0/simulation-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "b2f4fd3f4d2c42c1b77f6a620be47482705eb8794ac0a648f9f3aadbfd58f21d",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "b51b1c15842877348fc95e212ed8cb3c97486bfc977d335deefb520a565e76a3",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/24-1-0/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "d98a8578e104c54c2b3ee3a1be70b98ea6f7685440f00f5b7632adcee7dcb21b",
+        "bytes": 2680
+      },
+      "after": {
+        "sha256": "7ab77ecdf77c370f4d6ee86fccf667ec1aae5d58bcc67e95dfeb52b8504a9aa3",
+        "bytes": 2680
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/24-1-0/worker-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "b2f4fd3f4d2c42c1b77f6a620be47482705eb8794ac0a648f9f3aadbfd58f21d",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "b51b1c15842877348fc95e212ed8cb3c97486bfc977d335deefb520a565e76a3",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/24-1-1/cache.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "966eb4990b955ca00e0308485b1dde9a69a7515de75d25b08a65706dba0a585f",
+        "bytes": 3571
+      },
+      "after": {
+        "sha256": "1aa8ce6866a2c0f938b6e0a7b052660c30ea25cd5c2db15f854ce4560e0671f7",
+        "bytes": 3571
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/24-1-1/simulation-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "b2f4fd3f4d2c42c1b77f6a620be47482705eb8794ac0a648f9f3aadbfd58f21d",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "b51b1c15842877348fc95e212ed8cb3c97486bfc977d335deefb520a565e76a3",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/24-1-1/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "d98a8578e104c54c2b3ee3a1be70b98ea6f7685440f00f5b7632adcee7dcb21b",
+        "bytes": 2680
+      },
+      "after": {
+        "sha256": "7ab77ecdf77c370f4d6ee86fccf667ec1aae5d58bcc67e95dfeb52b8504a9aa3",
+        "bytes": 2680
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/24-1-1/worker-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "b2f4fd3f4d2c42c1b77f6a620be47482705eb8794ac0a648f9f3aadbfd58f21d",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "b51b1c15842877348fc95e212ed8cb3c97486bfc977d335deefb520a565e76a3",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-0/cache.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "fb2a54b7e881ae2959375766a187323a2606ae46476dced678ad1745e493726a",
+        "bytes": 3578
+      },
+      "after": {
+        "sha256": "abeb73d3936a5c7adb5be08a1bfc02995a90ff5894e5d5253e0ffcafb27d6ced",
+        "bytes": 3578
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-0/simulation-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "13a44bcb8b6b14348c15167fa36af1a83ace65cec3fc6baca3004e505bfd2809",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "0d7a65f022228afc9f40dcfe6baec18975a15fa14ff4048983fdf302117c1c52",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-0/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "80418db5cd0a0b8c86ab4602121140f0cfe30cdeccfd7fefb26e805b31c39ac7",
+        "bytes": 2680
+      },
+      "after": {
+        "sha256": "998f35545367498019bbd9ae0f80aa88f004a87341587e7f49c9bb3ec5fe5497",
+        "bytes": 2680
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-0/worker-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "13a44bcb8b6b14348c15167fa36af1a83ace65cec3fc6baca3004e505bfd2809",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "0d7a65f022228afc9f40dcfe6baec18975a15fa14ff4048983fdf302117c1c52",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-1/cache.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "a7dfa26f00b33b663f749ab106323865edd4a1335d073c01221cbc611735cd82",
+        "bytes": 3578
+      },
+      "after": {
+        "sha256": "17603cccafd13684a99281871c4fb98ac3694b3bb85a97f17cc848a008408509",
+        "bytes": 3578
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-1/simulation-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "13a44bcb8b6b14348c15167fa36af1a83ace65cec3fc6baca3004e505bfd2809",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "0d7a65f022228afc9f40dcfe6baec18975a15fa14ff4048983fdf302117c1c52",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-1/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "80418db5cd0a0b8c86ab4602121140f0cfe30cdeccfd7fefb26e805b31c39ac7",
+        "bytes": 2680
+      },
+      "after": {
+        "sha256": "998f35545367498019bbd9ae0f80aa88f004a87341587e7f49c9bb3ec5fe5497",
+        "bytes": 2680
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/30000-1001-1/worker-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "13a44bcb8b6b14348c15167fa36af1a83ace65cec3fc6baca3004e505bfd2809",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "0d7a65f022228afc9f40dcfe6baec18975a15fa14ff4048983fdf302117c1c52",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/47-2-0/cache.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "e37ca65044383aab1151e0db28cd93813d9495d09e84c7f981d270fee782155d",
+        "bytes": 3572
+      },
+      "after": {
+        "sha256": "0ed67755c6d328e2eabe330ffa521848ba81570d301fa60a2db39d61d428a00b",
+        "bytes": 3572
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/47-2-0/simulation-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "8e2aea0527729406a712e7b57256159fc879b8806911334f0d48d62d24972e02",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "d588e29a490d215ab06ae3ecdb0722819904ff336fbe49d0b9c4554432183bbb",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/47-2-0/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "1aab1423f44ab1453b78c0f43330285a406e6129e7f48cadd6f01d358f2e9bc9",
+        "bytes": 2680
+      },
+      "after": {
+        "sha256": "38f16257256d784daad61b3ddfb422f949ddb84f7a266a91bcc17bad393e786d",
+        "bytes": 2680
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/47-2-0/worker-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "8e2aea0527729406a712e7b57256159fc879b8806911334f0d48d62d24972e02",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "d588e29a490d215ab06ae3ecdb0722819904ff336fbe49d0b9c4554432183bbb",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/47-2-1/cache.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "793b41895e2f569cb939b393a6e21290caa074b6f35eb6d4cfcf0582a73204e6",
+        "bytes": 3572
+      },
+      "after": {
+        "sha256": "59eac607d81942296375e494524b71899b576de5be006f2d759dc424a1ba7267",
+        "bytes": 3572
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/47-2-1/simulation-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "8e2aea0527729406a712e7b57256159fc879b8806911334f0d48d62d24972e02",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "d588e29a490d215ab06ae3ecdb0722819904ff336fbe49d0b9c4554432183bbb",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/47-2-1/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "1aab1423f44ab1453b78c0f43330285a406e6129e7f48cadd6f01d358f2e9bc9",
+        "bytes": 2680
+      },
+      "after": {
+        "sha256": "38f16257256d784daad61b3ddfb422f949ddb84f7a266a91bcc17bad393e786d",
+        "bytes": 2680
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/artifacts/47-2-1/worker-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "8e2aea0527729406a712e7b57256159fc879b8806911334f0d48d62d24972e02",
+        "bytes": 1271
+      },
+      "after": {
+        "sha256": "d588e29a490d215ab06ae3ecdb0722819904ff336fbe49d0b9c4554432183bbb",
+        "bytes": 1271
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/contact-0.05/cache.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "52148aa642b663ad5f604d07ab9fce9e1e537da66da483c262f49d5409cddb02",
+        "bytes": 3570
+      },
+      "after": {
+        "sha256": "b9c04c4945f5b120d89e9e9e70d2a5c2f7f58a1c73e8eeb88179f3322db0d36f",
+        "bytes": 3570
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/contact-0.05/simulation-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "2398e79ffab175cf6e6d718399626f425bf33e48e3a26d2f7f7bc7de791bec39",
+        "bytes": 1270
+      },
+      "after": {
+        "sha256": "e8a17b968e86d5c3c997e2dbb157a2c8c69a081a8e0e55ed82e968638daaeb27",
+        "bytes": 1270
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/contact-0.05/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "a79795e02d35ef305e72325ef66ae177e285fe7d4c18df83325d89f45f540309",
+        "bytes": 2679
+      },
+      "after": {
+        "sha256": "e4e9e16c584c5abd439294e81a286560f5faf26d6ab7164da15caa6b9c0ba1fc",
+        "bytes": 2679
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/contact-0.05/worker-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "2398e79ffab175cf6e6d718399626f425bf33e48e3a26d2f7f7bc7de791bec39",
+        "bytes": 1270
+      },
+      "after": {
+        "sha256": "e8a17b968e86d5c3c997e2dbb157a2c8c69a081a8e0e55ed82e968638daaeb27",
+        "bytes": 1270
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/contact-0/cache.json",
+      "change": "checksum-reference",
+      "before": {
+        "sha256": "ebd34ef739a05a67b5cb106ac121773eec9ad0302ff6a2741db98f627e90d015",
+        "bytes": 3570
+      },
+      "after": {
+        "sha256": "b8a74e12e92fa80eb4b140466194144c181c84d3bb967ee42e92a2cb2db0bfa1",
+        "bytes": 3570
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/contact-0/simulation-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "2398e79ffab175cf6e6d718399626f425bf33e48e3a26d2f7f7bc7de791bec39",
+        "bytes": 1270
+      },
+      "after": {
+        "sha256": "e8a17b968e86d5c3c997e2dbb157a2c8c69a081a8e0e55ed82e968638daaeb27",
+        "bytes": 1270
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/contact-0/verification.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "bacd2d509105966aea2da16af0a5d752ac134643fde0020fb42072d07d65319a",
+        "bytes": 2679
+      },
+      "after": {
+        "sha256": "1d8683f0f162198318db31a7de1645aeba3bf70ba958b8fbd6a38cb06aff1205",
+        "bytes": 2679
+      }
+    },
+    {
+      "path": "tests/results/physics-timing-20261024/executed/contact-0/worker-report.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "2398e79ffab175cf6e6d718399626f425bf33e48e3a26d2f7f7bc7de791bec39",
+        "bytes": 1270
+      },
+      "after": {
+        "sha256": "e8a17b968e86d5c3c997e2dbb157a2c8c69a081a8e0e55ed82e968638daaeb27",
+        "bytes": 1270
+      }
+    },
+    {
+      "path": "tests/results/public-delivery-ci.json",
+      "change": "checksum-reference and provenance correction",
+      "before": {
+        "sha256": "50e5132f9bcce4311b8e15072f0aff26d4fe1b58c3677d56f8d4289f901a2f80",
+        "bytes": 4738
+      },
+      "after": {
+        "sha256": "2bc7d0060ee46a2be37b6577c42a537278eabafc9cd0757792fc49f126f01fdc",
+        "bytes": 5023
+      }
+    },
+    {
+      "path": "tests/results/public-delivery-linux.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "5f1d484e098184718ca56710a831d12cbf8651ee77333511b721ec77040becd8",
+        "bytes": 243741
+      },
+      "after": {
+        "sha256": "2e9b0f0a68cf7edf1350f473019e69fa317548403617e5bbca45193ebaf8e7da",
+        "bytes": 243740
+      }
+    },
+    {
+      "path": "tests/results/public-delivery-macos.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "e3a21d33868a1a98dee351b450d76467f875a9906528dc6ed04330b3604ac0e5",
+        "bytes": 243744
+      },
+      "after": {
+        "sha256": "73b36426177fabf638aaa28993d752bc5a9863b0b21f05c6f70cefad3a52421a",
+        "bytes": 243742
+      }
+    },
+    {
+      "path": "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence-relocation.json",
+      "change": "dated note and separate original and retained checksums",
+      "before": {
+        "sha256": "20c93fef443d700b4dd97720f772274ec152adadf2c989b5ed77c2aae3b5cdcb",
+        "bytes": 1656
+      },
+      "after": {
+        "sha256": "eae9905fc9be9b89cf63fa83f30489037bd6ae354d7f557d2422cbed08b0f576",
+        "bytes": 2071
+      }
+    },
+    {
+      "path": "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/blender-reopen/blender.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "284a22b0b99a318c44a1a1f31c61945fd163e3e75b87a50a6814f506fab451fd",
+        "bytes": 7575
+      },
+      "after": {
+        "sha256": "049b4142be6ce450e68bae17bbf7d8ef4741f8d8392e807cc663cc145c04b695",
+        "bytes": 7575
+      }
+    },
+    {
+      "path": "tests/results/scene3d-service-20261024/final-integration-823/receipt.json",
+      "change": "checksum-reference and provenance correction",
+      "before": {
+        "sha256": "b795c2dec6b2ee5026dcdfb18eb1ecc569419a3a2f3b1450c5a1cf17f0b240f9",
+        "bytes": 12351
+      },
+      "after": {
+        "sha256": "4c70cea692b7eac8ed4f05fa50ac4133872cb1889717e576c5c87e577e093803",
+        "bytes": 13213
+      }
+    },
+    {
+      "path": "tests/results/silent-video-foundations.json",
+      "change": "path-text",
+      "before": {
+        "sha256": "13e66dedf0d4d5a204ea52c76d0992e8e72839f851b767d8a8d7187a086a06a4",
+        "bytes": 7534
+      },
+      "after": {
+        "sha256": "8de20ae1391919d0bbea0e8af59e8972db6e166eb2e3d72629ad5df8516ca0b8",
+        "bytes": 7534
+      }
+    }
+  ]
+}

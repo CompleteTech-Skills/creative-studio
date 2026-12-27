@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import zipfile
 from asset_contracts import versions
-from atomic_publish import _rename_no_replace
+from atomic_publish import _rename_no_replace, _validate_publication_path
 
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 
@@ -125,6 +125,7 @@ def restore_run(archive_path, destination):
     import hatch
     receipt = verify_archive(archive_path)
     destination = Path(destination)
+    _validate_publication_path(destination)
     if destination.exists() or destination.is_symlink():
         raise ValueError('restore destination must not exist; use a new directory')
     # Resolve parent aliases without following a destination link created after the check.

@@ -3,6 +3,7 @@
 The examples are engineering contract fixtures, never provider or render proof.
 """
 from copy import deepcopy
+import errno
 from fractions import Fraction
 import hashlib
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from unittest.mock import patch
 
@@ -600,6 +602,70 @@ class DirectorContractTests(unittest.TestCase):
                     dc.validate_bundle([self.method_sample('PlanningProvider.generate_structured')], root=directory)
             self.assertEqual(caught.exception.report['code'], 'DIRECTOR_PLATFORM')
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def assert_path_free_read_failure(self, reason, operation, artifact, *hidden):
+        """The read fails for this reason, and nothing raised shows the root."""
+        with self.assertRaises(dc.RigError) as caught:
+            operation()
+        error = caught.exception
+        self.assertEqual((error.report['code'], error.report['stage']), ('DIRECTOR_PATH', 'director'))
+        self.assertEqual(str(error), 'Artifact is missing or unsafe: ' + artifact['path'] + ': ' + reason)
+        # A logger can print either one, even where a traceback hides it.
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        for text in (json.dumps(error.report), ''.join(traceback.format_exception(error))):
+            for value in hidden:
+                self.assertNotIn(value, text)
+
+    # Real reads need the primitives; elsewhere the platform refusal is tested above.
+    if hasattr(os, 'O_NOFOLLOW') and os.open in os.supports_dir_fd:
+        def test_unreadable_artifacts_keep_the_reason_without_the_root(self):
+            result = self.method_sample('PlanningProvider.generate_structured')
+            artifact = self.artifact(result)
+            missing = os.strerror(errno.ENOENT)
+            with tempfile.TemporaryDirectory() as directory:
+                hidden = Path(directory).name
+                root = Path(directory) / 'root'
+                root.mkdir()
+                for reason, location in ((missing, root / 'absent'), (missing, root),
+                                         ('Invalid file path', str(root) + '\0'),
+                                         ('Invalid file path', str(root) + '\ud800')):
+                    for operation in (lambda: dc._read_artifact(location, artifact),
+                                      lambda: dc.validate_bundle([result], root=location)):
+                        with self.subTest(reason=reason, location=ascii(location)):
+                            self.assert_path_free_read_failure(reason, operation, artifact, hidden)
+                path = root / artifact['path']
+                path.parent.mkdir(parents=True)
+                path.symlink_to(path)
+                self.assert_path_free_read_failure(
+                    os.strerror(errno.ELOOP), lambda: dc._read_artifact(root, artifact), artifact, hidden)
+                path.unlink()
+                path.write_bytes((ROOT / artifact['path']).read_bytes())
+                self.assertEqual(dc._read_artifact(root, artifact), path.read_bytes())
+                path.write_bytes(b'changed')
+                with self.assertRaises(dc.RigError) as caught:
+                    dc._read_artifact(root, artifact)
+                self.assertEqual(caught.exception.report['code'], 'DIRECTOR_HASH')
+
+    def test_artifact_host_failures_keep_the_reason_without_the_root(self):
+        # The host is simulated, so this also runs where the primitives are absent.
+        artifact = self.artifact(self.method_sample('PlanningProvider.generate_structured'))
+        for location in ('/hidden-server/root', '//hidden-server/share', '\\\\hidden-server\\share',
+                         '\\\\?\\UNC\\hidden-server\\share\\root'):
+            for number in (errno.EACCES, errno.ENOENT, errno.EIO, errno.EMFILE, None):
+                if number is None:
+                    failure, reason = PermissionError('denied: ' + location), 'PermissionError'
+                else:
+                    reason = os.strerror(number)
+                    failure = OSError(number, reason, location)
+
+                def read():
+                    with patch.object(os, 'open', side_effect=failure) as opened, \
+                            patch.object(os, 'supports_dir_fd', {opened}), \
+                            patch.object(os, 'O_NOFOLLOW', 0, create=True):
+                        dc._read_artifact(location, artifact)
+                with self.subTest(location=location, reason=reason):
+                    self.assert_path_free_read_failure(reason, read, artifact, 'hidden-server')
 
     def test_position_basis_is_reversible_and_matches_literal_expectations(self):
         self.assertEqual(dc.convert_position([2, 3, 4]), [2, -4, 3])

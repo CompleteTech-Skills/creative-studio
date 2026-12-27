@@ -29,6 +29,7 @@ from profile_spec import load_profile
 from source_interface import import_source
 import prepare_pet_run as preparation
 import style_registry as registry
+from symlink_fixtures import symlink_or_skip
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -270,10 +271,12 @@ class CatalogIntegrityTests(unittest.TestCase):
             target = root / 'regular.json'
             target.write_text('{}', encoding='utf-8')
             link = root / 'symlink.json'
-            link.symlink_to(target)
             for path in (directory, link):
-                with self.subTest(kind=path.name), self.assertRaisesRegex(ValueError, 'regular JSON file'):
-                    registry.load_catalog(path)
+                with self.subTest(kind=path.name):
+                    if path == link:
+                        symlink_or_skip(self, link, target)
+                    with self.assertRaisesRegex(ValueError, 'regular JSON file'):
+                        registry.load_catalog(path)
 
     @unittest.skipUnless(hasattr(os, 'mkfifo'), 'Named pipes are not available on this platform.')
     def test_loader_rejects_named_pipes_without_blocking(self):

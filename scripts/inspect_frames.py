@@ -314,8 +314,15 @@ def main():
     parser.add_argument('--chroma-adjacent-pixel-threshold', type=int, default=800)
     parser.add_argument('--small-outlier-ratio', type=float, default=.35)
     parser.add_argument('--large-outlier-ratio', type=float, default=2.75)
+    parser.add_argument('--onion-skin', action='store_true',
+                        help='Render previews beside --json-out, which must be outside any Hatch run')
     args = parser.parse_args()
     root = Path(args.frames_root).resolve()
+    from puppet2d_onionskin import check_output, write_with_profile_states
+    try:
+        json_out = check_output(args.json_out, onion_skin=args.onion_skin)
+    except ValueError as exc:
+        parser.error(str(exc))
     from profile_spec import load_profile
     args.profile_data = load_profile(args.profile or (root.parent / 'profile.json' if (root.parent / 'profile.json').exists() else None))
     try:
@@ -331,8 +338,21 @@ def main():
     consistency = consistency_metrics(rows)
     warnings += consistency['warnings']
     result = {'schema_version': EXTRACTION_SCHEMA, 'ok': not errors, 'frames_root': str(root), 'errors': errors, 'warnings': warnings, 'rows': rows, 'consistency_metrics': consistency, 'visual_review_required': True}
-    atomic_json(Path(args.json_out).resolve(), result)
-    print(json.dumps({key: value for key, value in result.items() if key != 'rows'}, indent=2))
+    if args.onion_skin:
+        previews = json_out.with_name(json_out.stem + '-onion-skin')
+        try:
+            result['onion_skin'] = write_with_profile_states(
+                json_out,
+                lambda skin: json.dumps({**result, 'onion_skin': skin}, indent=2) + '\n',
+                Path(args.frames_root),
+                args.profile_data,
+                previews,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        atomic_json(json_out, result)
+    print(json.dumps({key: value for key, value in result.items() if key not in ('rows', 'onion_skin')}, indent=2))
     raise SystemExit(0 if result['ok'] else 1)
 
 

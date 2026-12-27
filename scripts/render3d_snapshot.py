@@ -19,7 +19,7 @@ import zlib
 import errno
 from typing import Protocol
 
-from atomic_publish import _rename_no_replace
+from atomic_publish import _rename_no_replace, _validate_publication_path
 from render3d_contracts import (COORDINATES, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES,
                                 Render3DError, require, validate, load, snapshot_hash, VERSION, open_regular)
 from rig_errors import RigError, atomic_json, safe_path, sha256
@@ -198,6 +198,10 @@ An existing destination, including an empty directory or symlink, is preserved.
 No source revision or output cache is overwritten or pruned.
 """
     source_root, destination = Path(source_root).absolute(), Path(destination).absolute()
+    try:
+        _validate_publication_path(destination)
+    except ValueError as exc:
+        raise Render3DError('invalid-input', str(exc)) from exc
     require(not source_root.is_symlink(), 'invalid-input', 'Snapshot root cannot be a symlink.')
     source_root = source_root.resolve()
     require(not destination.exists() and not destination.is_symlink(), 'ownership', 'Snapshot destination already exists.')

@@ -50,7 +50,9 @@ Orthographic height is converted to Blender's horizontal `ortho_scale`. Physical
 DOF sets focus distance, f-stop, blade count, blade rotation and aperture ratio.
 Orthographic physical DOF, blade counts one/two, non-Cycles engines, unsupported
 RNA ranges and silent numeric clamping fail instead of producing a misleading
-render. Exposure is a separate scene color-management value; motion shutter is
+render. The [supported ranges](camera3d-contracts.md#coordinate-and-projection-reference)
+are listed with the contracts.
+Exposure is a separate scene color-management value; motion shutter is
 measured in frame intervals. Exposure is bounded to ±32 stops and shutter to
 zero through one frame. ISO/white-balance simulation is not claimed.
 
@@ -67,7 +69,12 @@ shift, overscan and non-square pixels, renders physical DOF/exposure/motion-blur
 comparisons and saves/reopens the `.blend` camera state. These are engineering
 fixtures, not human visual approval or the complete camera-system demonstration.
 
-Blender 4.5.3 embeds Python 3.11. Install the schema validator into a separate
+`camera3d_blender` runs in Blender's bundled Python as it is. Without `jsonschema`,
+`camera3d_contracts.validate` enforces the same generated schemas with the standard
+library and makes the same accept or refuse decision; only the error wording differs.
+
+The verification script also records the `jsonschema` version, so it still needs the
+package. Blender 4.5.3 embeds Python 3.11. Install the schema validator into a separate
 directory for that interpreter; ordinary 2D installations do not need it:
 
 ```bash

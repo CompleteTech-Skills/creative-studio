@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import array
 from collections import OrderedDict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import errno
 from fractions import Fraction
+from functools import wraps
 import hashlib
 import json
 import math
@@ -19,12 +20,15 @@ import os
 import platform
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import wave
 
 from PIL import Image, ImageChops, ImageDraw, PngImagePlugin, features, __version__ as PILLOW_VERSION
+from asset_contracts import LocationError
+from rig_errors import RigError
 
 RENDERER_VERSION = "1.0.1"
 MAX_FRAME_PIXELS = 4096 * 2160
@@ -49,12 +53,211 @@ def object_hash(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
-def file_hash(path):
+def _host_failure(exc):
+    # Path.resolve reports a symlink loop as RuntimeError before Python 3.13.
+    return isinstance(exc, OSError) or type(exc) is RuntimeError and str(exc).startswith("Symlink loop")
+
+
+def _host_reason(exc):
+    """Describe a host failure without its text, which can hold a local path."""
+    if type(exc) is RuntimeError:
+        return os.strerror(errno.ELOOP)
+    if type(exc.errno) is int:
+        return os.strerror(exc.errno)
+    return type(exc).__name__
+
+
+def _failure_reasons(links):
+    for link in reversed(links):
+        if _host_failure(link):
+            yield _host_reason(link)
+        if hasattr(link, "_hatch_cleanup_errno"):
+            number = link._hatch_cleanup_errno
+            yield os.strerror(number) if type(number) is int else "OSError"
+
+
+def _exception_links(error, outer):
+    """Visit both branches once, stopping at the caller's active exception."""
+    pending = [error]
+    seen = set()
+    while pending:
+        link = pending.pop()
+        if link is None or link is outer or id(link) in seen:
+            continue
+        seen.add(id(link))
+        yield link
+        pending.extend((link.__context__, link.__cause__))
+
+
+def _detach_context(error, outer):
+    """Keep explicit parser causes, but never expose a native input report."""
+    seen = set()
+    while error is not None:
+        seen.add(id(error))
+        error.__context__ = None
+        cause = error.__cause__
+        if cause is outer or id(cause) in seen or isinstance(cause, RigError):
+            error.__cause__ = None
+            break
+        error = cause
+
+
+def _validation_with_reason(error, reasons, outer, message):
+    """Keep validation details, including parser causes unrelated to host failures."""
+    wraps_host = any(_host_failure(link) for link in _exception_links(error, outer))
+    # An arbitrary wrapper may have copied the host filename into its text.
+    # A host failure during later cleanup does not taint the original parser error.
+    if wraps_host and not isinstance(error, LocationError):
+        detail = message + ": " + reasons
+        if isinstance(error, RigError):
+            # Native diagnostics can copy filenames into both text and metadata.
+            # Rebuild from the error code and known public details only.
+            code = error.report["code"]
+            if code == "RIG_BUSY":
+                detail = "Another writer owns this rig: " + reasons
+            return RigError(code, detail, retryable=error.report["retryable"])
+        return ValueError(detail)
+    if isinstance(error, RigError):
+        detail = str(error).removesuffix(".") + ": " + reasons
+        error.args = (detail,)
+        error.report["message"] = detail
+    elif isinstance(error, (UnicodeDecodeError, UnicodeEncodeError, UnicodeTranslateError)):
+        error.reason += ": " + reasons
+    else:
+        error.args = (str(error) + ": " + reasons,)
+
+    if wraps_host:
+        error.__cause__ = None
+    _detach_context(error, outer)
+    return error
+
+
+class NonRegularFileError(LocationError):
+    """A file location failed a regular-file check without a native exception."""
+
+
+def path_free_errors(message):
+    """Report host failures as ValueError with their reasons but no local path.
+
+    A failed cleanup can mask the error before it, so every reason is kept, oldest
+    first, after the ValueError they belong to or else ``message``. Replacement
+    errors and location rejections drop any active caller context.
+    """
+    def decorate(function):
+        @wraps(function)
+        def guarded(*args, **kwargs):
+            outer = sys.exc_info()[1]
+            try:
+                return function(*args, **kwargs)
+            except (ValueError, OSError, RuntimeError) as exc:
+                links = list(_exception_links(exc, outer))
+                # Bounded native reads also reject invalid files without an OSError.
+                for link in links:
+                    if isinstance(link, RigError):
+                        link.report["asset"] = None
+                reasons = "; then ".join(dict.fromkeys(_failure_reasons(links)))
+                if not reasons:
+                    if isinstance(exc, LocationError) or any(
+                            _host_failure(link) for link in _exception_links(outer, None)):
+                        _detach_context(exc, outer)
+                    raise
+                validation = next((link for link in links
+                                   if isinstance(link, ValueError) and not _host_failure(link)), None)
+                if validation is None:
+                    replacement = ValueError(message + ": " + reasons)
+                else:
+                    replacement = _validation_with_reason(validation, reasons, outer, message)
+                if replacement is exc:
+                    raise
+            try:
+                raise replacement
+            except ValueError as error:
+                # Raising here can attach an exception from the caller's handler.
+                error.__context__ = None
+                raise
+        return guarded
+    return decorate
+
+
+def reader_path(value):
+    """Convert a caller's location once, before trusting internal diagnostics."""
+    if isinstance(value, Path):
+        return value
+    outer = sys.exc_info()[1]
+    try:
+        raw = os.fspath(value)
+    except RigError:
+        # The boundary rebuilds native reports using the portable code.
+        raise
+    except Exception as exc:
+        if any(_host_failure(link) for link in _exception_links(exc, outer)):
+            # Even a LocationError from a provider can contain the host text.
+            raise ValueError("invalid file location") from exc
+        raise
+    path = Path(raw)
+    if str(path) != raw:
+        # Path silently drops trailing separators, final /. and empty names.
+        os.stat(raw)
+    return path
+
+
+def resolve_existing(path):
+    """Check OS traversal before resolve can collapse an inaccessible child/.."""
+    path.stat()
+    return path.resolve(strict=True)
+
+
+@contextmanager
+def open_regular_file(path, label, *, missing_ok=False):
+    """Yield the stream and stat of the same regular file, following existing links."""
+    path = reader_path(path)
+    message = label + " cannot be read"
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        # Avoid opening known special files, including on platforms without
+        # O_NONBLOCK. A replacement may still race this check.
+        info = path.stat()
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+        # An existing entry such as a dangling link still requires attention.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            # A missing parent is not evidence of a new project.
+            path.parent.stat()
+            info = None
+        else:
+            raise
+    if info is None:
+        yield None, None
+        return
+    if not stat.S_ISREG(info.st_mode):
+        raise NonRegularFileError(message + ": not a regular file")
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise NonRegularFileError(message + ": not a regular file")
+        stream = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
+        yield stream, info
+
+
+def _stream_hash(stream):
     result = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            result.update(block)
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        result.update(block)
     return result.hexdigest()
+
+
+@path_free_errors("file cannot be read")
+def file_hash(path):
+    with open_regular_file(path, "file") as (stream, _):
+        return _stream_hash(stream)
 
 
 def atomic_json(path, value):
@@ -84,15 +287,15 @@ def safe_path(root, relative):
         raise ValueError("source/output paths must be nonempty portable relative paths")
     value = Path(relative)
     if value.is_absolute() or ".." in value.parts:
-        raise ValueError("path escapes project/output: " + relative)
+        raise LocationError("path escapes project/output")
     current = root
     for part in value.parts:
         current = current/part
         if current.is_symlink():
-            raise ValueError("operational source/output path contains a symlink: " + relative)
+            raise LocationError("operational source/output path contains a symlink: " + relative)
     target = (root/value).resolve()
     if not target.is_relative_to(root):
-        raise ValueError("path escapes project/output: " + relative)
+        raise LocationError("path escapes project/output: " + relative)
     return target
 
 
@@ -309,29 +512,32 @@ def _settings(bundle, shot):
     return settings, cache_bytes, estimate
 
 
+@path_free_errors("audio file cannot be read")
 def _wave_info(root, reference, expected_rate=None):
     path = safe_path(root, reference["path"])
-    if not path.is_file() or path.stat().st_size > MAX_AUDIO_BYTES:
-        raise ValueError("audio file missing or larger than 512 MiB: " + reference["path"])
-    digest = file_hash(path)
-    if reference.get("sha256") and reference["sha256"] != digest:
-        raise ValueError("audio source hash changed: " + reference["path"])
-    try:
-        with wave.open(str(path), "rb") as source:
-            info = {"sample_rate": source.getframerate(), "channels": source.getnchannels(),
-                    "sample_width": source.getsampwidth(), "sample_count": source.getnframes()}
-            if source.getcomptype() != "NONE" or info["sample_width"] != 2 or info["channels"] not in (1, 2):
-                raise ValueError("audio must be uncompressed PCM signed 16-bit mono or stereo WAV")
-            if not 8000 <= info["sample_rate"] <= 192000 or info["sample_count"] > MAX_AUDIO_SAMPLES:
-                raise ValueError("audio rate/sample count exceeds resource limits")
-            if expected_rate and info["sample_rate"] != expected_rate:
-                raise ValueError("audio sample rate mismatch; explicitly convert supplied audio before importing")
-            if info["sample_count"]:
-                source.setpos(info["sample_count"]-1)
-                if len(source.readframes(1)) != info["channels"]*info["sample_width"]:
-                    raise ValueError("truncated audio PCM payload: " + reference["path"])
-    except wave.Error as exc:
-        raise ValueError("invalid PCM WAV: " + reference["path"]) from exc
+    with open_regular_file(path, reference["path"]) as (stream, file_info):
+        if file_info.st_size > MAX_AUDIO_BYTES:
+            raise ValueError("audio file missing or larger than 512 MiB: " + reference["path"])
+        digest = _stream_hash(stream)
+        if reference.get("sha256") and reference["sha256"] != digest:
+            raise ValueError("audio source hash changed: " + reference["path"])
+        stream.seek(0)
+        try:
+            with wave.open(stream, "rb") as source:
+                info = {"sample_rate": source.getframerate(), "channels": source.getnchannels(),
+                        "sample_width": source.getsampwidth(), "sample_count": source.getnframes()}
+                if source.getcomptype() != "NONE" or info["sample_width"] != 2 or info["channels"] not in (1, 2):
+                    raise ValueError("audio must be uncompressed PCM signed 16-bit mono or stereo WAV")
+                if not 8000 <= info["sample_rate"] <= 192000 or info["sample_count"] > MAX_AUDIO_SAMPLES:
+                    raise ValueError("audio rate/sample count exceeds resource limits")
+                if expected_rate and info["sample_rate"] != expected_rate:
+                    raise ValueError("audio sample rate mismatch; explicitly convert supplied audio before importing")
+                if info["sample_count"]:
+                    source.setpos(info["sample_count"]-1)
+                    if len(source.readframes(1)) != info["channels"]*info["sample_width"]:
+                        raise ValueError("truncated audio PCM payload: " + reference["path"])
+        except wave.Error as exc:
+            raise ValueError("invalid PCM WAV: " + reference["path"]) from exc
     return path, digest, info
 
 

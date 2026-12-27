@@ -13,13 +13,14 @@ import math
 import os
 import re
 import stat
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from rig_contracts import COORDINATES, obj, arr, ref
 from rig_errors import RigError, decode_json, finite_json, object_hash, portable_name, require
 
 VERSION = '1.0.0'
 MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
+_DOCUMENT_PATH_STYLES = ('auto', 'posix', 'windows')
 KINDS = ('project', 'scene', 'node', 'asset', 'animation', 'command', 'revision',
          'session', 'derived', 'request', 'response')
 # The server implementing these contracts remains a separate work package.
@@ -541,8 +542,34 @@ def generated_files():
             root / 'assets/editor3d/contracts.ts': typescript()}
 
 
-def load_document(path):
-    """Read a bounded regular descriptor; reject nonregular and symlink inputs."""
+def _document_error_name(path, path_style):
+    if os.name == 'nt':
+        return PureWindowsPath(path).name
+    posix_name = PurePosixPath(path).name
+    if path_style == 'posix':
+        return posix_name
+    windows_path = PureWindowsPath(path)
+    if path_style == 'auto' and '\\' not in path and (path.startswith('/') or not windows_path.drive):
+        return posix_name
+    # Windows normalization can drop the last POSIX component (e.g. /\.)
+    # and expose its parent. A suffix also permits drive-relative C:doc.json.
+    return windows_path.name if posix_name.endswith(windows_path.name) else ''
+
+
+def load_document(path, *, path_style='auto'):
+    """Read a bounded regular descriptor; reject nonregular and symlink inputs.
+
+    A host failure reports its reason and a filename when one can be safely
+    identified. Windows hosts always strip native directory components. On
+    POSIX hosts, use ``path_style='posix'`` for literal backslashes or
+    ``'windows'`` to select Windows basename rules.
+    """
+    return _load_document(path, os.fspath(path), path_style)
+
+
+def _load_document(path, diagnostic_path, path_style):
+    if path_style not in _DOCUMENT_PATH_STYLES:
+        raise ValueError('Document path style must be auto, posix or windows.')
     flags = (os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
              | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
     try:
@@ -558,19 +585,31 @@ def load_document(path):
             payload = stream.read(MAX_DOCUMENT_BYTES + 1)
             if len(payload) > MAX_DOCUMENT_BYTES or len(payload) != observed.st_size:
                 _error('LIMIT', 'Editor document size changed during bounded admission.')
+    except RigError:
+        raise
     except OSError as exc:
-        raise RigError('EDITOR3D_FILE', 'Cannot open editor document: ' + str(exc),
-                       stage='editor3d', asset=str(path)) from exc
-    return decode_json(payload)
+        reason = os.strerror(exc.errno) if type(exc.errno) is int else type(exc).__name__
+    except ValueError:  # A null byte or a character the file system cannot encode.
+        reason = 'Invalid file path'
+    else:
+        return decode_json(payload)
+    # Raise outside the handler to keep the host path out of the exception chain.
+    name = _document_error_name(diagnostic_path, path_style)
+    _error('FILE', 'Cannot open editor document: ' + reason, name)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true')
-    parser.add_argument('--validate', type=Path)
+    parser.add_argument('--validate', metavar='FILE')
+    parser.add_argument('--path-style', choices=_DOCUMENT_PATH_STYLES,
+                        help='path syntax for the error filename (requires --validate, default: auto)')
     args = parser.parse_args(argv)
-    if args.validate:
-        value = load_document(args.validate)
+    if args.path_style is not None and args.validate is None:
+        parser.error('--path-style requires --validate FILE')
+    if args.validate is not None:
+        # Use the host Path for I/O and keep prefixes such as ./ for diagnostics.
+        value = _load_document(Path(args.validate), args.validate, args.path_style or 'auto')
         print(json.dumps(dict(status='valid-contract', sha256=contract_hash(value), native_resources_verified=False)))
         return
     for path, content in generated_files().items():

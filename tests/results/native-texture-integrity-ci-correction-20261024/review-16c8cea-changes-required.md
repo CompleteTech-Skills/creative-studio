@@ -6,7 +6,7 @@ Exact HEAD: `16c8ceacefe1071b9bbdcacd2a564608d324a6fd`
 Integrated main: `dcba9123c4b70fc2caa7b56267920f239fb35c12`
 Correction runtime: `c0af7d70504fa2768812f252828120a4d7cbb521`
 Reviewer: `/root/native_texture_integrity/review_texture`, parent-declared `gpt-6-astra` launch configuration (not independently runtime-introspected).
-Detached worktree: `/tmp/hatch-fleet/review-native-texture-16c8cea`. No checkout modifications, shared environment changes, remote writes, or merge. Clean at completion.
+Detached worktree: `/tmp/xxxxxxxxxxx/review-native-texture-16c8cea`. No checkout modifications, shared environment changes, remote writes, or merge. Clean at completion.
 
 ## Finding
 
@@ -23,17 +23,17 @@ Both rejected safely and preserved source hashes, so this is diagnostic compatib
 
 Requested correction: use one Model3D import/error-translation authority for primary and additional LOD files, preserve their actual asset paths and nested native corrective instructions, and continue to rethrow unrelated native codes unchanged. Add actual damaged/missing-verifier LOD CLI and source-integrity regressions.
 
-Reproducer: `/tmp/hatch-fleet/review-native-texture-16c-lod.py`
-Observed actual CLI results: `/tmp/hatch-fleet/review-native-texture-16c-lod.log`
+Reproducer: `/tmp/xxxxxxxxxxx/review-native-texture-16c-lod.py`
+Observed actual CLI results: `/tmp/xxxxxxxxxxx/review-native-texture-16c-lod.log`
 Worker notified and acknowledged the fix before this report completed.
 
 ## Independent validation
 
-Ran the exact committed checkout using the complete existing `/tmp/hatch-strict-jpeg-env/bin/python`, with Blender/Khronos/browser flags enabled and the pinned tool/browser locations from `/home/complete/.cache/hatch-fleet/environment.sh`:
+Ran the exact committed checkout using the complete existing `/tmp/hatch-strict-jpeg-env/bin/python`, with Blender/Khronos/browser flags enabled and the pinned tool/browser locations from `/local/redactx/.cache/xxxxxxxxxxx/environment.sh`:
 
 `PYTHONPATH=scripts:tests HATCH_RIG_INTEROP_TEST=1 HATCH_RIG_BLENDER_TEST=1 HATCH_RIG_BROWSER_TEST=1 PLAYWRIGHT_BROWSERS_PATH=$HATCH_RIG_PLAYWRIGHT_BROWSERS_PATH /tmp/hatch-strict-jpeg-env/bin/python -B -m unittest test_model3d_contracts test_rig_texture_integrity test_rig_jpeg test_rig_interop test_rig_contracts test_rig_skinning test_rig_compatibility test_rig_correction_validation -v`
 
-**133 passed, zero skips, 52.864 seconds.** Actual independent consumers ran. Log: `/tmp/hatch-fleet/review-native-texture-16c-regression.log`.
+**133 passed, zero skips, 52.864 seconds.** Actual independent consumers ran. Log: `/tmp/xxxxxxxxxxx/review-native-texture-16c-regression.log`.
 
 Additional exact-head actual-file checks reran:
 
@@ -44,7 +44,7 @@ Additional exact-head actual-file checks reran:
 - 105 independently generated Adam7 mode/depth/dimension/fragment combinations: accepted.
 - One-pixel PNG with compressed 1 GiB expansion: rejected under a real 1 GiB address-space cap; peak RSS 46,964 KiB.
 
-Logs: `/tmp/hatch-fleet/review-native-texture-16c-routes.log`, `-png.log`, and `-resource.log`.
+Logs: `/tmp/xxxxxxxxxxx/review-native-texture-16c-routes.log`, `-png.log`, and `-resource.log`.
 
 ## Integration inspection and evidence
 

@@ -1,15 +1,21 @@
 """Offline native-owner accounting; synthetic evidence never implies provider execution."""
 import argparse
+import errno
+import os
+from contextlib import redirect_stderr
 from copy import deepcopy
 from concurrent.futures import ProcessPoolExecutor
+import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import director_budget
 import hatch
 import production_workflow as workflow
-from director_budget import BudgetLedger, NativeBudget, bind_native_budget, METRICS
+from director_budget import BudgetLedger, NativeBudget, bind_native_budget, METRICS, NATIVE_OWNER_FILE, _native_owner_binding
 from fixture_workflow import small_profile
 from production_fixture import build_fixture_project
 from rig_errors import RigError
@@ -626,3 +632,61 @@ class NativeBudgetTests(unittest.TestCase):
         self.bind(root)
         self.assertIn('budget_reservation_id', self.claim(root))
         self.assertEqual(len(self.ledger.snapshot()['state']['reservations']), 1)
+
+    def test_command_line_report_of_lost_evidence_shows_no_local_path(self):
+        (self.ledger.root / self.proof[0]['path']).unlink()
+        shown = io.StringIO()
+        with patch('sys.argv', ['hatch', 'status', '--run-dir', str(self.root)]), \
+                redirect_stderr(shown), self.assertRaises(SystemExit):
+            hatch.main()
+        error = json.loads(shown.getvalue())['error']
+        self.assertIn(self.proof[0]['path'], error)
+        self.assertNotIn(self.owner.name, error)
+
+    def test_status_reports_missing_owner_as_storage(self):
+        (self.owner / NATIVE_OWNER_FILE).unlink()
+        with self.assertRaises(RigError) as caught:
+            hatch.status(self.root, hatch.manifest(self.root))
+        self.assertEqual(caught.exception.report['code'], 'DIRECTOR_BUDGET_STORAGE')
+        self.assertEqual(caught.exception.report['asset'], NATIVE_OWNER_FILE)
+        shown = io.StringIO()
+        with patch('sys.argv', ['hatch', 'status', '--run-dir', str(self.root)]), \
+                redirect_stderr(shown), self.assertRaises(SystemExit):
+            hatch.main()
+        error = json.loads(shown.getvalue())['error']
+        self.assertIn(NATIVE_OWNER_FILE, error)
+        self.assertNotIn(str(self.owner), error)
+
+    def test_status_validates_restored_owner_without_writing(self):
+        owner_file = self.owner / NATIVE_OWNER_FILE
+        saved = owner_file.read_bytes()
+        owner_file.unlink()
+        read_owner = director_budget._read_native_owner
+
+        def restore_before_read(path):
+            self.assertEqual(path, owner_file)
+            if not path.exists():
+                path.write_bytes(saved)
+            return read_owner(path)
+
+        with hatch.ownership(self.root), \
+                patch.object(director_budget, '_read_native_owner', side_effect=restore_before_read), \
+                patch.object(hatch, 'atomic', wraps=hatch.atomic) as write:
+            status = hatch.status(self.root, hatch.manifest(self.root))
+        self.assertIn('budget', status)
+        if any(call.args[0] == owner_file for call in write.call_args_list):
+            raise AssertionError('Status wrote the owner association')
+        self.assertEqual(owner_file.read_bytes(), saved)
+
+    def test_owner_write_keeps_full_disk_error_when_cleanup_fails(self):
+        (self.owner / NATIVE_OWNER_FILE).unlink()
+        full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(self.owner))
+        denied = OSError(errno.EACCES, os.strerror(errno.EACCES), str(self.owner))
+        enrollment = dict(run_id='run', run_location_sha256='a' * 64, request_sha256='b' * 64)
+        with patch('hatch.os.fsync', side_effect=full), patch.object(Path, 'unlink', side_effect=denied):
+            with self.assertRaises(RigError) as caught:
+                _native_owner_binding(self.owner, self.ledger.root, 'c' * 64,
+                                      create=True, enrollment=enrollment)
+        self.assertEqual(caught.exception.report['code'], 'DIRECTOR_BUDGET_STORAGE')
+        self.assertIn(os.strerror(errno.ENOSPC), str(caught.exception))
+        self.assertNotIn(str(self.owner), str(caught.exception))
