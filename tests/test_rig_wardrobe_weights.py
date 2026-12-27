@@ -1,0 +1,77 @@
+"""Analytic tests for transfer from body-space triangles to fitted vertices."""
+import sys
+from pathlib import Path
+import unittest
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from wardrobe_weights import transfer_weights
+from rig_models import Mesh, SkinWeights
+from rig_skinning import deform_mesh
+
+
+class WardrobeWeightsTests(unittest.TestCase):
+    def setUp(self):
+        self.body = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]])
+        self.faces = np.array([[0, 1, 2]])
+        self.indices = np.array([[0, 0], [1, 0], [1, 0]])
+        self.weights = np.array([[1., 0], [1, 0], [.5, .5]])
+
+    def transfer(self, points, **kwargs):
+        return transfer_weights(np.array(points, dtype=float), self.body, self.faces,
+                                self.indices, self.weights, **kwargs)
+
+    def test_vertex_edge_interior_and_outside_projection(self):
+        indices, weights = self.transfer([[0, 0, 1], [.5, 0, 0], [.25, .25, 1], [2, 0, 0]], chunk_size=1)
+        dense = np.zeros((4, 2))
+        for row in range(4):
+            np.add.at(dense[row], indices[row], weights[row])
+        np.testing.assert_allclose(dense, [[1, 0], [.5, .5], [.625, .375], [0, 1]], atol=1e-12)
+        np.testing.assert_allclose(weights.sum(axis=1), 1, atol=1e-15)
+
+    def test_merge_before_prune_and_joint_ties(self):
+        indices = np.array([[3, 2, 1, 0], [4, 3, 2, 1], [4, 3, 2, 1]])
+        weights = np.array([[.25]*4]*3)
+        out_i, out_w = transfer_weights([[.25, .25, 0]], self.body, self.faces, indices, weights)
+        np.testing.assert_array_equal(out_i[0], [1, 2, 3, 0])
+        np.testing.assert_allclose(out_w[0], [2/7, 2/7, 2/7, 1/7])
+
+    def test_equal_distance_faces_and_degenerate_fallback(self):
+        body = np.vstack([self.body, self.body + [0, 0, 2]])
+        faces = [[0, 1, 2], [3, 4, 5]]
+        indices = np.array([[0]]*3 + [[1]]*3)
+        weights = np.ones((6, 1))
+        i, w = transfer_weights([[.2, .2, 1]], body, faces, indices, weights, chunk_size=1)
+        self.assertEqual(i[0, 0], 0)
+        self.assertEqual(w[0, 0], 1)
+        mixed_i, mixed_w = transfer_weights([[.2, .2, 1]], body, [[0, 1, 1], *faces], indices, weights, chunk_size=1)
+        np.testing.assert_array_equal(mixed_i, i)
+        np.testing.assert_allclose(mixed_w, w)
+        large_i, large_w = transfer_weights([[.2, .2, 1]], body, faces, indices, weights, chunk_size=100)
+        np.testing.assert_array_equal(large_i, i)
+        np.testing.assert_allclose(large_w, w)
+        i, w = transfer_weights([[.5, 0, 0]], body, [[0, 1, 1]], indices, weights, chunk_size=1)
+        self.assertEqual(i[0, 0], 0)  # equal distance: lowest body vertex index
+        self.assertEqual(w[0, 0], 1)
+
+    def test_invalid_inputs(self):
+        for weights in (np.zeros((3, 2)), np.full((3, 2), np.nan), np.array([[1., -1], [1, 0], [1, 0]]), np.full((3, 2), .2)):
+            with self.subTest(weights=weights), self.assertRaises(ValueError):
+                transfer_weights([[0, 0, 0]], self.body, self.faces, self.indices, weights)
+        with self.assertRaises(ValueError):
+            transfer_weights([[0, 0, 0]], self.body, [[0, 1, 3]], self.indices, self.weights)
+        with self.assertRaises(ValueError):
+            self.transfer([[0, 0, 0]], chunk_size=0)
+
+    def test_two_joint_bend(self):
+        point = np.array([[.25, .25, 0.]])
+        indices, weights = self.transfer(point)
+        skin = SkinWeights('garment', ['a', 'b'], indices, weights, np.array([np.eye(4), np.eye(4)]))
+        rotation = np.array([[0., -1, 0, 0], [1, 0, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
+        actual = deform_mesh(Mesh('garment', point, np.empty((0, 3), dtype=int)), skin, {'a': np.eye(4), 'b': rotation})
+        # .625*(.25,.25,0) + .375*(-.25,.25,0)
+        np.testing.assert_allclose(actual[0], [.0625, .25, 0], atol=1e-12)
+
+
+if __name__ == '__main__':
+    unittest.main()
