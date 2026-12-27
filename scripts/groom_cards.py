@@ -29,9 +29,41 @@ def _unit(vector):
     return vector / length
 
 
-def _has_antiparallel_pair(start, end):
-    parallel = np.all(np.cross(start, end) == 0, axis=1)
-    return np.any(parallel & (np.sum(start * end, axis=1) < 0))
+def _segments_intersect(a, b, c, d):
+    """Check corresponding float32 segments AB and CD for any intersection."""
+    lower = np.maximum(np.minimum(a, b), np.minimum(c, d))
+    upper = np.minimum(np.maximum(a, b), np.maximum(c, d))
+
+    def difference(p, q):
+        return tuple(x - y for x, y in zip(p, q))
+
+    def cross(u, v):
+        x, y, z = u
+        i, j, k = v
+        return y*k - z*j, z*i - x*k, x*j - y*i
+
+    for row in np.flatnonzero(np.all(lower <= upper, axis=1)):
+        # Every finite float32 is an integer multiple of 2**-149. Use exact
+        # integers for candidate pairs so even tiny skew offsets survive.
+        p, q, r, s = (tuple(int(float(x) * 2.0**149) for x in points[row])
+                      for points in (a, b, c, d))
+        u, v, offset = difference(q, p), difference(s, r), difference(r, p)
+        normal = cross(u, v)
+        if not any(normal):
+            # Collinear segments with overlapping bounding boxes meet.
+            if not any(cross(offset, u)) and not any(cross(offset, v)):
+                return True
+            continue
+        if sum(x*y for x, y in zip(normal, offset)):
+            continue  # Skew lines.
+        # Solve p + t*u = r + w*v in a nondegenerate projection.
+        # Compare both numerators to the shared denominator without division.
+        axis = next(i for i, value in enumerate(normal) if value)
+        low, high = sorted((0, normal[axis]))
+        if (low <= cross(offset, v)[axis] <= high
+                and low <= cross(offset, u)[axis] <= high):
+            return True
+    return False
 
 
 def _sample(points, spline, t):
@@ -140,23 +172,18 @@ def generate_geometry(guide):
     if np.any(np.sum(np.diff(centers, axis=0) * direction, axis=1) <= 0):
         raise ValueError('Guide loses length in float32')
     if sides == 1:
-        # Opposite widths put both longitudinal edges at the same point
-        # between rows, even when the triangles retain their winding.
-        spans = rows[:, 1] - rows[:, 0]
-        if _has_antiparallel_pair(spans[:-1], spans[1:]):
+        if _segments_intersect(rows[:-1, 0], rows[1:, 0], rows[:-1, 1], rows[1:, 1]):
             raise ValueError('Guide produces crossing float32 ribbon edges')
     else:
         for a in range(sides):
             for b in range(a + 1, sides):
-                end = rings[1:, a] - rings[1:, b]
                 if np.any(np.all(rings[:, a] == rings[:, b], axis=1)):
                     raise ValueError('Guide produces collapsed float32 tube ring')
                 # Each quad diagonal runs from column j+1 to j on the next ring.
-                # Two diagonals meet at the same fraction along them exactly when
-                # their separation vectors are antiparallel, even with taper.
-                start = rows[:-1, a+1] - rows[:-1, b+1]
-                if _has_antiparallel_pair(start, end):
+                if _segments_intersect(rows[:-1, a+1], rows[1:, a], rows[:-1, b+1], rows[1:, b]):
                     raise ValueError('Guide produces pinched float32 tube diagonals')
+                if _segments_intersect(rows[:-1, a], rows[1:, a], rows[:-1, b], rows[1:, b]):
+                    raise ValueError('Guide produces crossing float32 tube edges')
         # Translate before taking cross products to avoid cancellation at large coordinates.
         relative = rings - rings[:, :1]
         area = np.cross(relative, np.roll(relative, -1, axis=1)).sum(axis=1)

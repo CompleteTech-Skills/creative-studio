@@ -26,6 +26,15 @@ def guide(**changes):
 
 
 class GroomCardsTests(unittest.TestCase):
+    def check_rounded_bend(self, section, twist, yz, error):
+        # At x=1 rounding erases the small offsets and the segments meet at
+        # different fractions. At x=0 the same bend remains slightly skew.
+        case = guide(cross_section=section, segments=1, twist_rad=twist,
+                     width_profile=[.25, .25], control_points=[[1, y, z] for y, z in yz])
+        with self.assertRaisesRegex(ValueError, error):
+            groom_cards.generate_geometry(case)
+        groom_cards.generate_geometry(dict(case, control_points=[[0, y, z] for y, z in yz]))
+
     def test_float32_ribbon_edge_crossing(self):
         for tip in (.25, .125):
             with self.subTest(tip=tip):
@@ -37,6 +46,12 @@ class GroomCardsTests(unittest.TestCase):
         # At x=0 the small transverse offset survives float32 rounding.
         groom_cards.generate_geometry(guide(segments=1, twist_rad=math.pi - 1e-8,
                                             width_profile=[.25, .25]))
+
+        bend = [(0, 0), (.5, 0), (1, .5), (1, 1)]
+        self.check_rounded_bend('ribbon', math.pi - 1e-8, bend, 'crossing')
+        # The untwisted edges are coplanar but do not intersect.
+        groom_cards.generate_geometry(guide(segments=1, twist_rad=0, width_profile=[.25, .25],
+                                            control_points=[[1, y, z] for y, z in bend]))
 
     def test_float32_twisted_ribbon_length(self):
         case = guide(segments=1, twist_rad=math.pi / 2, width_profile=[.25, .25],
@@ -56,6 +71,13 @@ class GroomCardsTests(unittest.TestCase):
                     groom_cards.generate_geometry(case)
                 case['segments'] = 4
                 groom_cards.generate_geometry(case)
+
+        self.check_rounded_bend('tube4', -math.pi / 2 + 1e-9,
+                                [(-1, 1), (-.5, 1), (0, 1.5), (0, 2)], 'pinched')
+
+    def test_float32_tube_edge_crossing(self):
+        self.check_rounded_bend('tube4', 1e-9,
+                                [(0, 1), (1, 1), (2, 2.5), (2, 2)], 'crossing')
 
     def test_float32_tube_length_collapse(self):
         for section in ('tube4', 'tube6'):
