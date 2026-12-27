@@ -33,7 +33,9 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     """Fit one plane using bounded RANSAC followed by orthogonal least squares.
 
     Each of ``iterations`` samples is attempted once, including degenerate
-    samples. Maximize inlier count, breaking ties by squared distance. The
+    samples. Discard candidates whose membership or inlier distances
+    disagree when checked from the median of their provisional inliers.
+    Maximize inlier count, breaking ties by squared distance. The
     returned mask and absolute-distance statistics describe the refined plane.
     Normals orient the result by their inlier sum; if absent or inconclusive,
     the largest-magnitude component of the normal is made positive.
@@ -63,6 +65,7 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
             raise ValueError('normals must be a finite N x 3 array')
 
     rng = np.random.default_rng(seed)
+    distance_atol = min(1e-10, threshold_m * 1e-7)
     best_mask = None
     best_score = (0, -math.inf)
     for _ in range(iterations):
@@ -78,8 +81,20 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
         mask = distances <= threshold_m
         count = int(mask.sum())
         score = (count, -float(np.dot(distances[mask], distances[mask])))
-        if score > best_score:
-            best_score, best_mask = score, mask
+        if count < 3 or score <= best_score:
+            continue
+
+        # Subtracting a distant sample can collapse distinct patch points.
+        # Check the same plane near its voters before trusting either the
+        # count or the tie breaker. Use an order statistic to avoid averaging
+        # widely separated coordinates for an even number of voters.
+        middle = count // 2
+        origin = np.partition(points[mask], middle, axis=0)[middle]
+        checked = np.abs((points - origin) @ normal + (origin - a) @ normal)
+        if (not np.array_equal(checked <= threshold_m, mask)
+                or not np.allclose(checked[mask], distances[mask], rtol=1e-12, atol=distance_atol)):
+            continue
+        best_score, best_mask = score, mask
     if best_mask is None or best_score[0] < 3:
         raise ValueError('no non-collinear plane found')
 
@@ -111,7 +126,7 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     if (not np.isfinite(equation_distances).all()
             or not np.array_equal(equation_distances <= threshold_m, mask)
             or not np.allclose(equation_distances, distances, rtol=1e-12,
-                               atol=min(1e-10, threshold_m * 1e-7))):
+                               atol=distance_atol)):
         raise ValueError('insufficient precision to represent the refined plane in global coordinates')
     values = equation_distances[mask]
     residuals = {'mean': float(values.mean()), 'rms': float(np.sqrt(np.mean(values ** 2))),

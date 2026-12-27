@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -60,6 +61,24 @@ class PlaneTests(unittest.TestCase):
                 np.testing.assert_allclose(distances[1:], 0, atol=1e-12)
                 for name in ('mean', 'rms', 'p95', 'max'):
                     self.assertAlmostEqual(result.residuals[name], 0, places=12)
+
+    def test_distant_sample_cannot_outvote_patch(self):
+        d = 2**58
+        points = np.array([[d, 0, d], [d, d, d], [0, 0, 5], [1, 2, 5],
+                           [2, -1, 5], [3, 1, 5]], dtype=float)
+        # Relative to the first point all four corners appear to have x == z.
+        distant, local = [0, 1, 2], [2, 3, 4]
+        # A wider cutoff keeps the suspect votes in both frames, but their
+        # distances still disagree. Also exercise the default seeded draws.
+        for draws, cutoff in (((distant, local), .01), ((local, distant), .01),
+                              ((distant, local), 4.)):
+            with self.subTest(draws=draws, cutoff=cutoff), patch('pointcloud_fit.np.random.default_rng') as rng:
+                rng.return_value.choice.side_effect = draws
+                result = fit_plane(points, iterations=2, threshold_m=cutoff)
+                np.testing.assert_array_equal(result.inlier_mask, [False, False] + [True] * 4)
+                np.testing.assert_allclose(result.normal, [0, 0, 1], atol=1e-12)
+                self.assertAlmostEqual(result.offset, -5)
+        np.testing.assert_array_equal(fit_plane(points).inlier_mask, [False, False] + [True] * 4)
 
     def test_ply_repeated_samples_and_canonical_sign(self):
         rows = ['0 0 2', '1 0 2', '0 1 2', '1 1 2'] * 5
