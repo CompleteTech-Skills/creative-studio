@@ -1,0 +1,89 @@
+import copy
+import io
+import sys
+import unittest
+import zipfile
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+import numpy as np
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from rig_errors import RigError
+from rig_models import Geometry, Mesh
+from opencad_3mf import write_3mf
+
+CORE = '{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}'
+REL = '{http://schemas.openxmlformats.org/package/2006/relationships}'
+CT = '{http://schemas.openxmlformats.org/package/2006/content-types}'
+
+
+def fixture():
+    points = np.array([[0., 0., 0.], [2., 0., 0.], [0., 3., 0.], [0., 0., 4.]])
+    faces = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+    return Geometry([Mesh('one', points, faces, 0, name='Red & part'),
+                     Mesh('two', points + [5, 1, 2], faces, 1, name='Blue')],
+                    [{'name': 'red', 'pbrMetallicRoughness': {'baseColorFactor': [1, 0, 0, 1]}},
+                     {'name': 'blue', 'pbrMetallicRoughness': {'baseColorFactor': [0, 0, 1, 1]}}])
+
+
+class Output(unittest.TestCase):
+    def test_package_and_geometry(self):
+        g = fixture()
+        data = write_3mf(g)
+        self.assertEqual(data, write_3mf(g))
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertEqual(set(z.namelist()), {'[Content_Types].xml', '_rels/.rels', '3D/3dmodel.model'})
+            rel = ET.fromstring(z.read('_rels/.rels')).find(REL + 'Relationship')
+            self.assertEqual(rel.get('Type'), 'http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel')
+            self.assertEqual(rel.get('Target'), '/3D/3dmodel.model')
+            types = ET.fromstring(z.read('[Content_Types].xml'))
+            self.assertIn(('model', 'application/vnd.ms-package.3dmanufacturing-3dmodel+xml'),
+                          [(e.get('Extension'), e.get('ContentType')) for e in types.findall(CT + 'Default')])
+            model = ET.fromstring(z.read(rel.get('Target').lstrip('/')))
+        self.assertEqual(model.get('unit'), 'millimeter')
+        resources = model.find(CORE + 'resources')
+        bases = resources.find(CORE + 'basematerials')
+        self.assertEqual([b.get('displaycolor') for b in bases], ['#FF0000FF', '#0000FFFF'])
+        objects = resources.findall(CORE + 'object')
+        self.assertEqual([o.get('name') for o in objects], ['Red & part', 'Blue'])
+        self.assertEqual([o.get('id') for o in objects], [i.get('objectid') for i in model.find(CORE + 'build')])
+        for index, obj in enumerate(objects):
+            self.assertEqual(obj.get('pid'), bases.get('id'))
+            self.assertEqual(obj.get('pindex'), str(index))
+            mesh = obj.find(CORE + 'mesh')
+            vertices = np.array([[float(v.get(a)) for a in ('x', 'y', 'z')] for v in mesh.find(CORE + 'vertices')])
+            triangles = np.array([[int(t.get(a)) for a in ('v1', 'v2', 'v3')] for t in mesh.find(CORE + 'triangles')])
+            expected = g.meshes[index].positions[:, [0, 2, 1]] * [1000, -1000, 1000]
+            np.testing.assert_allclose(vertices, expected)
+            np.testing.assert_array_equal(triangles, g.meshes[index].triangles)
+            self.assertTrue((triangles < len(vertices)).all())
+            v = vertices[triangles[0]]
+            np.testing.assert_allclose(np.cross(v[1]-v[0], v[2]-v[0]), [0, 6000000, 0])
+
+    def test_linear_color_and_shared_material(self):
+        g = fixture()
+        g.materials[0]['pbrMetallicRoughness']['baseColorFactor'] = [0.5, 0.0031308, 0, 1]
+        g.meshes[1].material = 0
+        with zipfile.ZipFile(io.BytesIO(write_3mf(g))) as z:
+            root = ET.fromstring(z.read('3D/3dmodel.model'))
+        resources = root.find(CORE + 'resources')
+        self.assertEqual(resources.find(CORE + 'basematerials')[0].get('displaycolor'), '#BC0A00FF')
+        self.assertEqual([o.get('pindex') for o in resources.findall(CORE + 'object')], ['0', '0'])
+
+    def test_rejections_and_budgets(self):
+        for mutate in (lambda g: g.meshes[0].attributes.update(COLOR_0=np.ones((4, 4))),
+                       lambda g: g.materials[0].update(alphaMode='BLEND'),
+                       lambda g: g.materials[0]['pbrMetallicRoughness'].update(metallicFactor=0.5),
+                       lambda g: g.meshes[0].morphs.update(m={'POSITION': np.zeros((4, 3))}),
+                       lambda g: setattr(g.meshes[0], 'name', 'bad\x00name'),
+                       lambda g: setattr(g.meshes[0], 'name', 'bad\nname')):
+            g = fixture(); mutate(g)
+            with self.assertRaises(RigError): write_3mf(g)
+        for limits in ({'vertices': 7}, {'triangles': 7}, {'parts': 1}, {'file_bytes': 100},
+                       {'memory_bytes': 100}, {'file_bytes': True}, {'unknown': 1}):
+            with self.subTest(limits=limits), self.assertRaises(RigError): write_3mf(fixture(), limits=limits)
+        g = fixture(); original = copy.deepcopy(g)
+        write_3mf(g)
+        np.testing.assert_array_equal(g.meshes[0].positions, original.meshes[0].positions)
+
+if __name__ == '__main__': unittest.main()
