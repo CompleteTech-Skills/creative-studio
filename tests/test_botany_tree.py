@@ -1,8 +1,11 @@
 import math
+from pathlib import Path
+import sys
 import unittest
 from collections import defaultdict
 
-from scripts.botany_tree import grow_tree
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from botany_tree import grow_tree
 
 
 class TreeSkeletonTests(unittest.TestCase):
