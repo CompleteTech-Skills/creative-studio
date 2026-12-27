@@ -46,9 +46,13 @@ MAX_EPOCH = 4354819198
 _MALFORMED = (zipfile.BadZipFile, tarfile.TarError, gzip.BadGzipFile, zlib.error, struct.error,
               EOFError, RuntimeError, ValueError, OverflowError, LookupError)
 _WINDOWS_DEVICE = re.compile(
-    r'^(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])(?:\.|\Z)',
+    r'^(?:CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])\Z',
     re.I,
 )
+
+
+def _is_windows_device(part):
+    return bool(_WINDOWS_DEVICE.match(part.split('.', 1)[0].rstrip(' ')))
 
 
 def _limits(max_files, max_bytes):
@@ -77,7 +81,7 @@ class _Names:
             for profile in ('default', 'scene3d'):
                 portable_name(name, profile=profile)
             parts = PurePosixPath(name).parts
-            valid = all(len(part.encode('utf-8')) <= 255 for part in parts)
+            valid = all(len(part.encode('utf-8')) <= 255 and not _is_windows_device(part) for part in parts)
         except RigError:
             valid = False
         require(valid, 'ARCHIVE_PATH', 'Names must be portable NFC relative paths without traversal.',
@@ -153,7 +157,7 @@ def _resolve_parent(path, *, destination):
 def _portable_archive_name(name):
     portable_name(name)
     require('/' not in name, 'RIG_PATH', 'Archive filename must be a single path component.', asset=name, stage=STAGE)
-    require(not _WINDOWS_DEVICE.match(name), 'RIG_PATH', 'Windows device path is unsupported.', asset=name, stage=STAGE)
+    require(not _is_windows_device(name), 'RIG_PATH', 'Windows device path is unsupported.', asset=name, stage=STAGE)
     return name
 
 
@@ -193,9 +197,17 @@ def _new_destination(path, *, directory=False, portable=False):
                     'Windows publication paths cannot use drive-relative paths.',
                     asset=path.name, stage=STAGE)
             original = validate_windows_destination(os.path.normpath(os.path.join(os.getcwd(), path)))
+            for part in PureWindowsPath(str(original)).parts[1:]:
+                require(not _is_windows_device(part), 'ARCHIVE_DESTINATION',
+                        'Windows publication names must be ordinary single filename components',
+                        asset=path.name, stage=STAGE)
             path = _resolve_parent(path, destination=True)
             if path != original:
                 validate_windows_destination(path)
+                for part in PureWindowsPath(str(path)).parts[1:]:
+                    require(not _is_windows_device(part), 'ARCHIVE_DESTINATION',
+                            'Windows publication names must be ordinary single filename components',
+                            asset=path.name, stage=STAGE)
         except RigError:
             raise
         except ValueError as exc:
@@ -282,6 +294,15 @@ class _HashingReader:
         return block
 
 
+def _zip_entry_tail(info):
+    """Return bytes 24..end of a non-ZIP64 central directory entry."""
+    filename = info.filename.encode('utf-8')
+    return (struct.pack('<LHHHHHLL', info.file_size, len(filename), len(info.extra),
+                        len(info.comment), 0, info.internal_attr, info.external_attr,
+                        info.header_offset)
+            + filename + info.extra + info.comment)
+
+
 @contextmanager
 def _zip_writer(output, epoch):
     date = time.gmtime(epoch)[:6]
@@ -295,6 +316,13 @@ def _zip_writer(output, epoch):
             with archive.open(info, 'w') as target:
                 shutil.copyfileobj(source, target, CHUNK)
         yield add
+        if archive.filelist:
+            last = archive.filelist[-1]
+            # Avoid ending the central directory with a spurious ZIP64 locator
+            # signature 20 bytes before the end record (for example a 16-byte
+            # filename whose local header starts at offset 0x07064b50).
+            while _zip_entry_tail(last)[-20:-16] == b'PK\x06\x07':
+                last.comment += b' '
 
 
 @contextmanager

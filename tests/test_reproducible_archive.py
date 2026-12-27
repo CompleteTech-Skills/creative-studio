@@ -95,6 +95,103 @@ class _SparseStream:
         return True
 
 
+class _SparseBuffer:
+    """Seekable read/write sparse stream backed by non-overlapping written regions."""
+
+    def __init__(self):
+        self._size = 0
+        self._pos = 0
+        self._regions = []
+
+    def tell(self):
+        return self._pos
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == os.SEEK_END:
+            target = self._size + offset
+        else:
+            raise ValueError('invalid whence')
+        if target < 0:
+            raise OSError(errno.EINVAL, 'negative seek')
+        self._pos = target
+        return self._pos
+
+    def write(self, data):
+        view = memoryview(data)
+        length = len(view)
+        if not length:
+            return 0
+        start, end = self._pos, self._pos + length
+        updated = []
+        inserted = False
+        new_start, new_buf = start, bytearray(view)
+        for r_start, r_buf in self._regions:
+            r_end = r_start + len(r_buf)
+            if r_end < new_start:
+                updated.append([r_start, r_buf])
+            elif r_start > end:
+                if not inserted:
+                    updated.append([new_start, new_buf])
+                    inserted = True
+                updated.append([r_start, r_buf])
+            else:
+                prefix = r_buf[:max(0, new_start - r_start)]
+                suffix = r_buf[max(0, end - r_start):]
+                if r_start < new_start:
+                    new_start = r_start
+                    new_buf = bytearray(prefix) + new_buf
+                if r_end > end:
+                    new_buf.extend(suffix)
+                    end = r_end
+        if not inserted:
+            updated.append([new_start, new_buf])
+        self._regions = updated
+        self._pos = start + length
+        if self._pos > self._size:
+            self._size = self._pos
+        return length
+
+    def read(self, size=-1):
+        if self._pos >= self._size:
+            return b''
+        end = self._size if size is None or size < 0 else min(self._size, self._pos + size)
+        pos = self._pos
+        self._pos = end
+        chunks = []
+        cursor = pos
+        for start, data in self._regions:
+            stop = start + len(data)
+            if stop <= cursor:
+                continue
+            if start >= end:
+                break
+            if start > cursor:
+                chunks.append(bytes(start - cursor))
+                cursor = start
+            take_end = min(end, stop)
+            chunks.append(bytes(data[cursor - start:take_end - start]))
+            cursor = take_end
+        if cursor < end:
+            chunks.append(bytes(end - cursor))
+        return chunks[0] if len(chunks) == 1 else b''.join(chunks)
+
+    def flush(self):
+        pass
+
+    def seekable(self):
+        return True
+
+    def readable(self):
+        return True
+
+    def writable(self):
+        return True
+
+
 def zip_bytes(members, *, compression=zipfile.ZIP_STORED):
     """members: (name, data) or (name, data, unix mode)."""
     stream = io.BytesIO()
@@ -641,6 +738,7 @@ class ReproducibleArchiveTests(unittest.TestCase):
         missing = self.root / 'missing'
         extract_targets = (
             missing / 'CON',
+            missing / 'NUL .dir',
             missing / 'out.',
             f'{missing / "out."}{os.sep}',
             missing / 'out ',
@@ -653,6 +751,7 @@ class ReproducibleArchiveTests(unittest.TestCase):
         pack_targets = (
             missing / 'COM\u00b9' / 'out.zip',
             missing / 'LPT\u00b9' / 'out.tar.gz',
+            missing / 'NUL .dir' / 'out.zip',
             missing / 'bad.' / 'out.zip',
             'C:relative/out.zip',
             '//server/share/missing/out.zip',
@@ -897,6 +996,61 @@ class ReproducibleArchiveTests(unittest.TestCase):
                 extracted = archives.extract(self.root / name, self.root / ('out-' + name),
                                              expected_sha256=packed['sha256'])
                 self.assertEqual(extracted['files'][0]['path'], 'file')
+
+    def test_windows_device_names_with_spaces_before_dot_are_refused(self):
+        source = self.tree('space-source', {'file.txt': b'content'})
+        member_cases = (
+            'NUL .txt', 'NUL   .txt', 'CON .dir/file.txt', 'sub/COM\u00b9 .txt',
+            'lpt0 .a.b', 'CONIN$ .txt', 'CONOUT$ .txt',
+        )
+        for index, member in enumerate(member_cases):
+            for build in (zip_bytes, tar_bytes):
+                with self.subTest(operation='extract-member', member=member, build=build.__name__):
+                    self.refuses_archive('ARCHIVE_PATH', build([('ok.txt', b'ok'), (member, b'bad')]),
+                                         destination=f'space-out-{index}-{build.__name__}')
+            if os.name != 'nt':
+                tree = self.tree(f'space-member-{index}', {member: b'bad'})
+                for suffix in FORMATS:
+                    with self.subTest(operation='pack-member', member=member, suffix=suffix):
+                        self.refuses('ARCHIVE_PATH', archives.pack, tree,
+                                     self.root / f'space-member-{index}{suffix}', allow_empty_stage=False)
+
+        archive_cases = ('CON .zip', 'CON   .tar.gz', 'NUL .tgz', 'COM\u00b9 .zip', 'lpt0 .tgz', 'CONIN$ .zip')
+        for index, name in enumerate(archive_cases):
+            missing_pack = self.root / f'space-pack-missing-{index}'
+            with self.subTest(operation='pack-archive-name', name=name):
+                self.refuses('RIG_PATH', archives.pack, source, missing_pack / name, allow_empty_stage=False)
+                self.assertFalse(missing_pack.exists())
+            missing_extract = self.root / f'space-extract-missing-{index}'
+            with self.subTest(operation='extract-archive-name-missing', name=name):
+                self.refuses('RIG_PATH', archives.extract, self.root / name,
+                             missing_extract / 'out', allow_empty_stage=False)
+                self.assertFalse(missing_extract.exists())
+
+        if os.name != 'nt':
+            con_zip = self.write(zip_bytes([('file.txt', b'content')]), 'CON .zip')
+            con_tgz = self.write(tar_bytes([('file.txt', b'content')]), 'CON .tar.gz')
+            for index, archive in enumerate((con_zip, con_tgz)):
+                missing_existing = self.root / f'space-existing-missing-{index}'
+                with self.subTest(operation='extract-archive-name-existing', name=archive.name):
+                    self.refuses('RIG_PATH', archives.extract, archive,
+                                 missing_existing / 'out', allow_empty_stage=False)
+                    self.assertFalse(missing_existing.exists())
+            for index, (op, first, leaf) in enumerate((('pack', source, 'CON .zip'),
+                                                       ('extract', con_zip, 'out'))):
+                missing_cli = self.root / f'space-cli-missing-{index}'
+                target = missing_cli / leaf
+                with self.subTest(operation=f'cli-{op}', target=target):
+                    code, output, errors = self.run_cli(op, first, target)
+                    self.assertEqual((code, output, json.loads(errors)['error']['code']), (2, '', 'RIG_PATH'))
+                    self.assertFalse(missing_cli.exists())
+
+        # Non-device names with spaces before the first dot remain allowed.
+        allowed_tree = self.tree('space-allowed', {'NULL .txt': b'ok', 'COM10 .txt': b'ok'})
+        packed = archives.pack(allowed_tree, self.root / 'COM10 .zip')
+        extracted = archives.extract(self.root / 'COM10 .zip', self.root / 'space-allowed-out',
+                                     expected_sha256=packed['sha256'])
+        self.assertEqual([entry['path'] for entry in extracted['files']], ['COM10 .txt', 'NULL .txt'])
 
     def test_pack_refuses_destination_under_source_case_alias(self):
         source = self.tree('Art', {'a.txt': b'hello'})
@@ -1254,6 +1408,82 @@ class ReproducibleArchiveTests(unittest.TestCase):
         with mock.patch('zipfile.ZipFile', side_effect=AssertionError('opened ZIP with forged comment EOCD')):
             with self.assertRaises(RigError) as caught:
                 archives._check_zip_directory(forged_stream, max_files=1)
+        self.assertEqual(caught.exception.report['code'], 'ARCHIVE_INVALID')
+
+    def test_zip_writer_avoids_spurious_zip64_locator_at_header_offset(self):
+        target_offset = 0x07064b50  # 117,853,008 encodes as b'PK\x06\x07' in little endian.
+        real_zipfile = zipfile.ZipFile
+
+        def write_at_offset(last_name, offset):
+            stream = _SparseBuffer()
+            opened = []
+
+            def capture_zip(*args, **kwargs):
+                archive = real_zipfile(*args, **kwargs)
+                opened.append(archive)
+                return archive
+
+            with mock.patch.object(archives.zipfile, 'ZipFile', side_effect=capture_zip):
+                with archives._zip_writer(stream, archives.ZIP_EPOCH) as add:
+                    add('first.txt', False, 5, io.BytesIO(b'first'))
+                    opened[0].start_dir = offset
+                    stream.seek(offset)
+                    add(last_name, False, 4, io.BytesIO(b'last'))
+            return stream
+
+        for name in ('0123456789abcdef', 'caf\u00e9_0123456789'):
+            self.assertEqual(len(name.encode('utf-8')), 16)
+            with self.subTest(name=name):
+                stream = write_at_offset(name, target_offset)
+                second = write_at_offset(name, target_offset)
+                stream.seek(target_offset)
+                second.seek(target_offset)
+                self.assertEqual(stream.read(), second.read())
+
+                archives._check_zip_directory(stream, max_files=2)
+                stream.seek(0)
+                with zipfile.ZipFile(stream) as archive:
+                    infos = archive.infolist()
+                    self.assertEqual([info.filename for info in infos], ['first.txt', name])
+                    self.assertEqual(infos[-1].header_offset, target_offset)
+                    self.assertNotEqual(infos[-1].comment, b'')
+
+                total = stream.seek(0, os.SEEK_END)
+                stream.seek(0)
+
+                @contextlib.contextmanager
+                def open_sparse(_parent, _name):
+                    yield stream, mock.Mock(st_size=total)
+
+                with mock.patch.object(archives, 'open_payload', open_sparse):
+                    result = archives._read(Path('collision.zip'), 2, archives.MAX_BYTES)
+                self.assertEqual(result['format'], 'zip')
+                self.assertEqual(
+                    [(entry['path'], entry['bytes'], entry['sha256']) for entry in result['files']],
+                    sorted([
+                        ('first.txt', 5, hashlib.sha256(b'first').hexdigest()),
+                        (name, 4, hashlib.sha256(b'last').hexdigest()),
+                    ]),
+                )
+
+        # Adjacent non-colliding offsets keep an empty central directory comment.
+        for offset in (target_offset - 1, target_offset + 1):
+            with self.subTest(non_colliding_offset=offset):
+                stream = write_at_offset('0123456789abcdef', offset)
+                archives._check_zip_directory(stream, max_files=2)
+                stream.seek(0)
+                with zipfile.ZipFile(stream) as archive:
+                    self.assertEqual(archive.infolist()[-1].comment, b'')
+
+        # Reader guard remains active when an actual ZIP64 locator precedes the EOCD.
+        guarded = _SparseBuffer()
+        with zipfile.ZipFile(guarded, 'w') as archive:
+            info = zipfile.ZipInfo('a.txt')
+            info.comment = struct.pack('<4sLQL', b'PK\x06\x07', 0, 0, 1)
+            archive.writestr(info, b'one')
+        with mock.patch('zipfile.ZipFile', side_effect=AssertionError('opened ZIP with a ZIP64 locator')):
+            with self.assertRaises(RigError) as caught:
+                archives._check_zip_directory(guarded, max_files=1)
         self.assertEqual(caught.exception.report['code'], 'ARCHIVE_INVALID')
 
     def test_failed_posix_extraction_leaves_wrapper_empty_without_dir_fd_rmtree(self):
