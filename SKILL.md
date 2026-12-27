@@ -61,8 +61,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
 - [Comic bubbles](references/vfx2d-bubbles.md) covers speech, thought and shout bubbles with wrapped lettering and tails.
 - [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
-- [Character decomposition](references/character-decomposition.md): image-to-layers workflow, masks, correction, reconstruction and reuse.
-- Select masks from [optional local foreground proposals](references/decomposition-foreground.md).
+- [Character decomposition](references/character-decomposition.md) and [optional foreground proposals](references/decomposition-foreground.md).
 - [2D ground shadows, rim light and glow](references/vfx2d-compositor.md)
 - [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie export profiles and 9-slice UI packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
 - [Portability and operations](references/portability-and-operations.md): limits, stale work, schema migration, archives and restore.
@@ -94,6 +93,7 @@ Read [3D foundations](references/3d-foundations.md) before authoring separately 
 - **Cloth patterns:** `python scripts/cloth_pattern.py validate --file FILE`; see [cloth pattern contracts](references/cloth-pattern-contracts.md).
 - Use [studio gaffer rigs](references/lookdev-gaffer.md) to size and power lights from a subject's world bounding box.
 - See [Render3D image verification](references/render3d-verification.md) for independent PNG and EXR checks and their evidence limits.
+- [Archive and restore Render3D deliveries](references/render3d-archives.md).
 
 Preserve Y-up/meters/XYZW conventions and all existing 2D semantics; use explicit 2D/3D adapters. Structural validation never proves payload availability, execution or approval. Final cinematic media require independently verified zero audio streams.
 

@@ -1,7 +1,9 @@
 """Explicit imported-art interface. This module never calls an image model."""
-from pathlib import Path
+import hashlib
+
 from PIL import Image
-from asset_contracts import check_image, sha, strict_keys, text, MAX_SOURCE_PIXELS
+from asset_contracts import (MAX_SOURCE_PIXELS, check_image, parse_input_json, read_input_at,
+                             require_input_object, sha, strict_keys, text)
 
 
 def import_source(root, data, name, descriptor_path, note, *, origin_paths=None,
@@ -22,14 +24,15 @@ def import_source(root, data, name, descriptor_path, note, *, origin_paths=None,
                     'RIG_BRIDGE_PROFILE', 'The 2D run profile changed during import.')
 
     check_constraints()
+    label = 'source descriptor'
+    descriptor, payload = read_input_at(descriptor_path, label)
+    spec = require_input_object(parse_input_json(payload, label), label)
     hatch.reconcile(root, data)
     job = hatch.job_for(data, name)
     if job['status'] == 'running':
         raise ValueError('reconcile the active generation token before importing; no claim is replaced')
     if job['status'] == 'generated':
         raise ValueError('repair the existing source before importing its replacement')
-    descriptor_path = Path(descriptor_path).resolve()
-    spec = hatch.read(descriptor_path)
     strict_keys(spec, {'schema_version', 'kind', 'layout', 'files', 'origin', 'fixture'}, 'source descriptor')
     if type(spec.get('schema_version')) is not int or spec['schema_version'] != 1 or spec.get('kind') != 'import':
         raise ValueError('source descriptor requires schema_version 1 and kind import')
@@ -51,7 +54,7 @@ def import_source(root, data, name, descriptor_path, note, *, origin_paths=None,
         raise ValueError('source file count does not match layout and profile frame count')
     if name != 'base' and not hatch.base_review_current(root, data):
         raise ValueError('inspect and record base-review before importing state artwork')
-    paths = [(descriptor_path.parent / p).resolve() for p in files]
+    paths = [(descriptor.parent / p).resolve() for p in files]
     for path in paths:
         if path == root or path.is_relative_to(root):
             raise ValueError('import originals must be outside the run; internal outputs are not original sources')
@@ -69,7 +72,7 @@ def import_source(root, data, name, descriptor_path, note, *, origin_paths=None,
         with Image.open(paths[0]) as frame:
             image = frame.convert('RGBA')
     receipt = {'schema_version': 1, 'kind': 'import', 'layout': layout, 'origin': spec['origin'],
-               'fixture': data['fixture_mode'], 'descriptor_sha256': sha(descriptor_path), 'note': note,
+               'fixture': data['fixture_mode'], 'descriptor_sha256': hashlib.sha256(payload).hexdigest(), 'note': note,
                'files': [{'origin_path': str(p), 'sha256': sha(p)} for p in paths]}
     if origin_paths is not None:
         for record, origin in zip(receipt['files'], origin_paths, strict=True):
@@ -86,12 +89,12 @@ def import_source(root, data, name, descriptor_path, note, *, origin_paths=None,
     hatch.os.replace(temporary, target)
     if name == 'base':
         hatch.shutil.copy2(target, root / 'references/canonical-base.png')
-        hatch.select_base(root, data, source_origin='import', profile=verified_profile, request=verified_request)
+        hatch.select_base(root, data, source_origin='import', profile=profile, request=verified_request)
         job['canonical_hash'] = sha(root / 'references/canonical-base.png')
     for key in ('generation_receipt', 'derivation_receipt', 'derived_from', 'source_path', 'source_hash', 'model_call', 'generated_at', 'qa_note'):
         job.pop(key, None)
     job.update(import_receipt=receipt, source_origin='import')
-    job.update(status='generated', input_hashes=hatch.inputs(root, job, profile=verified_profile, request=verified_request), output_hash=sha(target))
+    job.update(status='generated', input_hashes=hatch.inputs(root, job, profile=profile, request=verified_request), output_hash=sha(target))
     job['history'].append({'event': 'imported', 'time': hatch.time.time(), 'receipt': receipt,
                            'output_hash': job['output_hash']})
     if check_rig is not None:
