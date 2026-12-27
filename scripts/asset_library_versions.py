@@ -378,7 +378,7 @@ class AssetVersions:
                 sources = {}
                 for index, record in enumerate(source['files']):
                     path = staging / str(index)
-                    path.write_bytes(self.library.read_file(reference, record['path']))
+                    path.write_bytes(self.library._read_resolved_file(record))
                     sources[record['path']] = path
                 committed = self.create(candidate, sources, _expected_source_refs=source_history)
         except OSError:

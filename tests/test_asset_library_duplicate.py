@@ -74,6 +74,27 @@ class DuplicateTests(unittest.TestCase):
         self.assertEqual(self.library.resolve(target), dependency)
         self.assertEqual(self.library.resolve(reference), source)
 
+    def test_duplicate_checks_source_and_parent_twice_regardless_of_file_count(self):
+        for count in (2, 8):
+            with self.subTest(files=count):
+                manifest = deepcopy(self.fixture.manifest)
+                manifest['identity'] = self.identity(f'source-{count}')
+                manifest['provenance']['parents'] = [self.source]
+                sources = self.fixture.sources.copy()
+                mesh = manifest['files'][0]
+                for index in range(count - len(sources)):
+                    path = f'mesh/extra-{index}.obj'
+                    manifest['files'].append(dict(mesh, path=path))
+                    manifest['publication']['inventory'].append(path)
+                    sources[path] = sources[mesh['path']]
+                reference = self.library.register(seal(manifest), sources)
+                with patch.object(self.library, '_verify_payloads', wraps=self.library._verify_payloads) as verify:
+                    copied = self.versions.duplicate(reference, identity=self.identity(f'copy-{count}'))
+                # Resolution and registration each visit both versions once.
+                checked = [call.args[1]['identity']['id'] for call in verify.call_args_list]
+                self.assertCountEqual(checked, [reference['id'], self.source['id']] * 2)
+                self.assertEqual(self.library.resolve(copied)['files'], manifest['files'])
+
     def test_duplicate_retains_rights_from_source_patch_history(self):
         newer = self.fixture.newer(self.source)
         newer['publication']['distribution'] = 'restricted'
@@ -154,15 +175,15 @@ class DuplicateTests(unittest.TestCase):
         self.assertEqual(len(provenance['edits']), len(set(provenance['edits'])))
 
     def test_source_release_during_staging_conflicts_before_copy_publication(self):
-        original = self.library.read_file
+        original = self.library._read_resolved_file
         published = []
-        def release_during_read(reference, path):
+        def release_during_read(record):
             if not published:
                 newer = self.fixture.newer(self.source)
                 newer['publication']['distribution'] = 'restricted'
                 published.append(self.versions.create(seal(newer), self.fixture.sources, previous=self.source))
-            return original(reference, path)
-        with patch.object(self.library, 'read_file', side_effect=release_during_read):
+            return original(record)
+        with patch.object(self.library, '_read_resolved_file', side_effect=release_during_read):
             with self.assertRaises(RigError) as error:
                 self.versions.duplicate(self.source, identity=self.identity())
         self.assertEqual(error.exception.report['code'], 'LIBRARY_CONFLICT')

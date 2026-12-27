@@ -655,15 +655,25 @@ class AssetLibrary:
             self.storage.check_version(manifest)
         return manifest
 
+    def _read_verified_payload(self, db: sqlite3.Connection, f: AssetFile) -> bytes:
+        row = db.execute('SELECT payload FROM blobs WHERE sha256=? AND length(payload)=?', (f['sha256'], f['bytes'])).fetchone()
+        if not row or len(row[0]) != f['bytes'] or hashlib.sha256(row[0]).hexdigest() != f['sha256']:
+            _fail('CORRUPT', 'Required inventoried content is absent or corrupt.', f['path'])
+        if self.storage:
+            payload = self.storage._read(self.storage.root / 'blobs' / f['sha256'], f['bytes'])
+            if payload != row[0]:
+                _fail('CORRUPT', 'Canonical immutable payload differs from its verified index.', f['path'])
+        return cast(bytes, row[0])
+
     def _verify_payloads(self, db: sqlite3.Connection, manifest: AssetVersion) -> None:
         for f in manifest['files']:
-            row = db.execute('SELECT payload FROM blobs WHERE sha256=? AND length(payload)=?', (f['sha256'], f['bytes'])).fetchone()
-            if not row or len(row[0]) != f['bytes'] or hashlib.sha256(row[0]).hexdigest() != f['sha256']:
-                _fail('CORRUPT', 'Required inventoried content is absent or corrupt.', f['path'])
-            if self.storage:
-                payload = self.storage._read(self.storage.root / 'blobs' / f['sha256'], f['bytes'])
-                if payload != row[0]:
-                    _fail('CORRUPT', 'Canonical immutable payload differs from its verified index.', f['path'])
+            self._read_verified_payload(db, f)
+
+    def _read_resolved_file(self, record: AssetFile) -> bytes:
+        """Recheck one file from a previously resolved manifest for staging."""
+        with self._connect() as db:
+            self._begin_reader(db)
+            return self._read_verified_payload(db, record)
 
     def resolve(self, reference: AssetRef) -> AssetVersion:
         validate(reference, 'AssetRef')
