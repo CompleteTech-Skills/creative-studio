@@ -20,8 +20,46 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def png_text_cost(data):
-    """Check source depth and estimate text allocations before Pillow opens a PNG."""
+def jpeg_metadata_cost(data):
+    """Walk length-delimited headers up to Pillow's first start of scan."""
+    offset = 2  # after SOI
+    cost = 0
+    while offset < len(data):
+        require(data[offset] == 0xff, 'TEXTURE_DECODE', 'Invalid JPEG marker.')
+        while offset < len(data) and data[offset] == 0xff:
+            offset += 1
+        require(offset < len(data), 'TEXTURE_DECODE', 'Truncated JPEG marker.')
+        marker = data[offset]
+        offset += 1
+        if marker == 0xda:
+            return cost
+        if marker == 0x01:  # TEM has no length field.
+            continue
+        # Only skip segments Pillow itself consumes by length. Reserved
+        # extension markers have no handler and could hide later segments.
+        has_length = (0xc0 <= marker <= 0xcf and marker != 0xc8
+                      or 0xdb <= marker <= 0xef or marker == 0xfe)
+        require(has_length and offset + 2 <= len(data),
+                'TEXTURE_DECODE', 'Invalid JPEG header segment.')
+        size = int.from_bytes(data[offset:offset + 2], 'big')
+        require(2 <= size <= len(data) - offset, 'TEXTURE_DECODE', 'Invalid JPEG segment length.')
+        if marker == 0xfe or 0xe0 <= marker <= 0xef:
+            # Pillow retains COM and APP pairs in applist. Allow for the
+            # marker name, tuple, list slot, payload and parsed metadata.
+            # APP13 can also expand into a dictionary of Photoshop resources.
+            cost += 512 + (16 if marker == 0xed else 4) * (size - 2)
+        elif (0xc0 <= marker <= 0xcf and marker not in (0xc4, 0xcc)) or marker == 0xde:
+            # Frame headers add a tuple per three-byte component after
+            # the length field and six fixed bytes.
+            cost += 128 * (max(0, size - 8) // 3)
+        offset += size
+    raise RigError('TEXTURE_DECODE', 'Missing JPEG scan.')
+
+
+def metadata_cost(data):
+    """Check source depth and budget retained metadata before Image.open."""
+    if data.startswith(b'\xff\xd8'):
+        return jpeg_metadata_cost(data)
     if not data.startswith(b'\x89PNG\r\n\x1a\n'):
         return 0
     require(len(data) >= 33 and data[8:16] == b'\x00\x00\x00\x0dIHDR',
@@ -48,6 +86,9 @@ def png_text_cost(data):
             # Allow for chunk reads and splits, decoded strings and Pillow's
             # string subclass (up to four bytes per character), plus objects.
             cost += 16 * size + 1024
+        elif kind[1:2].islower():
+            # Pillow stores private chunks as (kind, payload[, after_idat]).
+            cost += 256 + size
         offset = end
         if kind == b'IEND':
             break
@@ -62,7 +103,7 @@ def read_inputs(paths, limits, max_resolution):
     payloads = {}
     dimensions = None
     total = 0
-    text_cost = 0
+    metadata_bytes = 0
     count = len(selected)
     # Every valid input is at least 1x1; once the first image header is read, all
     # inputs must share those dimensions. Covers resident decoded arrays, the
@@ -72,7 +113,7 @@ def read_inputs(paths, limits, max_resolution):
     for role, path in selected:
         remaining_encoded = limits.encoded_bytes - total
         require(remaining_encoded > 0, 'TEXTURE_LIMIT', 'Aggregate encoded inputs exceed byte limit.')
-        remaining_working = (limits.working_bytes - pixel_cost - text_cost - 2 * total) // 2
+        remaining_working = (limits.working_bytes - pixel_cost - metadata_bytes - 2 * total) // 2
         require(remaining_working > 0, 'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
         read_limit = min(remaining_encoded, remaining_working)
         with open(path, 'rb') as stream:
@@ -82,8 +123,8 @@ def read_inputs(paths, limits, max_resolution):
         total += len(data)
         require(total <= limits.encoded_bytes, 'TEXTURE_LIMIT', 'Aggregate encoded inputs exceed byte limit.')
         require(len(data) <= remaining_working, 'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
-        text_cost += png_text_cost(data)
-        require(pixel_cost + text_cost + 2 * total <= limits.working_bytes,
+        metadata_bytes += metadata_cost(data)
+        require(pixel_cost + metadata_bytes + 2 * total <= limits.working_bytes,
                 'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
         try:
             with warnings.catch_warnings():
@@ -107,7 +148,7 @@ def read_inputs(paths, limits, max_resolution):
         if dimensions is None:
             dimensions = (width, height)
             pixel_cost = width * height * (160 * count + 128)
-            require(pixel_cost + text_cost + 2 * total <= limits.working_bytes,
+            require(pixel_cost + metadata_bytes + 2 * total <= limits.working_bytes,
                     'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
         else:
             require((width, height) == dimensions, 'TEXTURE_PACK', 'Input maps must have matching dimensions.')

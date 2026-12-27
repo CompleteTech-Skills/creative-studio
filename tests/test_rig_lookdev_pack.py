@@ -89,6 +89,57 @@ class PackTests(unittest.TestCase):
                         self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
                         opened.assert_not_called()
 
+    def assert_metadata_limit(self, src, budget):
+        self.assertLess(288 + 2 * src.stat().st_size, budget)
+        with mock.patch.object(Image, 'open', wraps=Image.open) as opened:
+            with self.assertRaises(RigError) as caught:
+                lookdev_pack.read_inputs({'normal': src}, Limits(working_bytes=budget), 16384)
+            self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
+            opened.assert_not_called()
+
+    def test_private_png_chunks_before_image_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.png'
+            png(src, [[[10, 20, 30]]])
+            original = src.read_bytes()
+            for position in (33, len(original) - 12):
+                with self.subTest(position=position):
+                    src.write_bytes(original[:position] + chunk(b'aaAa', b'') * 10000 + original[position:])
+                    self.assert_metadata_limit(src, 256 * 1024)
+
+    def test_jpeg_segments_before_image_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.jpg'
+            Image.new('RGB', (1, 1)).save(src)
+            original = src.read_bytes()
+            for marker in (b'\xff\xfe', b'\xff\xe3', b'\xff\xef'):
+                with self.subTest(marker=marker):
+                    segment = marker + b'\x00\x03x'
+                    src.write_bytes(original[:2] + segment * 10000 + original[2:])
+                    self.assert_metadata_limit(src, 128 * 1024)
+
+    def test_jpeg_frame_components_before_image_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.jpg'
+            Image.new('RGB', (1, 1)).save(src)
+            original = src.read_bytes()
+            start = original.index(b'\xff\xc0')
+            end = start + 2 + int.from_bytes(original[start + 2:start + 4], 'big')
+            frame = original[start:end]
+            src.write_bytes(original[:start] + frame * 1000 + original[end:])
+            self.assert_metadata_limit(src, 64 * 1024)
+
+    def test_jpeg_metadata_follows_segment_lengths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.jpg'
+            Image.new('RGB', (1, 1)).save(src)
+            original = src.read_bytes()
+            payload = b'\xff\xfe\x00\x03x' * 100
+            comment = b'\xff\xff\xfe' + struct.pack('>H', len(payload) + 2) + payload
+            src.write_bytes(original[:2] + comment + original[2:])
+            limits = Limits(working_bytes=16 * 1024)
+            self.assertEqual(lookdev_pack.read_inputs({'normal': src}, limits, 16384)[1:], (1, 1))
+
     def test_text_budget_accumulates_across_maps(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'source.png'
