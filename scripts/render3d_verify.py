@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from functools import wraps
+import codecs
 import errno
 import hashlib
 import math
@@ -103,7 +104,7 @@ def _capture_io_error(error, diagnostic_path):
 def _captured(path, max_bytes, *, memory_bytes=1024**2, diagnostic_path='image', **source_options):
     """Hash a single bounded stream into the private file used for decoding."""
     path = Path(path)
-    read_limit = min(1024**2, memory_bytes)
+    read_limit = min(64 * 1024, memory_bytes)
     try:
         with tempfile.TemporaryFile(buffering=0) as frozen:
             digest, size = hashlib.sha256(), 0
@@ -210,6 +211,33 @@ def _image_inventory(root, descriptor, passes, limit):
     return actual
 
 
+# Supported PNG ancillary chunks for noninterlaced RGB/RGBA without PLTE:
+# (must_precede_idat, unique, exact_length_or_none, min_length).
+# sBIT exact length equals the RGB/RGBA channel count (3 or 4).
+_PNG_ANCILLARY = {
+    b'cHRM': (True, True, 32, 32),
+    b'gAMA': (True, True, 4, 4),
+    b'iCCP': (True, True, None, 3),
+    b'sBIT': (True, True, None, 3),
+    b'sRGB': (True, True, 1, 1),
+    b'cICP': (True, True, 4, 4),
+    b'mDCV': (True, True, 24, 24),
+    b'cLLI': (True, True, 8, 8),
+    b'bKGD': (True, True, 6, 6),
+    b'pHYs': (True, True, 9, 9),
+    b'oFFs': (True, True, 9, 9),
+    b'pCAL': (True, True, None, 15),
+    b'sCAL': (True, True, None, 4),
+    b'sTER': (True, True, 1, 1),
+    b'sPLT': (True, False, None, 3),
+    b'tIME': (False, True, 7, 7),
+    b'eXIf': (False, True, None, 8),
+    b'tEXt': (False, False, None, 2),
+    b'zTXt': (False, False, None, 3),
+    b'iTXt': (False, False, None, 6),
+}
+
+
 def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
     try:
         import png
@@ -225,16 +253,42 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
     header, ended, count, inflated, inflater = None, False, 0, 0, None
     largest_chunk = 0
     idat_started = idat_ended = False
+    seen_ancillary = set()
     while not ended:
         prefix = stream.read(8)
         require(len(prefix) == 8, 'corrupt-output', 'Truncated PNG chunk.')
         length, kind = struct.unpack('>I4s', prefix)
         require(length <= memory_bytes, 'system-memory', 'PNG chunk exceeds verification memory budget.')
         require(length+4 <= extent-stream.tell(), 'corrupt-output', 'Truncated PNG payload.')
+        require(all(65 <= byte <= 90 or 97 <= byte <= 122 for byte in kind) and not (kind[2] & 32),
+                'corrupt-output', 'Invalid PNG chunk type.')
         if count == 0:
             require(kind == b'IHDR' and length == 13, 'corrupt-output', 'PNG must start with IHDR.')
         elif kind == b'IHDR':
             raise Render3DError('corrupt-output','Duplicate PNG header.')
+        elif kind == b'IEND':
+            require(length == 0, 'corrupt-output', 'PNG pixel stream is incomplete.')
+        elif kind != b'IDAT':
+            require(kind not in (b'acTL', b'fcTL', b'fdAT'), 'corrupt-output', 'Animated PNG is not a single render frame.')
+            require(kind[0] & 32, 'unsupported-feature', 'Unsupported critical PNG chunk.')
+            require(kind != b'tRNS', 'unsupported-feature',
+                    'PNG color-key transparency is unsupported; use explicit RGBA samples.')
+            require(kind != b'hIST', 'corrupt-output', 'PNG hIST chunk requires PLTE.')
+            spec = _PNG_ANCILLARY.get(kind)
+            require(spec is not None, 'unsupported-feature', 'Unsupported ancillary PNG chunk.')
+            before_idat, unique, exact_length, min_length = spec
+            require(not (before_idat and idat_started), 'corrupt-output', 'PNG ancillary chunk must precede IDAT.')
+            require(not (unique and kind in seen_ancillary), 'corrupt-output', 'Duplicate PNG ancillary chunk.')
+            if kind in (b'sRGB', b'iCCP'):
+                require((b'iCCP' if kind == b'sRGB' else b'sRGB') not in seen_ancillary,
+                        'corrupt-output', 'PNG may not contain both sRGB and iCCP.')
+            expected_length = header[2] if kind == b'sBIT' else exact_length
+            if expected_length is not None:
+                require(length == expected_length, 'corrupt-output', 'Invalid PNG ancillary chunk length.')
+            else:
+                require(length >= min_length, 'corrupt-output', 'Invalid PNG ancillary chunk length.')
+            if unique:
+                seen_ancillary.add(kind)
 
         crc = zlib.crc32(kind)
         if kind == b'IDAT':
@@ -287,11 +341,6 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
             if pixels:
                 require(width*height*channels*24 <= memory_bytes,'system-memory','PNG preview arrays exceed memory budget.')
             header=(width,height,channels,expected)
-        require(kind not in (b'acTL',b'fcTL',b'fdAT'),'corrupt-output','Animated PNG is not a single render frame.')
-        require(kind in (b'IHDR',b'IDAT',b'IEND') or kind[0]&32,
-                'unsupported-feature','Unsupported critical PNG chunk.')
-        require(kind != b'tRNS', 'unsupported-feature',
-                'PNG color-key transparency is unsupported; use explicit RGBA samples.')
         if kind == b'IEND':
             require(length == 0 and idat_started and inflater.eof and inflated == header[3], 'corrupt-output', 'PNG pixel stream is incomplete.')
             ended=True
@@ -350,6 +399,36 @@ _EXR_STANDARD_TYPES = {
 }
 
 
+_EXR_MAX_ATTRIBUTES = 1024
+_EXR_TEXT_BLOCK = 4096
+_EXR_KNOWN_BITS = {name: 1 << index for index, name in enumerate((
+    b'channels', b'compression', b'dataWindow', b'displayWindow',
+    b'lineOrder', b'pixelAspectRatio', b'screenWindowCenter', b'screenWindowWidth',
+    b'type', b'chunkCount',
+))}
+_EXR_REQUIRED_MASK = sum(_EXR_KNOWN_BITS[name] for name in (
+    b'channels', b'compression', b'dataWindow', b'displayWindow',
+    b'lineOrder', b'pixelAspectRatio', b'screenWindowCenter', b'screenWindowWidth',
+))
+_EXR_BLOCK_ROWS = {0: 1, 1: 1, 2: 1, 3: 16, 4: 32, 5: 16, 6: 32, 7: 32, 8: 32, 9: 256}
+_SET_BASE_BYTES = sys.getsizeof(set())
+_SET_ENTRY_BYTES = 16
+
+
+def _retained_bytes_size(value):
+    return (sys.getsizeof(value) + 15) & ~15
+
+
+def _set_budget_bytes(current_set, next_count):
+    """Conservative set storage after adding an item, including resize overlap."""
+    current = sys.getsizeof(current_set)
+    table = max(0, current - _SET_BASE_BYTES)
+    slots = table // _SET_ENTRY_BYTES if table else 8
+    if next_count * 5 >= (slots - 1) * 3:
+        return current + max(32, slots * 4) * _SET_ENTRY_BYTES
+    return current
+
+
 def _exr_text(value):
     try:
         value.decode('utf-8')
@@ -358,27 +437,46 @@ def _exr_text(value):
     return value
 
 
-def _exr_metadata(attribute, kind, data):
+def _exr_validate_utf8(stream, size, block_size):
+    if not size:
+        return
+    decoder = codecs.getincrementaldecoder('utf-8')('strict')
+    remaining = size
+    while remaining:
+        step = min(remaining, block_size)
+        chunk = stream.read(step)
+        require(len(chunk) == step, 'corrupt-output', 'Truncated EXR header.')
+        try:
+            decoder.decode(chunk, final=(remaining == step))
+        except UnicodeDecodeError:
+            raise Render3DError('corrupt-output', 'Invalid UTF-8 in EXR header.') from None
+        remaining -= step
+        del chunk
+
+
+def _exr_metadata(attribute, kind, size, read, validate_text, skip):
     def check(valid):
         require(valid, 'corrupt-output', 'Malformed EXR metadata.')
 
     check(_EXR_STANDARD_TYPES.get(attribute, kind) == kind)
     if kind == b'string':
-        _exr_text(data)
+        validate_text(size)
     elif kind == b'stringvector':
-        offset = 0
-        while offset < len(data):
-            check(offset + 4 <= len(data))
-            length = struct.unpack_from('<i', data, offset)[0]
-            offset += 4
-            check(0 <= length <= len(data) - offset)
-            _exr_text(data[offset:offset + length])
-            offset += length
+        remaining = size
+        while remaining:
+            check(remaining >= 4)
+            length = struct.unpack('<i', read(4))[0]
+            remaining -= 4
+            check(0 <= length <= remaining)
+            validate_text(length)
+            remaining -= length
     elif kind == b'floatvector':
-        check(len(data) % 4 == 0)
+        check(size % 4 == 0)
+        skip(size)
     else:
         require(kind in _EXR_FIXED_SIZE, 'unsupported-feature', 'EXR metadata type is unsupported.')
-        check(len(data) == _EXR_FIXED_SIZE[kind])
+        check(size == _EXR_FIXED_SIZE[kind])
+        data = read(size)
         if kind in (b'envmap', b'lineOrder'):
             check(data[0] <= 1)
         elif kind == b'compression':
@@ -413,12 +511,41 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
     stream.seek(8)
     header_limit = min(memory_bytes, 1024**2)
     name_limit = 255 if version & 0x400 else 31
+    seen = set()
+    known_mask = 0
+    attribute_count = 0
+    retained_names = 0
+
+    def header_budget(temp_bytes=0, next_custom=0, next_name_bytes=0):
+        set_bytes = _set_budget_bytes(seen, len(seen) + next_custom) if (seen or next_custom) else 0
+        overhead = 4096 if (seen or next_custom) else 0
+        return retained_names + next_name_bytes + set_bytes + temp_bytes + overhead
 
     def read(size):
-        require(stream.tell()+size <= header_limit, 'system-memory', 'EXR header exceeds verification memory budget.')
+        require(stream.tell() + size <= header_limit and header_budget(size) <= header_limit,
+                'system-memory', 'EXR header exceeds verification memory budget.')
         data = stream.read(size)
         require(len(data) == size, 'corrupt-output', 'Truncated EXR header.')
         return data
+
+    def skip(size):
+        require(stream.tell() + size <= header_limit,
+                'system-memory', 'EXR header exceeds verification memory budget.')
+        require(size <= end - stream.tell(), 'corrupt-output', 'Truncated EXR header.')
+        stream.seek(size, 1)
+
+    def validate_text(length):
+        require(stream.tell() + length <= header_limit,
+                'system-memory', 'EXR header exceeds verification memory budget.')
+        require(length <= end - stream.tell(), 'corrupt-output', 'Truncated EXR header.')
+        if not length:
+            return
+        # Reserve one raw block (1x), worst-case UCS-4 decoded text (4x),
+        # and incremental decoder state (~1 KiB) alongside retained names.
+        available = header_limit - header_budget(1024)
+        block = min(length, _EXR_TEXT_BLOCK, available // 5)
+        require(block >= 1, 'system-memory', 'EXR header exceeds verification memory budget.')
+        _exr_validate_utf8(stream, length, block)
 
     def name():
         value = bytearray()
@@ -429,7 +556,6 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
             value.extend(char)
         raise Render3DError('corrupt-output', 'EXR header name exceeds its declared limit.')
 
-    seen = set()
     compression = declared_chunks = None
     channels = []
     expected_window = (0, 0, resolution[0]-1, resolution[1]-1)
@@ -437,8 +563,20 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
         attribute = name()
         if not attribute:
             break
-        require(attribute not in seen, 'corrupt-output', 'Duplicate EXR header attribute.')
-        seen.add(attribute)
+        attribute_count += 1
+        require(attribute_count <= _EXR_MAX_ATTRIBUTES, 'corrupt-output',
+                'EXR header attribute count is outside supported bounds.')
+        bit = _EXR_KNOWN_BITS.get(attribute)
+        if bit is not None:
+            require(not (known_mask & bit), 'corrupt-output', 'Duplicate EXR header attribute.')
+            known_mask |= bit
+        else:
+            require(attribute not in seen, 'corrupt-output', 'Duplicate EXR header attribute.')
+            name_bytes = _retained_bytes_size(attribute)
+            require(header_budget(next_custom=1, next_name_bytes=name_bytes) <= header_limit,
+                    'system-memory', 'EXR header exceeds verification memory budget.')
+            seen.add(attribute)
+            retained_names += name_bytes
         kind = name()
         require(bool(kind), 'corrupt-output', 'Empty EXR attribute type.')
         size = struct.unpack('<i', read(4))[0]
@@ -486,12 +624,10 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
             require(kind == b'int' and size == 4, 'corrupt-output', 'Malformed EXR chunk count.')
             declared_chunks = struct.unpack('<i', read(4))[0]
         else:
-            _exr_metadata(attribute, kind, read(size))
-    require({b'channels', b'compression', b'dataWindow', b'displayWindow', b'lineOrder',
-             b'pixelAspectRatio', b'screenWindowCenter', b'screenWindowWidth'} <= seen,
+            _exr_metadata(attribute, kind, size, read, validate_text, skip)
+    require((known_mask & _EXR_REQUIRED_MASK) == _EXR_REQUIRED_MASK,
             'corrupt-output', 'EXR is missing required scanline attributes.')
-    block_rows = {0: 1, 1: 1, 2: 1, 3: 16, 4: 32, 5: 16, 6: 32, 7: 32, 8: 32, 9: 256}
-    rows = block_rows.get(compression)
+    rows = _EXR_BLOCK_ROWS.get(compression)
     require(rows is not None, 'unsupported-feature',
             'EXR compression envelope is not independently verified.')
     height = int(resolution[1])  # Both encoded windows matched the requested dimensions above.
@@ -545,6 +681,7 @@ def _exr(stream, resolution, bit_depth, memory_bytes, pixels=False):
             require((frame.min.x,frame.min.y,frame.max.x,frame.max.y) == expected_window,
                     'corrupt-output',f'EXR {name} must match the zero-origin requested full frame.')
         channels=header['channels']
+        del header
         require(0 < len(channels) <= 64,'corrupt-output','EXR channel count is outside supported bounds.')
         require(width*height*4*len(channels) <= memory_bytes,'system-memory','EXR decoded channels exceed memory budget.')
         if pixels:
@@ -612,10 +749,11 @@ def _requested_backend(settings, backend):
 
 def verify_image(path, *, output, resolution, pass_name='combined', max_bytes=1024**3, memory_bytes=1024**3, _pixels=False, _source_options=None):
     """Decode one actual output. Pixel ranges do not establish scene correctness."""
-    _image_contract(output, resolution, pass_name, max_bytes, memory_bytes)
+    diagnostic_path = _image_identity((_source_options or {}).get('name'))
     try:
+        _image_contract(output, resolution, pass_name, max_bytes, memory_bytes)
         with _captured(path, max_bytes, memory_bytes=memory_bytes,
-                       diagnostic_path=_image_identity((_source_options or {}).get('name')),
+                       diagnostic_path=diagnostic_path,
                        **(_source_options or {})) as (stream, identity):
             report=(_png if output['format']=='png' else _exr)(stream,resolution,output['bit_depth'],memory_bytes,_pixels)
         channels=report['channels']
@@ -636,12 +774,13 @@ def verify_image(path, *, output, resolution, pass_name='combined', max_bytes=10
             require(output['alpha'] != 'opaque' or alpha['minimum'] == 1,'corrupt-output','Opaque output contains transparency.')
         return dict(**identity,**report,format=output['format'],pass_name=pass_name,
                     requested_color_space=output['color_space'],requested_alpha=output['alpha'])
-    except Render3DError:
+    except Render3DError as exc:
+        exc.report['path'] = diagnostic_path
         raise
     except Exception:
         # Decoder-specific errors are not allowed to leak as worker crashes.
         raise Render3DError('corrupt-output', 'Image decoder could not verify the captured data.',
-                            path=_image_identity((_source_options or {}).get('name'))) from None
+                            path=diagnostic_path) from None
 
 
 def decode_image(path, **options):
@@ -724,10 +863,10 @@ class RenderArtifactVerifier:
                     reference=item['file'];name=reference['path'];suffix=settings['output']['format']
                     expected_name=(f'frames/{item["frame"]:06d}.{suffix}' if item['pass_name']=='combined'
                                    else f'passes/{item["pass_name"]}/{item["frame"]:06d}.{suffix}')
-                    require(name==expected_name and name not in paths,'corrupt-output','Image path does not match frame/pass identity.')
+                    require(name==expected_name and name not in paths,'corrupt-output','Image path does not match frame/pass identity.',path=expected_name)
                     paths.add(name)
                     require(item['format']==suffix and item['bit_depth']==settings['output']['bit_depth'] and item['resolution']==settings['resolution'],
-                            'corrupt-output','Image declaration differs from request settings.')
+                            'corrupt-output','Image declaration differs from request settings.',path=name)
                     remaining = settings['resources']['storage_bytes']-total
                     require(remaining > 0, 'storage-exhaustion',
                             'Output sequence exceeds its verification byte budget.',path=name)

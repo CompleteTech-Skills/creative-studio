@@ -425,6 +425,7 @@ Install only the row you need. Ordinary 2D use needs no 3D package, Blender, Nod
 | **Minimal 2D**: hatch, export and test the 2D pipeline | `-r requirements-delivery.txt` | Pillow, jsonschema and the Playwright package |
 | **3D commands**: `rig.py`, `model3d.py` and other 3D scripts | `"Pillow>=10.1" -r requirements-rig.txt` | NumPy, jsonschema and strict JPEG checks |
 | **Full 3D rigging and contract suite** | `-r requirements-rig-test.txt` | The 3D packages, Pillow, Playwright and pygltflib |
+| **Render3D image verification and `--test-scope all`** | `-r requirements-render3d-test.txt` | The rig test packages plus OpenEXR and pypng |
 | Optional [image analysis](references/decomposition-analysis.md) | `-r requirements-analysis.txt` | OpenCV |
 | Optional [PyBullet physics worker](references/physics-backends.md) | `-r requirements-physics-pybullet.txt`, on Python 3.11 | PyBullet and its own NumPy |
 

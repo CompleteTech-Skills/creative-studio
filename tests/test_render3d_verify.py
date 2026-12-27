@@ -45,6 +45,19 @@ class VerificationIntegration(unittest.TestCase):
         section = skill.split('## 3D document foundations', 1)[1].split('\n## ', 1)[0]
         self.assertIn('](references/render3d-verification.md)', section)
 
+    def test_all_scope_environment_documents_render3d_decoders(self):
+        contributing = (ROOT / 'CONTRIBUTING.md').read_text(encoding='utf-8')
+        all_row = next(line for line in contributing.splitlines() if '--test-scope all' in line)
+        self.assertIn('requirements-render3d-test.txt', all_row.split('|')[2])
+        requirements = (ROOT / 'requirements-render3d-test.txt').read_text(encoding='utf-8')
+        self.assertIn('-r requirements-rig-test.txt', requirements)
+        self.assertIn('OpenEXR==', requirements)
+        self.assertIn('pypng==', requirements)
+        readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('requirements-render3d-test.txt', readme)
+        delivery = (ROOT / 'scripts/verify_public_delivery.py').read_text(encoding='utf-8')
+        self.assertNotIn('test_render3d_verify', delivery)
+
 
 class EXREnvelopeAdmission(unittest.TestCase):
     """Header refusals must happen without constructing any native decoder."""
@@ -154,6 +167,19 @@ class EXREnvelopeAdmission(unittest.TestCase):
         # The same bounded header fits; its declared decoded samples do not.
         self.reject_before_decoder(envelope(b''.join(entry(f'C{n}'.encode()) for n in range(64))+b'\x00'),
                                    'decoded channels exceed|preview arrays exceed',memory_bytes=1500)
+
+    def test_exr_header_attribute_cap_and_incremental_utf8_refusal(self):
+        prefix = struct.pack('<II', 20000630, 2)
+        many = b''.join(f'a{index:04x}'.encode('ascii') + b'\x00int\x00' + struct.pack('<ii', 4, index)
+                        for index in range(1025))
+        self.reject_before_decoder(prefix + many + b'\x00', 'attribute count')
+        # Invalid UTF-8 across the 4 KiB incremental block boundary and at string end.
+        for bad in (b'a' * 4095 + b'\xc3\x28' + b'a' * 100, b'a' * 4095 + b'\xe2\x82'):
+            attr = b'comment\x00string\x00' + struct.pack('<i', len(bad)) + bad
+            self.reject_before_decoder(prefix + attr + b'\x00', 'UTF-8')
+            vec = struct.pack('<i', len(bad)) + bad
+            vattr = b'views\x00stringvector\x00' + struct.pack('<i', len(vec)) + vec
+            self.reject_before_decoder(prefix + vattr + b'\x00', 'UTF-8')
 
 
 @unittest.skipUnless(DEPENDENCIES,'optional OpenEXR/pypng decoder packages unavailable')
@@ -479,6 +505,109 @@ class ImageVerification(unittest.TestCase):
                         with self.subTest(depth=depth,alpha=alpha,decode=decode.__name__):
                             with self.assertRaisesRegex(Render3DError,'PNG color-key transparency is unsupported'):
                                 decode(path,output=output(depth=depth,alpha=alpha),resolution=[3,2])
+
+    def test_png_ancillary_chunk_order_multiplicity_and_length(self):
+        def chunk(kind, payload):
+            return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff)
+
+        gama = chunk(b'gAMA', struct.pack('>I', 45455))
+        srgb = chunk(b'sRGB', b'\x00')
+        iccp = chunk(b'iCCP', b's\x00\x00' + zlib.compress(b'profile'))
+        phys = chunk(b'pHYs', struct.pack('>IIB', 2835, 2835, 1))
+        time_chunk = chunk(b'tIME', struct.pack('>HBBBBB', 2026, 1, 1, 0, 0, 0))
+        with tempfile.TemporaryDirectory() as temporary:
+            for depth in (8, 16):
+                path = Path(temporary) / f'rgb-{depth}.png'
+                self.png(path, depth, alpha=False)
+                original = path.read_bytes()
+                opts = dict(output=output(depth=depth, alpha='opaque'), resolution=[3, 2])
+                # Legal pre-IDAT gAMA and post-IDAT tIME pass through both APIs.
+                for label, payload in (
+                    ('pre-idat-gama', original[:33] + gama + original[33:]),
+                    ('post-idat-time', original[:-12] + time_chunk + original[-12:]),
+                ):
+                    path.write_bytes(payload)
+                    for decode in (verify_image, decode_image):
+                        with self.subTest(depth=depth, case=label, decode=decode.__name__):
+                            decoded = decode(path, **opts)
+                            report = decoded[0] if decode is decode_image else decoded
+                            self.assertEqual(set(report['channels']), set('RGB'))
+                # Late gAMA and other pre-IDAT chunks after IDAT must reject.
+                invalid = (
+                    ('late-gama', original[:-12] + gama + original[-12:], 'corrupt-output', 'precede IDAT'),
+                    ('late-srgb', original[:-12] + srgb + original[-12:], 'corrupt-output', 'precede IDAT'),
+                    ('late-phys', original[:-12] + phys + original[-12:], 'corrupt-output', 'precede IDAT'),
+                    ('duplicate-gama', original[:33] + gama + gama + original[33:], 'corrupt-output', 'Duplicate PNG ancillary'),
+                    ('duplicate-time', original[:33] + time_chunk + original[33:-12] + time_chunk + original[-12:], 'corrupt-output', 'Duplicate PNG ancillary'),
+                    ('srgb-and-iccp', original[:33] + srgb + iccp + original[33:], 'corrupt-output', 'both sRGB and iCCP'),
+                    ('short-gama', original[:33] + chunk(b'gAMA', b'\x00\x00\x00') + original[33:], 'corrupt-output', 'ancillary chunk length'),
+                    ('wrong-sbit-rgb', original[:33] + chunk(b'sBIT', b'\x08\x08\x08\x08') + original[33:], 'corrupt-output', 'ancillary chunk length'),
+                    ('short-text', original[:33] + chunk(b'tEXt', b'x') + original[33:], 'corrupt-output', 'ancillary chunk length'),
+                    ('hist-without-plte', original[:33] + chunk(b'hIST', b'\x00\x01') + original[33:], 'corrupt-output', 'hIST'),
+                    ('unknown-ancillary', original[:33] + chunk(b'abCd', b'1234') + original[33:], 'unsupported-feature', 'Unsupported ancillary'),
+                    ('invalid-reserved-bit', original[:33] + chunk(b'tExt', b'a\x00b') + original[33:], 'corrupt-output', 'Invalid PNG chunk type'),
+                )
+                for label, payload, category, message in invalid:
+                    path.write_bytes(payload)
+                    for decode in (verify_image, decode_image):
+                        with self.subTest(depth=depth, case=label, decode=decode.__name__):
+                            with self.assertRaisesRegex(Render3DError, message) as caught:
+                                decode(path, **opts)
+                            self.assertEqual(caught.exception.report['category'], category)
+                            self.assertEqual(caught.exception.report['path'], 'image')
+
+    def test_policy_and_option_errors_preserve_sanitized_diagnostic_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / 'private-policy-dir'
+            folder.mkdir()
+            rgb = folder / 'private-rgb.png'
+            self.png(rgb, alpha=False)
+            rgba = folder / 'private-rgba.png'
+            self.png(rgba, alpha=True)
+            depth_exr = folder / 'private-depth.exr'
+            self.exr(depth_exr, channels={'Z': np.full((2, 3), -1.0, dtype=np.float32)})
+            normal_exr = folder / 'private-normal.exr'
+            self.exr(normal_exr, channels={name: np.full((2, 3), 2.0, dtype=np.float32) for name in 'RGB'})
+            cases = (
+                ('rgb-missing-alpha', rgb, dict(output=output(alpha='straight'), resolution=[3, 2]), 'corrupt-output'),
+                ('opaque-transparent', rgba, dict(output=output(alpha='opaque'), resolution=[3, 2]), 'corrupt-output'),
+                ('negative-depth', depth_exr, dict(output=output('exr', 32, passes=['depth']), resolution=[3, 2], pass_name='depth'), 'corrupt-output'),
+                ('out-of-range-normal', normal_exr, dict(output=output('exr', 32, passes=['normal']), resolution=[3, 2], pass_name='normal'), 'corrupt-output'),
+                ('invalid-pass-option', rgb, dict(output=output(), resolution=[3, 2], pass_name='depth'), 'invalid-input'),
+                ('invalid-budget-option', rgb, dict(output=output(), resolution=[3, 2], max_bytes=0), 'invalid-input'),
+            )
+            for label, path, kwargs, category in cases:
+                for decode in (verify_image, decode_image):
+                    with self.subTest(case=label, decode=decode.__name__):
+                        with self.assertRaises(Render3DError) as caught:
+                            decode(path, **kwargs)
+                        report = caught.exception.report
+                        self.assertEqual(report['category'], category)
+                        self.assertEqual(report['path'], 'image')
+                        self.assertNotIn('private-', json.dumps(report))
+
+            # Full-result post-decode failure must report the canonical frame path.
+            request, result, root, snapshot, backend = self.scene_result(Path(temporary))
+            second = root / 'frames/000001.png'
+            self.png(second, alpha=False)
+            second_bytes = second.read_bytes()
+            bad_result = deepcopy(result)
+            bad_result['images'][1]['file'].update(
+                bytes=len(second_bytes),
+                sha256=hashlib.sha256(second_bytes).hexdigest(),
+            )
+            with self.assertRaises(Render3DError) as caught:
+                verify_result(request, bad_result, root, snapshot_root=snapshot, expected_backend=backend)
+            self.assertEqual(caught.exception.report['category'], 'corrupt-output')
+            self.assertEqual(caught.exception.report['path'], 'frames/000001.png')
+
+            # Declaration mismatch also identifies the canonical frame path.
+            mismatch = deepcopy(result)
+            mismatch['images'][1]['bit_depth'] = 16
+            with self.assertRaises(Render3DError) as caught:
+                verify_result(request, mismatch, root, snapshot_root=snapshot, expected_backend=backend)
+            self.assertEqual(caught.exception.report['category'], 'corrupt-output')
+            self.assertEqual(caught.exception.report['path'], 'frames/000001.png')
 
     def test_exr_requires_matching_zero_origin_data_and_display_windows(self):
         def window(x,y,width=3,height=2):

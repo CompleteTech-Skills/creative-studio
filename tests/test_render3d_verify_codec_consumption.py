@@ -335,6 +335,109 @@ class CodecConsumption(unittest.TestCase):
                 expanded = struct.pack('<11Q', *header) + prefix + b''.join(parts)
                 self.refuse_before_native(replace_chunk(data, expanded))
 
+    def test_exr_header_many_short_names_stay_within_budget(self):
+        # 500 distinct five-byte int attributes fit in ~9.3 KiB encoded but
+        # require much more CPython memory for retained bytes and set storage.
+        header = {'compression': OpenEXR.NO_COMPRESSION}
+        for index in range(500):
+            header[f'a{index:04x}'] = index
+        with OpenEXR.File(header, {'Z': np.zeros((2, 3), np.float32)}) as writer:
+            writer.write(str(self.path))
+        data = self.path.read_bytes()
+        self.assertLess(len(data), 16 * 1024)
+        # Encoded bytes fit in 16 KiB, but retained Python header storage does not.
+        with mock.patch.object(OpenEXR, 'InputFile') as native:
+            with self.assertRaises(Render3DError) as refused:
+                verify_image(self.path, output=output('exr', 32, passes=['depth']),
+                             resolution=[3, 2], pass_name='depth', memory_bytes=16 * 1024)
+            self.assertEqual(refused.exception.report['category'], 'system-memory')
+            native.assert_not_called()
+
+        def envelope(budget):
+            return _exr_envelope(io.BytesIO(data), [3, 2], budget, 32)
+
+        low, high = 1, 1024**2
+        while low < high:
+            middle = (low + high) // 2
+            try:
+                envelope(middle)
+                high = middle
+            except Render3DError as error:
+                self.assertEqual(error.report['category'], 'system-memory')
+                low = middle + 1
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            envelope(low)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLessEqual(peak - baseline, low)
+
+        # 40,000 distinct five-byte attributes (~720 KiB encoded) must reject
+        # before allocating beyond a 1 MiB budget.
+        prefix = struct.pack('<II', 20000630, 2)
+        flood = prefix + b''.join(
+            f'a{index:04x}'.encode('ascii') + b'\x00int\x00' + struct.pack('<ii', 4, index)
+            for index in range(40000)
+        ) + b'\x00'
+        self.assertLess(len(flood), 1024**2)
+        self.path.write_bytes(flood)
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            with mock.patch.object(OpenEXR, 'InputFile') as native:
+                with self.assertRaises(Render3DError):
+                    _exr_envelope(io.BytesIO(flood), [3, 2], 1024**2, 32)
+                native.assert_not_called()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak - baseline, 256 * 1024)
+
+    def test_exr_header_large_string_validates_incrementally_within_budget(self):
+        # An 800 KiB string with multi-byte UTF-8 straddling 4 KiB block boundaries
+        # must validate without holding both raw bytes and decoded text at once.
+        text = ('a' * 4095 + 'é' + 'b' * 4092 + '\U0001f600') * 100
+        self.assertGreater(len(text.encode('utf-8')), 800 * 1024)
+        with OpenEXR.File({'compression': OpenEXR.NO_COMPRESSION, 'comment': text},
+                          {'Z': np.zeros((2, 3), np.float32)}) as writer:
+            writer.write(str(self.path))
+        data = self.path.read_bytes()
+        self.assertLess(len(data), 1024**2)
+
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            _exr_envelope(io.BytesIO(data), [3, 2], 1024**2, 32)
+            _, envelope_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(envelope_peak - baseline, 128 * 1024)
+
+        options = dict(output=output('exr', 32, passes=['depth']), resolution=[3, 2],
+                       pass_name='depth', memory_bytes=1024**2)
+        verify_image(self.path, **options)
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            report = verify_image(self.path, **options)
+            _, full_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(set(report['channels']), {'Z'})
+        self.assertLessEqual(full_peak - baseline, 1024**2)
+
+        # Corrupt one byte inside the large string past the first 4 KiB block.
+        marker = text.encode('utf-8')
+        index = data.index(marker) + 4096
+        damaged = data[:index] + b'\xff' + data[index + 1:]
+        self.path.write_bytes(damaged)
+        with mock.patch.object(OpenEXR, 'InputFile') as native:
+            with self.assertRaisesRegex(Render3DError, 'UTF-8'):
+                verify_image(self.path, **options)
+            native.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

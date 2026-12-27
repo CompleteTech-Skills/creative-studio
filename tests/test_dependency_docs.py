@@ -101,11 +101,12 @@ class DependencyDocumentTests(unittest.TestCase):
                        'python scripts/test_rig_gate.py ' + gate in row[3])
             expected = 'requirements-delivery.txt' if gate == 'compatibility' else 'requirements-rig-test.txt'
             self.assertIn(expected, row[2])
-        for scope, requirement in [('2d', 'requirements-delivery.txt'), ('all', 'requirements-rig-test.txt')]:
+        for scope, requirement in [('2d', 'requirements-delivery.txt'), ('all', 'requirements-render3d-test.txt')]:
             row = next(row for row in rows if '--test-scope ' + scope in '|'.join(row))
             self.assertIn(requirement, row[2])
             self.assertIn('--tests', row[3])
             self.assertIn('--destination', row[3])
+        self.assertIn('-r requirements-rig-test.txt', read('requirements-render3d-test.txt'))
         model = next(row for row in rows if 'test_model3d_' in '|'.join(row))
         self.assertIn('requirements-rig-test.txt', model[2])
         self.assertIn('test_model3d_*.py', model[3])
@@ -126,7 +127,7 @@ class DependencyDocumentTests(unittest.TestCase):
         self.assertIn('`tests/optional/`', self.gates)
         for workflow in ('rig-3d.yml', 'lookdev-pbr.yml', 'physics-backends.yml',
                          'scene3d-service.yml', 'silent-video.yml', 'decomposition-analysis.yml',
-                         'atomic-windows.yml'):
+                         'render3d-verification.yml', 'atomic-windows.yml'):
             self.assertIn('.github/workflows/' + workflow, self.gates)
         for command in ('generate_schemas.py', 'generate_rig_templates.py'):
             self.assertIn('python scripts/' + command + ' --check', self.gates)
