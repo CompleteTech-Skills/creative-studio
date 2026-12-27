@@ -6,6 +6,7 @@ material base colors and embedded base-color textures, without full PBR shading.
 from __future__ import annotations
 import math
 import io
+import tempfile
 import time as clock
 from fractions import Fraction
 from pathlib import Path
@@ -18,6 +19,35 @@ from rig_math import unit
 from rig_models import rig_signature
 from rig_skeleton import evaluate_fk, neutral_pose
 from rig_skinning import evaluate_deformation
+
+
+def _save_before_deadline(image, target, check_deadline, **options):
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=target.suffix, delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        image.save(temporary, **options)
+        check_deadline()
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _depth_plane(points, center, basis):
+    # Compute ratios exactly before rounding to float. Any triangle on the
+    # same plane then gives identical coefficients, even across diagonals.
+    a, b, c = [[Fraction(float(x)) for x in point] for point in points]
+    u = [x-y for x,y in zip(b,a)]
+    v = [x-y for x,y in zip(c,a)]
+    normal = [u[i]*v[j]-u[j]*v[i] for i,j in ((1,2),(2,0),(0,1))]
+    def dot(vector):
+        return sum(n*x for n,x in zip(normal,vector))
+    right, up, forward = map(dot, basis)
+    if not forward:
+        return None
+    offset = dot([x-y for x,y in zip(a,center)])
+    return float(offset/forward), float(-right/forward), float(-up/forward)
 
 
 def _minimum_alpha(factor,cutoff,maximum):
@@ -147,6 +177,10 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     require(tile_pixels>=1,'RIG_RENDER_BUDGET','Preview has no space for raster work.')
     tile_side=max(1,int(math.sqrt(tile_pixels)))
 
+    if has_blend:
+        exact_center = list(map(Fraction, center))
+        exact_basis = [list(map(Fraction, axis)) for axis in basis.T]
+
     def fragments(item,triangle):
         nonlocal textured
         mesh,screen,material,base,colors,intensity,texture,sampler,maximum=item
@@ -161,6 +195,10 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         if x1<x0 or y1<y0:return
         a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
         if abs(den)<1e-10:return
+        if has_blend:
+            plane = _depth_plane(evaluated[mesh.id]['positions'][triangle], exact_center, exact_basis)
+            if plane is None:return
+            z0, zx, zy = plane
         if texture is not None:
             uv=mesh.attributes['TEXCOORD_0'][triangle].astype(np.float64)
             ab=b-a;ac=c-a
@@ -189,7 +227,10 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                     return (edge>eps) | ((np.abs(edge)<=eps) & inclusive)
                 mask=owns(b,c)&owns(c,a)&owns(a,b)
                 if not np.any(mask):continue
-                z=a[2]+wb*(b[2]-a[2])+wc*(c[2]-a[2])
+                if has_blend:
+                    z=z0+(zx*(xs-width*.5)+zy*(height*.49-ys))/scale
+                else:
+                    z=a[2]+wb*(b[2]-a[2])+wc*(c[2]-a[2])
                 color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
                 alpha=np.full(wa.shape,base[3],dtype=float)
                 if texture is not None:
@@ -260,9 +301,9 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             if bone['parent']:
                 p=project([world[bone['parent']][:3,3],world[bone['id']][:3,3]])
                 draw.line([tuple(p[0,:2]),tuple(p[1,:2])],fill=(255,195,91,230),width=2)
-    if destination:
-        target=Path(destination);target.parent.mkdir(parents=True,exist_ok=True);result.save(target)
     check_deadline()
+    if destination:
+        _save_before_deadline(result,destination,check_deadline)
     return result
 
 
@@ -311,8 +352,11 @@ def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,cam
                                                         _reserved_bytes=count*width*height*4*3)
         frames.append(dict(path=name,sha256=sha256(destination/name),time=i/fps,duration=min(1/fps,duration-i/fps)));images.append(image)
     require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
-    if images:images[0].save(destination/'animation.webp',save_all=True,append_images=images[1:],duration=round(1000/fps),loop=0,lossless=True)
-    require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
+    if images:
+        def check_deadline():
+            require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
+        _save_before_deadline(images[0],destination/'animation.webp',check_deadline,save_all=True,
+                              append_images=images[1:],duration=round(1000/fps),loop=0,lossless=True)
     report=dict(schema_version=1,kind='hatch-3d-rendered-frames',rig_sha256=rig_signature(rig.manifest),
                 source_sha256=rig.manifest['source']['sha256'],fixture=rig.manifest['source']['fixture'],
                 clip=clip,fps=fps,duration=duration,width=width,height=height,camera=camera,bounds=bounds,

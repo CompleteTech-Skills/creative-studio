@@ -20,6 +20,21 @@ class RigRenderTests(unittest.TestCase):
         self.assertTrue(report['fixture']);self.assertTrue(report['transparent']);self.assertEqual(report['review_status'],'pending')
         for frame in report['frames']:self.assertEqual(sha256(root/frame['path']),frame['sha256'])
         self.assertTrue((root/'animation.webp').is_file())
+    def test_webp_timeout_keeps_completed_frames_only(self):
+        from PIL import Image
+        from unittest.mock import patch
+        root=Path(self.temp.name)/'frames'
+        save=Image.Image.save
+        with patch('rig_render.clock.monotonic',return_value=0) as now:
+            def slow_save(image,path,**kwargs):
+                save(image,path,**kwargs)
+                if Path(path).suffix=='.webp':
+                    now.return_value=self.rig.manifest['limits']['timeout_seconds']
+            with patch.object(Image.Image,'save',slow_save),self.assertRaises(RigError) as error:
+                render_frame_sequence(self.rig,root,clip='bend',fps=1,width=64,height=64)
+        self.assertEqual(error.exception.report['code'],'RIG_RENDER_TIMEOUT')
+        self.assertEqual(list(root.iterdir()),[root/'frame-0000.png'])
+
     def test_frame_memory_budget_fails_before_allocation(self):
         self.rig.manifest['limits']['memory_bytes']=4096
         with self.assertRaises(RigError):render_frame_sequence(self.rig,Path(self.temp.name)/'big',clip='bend',fps=60,width=2048,height=2048)
@@ -187,6 +202,42 @@ class TexturePreviewTests(unittest.TestCase):
         with self.assertRaises(RigError) as error:
             self.render()
         self.assertEqual(error.exception.report['code'],'RIG_LIMIT_TEXTURE')
+
+    def test_opposite_diagonals(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=color),alphaMode='BLEND')
+                                 for color in ([1,0,0,.5],[0,0,1,.5])]
+        depths=np.array([-.5,0,.5,0])
+        a=self.card('a',depths,0)
+        for gap in (0,1e-12):
+            b=self.card('b',depths+gap,1)
+            b.triangles=np.array([[0,1,3],[1,2,3]])
+            for meshes in ([a,b],[b,a]):
+                with self.subTest(gap=gap,first=meshes[0].id):
+                    self.geometry.meshes=meshes
+                    image=self.render()
+                    pixels=image[image[:,:,3]>0]
+                    self.assertTrue(np.all(pixels[:,3]==191))
+                    self.assertTrue(np.all(pixels==pixels[0]))
+                    self.assertEqual(pixels[0,0]>pixels[0,2],gap==0)
+
+    def test_encoding_timeout(self):
+        from PIL import Image
+        from unittest.mock import patch
+        self.geometry.materials=[{}]
+        self.geometry.meshes=[self.card('card',0,0)]
+        root=Path(self.temp.name)
+        target=root/'preview.png'
+        target.write_bytes(b'original')
+        save=Image.Image.save
+        with patch('rig_render.clock.monotonic',return_value=0) as now:
+            def slow_save(image,path,**kwargs):
+                save(image,path,**kwargs)
+                now.return_value=2
+            with patch.object(Image.Image,'save',slow_save),self.assertRaises(RigError) as error:
+                render_rig_preview(self.rig,target,width=64,height=64,deadline=1)
+        self.assertEqual(error.exception.report['code'],'RIG_RENDER_TIMEOUT')
+        self.assertEqual(target.read_bytes(),b'original')
+        self.assertEqual(list(root.iterdir()),[target])
 
     def test_coincident_blends_keep_uniform_order(self):
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=color),alphaMode='BLEND')

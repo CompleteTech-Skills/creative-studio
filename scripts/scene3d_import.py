@@ -145,8 +145,15 @@ def _preview(rig, destination):
         deformed = np.concatenate([m['positions'] for m in evaluate_deformation(rig).values()])
         lower, upper = np.minimum(original.min(axis=0), deformed.min(axis=0)), np.maximum(original.max(axis=0), deformed.max(axis=0))
         bounds = [lower.tolist(), upper.tolist()]
-        image = render_rig_preview(rig, destination, width=256, height=256, bounds=bounds,
-                                   _allow_texture_fallback=True)
+        try:
+            image = render_rig_preview(rig, destination, width=256, height=256, bounds=bounds,
+                                       _allow_texture_fallback=True)
+        except RigError as exc:
+            if exc.report['code'] != 'RIG_RENDER_BUDGET':
+                raise
+            preview = _wireframe_preview(rig.geometry, destination)
+            preview['preview_fallback'] = 'memory-budget'
+            return preview
         preview = dict(backend='hatch-native-cpu-triangle-zbuffer', textures=image.info.get('texture_shading', 'base-color-only'),
                     animation='native-rest-pose', depth_test=True, bounds=bounds)
         if 'texture_fallback' in image.info:
