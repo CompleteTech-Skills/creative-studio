@@ -103,7 +103,8 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
         require(isinstance(pair, tuple) and len(pair) == 2 and all(type(i) is int for i in pair)
                 and _edge(*pair) in edges and _edge(*pair) not in weights,
                 'MODEL3D_PARAMETER', 'Crease keys must name distinct control edges.')
-        require(isinstance(value, numbers.Real) and not isinstance(value, bool) and value >= 0,
+        require(isinstance(value, numbers.Real) and not isinstance(value, (bool, np.timedelta64))
+                and value >= 0,
                 'MODEL3D_PARAMETER', 'Crease sharpness must be finite and nonnegative.')
         try:
             sharpness = float(value)

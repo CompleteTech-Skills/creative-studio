@@ -97,8 +97,9 @@ class CatmullClarkTests(unittest.TestCase):
         self.assertEqual(len(result.faces), 4)
         self.assertEqual(len(result.mesh.triangles), 8)
 
-    def test_oversized_crease_is_parameter_error(self):
-        for value in (10**400, Fraction(-1, 10**400)):
+    def test_invalid_crease_sharpness_is_parameter_error(self):
+        for value in (10**400, Fraction(-1, 10**400),
+                      np.timedelta64(1, 'D'), np.timedelta64(1, 'ns')):
             with self.subTest(value=value):
                 with self.assertRaises(RigError) as error:
                     subdivide(primitive('box'), creases={(0, 1): value})
