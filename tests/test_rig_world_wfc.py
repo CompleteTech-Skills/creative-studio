@@ -1,8 +1,12 @@
 """Offline grid solver contracts using synthetic asset references."""
 import random
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
-from scripts.world_wfc import generate_layout, LayoutError
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from world_wfc import generate_layout, LayoutError
 
 
 def tile(name, north, east, south, west, walkable=True):
@@ -11,6 +15,18 @@ def tile(name, north, east, south, west, walkable=True):
 
 
 class WorldWfcTests(unittest.TestCase):
+    def test_delivery_loader_imports_without_checkout_on_path(self):
+        scripts = Path(__file__).resolve().parents[1] / 'scripts'
+        code = """import sys, unittest
+sys.path.insert(0, sys.argv[1])
+suite = unittest.TestLoader().discover(sys.argv[2], pattern='test_rig_world_wfc.py')
+cases = [case for group in suite for case in group]
+assert cases and all(not isinstance(case, unittest.loader._FailedTest) for case in cases), cases
+"""
+        result = subprocess.run([sys.executable, '-I', '-c', code, str(scripts), str(Path(__file__).resolve().parent)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_repeatable_compatible_and_scene_transforms(self):
         tiles = [tile('open', 'door', 'door', 'door', 'door'),
                  tile('east-west', 'wall', 'door', 'wall', 'door')]
