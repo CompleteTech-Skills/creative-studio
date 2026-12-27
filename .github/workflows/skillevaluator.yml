@@ -1,7 +1,11 @@
 name: SkillEvaluator Tier 1 (advisory)
-# An advisory scan of about 20 minutes that never fails a change. skillevaluator-gate.yml
-# checks changes to the scan itself, so this one doesn't run on pull requests.
+# An advisory scan of about 20 minutes. Findings don't fail it, invalid evidence does.
+# Pull requests run it only when they change the scan.
 on:
+  pull_request:
+    paths:
+      - .github/workflows/skillevaluator.yml
+      - scripts/skillevaluator_ci.py
   schedule:
     - cron: '17 6 * * 1,4'
   workflow_dispatch:

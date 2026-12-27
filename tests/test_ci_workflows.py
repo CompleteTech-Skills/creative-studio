@@ -30,7 +30,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(len(re.findall(r'(?m)^    runs-on: ', jobs)),
                                  len(re.findall(r'(?m)^    timeout-minutes: ', jobs)))
 
-    def test_delivery_covers_the_scheduled_2d_gate(self):
+    def test_linux_runs_every_2d_test_file_once_on_pull_requests(self):
         from test_rig_gate import ROOT as gate_root
         from verify_public_delivery import regression_modules
         self.assertEqual(gate_root, ROOT)
@@ -40,7 +40,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(regression_modules('2d'),
                          sorted(path.name for path in (ROOT / 'tests').glob('test_*.py')
                                 if not path.name.startswith(optional)))
-        self.assertIn('--tests --test-scope 2d', WORKFLOWS['public-delivery.yml'])
+        # The release policy: a skipped job is not a pass, so no required job may be skipped.
+        for name in ('rig-3d.yml', 'public-delivery.yml', 'model3d-contracts.yml'):
+            self.assertNotRegex(WORKFLOWS[name], r'(?m)^    if: ')
+        job = WORKFLOWS['rig-3d.yml'].split('  compatibility-2d:', 1)[1].split('  schema-math:', 1)[0]
+        self.assertRegex(job, r"if: github\.event_name == 'pull_request'\n +run: python scripts/"
+                              r'verify_public_delivery\.py --destination \S+ --tests --test-scope 2d ')
+        self.assertIn("(matrix.os != 'ubuntu-latest' || github.event_name != 'pull_request') "
+                      "&& '--tests --test-scope 2d' || ''", WORKFLOWS['public-delivery.yml'])
 
     def test_each_filesystem_test_file_runs(self):
         text = WORKFLOWS['filesystem-publication.yml']

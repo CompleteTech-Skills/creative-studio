@@ -62,8 +62,9 @@ delivery command for the complete gate that CI runs. CI runs the 3D checks as
 separate jobs, never as `--test-scope all`.
 
 CI tests every pull request on the latest `main`, so it doesn't test the merge again. The
-workflows also run on Mondays and Thursdays. The 2D compatibility gate runs only then,
-because the Linux delivery job runs the same test files on each pull request.
+workflows also run on Mondays and Thursdays. On pull requests the Linux
+2D tests run once, in parallel, in the job Existing 2D compatibility. The twice-weekly run
+also runs them in a single process.
 
 To run every `tests/test_*.py` file directly in `tests/`, use the last command.
 The separate `tests/optional/` suites run in their own workflows, linked above

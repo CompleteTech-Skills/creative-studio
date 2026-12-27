@@ -18,9 +18,6 @@ defaults:
 jobs:
   compatibility-2d:
     name: Existing 2D compatibility
-    # Delivery (ubuntu-latest) runs the same test files on every pull request, in parallel.
-    # This run in a single process is left to the schedule. A skipped job counts as passed.
-    if: github.event_name != 'pull_request'
     runs-on: [self-hosted, linux, x64, cs-linux]
     timeout-minutes: 45
     steps:
@@ -32,14 +29,32 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements-delivery.txt
       - run: python -m playwright install --with-deps chromium
-      - run: python scripts/test_rig_gate.py compatibility 2>&1 | tee rig-compatibility-2d.log
+      - name: Install FFmpeg if absent
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+      # Pull requests run every 2D test file here once, in parallel worker processes.
+      # Delivery (ubuntu-latest) then covers the rest of the delivery and doesn't repeat them.
+      - name: Run all 2D regressions in parallel
+        if: github.event_name == 'pull_request'
+        run: python scripts/verify_public_delivery.py --destination compatibility-2d --tests --test-scope 2d 2>&1 | tee rig-compatibility-2d.log
+      # The schedule runs them in one process too, to find tests that disturb each other.
+      - name: Run all 2D regressions in a single process
+        if: github.event_name != 'pull_request'
+        run: python scripts/test_rig_gate.py compatibility 2>&1 | tee rig-compatibility-2d.log
         env:
           HATCH_DECOMPOSITION_BROWSER_TEST: '1'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: rig-compatibility-2d-test-log
-          path: rig-compatibility-2d.log
+          path: |
+            rig-compatibility-2d.log
+            compatibility-2d/report.json
+            compatibility-2d/tests.log
   schema-math:
     name: 3D contracts and mathematical expectations
     runs-on: [self-hosted, linux, x64, cs-linux]

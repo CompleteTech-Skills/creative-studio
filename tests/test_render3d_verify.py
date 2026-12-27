@@ -112,7 +112,8 @@ class VerificationIntegration(unittest.TestCase):
         self.assertIn('OpenEXR==', requirements)
         self.assertIn('pypng==', requirements)
         setup = (ROOT / 'docs/setup.md').read_text(encoding='utf-8')
-        self.assertIn('requirements-render3d-test.txt', setup)
+        row = next(line for line in setup.splitlines() if line.startswith('|') and 'Render3D' in line.split('|')[1])
+        self.assertIn('-r requirements-render3d-test.txt', row.split('|')[2])
         delivery = (ROOT / 'scripts/verify_public_delivery.py').read_text(encoding='utf-8')
         self.assertNotIn('test_render3d_verify', delivery)
 
