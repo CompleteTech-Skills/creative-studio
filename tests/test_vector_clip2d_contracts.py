@@ -184,10 +184,10 @@ class ShapeTests(ClipCase):
         for path in ('/a.json', '../a.json', 'a/../b.json', 'a\\b.json', 'C:/a.json', 'https://host/a.json', '~/a', ''):
             with self.subTest(path=path):
                 self.rejects(extended(dict(payload, path=path)), 'SCHEMA', '/extensions/0/payload/path')
-        for path in ('con.json', 'art/NUL', 'cafe\u0301.json'):
+        for path in ('con.json', 'art/NUL', 'art/COM¹.json', 'art/LPT².json', 'com³/notes.json', 'cafe\u0301.json'):
             with self.subTest(path=path):
                 report = self.rejects(extended(dict(payload, path=path)), 'PATH', '/extensions/0/payload')
-                self.assertNotIn(path, json.dumps(report, ensure_ascii=False))
+                self.assertNotIn(Path(path).name, json.dumps(report, ensure_ascii=False))
         for other, code in ((dict(payload, path='Notes.json'), 'PATH'), (dict(payload, bytes=2), 'HASH_CONFLICT')):
             self.rejects(extended(payload, other), code, '/extensions/1/payload')
 

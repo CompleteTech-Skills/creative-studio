@@ -185,7 +185,7 @@ def _files(value):
     for asset, item in file_references(value):
         path = item['path']
         try:
-            portable = portable_name(path) == unicodedata.normalize('NFC', path)
+            portable = portable_name(path, profile='scene3d') == unicodedata.normalize('NFC', path)
         except RigError:
             portable = False
         _check(portable and aliases.setdefault(path.casefold(), path) == path, 'PATH',
