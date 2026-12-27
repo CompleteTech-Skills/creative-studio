@@ -1,0 +1,71 @@
+"""Offline tests for the deliberately limited MaterialX interchange."""
+import copy
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from lookdev_contracts import validate_resource, canonical_bytes
+from rig_errors import RigError
+from test_lookdev_contracts import material
+from lookdev_materialx import export_material, import_material, MAX_XML_BYTES
+
+
+class MaterialXTests(unittest.TestCase):
+    def fixture(self):
+        value = material()
+        value['surface'].update(base_color=[0.13, 0.42, 0.91, 1], metallic=.37,
+                                roughness=.19, ior=1.72, transmission=.31,
+                                clearcoat={'weight': .62, 'roughness': .27},
+                                specular={'strength': .8, 'color': [.9, .8, .7]})
+        return value
+
+    def test_roundtrip_and_stable_xml(self):
+        value = self.fixture()
+        xml = export_material(value)
+        self.assertEqual(xml, export_material(copy.deepcopy(value)))
+        self.assertIn(b'<surfacematerial', xml)
+        self.assertIn(b'type="surfaceshader" nodename="surface"', xml)
+        result = import_material(xml)
+        validate_resource(result)
+        for key in ('base_color', 'metallic', 'roughness', 'ior', 'transmission', 'clearcoat', 'specular'):
+            self.assertEqual(result['surface'][key], value['surface'][key])
+        self.assertEqual(xml, export_material(result))
+
+    def test_reject_broken_or_unsupported_graph(self):
+        xml = export_material(self.fixture())
+        mutations = [xml.replace(b'nodename="surface"', b'nodename="missing"'),
+                     xml.replace(b'name="metalness" type="float" value=', b'name="metalness" type="float" nodename="image" value='),
+                     xml.replace(b'name="metalness"', b'name="unknown"'),
+                     xml.replace(b'type="color3"', b'type="float"', 1),
+                     xml.replace(b'</materialx>', b'<image name="tex" type="color3"/></materialx>'),
+                     xml.replace(b'</materialx>', b'unexpected</materialx>'),
+                     xml.replace(b'name="base" type="float" value="1"', b'name="base" type="float" value="7"')]
+        for data in mutations:
+            with self.subTest(data=data), self.assertRaises(RigError): import_material(data)
+
+    def test_reject_unsafe_and_invalid_documents(self):
+        for data in (b'', b'x' * (MAX_XML_BYTES + 1), b'<!DOCTYPE x [<!ENTITY e "x">]><materialx>&e;</materialx>',
+                     b'<materialx version="1.38"><xi:include xmlns:xi="http://www.w3.org/2001/XInclude" href="../x"/></materialx>'):
+            with self.subTest(data=data[:80]), self.assertRaises(RigError): import_material(data)
+
+    def test_unsupported_material_features_rejected(self):
+        for change in (lambda m: m['surface'].update(opacity=.5, alpha_mode='BLEND'),
+                       lambda m: m['surface'].update(sheen={'weight': .4, 'color': [1,1,1], 'roughness': .5}),
+                       lambda m: m['surface']['clearcoat'].update(normal={}),
+                       lambda m: m.update(variants={'x': {}})):
+            value = self.fixture(); change(value)
+            with self.assertRaises(RigError): export_material(value)
+
+    def test_cli_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); source = root/'source.json'; xml = root/'material.mtlx'; result = root/'result.json'
+            source.write_bytes(canonical_bytes(self.fixture()))
+            for action, src, dst in [('export', source, xml), ('import', xml, result)]:
+                run = subprocess.run([sys.executable, str(ROOT/'scripts/lookdev_materialx.py'), action,
+                                      '--input', str(src), '--output', str(dst)], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(import_material(xml.read_bytes())['surface']['roughness'], .19)
