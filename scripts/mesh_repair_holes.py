@@ -32,7 +32,7 @@ def _display_area(vector):
         return math.inf
 
 
-def _exactly_planar(positions, boundary):
+def _cap_plane_error(positions, boundary):
     # fill_planar_hole reverses this directed boundary before making its fan.
     points = exact_coordinates(positions[boundary[::-1]])
     origin = points[0]
@@ -40,8 +40,11 @@ def _exactly_planar(positions, boundary):
     a, b = offsets[:2]
     normal = [a[(i + 1) % 3] * b[(i + 2) % 3] -
               a[(i + 2) % 3] * b[(i + 1) % 3] for i in range(3)]
-    return any(normal) and all(sum(n * x for n, x in zip(normal, point)) == 0
-                               for point in offsets[2:])
+    if not any(normal):
+        return 'Boundary has collinear starting vertices.'
+    if any(sum(n * x for n, x in zip(normal, point)) != 0 for point in offsets[2:]):
+        return 'Boundary must be planar.'
+    return None
 
 
 def fill_holes(mesh, max_loop_edges=256, max_hole_area=None):
@@ -108,8 +111,8 @@ def fill_holes(mesh, max_loop_edges=256, max_hole_area=None):
         entry = {'boundary': loop}
         if len(loop) > max_loop_edges or len(loop) > 256:
             entry['reason'] = 'edge_limit'
-        elif not _exactly_planar(mesh.positions, loop):
-            entry['reason'] = 'Boundary must be planar.'
+        elif (reason := _cap_plane_error(mesh.positions, loop)) is not None:
+            entry['reason'] = reason
         else:
             vector = _area_vector(mesh.positions, loop)
             entry['area'] = _display_area(vector)

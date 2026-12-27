@@ -66,6 +66,24 @@ class BoundaryCaps(unittest.TestCase):
         self.assertIn('planar', report['skipped'][0]['reason'].lower())
         np.testing.assert_array_equal(result.triangles, mesh.triangles)
 
+    def test_flat_rim_with_collinear_cap_start_is_skipped(self):
+        mesh = box()
+        mesh.positions = np.vstack((mesh.positions, [1, .5, 1]))
+        mesh.attributes['TEXCOORD_0'] = np.vstack((mesh.attributes['TEXCOORD_0'], [11, 12]))
+        mesh.triangles[5] = [1, 6, 8]
+        mesh.triangles = np.vstack((mesh.triangles, [1, 8, 5]))
+        original = mesh.triangles.copy()
+
+        result, report = fill_holes(mesh)
+
+        self.assertEqual(report['filled'], [])
+        self.assertEqual(report['skipped'], [{
+            'boundary': [4, 7, 6, 8, 5],
+            'reason': 'Boundary has collinear starting vertices.',
+        }])
+        np.testing.assert_array_equal(result.triangles, original)
+        np.testing.assert_array_equal(mesh.triangles, original)
+
     def test_attribute_restrictions_are_reported(self):
         mesh = box(); mesh.morphs = {'shape': {'POSITION': np.zeros((8,3))}}
         result, report = fill_holes(mesh)
