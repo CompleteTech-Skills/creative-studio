@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass, field
+from fractions import Fraction
 import hashlib
 import io
 from itertools import count
@@ -21,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from urllib.parse import unquote
 from xml.parsers import expat
 
 from PIL import Image, ImageColor
@@ -63,7 +65,9 @@ CSS_GEOMETRY = frozenset(('transform', 'translate', 'rotate', 'scale', 'zoom', '
                           'max-height', 'inline-size', 'block-size', 'min-inline-size', 'max-inline-size',
                           'min-block-size', 'max-block-size', '-webkit-transform-origin-x', '-webkit-transform-origin-y',
                           '-webkit-transform-origin-z'))
-UNITS = {'': 1.0, 'px': 1.0, 'in': 96.0, 'cm': 96 / 2.54, 'mm': 96 / 25.4, 'q': 96 / 101.6, 'pt': 4 / 3, 'pc': 16.0}
+EXACT_UNITS = {'': Fraction(1), 'px': Fraction(1), 'in': Fraction(96), 'cm': Fraction(4800, 127),
+               'mm': Fraction(480, 127), 'q': Fraction(120, 127), 'pt': Fraction(4, 3), 'pc': Fraction(16)}
+UNITS = {unit: float(scale) for unit, scale in EXACT_UNITS.items()}
 IDENTITY = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
 # These patterns have one way to match any text, so a long value cannot make them backtrack for hours.
@@ -76,6 +80,7 @@ _length = re.compile('(' + _NUMBER + ')([A-Za-z]*|%)')
 _ASCII_SPACE = ' \t\r\n\f'
 _url = re.compile(r'url\([ \t\r\n\f]*["\']?([^)"\']*)', re.I)
 _transform_token = re.compile(_SEPARATOR + r'([A-Za-z]+)[ \t\r\n\f]*\(([^()]*)\)')
+_css_selector = re.compile(r'\*|[.#]?(?:--|-?[^\W0-9])[\w-]*')
 
 
 @dataclass(frozen=True)
@@ -154,6 +159,7 @@ class SvgDocument:
     layers: tuple
     unsupported: tuple
     sha256: str
+    _exact_size: tuple | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -343,6 +349,36 @@ def _to_pixels(text, line, percent_of=None):
     if not match or match[2].lower() not in UNITS:
         _fail('SVG_LENGTH', 'Expected a length in px, in, cm, mm, Q, pt, pc or a supported percentage.', line)
     return _bounded(match[1], line) * UNITS[match[2].lower()]
+
+
+def _exact_number(text, line):
+    value = _bounded(text, line)
+    if not value:
+        return Fraction(0)
+    if len(text) > LIMITS['property_characters']:
+        return Fraction(value)
+    return Fraction(text)
+
+
+def _exact_numbers(text, line, maximum, code, message):
+    values, position = [], 0
+    text = text.strip(_ASCII_SPACE)
+    while position < len(text):
+        match = _number_token.match(text, position)
+        if not match:
+            _fail('SVG_NUMBER', 'Expected a list of numbers.', line)
+        if len(values) == maximum:
+            _fail(code, message, line)
+        values.append(_exact_number(match[1], line))
+        position = match.end()
+    return values
+
+
+def _exact_pixels(text, line):
+    match = _length.fullmatch(text.strip(_ASCII_SPACE))
+    if not match or match[2].lower() not in EXACT_UNITS:
+        _fail('SVG_LENGTH', 'Expected a length in px, in, cm, mm, Q, pt, pc or a supported percentage.', line)
+    return _exact_number(match[1], line) * EXACT_UNITS[match[2].lower()]
 
 
 def _fraction(text, line):
@@ -547,7 +583,7 @@ def _rules(root, entries):
             declarations = {name: (order, value) for name, value in _declarations(body, line, entries).items()}
             for selector in _parts(selectors, ','):
                 selector = selector.strip(_ASCII_SPACE)
-                if not re.fullmatch(r'\*|[.#]?[\w-]+', selector):
+                if not _css_selector.fullmatch(selector):
                     _fail('SVG_STYLE', 'Only *, element, .class and #id selectors are supported.', line)
                 selector_count += 1
                 if selector_count > LIMITS['css_selectors']:
@@ -862,7 +898,7 @@ class _Builder:
         while pending:
             element = pending.pop()
             pending.extend(element.children)
-            if element.tag == 'pattern' and 'id' in element.attributes:
+            if element.namespace == SVG_NS and element.tag == 'pattern' and 'id' in element.attributes:
                 self.servers['#' + element.attributes['id']] = 'pattern'
 
     def charge_report(self, size, line):
@@ -880,31 +916,38 @@ class _Builder:
     def document(self, digest):
         root = self.root
         attributes, line = root.attributes, root.line
-        view_box = attributes.get('viewBox', '').strip(_ASCII_SPACE)
-        if view_box:
-            view_box = tuple(_numbers(view_box, line, 4, 'SVG_CANVAS', 'viewBox needs four numbers.'))
-            if len(view_box) != 4 or min(view_box[2:]) <= 0:
+        view_box_exact = None
+        view_box_text = attributes.get('viewBox', '').strip(_ASCII_SPACE)
+        if view_box_text:
+            view_box_exact = tuple(_exact_numbers(view_box_text, line, 4, 'SVG_CANVAS', 'viewBox needs four numbers.'))
+            if len(view_box_exact) != 4 or min(view_box_exact[2:]) <= 0:
                 _fail('SVG_CANVAS', 'viewBox needs four numbers and a positive size.', line)
         inherited, own = _style(root, INHERITED, self.rules, self.entries, True)
         sizes = (own[name].lower() for name in ROOT_SIZE)
-        width, height = (None if text in ('auto', '100%') else _to_pixels(text, line) for text in sizes)
-        if not view_box and (width is None or height is None):
+        width_exact, height_exact = (None if text in ('auto', '100%') else _exact_pixels(text, line) for text in sizes)
+        if not view_box_exact and (width_exact is None or height_exact is None):
             _fail('SVG_CANVAS', 'The root needs a viewBox, or a width and a height.', line)
-        if width is None and height is None:
-            width, height = view_box[2:]
-        elif width is None:
-            width = height * view_box[2] / view_box[3]
-        elif height is None:
-            height = width * view_box[3] / view_box[2]
+        if width_exact is None and height_exact is None:
+            width_exact, height_exact = view_box_exact[2:]
+        elif width_exact is None:
+            width_exact = height_exact * view_box_exact[2] / view_box_exact[3]
+        elif height_exact is None:
+            height_exact = width_exact * view_box_exact[3] / view_box_exact[2]
+        try:
+            width, height = float(width_exact), float(height_exact)
+        except OverflowError:
+            _fail('SVG_CANVAS', 'The canvas sides must be positive and finite.', line)
         if not all(0 < side < math.inf for side in (width, height)):
             _fail('SVG_CANVAS', 'The canvas sides must be positive and finite.', line)
-        self.size = view_box[2:] if view_box else (width, height)
+        view_box = tuple(float(value) for value in view_box_exact) if view_box_exact else (0.0, 0.0, width, height)
+        self.size = view_box[2:]
         self.effects(root, own)
         if attributes.get('transform', '').strip(_ASCII_SPACE) not in ('', 'none'):
             self.omit('root-transform', root)
         layers = self.layers(root, inherited, own['display'] != 'none')
-        return SvgDocument(width, height, tuple(view_box or (0.0, 0.0, width, height)), self.aspect(root),
-                           _fraction(own['opacity'], line), layers, tuple(self.unsupported), digest)
+        return SvgDocument(width, height, view_box, self.aspect(root),
+                           _fraction(own['opacity'], line), layers, tuple(self.unsupported), digest,
+                           (width_exact, height_exact))
 
     @staticmethod
     def aspect(root):
@@ -1012,8 +1055,15 @@ class _Builder:
         if value.lower() == 'none':
             return None
         if value.lower().startswith('url('):
-            target = _url.match(value)[1].strip(_ASCII_SPACE)
-            self.omit(self.servers.get(target, 'gradient'), element)
+            match = _url.match(value)
+            target = match[1].strip(_ASCII_SPACE) if match else ''
+            if not target.startswith('#'):
+                _external(element.line)
+            try:
+                decoded = '#' + unquote(target[1:], encoding='utf-8', errors='strict')
+            except UnicodeDecodeError:
+                decoded = None
+            self.omit(self.servers.get(decoded, 'gradient'), element)
             return None
         color, alpha = _color(style['color'] if value.lower() == 'currentcolor' else value, element.line)
         return Paint(color, alpha * _fraction(style[kind + '-opacity'], element.line))
@@ -1407,24 +1457,27 @@ def _viewport(document, width, height, dpi):
             _fail('SVG_CANVAS', label + ' must be a whole number of pixels.', correction='Correct the requested size.')
         if value is not None:
             _positive(value, label)
+    exact_width, exact_height = document._exact_size or (
+        Fraction(str(document.width)), Fraction(str(document.height)))
     if width is None and height is None:
-        scale = _positive(CSS_DPI if dpi is None else dpi, 'dpi') / CSS_DPI
-        size = document.width * scale, document.height * scale
+        dpi_value = _positive(CSS_DPI if dpi is None else dpi, 'dpi')
+        scale = (Fraction(dpi_value) if type(dpi_value) is int else Fraction(str(dpi_value))) / int(CSS_DPI)
+        exact_size = exact_width * scale, exact_height * scale
     elif height is None:
-        size = width, document.height * width / document.width
+        exact_size = Fraction(width), exact_height * width / exact_width
     elif width is None:
-        size = document.width * height / document.height, height
+        exact_size = exact_width * height / exact_height, Fraction(height)
     else:
-        size = width, height
-    # Check the actual allocation, including partial pixels. Reject overflow
-    # before passing an infinite scaled dimension to ceil.
+        exact_size = Fraction(width), Fraction(height)
+    # Check the actual allocation, including partial pixels. Keep exact ratios
+    # through the final ceiling so unit conversion and scaling do not add a row.
     pixels = None
-    if max(size) <= LIMITS['pixels_per_side']:
-        # Allow for floating-point roundoff in unit conversion and scaling.
-        pixels = tuple(max(1, math.ceil(value - 2 * math.ulp(value))) for value in size)
+    if max(exact_size) <= LIMITS['pixels_per_side']:
+        pixels = tuple(max(1, math.ceil(value)) for value in exact_size)
     if pixels is None or math.prod(pixels) > LIMITS['pixels']:
         _fail('SVG_LIMIT', f"The output exceeds {LIMITS['pixels_per_side']} pixels per side or {LIMITS['pixels']} in all.",
               correction='Request a smaller size.')
+    size = tuple(float(value) for value in exact_size)
     x, y, box_width, box_height = document.view_box
     sx, sy = size[0] / box_width, size[1] / box_height
     if document.aspect is None:

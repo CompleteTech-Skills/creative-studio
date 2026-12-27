@@ -549,6 +549,37 @@ class VectorSvgTests(unittest.TestCase):
                                        '<path stroke="red" stroke-dasharray="0 0" marker-end="none"/>'
                                        '<defs><linearGradient id="a"/><text/></defs>')).unsupported[1:], ())
 
+    def test_percent_encoded_pattern_references_report_pattern_in_both_reports(self):
+        cases = (
+            ('<defs><pattern id="tiles"/></defs><rect id="box" fill="url(#%74iles)" width="9" height="9"/>', 'pattern'),
+            ('<defs><pattern id="tiles"/></defs><rect id="box" stroke="url(#%74iles)" width="9" height="9"/>', 'pattern'),
+            ("<defs><pattern id='tiles'/></defs><rect id='box' style=\"fill:url('#%74iles')\" width='9' height='9'/>", 'pattern'),
+            ('<defs><pattern id="画"/></defs><rect id="box" fill="url(#%E7%94%BB)" width="9" height="9"/>', 'pattern'),
+            ('<defs><pattern id="tiles"/></defs><rect id="box" fill="url(#%2574iles)" width="9" height="9"/>', 'gradient'),
+            ('<defs><pattern id="%74iles"/></defs><rect id="box" fill="url(#%2574iles)" width="9" height="9"/>', 'pattern'),
+            ('<defs><pattern id="tiles"/></defs><rect id="box" fill="url(#%FF)" width="9" height="9"/>', 'gradient'),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            for index, (body, feature) in enumerate(cases):
+                with self.subTest(body=body):
+                    source = Path(folder) / f'art-{index}.svg'
+                    target = Path(folder) / f'art-{index}.png'
+                    source.write_bytes(svg(body))
+                    expected = [dict(feature=feature, layer='box', svg_id='box', line=1)]
+                    status, output, errors = self.run_main('inspect', '--file', source)
+                    self.assertEqual((status, errors), (0, ''))
+                    self.assertEqual(json.loads(output)['unsupported'], expected)
+                    status, output, errors = self.run_main('render', '--file', source, '--output', target)
+                    self.assertEqual((status, output, json.loads(errors)['error']['code']), (2, '', 'SVG_UNSUPPORTED'))
+                    self.assertIn(feature, json.loads(errors)['error']['message'])
+                    self.assertFalse(target.exists())
+                    status, output, errors = self.run_main('render', '--file', source, '--output', target,
+                                                           '--allow-unsupported')
+                    self.assertEqual((status, errors), (0, ''))
+                    self.assertEqual(json.loads(output)['omitted'], expected)
+        self.refuses('SVG_EXTERNAL_REFERENCE', parse_svg,
+                     svg('<defs><pattern id="tiles"/></defs><rect fill="url(%23tiles)" width="9" height="9"/>'))
+
     def test_flowed_text_is_reported_and_refused_at_both_levels(self):
         for text in ('<flowRoot id="box"><flowRegion><rect width="8" height="8"/></flowRegion>'
                      '<flowPara>Name</flowPara></flowRoot>',
@@ -746,6 +777,18 @@ class VectorSvgTests(unittest.TestCase):
                             ('<style media="print">rect{fill:red}</style><rect width="9" height="9"/>', (0, 0, 0, 255))):
             with self.subTest(body=body):
                 self.assertEqual(draw(body).getpixel((2, 2)), pixel)
+
+    def test_css_selectors_require_valid_identifier_starts(self):
+        rect = '<rect id="123" class="1" width="10" height="10"/>'
+        for selector in ('.1', '.1, rect', 'rect, .1', '#123', '#123, rect', '1, rect',
+                         '.-1, rect', '#-1, rect', '.-, rect', '#-, rect'):
+            with self.subTest(selector=selector):
+                self.refuses('SVG_STYLE', parse_svg, svg(f'<style>{selector}{{display:none}}</style>' + rect))
+        for selector, attrs in (('.a1', 'class="a1"'), ('#id123', 'id="id123"'), ('._1', 'class="_1"'),
+                                ('.-a1', 'class="-a1"'), ('.--1', 'class="--1"'), ('#--2', 'id="--2"')):
+            with self.subTest(selector=selector):
+                body = f'<style>{selector}{{fill:red}}</style><rect {attrs} width="9" height="9"/>'
+                self.assertEqual(draw(body).getpixel((2, 2)), (255, 0, 0, 255))
 
     def test_repeated_classes_apply_a_matching_rule_once(self):
         class CountingRule(dict):
@@ -1012,8 +1055,26 @@ class VectorSvgTests(unittest.TestCase):
 
     def test_fractional_canvas_rounding_preserves_small_remainders(self):
         self.assertEqual(draw('', 'width="4.0000001" height="5.0000001"').size, (5, 6))
+        self.assertEqual(draw('', 'width="100pt" height="25.100001pt"', width=1000).size, (1000, 252))
         with patch.dict(vector_svg.LIMITS, pixels=20):
             self.refuses('SVG_LIMIT', draw, '', 'width="4.0000001" height="5"')
+        exact_cases = (
+            ('width="100pt" height="25.1pt"', {'width': 1000}, (1000, 251)),
+            ('width="25.1pt" height="100pt"', {'height': 1000}, (251, 1000)),
+            ('width="100mm" height="25.1mm"', {'width': 1000}, (1000, 251)),
+            ('width="100pt" height="25.1pt"', {'dpi': 720}, (1000, 251)),
+            ('viewBox="0 0 0.3 0.1"', {'width': 3}, (3, 1)),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            for index, (attributes, options, expected) in enumerate(exact_cases):
+                with self.subTest(attributes=attributes, options=options):
+                    source = Path(folder) / f'size-{index}.svg'
+                    target = Path(folder) / f'size-{index}.png'
+                    source.write_bytes(svg('', attributes))
+                    report = vector_svg.render_file(source, target, **options)
+                    self.assertEqual((report['width'], report['height']), expected)
+                    with Image.open(target) as image:
+                        self.assertEqual(image.size, expected)
 
     def test_file_errors_hide_the_local_path(self):
         with tempfile.TemporaryDirectory(prefix='vector-svg-private-') as folder:
