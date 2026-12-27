@@ -51,18 +51,16 @@ def _open(root, name, where):
 def _folder(path, option):
     """Resolve an existing folder; the error names the option, never the path."""
     try:
-        # On Windows, even resolving an over-long name can raise. No system takes a null byte.
-        folder = Path(os.path.realpath(path))
-        found = os.path.isdir(folder)
+        # Check traversal before realpath can discard a non-directory followed by "..".
+        if os.path.isdir(path):
+            return Path(os.path.realpath(path, strict=True))
     except (OSError, RuntimeError, ValueError):
-        found = False
-    if not found:
-        raise RigError('BOTANY_IO', 'Cannot find this folder.', stage=STAGE, asset=option)
-    return folder
+        pass
+    raise RigError('BOTANY_IO', 'Cannot find this folder.', stage=STAGE, asset=option)
 
 
-def _read_record(path):
-    with _open(_folder(path.parent, '--file'), path.name, '--file') as (stream, _):
+def _read_record(folder, name):
+    with _open(folder, name, '--file') as (stream, _):
         payload = stream.read(MAX_RECORD_BYTES + 1)
         require(len(payload) <= MAX_RECORD_BYTES, 'BOTANY_LIMIT', 'The JSON record is too large.', stage=STAGE,
                 asset='--file', expected=MAX_RECORD_BYTES)
@@ -95,13 +93,16 @@ def _verify(root, where, record):
 
 def validate_file(path, root=None):
     """Validate one JSON record and the exact bytes of every file it declares under root."""
-    path = Path(path)
-    value = validate_contract(_read_record(path))
+    # Split before constructing a Path, which drops a trailing slash or "/.".
+    parent, name = os.path.split(path)
+    require(name not in ('', '.', '..'), 'BOTANY_IO', 'Expected a file name.', stage=STAGE, asset='--file')
+    folder = _folder(parent or '.', '--file')
+    value = validate_contract(_read_record(folder, name))
     files = {record['path']: (where, record) for where, record in reversed(file_references(value))}
-    if files:
-        folder = _folder(path.parent, '--file') if root is None else _folder(root, '--root')
-        for where, record in files.values():
-            _verify(folder, where, record)
+    if files and root is not None:
+        folder = _folder(root, '--root')
+    for where, record in files.values():
+        _verify(folder, where, record)
     return dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],
                 contract_valid=True, files_verified=len(files), plant_built=False, network_calls=False)
 

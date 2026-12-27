@@ -632,6 +632,26 @@ class CommandTests(unittest.TestCase):
 
     # Creating a link needs a privilege on Windows, and a skipped test would fail the delivery check there.
     if os.name != 'nt':
+        def test_parent_traversal_requires_a_directory(self):
+            record = self.write(vine())
+            self.write(PAYLOAD, 'wall.obj')
+            for component in ('missing', record.name):
+                folder = self.root / component / '..'
+                with self.subTest(component=component, option='--file'):
+                    self.fails(folder / record.name, ['BOTANY_IO'])
+                with self.subTest(component=component, option='--root'):
+                    self.fails(record, ['BOTANY_IO'], '--root', folder)
+            (self.root / 'child').mkdir()
+            folder = self.root / 'child' / '..'
+            result = self.run_cli('validate', '--file', folder / record.name, '--root', folder)
+            self.assertEqual(result['files_verified'], 1)
+
+        def test_file_cannot_end_in_a_directory_suffix(self):
+            record = self.write(tree())
+            for suffix in ('/', '/.'):
+                with self.subTest(suffix=suffix):
+                    self.fails(str(record) + suffix, ['BOTANY_IO'])
+
         def test_links_are_refused_but_not_linked_folders(self):
             real = self.root / 'real'
             real.mkdir()
