@@ -6,7 +6,7 @@ registration verifies bytes and evidence, never geometry or production approval.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import math
@@ -725,15 +725,19 @@ class AssetLibrary:
         validate_stream(stream)
         with self._connect() as db:
             self._begin_writer(db)
-            rows = db.execute('SELECT revision,document FROM asset_events WHERE stream=? ORDER BY revision', (stream,)).fetchall()
-            if len(rows) > 65536 or [r for r, _ in rows] != list(range(1, len(rows) + 1)):
-                _fail('CORRUPT', 'Event stream is unbounded or has missing revisions.')
-            result = [dict(stream=stream, revision=revision, document=decode_json(payload)) for revision, payload in rows]
-            if self.storage and result != [value for value in self.storage.event_records() if value['stream'] == stream]:
-                _fail('DURABILITY', 'Event index differs from durable history; run recover.')
-            return result
+            return self._events_locked(db, stream)
 
-    def append_event(self, stream, *, expected_revision, document):
+    def _events_locked(self, db, stream):
+        rows = db.execute('SELECT revision,document FROM asset_events WHERE stream=? ORDER BY revision', (stream,)).fetchall()
+        if len(rows) > 65536 or [r for r, _ in rows] != list(range(1, len(rows) + 1)):
+            _fail('CORRUPT', 'Event stream is unbounded or has missing revisions.')
+        result = [dict(stream=stream, revision=revision, document=decode_json(payload)) for revision, payload in rows]
+        if self.storage and result != [value for value in self.storage.event_records() if value['stream'] == stream]:
+            _fail('DURABILITY', 'Event index differs from durable history; run recover.')
+        return result
+
+    def append_event(self, stream, *, expected_revision, document, guard=None):
+        """Optionally require another (library, stream, revision) through commit."""
         from asset_library_storage import validate_stream
         validate_stream(stream)
         expected_revision = _bounded_integer(expected_revision, 0, 65535, code='REVISION', label='Event revision')
@@ -743,8 +747,25 @@ class AssetLibrary:
         if len(payload) > 65536:
             _fail('LIMIT', 'Event document exceeds 64 KiB.')
         value = dict(stream=stream, revision=expected_revision + 1, document=decode_json(payload))
-        with self._connect() as db:
-            self._begin_writer(db)
+        # Root identities order reciprocal writes and collapse multiple handles
+        # on one database into a single transaction.
+        stores = {self._root_identity: self}
+        if guard is not None:
+            source, guarded_stream, observed = guard
+            validate_stream(guarded_stream)
+            observed = _bounded_integer(observed, 0, 65536, code='REVISION', label='Guard revision')
+            source = stores.setdefault(source._root_identity, source)
+        with ExitStack() as stack:
+            connections = {}
+            for key, store in sorted(stores.items()):
+                connection = stack.enter_context(store._connect())
+                store._begin_writer(connection)
+                connections[key] = connection
+            if guard is not None:
+                history = source._events_locked(connections[source._root_identity], guarded_stream)
+                if len(history) != observed:
+                    _fail('CONFLICT', 'Guarded event revision is stale.')
+            db = connections[self._root_identity]
             if not self.storage:
                 _fail('DURABILITY', 'Upgrade legacy storage before appending durable events.')
             current = db.execute('SELECT COALESCE(MAX(revision),0) FROM asset_events WHERE stream=?', (stream,)).fetchone()[0]
@@ -755,6 +776,8 @@ class AssetLibrary:
                 _fail('DURABILITY', 'Recover committed event history before appending.')
             self.storage.append(dict(schema_version=1, kind='event', value=value))
             db.execute('INSERT INTO asset_events VALUES(?,?,?)', (stream, value['revision'], payload))
+            # The guard may be the first connection released by ExitStack.
+            db.commit()
         return value
 
     def analyze_gc(self):

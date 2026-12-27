@@ -585,6 +585,57 @@ class CheckedVersionTests(VersionFixture):
         self.assertEqual(saved, dict(revision=1, bindings={'actor': binding}))
         self.assertEqual(resolver.load(saved['bindings']['actor'])['version'], '1.0.0')
 
+    def test_bind_rejects_deprecation_during_project_read(self):
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                source = AssetLibrary(self.root / f'source-{shared}', create=True)
+                first = source.register(self.manifest, self.sources)
+                other = AssetVersions(AssetLibrary(source.root))
+                owner = AssetLibrary(source.root) if shared else self.library
+                resolver = ScopedResolver([('source', source), ('project', owner)], project_library='project')
+                binding = resolver.select('triangle', reference=first)
+                read = resolver.bindings
+
+                def retire_then_read(project):
+                    other.deprecate(first, expected_revision=0, reason='Retire')
+                    state = read(project)
+                    self.assertEqual(state, dict(revision=0, bindings={}))
+                    return state
+
+                with patch.object(resolver, 'bindings', side_effect=retire_then_read):
+                    with self.assertRaisesRegex(RigError, 'stale'):
+                        resolver.bind('film', 'actor', binding, expected_revision=0)
+                self.assertEqual(read('film'), dict(revision=0, bindings={}))
+
+    def test_bind_locks_both_stores_in_stable_order_through_publication(self):
+        first = self.initial()
+        other = AssetLibrary(self.root / 'other', create=True)
+        other.register(self.manifest, self.sources)
+        orders = []
+        begin = AssetLibrary._begin_writer
+        for source, owner in [(self.library, other), (other, self.library)]:
+            resolver = ScopedResolver([('source', source), ('project', owner)], project_library='project')
+            binding = resolver.select('triangle', reference=first)
+            order = []
+            append = owner.storage.append
+
+            def track(store, db):
+                begin(store, db)
+                order.append(store.root)
+
+            def check_locks(record):
+                for store in (source, owner):
+                    with closing(sqlite3.connect(store.database, timeout=0)) as db:
+                        with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                            db.execute('BEGIN IMMEDIATE')
+                orders.append(order[-2:])
+                return append(record)
+
+            with patch.object(AssetLibrary, '_begin_writer', track), patch.object(owner.storage, 'append', check_locks):
+                resolver.bind('film', 'actor', binding, expected_revision=0)
+        self.assertCountEqual(orders[0], [self.library.root, other.root])
+        self.assertEqual(orders[0], orders[1])
+
     def test_project_pins_survive_shared_latest_changes_and_relocation(self):
         first = self.initial(); self.versions.promote(first, expected_revision=0)
         local = AssetLibrary(self.root / 'project', create=True)
@@ -830,6 +881,26 @@ class CheckedVersionTests(VersionFixture):
         manifest['publication']['inventory'].append(record['path'])
         sources[record['path']] = path
         return seal(manifest)
+
+    def test_migration_retains_non_json_sidecars_with_json_prefixes(self):
+        manifest, sources = self.native_package((ROOT / 'profiles/codex-v1.json').read_bytes())
+        for name, content in [('license.rtf', br'{\rtf1 License}'), ('notes.ini', b'[notes]\nkey=value')]:
+            path = self.root / name
+            path.write_bytes(content)
+            record = file_record(path, name, 'license' if name.endswith('.rtf') else 'source')
+            if record['role'] == 'license':
+                manifest['provenance']['license_evidence'].append(record)
+            manifest = self.add_native_file(manifest, sources, record, path)
+        migration = LegacyMigration(self.library)
+        plan = migration.preview(manifest, sources, native_path='native.json')
+        ref = migration.apply(plan, sources)['reference']
+        for name, path in sources.items():
+            self.assertEqual(self.library.read_file(ref, name), path.read_bytes())
+
+        malformed = file_record(path, 'notes.json')
+        manifest = self.add_native_file(manifest, sources, malformed, path)
+        with self.assertRaisesRegex(RigError, 'Invalid JSON'):
+            migration.preview(manifest, sources, native_path='native.json')
 
     def test_bom_sidecar_dependencies(self):
         profile = (ROOT / 'profiles/codex-v1.json').read_bytes()

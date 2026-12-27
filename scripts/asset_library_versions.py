@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import hashlib
+import json
 import re
 from os import PathLike
 from typing import Protocol
@@ -496,7 +497,8 @@ class ScopedResolver:
         self.load(binding)
         reference = binding['reference']
         versions = AssetVersions(self.libraries[binding['library']])
-        _require_selectable(reference, versions.state(reference['id']))
+        lifecycle = versions.state(reference['id'])
+        _require_selectable(reference, lifecycle)
         state = self.bindings(project_id)
         if revision(expected_revision) != state['revision']: fail('CONFLICT', 'Project binding snapshot is stale.')
         if state['revision'] >= MAX_EVENTS: fail('LIMIT', 'Binding history has reached its event budget.')
@@ -505,6 +507,7 @@ class ScopedResolver:
         stream = 'asset-bindings.' + hashlib.sha256(project_id.encode('utf-8')).hexdigest()
         return self.libraries[self.project_library].append_event(
             stream, expected_revision=expected_revision,
+            guard=(versions.library, versions._stream(reference['id']), lifecycle['revision']),
             document=dict(schema_version=2, slot=slot, binding=binding))
 
 
@@ -547,12 +550,21 @@ class LegacyMigration:
                 if fixture and not manifest['provenance']['fixture']:
                     fail('MIGRATION', 'Native fixture status must be retained.')
                 _native_reference_closure(document, records)
+            elif records[name]['format'] in ('json', 'gltf') or name.lower().endswith('.json'):
+                _native_reference_closure(decode_json(content), records)
             # JSON may be UTF-8, UTF-16 or UTF-32 with or without a BOM.
             # Allow zero padding around whitespace and the opening delimiter.
             # Decode the original verified bytes to check the actual encoding.
-            elif (records[name]['format'] in ('json', 'gltf') or name.lower().endswith('.json')
-                  or re.match(rb'(?:\xef\xbb\xbf|\xff\xfe|\xfe\xff|\x00\x00\xfe\xff)?[ \t\r\n\x00]*[\[{]', content)):
-                _native_reference_closure(decode_json(content), records)
+            elif re.match(rb'(?:\xef\xbb\xbf|\xff\xfe|\xfe\xff|\x00\x00\xfe\xff)?[ \t\r\n\x00]*[\[{]', content):
+                try:
+                    sidecar = decode_json(content)
+                except RigError as exc:
+                    # RTF, INI and binary files can share the prefix. Keep
+                    # admission limits and duplicate-key errors fail-closed.
+                    if isinstance(exc.__cause__, (json.JSONDecodeError, UnicodeDecodeError)):
+                        continue
+                    raise
+                _native_reference_closure(sidecar, records)
         if records[native_path] not in manifest['provenance']['sources']:
             fail('MIGRATION', 'Original native source must remain provenance evidence.')
         plan = dict(schema_version=1, native_kind=kind, native_path=native_path,
