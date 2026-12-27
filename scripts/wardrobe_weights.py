@@ -21,7 +21,7 @@ def _screen_coordinates(points):
         return narrowed
 
 
-def _exact_projection(p, vertices, *, screened):
+def _exact_projection(p, vertices):
     """Return exact squared distance and barycentrics, or None for unusable faces."""
     def sub(a, b):
         return tuple(x-y for x, y in zip(a, b))
@@ -33,10 +33,10 @@ def _exact_projection(p, vertices, *, screened):
     ab, ac, ap = sub(b, a), sub(c, a), sub(p, a)
     aa, bb, cross = dot(ab, ab), dot(ac, ac), dot(ab, ac)
     det = aa*bb-cross*cross
-    if not screened:
-        longest = max(aa, bb, aa + bb - 2*cross)
-        if det * 10**14 <= longest * longest:
-            return None
+    # Face usability depends only on the original body coordinates.
+    longest = max(aa, bb, aa + bb - 2*cross)
+    if det * 10**14 <= longest * longest:
+        return None
     # Integer coordinates also need rational division for exact tie breaking.
     det = Fraction(det)
     d1, d2 = dot(ap, ab), dot(ap, ac)
@@ -55,23 +55,6 @@ def _exact_projection(p, vertices, *, screened):
         return dot(delta, delta)
     bary = min(candidates, key=distance)
     return distance(bary), bary
-
-
-def _usable_faces(vertices):
-    """Apply the relative area cutoff without raising lengths to extreme powers."""
-    with np.errstate(over='ignore', under='ignore'):
-        edges = np.roll(vertices, -1, axis=1) - vertices
-        # Opposite finite coordinates can have an unrepresentable difference.
-        overflow = ~np.isfinite(edges).all(axis=(1, 2))
-        if overflow.any():
-            half = vertices[overflow] * .5
-            edges[overflow] = np.roll(half, -1, axis=1) - half
-        scale = np.max(np.abs(edges), axis=(1, 2), keepdims=True)
-        edges = np.ldexp(edges, -np.frexp(scale)[1])
-        normal = np.cross(edges[:, 0], -edges[:, 2])
-        det = np.einsum('ij,ij->i', normal, normal)
-        longest = np.einsum('ijk,ijk->ij', edges, edges).max(axis=1)
-        return det > 1e-14 * longest * longest
 
 
 def _box_distance_lower_bound(point, vertices):
@@ -133,21 +116,17 @@ def transfer_weights(garment_positions, body_positions, triangles, joint_indices
         best_bary = None
         best_exact = None
         for start in range(0, len(faces), chunk_size):
-            # Canonical corner order also makes floating-point classification
-            # and projection independent of the input winding.
-            face = np.sort(faces[start:start + chunk_size], axis=1)
+            face = faces[start:start + chunk_size]
             if screened:
-                vertices = screen_body[face]
-                usable = np.flatnonzero(_usable_faces(vertices))
-                lower = _box_distance_lower_bound(screen_garment[row], vertices[usable])
-                candidates = ((usable[k], float(lower[k])) for k in np.argsort(lower))
+                lower = _box_distance_lower_bound(screen_garment[row], screen_body[face])
+                candidates = ((f, float(lower[f])) for f in np.argsort(lower))
             else:
                 # Rounding can collapse a face or overstate its distance.
                 candidates = ((f, 0) for f in range(len(face)))
             for f, bound in candidates:
                 if best_exact is not None and bound > best_exact:
                     break
-                projection = _exact_projection(point, body[face[f]], screened=screened)
+                projection = _exact_projection(point, body[face[f]])
                 if projection is None:
                     continue
                 exact_distance, exact_bary = projection

@@ -108,6 +108,21 @@ class WardrobeWeightsTests(unittest.TestCase):
         self.assertEqual(i[0, 0], 0)  # equal distance: lowest body vertex index
         self.assertEqual(w[0, 0], 1)
 
+    def test_area_cutoff_is_exact_and_independent_of_garment_batch(self):
+        # At z=0 the height is exactly one ten-millionth of the base.
+        # At z=1 it is just above the cutoff, even though float64 rounds
+        # the squared area below the threshold for this larger triangle.
+        for height, z, projected in ((1215, 0, False), (200_000_000, 1, True)):
+            base = height * 10**7
+            body = np.array([[0, 0, 0], [base, 0, 0], [base//2, height, z]], dtype=np.int64)
+            points = np.array([[base//4, 0, 0], [2**53+1, 0, 0]], dtype=np.int64)
+            for count in (1, 2):
+                with self.subTest(height=height, count=count):
+                    i, w = transfer_weights(points[:count], body, self.faces,
+                                            np.arange(3)[:, None], np.ones((3, 1)))
+                    np.testing.assert_array_equal(i[0], [0, int(projected), 0, 0])
+                    np.testing.assert_array_equal(w[0], [.75, .25, 0, 0] if projected else [1, 0, 0, 0])
+
     def test_thin_triangle_is_consistent_for_all_corner_orders(self):
         body = np.array([[0., 0, 0], [1, 0, 0], [1, 1e-8, 0]])
         for face in ([0, 1, 2], [1, 2, 0], [2, 0, 1],
