@@ -49,7 +49,7 @@ def validate_file(path, root=None):
             stage='subd-retopo')
     with open_payload(root, (directory / path.name).relative_to(root).as_posix()) as (stream, _):
         # decode_json rejects anything over the shared limit.
-        value = validate_contract(decode_json(stream.read(MAX_JSON_BYTES + 1), mark_rounded_integers=True))
+        value = validate_contract(decode_json(stream.read(MAX_JSON_BYTES + 1), preserve_decimals=True))
     surface = value['surface'] if value['kind'] == DISPLACEMENT else None
     require(surface is None or surface['bytes'] <= MAX_JSON_BYTES, 'SUBD_RETOPO_LIMIT',
             'The subdivision spec is too large.', asset='/surface/bytes', stage='subd-retopo', expected=MAX_JSON_BYTES)
@@ -57,7 +57,7 @@ def validate_file(path, root=None):
     for name, record in files.items():
         content = _verified(root, name, record, record == surface)
         if record == surface:
-            check_surface(value, decode_json(content, mark_rounded_integers=True))
+            check_surface(value, decode_json(content, preserve_decimals=True))
     return dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],
                 contract_valid=True, payloads_verified=True, files=len(files),
                 geometry_inspected=False, network_calls=False)

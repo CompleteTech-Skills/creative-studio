@@ -7,15 +7,17 @@ internal consistency. It never reads a mesh, and a declared count is a claim.
 """
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
+from decimal import Decimal
 from functools import lru_cache
 from numbers import Real
 import unicodedata
 
 from model3d_contracts import IDENTIFIER_PATTERN, LIMITS as MODEL3D_LIMITS, schemas as model3d_schemas
 from rig_contracts import arr, obj, ref
-from rig_errors import RigError, RoundedJsonInteger, finite_json, portable_name, require
+from rig_errors import JsonFloat, RigError, RoundedJsonInteger, finite_json, portable_name, require
 
 VERSION = '1.0.0'
 SURFACE, REPORT, DISPLACEMENT = KINDS = ('subd-surface-spec', 'quad-retopo-report', 'multires-displacement-spec')
@@ -122,12 +124,16 @@ def file_references(value):
     return [item for _, item in _file_fields(value)]
 
 
+def _exact(value):
+    return value.decimal if isinstance(value, JsonFloat) else value
+
+
 def crease_sharpness(weight):
     """Convert a 0 to 1 crease weight to OpenSubdiv and OpenUSD sharpness, where 10 never softens.
 
     This is Blender's mapping for its crease_edge and crease_vert attributes.
     """
-    _need(isinstance(weight, Real) and not isinstance(weight, bool) and 0 <= weight <= 1,
+    _need(isinstance(weight, Real) and not isinstance(weight, bool) and 0 <= _exact(weight) <= 1,
           'CREASE', 'A crease weight must be a finite number from 0 to 1.')
     weight = float(weight)
     return 10 * weight * weight
@@ -142,6 +148,17 @@ def _max_interior_ends(inner, interior):
     # Only an edge joining two interior vertices contributes a second end,
     # and each such pair can be joined just once.
     return inner + min(inner, interior * (interior - 1) // 2)
+
+
+def _cycle_faces(boundary, interior, faces):
+    # When E = V every degree is two. Each simple cycle uses at least three
+    # vertices and carries one boundary face or two coincident interior faces.
+    if 0 < boundary < 3 or 0 < interior < 3:
+        return False
+    fewest = int(boundary > 0) + 2 * int(interior > 0)
+    most = boundary // 3 + 2 * (interior // 3)
+    # With fewer than six boundary vertices the boundary cycle count is fixed.
+    return fewest <= faces <= most and (boundary >= 6 or faces % 2 == int(boundary > 0))
 
 
 def subdivided_counts(cage, level):
@@ -165,6 +182,7 @@ def subdivided_counts(cage, level):
           2 * interior <= _max_interior_ends(edges - boundary, interior) and
           3 * faces <= corners <= faces * vertices and
           vertices <= edges <= corners <= min(2, faces) * edges and
+          (edges != vertices or _cycle_faces(boundary, interior, faces)) and
           2 * edges <= vertices * (vertices - 1), 'CAGE', 'The counts cannot belong to one manifold cage.',
           asset='/cage')
     for _ in range(int(level)):
@@ -177,6 +195,7 @@ def _surface(value):
     counts = subdivided_counts(cage, value['level'])
     vertices, edges = cage['vertices'], cage['edges']
     pairs, corner_ids = set(), set()
+    degree = Counter()
     for index, crease in enumerate(value['edge_creases']):
         first, second = crease['vertices']
         # One spelling for each edge, so a repeat cannot hide behind the other direction.
@@ -184,7 +203,11 @@ def _surface(value):
               asset=f'/edge_creases/{index}/vertices')
         _need((first, second) not in pairs, 'CREASE', 'Each edge may have one crease.', asset=f'/edge_creases/{index}')
         pairs.add((first, second))
+        degree.update((first, second))
     _need(len(pairs) <= edges, 'CREASE', 'There are more creased edges than edges in the cage.', asset='/edge_creases')
+    extra = sum(max(0, ends - 2) for ends in degree.values())
+    _need(2 * vertices + extra <= 2 * edges, 'CREASE', 'Creases leave too few edges for the other vertices.',
+          asset='/edge_creases')
     for index, crease in enumerate(value['vertex_creases']):
         vertex = crease['vertex']
         _need(vertex < vertices, 'CREASE', 'Name a vertex of the cage.', asset=f'/vertex_creases/{index}/vertex')
@@ -229,6 +252,23 @@ def _result(value):
     # Without multi-sided edges, boundary cycles may share vertices but cannot have loose ends.
     if boundary and not nonmanifold:
         check(3 <= outer <= boundary, 'Boundary edges must form cycles.', '/boundary_edges')
+    if nonmanifold:
+        # Each face contributes two sides at each vertex. Odd-sided edges
+        # therefore form cycles. Each even nonmanifold edge needs >= 4 sides.
+        min_odd = max(nonmanifold_sides % 2, 4 * nonmanifold - nonmanifold_sides)
+        max_odd = nonmanifold
+        if faces % 2 == 0:
+            max_odd = min(max_odd, faces * nonmanifold - nonmanifold_sides)
+        # Odd edges use at most one vertex each in their cycles. Each
+        # remaining even edge can account for at most two more outer vertices.
+        max_odd = min(max_odd, 2 * open_edges - outer - boundary)
+        required = max(min_odd, 3 - boundary)
+        required += (nonmanifold_sides - required) % 2
+        check(boundary + min_odd == 0 or required <= max_odd,
+              'Odd-sided edges must form cycles.')
+    elif edges == vertices:
+        check(outer == boundary and _cycle_faces(boundary, interior, faces),
+              'Each degree-two component needs one or two faces.')
     check(value['signed_volume_m3'] is None or open_edges == 0, 'Only a closed manifold mesh has a volume.',
           '/signed_volume_m3')
     # Each remaining vertex needs at least two distinct neighbours. Only outer vertices
@@ -240,6 +280,7 @@ def _result(value):
     forced_four = outer == 0 and ((poles == 1 and remaining == 4) or
                                   (max_pole == 5 and remaining == 5 * poles - 1))
     check((not regular or max_interior >= 4) and
+          4 * regular <= _max_interior_ends(inner, regular) and
           4 * regular + 2 * poles <= _max_interior_ends(inner, interior) and
           2 * (outer + poles) <= remaining <= outer * (vertices - 1) + poles * max_pole and
           not forced_four,
@@ -270,7 +311,7 @@ def _report(value):
 def _displacement(value):
     _need(value['channels'] == 'vector' or value['space'] == 'tangent', 'ENCODING',
           'A height is measured along the surface normal, so its space is tangent.', asset='/space')
-    _need(value['bit_depth'] != 'float32_exr' or value['midlevel'] == 0, 'ENCODING',
+    _need(value['bit_depth'] != 'float32_exr' or _exact(value['midlevel']) == 0, 'ENCODING',
           'Float pixels hold signed values, so their midlevel is 0.', asset='/midlevel')
 
     image = value['image']
@@ -308,7 +349,20 @@ def _validator_class():
     def exact_integer(checker, value):
         return not isinstance(value, RoundedJsonInteger) and types.is_type(value, 'integer')
 
-    return validators.extend(Draft202012Validator, type_checker=types.redefine('integer', exact_integer))
+    def exact_bound(keyword):
+        validate = Draft202012Validator.VALIDATORS[keyword]
+
+        def compare(validator, bound, value, schema):
+            if isinstance(value, (JsonFloat, int)) and isinstance(bound, float):
+                # Neither 1e-9 nor 1e27 is exactly representable as a float.
+                bound = Decimal(str(bound))
+            value = _exact(value)
+            yield from validate(validator, bound, value, schema)
+
+        return compare
+
+    bounds = {key: exact_bound(key) for key in ('minimum', 'maximum')}
+    return validators.extend(Draft202012Validator, bounds, type_checker=types.redefine('integer', exact_integer))
 
 
 def _schema_error(value, schema):

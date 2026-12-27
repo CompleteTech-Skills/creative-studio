@@ -69,24 +69,35 @@ def finite_json(value: Any, depth: int = 0) -> None:
             finite_json(child, depth + 1)
 
 
-class RoundedJsonInteger(float):
+class JsonFloat(float):
+    """A JSON number with its original decimal value for exact bound checks."""
+    def __new__(cls, value, decimal=None):
+        number = super().__new__(cls, value)
+        number.decimal = Decimal.from_float(number) if decimal is None else decimal
+        return number
+
+
+class RoundedJsonInteger(JsonFloat):
     """Mark a parsed float whose spelling has a different value."""
 
 
-def _mark_rounded_integer(token: str) -> float:
+def _parse_float(token: str, *, preserve_decimals=False) -> float:
     value = float(token)
+    if not math.isfinite(value) or (not preserve_decimals and not value.is_integer()):
+        return value
+    try:
+        exact = Decimal(token)
+    except InvalidOperation:
+        if not preserve_decimals:
+            return RoundedJsonInteger(value)
+        raise RigError('RIG_JSON', 'JSON number exceeds decimal limits.') from None
     if value.is_integer():
-        try:
-            if Decimal(token) == Decimal.from_float(value):
-                return value
-        except InvalidOperation:
-            pass
-        return RoundedJsonInteger(value)
-    return value
+        return value if exact == Decimal.from_float(value) else RoundedJsonInteger(value, exact)
+    return JsonFloat(value, exact)
 
 
 def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
-                mark_rounded_integers: bool = False) -> Any:
+                mark_rounded_integers: bool = False, preserve_decimals: bool = False) -> Any:
     if max_bytes is None:
         max_bytes = MAX_JSON_BYTES
     require(len(payload) <= max_bytes, 'RIG_LIMIT_JSON', f'JSON exceeds the {max_bytes}-byte bound.')
@@ -108,9 +119,12 @@ def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
             result[key] = value
         return result
 
+    def parse_float(token):
+        return _parse_float(token, preserve_decimals=preserve_decimals)
+
     try:
         value = json.loads(payload, object_pairs_hook=pairs,
-                           parse_float=_mark_rounded_integer if mark_rounded_integers else None,
+                           parse_float=parse_float if preserve_decimals or mark_rounded_integers else None,
                            parse_constant=lambda _: (_ for _ in ()).throw(
                                RigError('RIG_NONFINITE', 'JSON numbers must be finite.')))
     except RigError:

@@ -256,6 +256,38 @@ class ContractTests(unittest.TestCase):
         value['cage']['vertices'] = 5
         self.rejects(value, 'CAGE', '/cage')
 
+    def test_degree_two_components_have_one_or_two_faces(self):
+        pentagon = (0, 1, 2, 3, 4)
+        for extra in ([], [(5, 6, 7)]):
+            faces = [pentagon, pentagon[::-1]] + extra
+            cage = surface(faces, edge_creases=[])
+            audit = report(faces, output=None, target_faces=None, symmetry_axis=None, preserve_sharp=None)
+            validate_contract(cage)
+            validate_contract(audit)
+            cage['cage']['faces'] += 1
+            audit['result'].update(triangles=2 + len(extra), quads=1, ngons=0, quad_ratio=1 / (3 + len(extra)))
+            with self.subTest(extra=extra, kind=SURFACE):
+                self.rejects(cage, 'CAGE', '/cage')
+            with self.subTest(extra=extra, kind=REPORT):
+                self.rejects(audit, 'TOPOLOGY', '/result')
+
+    def test_closed_cycles_pair_their_faces(self):
+        triangles = [(0, 1, 2), (3, 4, 5)]
+        for faces in (triangles, triangles * 2):
+            validate_contract(surface(faces, edge_creases=[]))
+            validate_contract(report(faces))
+        cage = surface(triangles * 2, edge_creases=[])
+        cage['cage']['faces'] = 3
+        self.rejects(cage, 'CAGE')
+        value = report(triangles * 2)
+        value['result'].update(triangles=0, quads=3, quad_ratio=1)
+        self.rejects(value, 'TOPOLOGY')
+
+    def test_crease_ends_leave_two_edges_per_vertex(self):
+        star = [dict(vertices=[0, i], weight=.5) for i in (1, 2, 3)]
+        validate_contract(surface([(0, 1, 2), (0, 2, 3)], edge_creases=star))
+        self.rejects(surface([(0, 1, 2, 3)], edge_creases=star), 'CREASE', '/edge_creases')
+
     def test_creases_name_each_edge_and_vertex_once(self):
         crease = lambda a, b, weight=.5: dict(vertices=[a, b], weight=weight)
         for creases, asset in (([crease(1, 0)], '/edge_creases/0/vertices'),
@@ -331,6 +363,29 @@ class ContractTests(unittest.TestCase):
         validate_contract(fan)
         fan['result'].update(interior_vertices=5, singularity_poles=5)
         self.rejects(fan, 'TOPOLOGY', '/result/interior_vertices')
+
+    def test_regular_vertices_need_distinct_pairs(self):
+        bipyramid = report([(tip, i, (i + 1) % 3) for tip in (3, 4) for i in range(3)])
+        self.assertEqual(bipyramid['result']['interior_valence4_ratio'], .6)
+        validate_contract(bipyramid)
+        bipyramid['result'].update(interior_valence4_vertices=4, singularity_poles=1, interior_valence4_ratio=.8)
+        self.rejects(bipyramid, 'TOPOLOGY', '/result/interior_valence4_vertices')
+
+    def test_odd_sided_edges_must_form_cycles(self):
+        value = report(TETRAHEDRON)
+        value['result'].update(triangles=3, quads=1, face_corners=13, quad_ratio=.25,
+                               non_manifold_edges=1, interior_vertices=2, singularity_poles=2)
+        self.rejects(value, 'TOPOLOGY', '/result')
+
+    def test_odd_edges_share_cycle_vertices(self):
+        validate_contract(report(TETRAHEDRON + [TETRAHEDRON[0]]))
+        # Two boundary edges and one three-sided edge form a triangle.
+        # They cannot touch all four vertices.
+        value = report(TETRAHEDRON)
+        value['result'].update(triangles=1, quads=2, face_corners=11, quad_ratio=2 / 3,
+                               boundary_edges=2, non_manifold_edges=1, interior_vertices=0,
+                               singularity_poles=0, interior_valence4_ratio=None)
+        self.rejects(value, 'TOPOLOGY', '/result')
 
     def test_regular_vertices_leave_enough_edge_ends_for_poles(self):
         octahedron = [(tip, i, (i + 1) % 4) for tip in (4, 5) for i in range(4)]
@@ -439,6 +494,12 @@ class ContractTests(unittest.TestCase):
         self.rejects(edit(single, 'result/interior_valence4_ratio', 1), 'TOPOLOGY', '/result/interior_valence4_ratio')
         crowded = dict(interior_valence4_vertices=23, singularity_poles=3, interior_valence4_ratio=23 / 26)
         self.rejects(report(result=dict(count(subdivide(CUBE)), **crowded)), 'TOPOLOGY')
+
+    def test_volume_bounds_use_decimal_limits_for_integer_tokens(self):
+        for sign in (-1, 1):
+            path = 'result/signed_volume_m3'
+            validate_contract(edit(report(), path, sign * 10**27))
+            self.rejects(edit(report(), path, sign * (10**27 + 1)), 'SCHEMA', '/' + path)
 
     def test_run_state_decides_what_a_report_holds(self):
         failed = dict(status='failed', output=None, result=None)
@@ -615,6 +676,40 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual(self.validate()[0], 0)
                 write(exact.replace('5.0', '5.0000000000000001'))
                 self.assertEqual(self.rejects('SUBD_RETOPO_SCHEMA')['asset'], '/level')
+
+    def test_decimal_weights_on_both_reads(self):
+        for path in ('edge_creases/0/weight', 'vertex_creases/0/weight'):
+            raw = json.dumps(edit(surface(), path, 'token'))
+            for referenced in (False, True):
+                for token in ('1.0000000000000001', '-1e-400', '0.99999999999999999', '1e-400'):
+                    with self.subTest(path=path, referenced=referenced, token=token):
+                        text = raw.replace('"token"', token)
+                        if referenced:
+                            self.bind(text.encode())
+                        else:
+                            self.write(text)
+                        if token in ('1.0000000000000001', '-1e-400'):
+                            self.assertEqual(self.rejects('SUBD_RETOPO_SCHEMA')['asset'], '/' + path)
+                        else:
+                            self.assertEqual(self.validate()[0], 0)
+
+    def test_decimal_encoding_bounds(self):
+        for field, token, code in (('midlevel', '1e-400', 'ENCODING'),
+                                   ('scale_m', '9.99999999999999999e-10', 'SCHEMA'),
+                                   ('scale_m', '1000000.00000000001', 'SCHEMA')):
+            with self.subTest(field=field):
+                value = displacement((self.root / 'surface.json').read_bytes(), bit_depth='float32_exr', midlevel=0)
+                self.write(json.dumps(edit(value, field, 'token')).replace('"token"', token))
+                self.assertEqual(self.rejects('SUBD_RETOPO_' + code)['asset'], '/' + field)
+
+    def test_exact_decimal_endpoints(self):
+        for scale in (1e-9, 1e6):
+            self.write(displacement((self.root / 'surface.json').read_bytes(), bit_depth='float32_exr',
+                                    midlevel=0.0, scale_m=scale))
+            self.assertEqual(self.validate()[0], 0)
+        with self.assertRaises(RigError):
+            crease_sharpness(decode_json('1.0000000000000001', mark_rounded_integers=True))
+        self.assertEqual(crease_sharpness(decode_json('0.99999999999999999', mark_rounded_integers=True)), 10)
 
     def test_whole_fields_reject_rounded_json_numbers(self):
         for value, path in ((surface(), 'schema_version'), (surface(), 'edge_creases/0/vertices/1'),
