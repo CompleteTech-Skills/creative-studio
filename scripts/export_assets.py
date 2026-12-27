@@ -8,6 +8,13 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
+
+if __name__ == '__main__' and sys.argv[1:2] == ['export-aseprite']:
+    # Game-engine metadata is its own command; hand over before the raster imports below.
+    from export_game_2d import main as export_game_2d
+    raise SystemExit(export_game_2d(sys.argv[1:]))
+
 from PIL import Image
 from profile_spec import profile_for_run, profile_hash, indexed_frames
 from compose_atlas import compose_from_frames, save_outputs
