@@ -108,14 +108,14 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
                 amount = max(amount, elapsed / .08)
             elif .08 < elapsed <= .22:
                 amount = max(amount, (.22 - elapsed) / .14)
-        if blink:
+        if blinks:
             pose = apply_expressions(rig, pose, {'blink': min(1., max(0., amount))}, reset=False)
         poses.append(pose)
     # Timestamp is fixed because this is generated content, not a receipt.
     provenance = dict(schema_version=1, tool_version='1.0.0', operation='Procedural facial idle',
                       created_at='2000-01-01T00:00:00Z', input_hashes={}, ancestry=[])
     owned_meshes = {b['mesh'] for b in facial.get('eyelids', [])} if len(darts) > 1 else set()
-    if blink:
+    if blinks:
         for target in blink['morphs']:
             qualifier, name = target.split('::', 1) if '::' in target else (None, target)
             owned_meshes.update(mesh.id for mesh in rig.geometry.meshes
@@ -131,7 +131,7 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
             for i in range(1, len(values)):
                 if np.dot(values[i], values[i-1]) < 0:
                     values[i] *= -1
-            if np.max(np.abs(values - np.asarray(bone['rest']['rotation']))) >= 1e-9:
+            if np.any(values != np.asarray(bone['rest']['rotation'])):
                 tracks.append(dict(schema_version=1, target=bone['id'], path='rotation',
                                    interpolation='LINEAR', times=key_times, values=values.tolist()))
     for mesh in rig.geometry.meshes:

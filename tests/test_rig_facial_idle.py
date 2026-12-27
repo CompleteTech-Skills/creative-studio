@@ -73,6 +73,35 @@ class FacialIdleTests(unittest.TestCase):
         self.assertEqual([(t['target'], len(t['times'])) for t in clip['tracks']], [('lid.right', 4)])
         self.assertEqual(validate_animation(rig, clip)['keyframes'], 4)
 
+    def test_unscheduled_blinks_do_not_claim_mesh(self):
+        for rate in (0, .01):
+            with self.subTest(rate=rate):
+                rig = fixture()
+                rig.manifest['limits']['keyframes'] = 12
+                clip = facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=rate)
+                self.assertEqual({t['target'] for t in clip['tracks']},
+                                 {'eye.left', 'eye.right', 'lid.left'})
+                self.assertEqual(validate_animation(rig, clip)['keyframes'], 12)
+                with self.assertRaises(RigError) as error:
+                    facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=rate,
+                                     reduced_motion=True)
+                self.assertEqual(error.exception.report['code'], 'RIG_FACIAL_IDLE_EMPTY')
+
+    def test_moving_eye_playback_matches_baked_lid(self):
+        for amplitude in (3., 1e-8):
+            with self.subTest(amplitude=amplitude):
+                rig = fixture()
+                rig.manifest['facial']['eyelids'][0].update(up_radians=1e-16, down_radians=1e-16)
+                clip = facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=0,
+                                        saccade_amplitude_deg=amplitude)
+                self.assertTrue(any(t['target'] == 'eye.left' for t in clip['tracks']))
+                lid = next(t for t in clip['tracks'] if t['target'] == 'lid.left')
+                self.assertTrue(any(abs(weights[0] - .25) > .1 for weights in lid['values']))
+                for time, weights in zip(lid['times'], lid['values']):
+                    evaluated = evaluate_animation(rig, clip, time)['pose']
+                    refreshed = refresh_gaze_eyelids(rig, evaluated)
+                    self.assertAlmostEqual(weights[0], refreshed['morphs']['lid.left']['lift'])
+
     def test_non_idempotent_eye_constraints_are_rejected(self):
         rig = fixture()
         for kind in ('copy-rotation', 'aim'):
