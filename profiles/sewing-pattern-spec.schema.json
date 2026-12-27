@@ -1,0 +1,440 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch sewing-pattern-spec v1",
+  "description": "Structural validation only; runtime also checks outlines, seams, tacks, places, IDs and paths.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "sewing-pattern-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "unit": "meter",
+        "angles": "degree",
+        "pattern_axes": "x-right-y-up-seen-from-the-outer-side",
+        "outlines": "counterclockwise-stitching-lines-without-seam-allowance",
+        "grain": "warp-direction-counterclockwise-from-pattern-plus-x",
+        "body": {
+          "handedness": "right",
+          "right": "+X",
+          "up": "+Y",
+          "forward": "+Z",
+          "unit": "meter",
+          "angles": "radian",
+          "quaternion": "XYZW",
+          "matrices": "column-vectors",
+          "time": "second"
+        }
+      }
+    },
+    "panels": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "material_slot": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])",
+            "description": "Panels with the same slot are cut from the same cloth. The caller supplies a cloth-material-preset for each slot."
+          },
+          "contour_m": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 1024,
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number",
+                "minimum": -100.0,
+                "maximum": 100.0
+              }
+            },
+            "description": "The outline. Edge i runs from point i to the next one, and the last edge closes it."
+          },
+          "cutouts": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+                },
+                "contour_m": {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 1024,
+                  "items": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {
+                      "type": "number",
+                      "minimum": -100.0,
+                      "maximum": 100.0
+                    }
+                  },
+                  "description": "Outline of a hole."
+                }
+              },
+              "required": [
+                "id",
+                "contour_m"
+              ]
+            }
+          },
+          "darts": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+                },
+                "contour_m": {
+                  "type": "array",
+                  "minItems": 4,
+                  "maxItems": 1024,
+                  "items": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {
+                      "type": "number",
+                      "minimum": -100.0,
+                      "maximum": 100.0
+                    }
+                  },
+                  "description": "Outline of cloth that is taken away. The first point and the one halfway are the tips. The two legs between them are sewn together."
+                }
+              },
+              "required": [
+                "id",
+                "contour_m"
+              ]
+            }
+          },
+          "grain_angle_deg": {
+            "type": "number",
+            "minimum": 0,
+            "exclusiveMaximum": 360,
+            "description": "Direction of the warp threads; 90 is pattern +Y. A half turn matters only for cloth with a nap or a print."
+          },
+          "triangle_target_edge_m": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 1,
+            "description": "Wanted length of a triangle edge. A seam uses the smaller value of its two panels."
+          },
+          "placement": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "anchor_role": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])",
+                "description": "The role of the bone, in rig.json, whose head is the origin. Null for the origin of the model."
+              },
+              "pattern_origin_m": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "type": "number",
+                  "minimum": -100.0,
+                  "maximum": 100.0
+                },
+                "description": "The pattern point that the placement starts from."
+              },
+              "translation_m": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number",
+                  "minimum": -100.0,
+                  "maximum": 100.0
+                },
+                "description": "From the anchor to the point of the cylinder axis that is level with pattern_origin_m, or to pattern_origin_m itself for a flat panel."
+              },
+              "rotation": {
+                "type": "array",
+                "minItems": 4,
+                "maxItems": 4,
+                "items": {
+                  "type": "number",
+                  "minimum": -1,
+                  "maximum": 1
+                },
+                "description": "Unit XYZW quaternion. Without rotation the outer side faces +Z and pattern y runs along +Y, which is the cylinder axis."
+              },
+              "cylinder_radius_m": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0.001,
+                "maximum": 100.0,
+                "description": "Radius of the cylinder that the panel is wrapped around. Null for a flat panel."
+              }
+            },
+            "required": [
+              "anchor_role",
+              "pattern_origin_m",
+              "translation_m",
+              "rotation",
+              "cylinder_radius_m"
+            ],
+            "description": "Where the panel starts before draping, around the body in its rest pose."
+          }
+        },
+        "required": [
+          "id",
+          "material_slot",
+          "contour_m",
+          "cutouts",
+          "darts",
+          "grain_angle_deg",
+          "triangle_target_edge_m",
+          "placement"
+        ]
+      }
+    },
+    "seam_pairs": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 512,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "panel_a": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "edge_range_a": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "first_edge": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1023
+              },
+              "edge_count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1024
+              }
+            },
+            "required": [
+              "first_edge",
+              "edge_count"
+            ],
+            "description": "Consecutive contour edges. The range may pass the last edge and go on at edge 0."
+          },
+          "panel_b": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "edge_range_b": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "first_edge": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1023
+              },
+              "edge_count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1024
+              }
+            },
+            "required": [
+              "first_edge",
+              "edge_count"
+            ],
+            "description": "Consecutive contour edges. The range may pass the last edge and go on at edge 0."
+          },
+          "flip_direction": {
+            "type": "boolean",
+            "description": "True when the start of range a meets the end of range b, as between two neighboring panels. False when start meets start, as for a facing that lies on the other panel."
+          },
+          "max_ease_fraction": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 3,
+            "description": "How much longer one side may be than the other, for gathers; 0.1 is 10 percent. 0 when both sides are equally long."
+          }
+        },
+        "required": [
+          "id",
+          "panel_a",
+          "edge_range_a",
+          "panel_b",
+          "edge_range_b",
+          "flip_direction",
+          "max_ease_fraction"
+        ]
+      }
+    },
+    "tacks": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 512,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "panel_a": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "point_a_m": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number",
+              "minimum": -100.0,
+              "maximum": 100.0
+            },
+            "description": "A point of the cloth of panel_a."
+          },
+          "panel_b": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "point_b_m": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number",
+              "minimum": -100.0,
+              "maximum": 100.0
+            },
+            "description": "A point of the cloth of panel_b, which may be the same panel."
+          },
+          "max_distance_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100.0,
+            "description": "How far apart the two points may be on the finished garment, as with a thread or tape between them. 0 joins them."
+          }
+        },
+        "required": [
+          "id",
+          "panel_a",
+          "point_a_m",
+          "panel_b",
+          "point_b_m",
+          "max_distance_m"
+        ]
+      }
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "panels",
+    "seam_pairs",
+    "tacks"
+  ]
+}

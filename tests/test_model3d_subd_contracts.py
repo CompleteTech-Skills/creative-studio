@@ -133,8 +133,25 @@ class ContractTests(unittest.TestCase):
 
     def test_models_links_to_contract_guide(self):
         lines = (ROOT / 'SKILL.md').read_text(encoding='utf-8').splitlines()
-        models = next(line for line in lines if '**Models:**' in line)
-        self.assertIn('](references/subd-retopo-contracts.md)', models)
+        models = [line for line in lines if line.startswith('- **Models:**')]
+        self.assertEqual(len(models), 1)
+        for guide in ('subd-retopo-contracts.md', 'model3d/ply.md'):
+            self.assertIn(f'](references/{guide})', models[0])
+
+    def test_json_float_parser_and_exact_bound_checks(self):
+        token = '1.0000000000000001'
+        parser = mock.Mock(side_effect=float)
+        self.assertEqual(decode_json(token, parse_float=parser), 1.0)
+        parser.assert_called_once_with(token)
+
+        # A caller's float parser must not bypass the requested bound checks.
+        parser.reset_mock()
+        rounded = decode_json(token, mark_rounded_integers=True, parse_float=parser)
+        self.assertIsInstance(rounded, RoundedJsonInteger)
+        exact = decode_json('0.10000000000000001', preserve_decimals=True, parse_float=parser)
+        self.assertEqual(exact.decimal, Decimal('0.10000000000000001'))
+        parser.assert_not_called()
+        self.assertIs(type(decode_json(token)), float)
 
     def test_valid_records_are_returned_unchanged(self):
         for build in RECORDS:
