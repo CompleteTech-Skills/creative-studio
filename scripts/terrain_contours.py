@@ -1,0 +1,133 @@
+"""Bounded marching squares over Scene3D height samples.
+
+Levels are integer multiples of the interval, including zero and negative
+multiples. Samples exactly at a level are on the high side. Flat level edges
+therefore appear only where they border lower samples. Ambiguous saddles use
+an asymptotic decider, with a fixed tie break. Isolated points are omitted.
+The output is a list of dictionaries containing level, major and X/Y/Z points;
+closed paths repeat their first point. SVG projects +X right and +Z down.
+"""
+import math
+from xml.etree import ElementTree as ET
+
+from scene3d_terrain import Heightfield
+
+MAX_LEVELS = 256
+MAX_SEGMENTS = 1_000_000
+
+
+def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=MAX_LEVELS,
+                     max_segments=MAX_SEGMENTS):
+    """Return deterministic polylines in centered, Y-up meters.
+
+    The segment limit is a conservative upper bound (two segments per cell per
+    level), checked before scanning cells. Lower caller limits may be supplied.
+    """
+    if not isinstance(terrain, Heightfield):
+        raise ValueError('Expected a Scene3D Heightfield')
+    if (type(contour_interval_m) not in (int, float) or
+            not math.isfinite(contour_interval_m) or contour_interval_m <= 0):
+        raise ValueError('Interval must be positive and finite')
+    if type(major_every) is not int or major_every < 1:
+        raise ValueError('major_every must be a positive integer')
+    if (type(max_levels) is not int or not 1 <= max_levels <= MAX_LEVELS or
+            type(max_segments) is not int or not 1 <= max_segments <= MAX_SEGMENTS):
+        raise ValueError('Invalid contour budget')
+    h = terrain.heights
+    lo, hi = float(h.min()), float(h.max())
+    if not math.isfinite(lo) or not math.isfinite(hi):
+        raise ValueError('Heights must be finite')
+    # Avoid creating huge integer ranges or overflowing a division for tiny intervals.
+    low_ratio, high_ratio = lo / contour_interval_m, hi / contour_interval_m
+    if not math.isfinite(low_ratio) or not math.isfinite(high_ratio):
+        raise ValueError('Too many contour levels')
+    first, last = math.ceil(low_ratio), math.floor(high_ratio)
+    levels = max(0, last - first + 1)
+    n = terrain.resolution
+    if levels > max_levels or levels * (n - 1) ** 2 * 2 > max_segments:
+        raise ValueError('Contour budget exceeded')
+    result = []
+    for index in range(first, last + 1):
+        level = index * contour_interval_m
+        edges, nodes = set(), {}
+        for z in range(n - 1):
+            for x in range(n - 1):
+                vertices = ((x, z), (x + 1, z), (x + 1, z + 1), (x, z + 1))
+                values = [float(h[vz, vx]) for vx, vz in vertices]
+                crossings = {}
+                for edge in range(4):
+                    a, b = edge, (edge + 1) % 4
+                    if (values[a] >= level) == (values[b] >= level):
+                        continue
+                    va, vb = vertices[a], vertices[b]
+                    if values[a] == level:
+                        key = ('v', *va)
+                        point = va
+                    elif values[b] == level:
+                        key = ('v', *vb)
+                        point = vb
+                    else:
+                        key = ('e', *sorted((va, vb)))
+                        t = (level - values[a]) / (values[b] - values[a])
+                        point = (va[0] + t * (vb[0] - va[0]), va[1] + t * (vb[1] - va[1]))
+                    nodes.setdefault(key, point)
+                    crossings[edge] = key
+                if len(crossings) == 2:
+                    pairs = [tuple(crossings.values())]
+                elif len(crossings) == 4:
+                    f = [v - level for v in values]
+                    q = f[0] * f[2] - f[1] * f[3]
+                    pairs = [(crossings[a], crossings[b]) for a, b in
+                             (((0, 1), (2, 3)) if q >= 0 else ((3, 0), (1, 2)))]
+                else:
+                    pairs = []
+                for a, b in pairs:
+                    if a != b:
+                        edges.add(tuple(sorted((a, b))))
+        adjacency = {key: set() for edge in edges for key in edge}
+        for a, b in edges:
+            adjacency[a].add(b)
+            adjacency[b].add(a)
+        def order(key):
+            return (nodes[key], key)
+        # Start at endpoints and junctions, then walk any remaining rings.
+        starts = sorted((k for k in adjacency if len(adjacency[k]) != 2), key=order)
+        starts += sorted(adjacency, key=order)
+        for start in starts:
+            while adjacency[start]:
+                path = [start]
+                current = start
+                while adjacency[current]:
+                    nxt = min(adjacency[current], key=order)
+                    adjacency[current].remove(nxt)
+                    adjacency[nxt].remove(current)
+                    path.append(nxt)
+                    current = nxt
+                    if current == start or len(adjacency[current]) != 1:
+                        break
+                points = [[nodes[k][0] * terrain.width / (n - 1) - terrain.width / 2,
+                           level,
+                           nodes[k][1] * terrain.depth / (n - 1) - terrain.depth / 2]
+                          for k in path]
+                result.append({'level': level, 'major': index % major_every == 0, 'points': points})
+    return result
+
+
+def render_svg(terrain, contours):
+    """Render extracted contours as major and minor SVG groups in meters."""
+    root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg',
+                      viewBox=f'0 0 {terrain.width:.12g} {terrain.depth:.12g}')
+    for major, name, width in ((False, 'minor', 0.04), (True, 'major', 0.1)):
+        group = ET.SubElement(root, 'g', id=name, fill='none', stroke='#222222',
+                              **{'stroke-width': str(width)})
+        for contour in contours:
+            if contour['major'] != major:
+                continue
+            points = contour['points']
+            commands = [f'{"M" if i == 0 else "L"} {x + terrain.width / 2:.12g} {z + terrain.depth / 2:.12g}'
+                        for i, (x, _, z) in enumerate(points)]
+            if len(points) > 2 and points[0] == points[-1]:
+                commands[-1] = 'Z'
+            ET.SubElement(group, 'path', d=' '.join(commands),
+                          **{'data-elevation': f'{contour["level"]:.12g}'})
+    return ET.tostring(root, encoding='unicode')
