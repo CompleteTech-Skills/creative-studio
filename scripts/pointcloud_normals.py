@@ -111,7 +111,8 @@ def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int 
     Positions and attributes must be NumPy arrays or bounded lists or tuples;
     triangles must be an empty NumPy array with shape (0, 3).
     """
-    if (isinstance(voxel_size_m, (bool, np.bool_)) or not isinstance(voxel_size_m, (int, float, np.integer, np.floating))
+    if (isinstance(voxel_size_m, (bool, np.bool_, np.timedelta64))
+            or not isinstance(voxel_size_m, (int, float, np.integer, np.floating))
             or (not isinstance(voxel_size_m, (int, np.integer)) and not np.isfinite(voxel_size_m))
             or voxel_size_m <= 0):
         raise ValueError('voxel_size_m must be finite and positive')

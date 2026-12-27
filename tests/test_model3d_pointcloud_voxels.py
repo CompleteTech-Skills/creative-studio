@@ -40,6 +40,11 @@ class VoxelTests(unittest.TestCase):
         np.testing.assert_array_equal(a.positions, [[-1e12, 0, 0], [0, 0, 0], [1e12, 0, 0]])
         np.testing.assert_array_equal(a.positions, b.positions)
 
+    def test_voxel_size_rejects_duration(self):
+        source = cloud([[0, 0, 0], [1, 0, 0]])
+        with self.assertRaisesRegex(ValueError, 'voxel_size_m'):
+            voxel_downsample(source, np.timedelta64(2, 'ns'))
+
     def test_invalid_input_and_budget(self):
         for size in (0, -1, float('nan'), float('inf')):
             with self.subTest(size=size), self.assertRaises(ValueError):
