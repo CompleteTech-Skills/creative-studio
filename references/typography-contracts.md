@@ -43,6 +43,18 @@ Version 1 can grow only by optional fields, so that existing records stay valid.
 such a field means "not stated". A field that needs a new axis or reference states it itself,
 because `conventions` stays fixed. Anything else needs a new `schema_version`.
 
+## Built-in glyph outlines
+
+`scripts/typography_builtin.py` provides `glyph(character)` for each printable ASCII
+character (U+0020 through U+007E). It returns an advance in em units and an immutable
+sequence of closed-by-implication polygon contours in local coordinates. One em is ten
+grid units; +X points right, +Y up, the baseline is y=0, and capitals reach y=0.7 em.
+Descenders can reach y=-0.2 em. Outer rings run counterclockwise and counters clockwise;
+dots and other disconnected ink are separate contours. Space has an advance and no
+contours. Unsupported input is rejected. The original grid drawings and deterministic
+boundary tracing need only the standard library and no system font or downloaded asset.
+This interface supplies individual outlines only; it does not perform layout or extrusion.
+
 ## `typography-layout-spec`
 
 | Field | Meaning |
