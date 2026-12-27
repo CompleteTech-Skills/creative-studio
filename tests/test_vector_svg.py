@@ -53,6 +53,73 @@ class VectorSvgTests(unittest.TestCase):
 
     # ---- CSS, references and work limits
 
+    def test_css_whitespace_in_properties_and_values_is_ascii_only(self):
+        rect = '<rect width="4" height="4" class="ink" {}/>'
+        for style in ('&#160;display:none', 'display&#160;:none'):
+            for body in (rect.format(f'style="{style}"'), f'<style>.ink{{{style}}}</style>' + rect.format('')):
+                with self.subTest(body=body):
+                    self.assertEqual(draw(body).getbbox(), (0, 0, 4, 4))
+        for code, attr in (('SVG_STYLE', 'display="none&#160;"'),
+                           ('SVG_STYLE', 'style="visibility:&#160;hidden"'),
+                           ('SVG_LENGTH', 'transform-origin="2&#160;3"'),
+                           ('SVG_COLOR', 'fill="rgb(255&#160;0 0)"'),
+                           ('SVG_LENGTH', 'stroke="red" stroke-dasharray="0&#160;0"')):
+            with self.subTest(attr=attr):
+                self.refuses(code, parse_svg, svg(rect.format(attr)))
+        self.refuses('SVG_STYLE', parse_svg, svg('<style media="screen&#160;">rect{display:none}</style>'))
+
+    def test_css_geometry_cannot_bypass_root_size_or_transform_checks(self):
+        for declaration in ('min-width:40px', 'max-height:2px', 'inline-size:40px', 'block-size:2px',
+                            '-webkit-transform-origin-x:10px', '-webkit-transform-origin-y:10px'):
+            for data in (svg('', f'viewBox="0 0 20 20" style="{declaration}"'),
+                         svg(f'<style>svg{{{declaration}}}</style>')):
+                with self.subTest(declaration=declaration):
+                    self.refuses('SVG_STYLE', parse_svg, data)
+
+    def test_css_string_sources_and_animated_sources_are_checked(self):
+        for body in ("""<rect style="background:src('other.svg')"/>""",
+                     "<style>rect{mask-image:image('other.png')}</style>",
+                     '<image><set attributeName="src" to="other.png"/></image>'):
+            with self.subTest(body=body):
+                code = 'SVG_SCRIPT' if '<set ' in body else 'SVG_EXTERNAL_REFERENCE'
+                self.refuses(code, parse_svg, svg(body))
+
+    def test_css_declaration_budget_is_shared_with_inline_styles(self):
+        body = '<style>g{fill:red}</style><g style="fill:blue"><rect style="fill:green"/></g>'
+        with patch.dict(vector_svg.LIMITS, css_declarations=3):
+            parse_svg(svg(body))
+        with patch.dict(vector_svg.LIMITS, css_declarations=2):
+            self.refuses('SVG_LIMIT', parse_svg, svg(body))
+
+    def test_collapsed_stroke_curves_charge_samples_before_filtering(self):
+        # A wide stroke requests many samples, but all are closer than the
+        # tolerance and a butt cap at a single point produces no edges.
+        path = '<path d="M0 0C.000001 0 -.000001 0 0 0" fill="none" stroke="red" stroke-width="1000000"/>'
+        self.assertIsNone(draw(path).getbbox())
+        with patch.dict(vector_svg.LIMITS, curve_points=5000):
+            self.assertIsNone(draw(path).getbbox())
+            self.refuses('SVG_LIMIT', draw, path * 2)
+
+    def test_crossing_limit_precedes_scanline_allocation(self):
+        canvas = vector_svg._Canvas(20, 20)
+        image = canvas.new()
+        edges = canvas.edges([[(0, 0), (10, 0), (10, 1), (0, 1)]], vector_svg.IDENTITY)
+        with patch.dict(vector_svg.LIMITS, crossings=31), patch.object(
+                vector_svg, 'int', wraps=int, create=True) as convert:
+            self.refuses('SVG_LIMIT', canvas.paint, image, edges, 'nonzero', (0, 0, 0), 1)
+            convert.assert_not_called()
+
+    def test_dense_crossings_are_batched_without_changing_coverage(self):
+        path = 'M0 0L14 1V4L0 3zM1 1L5 2V3L1 2z'
+        for rule in ('evenodd', 'nonzero'):
+            body = f'<path d="{path}" fill-rule="{rule}"/>'
+            expected = draw(body)
+            with patch.dict(vector_svg.LIMITS, crossing_batch=8), patch.object(
+                    vector_svg, '_spans', wraps=vector_svg._spans) as batches:
+                self.same(draw(body), expected)
+            self.assertGreater(batches.call_count, 4)
+            self.assertLessEqual(max(len(call.args[0]) for call in batches.call_args_list), 8)
+
     def test_fill_box_refused_even_at_default_origin(self):
         for origin in ('', ';transform-origin:0 0'):
             with self.subTest(origin=origin):
@@ -691,7 +758,7 @@ class VectorSvgTests(unittest.TestCase):
         rule = CountingRule(fill=(1, 'red'))
         attributes = {'class': 'a absent ' * 100}
         element = vector_svg._Element(vector_svg.SVG_NS, 'rect', attributes, None, 1)
-        style, _ = vector_svg._style(element, vector_svg.INHERITED, {'.a': rule})
+        style, _ = vector_svg._style(element, vector_svg.INHERITED, {'.a': rule}, iter(()))
         self.assertEqual((style['fill'], rule.applications), ('red', 1))
 
     def test_empty_css_declarations_preserve_earlier_values(self):
@@ -917,6 +984,36 @@ class VectorSvgTests(unittest.TestCase):
                     self.refuses('SVG_FILE', load_svg, path)
                 with patch.object(vector_svg.Path, 'open', side_effect=AssertionError('accessed output path')):
                     self.refuses('SVG_OUTPUT', vector_svg._write_new, path.with_suffix('.png'), b'')
+
+    def test_os_error_details_and_short_writes_do_not_escape(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder, 'art.png')
+            for method, code, action, args in (('is_symlink', 'SVG_FILE', load_svg, (target,)),
+                                               ('open', 'SVG_OUTPUT', vector_svg._write_new, (target, b'png'))):
+                with self.subTest(method=method), patch.object(Path, method, side_effect=OSError(5, 'private-name')):
+                    error = self.refuses(code, action, *args)
+                    self.assertNotIn('private-name', json.dumps(error.report))
+
+            class ShortWrite(io.FileIO):
+                def write(self, data):
+                    return super().write(data[:1])
+
+            with patch.object(Path, 'open', lambda path, mode: ShortWrite(path, mode[0])):
+                self.refuses('SVG_OUTPUT', vector_svg._write_new, target, b'png')
+            self.assertFalse(target.exists())
+
+    def test_argument_errors_return_json_without_echoing_input(self):
+        for arguments in (('inspect', '--file', 'private-name', '--unknown'),
+                          ('render', '--file', 'private-name', '--output', 'out.png', '--dpi', '-1e3')):
+            with self.subTest(arguments=arguments):
+                status, output, errors = self.run_main(*arguments)
+                self.assertEqual((status, output, json.loads(errors)['ok']), (2, '', False))
+                self.assertNotIn('private-name', errors)
+
+    def test_fractional_canvas_rounding_preserves_small_remainders(self):
+        self.assertEqual(draw('', 'width="4.0000001" height="5.0000001"').size, (5, 6))
+        with patch.dict(vector_svg.LIMITS, pixels=20):
+            self.refuses('SVG_LIMIT', draw, '', 'width="4.0000001" height="5"')
 
     def test_file_errors_hide_the_local_path(self):
         with tempfile.TemporaryDirectory(prefix='vector-svg-private-') as folder:

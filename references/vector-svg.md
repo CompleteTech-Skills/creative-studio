@@ -48,16 +48,19 @@ lengths, `auto` or `100%`. With `auto` or `100%`, the size follows the viewBox.
 - DOCTYPE and ENTITY declarations. Some older Illustrator exports have a DOCTYPE line: delete it.
 - `script`, `foreignObject` and event handler attributes, anywhere in the file.
 - Every reference that is not a `#name` in the same file: links, images, `data:` content, CSS
-  `url()`, `@import`, `xml:base` and stylesheets. Both `image-set()` and `-webkit-image-set()`
-  are refused because they can load images from strings. Links cannot have a nonempty `ping` list.
+  `url()`, `@import`, `xml:base` and stylesheets. The reader rejects `image()`, `src()`,
+  `image-set()` and `-webkit-image-set()` because they can load images from strings.
+  Links cannot have a nonempty `ping` list.
 - Files over 16 MiB, 100,000 elements, 64 levels or 200,000 path segments, and drawings that exceed
   a fixed work budget. Each applied style property value is limited to 2,048 characters, including
-  values from SVG presentation attributes. Stylesheets have a budget of 50,000 selectors and
-  200,000 declaration entries. Drawing can visit up to 4 million pixel rows across all fills and
-  strokes, including gaps between contours. Reports have a 64 MiB budget that counts escaped
+  values from SVG presentation attributes. Stylesheets can have up to 50,000 selectors and
+  share a budget of 200,000 declaration entries with inline styles. Across all fills and strokes,
+  drawing can sample up to 4 million curve points, visit 4 million pixel rows including gaps and
+  process 60 million edge crossings. Reports have a 64 MiB budget that counts escaped
   names each time they appear and reserves space for the other fields in each record.
 - CSS beyond `*`, element, `.class` and `#id` selectors. Geometry uses SVG attributes, with inline
-  root dimensions also supported. Use a single supported keyword such as `inline`, `block` or
+  root width and height also supported. Logical sizes and minimum and maximum dimensions
+  are refused. Use a single supported keyword such as `inline`, `block` or
   `none` for `display`. The reader rejects `display: contents`. Use `visible`, `hidden` or `collapse` for `visibility`.
   The `all` shorthand and CSS transforms (including `-webkit-transform`) are refused.
   Use an SVG `transform` attribute. Both `transform-origin` and `-webkit-transform-origin` work.
@@ -66,7 +69,9 @@ lengths, `auto` or `100%`. With `auto` or `100%`, the size follows the viewBox.
 - Media queries on CSS stylesheets. Plain `all`, `screen` and `print` media types can be listed together.
   A sheet applies if the list includes `all` or `screen`, or if no media type is specified.
 
-Animations are never run. The artwork is drawn in its base state.
+Animations are never run. The artwork is drawn in its base state. This reader handles the SVG
+elements and styles described here. It ignores unknown elements and unrelated CSS properties.
+It does not certify the source file for use in a browser.
 
 ## What is drawn
 
