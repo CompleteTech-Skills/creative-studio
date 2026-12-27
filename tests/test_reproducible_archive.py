@@ -103,6 +103,18 @@ class ReproducibleArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             archive.pack(root, ['é', 'e\u0301'], self.base / 'bad.zip', 'zip')
 
+    def test_casefold_normalization_collisions(self):
+        root = self.tree('a')
+        for names in (['\u0390.txt', '\u03aa\u0301.txt'],
+                      ['dir/\u0390/a', 'dir/\u03aa\u0301/b']):
+            for name in names:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            for kind in ('zip', 'tar.gz'):
+                with self.subTest(names=names, kind=kind):
+                    with self.assertRaisesRegex(ValueError, 'colliding'):
+                        archive.pack(root, names, self.base / 'bad', kind)
 
     def test_reserved_device_names_in_all_components(self):
         root = self.tree('a')

@@ -40,6 +40,13 @@ def _epoch():
     return result
 
 
+def _name_keys(part):
+    # Folding can introduce combining marks even when the input is NFC.
+    yield 'direct', unicodedata.normalize('NFD', part.casefold())
+    for form in ('NFC', 'NFD'):
+        yield form, unicodedata.normalize('NFD', unicodedata.normalize(form, part).casefold())
+
+
 def _inventory(root, names, max_members, max_bytes):
     if not isinstance(max_members, int) or not isinstance(max_bytes, int) or max_members < 0 or max_bytes < 0:
         raise ValueError('limits must be nonnegative integers')
@@ -61,16 +68,15 @@ def _inventory(root, names, max_members, max_bytes):
             raise ValueError('member name is not portable') from exc
         if any(is_windows_device_name(part) for part in normalized):
             raise ValueError('member name is not portable')
-        key = canonical.casefold()
-        if key in seen:
+        if name in seen:
             raise ValueError('duplicate or colliding member')
-        seen.add(key)
-        for i in range(1, len(parts) + 1):
-            prefix = '/'.join(normalized[:i]).casefold()
-            original = '/'.join(parts[:i])
-            if prefix in components and components[prefix] != original:
-                raise ValueError('colliding path components')
-            components[prefix] = original
+        seen.add(name)
+        for i, part in enumerate(parts):
+            # Parents have already been checked, so their spelling is unique.
+            parent = '/'.join(parts[:i])
+            for key in _name_keys(part):
+                if components.setdefault((parent, key), part) != part:
+                    raise ValueError('colliding path components')
         path = root
         for part in parts:
             path = path / part
