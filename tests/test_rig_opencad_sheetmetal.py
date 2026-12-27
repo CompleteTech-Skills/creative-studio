@@ -31,8 +31,8 @@ class SheetMetalTests(unittest.TestCase):
         self.assertAlmostEqual(flat.bends[1].x_mm, 30 - setback90 + allowance90 +
                                25 - setback90 - setback45 + allowance45 / 2)
         root = ET.fromstring(to_svg(flat))
-        self.assertEqual(root.attrib['width'], f'{flat.length_mm:.6f}mm')
-        self.assertEqual(root.attrib['height'], '12.000000mm')
+        self.assertEqual(float(root.attrib['width'][:-2]), flat.length_mm)
+        self.assertEqual(float(root.attrib['height'][:-2]), 12)
         ns = {'s': 'http://www.w3.org/2000/svg'}
         self.assertEqual(len(root.findall("s:g[@id='cut']/s:polygon", ns)), 1)
         lines = root.findall("s:g[@id='bend']/s:line", ns)
@@ -40,7 +40,27 @@ class SheetMetalTests(unittest.TestCase):
         for line, bend in zip(lines, flat.bends):
             self.assertAlmostEqual(float(line.attrib['x1']), bend.x_mm, places=5)
             self.assertEqual(line.attrib['y1'], '0')
-            self.assertEqual(line.attrib['y2'], '12.000000')
+            self.assertEqual(float(line.attrib['y2']), 12)
+
+    def test_svg_preserves_small_dimensions_and_near_edge_bends(self):
+        ns = {'s': 'http://www.w3.org/2000/svg'}
+        for width in (5, 1e-7):
+            with self.subTest(width=width):
+                flat = unfold(SheetMetalSpec(1, 0, width,
+                    (Flange(1.0000001, 90, 'up'), Flange(20)), k_factor=0))
+                root = ET.fromstring(to_svg(flat))
+                polygon = root.find("s:g[@id='cut']/s:polygon", ns)
+                points = [tuple(map(float, point.split(',')))
+                          for point in polygon.attrib['points'].split()]
+                line = root.find("s:g[@id='bend']/s:line", ns)
+                x = float(line.attrib['x1'])
+                self.assertLess(points[0][0], x)
+                self.assertLess(x, points[1][0])
+                self.assertEqual(x, flat.bends[0].x_mm)
+                self.assertEqual(points[2][1], width)
+                self.assertEqual(float(line.attrib['y2']), width)
+                self.assertEqual(float(root.attrib['height'][:-2]), width)
+                self.assertEqual(float(root.attrib['viewBox'].split()[3]), width)
 
     def test_invalid_inputs(self):
         valid = (Flange(20, 90, 'up'), Flange(20))
