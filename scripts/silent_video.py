@@ -10,6 +10,7 @@ import codecs
 import copy
 from contextlib import contextmanager, ExitStack
 from fractions import Fraction
+from functools import lru_cache
 import hashlib
 import io
 import json
@@ -19,13 +20,15 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from typing import NamedTuple
+import zlib
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageCms, features
 from atomic_publish import (_rename_no_replace, pinned_directory, private_stage,
                             private_stage_supported)
 from production_contracts import _structural, read_json
@@ -157,7 +160,6 @@ def _read_frame(root, relative, *, index=None):
 
 
 def _image_unchecked(data, expected=None):
-    import io
     # Pillow exposes 16-bit RGB/RGBA PNGs as 8-bit RGB/RGBA. Inspect the
     # encoded IHDR before decoding so this boundary cannot silently discard
     # precision (or round nonopaque 16-bit alpha up to opaque).
@@ -197,6 +199,148 @@ def _image(data, expected=None):
     # Pillow leaks IndexError for a cut-short iCCP chunk after the pixels.
     except (OSError, SyntaxError, IndexError, Image.DecompressionBombError) as exc:
         raise ValueError('invalid or unsafe PNG frame') from exc
+
+
+# PNG stores these times 100000. The values are the ones the PNG specification
+# gives for sRGB; some writers round them differently in the last digits.
+# Allow coarser rounding for gamma, including ImageReady's 0.45.
+SRGB_NUMBERS = {b'gAMA': ((45455,), 1000),
+                b'cHRM': ((31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000), 100)}
+# The mastering and light-level chunks only describe HDR pictures. The second
+# spelling of each is from the draft of the specification.
+COLOR_CHUNKS = {b'sRGB', b'cICP', b'iCCP', b'mDCV', b'mDCv', b'cLLI', b'cLLi', *SRGB_NUMBERS}
+MAX_ICC_BYTES = 1024**2
+
+
+@lru_cache(maxsize=8)
+def _srgb_transforms(profile):
+    """Keep transforms that preserve the reference grid for reuse across frames."""
+    levels = range(0, 256, 15)
+    try:
+        source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        srgb = ImageCms.createProfile('sRGB')
+        relative = ImageCms.Intent.RELATIVE_COLORIMETRIC
+        declared = ImageCms.Intent(ImageCms.getDefaultIntent(source))
+        intents = (relative,) if declared == relative else (relative, declared)
+        transforms = []
+        with Image.new('RGB', (len(levels)**2, len(levels))) as colors:
+            colors.putdata([(r, g, b) for r in levels for g in levels for b in levels])
+            for intent in intents:
+                transform = ImageCms.buildTransform(source, srgb, 'RGB', 'RGB', renderingIntent=intent)
+                if not _colors_match(colors, transform):
+                    return None
+                transforms.append(transform)
+        return tuple(transforms)
+    except (ImageCms.PyCMSError, OSError, TypeError, ValueError):
+        return None
+
+
+def _colors_match(colors, transform):
+    with ImageCms.applyTransform(colors, transform) as converted:
+        with ImageChops.difference(colors, converted) as difference:
+            return all(high <= 2 for _, high in difference.getextrema())
+
+
+def _icc_chunk_transforms(compressed):
+    inflate = zlib.decompressobj()
+    try:
+        profile = inflate.decompress(compressed, MAX_ICC_BYTES)
+    except zlib.error:
+        return None
+    return _srgb_transforms(profile) if inflate.eof else None
+
+
+def _chunk_is_srgb(kind, value):
+    if kind == b'sRGB':
+        return len(value) == 1 and value[0] <= 3
+    if kind == b'cICP':
+        # Code 2 leaves primaries or transfer unspecified. The matrix and
+        # range still have to describe full-range RGB.
+        return (len(value) == 4 and value[0] in (1, 2) and value[1] in (13, 2)
+                and value[2:] == b'\0\1')
+    expected, tolerance = SRGB_NUMBERS.get(kind, ((), 0))
+    return bool(expected) and len(value) == 4*len(expected) and all(
+        abs(int.from_bytes(value[4*i:4*i+4], 'big') - number) <= tolerance
+        for i, number in enumerate(expected))
+
+
+def _png_chunks(data):
+    offset = 8
+    while offset + 8 <= len(data):
+        length, kind = struct.unpack_from('>I4s', data, offset)
+        end = offset + 12 + length
+        yield kind, offset, end
+        if kind == b'IEND':
+            break
+        offset = end
+
+
+def _color_error(index, kind):
+    return ValueError(f'source frame color is not sRGB at index {index} '
+                      f'(PNG {kind.decode()} chunk); convert it to sRGB first')
+
+
+def _check_png_color(data, index):
+    icc_bounds = None
+    view = memoryview(data)
+    for kind, offset, end in _png_chunks(data):
+        if kind == b'iCCP':
+            if icc_bounds is not None:
+                raise ValueError(f'source frame at index {index} has a duplicate PNG iCCP chunk')
+            icc_bounds = (offset + 8, end - 4)
+        elif kind in COLOR_CHUNKS and not _chunk_is_srgb(kind, view[offset + 8:end - 4]):
+            raise _color_error(index, kind)
+    if icc_bounds is None:
+        return ()
+    # A truncated PNG chunk is invalid even when Little CMS is unavailable.
+    start, end = icc_bounds
+    separator = data.find(b'\0', start, end)
+    if end + 4 > len(data) or separator <= start or separator + 2 >= end:
+        raise ValueError('invalid or unsafe PNG frame')
+    if data[separator + 1] != 0:
+        raise _color_error(index, b'iCCP')
+    try:
+        if not features.check_module('littlecms2'):
+            raise ImportError('littlecms2')
+        transforms = _icc_chunk_transforms(view[separator + 2:end])
+    except ImportError as exc:
+        raise ValueError(f'source frame at index {index} (PNG iCCP chunk) '
+                         'requires Pillow with Little CMS support') from exc
+    if transforms is None:
+        raise _color_error(index, b'iCCP')
+    return transforms
+
+
+def _source_image(data, index, expected=None):
+    # Check metadata before Pillow can refuse an oversized ICC profile without
+    # naming the chunk. A profile can still change colors between grid probes.
+    transforms = _check_png_color(data, index)
+    image = _image(data, expected)
+    if transforms:
+        try:
+            for top in range(0, image.height, 64):
+                with image.crop((0, top, image.width, min(top + 64, image.height))) as rows:
+                    if not all(_colors_match(rows, transform) for transform in transforms):
+                        raise _color_error(index, b'iCCP')
+        except ValueError:
+            image.close()
+            raise
+    return image
+
+
+def _encoder_png_parts(data):
+    """Yield contiguous runs of the PNG header, compressed pixels and end chunk."""
+    view = memoryview(data)
+    start, stop = 0, 8
+    for kind, _, end in _png_chunks(data):
+        if kind in (b'IHDR', b'IDAT', b'IEND'):
+            stop = end
+        else:
+            if start < stop:
+                yield view[start:stop]
+            start = end
+    if start < stop:
+        yield view[start:stop]
 
 
 def validate_source(source):
@@ -240,7 +384,7 @@ def build_source(root, frame_paths, fps, origin='synthetic'):
         total += len(data)
         if total > MAX_SOURCE_BYTES:
             raise ValueError('source inventory exceeds byte budget')
-        im = _image(data, size)
+        im = _source_image(data, index, size)
         size = im.size
         im.close()
         frames.append({'index': index, 'path': relative, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)})
@@ -532,15 +676,24 @@ def capabilities(*, ffmpeg=None, ffprobe=None):
 
 
 def _snapshot(request, root, directory):
-    source = request['source']
+    """Check every source frame; with a directory, also write the encoder's copies."""
+    source, written = request['source'], []
     for frame in source['frames']:
         data = _read_frame(root, frame['path'], index=frame['index'])
         if len(data) != frame['bytes'] or hashlib.sha256(data).hexdigest() != frame['sha256']:
             raise ValueError('source frame missing/stale at index '+str(frame['index']))
-        im = _image(data, (source['width'], source['height']))
+        im = _source_image(data, frame['index'], (source['width'], source['height']))
         im.close()
         if directory is not None:
-            (directory / ('%06d.png' % frame['index'])).write_bytes(data)
+            name = '%06d.png' % frame['index']
+            digest, size = hashlib.sha256(), 0
+            with (directory / name).open('wb') as stream:
+                for part in _encoder_png_parts(data):
+                    stream.write(part)
+                    digest.update(part)
+                    size += len(part)
+            written.append({'path': name, 'bytes': size, 'sha256': digest.hexdigest()})
+    return written
 
 
 def _input_snapshot_state(root, expected, *, hash_bytes=True):
@@ -1110,7 +1263,7 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
     pixel_checks = []
     if root is not None:
         _snapshot(request, root, None)
-        from PIL import ImageChops, ImageStat
+        from PIL import ImageStat
         with tempfile.TemporaryDirectory(prefix='silent-pixels-') as tmp:
             for index in sorted({0, expected_count//2, expected_count-1}):
                 output = Path(tmp)/('decoded-%d.png' % index)
@@ -1309,15 +1462,12 @@ def _encode_pinned(request, root, destination, parent_fd, *, ffmpeg=None, ffprob
         raise ValueError('insufficient free storage for bounded snapshot and output')
     with _private_stage(parent_fd) as (stage, source_fd), ExitStack() as input_scope:
         inputs = stage/'frames'; inputs.mkdir()
-        _snapshot(request, root, inputs)
+        expected_inputs = _snapshot(request, root, inputs)
         # The codec and guard use this same held directory, so replacing the
         # public frames basename cannot redirect codec reads away from the guard.
         input_fd = input_scope.enter_context(pinned_directory(inputs))
         input_authority = input_scope.enter_context(directory_capability(input_fd))
         inputs = input_authority.path
-        expected_inputs = [{'path': '%06d.png' % index, 'bytes': frame['bytes'],
-                            'sha256': frame['sha256']}
-                           for index, frame in enumerate(request['source']['frames'])]
         input_state = _input_snapshot_state(inputs, expected_inputs)
         output = stage/('output.partial'+profile['extension'])
         fps = fps_fraction(request['source']['fps'])
