@@ -145,6 +145,50 @@ class NativeLoadLimitTests(unittest.TestCase):
             self.assertEqual(caught.exception.report['code'], 'RIG_BINARY')
             materialize.assert_not_called()
 
+    def test_damaged_npy_headers_are_structured_in_loader_and_cli(self):
+        manifest_path = self.root / 'rig.json'
+        original_manifest = json.loads(manifest_path.read_bytes())
+        path = self.root / original_manifest['geometry']['data']['path']
+        original = path.read_bytes()
+        for version in (1, 2):
+            for damage in ('null', 'dtype'):
+                with self.subTest(version=version, damage=damage):
+                    header = io.BytesIO()
+                    writer = (np.lib.format.write_array_header_1_0 if version == 1
+                              else np.lib.format.write_array_header_2_0)
+                    writer(header, dict(descr='<f4', fortran_order=False, shape=(1,)))
+                    payload = header.getvalue() + b'\x00' * 4
+                    old, new = ((b'(1,)', b'(\x00,1') if damage == 'null'
+                                else (b'<f4', b'<,4'))
+                    self.assertIn(old, payload)
+                    payload = payload.replace(old, new, 1)
+                    output = io.BytesIO()
+                    with zipfile.ZipFile(io.BytesIO(original)) as source, \
+                            zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as target:
+                        replaced = False
+                        for info in source.infolist():
+                            data = source.read(info.filename)
+                            if not replaced and info.filename.endswith('.npy'):
+                                data, replaced = payload, True
+                            target.writestr(info.filename, data)
+                    self.assertTrue(replaced)
+                    path.write_bytes(output.getvalue())
+                    manifest = deepcopy(original_manifest)
+                    manifest['geometry']['data']['sha256'] = sha256(path)
+                    manifest_path.write_text(json.dumps(manifest))
+                    with patch('rig_models._materialize_array', side_effect=AssertionError('array materialized')):
+                        with self.assertRaises(RigError) as caught:
+                            load_rig(self.root)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BINARY')
+                    result = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/rig.py'),
+                                             'validate', '--run-dir', str(self.root)],
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 1)
+                    report = json.loads(result.stdout)
+                    self.assertIs(report['ok'], False)
+                    self.assertEqual(report['error']['code'], 'RIG_BINARY')
+                    self.assertNotIn('Traceback', result.stderr)
+
     def test_pickle_traversal_duplicate_and_bomb_members_fail_before_arrays(self):
         payloads = (
             [('metadata.json', b'{}'), ('../bad.npy', b'unsafe')],

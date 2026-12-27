@@ -15,6 +15,7 @@ from pathlib import Path
 import struct
 import binascii
 from threading import RLock
+import tokenize
 import zipfile
 
 import numpy as np
@@ -358,5 +359,6 @@ def _scan_bundle(path, limits, budget, expected_hash):
             return metadata, headers, snapshot
     except RigError:
         raise
-    except (OSError, ValueError, EOFError, KeyError, TypeError, zipfile.BadZipFile, OverflowError, RuntimeError, struct.error) as exc:
+    except (OSError, ValueError, EOFError, KeyError, TypeError, zipfile.BadZipFile, OverflowError,
+            RuntimeError, struct.error, tokenize.TokenError, SyntaxError) as exc:
         raise RigError('RIG_BINARY', 'Invalid native binary data: ' + str(exc), asset=path.name) from exc
