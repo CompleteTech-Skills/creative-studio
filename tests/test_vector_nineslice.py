@@ -103,8 +103,24 @@ class NineSliceTests(unittest.TestCase):
                         for field in ('chromaticity', 'srgb', 'icc_profile'):
                             self.assertNotIn(field, output.info)
 
-    def test_rejects_16bit_gray_ramp_and_truecolor_transparency(self):
-        for color_type, channels, transparent in [(0, 1, False), (0, 1, True), (2, 3, True)]:
+    def test_rejects_16bit_rgb_before_false_band_detection(self):
+        # The three interior columns differ only in the low byte of red.
+        reds = (0, 32768, 32769, 32770, 65535)
+        greens = (0, 32768, 32768, 32768, 65535)
+        rows = b''.join(b'\0' + b''.join(struct.pack('>HHH', r, g, 0) for r in reds)
+                        for g in greens)
+        header = struct.pack('>IIBBBBB', 5, 5, 16, 2, 0, 0, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            source, out = Path(tmp) / 'source.png', Path(tmp) / 'out'
+            source.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+                               + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+            with self.assertRaisesRegex(ValueError, '16-bit'):
+                ns.pack_nineslice(source, out)
+            self.assertFalse(out.exists())
+
+    def test_rejects_16bit_png_with_explicit_margins(self):
+        for color_type, channels, transparent in [(0, 1, False), (0, 1, True), (2, 3, True),
+                                                   (2, 3, False), (4, 2, False), (6, 4, False)]:
             with self.subTest(color_type=color_type, transparent=transparent), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 source = root / 'source.png'

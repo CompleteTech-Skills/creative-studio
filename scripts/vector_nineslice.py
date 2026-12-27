@@ -10,8 +10,7 @@ margins. This conservative rule cannot infer artistic intent.
 ICC-tagged PNGs must have RGB pixels (or a palette) and a readable RGB ICC profile;
 ICC-tagged grayscale images and incompatible profiles are rejected.
 PNG gamma, chromaticity and sRGB rendering intent are retained.
-PNG inputs with cICP, 16-bit grayscale without an alpha channel, or 16-bit
-color-key transparency are rejected to avoid changing their appearance.
+PNGs with cICP or 16-bit samples are rejected to avoid color or precision loss.
 
 The destination must be new. The metadata records CSS slices in top, right,
 bottom, left order. Append the CSS keyword "fill" when css.fill is true.
@@ -93,10 +92,10 @@ def _png_without_text(data):
 
 
 def _prepare_png_conversion(data, info):
-    # Use IHDR because Pillow can expand gray+alpha to RGBA during decoding.
+    # Read IHDR because Pillow can discard low bytes and create false stretch bands.
     depth, color_type = data[24:26]
-    if depth == 16 and (color_type == 0 or 'transparency' in info):
-        raise ValueError('Unsupported 16-bit grayscale or color-key transparency.')
+    if depth == 16:
+        raise ValueError('16-bit PNG samples are not supported.')
     # Pillow expands 2- and 4-bit gray pixels to L but keeps the original
     # tRNS sample. Match the expanded pixels before converting to RGBA.
     if color_type == 0 and depth in (2, 4) and 'transparency' in info:
