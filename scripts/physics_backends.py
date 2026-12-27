@@ -255,14 +255,18 @@ def _failure_state(code):
     return 'failed-validation'
 
 
-def _new_destination(value):
+def _destination_path(value):
     path = Path(value).absolute()
     require(path.name not in ('', '.', '..'),
             'PHYSICS_PATH', 'Destination requires a portable final directory name.', category='invalid-input')
     path_name(path.name)
     require(path.parent.is_dir(), 'PHYSICS_PATH', 'Create the destination parent explicitly.', category='invalid-input')
     # Normalize ancestors while preserving the leaf: never redirect a racing link.
-    path = path.parent.resolve() / path.name
+    return path.parent.resolve() / path.name
+
+
+def _new_destination(value):
+    path = _destination_path(value)
     require(not os.path.lexists(path), 'PHYSICS_DESTINATION_EXISTS', 'Use a new destination directory.', category='invalid-input')
     return path
 
@@ -2179,27 +2183,33 @@ def export_animation(root, destination, *, format='native-transform-json'):
             'Only exact sampled native-transform-json export is implemented.', category='capability-gap')
     manifest, world, states, _ = _read_cache(root)
     requested = Path(destination).absolute()
-    destination = _new_destination(requested)
+    destination = _destination_path(requested)
     payload = dict(schema_version=1, kind='hatch-physics-transform-animation',
         source_world_sha256=manifest['world_sha256'], source='hash-bound-cache-samples',
         execution_evidence='retained unsigned solver receipt; not a cryptographic identity attestation',
         coordinate_system=world['coordinate_system'], fps=world['fps'], frame_range=world['frame_range'],
         interpolation='none-exact-samples-only', samples=states['samples'], fixture=manifest['fixture'],
         review_status='unreviewed')
-    data = canonical(payload)
-    metadata = canonical(dict(format=format, path='transforms.json', sha256=digest(data), bytes=len(data),
-                              world_sha256=manifest['world_sha256'], fixture=manifest['fixture'], review_status='unreviewed'))
+
+    def build_files():
+        data = canonical(payload)
+        metadata = canonical(dict(format=format, path='transforms.json', sha256=digest(data), bytes=len(data),
+                                  world_sha256=manifest['world_sha256'], fixture=manifest['fixture'], review_status='unreviewed'))
+        return {'transforms.json': data, 'export.json': metadata}
+
     try:
         from physics_publication import DirectoryCleanupError, publish_checked_directory
     except ImportError as exc:
         raise BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
     try:
-        receipt = publish_checked_directory(destination, {'transforms.json': data, 'export.json': metadata})
+        receipt = publish_checked_directory(destination, build_files)
+    except BackendError:
+        raise
     except DirectoryCleanupError as exc:
         receipt = exc.receipt
         cleanup_diagnostic = str(exc.__cause__)
     except FileExistsError as exc:
-        raise BackendError('PHYSICS_DESTINATION_EXISTS', 'A destination created during staging was preserved.', category='invalid-input') from exc
+        raise BackendError('PHYSICS_DESTINATION_EXISTS', 'An existing destination was preserved.', category='invalid-input') from exc
     except (OSError, ValueError) as exc:
         raise BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
     else:
@@ -2210,7 +2220,7 @@ def export_animation(root, destination, *, format='native-transform-json'):
     except OSError:
         current = None
     return dict(status='exported', destination=current, requested_destination=str(requested),
-                cleanup_diagnostic=cleanup_diagnostic, sha256=digest(data), format=format,
+                cleanup_diagnostic=cleanup_diagnostic, sha256=receipt['sha256']['transforms.json'], format=format,
                 sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')
 
 

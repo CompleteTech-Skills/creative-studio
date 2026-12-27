@@ -67,8 +67,7 @@ class DirectoryCleanupError(OSError):
         self.receipt = dict(receipt)
 
 
-def publish_checked_directory(destination, files):
-    """Publish verified bytes; private stages do not isolate hostile same-user races."""
+def _inventory(files):
     expected = {}
     for name, data in files.items():
         path = PurePosixPath(name)
@@ -79,10 +78,23 @@ def publish_checked_directory(destination, files):
         expected[name] = (len(data), hashlib.sha256(data).hexdigest())
     if not expected:
         raise ValueError('Empty publication inventory')
+    return expected
+
+
+def publish_checked_directory(destination, build_files):
+    """Admit, serialize and publish through one pinned parent."""
     committed = False
     receipt = None
     try:
         with pinned_directory_fd(destination.parent) as parent:
+            try:
+                os.stat(destination.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileExistsError(errno.EEXIST, 'Destination already exists', destination.name)
+            files = build_files()
+            expected = _inventory(files)
             with private_stage_fd(parent, prefix='.physics-export-') as stage:
                 os.mkdir('payload', 0o700, dir_fd=stage)
                 payload = os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
@@ -107,7 +119,8 @@ def publish_checked_directory(destination, files):
                     named = os.stat('payload', dir_fd=stage, follow_symlinks=False)
                     if not os.path.samestat(held, named):
                         raise OSError(errno.ESTALE, 'verified publication payload name changed')
-                    receipt = {'identity': (held.st_dev, held.st_ino)}
+                    receipt = {'identity': (held.st_dev, held.st_ino),
+                               'sha256': {name: digest for name, (_, digest) in expected.items()}}
                     rename_no_replace_at(stage, 'payload', parent, destination.name)
                     committed = True
                 finally:

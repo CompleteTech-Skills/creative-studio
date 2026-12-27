@@ -42,6 +42,7 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(list(next(self.root.glob('.physics-export-*')).iterdir()), [])
         self.assertEqual(hashlib.sha256(data).hexdigest(), manifest['sha256'])
         self.assertEqual(len(data), manifest['bytes'])
+        self.assertEqual(report['sha256'], manifest['sha256'])
 
     def test_outer_stage_replaced(self):
         rename = publication.rename_no_replace_at
@@ -123,6 +124,32 @@ class PublicationTests(unittest.TestCase):
                         self.export()
                 self.assertFalse(self.dest.exists())
 
+    def test_dangling_link_at_admission_prevents_staging(self):
+        def pin(path):
+            self.dest.symlink_to('missing')
+            return atomic_publish.pinned_directory_fd(path)
+
+        with patch.object(publication, 'pinned_directory_fd', side_effect=pin):
+            with self.assertRaises(physics.BackendError) as error:
+                self.export()
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_DESTINATION_EXISTS')
+        self.assertEqual(list(self.root.iterdir()), [self.dest])
+        self.assertEqual(os.readlink(self.dest), 'missing')
+
+    def test_serialization_error_keeps_schema_code(self):
+        canonical = physics.canonical
+
+        def reject(value):
+            if isinstance(value, dict) and value.get('kind') == 'hatch-physics-transform-animation':
+                raise physics.BackendError('PHYSICS_SCHEMA', 'Invalid animation')
+            return canonical(value)
+
+        with patch.object(physics, 'canonical', side_effect=reject):
+            with self.assertRaises(physics.BackendError) as error:
+                self.export()
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_SCHEMA')
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_racing_destination_survives(self):
         rename = publication.rename_no_replace_at
         def compete(source_fd, source, dest_fd, dest):
@@ -195,6 +222,28 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(report['requested_destination'], str(self.dest))
         self.assertTrue((original / 'out' / 'transforms.json').is_file())
         self.assertEqual(list(replacement.iterdir()), [])
+
+    def test_parent_replaced_during_serialization(self):
+        parent = self.root / 'run'
+        parent.mkdir()
+        self.dest = parent / 'out'
+        archived = self.root / 'archived'
+        canonical = physics.canonical
+
+        def rotate(value):
+            if isinstance(value, dict) and value.get('kind') == 'hatch-physics-transform-animation':
+                parent.rename(archived)
+                parent.mkdir()
+            return canonical(value)
+
+        with patch.object(physics, 'canonical', side_effect=rotate):
+            report = self.export()
+        self.assertEqual(list(parent.iterdir()), [])
+        self.assertTrue((archived / 'out' / 'transforms.json').is_file())
+        self.assertTrue((archived / 'out' / 'export.json').is_file())
+        self.assertEqual(report['status'], 'exported')
+        self.assertIsNone(report['destination'])
+        self.assertEqual(report['requested_destination'], str(self.dest))
 
     def test_parent_moved_during_publication(self):
         parent = self.root / 'parent'
