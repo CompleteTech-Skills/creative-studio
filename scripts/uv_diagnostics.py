@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-import statistics
+from fractions import Fraction
 from collections import defaultdict
 
 from rig_errors import require
@@ -12,36 +12,46 @@ def _cross(a, b, c):
     return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
 
 
-def _intersection_area(a, b):
-    # Clip a against the three oriented half-planes of b.
-    polygon = list(a)
-    orientation = 1 if _cross(*b) > 0 else -1
-    for i in range(3):
-        p, q = b[i], b[(i+1) % 3]
-        result = []
-        if not polygon:
-            return 0.0
-        previous = polygon[-1]
-        dp = orientation * _cross(p, q, previous)
-        for current in polygon:
-            dc = orientation * _cross(p, q, current)
-            if (dc >= 0) != (dp >= 0):
-                t = dp / (dp-dc)
-                result.append((previous[0]+t*(current[0]-previous[0]),
-                               previous[1]+t*(current[1]-previous[1])))
-            if dc >= 0:
-                result.append(current)
-            previous, dp = current, dc
-        polygon = result
-    if len(polygon) < 3:
-        return 0.0
-    # Fan areas avoid cancellation from large absolute UV offsets.
-    return abs(sum(_cross(polygon[0], polygon[i], polygon[i+1])
-                   for i in range(1, len(polygon)-1))) / 2
+def _orientation(a, b, c):
+    """Sign of the exact determinant of the input floats."""
+    left = (b[0]-a[0]) * (c[1]-a[1])
+    right = (b[1]-a[1]) * (c[0]-a[0])
+    determinant = left - right
+    # The filter covers rounding in the differences and products. Subnormal
+    # results also take the exact path, where relative error bounds fail.
+    if abs(determinant) > max(1e-300, 3.3306690738754716e-16 * (abs(left) + abs(right))):
+        return 1 if determinant > 0 else -1
+    ax, ay = map(Fraction, a)
+    bx, by = map(Fraction, b)
+    cx, cy = map(Fraction, c)
+    exact = (bx-ax)*(cy-ay) - (by-ay)*(cx-ax)
+    return (exact > 0) - (exact < 0)
+
+
+def _overlaps(a, b):
+    # The separating-axis test with strict interior intersection distinguishes
+    # shared edges and points from arbitrarily small positive-area overlaps.
+    for triangle, other in ((a, b), (b, a)):
+        winding = _orientation(*triangle)
+        if not winding:
+            return False
+        for i in range(3):
+            if all(winding * _orientation(triangle[i], triangle[(i+1) % 3], p) <= 0
+                   for p in other):
+                return False
+    return True
 
 
 def _stats(values):
-    return dict(min=min(values), median=statistics.median(values), max=max(values)) if values else None
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    median = ordered[mid] if len(ordered) % 2 else ordered[mid-1] + (ordered[mid] - ordered[mid-1]) / 2
+    result = dict(min=ordered[0], median=median, max=ordered[-1])
+    require(all(math.isfinite(value) for value in result.values()),
+            'UV_INVALID', 'UV statistics exceed the numeric range.')
+    return result
 
 
 def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
@@ -126,7 +136,7 @@ def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
         for i, box in enumerate(boxes):
             x0, y0, x1, y1 = cell(box[0], 0), cell(box[1], 1), cell(box[2], 0), cell(box[3], 1)
             ranges.append((x0, y0, x1, y1))
-            if _cross(*uv_triangles[i]) == 0:
+            if _orientation(*uv_triangles[i]) == 0:
                 continue
             if (x1-x0+1)*(y1-y0+1) > 64:
                 large.append(i)
@@ -139,11 +149,11 @@ def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
             for b in range(len(boxes)):
                 if a == b or (b in large_set and b < a):
                     continue
-                if _cross(*uv_triangles[b]) == 0:
+                if _orientation(*uv_triangles[b]) == 0:
                     continue
                 if boxes[a][2] <= boxes[b][0] or boxes[b][2] <= boxes[a][0] or boxes[a][3] <= boxes[b][1] or boxes[b][3] <= boxes[a][1]:
                     continue
-                overlaps += _intersection_area(uv_triangles[a], uv_triangles[b]) > 0
+                overlaps += _overlaps(uv_triangles[a], uv_triangles[b])
         for (x, y), members in grid.items():
             for j, a in enumerate(members):
                 for b in members[j+1:]:
@@ -151,7 +161,7 @@ def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
                         continue
                     if boxes[a][2] <= boxes[b][0] or boxes[b][2] <= boxes[a][0] or boxes[a][3] <= boxes[b][1] or boxes[b][3] <= boxes[a][1]:
                         continue
-                    overlaps += _intersection_area(uv_triangles[a], uv_triangles[b]) > 0
+                    overlaps += _overlaps(uv_triangles[a], uv_triangles[b])
     return dict(id=mesh.id, status='ok', islands=islands,
                 out_of_range_ratio=outside/len(referenced) if referenced else 0.0,
                 flipped_triangles=flipped, degenerate_uv_triangles=deg_uv,

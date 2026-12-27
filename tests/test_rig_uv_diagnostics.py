@@ -59,6 +59,58 @@ class UVTests(unittest.TestCase):
         mesh.triangles = np.tile(np.array([[0, 1, 2]]), (100, 1))
         self.assertEqual(inspect_uvs(mesh)['overlapping_triangle_pairs'], 4950)
 
+    def test_shared_edge_and_tiny_overlap_in_both_paths(self):
+        for wide in (False, True):
+            for reverse in (False, True):
+                for overlaps in (False, True):
+                    with self.subTest(wide=wide, reverse=reverse, overlaps=overlaps):
+                        mesh = square()
+                        mesh.attributes['TEXCOORD_0'] = np.array([
+                            [0., 0.], [.8, 0.], [.2, .25],
+                            [.8, 1e-14] if overlaps else [0., 1.]])
+                        faces = [[0, 1, 2], [0, 2, 3]]
+                        if reverse:
+                            faces.reverse()
+                        if wide:
+                            faces.extend([[0, 0, 0]] * 4096)
+                        mesh.triangles = np.array(faces)
+                        self.assertEqual(inspect_uvs(mesh)['overlapping_triangle_pairs'], int(overlaps))
+
+    def test_large_finite_stretch_serializes(self):
+        mesh = square()
+        mesh.positions *= 1e-154
+        report = inspect_uvs(mesh)
+        self.assertAlmostEqual(report['area_stretch']['median'] / 1e308, 1.)
+        json.dumps(report, allow_nan=False)
+
+    def test_cli_large_finite_stretch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'small.obj'
+            path.write_text("""o tiny
+v 0 0 0
+v 1e-154 0 0
+v 1e-154 1e-154 0
+v 0 1e-154 0
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+f 1/1 2/2 3/3
+f 1/1 3/3 4/4
+o normal
+v 0 0 0
+v 1 0 0
+v 0 1 0
+f 5/1 6/2 7/4
+""")
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/model3d.py'),
+                                     'check-uvs', '--file', str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout, parse_constant=lambda x: self.fail(x))
+            ratios = [m['area_stretch']['median'] for m in report['meshes']]
+            self.assertTrue(any(value > 1e307 for value in ratios))
+            json.dumps(report, allow_nan=False)
+
     def test_cli_glb(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'square.glb'
