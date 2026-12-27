@@ -22,21 +22,21 @@ For a cast performing in scenes, use `scripts/production.py` and the separate pr
 - **Import existing artwork:** use `import-source` with an explicit origin and ordered image, strip or frame source. Imports never become imagegen output. Validate and visually review them. See [sources and identity](references/sources-and-identity.md) for the complete import-and-review recipe, reference roles and structured identity specification.
 - **Decompose one existing character:** read [character decomposition](references/character-decomposition.md) and use `decompose`. Automatic geometry does not establish component meaning: supply semantic annotations or correct the local review desk, and preserve unassigned regions, uncertainty and review status. Enable assisted reconstruction explicitly, retain original extracted pixels and never label inferred artwork as source evidence. Export separately from the fixed Codex pet package; use `decompose-prepare` to reuse components in a new generation run.
 - **Develop/test:** use labeled synthetic fixtures. A fixture receipt tests the gate; it is not production artwork acceptance. Never relabel fixtures as user artwork or model output.
-- **Rig a genuine 3D model:** read [the rig workflow](references/rig-workflow.md) and use the separate `python scripts/hatch.py rig ...` workflow. Import GLB/glTF, OBJ or a packed Blender project and preserve original bytes. Canonical coordinates are right-handed, +Y up, +Z forward, meters, XYZW quaternions and seconds. Automatic fitting is an uncertain suggestion until corrected or reviewed. A 2D component or painted depth cue is not a mesh.
+- **Rig a genuine 3D model:** read [the rig workflow](references/rig-workflow.md) and use `python scripts/hatch.py rig ...` for GLB/glTF, OBJ or packed Blender meshes, preserving original bytes (right-handed, +Y up, +Z forward, meters, XYZW, seconds). Auto-fitting needs review; a 2D component or depth cue is not a mesh.
 
 ## Rig, animate and verify 3D characters
 
-Read [the rig workflow](references/rig-workflow.md) before the first `rig` command. For a new unrigged mesh, run `rig doctor`, `templates list`, `import`, `analyze`, `auto`, `weights`, `validate` and `test-motion` in that order. Preserve an imported compatible skeleton unless replacement is explicit. Skeletal corrections invalidate dependent weights, clips and review. Bind every receipt to the current rig hash and exact evidence files, and never fabricate visual approval from successful numerical tests.
+Read [the rig workflow](references/rig-workflow.md) before the first `rig` command (`rig doctor`, `templates list`, `import`, `analyze`, `auto`, `weights`, `validate`, `test-motion` in order for unrigged meshes). Preserve compatible skeletons unless replacing explicitly; skeletal edits invalidate weights, clips and review. Bind receipts to the current rig hash and evidence; numerical tests never replace visual approval.
 
-Run `python scripts/doctor.py` before unfamiliar workflows; `capabilities` lists bounded interfaces. Use [workflow](references/workflow.md) for lifecycle commands. Unsupported formats, policies and excessive allocations must fail clearly.
+Run `python scripts/doctor.py` before unfamiliar workflows (`capabilities` lists interfaces); see [workflow](references/workflow.md) for lifecycle commands. Unsupported formats, policies and allocations must fail clearly.
 
 ## Select expanded character states
 
-Read [state selection](references/state-selection.md) before compiling. Discover definitions with `python scripts/hatch.py states list`, `states search`, `states show`, `states packs` and `states archetypes`, then compile a bounded subset with `states compile` before `prepare`. Every catalog entry is a definition, not generated artwork. Never generate the Complete Character Studio as one atlas. Expanded profiles are custom exports; they do not extend Codex's fixed nine rows.
+Read [state selection](references/state-selection.md) before compiling. Discover definitions with `python scripts/hatch.py states` (`list`, `search`, `show`, `packs`, `archetypes`), then run `states compile` on a bounded subset before `prepare`. Catalog entries are definitions, not artwork; never generate the Complete Character Studio as one atlas. Expanded profiles are custom exports and do not extend Codex's nine rows.
 
 ## Select and preserve visual style
 
-Read [style selection](references/style-selection.md) before preparing a run. Enumerate presets with `python scripts/hatch.py styles`, inspect one with `style --style-preset ID`, and select a stable ID with `--style-preset`. Resolve the style once: keep `pet_request.json.resolved_style`, its version/hash and exact contract unchanged through generation, retries, repair, resume and restoration. Explicit requirements, approved identity and the profile contract take precedence. Never restyle an imported base or label it generated because a preset was requested.
+Read [style selection](references/style-selection.md) before preparing a run. List presets with `python scripts/hatch.py styles`, inspect with `style --style-preset ID`, and pass `--style-preset`. Resolve once and keep `pet_request.json.resolved_style` (version/hash/contract) unchanged across generation, retries, repair, resume and restore. Explicit requirements, approved identity and profile contracts take precedence; never restyle an imported base or label it generated.
 
 ## Execute and preserve evidence
 
@@ -49,7 +49,7 @@ Read [style selection](references/style-selection.md) before preparing a run. En
 
 ## Produce and reuse a cast
 
-Read [cast production](references/cast-production.md) for the eight steps from identities to selective repair. Run `coverage` before generation and do not generate every combination. Keep one shared, versioned cast with exact provenance; hold character scale fixed and planted contacts stable. Treat offline masters as authoritative and browser timing as a preview. Bind final reviews to the completed shot manifest and actual rendered frames. Fixture success, metrics and synthetic receipts never stand in for production artwork review.
+Read [cast production](references/cast-production.md) for the eight steps from identities to selective repair. Run `coverage` first without generating every combination. Keep one versioned cast with provenance, fixed scale and stable planted contacts. Offline masters are authoritative (browser timing is preview); bind final reviews to the shot manifest and rendered frames. Fixtures, metrics and synthetic receipts never replace artwork review.
 
 ## Recovery and operational scope
 
@@ -94,8 +94,10 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 - [Style catalog](references/style-catalog.md): complete IDs, aliases, modifiers, compatibility and extension schema.
 - [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
 - [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
+- [Comic bubbles](references/vfx2d-bubbles.md) covers speech, thought and shout bubbles with wrapped lettering and tails.
 - [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
 - [Character decomposition](references/character-decomposition.md): image-to-layers workflow, masks, correction, reconstruction and reuse.
+- [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie export profiles and 9-slice UI packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
 - [Portability and operations](references/portability-and-operations.md): limits, stale work, delegation, cleanup, schema migration, archives and restore.
 - See the [local artifact cache](references/studio-artifact-cache.md) for storing and restoring finished build outputs from Python.
 - [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
@@ -104,18 +106,19 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 - [Ten uses](references/additional-uses.md): inputs, semantics, constraints, commands and external requirements.
 - [Profiles and exports](references/profiles-and-exports.md), [QA rubric](references/qa-rubric.md), [Codex contract](references/codex-pet-contract.md), [default animation table](references/animation-rows.md).
 - [Traceability](references/traceability.md): L01–L10 / I01–I10 / U01–U10 and validation evidence.
-- [3D rigging](references/3d-rigging.md): contracts, commands, API, limits and troubleshooting.
+- [3D rigging](references/3d-rigging.md): contracts, commands, API, limits and troubleshooting. See [Import native 3D frames into 2D runs](references/rig-2d-bridge.md).
 - [Continuity replay timelines](references/continuity-temporal.md): timeline prerequisite and unmeasured storage limits.
 - [Production contracts](references/production-contracts.md), [operations](references/production-operations.md), [rendering and editor handoff](references/production-rendering.md), [pilot recipe and migration](references/production-pilot.md).
+- [Silent video export](references/silent-video.md) covers PNG color checks and movie verification.
 - [Production traceability](references/production-traceability.md): P01–P15; [current validation](references/production-validation.md) and [demonstration index](examples/production-pilot/README.md).
 
 ## 3D document foundations
 
 Read [3D foundations](references/3d-foundations.md) before authoring separately versioned 3D documents. Each bounded foundation validates its own contracts; none is a complete generator, editor, scheduler or renderer.
 
-- **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md).
+- **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md) and [pose editing](references/3d-animation-poses.md).
 - **Scenes:** `python scripts/scene3d_contracts.py PROJECT_ROOT` and `python scripts/scene3d_edit.py`; see [Scene3D contracts](references/scene3d-contracts.md) and [service](references/scene3d-service.md).
-- **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`; see [Model3D contracts](references/model3d-contracts.md), [mesh foundation](references/model3d/mesh-foundation.md), and [collider vertex limit prerequisite and status](references/model3d/collider-vertex-limit-status.md).
+- **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`; see [Model3D contracts](references/model3d-contracts.md), [mesh foundation](references/model3d/mesh-foundation.md), [PLY Python interface](references/model3d/ply.md), and [collider vertex limit prerequisite and status](references/model3d/collider-vertex-limit-status.md).
 - **Cinematics:** `python scripts/cinematics3d_contracts.py --validate FILE`; see [cinematic contracts](references/cinematics3d-contracts.md).
 - Use [studio gaffer rigs](references/lookdev-gaffer.md) to size and power lights from a subject's world bounding box.
 

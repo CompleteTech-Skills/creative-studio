@@ -116,6 +116,50 @@ class SkillQuality(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.assertIn(expected, guide)
 
+    def test_merged_reference_links_and_condensed_guides_stay_intact(self):
+        for marker in ("<<<<<<<", "=======", ">>>>>>>"):
+            self.assertNotIn(marker, TEXT)
+        size = len(TEXT.encode("utf-16-le")) // 2
+        self.assertLess(size, 15_000)
+        reference_map = section("Reference map")
+        for expected in (
+            "](references/vfx2d-bubbles.md)",
+            "](references/vector-rig2d-contracts.md)",
+            "scripts/vector_rig2d.py validate --file",
+            "](references/portability-and-operations.md)",
+            "delegation, cleanup",
+            "](references/rig-2d-bridge.md)",
+            "](references/silent-video.md)",
+        ):
+            with self.subTest(reference_map=expected):
+                self.assertIn(expected, reference_map)
+        foundations = section("3D document foundations")
+        for expected in ("](references/3d-animation-poses.md)", "](references/model3d/ply.md)"):
+            with self.subTest(foundations=expected):
+                self.assertIn(expected, foundations)
+        for guide, snippets in (
+            ("references/rig-workflow.md", (
+                "Canonical coordinates are right-handed, +Y up, +Z forward, meters, XYZW quaternions and seconds.",
+                "Never fabricate visual approval from successful numerical tests.",
+            )),
+            ("references/state-selection.md", (
+                "Never build or generate the Complete Character Studio as one atlas.",
+                "Expanded profiles are custom exports; they do not extend Codex's fixed nine rows.",
+            )),
+            ("references/style-selection.md", (
+                "pet_request.json.resolved_style",
+                "do not restyle it or label it generated because a preset was requested.",
+            )),
+            ("references/cast-production.md", (
+                "Browser timing is a preview; offline masters are authoritative.",
+                "metrics and synthetic receipts cannot stand in for production artwork review.",
+            )),
+        ):
+            content = (ROOT / guide).read_text(encoding="utf-8")
+            for snippet in snippets:
+                with self.subTest(guide=guide, snippet=snippet):
+                    self.assertIn(snippet, content)
+
     def test_listed_scripts_run(self):
         table = rows("Available Scripts")
         self.assertTrue(table)
