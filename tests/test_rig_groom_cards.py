@@ -85,6 +85,23 @@ class GroomCardsTests(unittest.TestCase):
             groom_cards.generate_geometry(loop(1e-8))
         groom_cards.generate_geometry(loop(1e-6))
 
+    def test_float32_duplicate_ribbon_quad(self):
+        # Reversing the row order switches diagonals, so no triangle repeats.
+        def returning(x, twist=0):
+            xy = [(4, 4), (4, 5), (4, 6), (6, 6), (6, 9), (x, 9), (x, 5), (x, 4)]
+            return guide(spline='catmull-rom', segments=7, twist_rad=twist,
+                         width_profile=[.25, .25], control_points=[[a, b, 4] for a, b in xy])
+
+        with self.assertRaisesRegex(ValueError, 'duplicate float32 quad'):
+            groom_cards.generate_geometry(returning(4.00000001))
+        groom_cards.generate_geometry(returning(4.000001))
+
+        # With a full turn the same corners are noncoplanar. The two
+        # diagonals then give distinct surfaces.
+        mesh = groom_cards.generate_geometry(returning(4, math.tau)).meshes[0]
+        rows = mesh.positions.astype(np.float32).reshape(-1, 2, 3)
+        np.testing.assert_array_equal(rows[:2], rows[-2:][::-1])
+
     def test_duplicate_ribbon_faces_in_different_vertex_order(self):
         # A half turn exchanges the ribbon edges on the return trip.
         # The last strip repeats the first with cyclically permuted corners.

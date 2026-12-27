@@ -11,7 +11,7 @@ uniform in spline parameter, not arc length. Tube seams duplicate vertices.
 For tubes, twist per segment must be less than one cross-section side angle;
 increase segments when a guide exceeds that limit. Float32 intersection
 checks cover each strip and its immediate neighbors. Duplicate float32
-triangles are rejected across the entire mesh.
+triangles and duplicate planar quads are rejected across the entire mesh.
 """
 from __future__ import annotations
 
@@ -168,6 +168,25 @@ def _check_strip_triangles(rows, triangles):
     _check_edge_faces(pairs, [(u + stride, v + stride) for u, v in edges if v >= stride], faces)
 
 
+def _check_duplicate_faces(portable, triangles):
+    # Give equal exported positions the same index, including at tube seams.
+    positions, position_ids = np.unique(portable, axis=0, return_inverse=True)
+    face_ids = position_ids[triangles]
+    face_keys = np.sort(face_ids, axis=1)
+    if len(np.unique(face_keys, axis=0)) != len(triangles):
+        raise ValueError('Guide produces a duplicate float32 triangle')
+
+    # Each pair (a, b, c), (b, d, c) covers the same surface with either
+    # diagonal only if all four corners are coplanar. Test repeated sets exactly.
+    quads = np.column_stack((face_ids[::2], face_ids[1::2, 1]))
+    keys, counts = np.unique(np.sort(quads, axis=1), axis=0, return_counts=True)
+    for key in keys[counts > 1]:
+        a, b, c, d = map(_exact_point, positions[key])
+        normal = _cross(_difference(b, a), _difference(c, a))
+        if _dot(normal, _difference(d, a)) == 0:
+            raise ValueError('Guide produces a duplicate float32 quad')
+
+
 def _sample(points, spline, t):
     if spline == 'cubic':
         a, b, c, d = points
@@ -317,12 +336,7 @@ def generate_geometry(guide):
             or np.any(np.sum(face_normals * portable_normals, axis=1) <= 0)):
         raise ValueError('Guide produces degenerate geometry')
     _check_strip_triangles(rows, triangles)
-    # Give equal exported positions the same index, including at tube seams.
-    # Sorting each triple makes coincident faces independent of winding.
-    _, position_ids = np.unique(portable, axis=0, return_inverse=True)
-    face_keys = np.sort(position_ids[triangles], axis=1)
-    if len(np.unique(face_keys, axis=0)) != len(triangles):
-        raise ValueError('Guide produces a duplicate float32 triangle')
+    _check_duplicate_faces(portable, triangles)
     normals = np.zeros_like(positions)
     for corner in range(3):
         np.add.at(normals, triangles[:, corner], face_normals)
