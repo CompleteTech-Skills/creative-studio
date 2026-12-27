@@ -1,9 +1,11 @@
 import io
+import array
 import math
 import struct
 import sys
 from pathlib import Path
 import unittest
+from unittest import mock
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -27,7 +29,7 @@ class SoundscapeTests(unittest.TestCase):
                                           wav.getframerate(), wav.getnframes()),
                                          (channels, 2, 8000, 16000))
                         raw = wav.readframes(wav.getnframes())
-                    samples = struct.unpack('<' + 'h' * (len(raw) // 2), raw)
+                    samples = struct.unpack('=' + 'h' * (len(raw) // 2), raw)
                     for channel in range(channels):
                         values = samples[channel::channels]
                         self.assertLess(abs(sum(values) / len(values)), 1)
@@ -38,6 +40,29 @@ class SoundscapeTests(unittest.TestCase):
                         internal = diffs[:len(values) - 1]
                         self.assertLessEqual(seam, max(internal))
                         self.assertLessEqual(seam, 5 * math.sqrt(sum(x*x for x in internal) / len(internal)) + 2)
+
+    def test_big_endian_host_writes_little_endian_data(self):
+        expected = self.render(channels=2)
+        native_array = array.array
+        native_byteorder = sys.byteorder
+
+        def big_endian_array(*args):
+            result = native_array(*args)
+            if native_byteorder == 'little':
+                result.byteswap()
+            return result
+
+        with mock.patch('array.array', side_effect=big_endian_array), \
+                mock.patch.object(sys, 'byteorder', 'big'):
+            actual = self.render(channels=2)
+
+        # The writer emits a fixed WAV header followed by the PCM data chunk.
+        self.assertEqual(actual[:44], expected[:44])
+        self.assertEqual(actual[44:], expected[44:])
+        with wave.open(io.BytesIO(expected), 'rb') as wav:
+            native = wav.readframes(wav.getnframes())
+        samples = struct.unpack('=' + 'h' * (len(native) // 2), native)
+        self.assertEqual(actual[44:], struct.pack('<' + 'h' * len(samples), *samples))
 
     def test_invalid_parameters(self):
         base = dict(kind='wind', duration=1, sample_rate=8000, channels=1,

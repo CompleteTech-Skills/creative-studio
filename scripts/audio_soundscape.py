@@ -10,7 +10,6 @@ import array
 import io
 import math
 import random
-import sys
 import wave
 
 
@@ -71,8 +70,6 @@ def synthesize_wav(kind, *, duration, sample_rate, channels, seed, overlap=0.1):
     scale = 0.8 * 32767 / peak if peak else 0
     pcm = array.array('h', (round(tracks[channel][frame] * scale)
                             for frame in range(frames) for channel in range(channels)))
-    if sys.byteorder != 'little':
-        pcm.byteswap()
     output = io.BytesIO()
     with wave.open(output, 'wb') as wav:
         wav.setnchannels(channels)
