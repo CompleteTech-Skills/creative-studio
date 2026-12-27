@@ -114,17 +114,21 @@ def _wav(root, ref, rate):
         with wave.open(str(path), 'rb') as wav:
             if wav.getframerate() != rate or wav.getnchannels() not in (1, 2) or wav.getsampwidth() not in (1, 2, 3, 4):
                 raise ValueError('WAV must be mono or stereo PCM at the scene sample rate')
-            remaining = wav.getnframes() * wav.getnchannels() * wav.getsampwidth()
+            frame_size = wav.getnchannels() * wav.getsampwidth()
+            # wave rounds getnframes() down, so inspect the declared chunk size.
+            remaining = wav._data_chunk.chunksize
+            if remaining % frame_size:
+                raise ValueError('WAV data ends in a partial frame')
             if remaining == 0 or remaining > MAX_WAV_BYTES:
                 raise ValueError('WAV data size exceeds limit or is empty')
             while remaining:
-                frames = min(4096, (remaining // (wav.getnchannels() * wav.getsampwidth())))
+                frames = min(4096, remaining // frame_size)
                 data = wav.readframes(frames)
-                if not data or len(data) != frames * wav.getnchannels() * wav.getsampwidth():
+                if not data or len(data) != frames * frame_size:
                     raise ValueError('truncated WAV data')
                 remaining -= len(data)
         return size
-    except (OSError, EOFError, wave.Error) as exc:
+    except (OSError, EOFError, RuntimeError, wave.Error) as exc:
         raise ValueError(f'cannot decode WAV: {ref}') from exc
 
 

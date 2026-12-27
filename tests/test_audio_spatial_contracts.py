@@ -2,6 +2,7 @@ import copy
 import json
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
@@ -64,6 +65,31 @@ class SpatialTests(unittest.TestCase):
         (self.root / 'source.wav').write_bytes(b'not a wave')
         with self.assertRaises(ValueError):
             self.validate(scene())
+
+    def test_pcm_data_must_contain_complete_frames(self):
+        def make_wav(data, declared):
+            fmt = struct.pack('<HHIIHH', 1, 2, 48000, 192000, 4, 16)
+            body = b'WAVEfmt ' + struct.pack('<I', len(fmt)) + fmt
+            body += b'data' + struct.pack('<I', declared) + data
+            return b'RIFF' + struct.pack('<I', len(body)) + body
+
+        for data, declared in ((b'\0' * 6, 6), (b'\0' * 4, 8)):
+            with self.subTest(declared=declared):
+                (self.root / 'source.wav').write_bytes(make_wav(data, declared))
+                with self.assertRaises(ValueError):
+                    self.validate(scene())
+
+    def test_cli_rejects_chunk_outside_riff_cleanly(self):
+        spec = self.root / 'scene.json'
+        spec.write_text(json.dumps(scene()))
+        (self.root / 'source.wav').write_bytes(
+            b'RIFF' + struct.pack('<I', 12) + b'WAVEJUNK' + struct.pack('<I', 100))
+        result = subprocess.run(
+            [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py'),
+             'validate', '--file', str(spec)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('validation failed:', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
 
     def test_cli_without_site_packages(self):
         spec = self.root / 'scene.json'; spec.write_text(json.dumps(scene()))
