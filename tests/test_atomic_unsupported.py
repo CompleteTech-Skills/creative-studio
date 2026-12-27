@@ -60,6 +60,41 @@ class UnsupportedRenameTests(unittest.TestCase):
                 for fd in live:
                     real_close(fd)
 
+    def test_interrupted_ancestry_stat_closes_both_descriptors(self):
+        if os.name == 'nt':
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            source.mkdir()
+            with (mock.patch.object(os, 'O_PATH', os.O_RDONLY, create=True),
+                  mock.patch.object(os, 'open', side_effect=[31, 32]),
+                  mock.patch.object(os, 'fstat', side_effect=[root.stat(), KeyboardInterrupt]),
+                  mock.patch.object(os, 'close') as close,
+                  self.assertRaises(KeyboardInterrupt)):
+                atomic._destination_inside_source(source, root / 'target', None, None)
+            self.assertCountEqual(close.call_args_list, [mock.call(31), mock.call(32)])
+
+    def test_directory_target_with_trailing_slashes_checks_its_parent(self):
+        if os.name == 'nt':
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            source.mkdir()
+            library = mock.Mock(renameat2=FailedOperation(errno.EINVAL))
+            with (mock.patch.object(atomic.sys, 'platform', 'linux'),
+                  mock.patch.object(ctypes, 'CDLL', return_value=library)):
+                for parent, expected in ((root, errno.ENOTSUP), (source, errno.EINVAL)):
+                    for convert in (str, os.fsencode):
+                        target = convert(str(parent / 'target') + '//')
+                        with self.subTest(target=target):
+                            with self.assertRaises(OSError) as caught:
+                                atomic._rename_no_replace(source, target)
+                            self.assertEqual(caught.exception.errno, expected)
+                            self.assertEqual(caught.exception.filename, str(target))
+                            self.assertFalse((parent / 'target').exists())
+
     def test_unsupported_rename_reports_the_validated_destination(self):
         destination = mock.MagicMock(spec=os.PathLike)
         destination.__fspath__.side_effect = ['target', 'different']
@@ -148,7 +183,7 @@ class UnsupportedRenameTests(unittest.TestCase):
                     with self.assertRaises(OSError) as caught:
                         atomic._rename_no_replace('source', 'destination')
                 self.assertEqual(caught.exception.errno, errno.ENOTSUP)
-                self.assertIn('unavailable', str(caught.exception))
+                self.assertIn('exclusive rename is unavailable', caught.exception.strerror)
                 self.assertNotIn('drive', str(caught.exception).lower())
 
     def test_existing_and_nested_destinations_and_other_errors(self):
@@ -178,7 +213,7 @@ class UnsupportedRenameTests(unittest.TestCase):
 
     def test_windows_path_and_handle_rename_errors(self):
         import atomic_windows as windows
-        for code in (50, 5, 87, 183):
+        for code in (50, 120, 5, 87, 80, 183):
             for by_handle in (False, True):
                 with self.subTest(code=code, by_handle=by_handle):
                     native = OSError(errno.EINVAL, 'native error')
@@ -194,11 +229,15 @@ class UnsupportedRenameTests(unittest.TestCase):
                                 windows._rename_handle(1, 'destination')
                             else:
                                 atomic._rename_no_replace('source', 'destination')
-                    if code == 50:
+                    if code in (50, 120):
                         self.assertEqual(caught.exception.errno, errno.ENOTSUP)
-                        self.assertIn('another drive', str(caught.exception))
                         self.assertEqual(caught.exception.filename, 'destination')
-                    elif by_handle and code == 183:
+                        if code == 50:
+                            self.assertIn('another drive', caught.exception.strerror)
+                        else:
+                            self.assertIn('unavailable on this system', caught.exception.strerror)
+                            self.assertNotIn('drive', caught.exception.strerror)
+                    elif by_handle and code in (80, 183):
                         self.assertIsInstance(caught.exception, FileExistsError)
                     else:
                         self.assertIs(caught.exception, native)

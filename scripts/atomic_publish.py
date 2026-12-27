@@ -6,7 +6,7 @@ import sys
 import stat
 
 
-_UNAVAILABLE_MESSAGE = 'atomic exclusive directory publication is unavailable on this system'
+_UNAVAILABLE_MESSAGE = 'Atomic exclusive rename is unavailable on this system.'
 _UNSUPPORTED_MESSAGE = ("This drive can't publish without the risk of replacing something; "
                         "choose a folder on another drive.")
 _AMBIGUOUS_MESSAGE = ("The system or drive may lack support for atomic exclusive rename. "
@@ -20,17 +20,18 @@ _DIAGNOSTIC_MESSAGES = frozenset((
 
 def _publication_diagnostic(error):
     """Return atomic_publish's static path-free diagnostic for an OSError, or None."""
-    if (isinstance(error, OSError)
-            and error.errno == errno.ENOTSUP
-            and type(error.strerror) is str
-            and error.strerror in _DIAGNOSTIC_MESSAGES):
-        return error.strerror
-    return None
+    if not isinstance(error, OSError) or error.errno != errno.ENOTSUP:
+        return None
+    message = error.strerror
+    return message if type(message) is str and message in _DIAGNOSTIC_MESSAGES else None
 
 
 def _windows_rename_error(error, destination):
-    if getattr(error, 'winerror', None) == 50:  # ERROR_NOT_SUPPORTED
+    code = getattr(error, 'winerror', None)
+    if code == 50:  # ERROR_NOT_SUPPORTED
         return OSError(errno.ENOTSUP, _UNSUPPORTED_MESSAGE, str(destination))
+    if code == 120:  # ERROR_CALL_NOT_IMPLEMENTED
+        return OSError(errno.ENOTSUP, _UNAVAILABLE_MESSAGE, str(destination))
     return error
 
 
@@ -43,8 +44,12 @@ def _destination_inside_source(stage, destination, source_dir_fd, destination_di
         source = os.stat(stage, dir_fd=source_dir_fd, follow_symlinks=False)
         if not stat.S_ISDIR(source.st_mode):
             return False
-        directory = ('.' if destination_dir_fd is not None else
-                     os.path.dirname(os.fsdecode(destination)) or '.')
+        directory = '.'
+        if destination_dir_fd is None:
+            # A directory target may end in slashes even when it doesn't exist.
+            # Strip only those slashes, keeping aliases and '..' for the kernel.
+            target = os.fsdecode(destination)
+            directory = os.path.dirname(target.rstrip('/') or target) or '.'
         search = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', None))
         if search is None:
             # stat needs only search permission. Keep '..' components so the
@@ -61,21 +66,16 @@ def _destination_inside_source(stage, destination, source_dir_fd, destination_di
         parent = (os.dup(destination_dir_fd) if destination_dir_fd is not None
                   else os.open(directory, flags))
         try:
-            while True:
-                current = os.fstat(parent)
-                if (current.st_dev, current.st_ino) == (source.st_dev, source.st_ino):
-                    return True
-                upper = os.open('..', flags, dir_fd=parent)
-                try:
-                    above = os.fstat(upper)
-                except OSError:
-                    os.close(upper)
-                    raise
-                if (current.st_dev, current.st_ino) == (above.st_dev, above.st_ino):
-                    os.close(upper)
-                    return False
-                previous, parent = parent, upper
+            current = os.fstat(parent)
+            while not os.path.samestat(current, source):
+                # Transfer ownership before close or fstat can fail or be interrupted.
+                previous, parent = parent, os.open('..', flags, dir_fd=parent)
                 os.close(previous)
+                above = os.fstat(parent)
+                if os.path.samestat(current, above):
+                    return False
+                current = above
+            return True
         finally:
             os.close(parent)
     except OSError:

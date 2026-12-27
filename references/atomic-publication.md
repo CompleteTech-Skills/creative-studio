@@ -9,9 +9,10 @@ together, identify open directories, and use basenames without traversal.
 Publication requires a drive and operating system that support an atomic
 exclusive rename, so a destination is never replaced. When the drive
 explicitly rejects the operation as unsupported, choose a folder on another
-drive. Some network or WSL-mounted drives may lack this support. A missing C
-library function or an explicit `ENOSYS` indicates that the operation is
-unavailable on the system.
+drive. Some network or WSL-mounted drives may lack this support. On Windows,
+both path and handle renames report this advice for `ERROR_NOT_SUPPORTED`.
+A missing C library function, `ENOSYS` or Windows `ERROR_CALL_NOT_IMPLEMENTED`
+indicates that the operation is unavailable on the system.
 
 On Linux, `EINVAL` can mean that the destination is inside the source directory.
 Publication preserves that error if the destination is nested or ancestry cannot

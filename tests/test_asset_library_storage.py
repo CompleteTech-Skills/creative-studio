@@ -985,6 +985,21 @@ class PathFreeFailureTests(unittest.TestCase):
         self.assertNotIn('host detail', message)
         self.assertIn(os.strerror(errno.ENOTSUP), message)
 
+    def test_only_the_checked_diagnostic_is_reported(self):
+        import atomic_publish
+
+        class ChangingError(OSError):
+            @property
+            def strerror(self):
+                return next(messages)
+
+        messages = iter((atomic_publish._UNSUPPORTED_MESSAGE, atomic_publish._UNSUPPORTED_MESSAGE,
+                         str(self.private)))
+        with patch('asset_library_storage._rename_no_replace', side_effect=ChangingError(errno.ENOTSUP, '')):
+            message = self.assert_path_free('LIBRARY_DURABILITY',
+                                            lambda: AssetLibrary(self.private / 'changing', create=True))
+        self.assertIn('choose a folder on another drive', message)
+
     def test_logical_paths_stay_complete(self):
         reference = self.fixture.register()
         self.assert_path_free('LIBRARY_MISSING', lambda: self.library.read_file(reference, 'mesh/absent.obj'),
