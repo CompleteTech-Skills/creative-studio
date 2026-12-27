@@ -37,6 +37,26 @@ def _exact_crossing(u, v, a, b, level):
     return float(origin + ratio * (Fraction(v) - origin))
 
 
+def _crossing(u, v, a, b, level):
+    """Interpolate the varying coordinate from the nearer height a."""
+    delta = b - a
+    t = (level - a) / delta
+    if t < sys.float_info.min:
+        return _exact_crossing(u, v, a, b, level)
+    # On edges bisected by the origin, use the midpoint only when it
+    # is closer than u. Near u, the residual can round to ±delta.
+    if t > 0.25 and u == -v:
+        residual = math.fsum((level, level, -a, -b))
+        coordinate = v * (residual / delta)
+    else:
+        coordinate = u + t * (v - u)
+    # Rounding the height span can snap an interior crossing to a
+    # corner even for normal t. Confirm it before stitching the path.
+    if coordinate == u or coordinate == v:
+        return _exact_crossing(u, v, a, b, level)
+    return coordinate
+
+
 def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=MAX_LEVELS,
                      max_segments=MAX_SEGMENTS):
     """Return deterministic polylines in centered, Y-up meters.
@@ -130,22 +150,10 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
                     else:
                         key = ('e', *sorted((va, vb)))
                         bx, bz = xs[vb[0]], zs[vb[1]]
-                        delta = values[b] - values[a]
-                        t = (level - values[a]) / delta
-                        if t < sys.float_info.min:
-                            if ax != bx:
-                                point = (_exact_crossing(ax, bx, values[a], values[b], level), az)
-                            else:
-                                point = (ax, _exact_crossing(az, bz, values[a], values[b], level))
-                        # On edges bisected by the origin, interpolate from
-                        # the midpoint only when it is closer than endpoint a.
-                        # Near a, the midpoint residual can round to ±delta.
-                        elif t > 0.25 and ((ax != bx and ax == -bx) or (az != bz and az == -bz)):
-                            t = math.fsum((level, level, -values[a], -values[b])) / delta
-                            point = (bx * t if ax != bx else ax,
-                                     bz * t if az != bz else az)
+                        if ax != bx:
+                            point = (_crossing(ax, bx, values[a], values[b], level), az)
                         else:
-                            point = (ax + t * (bx - ax), az + t * (bz - az))
+                            point = (ax, _crossing(az, bz, values[a], values[b], level))
                     nodes.setdefault(key, point)
                     crossings[edge] = key
                 if len(crossings) == 2:
