@@ -13,8 +13,8 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from fractions import Fraction
+from physics_timing import bracket as timing_bracket, clock as timing_clock, interpolate as interpolate_state, rational
 from physics_rigid import blender_initial_overlap, initial_overlap_message
-from physics_timing import clock as timing_clock, interpolate as interpolate_state, rational
 import hashlib
 import json
 import math
@@ -51,6 +51,13 @@ MAX_LOG_BYTES = 8 * 1024 * 1024
 MAX_FILES = 256
 MAX_BODIES = 32
 MAX_FRAMES = 1024
+MAX_DYNAMIC_MASS_RATIO = 20
+# Bullet tests for contact once per step. Above 1/2 of the two bodies' combined
+# thickness, a fall can tunnel or not depending on where its last step lands.
+MAX_STEP_TRAVEL = Fraction(2, 3)
+# Source geometry may differ from the analytic primitive by this much.
+MESH_RTOL = 1e-5
+MESH_ATOL = 1e-7
 LEGACY_WORKERS = {
     'blender':'bb5acec20ceb5210c48e29c1dc7f0247c82264d133c84b158ac867f68e58d7d5',
     'pybullet':'93536f325e1eac20343f8a99eca629a57b9dee8b00bc2dcbf7b8fa688f89fca0',
@@ -637,6 +644,8 @@ def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, dea
                 failure=parse((root/'worker-report.json').read_bytes())
                 if isinstance(failure,dict) and failure.get('ok') is False and isinstance(failure.get('error'),dict):
                     detail=failure['error']
+                    if detail.get('code')=='PHYSICS_RESOURCE_LIMIT' and isinstance(detail.get('message'),str):
+                        raise BackendError('PHYSICS_RESOURCE_LIMIT',detail['message'][:2048],category='resource-exhaustion')
                     if detail.get('code')=='PHYSICS_INITIAL_OVERLAP':
                         raise BackendError('PHYSICS_INITIAL_OVERLAP', str(detail.get('message', 'Native initial overlap exceeds the limit.'))[:2048], category='invalid-input')
                     if detail.get('code')=='PHYSICS_NUMERICAL_INSTABILITY':
@@ -703,7 +712,304 @@ def _primitive_inertia(body):
     return [mass*(y*y+z*z)/12, mass*(x*x+z*z)/12, mass*(x*x+y*y)/12]
 
 
-def _admit_world(value, backend):
+def _thickness(body):
+    shape = body['colliders'][0]['shape']
+    return 2*Fraction(str(shape['radius'])) if shape['type'] == 'sphere' else Fraction(str(min(shape['size'])))
+
+
+def _box_axes(body):
+    rotation = body['transform']['rotation']
+    length = math.hypot(*rotation)
+    x, y, z, w = (component/length for component in rotation)
+    return ((1-2*(y*y+z*z), 2*(x*y+z*w), 2*(x*z-y*w)),
+            (2*(x*y-z*w), 1-2*(x*x+z*z), 2*(y*z+x*w)),
+            (2*(x*z+y*w), 2*(y*z-x*w), 1-2*(x*x+y*y)))
+
+
+def _mesh_error(half):
+    return MESH_ATOL + MESH_RTOL*half
+
+
+def _half_extent(body, direction, *, blender=False):
+    """Collider half extent along a world vector, scaled by that vector's length."""
+    shape = body['colliders'][0]['shape']
+    if shape['type'] == 'sphere':
+        radius = shape['radius']
+        return (radius + (_mesh_error(radius) if blender else 0)) * math.hypot(*direction)
+    half = [size/2 for size in shape['size']]
+    if blender:
+        half = [h + _mesh_error(h) for h in half]
+    return sum(abs(sum(a*d for a, d in zip(axis, direction)))*h for axis, h in zip(_box_axes(body), half))
+
+
+def _bounds_overlap(left, right):
+    left_center, left_extent = left
+    right_center, right_extent = right
+    # Keep near-touching bounds paired to allow for native coordinate rounding.
+    return all(abs(a-b) <= r+s+1e-6*max(1., abs(a), abs(b), r+s)
+               for a, b, r, s in zip(left_center, right_center, left_extent, right_extent))
+
+
+def _level_support(body, floor, up, *, blender):
+    """A centered sphere or flat box resting entirely on a static box face."""
+    shape = floor['colliders'][0]['shape']
+    if shape['type'] != 'box':
+        return False
+    box = body['colliders'][0]['shape']['type'] == 'box'
+    down = [-x for x in up]
+
+    def parallel(axis):
+        return min(math.dist(axis, up), math.dist(axis, down)) <= 1e-12
+
+    if box and not any(parallel(axis) for axis in _box_axes(body)):
+        return False
+    center = body['transform']['translation']
+    origin = floor['transform']['translation']
+    offset = [a-b for a, b in zip(center, origin)]
+    # Blender rounds both transforms and mesh bounds to single precision.
+    # Require clearance at their scale, even on a rotated support face.
+    inset = 1e-6 * max(1., math.hypot(*center), math.hypot(*origin), *shape['size']) if blender else 0.
+    supported = False
+    for axis, size in zip(_box_axes(floor), shape['size']):
+        if parallel(axis):
+            height = sum(x*y for x, y in zip(offset, up))
+            supported = abs(height - size/2 - _half_extent(body, up)) <= 1e-12
+        else:
+            # A sphere's contact point is directly below its center.
+            # The native floor may be smaller and the resting box larger.
+            width = _half_extent(body, axis, blender=blender) if box else 0.
+            if blender:
+                width += _mesh_error(size/2)
+            if abs(sum(x*y for x, y in zip(offset, axis))) + width + inset > size/2:
+                return False
+    return supported
+
+
+def _magnitude(vector):
+    # sqrt(n/d) = sqrt(n*d)/d. Keep rational roots exact, including
+    # diagonal relative velocities. Round irrational roots up with 64
+    # extra binary digits so a tiny excess cannot round down to equality.
+    squared = sum((Fraction(str(v))**2 for v in vector if v), Fraction())
+    scaled = (squared.numerator * squared.denominator) << 128
+    root = math.isqrt(scaled)
+    return Fraction(root + (root*root < scaled), squared.denominator << 64)
+
+
+def _step_travel_pairs(world):
+    """Conservative linear travel bounds; spin and collision transfer are excluded."""
+    effective = _ratio(world['solver']['fixed_step']) / world['solver']['substeps']
+    fps = _ratio(world['fps'])
+    final_frame = world['frame_range']['end']-1
+    _, steps, _ = timing_bracket(final_frame/fps, effective)
+    terminal = steps*effective
+    duration = float(terminal)
+    # Blender keys a constant effector on frames start+2 through end+1.
+    # Baked intervals use their ending frame (2 through final_frame+1).
+    # DIRECT weights each step by its exact overlap through the upper bracket.
+    force_terminal = final_frame/fps if world['solver']['backend'] == 'blender' else terminal
+    # Accumulate the momentum changes before dividing by mass. Rounding each
+    # duration or speed to binary64 can move a sum past an inclusive limit.
+    momentum = {}
+    axis_momentum = {}
+    for force in world['forces']:
+        if force['type'] not in ('force', 'impulse'):
+            continue
+        scale = Fraction(str(force['strength']))
+        if force['type'] == 'force':
+            span = force['frame_range']
+            scale *= min(span['end']/fps, force_terminal) - span['start']/fps
+        change = _magnitude(force['vector'])*scale
+        for key in force['bodies']:
+            momentum[key] = momentum.get(key, 0) + change
+            gains = axis_momentum.setdefault(key, [0., 0., 0.])
+            for i, component in enumerate(force['vector']):
+                gains[i] += abs(component)*float(scale)
+    gravity = world['gravity']
+    gravity_size = _magnitude(gravity)
+    gravity_gain = gravity_size*terminal
+    dynamic = [body for body in world['bodies'] if body['mode'] == 'dynamic']
+    fixed = [body for body in world['bodies'] if body['mode'] != 'dynamic']
+    axes = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    blender = world['solver']['backend'] == 'blender'
+    contact_bounds = {body['id']: (body['transform']['translation'], [_half_extent(body, axis, blender=blender) for axis in axes])
+                      for body in fixed if body['mode'] == 'static'}
+    has_kinematic = len(contact_bounds) != len(fixed)
+    driven, extra, swept, radii = {}, {}, {}, {}
+    for body in dynamic:
+        identifier = body['id']
+        mass = body['mass']['kilograms']
+        extra[identifier] = momentum.get(identifier, 0)/Fraction(str(mass))
+        driven[identifier] = _magnitude(body['linear_velocity']) + extra[identifier]
+        axis_speed = [abs(v) + gain/mass for v, gain in
+                      zip(body['linear_velocity'], axis_momentum.get(identifier, (0, 0, 0)))]
+        shape = body['colliders'][0]['shape']
+        radius = math.hypot(*shape['size'])/2 if shape['type'] == 'box' else shape['radius']
+        if blender:
+            radius += (math.hypot(*(_mesh_error(size/2) for size in shape['size']))
+                       if shape['type'] == 'box' else _mesh_error(radius))
+        radii[identifier] = radius
+        # Rotation can move the collider center by twice the COM offset.
+        reach = radius + 2*math.hypot(*body['mass']['center_of_mass'])
+        swept[identifier] = (body['transform']['translation'],
+            [reach + duration*(speed + abs(acceleration)*duration)
+             for speed, acceleration in zip(axis_speed, gravity)])
+    contact_bounds.update(swept)
+    possible_contacts = {identifier: {key for key, other in contact_bounds.items()
+                                      if key != identifier and _bounds_overlap(bounds, other)}
+                         for identifier, bounds in swept.items()}
+    # A level support alone cannot redirect a stationary body. Check its
+    # actual resting bounds against every other sweep before discounting the
+    # floor contact. Retain the full bound for stacks and incoming impacts.
+    resting = {}
+    slop = world['solver'].get('stability', {}).get('contact_penetration_tolerance', 0)
+    if gravity_size and not has_kinematic and fixed and not slop:
+        up = [-x/float(gravity_size) for x in gravity]
+        forced = {key for force in world['forces'] for key in force['bodies']}
+        static = {body['id']: body for body in fixed}
+        for body in dynamic:
+            key = body['id']
+            if (key in forced or any(body['linear_velocity']) or any(body['angular_velocity'])
+                    or any(body['mass']['center_of_mass'])):
+                continue
+            bounds = (body['transform']['translation'], [_half_extent(body, axis, blender=blender) for axis in axes])
+            contacts = [other for other in possible_contacts[key] if _bounds_overlap(bounds, contact_bounds[other])]
+            if (len(contacts) == 1 and contacts[0] in static and
+                    _level_support(body, static[contacts[0]], up, blender=blender)):
+                resting[key] = static[contacts[0]]
+    # A first impact anywhere can send a body beyond its sweep and into
+    # another body, including one apparently at rest on isolated support.
+    # Every resting bound was checked against all free sweeps above.
+    # A resting body's hypothetical free fall cannot cause a first impact.
+    redirectable = {key for key, contacts in possible_contacts.items()
+                    if key not in resting and contacts.difference(resting)}
+    if not has_kinematic and not redirectable:
+        # Only isolated supports need checking, for one gravity step.
+        return effective, [(body, resting[body['id']], effective*gravity_size)
+                           for body in dynamic if body['id'] in resting]
+    pairs = []
+    for body in dynamic:
+        identifier = body['id']
+        timed = driven[identifier] + gravity_gain
+        for other in fixed:
+            offset = [b-a for a, b in zip(body['transform']['translation'], other['transform']['translation'])]
+            work = max(0., sum(a*b for a, b in zip(gravity, offset)) + _half_extent(other, gravity, blender=blender) + radii[identifier]*gravity_size)
+            # Forces and impulses may act after a fall or launch an excursion.
+            energy = Fraction(str(math.sqrt(2*work))) + driven[identifier] + effective*gravity_size
+            pairs.append((body, other, min(timed, energy)))
+    materials = {m['id']: m for m in world['materials']}
+    for index, body in enumerate(dynamic):
+        for other in dynamic[index+1:]:
+            a, b = body['id'], other['id']
+            # A fixed collider's distance cannot bound a collision elsewhere
+            # between dynamic bodies. Use the clip duration for this pair.
+            speed = driven[a] + driven[b] + gravity_gain
+            # Common gravity cancels before the pair meets only if neither body
+            # can change its activation or hit a third collider first.
+            ma = materials[body['colliders'][0]['material']]['linear_damping']
+            mb = materials[other['colliders'][0]['material']]['linear_damping']
+            can_sleep = body.get('sleep', {}).get('enabled', False) or other.get('sleep', {}).get('enabled', False)
+            if (not has_kinematic and redirectable <= {a, b} and ma == mb and not can_sleep and
+                    not (possible_contacts[a] - {b} or possible_contacts[b] - {a})):
+                relative = _magnitude(Fraction(str(x))-Fraction(str(y))
+                                      for x, y in zip(body['linear_velocity'], other['linear_velocity']))
+                speed = min(speed, relative + extra[a] + extra[b])
+            pairs.append((body, other, speed))
+    return effective, pairs
+
+
+def _solver_states_byte_bound(world, effective, steps):
+    # A finite binary64 float needs at most 24 bytes in Python's compact JSON
+    # encoding. Use that width for all seven pose components, including static
+    # poses, whose values can change representation during native conversion.
+    longest = -1.2345678901234567e-123
+    poses = [dict(id=body['id'], translation=[longest]*3, rotation=[longest]*4)
+             for body in world['bodies']]
+    sample_bytes = len(canonical(dict(step=steps, bodies=poses)))
+    header_bytes = len(canonical(dict(schema_version=1, kind='hatch-physics-solver-states',
+        world_sha256='0'*64, effective_step=rational(effective), samples=[])))
+    # The worker writes step zero, every completed step, and a comma between samples.
+    return header_bytes + (steps+1)*sample_bytes + steps
+
+
+def _native_allocation(world, backend, steps, *, source_bytes=0, mesh_vertices=0):
+    frames = world['frame_range']['end']
+    samples = steps+1 if backend == 'pybullet' else frames
+    allocation = len(world['bodies'])*samples*1024
+    memory = 512*1024**2 + source_bytes*8 + mesh_vertices*128 + allocation
+    output = 8*1024**2 + source_bytes*2 + allocation
+    budgets = world['budgets']
+    require(memory <= budgets['memory_bytes'] and
+            output <= min(budgets['cache_bytes'], budgets['temporary_bytes'], budgets['bake_file_bytes']),
+            'PHYSICS_RESOURCE_LIMIT', 'Conservative native allocation estimate exceeds resource admission.',
+            category='resource-exhaustion')
+    return memory, output
+
+
+def _admit_step_travel(world, backend):
+    # Compare decimal speeds and dimensions on the exact solver clock so
+    # rounding either product cannot turn equality into a refusal.
+    thicknesses = {body['id']: _thickness(body) for body in world['bodies']}
+
+    def exceeds_limit(step, body, other, speed):
+        combined = thicknesses[body['id']] + thicknesses[other['id']]
+        return speed*step > combined*MAX_STEP_TRAVEL
+
+    step, pairs = _step_travel_pairs(world)
+    failure = next((pair for pair in pairs if exceeds_limit(step, *pair)), None)
+    if failure is None:
+        return
+    body, other, speed = failure
+    thickness = _thickness(body)+_thickness(other)
+    # Re-evaluate all pairs at each legal setting: the speed bound itself depends
+    # on the step, and clock, impulse and resource constraints also change.
+    candidate = deepcopy(world)
+    ratio = 1/(_ratio(world['fps'])*_ratio(world['solver']['fixed_step']))
+    maximum = min(1024, math.floor(1000/ratio))
+    suggestion = None
+    overlap_error = None
+    for count in range(world['solver']['substeps']+1, maximum+1):
+        candidate['solver']['substeps'] = count
+        clock_ratio = ratio*count
+        if backend == 'blender' and clock_ratio.denominator != 1:
+            continue
+        effective = _ratio(candidate['solver']['fixed_step']) / count
+        fps = _ratio(candidate['fps'])
+        if any((Fraction(force['frame_range']['start'], 1)/fps/effective).denominator != 1
+               for force in candidate['forces'] if force['type'] in ('impulse', 'angular-impulse')):
+            continue
+        _, steps, _ = timing_bracket((candidate['frame_range']['end']-1)/fps, effective)
+        job_steps = math.ceil(Fraction(candidate['frame_range']['end'], 1)/fps /
+                              _ratio(candidate['solver']['fixed_step']))*count
+        if max(steps, job_steps) > candidate['budgets']['steps'] or sum(len(force['bodies']) for force in candidate['forces'])*steps > 5_000_000:
+            continue
+        try:
+            _native_allocation(candidate, backend, steps)
+        except BackendError:
+            continue
+        if backend == 'pybullet' and _solver_states_byte_bound(candidate, effective, steps) > MAX_DOCUMENT_BYTES:
+            continue
+        new_step, new_pairs = _step_travel_pairs(candidate)
+        if not any(exceeds_limit(new_step, *pair) for pair in new_pairs):
+            # Shorter steps only tighten the initial overlap limit. Once the
+            # first travel-safe setting fails it, no finer setting can work.
+            overlap_error = initial_overlap_message(candidate)
+            if overlap_error is None:
+                suggestion = count
+            break
+    if suggestion is not None:
+        remedy = 'Use %d substeps (subject to source resource estimates) or thicker colliders.' % suggestion
+    elif overlap_error:
+        remedy = ('There is no legal substep count for the current initial overlap. '
+                  'At %d substeps, %s' % (count, overlap_error))
+    else:
+        remedy = ('There is no legal substep count guaranteed to fit the clock and budgets. '
+                  'Use thicker colliders or reduce speeds, forces, gravity or fall distances.')
+    raise BackendError('PHYSICS_TIME_UNSUPPORTED',
+        'Solver step is too coarse: %s can travel up to %.6g m per step against %s, above 2/3 of their combined %.6g m thickness, and could pass through undetected. %s' %
+        (body['id'], speed*step, other['id'], thickness, remedy), category='capability-gap')
+
+
+def _admit_world(value, backend, *, simulation_limits=True):
     world = _world(value)
     solver, budget = world['solver'], world['budgets']
     require(solver['backend'] == backend and solver['adapter_version'] == ADAPTER_VERSION,
@@ -779,6 +1085,14 @@ def _admit_world(value, backend):
     if failure is not None:
         raise BackendError('PHYSICS_INITIAL_OVERLAP', failure, category='invalid-input')
     _admit_rigid_controls(world, backend)
+    if simulation_limits:
+        masses = [body['mass']['kilograms'] for body in world['bodies'] if body['mode'] == 'dynamic']
+        # Compare the decimal values exactly at the inclusive cutoff.
+        lightest = Fraction(str(min(masses)))
+        heaviest = Fraction(str(max(masses)))
+        require(heaviest <= lightest*MAX_DYNAMIC_MASS_RATIO, 'PHYSICS_MASS_UNSUPPORTED',
+                'The heaviest dynamic body may weigh at most 20 times the lightest; larger ratios can cause unrealistic rebounds or penetration.', category='capability-gap')
+        _admit_step_travel(world, backend)
     return world, math.ceil(steps_per_frame)
 
 
@@ -882,12 +1196,12 @@ def _source_admission(root, world, project_manifest):
                         'PHYSICS_GEOMETRY', 'Primitive source must describe a convex physical surface.', category='invalid-input')
             shape = body['colliders'][0]['shape']
             if shape['type'] == 'sphere':
-                require(np.allclose(np.linalg.norm(points, axis=1), shape['radius'], rtol=1e-5, atol=1e-7),
+                require(np.allclose(np.linalg.norm(points, axis=1), shape['radius'], rtol=MESH_RTOL, atol=MESH_ATOL),
                         'PHYSICS_GEOMETRY', 'Sphere source vertices disagree with its analytic collision proxy.', category='invalid-input')
                 expected_bounds = np.array([-np.ones(3)*shape['radius'], np.ones(3)*shape['radius']])
             else:
                 half = np.asarray(shape['size'])/2
-                require(np.allclose(np.abs(points), half, rtol=1e-5, atol=1e-7) and len(np.unique(points, axis=0)) == 8,
+                require(np.allclose(np.abs(points), half, rtol=MESH_RTOL, atol=MESH_ATOL) and len(np.unique(points, axis=0)) == 8,
                         'PHYSICS_GEOMETRY', 'Box source must contain all eight actual box corners.', category='invalid-input')
                 expected_bounds = np.array([-half, half])
             actual_bounds = np.array([points.min(axis=0), points.max(axis=0)])
@@ -979,19 +1293,15 @@ class BlenderBackend:
                     unsupported_categories=[c for c in ALL_CATEGORIES if c != 'rigid-body'])
 
     def estimate_resources(self, world, *, source_bytes=0, mesh_vertices=0, mesh_triangles=0):
-        world, steps = _admit_world(world, self.backend_id)
+        world, _ = _admit_world(world, self.backend_id)
         require(type(source_bytes) is int and 0 <= source_bytes <= MAX_INPUT_BYTES,
                 'PHYSICS_RESOURCE_LIMIT', 'Native source byte bound exceeded.', category='resource-exhaustion')
-        frames, bodies = world['frame_range']['end'], len(world['bodies'])
-        cache_samples = timing_clock(world)['solver_steps']+1 if self.backend_id=='pybullet' else frames
-        memory = 512*1024**2 + source_bytes*8 + mesh_vertices*128 + bodies*cache_samples*1024
-        output = 8*1024**2 + source_bytes*2 + bodies*cache_samples*1024
-        budgets = world['budgets']
-        require(memory <= budgets['memory_bytes'] and output <= min(budgets['cache_bytes'], budgets['temporary_bytes']) and
-                output <= budgets['bake_file_bytes'],
-                'PHYSICS_RESOURCE_LIMIT', 'Conservative native allocation estimate exceeds resource admission.', category='resource-exhaustion')
-        return ResourceEstimate(source_bytes, mesh_vertices, mesh_triangles, frames, timing_clock(world)['solver_steps'],
-                                memory, output, min(float(budgets['timeout_seconds']), 300.))
+        clock = timing_clock(world)
+        steps = clock['solver_steps']
+        memory, output = _native_allocation(world, self.backend_id, steps,
+                                            source_bytes=source_bytes, mesh_vertices=mesh_vertices)
+        return ResourceEstimate(source_bytes, mesh_vertices, mesh_triangles, clock['sample_count'], steps,
+                                memory, output, min(float(world['budgets']['timeout_seconds']), 300.))
 
     def prepare(self, world, source_payloads: Mapping[str, bytes], *, project_manifest='project.json'):
         with ExitStack() as cleanup:
@@ -1253,6 +1563,7 @@ class BlenderBackend:
                       'Central global effectors, native kinematic translation and sleep controls are implemented; basic readiness smoke does not exercise them.',
                       'Direct off-center forces, torque, impulses, initial velocity, shifted COM and custom inertia lack an admitted Blender API.',
                       'Nonzero additional contact skin is unsupported; native shape margin property is not evidence of extra separation.',
+                      'Dynamic masses may differ by at most 20:1, and one solver step may cross at most 2/3 of two colliders combined thickness; a heavy box can still rebound and fall off a lighter box within 20:1 even with zero restitution.',
                       'CPU Bullet only; GPU rendering hardware does not establish physics acceleration.',
                       'Blender does not expose its embedded Bullet version separately.',
                       'Numerical recomputation is not promised deterministic; verified cache replay is supported.',
@@ -1411,7 +1722,9 @@ class PyBulletBackend(BlenderBackend):
         _validate_samples(states,world,prepared.world_sha256,prepared.fixture)
         contacts=parse((root/'contacts.json').read_bytes())
         _validate_contacts(contacts,world,prepared.world_sha256)
-        _validate_solver_samples(parse((root/'solver-states.json').read_bytes()),world,prepared.world_sha256,prepared.fixture,states)
+        with (root/'solver-states.json').open('rb') as stream:
+            solver_samples = parse(stream.read(MAX_DOCUMENT_BYTES+1))
+        _validate_solver_samples(solver_samples,world,prepared.world_sha256,prepared.fixture,states)
         _write(root/'timing.json',canonical(_timing_receipt(world, identity)))
         _write(root/'simulation-report.json',canonical(report))
         _write(root/'verification.json',canonical(dict(schema_version=1,world_sha256=prepared.world_sha256,
@@ -1437,6 +1750,8 @@ class PyBulletBackend(BlenderBackend):
         require(type(smoke) is bool,'PHYSICS_REQUEST','smoke must be an explicit boolean.',category='invalid-input')
         categories={name:FeatureCapability('unsupported',False,'No adapter implementation for this category.') for name in ALL_CATEGORIES}
         limitations=('Optional PyBullet3.2.7; not installed or imported by normal2D workflows.',
+                     'Dynamic masses may differ by at most 20:1, and one solver step may cross at most 2/3 of two colliders combined thickness.',
+                     'Spin, including requested angular velocity, is not counted in travel admission; PyBullet does not check for missed contacts after a run.',
                      'DIRECT CPU only; distinct numerical behavior from Blender.',
                      'Only box/sphere rigid bodies, fixed stepping and actual contacts are implemented.',
                      'Bounded native force/torque/one-step integrated impulses, initial velocities and inertial frames are implemented; basic readiness smoke does not exercise these controls.',
@@ -1711,7 +2026,7 @@ def _read_cache_impl(root, *, expected_world_sha256=None):
         require(manifest['backend']['id']=='pybullet' or 'solver-states.json' not in payloads,
                 'PHYSICS_CACHE_CORRUPT','Blender solver-substep cache extraction is unsupported.',category='cache-corruption')
         world = _world(parse(payloads['world.json']))
-        _admit_world(world,manifest['backend']['id'])
+        _admit_world(world,manifest['backend']['id'], simulation_limits=False)
         require(total+len(manifest_payload)<=min(world['budgets']['cache_bytes'],world['budgets']['temporary_bytes'],MAX_CACHE_BYTES) and
                 all(file['bytes']<=world['budgets']['bake_file_bytes'] for file in manifest['files']),
                 'PHYSICS_CACHE_CORRUPT','Actual retained cache files/manifest exceed bound world budgets.',category='cache-corruption')

@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import tempfile
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 VERSION = '1.0.0'
 MAX_JSON_BYTES = 32 * 1024 * 1024
@@ -86,7 +86,7 @@ def _mark_rounded_integer(token: str) -> float:
 
 
 def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
-                mark_rounded_integers: bool = False) -> Any:
+                mark_rounded_integers: bool = False, parse_float: Callable[[str], float] = float) -> Any:
     if max_bytes is None:
         max_bytes = MAX_JSON_BYTES
     require(len(payload) <= max_bytes, 'RIG_LIMIT_JSON', f'JSON exceeds the {max_bytes}-byte bound.')
@@ -110,7 +110,7 @@ def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
 
     try:
         value = json.loads(payload, object_pairs_hook=pairs,
-                           parse_float=_mark_rounded_integer if mark_rounded_integers else None,
+                           parse_float=_mark_rounded_integer if mark_rounded_integers else parse_float,
                            parse_constant=lambda _: (_ for _ in ()).throw(
                                RigError('RIG_NONFINITE', 'JSON numbers must be finite.')))
     except RigError:
@@ -390,7 +390,8 @@ def _admitted_path(cap, root, suffix, name, exists, profile):
 
 
 @contextmanager
-def open_payload(root: str | Path, name: str, *, root_identity=None, profile: str = 'default'):
+def open_payload(root: str | Path, name: str, *, root_identity=None, profile: str = 'default',
+                 buffering: int = -1):
     """Open an admitted regular payload without following replaceable parents.
 
     Reads remain the caller's responsibility and must be bounded. Descriptor and
@@ -434,7 +435,7 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
         else:
             root_open = True
             descriptor = os.open(target, flags)
-        with os.fdopen(descriptor, 'rb') as stream:
+        with os.fdopen(descriptor, 'rb', buffering=buffering) as stream:
             before = os.fstat(stream.fileno())
             require(stat.S_ISREG(before.st_mode), 'RIG_PAYLOAD_TYPE',
                     'Payload must be a regular file.', asset=name)
