@@ -19,14 +19,18 @@ movement. All maps use zero-based output frames, so frame 0 refers to
 `frame-0000.png` or `replay-frame-0000.png`. The bake worker also hashes
 `scene.blend` after the final save. The host checks that digest before
 launching the reopen worker and again during offline verification.
+The project saves `//renders/frame-` as its render destination. The reopen
+worker checks this path before writing replay images.
 OpenVDB checks cover the archive header, grid descriptors, metadata bounds
 and data ranges. Voxel buffers are not decoded.
 Hashes establish integrity, not authenticated provenance.
 
 This separate adapter admits one unrotated cubic water domain with 8–64 cells
 per side, 2–64 zero-origin output frames, actual sphere/box source meshes,
-static obstacles, or authored translating kinematic obstacles. It records
-native adaptive CFL timing separately from the common world output interval.
+static obstacles, or authored translating kinematic obstacles. All obstacles
+share one `collision_distance`. Their materials must have zero `collision_margin`.
+The adapter records native adaptive CFL timing separately from the common
+world output interval.
 Verification requires the bake report to describe that clock, one-way
 obstacle coupling and the lack of a mass conservation guarantee.
 The step budget must cover every baked frame at the maximum native substep count.

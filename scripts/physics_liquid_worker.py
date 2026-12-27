@@ -11,6 +11,7 @@ import bpy
 from mathutils import Matrix,Quaternion,Vector
 
 BASIS=Matrix(((1,0,0,0),(0,0,-1,0),(0,1,0,0),(0,0,0,1)))
+PROJECT_RENDER_PATH='//renders/frame-'
 
 
 def canonical(value):
@@ -24,6 +25,9 @@ def file_sha256(path):
 
 def save_baked_project(root):
     path=root/'scene.blend'
+    # The last review PNG and the pre-bake project's cache point into staging.
+    bpy.context.scene.render.filepath=PROJECT_RENDER_PATH
+    bpy.context.preferences.filepaths.save_version=0
     # A cancelled save can leave the pre-bake project at the same path.
     if bpy.ops.wm.save_as_mainfile(filepath=str(path))!={'FINISHED'}:
         raise ValueError('Final liquid project save did not complete.')
@@ -172,8 +176,12 @@ def main():
     if job['mode']=='reopen':
         path=root/'scene.blend'
         if file_sha256(path)!=job['expected_blend_sha256']:raise ValueError('Native liquid project changed.')
-        bpy.ops.wm.open_mainfile(filepath=str(path),load_ui=False,use_scripts=False)
-        scene=bpy.context.scene;domain=bpy.data.objects[d['id']]
+        if bpy.ops.wm.open_mainfile(filepath=str(path),load_ui=False,use_scripts=False)!={'FINISHED'}:
+            raise ValueError('Liquid project reopen did not complete.')
+        scene=bpy.context.scene
+        if scene.render.filepath!=PROJECT_RENDER_PATH:
+            raise ValueError('Unexpected saved liquid render path.')
+        domain=bpy.data.objects[d['id']]
         obstacle_motion=observe_obstacle_motion(bpy.data.objects,d['colliders'])
         samples=sample(scene,domain,reversed(range(frames)),world['budgets']['vertices'],world['budgets']['triangles'])
         transforms,mesh_hashes=observe_initial_sources(scene,bpy.data.objects,world['bodies'])

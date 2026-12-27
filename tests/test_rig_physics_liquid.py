@@ -210,6 +210,25 @@ class LiquidWorkerSampleTests(unittest.TestCase):
             self.assertEqual(report['bobj_sha256'],{str(i):core.digest(bytes([i+6])) for i in range(3)})
             self.assertEqual(report['png_sha256'],{str(i):core.digest(bytes([i+3])) for i in (2,0)})
 
+    def test_bake_worker_saves_project_relative_render_path(self):
+        bpy=Mock()
+        with patch.dict(sys.modules,bpy=bpy,mathutils=Mock()):
+            module=runpy.run_path(str(Path(core.__file__).with_name('physics_liquid_worker.py')))
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            scene=bpy.context.scene
+            bpy.ops.render.render.return_value={'FINISHED'}
+            module['render'](scene,root,dict(render_frames=[0,47]),'')
+            self.assertEqual(scene.render.filepath,str(root/'frame-0047.png'))
+            def save(*,filepath):
+                self.assertEqual(scene.render.filepath,'//renders/frame-')
+                self.assertEqual(bpy.context.preferences.filepaths.save_version,0)
+                Path(filepath).write_bytes(b'final save')
+                return {'FINISHED'}
+            bpy.ops.wm.save_as_mainfile.side_effect=save
+            module['save_baked_project'](root)
+            bpy.ops.wm.save_as_mainfile.assert_called_once_with(filepath=str(root/'scene.blend'))
+
     def test_cancelled_render_cannot_claim_existing_png(self):
         bpy=Mock()
         bpy.ops.render.render.return_value={'CANCELLED'}
@@ -459,6 +478,28 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             report['job_sha256']=core.digest(core.canonical(job))
             path.write_bytes(core.canonical(report))
 
+    def test_reopen_worker_checks_saved_render_path_before_replay(self):
+        with self._cache() as (root,_):
+            bpy=Mock()
+            path=root/'liquid-job.json'
+            with patch.dict(sys.modules,bpy=bpy,mathutils=Mock()),patch.object(sys,'argv',['worker','--',str(path)]):
+                main=runpy.run_path(str(root/'worker.py'))['main']
+                for saved in (str(root/'frame-0002.png'),'//../frame-'):
+                    with self.subTest(saved=saved):
+                        bpy.context.scene.render.filepath='//renders/frame-'
+                        def reopen(**kwargs):
+                            bpy.context.scene.render.filepath=saved
+                            return {'FINISHED'}
+                        bpy.ops.wm.open_mainfile.side_effect=reopen
+                        with self.assertRaisesRegex(ValueError,'render path'):
+                            main()
+                        self.assertEqual(bpy.context.scene.render.filepath,saved)
+                bpy.ops.wm.open_mainfile.side_effect=None
+                bpy.ops.wm.open_mainfile.return_value={'CANCELLED'}
+                with self.assertRaisesRegex(ValueError,'reopen'):
+                    main()
+                bpy.ops.render.render.assert_not_called()
+
     def test_reopen_worker_records_canonical_job_and_object_name(self):
         with self._cache() as (root,manifest):
             path=root/'liquid-job.json'
@@ -478,6 +519,8 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             bpy.data.objects['floor'].animation_data=floor
             bpy.app.version_string='4.5.3 LTS'
             bpy.app.build_hash=core.SUPPORTED_BLENDER_BUILD.encode()
+            bpy.ops.wm.open_mainfile.return_value={'FINISHED'}
+            bpy.context.scene.render.filepath='//renders/frame-'
             with patch.dict(sys.modules,bpy=bpy,mathutils=Mock()),patch.object(sys,'argv',['worker','--',str(path)]):
                 main=runpy.run_path(str(root/'worker.py'))['main']
                 transforms={'inlet':[[1.,0.,0.,.5],[0.,1.,0.,2.25],[0.,0.,1.,0.],[0.,0.,0.,1.]]}

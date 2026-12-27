@@ -29,6 +29,21 @@ class LiquidSettingsTests(unittest.TestCase):
                 if moving:self.assertEqual(meshes['paddle']['motion']['keys'][0]['value'],[-.5,.45,0])
                 self.assertEqual(set(bundle['inventory']),set(payloads))
 
+    def test_obstacle_materials_require_zero_collision_margin(self):
+        world,_,settings=build_liquid_inputs()
+        world['materials'][0]['collision_margin']=.05
+        with self.assertRaisesRegex(core.BackendError,'collision margin'):
+            admit(world,settings)
+
+        world,_,settings=build_liquid_inputs(moving=True)
+        world['materials'].append(dict(world['materials'][0],id='coated',collision_margin=.001))
+        bodies={body['id']:body for body in world['bodies']}
+        bodies['inlet']['colliders'][0]['material']='coated'
+        admit(world,settings)  # The inlet is not an obstacle.
+        bodies['paddle']['colliders'][0]['material']='coated'
+        with self.assertRaisesRegex(core.BackendError,'collision margin'):
+            admit(world,settings)
+
     def test_step_budget_covers_every_baked_frame_at_maximum_substeps(self):
         world,_,settings=build_liquid_inputs()
         for minimum,maximum in [(1,4),(4,4),(2,7)]:

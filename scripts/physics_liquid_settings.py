@@ -97,6 +97,7 @@ def admit(world, settings):
         budgets['bodies']>=len(world['bodies']) and budgets['colliders']>=len(world['bodies']) and
         budgets['volume_cells']>=cells and budgets['liquid_cells']>=cells and budgets['output_frames']>=frames,
         'PHYSICS_RESOURCE_LIMIT','Liquid world budgets are below job demand or exceed 256MiB cache/temp limit.')
+    margins={m['id']:m['collision_margin'] for m in world['materials']}
     for b in world['bodies']:
         core.require(len(b['id'].encode())<=63 and b['mode'] in ('static','kinematic') and b['parent'] is None and
             b['linear_velocity']==[0,0,0] and b['angular_velocity']==[0,0,0] and
@@ -106,6 +107,10 @@ def admit(world, settings):
         core.require(len(b['colliders'])==1 and b['colliders'][0]['shape']['type'] in ('sphere','box'),
             'PHYSICS_LIQUID_UNSUPPORTED','Liquid source admission currently supports actual sphere/box meshes.')
         c=b['colliders'][0]
+        if b['id'] in d['colliders']:
+            core.require(margins[c['material']]==0,'PHYSICS_MARGIN_UNSUPPORTED',
+                'Liquid obstacles require zero collision margin. Only the shared collision_distance is supported.',
+                category='capability-gap')
         dims=c['shape'].get('size',[c['shape'].get('radius',0)])
         core.require(all(.001<=x<=1000 for x in dims),'PHYSICS_LIQUID_SETTINGS','Liquid source dimensions must be .001..1000 meters.')
         core.require(c['transform']==dict(translation=[0,0,0],rotation=[0,0,0,1]) and not c['sensor'] and c['group']==1 and c['mask']==2**32-1,
