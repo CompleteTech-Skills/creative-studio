@@ -104,11 +104,18 @@ def _obj_payloads(geometry, limits):
     return payloads
 
 
-def _corner_classes(geometry):
-    """Label each corner by the first corner at exactly the same position."""
+def _corner_classes(geometry, channel=None):
+    """Group corners across meshes by position and optionally one attribute."""
     from model3d_coordinates import _positions
-    corners = np.concatenate([_positions(mesh)[mesh.triangles] for mesh in geometry.meshes])
-    _, first, inverse = np.unique(corners.reshape(-1, 3), axis=0, return_index=True, return_inverse=True)
+    rows = []
+    for mesh in geometry.meshes:
+        keys = _positions(mesh)
+        if channel is not None:
+            if channel not in mesh.attributes:
+                continue
+            keys = np.column_stack((keys, mesh.attributes[channel]))
+        rows.append(keys[mesh.triangles.ravel()])
+    _, first, inverse = np.unique(np.concatenate(rows), axis=0, return_index=True, return_inverse=True)
     return first[inverse.ravel()]
 
 
@@ -189,6 +196,17 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
         if preserve_coincidence:
             require(np.array_equal(_corner_classes(geometry), _corner_classes(encoded)),
                     'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision changed which mesh corners coincide.')
+            # A surviving split in one attribute can mask a lost split in
+            # another. Check each partition separately, including across parts.
+            channels = set()
+            for before, after in zip(geometry.meshes, encoded.meshes):
+                carried = set(before.attributes) - {'NORMAL', 'TANGENT'}
+                require(carried == set(after.attributes) - {'NORMAL', 'TANGENT'},
+                        'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed corner attributes.')
+                channels.update(carried)
+            for channel in sorted(channels):
+                require(np.array_equal(_corner_classes(geometry, channel), _corner_classes(encoded, channel)),
+                        'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision changed a UV or color seam.')
         if editable_bytes is not None:
             payloads['editable.json'] = editable_bytes
             (stage/'editable.json').write_bytes(editable_bytes)

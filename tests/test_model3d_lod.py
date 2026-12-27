@@ -94,6 +94,64 @@ class LodCase(unittest.TestCase):
 
 
 class SimplifyTests(LodCase):
+    def test_interior_seam_tips_cannot_join(self):
+        # Two short slits run inward from opposite corners. Joining the
+        # closely spaced inner endpoints would cut the sheet in half.
+        points = np.array([[0., 0, 0], [1, 0, 0], [2, 0, 0], [2, 1, 0], [1, 1, 0], [0, 1, 0],
+                           [.99, .5, 0], [1.01, .5, 0], [0, 0, 0], [2, 1, 0]])
+        faces = np.array([[0, 1, 6], [1, 7, 6], [1, 2, 7], [2, 3, 7],
+                          [9, 4, 7], [4, 6, 7], [4, 5, 6], [5, 8, 6]])
+        colors = np.ones((10, 4))
+        colors[8:, 0] = 0.
+        mesh = Mesh('slits', points, faces, attributes={'COLOR_0': colors})
+        chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.75,), seam_weight=0.)
+        self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(mesh))
+
+    def test_seam_tip_cannot_split_a_connected_chart(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [.1, .1, 0], [1, 1, 0]])
+        faces = np.array([[0, 1, 4], [1, 2, 4], [5, 3, 4], [3, 0, 4]])
+        for name in lod.CARRIED:
+            with self.subTest(name=name):
+                values = np.ones((6, 4 if name == 'COLOR_0' else 2))
+                values[5, 0] = 0.
+                mesh = Mesh('tip', points, faces, attributes={name: values})
+                chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), seam_weight=0.)
+                reduced = chain.levels[1].meshes[0]
+                # Faces connect across an edge only if both corner values match.
+                keys = np.column_stack((reduced.positions, reduced.attributes[name]))
+                charts = [set(map(tuple, keys[face])) for face in reduced.triangles]
+                reached = {0}
+                for _ in charts:
+                    reached |= {i for i, face in enumerate(charts)
+                                if any(len(face & charts[j]) >= 2 for j in reached)}
+                self.assertEqual(len(reached), len(charts))
+                self.assertEqual(set(reduced.attributes[name][:, 0]), {0., 1.})
+
+    def test_busy_hub_queue_stays_linear(self):
+        count = 128
+        points, faces = [], []
+        hub = 2 * count
+        for i in range(count):
+            angle = math.tau * i / count
+            middle = angle + math.pi / count
+            points.extend([[math.cos(angle), math.sin(angle), 0.],
+                           [.001 * math.cos(middle), .001 * math.sin(middle), 0.]])
+            a, b, c = 2 * i, (2 * i + 2) % hub, 2 * i + 1
+            faces.extend([[hub, a, c], [a, b, c], [b, hub, c]])
+        mesh = Mesh('disk', np.array(points + [[0., 0., 0.]]), np.array(faces))
+        peak = 0
+        push = lod.heapq.heappush
+
+        def track(heap, item):
+            nonlocal peak
+            push(heap, item)
+            peak = max(peak, len(heap))
+
+        with mock.patch.object(lod.heapq, 'heappush', track):
+            result, _ = lod._collapse(lod._prepare(mesh, 0.), len(faces) // 2, 1., 0.)
+        self.assertEqual(len(result), len(faces) // 2)
+        self.assertLessEqual(peak, 4 * (5 * count))  # Five undirected edges per sector.
+
     def test_closed_sphere_reaches_half_and_a_fifth(self):
         geometry = sphere()
         before = copy.deepcopy(geometry.meshes[0])
@@ -603,6 +661,38 @@ class RefusalTests(LodCase):
 
 
 class PublishTests(LodCase):
+    def test_obj_uv_split_lost_to_rounding_is_refused(self):
+        source = self.root / 'square.obj'
+        source.write_text('v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n'
+                          'vt 0 0\nvt 1 0\nvt 1 1\nvt 1.00000001 1\nvt 0 1\n'
+                          'f 1/1 2/2 3/3\nf 1/1 3/4 4/5\n', encoding='ascii')
+        self.fails('MODEL3D_EXPORT_ROUNDTRIP', '--file', source, '--destination', self.root / 'out')
+        self.assertFalse((self.root / 'out').exists())
+
+    def test_rounding_each_channel_is_checked_independently(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [1, 1, 0]])
+        for channel in lod.CARRIED:
+            with self.subTest(channel=channel):
+                attrs = {name: np.ones((5, 4 if name == 'COLOR_0' else 2)) for name in lod.CARRIED}
+                for name, values in attrs.items():
+                    values[4, 0] = 1. - 1e-8 if name == channel else 0.
+                mesh = Mesh('square', points, np.array([[0, 1, 2], [0, 4, 3]]), attributes=attrs)
+                chain = generate_lods(Geometry([mesh], [MATERIAL]))
+                self.refuses('MODEL3D_EXPORT_ROUNDTRIP',
+                             lambda: export_lods(chain, self.root / channel, name='square', format='gltf'))
+
+    def test_oversized_uv_returns_private_json(self):
+        source = self.root / 'large.obj'
+        source.write_text('v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 1e40 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n',
+                          encoding='ascii')
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/model3d_lod.py'),
+                                 '--file', str(source), '--destination', str(self.root / 'out')],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(json.loads(result.stderr)['error']['code'], 'MODEL3D_LOD_NUMERIC')
+        self.assertNotIn(self.root.name, result.stderr)
+        self.assertFalse((self.root / 'out').exists())
+
     @classmethod
     def setUpClass(cls):
         cls.chain = generate_lods(Geometry([seamed_sphere(16, 8)], [MATERIAL]))

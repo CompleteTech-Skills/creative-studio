@@ -111,4 +111,5 @@ error limit is refused.
   These flags measure connectivity. The error measures shape, excluding texture stretching.
 - Measurements are taken before the file is written. The exporter then allows a relative
   coordinate change of up to 1e-3 of an edge. Export fails if rounding changes
-  which corners coincide exactly, including corners in different meshes.
+  which corners coincide exactly or merges distinct UV or color values at a shared
+  position, including across different meshes.

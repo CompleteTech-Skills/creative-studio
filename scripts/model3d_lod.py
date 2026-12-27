@@ -431,7 +431,7 @@ def _prepare(mesh, weld_tolerance, source_info=None, protected=()):
 
 
 def _quadrics(data, seam_weight):
-    """Return area-weighted plane quadrics and the junctions of attribute seams."""
+    """Return area-weighted plane quadrics and per-channel seam incidence."""
     faces, points = data.faces, data.points
     corners = points[faces]
     cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
@@ -465,10 +465,12 @@ def _quadrics(data, seam_weight):
     # when disconnected sectors reuse the same value. Count each channel
     # separately so a second chart cannot hide a junction.
     fixed = np.zeros(len(points), dtype=bool)
+    channels = np.zeros(len(points), dtype=np.uint8)
+    tips = np.zeros_like(channels)
     if seam.any():
         left, right = one[seam], other[seam]
         starts, ends = faces.ravel()[left], faces.ravel()[right]
-        for name in CARRIED:
+        for index, name in enumerate(CARRIED):
             if name not in data.mesh.attributes:
                 continue
             values = np.asarray(data.mesh.attributes[name])
@@ -477,7 +479,13 @@ def _quadrics(data, seam_weight):
             split = at_start | at_end
             degree = np.bincount(np.concatenate([starts[split], ends[split]]), minlength=len(points))
             fixed |= degree > 2
-    return result, fixed
+            # A spoke also cuts the fan at its unsplit end. Wedge comparisons
+            # alone cannot see this endpoint, even with nonzero seam weight.
+            bit = 1 << index
+            channels[degree > 0] |= bit
+            tips[starts[at_end & ~at_start]] |= bit
+            tips[ends[at_start & ~at_end]] |= bit
+    return result, fixed, channels.tolist(), tips.tolist()
 
 
 def _collapse(data, target, limit, seam_weight):
@@ -486,7 +494,7 @@ def _collapse(data, target, limit, seam_weight):
     Only a vertex inside the surface is ever removed, and only onto an existing neighbor, so
     boundaries, positions and attribute values stay exact. Returns shared and wedge faces.
     """
-    matrices, fixed = _quadrics(data, seam_weight)
+    matrices, fixed, channels, tips = _quadrics(data, seam_weight)
     quadrics = matrices.tolist()
     del matrices
     points = data.points.tolist()
@@ -531,6 +539,10 @@ def _collapse(data, target, limit, seam_weight):
 
     def allowed(u, v):
         """Return the replacement faces and wedges when removing u keeps a valid surface."""
+        # A tip can move through a chart interior. Attaching it to a rim
+        # or another seam in the same channel can disconnect that chart.
+        if tips[u] and (not movable[v] or tips[u] & channels[v]):
+            return None
         around_u, around_v = incident[u], incident[v]
         shared = [f for f in around_u if v in faces[f]]
         if len(shared) != 2:
@@ -598,9 +610,12 @@ def _collapse(data, target, limit, seam_weight):
             result.append((f, moved, corner))
         return shared, result
 
-    for a, b in _pairs(data.faces)[0].tolist():
+    edges = _pairs(data.faces)[0]
+    queue_limit = 4 * len(edges)
+    for a, b in edges.tolist():
         push(a, b)
         push(b, a)
+    del edges
     while heap and remaining > target:
         _, _, u, v, su, sv = heapq.heappop(heap)
         if stamp[u] != su or stamp[v] != sv:
@@ -621,9 +636,18 @@ def _collapse(data, target, limit, seam_weight):
         movable[u] = False
         remaining -= 2
         quadrics[v] = [p + q for p, q in zip(quadrics[u], quadrics[v])]
+        channels[v] |= channels[u]
+        tips[v] |= tips[u]
         stamp[u] += 1
         stamp[v] += 1
-        for other in sorted({i for f in incident[v] for i in faces[f]} - {v}):
+        # Repeated moves into a hub can bury many obsolete high-cost
+        # entries. Keep only live candidates before adding another batch.
+        neighbors = {i for f in incident[v] for i in faces[f]} - {v}
+        if len(heap) + 2 * len(neighbors) > queue_limit:
+            heap[:] = [item for item in heap
+                       if stamp[item[2]] == item[4] and stamp[item[3]] == item[5]]
+            heapq.heapify(heap)
+        for other in sorted(neighbors):
             push(v, other)
             push(other, v)
     keep = [f for f in range(len(faces)) if alive[f]]
@@ -950,6 +974,7 @@ class _LodParser(argparse.ArgumentParser):
         raise RigError('MODEL3D_LOD_POLICY', 'Invalid command arguments. See --help for usage.', stage='lod')
 
 
+@np.errstate(over='raise', invalid='raise', divide='raise')
 def main(argv=None):
     parser = _LodParser(description='Write measured LOD tiers of one unrigged model.', allow_abbrev=False)
     parser.add_argument('--file', required=True, help='GLB, glTF or OBJ model, or a packed .blend file.')
@@ -998,6 +1023,8 @@ def main(argv=None):
                               retryable=report['retryable']).report
         else:
             report = dict(report, asset=None)
+    except FloatingPointError:
+        report = RigError('MODEL3D_LOD_NUMERIC', 'Model data exceeds the numeric range.', stage='lod').report
     except ImportError:
         report = RigError('MODEL3D_DEPENDENCY', 'Install requirements-rig.txt, and Pillow for textured models.',
                           stage='lod').report
