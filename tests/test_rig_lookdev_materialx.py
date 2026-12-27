@@ -47,10 +47,37 @@ class MaterialXTests(unittest.TestCase):
         for data in mutations:
             with self.subTest(data=data), self.assertRaises(RigError): import_material(data)
 
-    def test_reject_unsafe_and_invalid_documents(self):
-        for data in (b'', b'x' * (MAX_XML_BYTES + 1), b'<!DOCTYPE x [<!ENTITY e "x">]><materialx>&e;</materialx>',
-                     b'<materialx version="1.38"><xi:include xmlns:xi="http://www.w3.org/2001/XInclude" href="../x"/></materialx>'):
-            with self.subTest(data=data[:80]), self.assertRaises(RigError): import_material(data)
+    def test_document_size_boundary(self):
+        xml = export_material(self.fixture())
+        padded = xml + b' ' * (MAX_XML_BYTES - len(xml))
+        self.assertEqual(import_material(padded)['surface']['roughness'], .19)
+        for data in (b'', padded + b' '):
+            with self.subTest(size=len(data)), self.assertRaises(RigError) as error:
+                import_material(data)
+            self.assertEqual(error.exception.report['code'], 'MATERIALX_SIZE')
+
+    def test_reject_unsafe_xml(self):
+        xml = export_material(self.fixture())
+        dtd = b'<!DOCTYPE materialx [<!ENTITY weight "1">]>\n'
+        unsafe = xml.replace(b'<materialx ', dtd + b'<materialx ', 1)
+        unsafe = unsafe.replace(b'name="base" type="float" value="1"',
+                                b'name="base" type="float" value="&weight;"', 1)
+        with self.assertRaises(RigError) as error:
+            import_material(unsafe)
+        self.assertEqual(error.exception.report['code'], 'MATERIALX_XML')
+
+        include = (b'<xi:include xmlns:xi="http://www.w3.org/2001/XInclude" '
+                   b'href="../x"/>')
+        unsafe = xml.replace(b'</standard_surface>', include + b'</standard_surface>', 1)
+        with self.assertRaises(RigError) as error:
+            import_material(unsafe)
+        self.assertEqual(error.exception.report['code'], 'MATERIALX_INPUT')
+
+    def test_xml_dependency_is_in_runtime_requirements(self):
+        requirements = (ROOT / 'requirements-rig.txt').read_text().splitlines()
+        self.assertIn('defusedxml==0.7.1', requirements)
+        test_requirements = (ROOT / 'requirements-rig-test.txt').read_text().splitlines()
+        self.assertIn('-r requirements-rig.txt', test_requirements)
 
     def test_unsupported_material_features_rejected(self):
         for change in (lambda m: m['surface'].update(opacity=.5, alpha_mode='BLEND'),
