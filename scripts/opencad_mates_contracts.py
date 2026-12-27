@@ -16,7 +16,7 @@ from jsonschema import Draft202012Validator
 
 DIALECT = 'https://json-schema.org/draft/2020-12/schema'
 ID = {'type': 'string', 'minLength': 1, 'maxLength': 128,
-      'pattern': r'^[A-Za-z0-9_][A-Za-z0-9_.:-]*$'}
+      'pattern': r'^[A-Za-z0-9_][A-Za-z0-9_.:-]*(?![\s\S])'}
 VECTOR = {'type': 'array', 'minItems': 3, 'maxItems': 3,
           'items': {'type': 'number'}}
 DATUM_TYPES = ('plane', 'axis', 'point', 'cylindrical_face', 'bolt_circle')

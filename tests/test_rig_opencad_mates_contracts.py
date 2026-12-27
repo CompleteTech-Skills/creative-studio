@@ -29,6 +29,35 @@ def fixture():
 
 
 class MateContractsTest(unittest.TestCase):
+    def test_identifiers_reject_trailing_newlines(self):
+        schemas = contracts.schemas()
+        for field in ('part_id', 'datum_id', 'grounded_part_id',
+                      'part_a', 'part_b', 'datum_a', 'datum_b'):
+            with self.subTest(field=field):
+                sets, graph = fixture()
+                if field == 'part_id':
+                    sets[0]['part_id'] += '\n'
+                    graph['grounded_part_id'] += '\n'
+                    for mate in graph['mates']:
+                        for key in ('part_a', 'part_b'):
+                            if mate[key] == 'base':
+                                mate[key] += '\n'
+                    document, kind = sets[0], 'cad-datum-set'
+                elif field == 'datum_id':
+                    duplicate = deepcopy(sets[0]['datums'][0])
+                    duplicate['id'] += '\n'
+                    sets[0]['datums'].append(duplicate)
+                    document, kind = sets[0], 'cad-datum-set'
+                elif field == 'grounded_part_id':
+                    graph[field] += '\n'
+                    document, kind = graph, 'cad-mate-graph'
+                else:
+                    graph['mates'][0][field] += '\n'
+                    document, kind = graph, 'cad-mate-graph'
+                self.assertFalse(Draft202012Validator(schemas[kind]).is_valid(document))
+                with self.assertRaises(ValueError):
+                    contracts.validate_mate_graph(graph, sets)
+
     def test_schemas_and_anchored_loop(self):
         sets, graph = fixture()
         schemas = contracts.schemas()
