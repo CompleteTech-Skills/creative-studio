@@ -1,0 +1,143 @@
+"""Render supplied stack results as an inspection SVG; no statistics are inferred.
+
+``render_inspection_svg`` accepts named (label, percentage) pairs, a worst-case
+(lower, upper) interval, mean and standard deviation, specification limits,
+optional Cpk, an explicit Cpk threshold, and a common dimensional unit. Values
+must be finite; percentages are individually in [0, 100]. The input percentages
+need not sum to 100. Ties are ordered by label. A missing Cpk is unavailable,
+including when the spread is zero. This is an illustration, not certification.
+"""
+import math
+from numbers import Real
+import xml.etree.ElementTree as ET
+
+SVG = 'http://www.w3.org/2000/svg'
+ET.register_namespace('', SVG)
+
+
+def _number(value, name):
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f'{name} must be a finite number')
+    try:
+        value = float(value)
+    except (OverflowError, ValueError):
+        raise ValueError(f'{name} must be a finite number') from None
+    if not math.isfinite(value):
+        raise ValueError(f'{name} must be a finite number')
+    return value
+
+
+def _label(value, name):
+    if not isinstance(value, str) or any(
+        not (c in '\t\n\r' or '\x20' <= c <= '\ud7ff' or
+             '\ue000' <= c <= '\ufffd' or '\U00010000' <= c <= '\U0010ffff')
+        for c in value
+    ):
+        raise ValueError(f'{name} must be XML text')
+    return value
+
+
+def _pair(value, name, strict=False):
+    try:
+        a, b = value
+    except (TypeError, ValueError):
+        raise ValueError(f'{name} must be a pair') from None
+    a, b = _number(a, name), _number(b, name)
+    if a > b or (strict and a == b):
+        raise ValueError(f'{name} must be ordered')
+    return a, b
+
+
+def _fmt(value):
+    return format(value, '.8g')
+
+
+def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
+                          cpk, cpk_threshold, unit):
+    """Return a deterministic SVG string from already calculated values.
+
+    The normal curve is normalized to its peak and spans mean +/- four sigma.
+    The shared dimensional axis includes that range, the worst-case interval,
+    and both specification limits. Cpk is never derived from these values.
+    """
+    unit = _label(unit, 'unit')
+    mean, sigma = _number(mean, 'mean'), _number(sigma, 'sigma')
+    threshold = _number(cpk_threshold, 'cpk_threshold')
+    if sigma < 0 or threshold < 0:
+        raise ValueError('sigma and cpk_threshold must be nonnegative')
+    if cpk is not None:
+        cpk = _number(cpk, 'cpk')
+    wc_lo, wc_hi = _pair(worst_case, 'worst_case')
+    spec_lo, spec_hi = _pair(spec_limits, 'spec_limits', strict=True)
+    rows = []
+    try:
+        for name, percent in contributors:
+            name = _label(name, 'contributor name')
+            percent = _number(percent, 'contributor percentage')
+            if not 0 <= percent <= 100:
+                raise ValueError('contributor percentage must be between 0 and 100')
+            rows.append((name, percent))
+    except (TypeError, ValueError) as exc:
+        raise ValueError('invalid contributors') from exc
+    rows.sort(key=lambda row: (-row[1], row[0]))
+
+    lo = min(spec_lo, wc_lo, mean - 4 * sigma)
+    hi = max(spec_hi, wc_hi, mean + 4 * sigma)
+    span = hi - lo
+    if not all(math.isfinite(n) for n in (lo, hi, span)) or span <= 0:
+        raise ValueError('dimensional range is too large')
+    def xpos(value):
+        return 100 + 700 * ((value - lo) / span)
+
+    height = 380 + 30 * len(rows)
+    root = ET.Element(f'{{{SVG}}}svg', {'viewBox': f'0 0 900 {height}',
+                                        'role': 'img', 'aria-label': 'Stack inspection sheet'})
+    def el(parent, tag, **attrs):
+        return ET.SubElement(parent, f'{{{SVG}}}{tag}', {k.replace('_', '-'): str(v) for k, v in attrs.items()})
+    def text(parent, x, y, value, **attrs):
+        node = el(parent, 'text', x=x, y=y, **attrs)
+        node.text = value
+        return node
+    text(root, 30, 30, 'Stack inspection', font_size=20)
+    text(root, 30, 55, 'Contribution (%)', font_size=15)
+    for i, (name, percent) in enumerate(rows):
+        y = 70 + i * 30
+        text(root, 30, y + 15, name, font_size=12)
+        el(root, 'rect', x=260, y=y, width=_fmt(4 * percent), height=18,
+           fill='#497ca8', **{'class': 'contribution', 'data-name': name,
+                              'data-percent': _fmt(percent)})
+        text(root, 670, y + 15, f'{_fmt(percent)}%', font_size=12)
+    top = 95 + 30 * len(rows)
+    baseline = top + 150
+    text(root, 30, top, 'Dimensional distribution and worst-case interval', font_size=15)
+    el(root, 'line', x1=100, y1=baseline, x2=800, y2=baseline, stroke='#222')
+    for ident, value, color, title in (('spec-lower', spec_lo, '#b33', 'LSL'),
+                                       ('spec-upper', spec_hi, '#b33', 'USL'),
+                                       ('mean', mean, '#467', 'Mean')):
+        x = _fmt(xpos(value))
+        el(root, 'line', id=ident, x1=x, x2=x, y1=top+20, y2=baseline,
+           stroke=color, stroke_dasharray='4 3')
+        text(root, x, baseline+20, f'{title}: {_fmt(value)} {unit}',
+             font_size=11, text_anchor='middle', fill=color)
+    el(root, 'line', id='worst-case', x1=_fmt(xpos(wc_lo)), x2=_fmt(xpos(wc_hi)),
+       y1=baseline-12, y2=baseline-12, stroke='#df8b22', stroke_width=6)
+    text(root, 100, baseline+42, f'Worst case: {_fmt(wc_lo)} to {_fmt(wc_hi)} {unit}', font_size=12)
+    if sigma:
+        points = []
+        for i in range(81):
+            z = -4 + i / 10
+            x = xpos(mean + z * sigma)
+            y = baseline - 110 * math.exp(-0.5 * z * z)
+            points.append(f'{_fmt(x)},{_fmt(y)}')
+        el(root, 'polyline', id='normal-curve', points=' '.join(points),
+           fill='none', stroke='#267450', stroke_width=2)
+    else:
+        el(root, 'line', id='zero-spread', x1=_fmt(xpos(mean)), x2=_fmt(xpos(mean)),
+           y1=baseline-100, y2=baseline, stroke='#267450', stroke_width=3)
+        text(root, 100, baseline+62, 'Zero spread (normal curve undefined)', font_size=12)
+    status = 'unavailable' if cpk is None else ('pass' if cpk >= threshold else 'fail')
+    badge = el(root, 'g', id='capability', **{'data-status': status})
+    value = 'unavailable' if cpk is None else _fmt(cpk)
+    text(badge, 30, height-20, f'Cpk: {value} | threshold: {_fmt(threshold)} | {status.upper()}',
+         font_size=15, fill={'pass': '#16713c', 'fail': '#b22', 'unavailable': '#555'}[status])
+    return ET.tostring(root, encoding='unicode')
