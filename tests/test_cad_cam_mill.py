@@ -1,7 +1,10 @@
 import math
+from pathlib import Path
+import sys
 import unittest
 
-from scripts.cad_cam_mill import plan_holding_tabs
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from cad_cam_mill import plan_holding_tabs
 
 
 SQUARE = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
