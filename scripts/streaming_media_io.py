@@ -49,26 +49,29 @@ def write_glb(destination, document, segments, *, max_segment_bytes=1024 * 1024,
     with tempfile.TemporaryFile(mode='w+b') as spool:
         size = 0
         for segment in segments:
-            if not isinstance(segment, (bytes, bytearray, memoryview)):
-                raise TypeError('segments must be bytes-like')
-            with memoryview(segment) as raw_view:
-                if not raw_view.c_contiguous:
-                    raise ValueError('segments must be contiguous')
-                with raw_view.cast('B') as view:
-                    if len(view) > max_segment_bytes:
-                        raise ValueError('segment exceeds its limit')
-                    padding = -size % 4
-                    offset = size + padding
-                    next_size = offset + len(view)
-                    padded_bin = (next_size + 3) & ~3
-                    total = 28 + json_padded + padded_bin
-                    if next_size > max_bin_bytes or padded_bin > GLB_MAX or total > min(max_total_bytes, GLB_MAX):
-                        raise ValueError('GLB exceeds its size limit')
-                    if on_segment is not None:
-                        on_segment(offset)
-                    spool.write(b'\0' * padding)
-                    spool.write(view)
-                    size = next_size
+            try:
+                if not isinstance(segment, (bytes, bytearray, memoryview)):
+                    raise TypeError('segments must be bytes-like')
+                with memoryview(segment) as raw_view:
+                    if not raw_view.c_contiguous:
+                        raise ValueError('segments must be contiguous')
+                    with raw_view.cast('B') as view:
+                        if len(view) > max_segment_bytes:
+                            raise ValueError('segment exceeds its limit')
+                        padding = -size % 4
+                        offset = size + padding
+                        next_size = offset + len(view)
+                        padded_bin = (next_size + 3) & ~3
+                        total = 28 + json_padded + padded_bin
+                        if next_size > max_bin_bytes or padded_bin > GLB_MAX or total > min(max_total_bytes, GLB_MAX):
+                            raise ValueError('GLB exceeds its size limit')
+                        if on_segment is not None:
+                            on_segment(offset)
+                        spool.write(b'\0' * padding)
+                        spool.write(view)
+                        size = next_size
+            finally:
+                del segment
         if declared_size != size:
             raise ValueError('first buffer must be URI-free and match assembled byte length')
         bin_padded = (size + 3) & ~3

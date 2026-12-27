@@ -78,6 +78,43 @@ class StreamingGlbTests(unittest.TestCase):
         write_glb(self.path, self.document(5), segments())
         self.assertEqual(GLTF2().load_binary(str(self.path)).binary_blob(), b'abcde\0\0\0')
 
+    def test_generator_can_resize_after_temporary_slice(self):
+        def segments():
+            data = bytearray(b'abcde')
+            yield memoryview(data)[:4]
+            data.clear()
+            data.extend(b'e')
+            yield memoryview(data)[:]
+        write_glb(self.path, self.document(5), segments())
+        self.assertEqual(GLTF2().load_binary(str(self.path)).binary_blob(), b'abcde\0\0\0')
+
+    def test_caller_owned_view_survives_success_and_error(self):
+        data = bytearray(b'abcd')
+        view = memoryview(data)
+        try:
+            write_glb(self.path, self.document(4), [view])
+            self.assertEqual(view.tobytes(), b'abcd')
+            def fail(_offset):
+                raise RuntimeError('callback failed')
+            with self.assertRaisesRegex(RuntimeError, 'callback failed'):
+                write_glb(self.path, self.document(4), [view], on_segment=fail)
+            self.assertEqual(view.tobytes(), b'abcd')
+        finally:
+            view.release()
+
+    def test_temporary_slice_is_dropped_on_callback_error(self):
+        data = bytearray(b'abcd')
+        def segments():
+            yield memoryview(data)[:]
+        def fail(_offset):
+            raise RuntimeError('callback failed')
+        try:
+            write_glb(self.path, self.document(4), segments(), on_segment=fail)
+        except RuntimeError:
+            data.clear()  # The traceback still holds the writer's frame.
+        else:
+            self.fail('callback did not fail')
+
     def test_segment_views_are_released_on_callback_error(self):
         data = bytearray(b'abcd')
         def fail(_offset):
