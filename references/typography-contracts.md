@@ -227,4 +227,7 @@ corners, self-intersections, and rings that touch or cross are refused with
 representable with positive area. Some valid but numerically degenerate inputs
 can be refused. This cap budget is independent of the larger contract limit
 for points per glyph; callers must handle the smaller limit. The helper does
-not decode fonts, shape text or build meshes.
+not decode fonts, shape text or build meshes. In `capabilities`, `cap_points`
+reports the total limit for one triangulation call, while `points_per_glyph`
+reports the preset's separate per-glyph limit. Glyph layout and its integration
+with triangulation are not implemented.
