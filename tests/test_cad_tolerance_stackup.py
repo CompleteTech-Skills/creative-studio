@@ -9,6 +9,36 @@ from cad_tolerance_stackup import analyze_1d
 
 
 class LinearStackupTests(unittest.TestCase):
+    def test_cancelling_nominals_preserve_offsets_and_inclusive_limits(self):
+        for nominal, tolerance in ((100, 0.01), (1e16, 1)):
+            with self.subTest(nominal=nominal):
+                items = [dict(name='variable', nominal=nominal, sensitivity=1,
+                              lower=-tolerance, upper=tolerance),
+                         dict(name='fixed', nominal=nominal, sensitivity=-1,
+                              lower=0, upper=0)]
+                good = analyze_1d(items, min_gap=-tolerance, max_gap=tolerance)
+                self.assertEqual((good['wc_min'], good['wc_max']), (-tolerance, tolerance))
+                self.assertTrue(good['diagnostics']['worst_case_pass'])
+                bad = analyze_1d(items, min_gap=0, max_gap=0)
+                self.assertFalse(bad['diagnostics']['worst_case_pass'])
+
+    def test_scaled_spread_and_unrepresentable_positive_spread(self):
+        item = dict(name='x', nominal=0, sensitivity=1e300,
+                    lower=-1e-300, upper=1e-300)
+        result = analyze_1d([item], min_gap=0, max_gap=0, tolerance_sigma=1e100)
+        self.assertAlmostEqual(result['rss_std'] / 1e-100, 1)
+        self.assertEqual(result['reject_ppm'], 1_000_000)
+        tiny = dict(item, sensitivity=1, lower=0, upper=5e-324)
+        with self.assertRaises(ValueError):
+            analyze_1d([tiny], min_gap=0, max_gap=0)
+        result = analyze_1d([tiny], min_gap=0, max_gap=1, tolerance_sigma=0.5)
+        self.assertEqual(result['rss_std'], 5e-324)
+
+    def test_overflowing_gap_is_rejected(self):
+        item = dict(name='x', nominal=1e308, sensitivity=1, lower=-1e308, upper=0)
+        with self.assertRaises(ValueError):
+            analyze_1d([item], min_gap=-1e308, max_gap=1.5e308, tolerance_sigma=0.5)
+
     def test_symmetric_gaussian_loop(self):
         result = analyze_1d([
             dict(name='a', nominal=10, sensitivity=1, lower=-0.3, upper=0.3),

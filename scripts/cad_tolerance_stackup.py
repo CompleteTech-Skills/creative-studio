@@ -25,6 +25,21 @@ def _number(value, label):
     return value
 
 
+def _spread(sensitivity, lower, upper, sigma):
+    """Scale the half-width without overflowing or losing a positive spread."""
+    if sensitivity == 0 or lower == upper:
+        return 0.0
+    exponent = max(math.frexp(value)[1] for value in (upper, -lower) if value)
+    width = math.ldexp(upper, -exponent) - math.ldexp(lower, -exponent)
+    factor, factor_exp = math.frexp(abs(sensitivity))
+    divisor, divisor_exp = math.frexp(sigma)
+    result = math.ldexp((width * factor / divisor) / 2,
+                        exponent + factor_exp - divisor_exp)
+    if result == 0 or not math.isfinite(result):
+        raise ValueError('spread exceeds finite numerical range')
+    return result
+
+
 def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
                tolerance_sigma=3):
     """Return worst case, Gaussian RSS, capability, PPM and variance ranking.
@@ -58,9 +73,9 @@ def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
             center = sensitivity * nominal
             ends = (sensitivity * lower, sensitivity * upper)
             nominals.append(center)
-            minima.append(center + min(ends))
-            maxima.append(center + max(ends))
-            deviations.append((name, abs(sensitivity) * ((upper / 2 - lower / 2) / sigma)))
+            minima.extend((center, min(ends)))
+            maxima.extend((center, max(ends)))
+            deviations.append((name, _spread(sensitivity, lower, upper, sigma)))
         mean, wc_min, wc_max = map(math.fsum, (nominals, minima, maxima))
         std = math.hypot(*(value for _, value in deviations))
         if not all(math.isfinite(x) for x in (mean, wc_min, wc_max, std)):
@@ -71,8 +86,12 @@ def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
             reject_ppm = 0.0 if in_spec else 1_000_000.0
             cpk_pass = None if target is None else in_spec
         else:
-            lower_z = (mean - low) / std
-            upper_z = (high - mean) / std
+            lower_gap = mean - low
+            upper_gap = high - mean
+            if not math.isfinite(lower_gap) or not math.isfinite(upper_gap):
+                raise ValueError('gap exceeds finite numerical range')
+            lower_z = lower_gap / std
+            upper_z = upper_gap / std
             cpk = min(lower_z, upper_z) / 3
             reject_ppm = 500_000 * (math.erfc(lower_z / math.sqrt(2)) +
                                     math.erfc(upper_z / math.sqrt(2)))
