@@ -758,11 +758,11 @@ def _check_compatibility(resource, supported_features, *, resolved_material=Fals
     return _check_features(policy, supported_features, needed)
 
 
-def read_document(path):
-    """Read a bounded regular JSON file without blocking on a named pipe."""
+def read_resource_bytes(path, max_bytes):
+    """Read a bounded regular file without blocking on a named pipe."""
     path = Path(path)
     before = path.lstat()
-    require(stat.S_ISREG(before.st_mode) and before.st_size <= MAX_RESOURCE_BYTES,
+    require(stat.S_ISREG(before.st_mode) and before.st_size <= max_bytes,
             'LOOKDEV_INPUT', 'Expected a bounded regular resource file, not a link/device/pipe.')
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     fd = os.open(path, flags)
@@ -770,11 +770,16 @@ def read_document(path):
         opened = os.fstat(stream.fileno())
         require(stat.S_ISREG(opened.st_mode) and (opened.st_dev, opened.st_ino) == (before.st_dev, before.st_ino),
                 'LOOKDEV_CHANGED', 'Resource file changed while opening.')
-        payload = stream.read(MAX_RESOURCE_BYTES + 1)
+        payload = stream.read(max_bytes + 1)
         after = os.fstat(stream.fileno())
-        require(len(payload) <= MAX_RESOURCE_BYTES and (opened.st_size, opened.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
+        require(len(payload) <= max_bytes and (opened.st_size, opened.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
                 'LOOKDEV_CHANGED', 'Resource file changed or exceeds the byte bound.')
-    return decode_json(payload)
+    return payload
+
+
+def read_document(path):
+    """Read a bounded regular JSON resource."""
+    return decode_json(read_resource_bytes(path, MAX_RESOURCE_BYTES))
 
 
 def main():

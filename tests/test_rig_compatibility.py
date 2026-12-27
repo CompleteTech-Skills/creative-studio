@@ -57,8 +57,10 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         self.assertNotIn('test_audio_spatial_3d.py', delivery['regression_modules']('2d'))
 
     def test_rig_test_requirements_include_xml_parser_for_2d_discovery(self):
-        requirements=(ROOT/'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
-        self.assertIn('defusedxml==0.7.1', requirements)
+        test_requirements = (ROOT / 'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
+        runtime_requirements = (ROOT / 'requirements-rig.txt').read_text(encoding='utf-8').splitlines()
+        self.assertIn('-r requirements-rig.txt', test_requirements)
+        self.assertIn('defusedxml==0.7.1', runtime_requirements)
 
     def test_existing_contract_bytes_are_unchanged(self):
         for name,digest in FROZEN.items():self.assertEqual(hashlib.sha256((ROOT/name).read_bytes()).hexdigest(),digest,name)
