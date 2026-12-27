@@ -525,7 +525,8 @@ class AssetLibrary:
             self.storage.ready()
 
     def register(self, manifest: AssetVersion, sources: dict[str, _SourcePathType], *,
-                 expected_identity_refs: list[AssetRef] | None = None) -> AssetRef:
+                 expected_identity_refs: list[AssetRef] | None = None,
+                 expected_source_refs: list[AssetRef] | None = None) -> AssetRef:
         """Register all inventoried logical files from explicit source paths.
 
         Files are always re-read and hashed; a supplied manifest never certifies
@@ -533,6 +534,7 @@ class AssetLibrary:
         exact-byte store (optional dependency resolution is a later policy).
         Supply the identity's observed references to require that exact history
         at publication. An empty list requires a previously unused identity.
+        An observed nonempty source history can also be guarded in that transaction.
         """
         manifest = cast(AssetVersion, load_manifest(canonical_bytes(manifest)))
         if not isinstance(sources, dict):
@@ -565,8 +567,25 @@ class AssetLibrary:
                 if expected['id'] != identity or key in expected_history:
                     _fail('REQUEST', 'Expected identity references must be unique and match this identity.')
                 expected_history.add(key)
+        source_history = None
+        if expected_source_refs is not None:
+            if (not isinstance(expected_source_refs, list) or not expected_source_refs
+                    or len(expected_source_refs) > MAX_VERSIONS):
+                _fail('REQUEST', 'Expected source references must be a nonempty bounded list.')
+            source_history = set()
+            for expected in expected_source_refs:
+                validate(expected, 'AssetRef')
+                key = (expected['id'], expected['version'], expected['sha256'])
+                if expected['id'] != expected_source_refs[0]['id'] or key in source_history:
+                    _fail('REQUEST', 'Expected source references must be unique and share an identity.')
+                source_history.add(key)
         with self._connect() as db:
             self._begin_writer(db)
+            if source_history is not None:
+                source_id = expected_source_refs[0]['id']
+                current = set(db.execute('SELECT id,version,sha256 FROM versions WHERE id=?', (source_id,)))
+                if current != source_history:
+                    _fail('CONFLICT', 'Source history changed after lifecycle validation; reload before duplicating.')
             if expected_history is not None:
                 current = set(db.execute('SELECT id,version,sha256 FROM versions WHERE id=?', (identity,)))
                 if current != expected_history:

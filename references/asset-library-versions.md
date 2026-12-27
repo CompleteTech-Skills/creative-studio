@@ -205,7 +205,10 @@ owner's responsibility.
 The duplicate has no inherited selection, tags, favorites, previews or external
 integration claim. Technical payload verification does not grant artistic,
 licensing or distribution approval. Existing identities and concurrent creation
-of the requested identity fail through the ordinary identity-history guard.
+of the requested identity fail through the ordinary identity-history guard. A source
+history change during staging also causes a conflict; reload before retrying.
+A cleanup error after publication reports the committed reference in `observed`;
+inspect it before retrying.
 An interrupted canonical commit uses normal `AssetLibrary.recover()`; inspect the
 recovered exact reference before retrying. Retrying an already recovered identity
 fails rather than publishing a second version.

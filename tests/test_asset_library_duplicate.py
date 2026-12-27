@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import traceback
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -82,6 +83,61 @@ class DuplicateTests(unittest.TestCase):
             self.versions.duplicate(self.source, identity=self.identity())
         copied = self.versions.duplicate(restricted, identity=self.identity())
         self.assertEqual(self.library.resolve(copied)['publication']['distribution'], 'restricted')
+
+    def test_successive_duplicates_keep_exact_parent_chain(self):
+        first = self.versions.duplicate(self.source, identity=self.identity('copy-a'))
+        second = self.versions.duplicate(first, identity=self.identity('copy-b'))
+        provenance = self.library.resolve(second)['provenance']
+        self.assertIn(self.source, provenance['parents'])
+        self.assertIn(first, provenance['parents'])
+        self.assertEqual(len(provenance['edits']), len(set(provenance['edits'])))
+
+    def test_source_release_during_staging_conflicts_before_copy_publication(self):
+        original = self.library.read_file
+        published = []
+        def release_during_read(reference, path):
+            if not published:
+                newer = self.fixture.newer(self.source)
+                newer['publication']['distribution'] = 'restricted'
+                published.append(self.versions.create(seal(newer), self.fixture.sources, previous=self.source))
+            return original(reference, path)
+        with patch.object(self.library, 'read_file', side_effect=release_during_read):
+            with self.assertRaises(RigError) as error:
+                self.versions.duplicate(self.source, identity=self.identity())
+        self.assertEqual(error.exception.report['code'], 'LIBRARY_CONFLICT')
+        self.assertEqual(set(ref['id'] for ref in self.library.list_references()), {self.source['id']})
+        self.assertEqual(self.library.resolve(published[0])['publication']['distribution'], 'restricted')
+
+    def test_staging_errors_and_cleanup_are_path_free(self):
+        secret = '/private/local/staging/secret'
+        factory = tempfile.TemporaryDirectory
+        class BadCleanup:
+            def __init__(self, **kwargs):
+                self.temp = factory(**kwargs)
+            def __enter__(self):
+                return self.temp.__enter__()
+            def __exit__(self, *args):
+                self.temp.__exit__(*args)
+                raise OSError(secret)
+        cases = [
+            (patch('asset_library_versions.tempfile.TemporaryDirectory', side_effect=OSError(secret)), 'LIBRARY_VERSION_STAGING'),
+            (patch('asset_library_versions.Path.resolve', side_effect=OSError(secret)), 'LIBRARY_VERSION_STAGING'),
+            (patch('asset_library_versions.Path.write_bytes', side_effect=OSError(secret)), 'LIBRARY_VERSION_STAGING'),
+            (patch('asset_library_versions.tempfile.TemporaryDirectory', BadCleanup), 'LIBRARY_VERSION_CLEANUP'),
+        ]
+        for mock, code in cases:
+            with self.subTest(code=code, mock=mock):
+                with mock:
+                    try:
+                        self.versions.duplicate(self.source, identity=self.identity())
+                    except RigError as error:
+                        self.assertEqual(error.report['code'], code)
+                        self.assertNotIn(secret, str(error.report))
+                        self.assertNotIn(secret, traceback.format_exc())
+                        if code == 'LIBRARY_VERSION_CLEANUP':
+                            self.assertEqual(self.library.resolve(error.report['observed'])['identity']['id'], 'triangle-copy')
+                    else:
+                        self.fail('Expected staging error')
 
     @unittest.skipUnless(os.name == 'posix', 'Symlink temp-root alias is a POSIX regression.')
     def test_owned_staging_uses_canonical_path_through_temporary_root_alias(self):
