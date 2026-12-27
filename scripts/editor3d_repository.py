@@ -1500,6 +1500,7 @@ class EditorRepository:
     def archive(self, destination):
         """Create an exact hashed ZIP with bounded verified extraction semantics."""
         destination = Path(destination).absolute()
+        portable_name(destination.name)
         _require(not destination.exists() and not destination.is_symlink() and
                  '..' not in destination.parts and not destination.resolve().is_relative_to(self.root),
                  'DESTINATION', 'Archive needs a new file outside the repository.')

@@ -411,13 +411,16 @@ async function commit(commands) {
   }
 }
 function select(id, add = false, toggle = false) {
+  const next = new Set(add || toggle ? selection : []);
+  if (toggle && next.has(id)) next.delete(id);
+  else if (objects.has(id) && nodeSelectable(id)) next.add(id);
+  replaceSelection(next);
+}
+function replaceSelection(next, flagTarget = null) {
   cancelDrag();
   selectedBone = null;
-  outlinerFlagTarget = null;
-  if (!add && !toggle) selection.clear();
-  if (toggle && selection.has(id)) selection.delete(id);
-  else if (objects.has(id) && nodeSelectable(id))
-    selection.add(id);
+  outlinerFlagTarget = flagTarget;
+  selection = next;
   refreshSelection();
 }
 function selectBone(id) {
@@ -470,7 +473,7 @@ function refreshSelection() {
 }
 function attach() {
   if (!sceneAvailable || !gizmo || busy || lost || previewActive || selectedBone || !transformSelectionAllowed()) {
-    if (drag || gizmo?.dragging) cancelDrag(false);
+    if (drag || gizmo?.dragging) cancelDrag();
     gizmo?.detach();
     return;
   }
@@ -873,10 +876,7 @@ function buildOutliner() {
         if (nodeSelectable(node.id)) {
           select(node.id, e.shiftKey, e.ctrlKey || e.metaKey);
         } else if (canRestoreFlags(node.id)) {
-          selectedBone = null;
-          selection.clear();
-          outlinerFlagTarget = node.id;
-          refreshSelection();
+          replaceSelection(new Set(), node.id);
         }
       };
       button.draggable = !busy && nodeSelectable(node.id);
@@ -1036,6 +1036,8 @@ function numeric(kind, index, number) {
     inspect();
     return;
   }
+  // Restore every channel before copying the unedited ones from the viewport.
+  cancelDrag();
   const commands = [];
   for (const id of roots()) {
     if (nodeLocked(id)) continue;
@@ -1194,6 +1196,7 @@ $("paste").onclick = () => {
     );
 };
 $("ground").onclick = () => {
+  cancelDrag();
   const commands = [];
   content.updateMatrixWorld(true);
   for (const id of roots()) {
@@ -1232,38 +1235,32 @@ $("show-all").onclick = () => {
   for (const [id, obj] of objects) obj.visible = evaluatedStates.get(id).editor_visible;
 };
 $("all").onclick = () => {
-  selection = new Set(doc.nodes.filter((n) => nodeSelectable(n.id)).map((n) => n.id));
-  refreshSelection();
+  replaceSelection(new Set(doc.nodes.filter((n) => nodeSelectable(n.id)).map((n) => n.id)));
 };
-$("none").onclick = () => {
-  selection.clear();
-  refreshSelection();
-};
+$("none").onclick = () => replaceSelection(new Set());
 $("invert").onclick = () => {
-  selection = new Set(
+  replaceSelection(new Set(
     doc.nodes
       .filter((n) => nodeSelectable(n.id) && !selection.has(n.id))
       .map((n) => n.id),
-  );
-  refreshSelection();
+  ));
 };
 $("children").onclick = () => {
-  for (const id of [...selection])
-    for (const n of doc.nodes) if (n.parent === id && nodeSelectable(n.id)) selection.add(n.id);
-  refreshSelection();
+  const next = new Set(selection);
+  for (const id of selection)
+    for (const n of doc.nodes) if (n.parent === id && nodeSelectable(n.id)) next.add(n.id);
+  replaceSelection(next);
 };
 $("parent-select").onclick = () => {
-  selection = new Set(
+  replaceSelection(new Set(
     [...selection].map((id) => nodes.get(id).parent).filter(id => id && nodeSelectable(id)),
-  );
-  refreshSelection();
+  ));
 };
 $("same-type").onclick = () => {
   const types = new Set([...selection].map((id) => nodes.get(id).type));
-  selection = new Set(
+  replaceSelection(new Set(
     doc.nodes.filter((n) => types.has(n.type) && nodeSelectable(n.id)).map((n) => n.id),
-  );
-  refreshSelection();
+  ));
 };
 $("filter").oninput = buildOutliner;
 function frameBox(box) {
@@ -1560,7 +1557,8 @@ function cancelDrag(restore = true) {
       current.revision === revision && current.sha256 === sha256)
     restoreDragTransforms(current);
   if (gizmo) {
-    if (restore && gizmo.object && gizmo.dragging) gizmo.reset();
+    // The gizmo may have no start point for this drag. Never overwrite the captured transforms.
+    if (restore && !current && gizmo.object && gizmo.dragging) gizmo.reset();
     gizmo.axis = null;
     gizmo.dragging = false;
   }

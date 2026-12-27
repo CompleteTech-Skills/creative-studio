@@ -892,6 +892,21 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
         self.assertEqual(restored.snapshot(),self.repo.snapshot())
         self.assertEqual(self.mesh_x(restored.redo(2,'redo-restored')),4)
 
+    def test_archive_checks_portable_basename_before_creating_parent(self):
+        exports = self.root / 'exports'
+        for name in ('aux.zip', 'CoM1.backup.zip', 'project?.zip', 'project.zip.'):
+            with self.subTest(name=name):
+                with self.assertRaises(RigError) as caught:
+                    self.repo.archive(exports / name)
+                self.assertEqual(caught.exception.report['code'], 'RIG_PATH')
+                self.assertFalse(exports.exists())
+
+        exported = self.repo.archive(exports / 'project.zip')
+        path = exported['archive']
+        self.assertEqual(EditorRepository.verify_archive(path)['head']['revision'], exported['revision'])
+        restored = EditorRepository.restore_archive(path, self.root / 'restored')
+        self.assertEqual(restored.snapshot(), self.repo.snapshot())
+
     def test_archive_verify_and_restore_work_through_symlinked_parent(self):
         base = self.root.resolve()
         real = base / 'real-exports'

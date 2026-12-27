@@ -489,6 +489,73 @@ class EditorNativeStateTests(unittest.TestCase):
                 finally:browser.close()
         finally:server.shutdown();server.server_close();thread.join(timeout=5)
 
+    def start_mesh_drag_x(self, page):
+        preview = page.evaluate("""() => {
+            const {gizmo, camera} = hatchEditor;
+            gizmo.axis = 'X';
+            gizmo.getHelper().updateMatrixWorld(true);
+            const start = gizmo.worldPosition.clone();
+            const target = start.clone().setX(5);
+            gizmo.pointerDown({...start.project(camera), button: 0});
+            gizmo.pointerMove({...target.project(camera), button: -1});
+            return gizmo.object.position.x;
+        }""")
+        self.assertAlmostEqual(preview, 5)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_selection_cancels_drag_before_numeric_edit_and_reopen(self):
+        with self.open_editor() as (page, repository):
+            # A drag can start without a pointer-plane hit to initialize the gizmo's reset values.
+            page.locator('[data-id="camera"]').click(modifiers=['Shift'])
+            positions = "['mesh', 'camera'].map(id => hatchEditor.objects.get(id).position.x)"
+            page.evaluate("""() => {
+                const {gizmo} = hatchEditor;
+                gizmo.dragging = true;
+                gizmo.object.position.x += 3;
+                gizmo.dispatchEvent({type: 'objectChange'});
+            }""")
+            self.assertEqual(page.evaluate(positions), [5, 3])
+            page.click('#none')
+            self.assertEqual(page.evaluate(positions), [2, 0])
+
+            page.click('[data-id="camera"]')
+            page.click('#locked')
+            page.wait_for_function('() => hatchEditor.snapshot.revision === 1')
+            for selector in ('#all', '#invert', '#children', '#parent-select', '#same-type',
+                             '[data-id="camera"]', '#none'):
+                with self.subTest(selector=selector):
+                    page.click('[data-id="mesh"]')
+                    self.start_mesh_drag_x(page)
+                    page.click(selector)
+                    self.assertFalse(page.evaluate('hatchEditor.gizmo.dragging'))
+                    page.evaluate('hatchEditor.gizmo.pointerUp({button: 0})')
+                    self.assertEqual(page.evaluate("hatchEditor.objects.get('mesh').position.x"), 2)
+            page.click('[data-id="mesh"]')
+            y = page.get_by_label('translation Y', exact=True)
+            y.fill('3')
+            y.press('Tab')
+            page.wait_for_function('() => hatchEditor.snapshot.revision === 2')
+            reopened = EditorRepository(repository.root).snapshot()
+            mesh = next(n for n in reopened['scene']['nodes'] if n['id'] == 'mesh')
+            self.assertEqual(mesh['transform']['translation'], [2, 3, 0])
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_transform_edits_do_not_capture_active_drag(self):
+        with self.open_editor() as (page, repository):
+            for revision, y in ((1, 3), (2, 0)):
+                self.start_mesh_drag_x(page)
+                if revision == 1:
+                    field = page.get_by_label('translation Y', exact=True)
+                    field.fill(str(y))
+                    field.press('Tab')
+                else:
+                    page.click('#ground')
+                page.evaluate('hatchEditor.gizmo.pointerUp({button: 0})')
+                page.wait_for_function('revision => hatchEditor.snapshot.revision === revision', arg=revision)
+                reopened = EditorRepository(repository.root).snapshot()
+                mesh = next(n for n in reopened['scene']['nodes'] if n['id'] == 'mesh')
+                self.assertEqual(mesh['transform']['translation'], [2, y, 0])
+
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_world_grid_drag_under_transformed_parent_reopens_on_grid(self):
         for mode in ('multi-drag', 'parent-order', 'nested-grid', 'nested-free'):
