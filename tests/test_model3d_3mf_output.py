@@ -239,8 +239,9 @@ class Output(unittest.TestCase):
             g = fixture()
             owner = g.meshes[0] if field in ('attributes', 'morphs', 'morph_defaults') else g
             setattr(owner, field, ChainMap(normals, normals))
-            with self.subTest(field=field), patch.object(
-                    ChainMap, '__len__', side_effect=AssertionError('queried ChainMap length')):
+            with (self.subTest(field=field),
+                  patch.object(ChainMap, '__bool__', side_effect=AssertionError('tested ChainMap truth')),
+                  patch.object(ChainMap, '__len__', side_effect=AssertionError('queried ChainMap length'))):
                 with self.assertRaises(RigError):
                     write_3mf(g, limits={'memory_bytes': 65536})
 
