@@ -102,5 +102,13 @@ def evaluate(spec: FinArray) -> ThermalResult:
         resistance = 1 / (conductance + 4 * radiation_factor * ambient_k ** 3)
     convective, radiative = losses(delta)
     junction = spec.ambient_c + delta + spec.power_w * (spec.junction_case_c_w + spec.case_sink_c_w)
+    # Subtracting the fin widths rounds on the scale of the full array, even
+    # when the remaining space is small. Share that allowance across the gaps.
+    gap_roundoff = 2 * math.ulp(spec.width_m) / (spec.fin_count - 1)
+    choked = spec.min_boundary_gap_m - gap > gap_roundoff
+    # At zero power the junction temperature is the supplied ambient exactly.
+    temperature_scale = max(abs(spec.ambient_c), delta, abs(spec.max_junction_c))
+    junction_roundoff = 2 * math.ulp(temperature_scale) if spec.power_w else 0.0
+    overheated = junction - spec.max_junction_c > junction_roundoff
     return ThermalResult(gap, area, efficiency, convective, radiative, resistance,
-                         junction, gap < spec.min_boundary_gap_m, junction > spec.max_junction_c)
+                         junction, choked, overheated)

@@ -1,7 +1,11 @@
 import math
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 
-from scripts.harness_thermal import FinArray, evaluate
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from harness_thermal import FinArray, evaluate
 
 
 def sample(**changes):
@@ -15,6 +19,16 @@ def sample(**changes):
 
 
 class ThermalTests(unittest.TestCase):
+    def test_isolated_discovery(self):
+        result = subprocess.run(
+            [sys.executable, '-I', '-m', 'unittest', 'discover',
+             '-s', str(Path(__file__).resolve().parent), '-p', 'test_harness_thermal.py',
+             '-k', 'test_limiting_case'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Ran 1 test', result.stderr)
+
     def test_limiting_case(self):
         result = evaluate(sample(fin_height_m=0, power_w=1))
         self.assertAlmostEqual(result.gap_m, 0.02375)
@@ -47,6 +61,25 @@ class ThermalTests(unittest.TestCase):
                         dict(length_m=math.nan)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 evaluate(sample(**changes))
+
+    def test_gap_at_boundary(self):
+        for width, count, minimum in ((0.022, 8, 0.002), (0.100099, 100, 1e-6)):
+            for offset, choked in ((-1e-12, True), (0, False), (1e-12, False)):
+                with self.subTest(width=width, offset=offset):
+                    result = evaluate(sample(width_m=width + offset, fin_count=count,
+                                             min_boundary_gap_m=minimum))
+                    self.assertEqual(result.choked, choked)
+
+    def test_junction_at_boundary(self):
+        # A flat plate with 1 W/K conductance rises by 0.2 degrees at 0.2 W.
+        for limit, overheated in ((0.3 - 1e-12, True), (0.3, False),
+                                  (0.3 + 1e-12, False)):
+            with self.subTest(limit=limit):
+                result = evaluate(sample(width_m=0.5, length_m=1, fin_height_m=0,
+                                         convection_w_m2k=2, ambient_c=0.1, power_w=0.2,
+                                         junction_case_c_w=0, case_sink_c_w=0,
+                                         max_junction_c=limit))
+                self.assertEqual(result.overheated, overheated)
 
     def test_overheated(self):
         self.assertTrue(evaluate(sample(max_junction_c=21)).overheated)
