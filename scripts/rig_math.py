@@ -144,9 +144,16 @@ def decompose(matrix: np.ndarray) -> dict:
     m = np.asarray(matrix, dtype=np.float64)
     require(m.shape == (4, 4) and np.isfinite(m).all() and np.allclose(m[3], [0, 0, 0, 1]),
             'RIG_MATRIX', 'Expected finite affine 4×4 transform.')
-    scale = np.linalg.norm(m[:3, :3], axis=0)
+    basis = m[:3, :3]
+    # Squaring a large accumulated bone scale can overflow even for a
+    # perfectly orthogonal frame. Keep the usual rounding for normal inputs.
+    if np.max(np.abs(basis)) > math.sqrt(np.finfo(float).max / 3):
+        scale = np.array([math.hypot(*column) for column in basis.T])
+        require(np.isfinite(scale).all(), 'RIG_NONFINITE', 'Transform scale exceeds finite representation.')
+    else:
+        scale = np.linalg.norm(basis, axis=0)
     require(np.all(scale > EPS), 'RIG_SINGULAR_TRANSFORM', 'Singular transforms are unsupported.')
-    rot = m[:3, :3] / scale
+    rot = basis / scale
     require(np.linalg.det(rot) > 0 and np.allclose(rot.T @ rot, np.eye(3), atol=1e-6),
             'RIG_SHEAR', 'Reflections or shear require an explicit mesh repair before rigging.')
     return dict(translation=m[:3, 3].tolist(), rotation=matrix_quaternion(rot).tolist(), scale=scale.tolist())

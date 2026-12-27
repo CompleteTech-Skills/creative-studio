@@ -282,7 +282,7 @@ Restoration requires a new destination and rejects destination symlinks, includi
 | `RIG_SOURCE_CHANGED`, `RIG_IDENTITY_CHANGED`, `RIG_HASH` | Restore exact retained bytes or import the intentional new source as a new identity/run |
 | `RIG_BIND_SHAPE`, unsupported extension, shear/reflection | Decode/apply the source transforms in an editor; preserve the original source alongside the derived input |
 | `RIG_MISSING_SKIN`, `RIG_WEIGHT_*` | Bind every mesh, correct references/weights, and regenerate only affected evidence |
-| `RIG_IK_SCALE` | The solve encountered a segment length change or a sheared frame under non-uniform scale. Inspect the reported bone and its ancestors, which can be on a separate branch used by a constraint. Try uniform scale in that hierarchy or adjust the pose to avoid the reported problem |
+| `RIG_IK_SCALE` | Under non-uniform scale, a rotated segment missed its intended length or direction, or the solver encountered a sheared frame. Inspect the reported bone and its ancestors, which can be on a separate branch used by a constraint. Try uniform scale in that hierarchy or adjust the pose to avoid the reported problem |
 | `RIG_IK_*`, unreachable/residual report | Correct the chain/pole/limits or move the target inside the actual reachable workspace |
 | `RIG_REVIEW_UNCERTAINTY` | Resolve the recorded uncertainty through explicit anatomical corrections |
 | `RIG_LIMIT_*`, `RIG_RENDER_BUDGET` | Reduce mesh size, key count, frame dimensions or selected scope |

@@ -187,6 +187,54 @@ class RigIkScaleTests(unittest.TestCase):
                                         constraints=[copy], orientation=tilted)
         self.assertEqual(error.report['asset'], 'b1')
 
+    def test_world_swing_recovers_unreadable_constraint_frame(self):
+        # Only the world swing turns the small local Y column far enough
+        # toward the stretched X axis for the copy to read the endpoint.
+        specs = [dict(id=f'b{i}', role=f'b{i}', parent=f'b{i-1}' if i else None,
+                      head=[0, i, 0], tail=[0, i+1, 0]) for i in range(3)]
+        specs.append(dict(id='marker', role='marker', parent='b0', head=[-.5, 3, 0], tail=[-.5, 4, 0]))
+        skeleton = skeleton_from_heads(specs)
+        pose = scaled_pose(skeleton, dict(b0=[2, 1, 1], b1=[.5, .5, .5], b2=[1, 1.05e-10, 1]))
+        pose['bones']['b2']['translation'] = [2, 2, 0]
+        copy = dict(schema_version=1, id='copy', bone='b2', type='copy-position', target='marker')
+        target = [-1, 3, 0]
+        result = solve_ik(skeleton, pose, ik_chain(), target, pole=[0, 1, 0], constraints=[copy])
+        self.assertTrue(result.converged, result.report())
+        np.testing.assert_allclose(evaluate_fk(skeleton, result.pose)['b2'][:3, 3], target, atol=1e-5)
+
+    def test_extended_chain_ignores_roundoff_in_unstretched_plane(self):
+        skeleton = chain_skeleton()
+        for solver in SOLVERS:
+            for stretch in (2., 1.0000005):
+                with self.subTest(solver=solver, stretch=stretch):
+                    pose = scaled_pose(skeleton, dict(b0=[1, 1, stretch]))
+                    pose['bones'].update(b1=dict(translation=[0, 1e8, 0]),
+                                         b2=dict(translation=[0, 1e8, 0]))
+                    chain = dict(ik_chain(solver=solver), tolerance=1e-8)
+                    result = solve_ik(skeleton, pose, chain, [3e8, 3e8, 0], pole=[0, 1, 0])
+                    self.assertFalse(result.reachable)
+                    self.assertAlmostEqual(result.residual_m, math.hypot(3e8, 3e8) - 2e8, delta=1e-6)
+
+    def test_extreme_orthogonal_frames_are_readable(self):
+        skeleton = chain_skeleton(23)
+        pose = scaled_pose(skeleton, {f'b{i}': [1e9, 1, 1] for i in range(20)})
+        copy = dict(schema_version=1, id='copy', bone='b22', type='copy-rotation', target='b20')
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                chain = dict(ik_chain(solver=solver), bones=['b20', 'b21', 'b22'])
+                result = solve_ik(skeleton, pose, chain, [0, 22, 0],
+                                  constraints=[copy], orientation=[0, 0, 0, 1])
+                self.assertTrue(result.converged, result.report())
+                json.dumps(result.report(), allow_nan=False)
+
+    def test_unmodified_world_swings_do_not_repeat_constraint_batch(self):
+        skeleton = chain_skeleton()
+        pose = scaled_pose(skeleton, dict(b1=[1, 2, 1]), dict(b2=([1, 0, 0], .5)))
+        aim = dict(schema_version=1, id='aim', bone='b2', type='aim', point=[3, 3, 0])
+        with patch('rig_constraints.deepcopy', wraps=deepcopy) as copy_pose:
+            self.assert_scale_error(skeleton, pose, ik_chain(), [1.2, .9, 0], constraints=[aim])
+        self.assertEqual(copy_pose.call_count, 1)
+
     def test_constraints_can_correct_original_world_swing(self):
         skeleton = chain_skeleton()
         pose = scaled_pose(skeleton, dict(b0=[.25, 1, 1]))
@@ -261,6 +309,18 @@ class RigIkScaleTests(unittest.TestCase):
                 declaration = dict(ik_chain(solver=solver), tolerance=1e-7)
                 error = self.assert_scale_error(skeleton, pose, declaration, [1, 1, 0], pole=[1, 0, 0])
                 self.assertEqual(error.report['asset'], 'b1')
+
+    def test_rounded_scale_can_change_direction_without_changing_length(self):
+        # Mirror the diagonal endpoint offset. The rigid swing misses in
+        # direction even though the two diagonals are equally long.
+        skeleton = chain_skeleton()
+        stretch = 1.0000005
+        pose = scaled_pose(skeleton, dict(b0=[stretch, 1, 1]))
+        pose['bones']['b2'] = dict(translation=[1, 1, 0])
+        chain = dict(ik_chain(), tolerance=1e-7)
+        error = self.assert_scale_error(skeleton, pose, chain, [-stretch, 2, 0], pole=[0, 1, 0])
+        self.assertAlmostEqual(error.report['expected'], error.report['observed'], delta=chain['tolerance'])
+        self.assertIn('direction', error.report['message'])
 
     def test_constraint_shear_identifies_separate_branch(self):
         specs = [dict(id=f'b{i}', parent=f'b{i-1}' if i else None,

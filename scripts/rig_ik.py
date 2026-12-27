@@ -339,12 +339,13 @@ def _scales_uniformly(frame: np.ndarray) -> bool:
     return bool(stretches[2] - stretches[0] <= 1.5e-6 * stretches[1])
 
 
-def _placement_error(bone, desired, placed):
+def _placement_error(bone, desired, placed, tolerance=0.):
     expected = math.hypot(*desired)
     observed = math.hypot(*placed)
     require(math.isfinite(expected) and math.isfinite(observed), 'RIG_NONFINITE',
             'IK segment length exceeds finite representation.')
-    return RigError('RIG_IK_SCALE', 'Non-uniform bone scale changes the length of a rotated IK segment.',
+    change = 'length' if abs(expected - observed) > tolerance else 'direction'
+    return RigError('RIG_IK_SCALE', f'Non-uniform bone scale changes the {change} of a rotated IK segment.',
                     asset=bone, expected=expected, observed=observed, correction=SCALE_CORRECTION)
 
 
@@ -357,8 +358,12 @@ def _ik_distance(first, second):
 def _segment_scale_error(name, desired, placed, tolerance, reference_length):
     if reference_length is not None:
         desired = (desired / math.hypot(*desired)) * reference_length
-    if _ik_distance(placed, desired) > tolerance:
-        return _placement_error(name, desired, placed)
+    # Even an ordinary rigid turn rounds when converted back through a
+    # quaternion and FK. Do not attribute a few ulps of that turn to scale.
+    # The final endpoint still has to meet the unmodified chain tolerance.
+    roundoff = 32 * np.finfo(float).eps * math.hypot(*desired)
+    if _ik_distance(placed, desired) > max(tolerance, roundoff):
+        return _placement_error(name, desired, placed, tolerance)
     return None
 
 
@@ -506,8 +511,10 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
     try:
         result = _solve_ik(skeleton, pose, chain, target, pole=pole,
                            constraints=constraints, orientation=orientation, attempt=attempt)
-    except RigError as exc:
-        if exc.report['code'] == 'RIG_IK_SCALE' or (attempt.replaced_world and exc.report['code'] == 'RIG_AIM_TARGET'):
+    except RigError:
+        # Any later frame read or constraint can depend on the chosen
+        # rotation. Only a discarded swing can make a second attempt differ.
+        if attempt.replaced_world:
             alternate = try_world_swings()
             if alternate is not None:
                 return alternate
