@@ -300,7 +300,7 @@ class _Welded:
     scale: float
     points: np.ndarray      # Unit-scale position of every source vertex.
     owner: np.ndarray       # Source vertex that holds the shared position.
-    faces: np.ndarray       # Shared positions, without triangles that welding closed.
+    faces: np.ndarray       # Shared positions of every triangle.
     wedges: np.ndarray      # Source vertex that holds the shared position and attributes.
     source: np.ndarray      # Corners of every source triangle in meters.
     surface: _Surface
@@ -317,7 +317,6 @@ class _Source:
     scale: float
     local: np.ndarray
     exact: np.ndarray
-    valid: np.ndarray
     faces: np.ndarray
     topology: dict
     boundary: np.ndarray
@@ -370,10 +369,13 @@ def _source_topology(mesh):
     exact = _exact_owners(points)
     faces = exact[mesh.triangles]
     valid = (faces != np.roll(faces, -1, axis=1)).all(axis=1)
-    require(valid.any(), 'MODEL3D_LOD_EMPTY', 'Every triangle of the mesh is closed at the weld tolerance.',
+    require(valid.any(), 'MODEL3D_LOD_EMPTY', 'Every triangle of the mesh has a repeated position.',
             asset=mesh.id, stage='lod')
-    faces = faces[valid]
-    return _Source(mesh, low, scale, local, exact, valid, faces, *_topology(faces))
+    # LOD0 retains every source triangle. Filtering even one here can hide
+    # two uses of an edge and make a nonmanifold mesh appear manifold.
+    require(valid.all(), 'MODEL3D_LOD_INPUT', 'Each triangle must have three distinct positions.',
+            asset=mesh.id, stage='lod')
+    return _Source(mesh, low, scale, local, exact, faces, *_topology(faces))
 
 
 def _shared_borders(sources):
@@ -456,7 +458,7 @@ def _prepare(mesh, weld_tolerance, source_info=None, protected=()):
     source_info = source_info or _source_topology(mesh)
     mesh = source_info.mesh
     low, scale, local = source_info.low, source_info.scale, source_info.local
-    valid, faces = source_info.valid, source_info.faces
+    faces = source_info.faces
     topology, boundary = source_info.topology, source_info.boundary
     tolerance_m = min(weld_tolerance, 1e-5 * scale)
     # Meter coordinates are at most three diagonals from zero. Dividing
@@ -471,7 +473,7 @@ def _prepare(mesh, weld_tolerance, source_info=None, protected=()):
     _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
     wedge = first[inverse.reshape(-1)]
     source = positions[mesh.triangles]
-    return _Welded(mesh, low, scale, local, owner, owner[faces], wedge[mesh.triangles][valid], source,
+    return _Welded(mesh, low, scale, local, owner, owner[faces], wedge[mesh.triangles], source,
                    _Surface(source), topology, boundary, locked, set(map(int, protected)))
 
 
@@ -746,11 +748,17 @@ def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
     cross, logs = face_vectors(points, faces)
     size = np.hypot.reduce(cross, axis=1)
     normal = cross / np.where(size > 0, size, 1)[:, None]
-    _, _, one, other, consistent = _pairs(faces)
+    # Pair only measurable faces. Keep the original corner numbers so
+    # zero-area faces receive independent fallback normals below.
+    measurable = size > 0
+    if measurable.all():
+        _, _, one, other, consistent = _pairs(faces)
+    else:
+        _, _, one, other, consistent = _pairs(faces[measurable])
+        corners = np.flatnonzero(np.repeat(measurable, 3))
+        one, other = corners[one], corners[other]
     first, second = normal[one // 3], normal[other // 3]
-    # A face without area has no direction of its own, so it never forms a crease.
-    flat = (size[one // 3] == 0) | (size[other // 3] == 0)
-    smooth = consistent & (flat | ((first * second).sum(axis=1) >= math.cos(angle_rad) - 1e-9))
+    smooth = consistent & ((first * second).sum(axis=1) >= math.cos(angle_rad) - 1e-9)
     labels = _fans(faces, one[smooth], other[smooth])
     total = np.zeros((len(labels), 3))
     weights = np.zeros(len(labels))

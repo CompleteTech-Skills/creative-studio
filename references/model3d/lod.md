@@ -35,7 +35,8 @@ before writing files.
    three-face cap onto a fully shared triangular rim. This keeps two materials
    from creating the same diagonal or face.
 3. Normals are rebuilt last, and split where faces meet at more than `--crease-angle-deg`
-   (35 degrees). The authored normals are not used.
+   (35 degrees). Zero-area faces get separate fallback normals and cannot smooth
+   a crease. The authored normals are not used.
 
 These never change:
 
@@ -105,6 +106,8 @@ error limit is refused.
 ## Limits
 
 - Morph targets, tangents, skins and animation are refused, not dropped silently.
+- Each triangle must have three distinct positions, even when its corners use
+  different vertex indices. A repeated position would make edge counts ambiguous.
 - Referenced positions, UVs and colors must be exactly representable as 64-bit floats.
   This matters for Python inputs with large integers or extended-precision values.
 - At most 500,000 source triangles. The default vertex limit is 1,000,000 per level,
@@ -118,4 +121,5 @@ error limit is refused.
 - Measurements are taken before the file is written. The exporter then allows a relative
   coordinate change of up to 1e-3 of an edge. Export fails if rounding changes
   which corners coincide exactly or merges distinct UV or color values at a shared
-  position, including across different meshes.
+  position, including across different meshes. Export also fails if a triangle
+  with nonzero UV area flattens or reverses in either decoded UV set.

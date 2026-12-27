@@ -19,6 +19,7 @@ import numpy as np
 from atomic_publish import _rename_no_replace
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
+from rig_mesh_precision import preserves_face_winding
 from rig_models import Geometry, validate_geometry
 
 
@@ -129,8 +130,8 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
     OBJ itself has object/material names rather than native mesh identifiers.
     crease_angle_deg splits normals in the encoded copy only; editable and
     source_snapshot still refer to the supplied, unsplit geometry.
-    preserve_coincidence rejects encoding changes to coincident corners
-    and their UV or color seams, including across meshes.
+    preserve_coincidence protects coincident corners and their UV or color
+    seams across meshes. It also rejects collapsed or reversed UV triangles.
     """
     manifest, _ = _export_mesh(geometry, destination, format=format, limits=limits, editable=editable,
                                source_snapshot=source_snapshot, crease_angle_deg=crease_angle_deg,
@@ -233,6 +234,14 @@ def _export_mesh(geometry, destination, *, format, limits=None, editable=None, s
                 carried = set(before.attributes) - {'NORMAL', 'TANGENT'}
                 require(carried == set(after.attributes) - {'NORMAL', 'TANGENT'},
                         'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed corner attributes.')
+                # A chart can fold even when all corner groups survive.
+                # In the XY plane the Z cross component is the UV determinant.
+                for channel in ('TEXCOORD_0', 'TEXCOORD_1'):
+                    if channel in carried:
+                        original_uv = np.pad(before.attributes[channel], ((0, 0), (0, 1)))
+                        encoded_uv = np.pad(after.attributes[channel], ((0, 0), (0, 1)))
+                        require(preserves_face_winding(original_uv, before.triangles, encoded_uv, after.triangles),
+                                'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision collapsed or reversed a UV triangle.')
                 channels.update(carried)
             for channel in sorted(channels):
                 require(np.array_equal(_corner_classes(geometry, channel), _corner_classes(encoded, channel)),

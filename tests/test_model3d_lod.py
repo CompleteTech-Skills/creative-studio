@@ -720,6 +720,25 @@ class MeasurementTests(LodCase):
         result = split_normals_by_angle(mesh, math.pi)
         np.testing.assert_allclose(np.abs(result.attributes['NORMAL']), np.ones((3, 3)) / math.sqrt(3))
 
+    def test_collinear_face_cannot_bridge_normal_fans(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]])
+        mesh = Mesh('bridge', points, np.array([[0, 1, 2], [0, 2, 3], [0, 3, 4]]))
+        for angle in (0., math.pi):
+            with self.subTest(angle=angle):
+                result = split_normals_by_angle(mesh, angle)
+                normals = result.attributes['NORMAL'][result.triangles]
+                np.testing.assert_allclose(normals[0], [[0., 0., 1.]] * 3)
+                np.testing.assert_allclose(normals[2], [[-1., 0., 0.]] * 3)
+                np.testing.assert_allclose(np.linalg.norm(normals[1], axis=1), 1.)
+                self.assertEqual(len(set(result.triangles[:, 0])), 3)
+
+    def test_collinear_face_does_not_split_a_smooth_pair(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [.5, 0, 0]])
+        mesh = Mesh('hinge', points, np.array([[0, 1, 2], [0, 1, 4], [1, 0, 3]]))
+        result = split_normals_by_angle(mesh, math.pi)
+        np.testing.assert_allclose(result.attributes['NORMAL'][result.triangles[0, 0]],
+                                   np.array([0., 1., 1.]) / math.sqrt(2))
+
     def test_crease_angle_splits_only_sharp_edges(self):
         box = primitive('box').geometry().meshes[0]
         sharp = split_normals_by_angle(box)
@@ -737,6 +756,15 @@ class MeasurementTests(LodCase):
 
 
 class RefusalTests(LodCase):
+    def test_repeated_position_cannot_hide_a_four_use_edge(self):
+        points = np.vstack([np.zeros(3), np.eye(3), [1., 0., 0.]])
+        tetra = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+        for extra in ([0, 1, 1], [4, 0, 1]):
+            with self.subTest(extra=extra):
+                mesh = Mesh('tetra', points, np.vstack([tetra, extra]))
+                geometry = Geometry([mesh], [MATERIAL])
+                self.refuses('MODEL3D_LOD_INPUT', lambda: generate_lods(geometry, ratios=(.5,)))
+
     def test_data_that_cannot_be_carried_is_refused(self):
         geometry = sphere()
         mesh = geometry.meshes[0]
@@ -807,6 +835,27 @@ class RefusalTests(LodCase):
 
 
 class PublishTests(LodCase):
+    def test_export_refuses_rounded_uv_orientation_on_new_faces(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [.1, .1, 0]])
+        faces = np.array([[i, (i + 1) % 4, 4] for i in range(4)])
+        # The center collapses onto vertex 0. Float32 flattens the new UV
+        # triangle (1, 2, 0) in the first case and reverses it in the second.
+        for channel in ('TEXCOORD_0', 'TEXCOORD_1'):
+            for fmt, a, b in (('glb', [.5, .49999999], [1., 1.]),
+                              ('gltf', [.500000025, .5], [1., .99999996])):
+                with self.subTest(channel=channel, fmt=fmt):
+                    attrs = {'TEXCOORD_0': points[:, :2].copy()}
+                    attrs[channel] = np.array([[0., 0.], a, b, [0., 1.], [.5, .75]])
+                    mesh = Mesh('fan', points, faces, attributes=attrs)
+                    chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,))
+                    self.assertEqual(chain.levels[1].triangle_count, 2)
+                    lod.export_mesh(chain.levels[0], self.root / (channel + fmt), format=fmt,
+                                    preserve_coincidence=True)
+                    destination = self.root / ('out-' + channel + fmt)
+                    self.refuses('MODEL3D_EXPORT_ROUNDTRIP',
+                                 lambda: export_lods(chain, destination, name='fan', format=fmt))
+                    self.assertFalse(destination.exists())
+
     def test_crease_export_checks_uv_seams_after_splitting_normals(self):
         # Two faces meet at a right angle. One end of the hinge has a UV
         # seam and the other needs a new vertex for the sharp normal.
