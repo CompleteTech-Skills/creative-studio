@@ -4,12 +4,14 @@ import tempfile
 import unittest
 import numpy as np
 from rig_test_helpers import fixture
-from rig_demo import create_demo
+from rig_animation import clip_from_poses,evaluate_animation
+from rig_demo import author_motions,create_demo
 from rig_facial import apply_expressions,gaze_at,finger_controls,appendage_controls,validate_eyelid_bindings
 from rig_attachments import socket_world,attach_prop,detach_prop,transfer_prop,prop_world,solve_grasp
-from rig_skeleton import neutral_pose,evaluate_fk,mirror_pose,bone_tail
+from rig_skeleton import neutral_pose,evaluate_fk,mirror_pose,rotate_bone,bone_tail
 from rig_skinning import evaluate_deformation
 from rig_math import decompose,axis_angle,compose,qmatrix,qmul
+from rig_ik import solve_ik
 from rig_errors import RigError
 from rig_states import rig_capabilities,map_states
 from rig_models import Geometry,Mesh,RigAsset,SkinWeights,validate_geometry
@@ -330,6 +332,29 @@ class RigSpecializationTests(unittest.TestCase):
             displacements[side] = curled-base
         np.testing.assert_allclose(displacements['left'] * [-1, 1, 1],
                                    displacements['right'], atol=1e-10)
+    def test_spread_fingertips_follow_a_travelling_hand_contact(self):
+        rig = self.humanoid
+        rest = evaluate_fk(rig.skeleton)
+        target = np.array([.45, 1.7, .12])
+
+        def tips(offset, spread):
+            pose = finger_controls(rig, neutral_pose(rig.skeleton), side='right', spread=spread)
+            pose['bones'][rig.skeleton['root']] = dict(translation=offset.tolist())
+            contact = dict(schema_version=1, id='hold', chain='arm.right', kind='hand',
+                           start=0., end=1., target=(target + offset).tolist())
+            clip = clip_from_poses(rig, 'held', [0., 1.], [pose, pose], contacts=[contact])
+            result = evaluate_animation(rig, clip, .5)
+            self.assertTrue(result['contacts'][0]['converged'])
+            world = evaluate_fk(rig.skeleton, result['pose'])
+            return np.array([bone_tail(rig.skeleton, name, world, rest)
+                             for name in ('index.3.right', 'pinky.3.right')]) - offset
+
+        offset = np.array([10., 0., 0.])
+        wide = tips(offset, 1.)
+        base = tips(offset, 0.)
+        self.assertGreater(np.linalg.norm(wide[0]-wide[1]), np.linalg.norm(base[0]-base[1]))
+        np.testing.assert_allclose(wide, tips(np.zeros(3), 1.), atol=1e-9, rtol=0)
+
 
     def test_fingers_gaze_and_morphs_change_actual_vertices(self):
         r=self.humanoid;neutral=neutral_pose(r.skeleton);before=evaluate_deformation(r,neutral)
@@ -340,6 +365,36 @@ class RigSpecializationTests(unittest.TestCase):
         self.assertFalse(np.allclose(world['eye.right'],evaluate_fk(r.skeleton)['eye.right']))
         blink=apply_expressions(r,neutral,{'blink':1.});delta=evaluate_deformation(r,blink)['eye-white-right']['positions']-before['eye-white-right']['positions']
         self.assertGreater(np.max(np.abs(delta)),.05)
+    def test_quadruped_sit_uses_the_original_fixed_poles(self):
+        rig,_ = create_demo(Path(self.temp.name)/'sit-quadruped', 'quadruped', animate=False)
+        rig.clips = author_motions(rig, 'quadruped')
+        self.assertEqual(rig.clips['sit']['contacts'], [])
+        world = evaluate_fk(rig.skeleton)
+        pose = neutral_pose(rig.skeleton)
+        pose['bones'][rig.skeleton['root']] = dict(translation=[0., -.32, -.10])
+        pose = rotate_bone(rig.skeleton, pose, 'pelvis', axis_angle([1, 0, 0], -.75))
+        pose = rotate_bone(rig.skeleton, pose, 'spine', axis_angle([1, 0, 0], .18))
+        for chain in rig.manifest['controllers']['ik']:
+            if not chain['id'].startswith('leg.'):continue
+            target = world[chain['bones'][-1]][:3, 3].copy()
+            if '.rear.' in chain['id']:target[2] += .10
+            pose = solve_ik(rig.skeleton, pose, chain, target,
+                            orientation=decompose(world[chain['bones'][-1]])['rotation'],
+                            constraints=rig.manifest['controllers']['constraints']).pose
+        actual = evaluate_fk(rig.skeleton, evaluate_animation(rig, 'sit', 1.)['pose'])
+        expected = evaluate_fk(rig.skeleton, pose)
+        for bone in expected:
+            np.testing.assert_allclose(actual[bone], expected[bone], atol=1e-9, err_msg=bone)
+
+    def test_authored_gait_and_its_live_contacts_bend_limbs_alike(self):
+        # Without this a knee snaps to another bend wherever a foot plants or lifts.
+        r=deepcopy(self.creature);r.clips=author_motions(r,'winged-creature')
+        for time in (.25,1.5,4.25,11.5):
+            authored,live=[evaluate_animation(r,'walk',time,loop=True,contacts=on) for on in (False,True)]
+            self.assertGreaterEqual(len(live['contacts']),3)
+            before,after=[evaluate_fk(r.skeleton,x['pose']) for x in (authored,live)]
+            for name in before:
+                with self.subTest(time=time,bone=name):np.testing.assert_allclose(after[name],before[name],atol=1e-9)
     def test_appendages_are_deterministic_seeded_and_capability_checked(self):
         r=self.creature;p=neutral_pose(r.skeleton)
         first=appendage_controls(r,p,time=.3,tail_curl=.5,wing_flap=.8,secondary=.5,seed=17)
