@@ -10,6 +10,7 @@ from copy import deepcopy
 import math
 import re
 
+from lookdev_color import refresh_state_color
 from lookdev_contracts import canonical_bytes, content_hash, default_surface, validate_resource, definitions, portable_path
 from rig_errors import require, finite_json, RigError
 from style_registry import resolve_style, validate_snapshot
@@ -220,6 +221,10 @@ _FIELD_SLOTS = {'volume': ('thickness',), 'clearcoat': ('clearcoat', 'clearcoat_
                 'sheen': ('sheen_color', 'sheen_roughness')}
 
 
+def _same_json(left, right):
+    return canonical_bytes(left) == canonical_bytes(right)
+
+
 def validate_identity_material(binding, semantic, registry, reference):
     binding=validate_binding(binding)
     require(semantic in binding['slots'],'LOOKDEV_IDENTITY','Unknown semantic slot.')
@@ -228,14 +233,16 @@ def validate_identity_material(binding, semantic, registry, reference):
     original=registry.effective_material(slot['material'])
     require(original['sha256']==slot['effective_sha256'],'LOOKDEV_IDENTITY','Original material changed.')
     protected=slot['protected']
-    require(all(original['surface'].get(k)==v for k,v in protected.items()),'LOOKDEV_IDENTITY','Protection differs from original material.')
+    require(all(k in original["surface"] and _same_json(original["surface"][k], v)
+                for k, v in protected.items()), "LOOKDEV_IDENTITY", "Protection differs from original material.")
     original_inputs = _graph_inputs(registry, original['graph'])
     replacement_inputs = _graph_inputs(registry, effective['graph'])
     for key,value in protected.items():
         slots = _FIELD_SLOTS.get(key, (key,))
-        require(effective['surface'].get(key) == value
-                and all(original['texture_slots'].get(name) == effective['texture_slots'].get(name) for name in slots)
-                and original_inputs.get(key) == replacement_inputs.get(key), 'LOOKDEV_IDENTITY_PROTECTED',
+        require(_same_json(effective["surface"].get(key), value)
+                and all(_same_json(original["texture_slots"].get(name), effective["texture_slots"].get(name))
+                        for name in slots)
+                and _same_json(original_inputs.get(key), replacement_inputs.get(key)), "LOOKDEV_IDENTITY_PROTECTED",
                 'Unauthorized material change to protected '+semantic+'.'+key)
     return effective
 
@@ -269,12 +276,17 @@ def shot_state(base, overrides, *, locks=()):
     result.pop('sha256')
     for namespace, changes in overrides.items():
         require(isinstance(changes,dict) and isinstance(result[namespace],dict),'LOOKDEV_STATE','Expected whole-property overrides.')
+        result[namespace] = result[namespace].copy()
         for key,value in changes.items():
             _identifier(key)
             require(key in result[namespace],'LOOKDEV_STATE','Unknown native property.')
             path=namespace+'.'+key
-            require((namespace not in locks and path not in locks) or result[namespace][key] == value,'LOOKDEV_CONTINUITY_LOCK', 'Override violates '+path)
+            if namespace in locks or path in locks:
+                require(_same_json(result[namespace][key], value),
+                        "LOOKDEV_CONTINUITY_LOCK", "Override violates " + path)
+                continue
             result[namespace][key]=deepcopy(value)
+    refresh_state_color(base, result, digest_locked="color.sha256" in locks)
     finite_json(result)
     result['sha256']=content_hash(result)
     return result

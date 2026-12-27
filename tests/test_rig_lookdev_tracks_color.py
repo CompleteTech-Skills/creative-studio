@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+from lookdev_styles import look_state, shot_state
 from lookdev_tracks import evaluate_track,evaluate_state,validate_track
 from lookdev_color import configuration,validate_configuration
 from lookdev_contracts import content_hash
@@ -87,3 +88,81 @@ class ColorTests(unittest.TestCase):
             with self.assertRaises(RigError):configuration(**args)
         value=configuration();value['extra']=0;value['sha256']=content_hash({k:v for k,v in value.items() if k!='sha256'})
         with self.assertRaises(RigError):validate_configuration(value)
+
+
+class AuthoredStateTests(unittest.TestCase):
+    def setUp(self):
+        shared = {'roughness': .5, 'sha256': 'a' * 64}
+        self.base = look_state(materials={'body': shared, 'trim': shared},
+                               lighting={'enabled': True, 'power': 0}, environment={}, color=configuration())
+
+    def test_locked_json_types_and_no_ops(self):
+        for key, value, kind in [('enabled', 1, 'scalar'), ('power', False, 'discrete'), ('power', 0., 'scalar')]:
+            path = ['lighting', key]
+            with self.subTest(key=key, value=value, api='shot'), self.assertRaises(RigError):
+                shot_state(self.base, {'lighting': {key: value}}, locks=['.'.join(path)])
+            binding = {'path': path, 'track': track(value, value, kind, 'step')}
+            with self.subTest(key=key, value=value, api='track'), self.assertRaises(RigError):
+                evaluate_state(self.base, [binding], 0, locks=[path])
+        self.assertEqual(shot_state(self.base, {'lighting': {'enabled': True}}, locks=['lighting']), self.base)
+        same = {'path': ['lighting', 'power'], 'track': track(0, 1)}
+        self.assertEqual(evaluate_state(self.base, [same], 0, locks=[same['path']]), self.base)
+
+    def test_locked_no_op_keeps_original_representation(self):
+        base = look_state(materials={}, lighting={"position": (1, 2)}, environment={}, color={})
+        path = ["lighting", "position"]
+        shot = shot_state(base, {"lighting": {"position": [1, 2]}}, locks=["lighting.position"])
+        binding = {"path": path, "track": track([1, 2], [3, 4], "vector")}
+        animated = evaluate_state(base, [binding], 0, locks=[path])
+        for result in (shot, animated):
+            self.assertEqual(result["lighting"]["position"], (1, 2))
+
+    def test_shot_isolates_shared_namespaces(self):
+        shared = {"power": 1}
+        base = {"lighting": shared, "environment": shared}
+        base["sha256"] = content_hash(base)
+        shot = shot_state(base, {"lighting": {"power": 2}}, locks=["environment"])
+        self.assertEqual(shot["environment"]["power"], 1)
+        self.assertEqual(shot["lighting"]["power"], 2)
+
+    def test_shared_material_track_preserves_locked_slot(self):
+        binding = {'path': ['materials', 'trim', 'roughness'], 'track': track(.5, .9)}
+        result = evaluate_state(self.base, [binding], 10, locks=[['materials', 'body']])
+        self.assertEqual(result['materials']['body']['roughness'], .5)
+        self.assertEqual(result['materials']['trim']['roughness'], .9)
+        self.assertEqual(self.base['materials']['trim']['roughness'], .5)
+
+    def test_empty_tracks_obey_frame_bounds(self):
+        for frame in [True, -1, .5, 10_000_001]:
+            with self.subTest(frame=frame), self.assertRaises(RigError):
+                evaluate_state({}, [], frame)
+        for frame in (0, 10_000_000):
+            self.assertEqual(evaluate_state({}, [], frame), {})
+
+    def test_color_edits_validate_and_refresh_both_hashes(self):
+        for edit in (lambda base, key, value: shot_state(base, {'color': {key: value}}),
+                     lambda base, key, value: evaluate_state(base, [
+                         {'path': ['color', key], 'track': track(value, value,
+                          'discrete' if isinstance(value, str) else 'scalar', 'step')}], 0)):
+            with self.subTest(api=edit):
+                result = edit(self.base, 'exposure_stops', 1)
+                self.assertEqual(validate_configuration(result['color']), configuration(exposure=1))
+                self.assertEqual(shot_state(result, {}), result)
+                self.assertEqual(result['materials'], self.base['materials'])
+                self.assertEqual(self.base['color'], configuration())
+                for key, value in [('exposure_stops', 33), ('sha256', 'b' * 64), ('schema_version', 2)]:
+                    with self.assertRaises(RigError):
+                        edit(self.base, key, value)
+                stale = deepcopy(self.base)
+                stale['color']['tint'] = 20
+                stale.pop('sha256')
+                stale['sha256'] = content_hash(stale)
+                with self.assertRaises(RigError):
+                    edit(stale, 'exposure_stops', 1)
+
+    def test_derived_digest_locks(self):
+        with self.assertRaises(RigError):
+            shot_state(self.base, {'color': {'tint': 20}}, locks=['color.sha256'])
+        for lock in (['color', 'sha256'], ['sha256']):
+            with self.subTest(lock=lock), self.assertRaises(RigError):
+                evaluate_state(self.base, [{'path': ['color', 'tint'], 'track': track(10, 20)}], 10, locks=[lock])

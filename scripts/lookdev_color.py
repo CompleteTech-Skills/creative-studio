@@ -111,3 +111,23 @@ def configured_color(scene, value):
             else:
                 scene[hash_property] = previous_hash
         raise
+
+
+def refresh_state_color(base, result, *, digest_locked):
+    """Rebuild only frozen OCIO settings, leaving plain look properties alone."""
+    original = base.get('color')
+    if not isinstance(original, dict):
+        return
+    if "sha256" not in original and not {"working_space", "exposure_stops"} <= original.keys():
+        return
+    validate_configuration(original)
+    edited = result['color']
+    require(isinstance(edited, dict) and edited.keys() == original.keys() and
+            edited['sha256'] == original['sha256'], 'LOOKDEV_COLOR', 'Cannot replace color metadata.')
+    _validate_content(edited)
+    result['color'] = configuration(view=edited['view'], exposure=edited['exposure_stops'],
+                                    temperature_kelvin=edited['temperature_kelvin'],
+                                    tint=edited['tint'], output=edited['output'])
+    if digest_locked:
+        require(result['color']['sha256'] == original['sha256'], 'LOOKDEV_CONTINUITY_LOCK',
+                'Color edit violates the configuration digest lock.')

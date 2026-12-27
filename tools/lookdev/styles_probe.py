@@ -106,6 +106,6 @@ for name in mapping_ids():
     bpy.data.objects.remove(obj,do_unlink=True)
     bpy.data.objects.remove(sibling,do_unlink=True)
     if frame:bpy.data.objects.remove(frame,do_unlink=True)
-report['sources']={str(Path(folder)/name):digest(Path(folder)/name) for folder in job['scripts'] for name in
+report['sources']={'scripts/'+name:digest(Path(folder)/name) for folder in job['scripts'] for name in
     ('lookdev_styles.py','lookdev_color.py','lookdev_blender.py') if (Path(folder)/name).exists()}
 (root/'report.json').write_text(json.dumps(report,indent=2)+'\n')

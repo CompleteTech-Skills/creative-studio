@@ -6,7 +6,8 @@ stateless and suitable for random access/resume. It never mutates a base shot.
 """
 from copy import deepcopy
 import math
-from lookdev_contracts import content_hash
+from lookdev_color import refresh_state_color
+from lookdev_contracts import canonical_bytes, content_hash
 from rig_errors import finite_json, require
 from rig_animation import evaluate_track as native_track
 
@@ -50,9 +51,13 @@ def validate_track(value):
     return deepcopy(value)
 
 
+def _validate_frame(frame):
+    require(type(frame) is int and 0<=frame<=MAX_FRAME,"LOOKDEV_TRACK","Expected bounded integer frame.")
+
+
 def evaluate_track(track, frame):
+    _validate_frame(frame)
     track=validate_track(track)
-    require(type(frame) is int and 0<=frame<=MAX_FRAME,'LOOKDEV_TRACK','Expected bounded integer frame.')
     keys=track['keys']
     if frame<=keys[0]['frame']:return deepcopy(keys[0]['value'])
     if frame>=keys[-1]['frame']:return deepcopy(keys[-1]['value'])
@@ -81,6 +86,7 @@ def evaluate_track(track, frame):
 
 def evaluate_state(base, tracks, frame, *, locks=()):
     """Tracks address explicit tuples of existing dict keys, never arbitrary code."""
+    _validate_frame(frame)
     require(isinstance(base,dict),'LOOKDEV_TRACK','Expected authored state.')
     require(isinstance(tracks,list) and len(tracks)<=1024,'LOOKDEV_TRACK','Unbounded track collection.')
     require(isinstance(locks,(list,tuple)) and all(isinstance(p,(list,tuple)) and all(isinstance(k,str) for k in p) for p in locks),
@@ -106,12 +112,22 @@ def evaluate_state(base, tracks, frame, *, locks=()):
                 'LOOKDEV_TRACK','Duplicate or overlapping track binding.')
         occupied.add(key);target=result
         for part in path[:-1]:
-            require(isinstance(target,dict) and part in target,'LOOKDEV_TRACK','Unknown authored path.');target=target[part]
+            require(isinstance(target.get(part), dict), "LOOKDEV_TRACK", "Unknown authored path.")
+            # A deep copy still shares repeated dictionaries between slots.
+            target[part] = target[part].copy()
+            target = target[part]
         require(isinstance(target,dict) and path[-1] in target,'LOOKDEV_TRACK','Unknown authored property.')
         value=evaluate_track(entry['track'],frame)
-        require(not any(tuple(p)==key[:len(p)] or key==tuple(p[:len(key)]) for p in locks) or value==target[path[-1]],
-                'LOOKDEV_CONTINUITY_LOCK','Animated property violates continuity lock.')
-        target[path[-1]]=value
+        if any(tuple(p) == key[:len(p)] or key == tuple(p[:len(key)]) for p in locks):
+            require(canonical_bytes(value) == canonical_bytes(target[path[-1]]),
+                    "LOOKDEV_CONTINUITY_LOCK", "Animated property violates continuity lock.")
+            continue
+        target[path[-1]] = value
+    refresh_state_color(base, result, digest_locked=any(tuple(p) == ("color", "sha256") for p in locks))
     finite_json(result)
-    if has_digest:result['sha256']=content_hash({k:v for k,v in result.items() if k!='sha256'})
+    if has_digest:
+        result["sha256"] = content_hash({k:v for k,v in result.items() if k != "sha256"})
+        if any(tuple(p) == ("sha256",) for p in locks):
+            require(result["sha256"] == base["sha256"], "LOOKDEV_CONTINUITY_LOCK",
+                    "Animated property violates the state digest lock.")
     return result

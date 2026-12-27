@@ -84,6 +84,10 @@ class StyleTests(unittest.TestCase):
         self.assertEqual(validate_identity_material(binding,'body',registry,registry.reference('changed','1.0.0'))['surface']['roughness'],.5)
         with self.assertRaises(RigError):validate_identity_material(binding,'body',registry,registry.reference('bad','1.0.0'))
         self.assertEqual(binding,copy)
+        binding['slots']['body']['protected']['base_color'][-1] = True
+        binding['sha256'] = content_hash({k:v for k,v in binding.items() if k != 'sha256'})
+        with self.assertRaises(RigError):
+            validate_identity_material(binding, 'body', registry, registry.reference('base', '1.0.0'))
         binding['slots']['body']['protected']['base_color']=[1,0,0,1]
         binding['sha256']=content_hash({k:v for k,v in binding.items() if k!='sha256'})
         with self.assertRaises(RigError):validate_identity_material(binding,'body',registry,registry.reference('bad','1.0.0'))
