@@ -127,6 +127,38 @@ class RigIkScaleTests(unittest.TestCase):
         endpoint = evaluate_fk(skeleton, result.pose)['b3'][:3, 3]
         self.assertLessEqual(math.dist(endpoint, target), chain['tolerance'])
 
+    def test_world_swing_recovers_coincident_aim(self):
+        specs = [dict(id=f'b{i}', role=f'b{i}', parent=f'b{i-1}' if i else None,
+                      head=[0, i, 0], tail=[0, i+1, 0]) for i in range(4)]
+        # The parent-space swings put b3 at the marker's head. The original
+        # world swings cancel their placement errors and leave a valid aim.
+        x, y = .2488765584116083, -.9363291775690445
+        specs.append(dict(id='marker', role='marker', parent='b0', head=[x, y, 0], tail=[x, y+1, 0]))
+        skeleton = skeleton_from_heads(specs)
+        pose = scaled_pose(skeleton, dict(b0=[2, 1, 1]))
+        pose['bones'].update(b1=dict(translation=[0, 0, 0]), b2=dict(translation=[0, -.6, 0]))
+        chain = dict(ik_chain(), bones=['b1', 'b2', 'b3'])
+        aim = dict(schema_version=1, id='aim', bone='marker', type='aim', axis=[0, 1, 0], target='b3')
+        target = [0, -.8, 0]
+        result = solve_ik(skeleton, pose, chain, target, pole=[1, 0, 0], constraints=[aim])
+        self.assertTrue(result.converged, result.report())
+        self.assertLessEqual(math.dist(evaluate_fk(skeleton, result.pose)['b3'][:3, 3], target), chain['tolerance'])
+        self.assertEqual(result.constraints_applied[0]['constraint'], 'aim')
+
+    def test_distant_origin_does_not_turn_unreachable_target_into_scale_error(self):
+        skeleton = chain_skeleton()
+        origin = 900000000
+        for solver in SOLVERS:
+            for stretch in (2, 1.0000005):
+                with self.subTest(solver=solver, stretch=stretch):
+                    pose = scaled_pose(skeleton, dict(b0=[1, 1, stretch]))
+                    pose['bones']['b0']['translation'] = [origin, 0, 0]
+                    chain = dict(ik_chain(solver=solver), tolerance=1e-8)
+                    result = solve_ik(skeleton, pose, chain, [origin+3, 4, 0], pole=[origin, 1, 0])
+                    self.assertFalse(result.reachable)
+                    self.assertFalse(result.converged)
+                    self.assertAlmostEqual(result.residual_m, 3, delta=1e-6)
+
     def test_world_swing_avoids_shear_for_endpoint_copy_position_and_orientation(self):
         specs = [dict(id=f'b{i}', parent=f'b{i-1}' if i else None,
                       head=[0, i, 0], tail=[0, i+1, 0]) for i in range(3)]

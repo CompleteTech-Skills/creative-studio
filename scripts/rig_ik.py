@@ -354,15 +354,15 @@ def _ik_distance(first, second):
     return distance
 
 
-def _segment_scale_error(name, desired, placed, tolerance, constrained_length):
-    if constrained_length is not None:
-        desired = (desired / math.hypot(*desired)) * constrained_length
+def _segment_scale_error(name, desired, placed, tolerance, reference_length):
+    if reference_length is not None:
+        desired = (desired / math.hypot(*desired)) * reference_length
     if _ik_distance(placed, desired) > tolerance:
         return _placement_error(name, desired, placed)
     return None
 
 
-def _scaled_segment_rotation(frame, bone, override, offset, desired, tolerance, constrained_length=None):
+def _scaled_segment_rotation(frame, bone, override, offset, desired, tolerance, reference_length=None):
     """Rotate one segment below a non-uniformly scaled parent frame.
 
     Solve in the parent's own coordinates, where the local rotation acts, so a
@@ -383,13 +383,20 @@ def _scaled_segment_rotation(frame, bone, override, offset, desired, tolerance, 
                      wanted / np.max(np.abs(wanted)))
     rotation = quaternion(qmul(swing, seed['rotation']))
     placed = frame @ qmatrix(rotation) @ source
-    return rotation, _segment_scale_error(bone['id'], desired, placed, tolerance, constrained_length)
+    return rotation, _segment_scale_error(bone['id'], desired, placed, tolerance, reference_length)
+
+
+@dataclass
+class _SwingAttempt:
+    # Keep this across passes, even if a later constraint raises.
+    prefer_world: bool = False
+    replaced_world: bool = False
 
 
 def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndarray,
-                  tolerance: float, prefer_world: bool, constrained_lengths: dict) -> tuple[dict, RigError | None, bool]:
+                  tolerance: float, attempt: _SwingAttempt, seed_world: dict) -> tuple[dict, RigError | None]:
     """Turn the segments, tracking the first scale error and any discarded world swing."""
-    result, scale_error, replaced_world = deepcopy(pose), None, False
+    result, scale_error = deepcopy(pose), None
     bones = {b['id']: b for b in skeleton['bones']}
     for i, name in enumerate(names[:-1]):
         world = evaluate_fk(skeleton, result)
@@ -397,9 +404,14 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
         desired = targets[i+1]-targets[i]
         if np.linalg.norm(current) < 1e-9 or np.linalg.norm(desired) < 1e-9:continue
         parent = bones[name]['parent']
-        if parent and not _scales_uniformly(world[parent][:3, :3]):
+        if parent:
+            # Measure the current offset (including translation constraints)
+            # in the seed frame. Subtracting translated targets loses length
+            # precision at distant origins, even for a rigid swing.
             child = names[i+1]
             offset = vector({**bones[child]['rest'], **result['bones'].get(child, {})}['translation'])
+            length = math.hypot(*(seed_world[name][:3, :3] @ offset))
+        if parent and not _scales_uniformly(world[parent][:3, :3]):
             override = result['bones'].setdefault(name, {})
             # Preserve the original world-space swing when it really places the
             # segment. In a half turn, its twist can be essential to a hinge.
@@ -409,19 +421,20 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
                 candidate = quaternion(qmul(qinverse(parent_q), world_q))
                 seed = {**bones[name]['rest'], **override}
                 placed = world[parent][:3, :3] @ qmatrix(candidate) @ (np.asarray(seed['scale']) * offset)
-                if _ik_distance(placed, desired) <= tolerance or prefer_world:
+                if attempt.prefer_world or _segment_scale_error(name, desired, placed, tolerance, length) is None:
                     override['rotation'] = candidate.tolist()
                     continue
-                replaced_world = True
+                attempt.replaced_world = True
             except RigError as exc:
                 if exc.report['code'] not in ('RIG_SHEAR', 'RIG_SINGULAR_TRANSFORM'):
                     raise
             rotation, error = _scaled_segment_rotation(
-                world[parent][:3, :3], bones[name], override, offset, desired, tolerance, constrained_lengths.get(name))
+                world[parent][:3, :3], bones[name], override, offset, desired, tolerance, length)
             override['rotation'] = rotation.tolist()
             scale_error = scale_error or error
             continue
-        world_q = qmul(qbetween(current, desired), decompose(world[name])['rotation'])
+        swing = qbetween(current, desired)
+        world_q = qmul(swing, decompose(world[name])['rotation'])
         parent_q = decompose(world[parent])['rotation'] if parent else [0, 0, 0, 1]
         result['bones'].setdefault(name, {})['rotation'] = quaternion(qmul(qinverse(parent_q), world_q)).tolist()
         if parent:
@@ -432,10 +445,12 @@ def _orient_chain(skeleton: dict, pose: dict, names: list[str], targets: np.ndar
             gram = normalized.T @ normalized
             if np.max(np.abs(gram - np.eye(3) * np.trace(gram) / 3)) > 32 * np.finfo(float).eps:
                 placed_world = evaluate_fk(skeleton, result)
-                placed = placed_world[names[i+1]][:3, 3] - placed_world[name][:3, 3]
-                scale_error = scale_error or _segment_scale_error(
-                    name, desired, placed, tolerance, constrained_lengths.get(name))
-    return result, scale_error, replaced_world
+                placed = placed_world[name][:3, :3] @ offset
+                # Compare with the same rigid swing before translation so
+                # rounding of the current direction cancels as well.
+                rigid = qmatrix(swing) @ (world[name][:3, :3] @ offset)
+                scale_error = scale_error or _segment_scale_error(name, rigid, placed, tolerance, length)
+    return result, scale_error
 
 
 # Minimum FK-to-IK matching pole distance, far above the 1e-8 m pole-degeneracy
@@ -475,33 +490,35 @@ def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str)
 def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
              constraints=(), orientation=None) -> IKResult:
     constraints = tuple(constraints)
+    attempt = _SwingAttempt()
 
     def try_world_swings():
         # Constraints can correct the world swing or make a small segment
         # miss matter at the endpoint. Start again from the original pose.
         try:
-            alternate, _ = _solve_ik(skeleton, pose, chain, target, pole=pole,
-                                     constraints=constraints, orientation=orientation, prefer_world=True)
+            alternate = _solve_ik(skeleton, pose, chain, target, pole=pole,
+                                  constraints=constraints, orientation=orientation,
+                                  attempt=_SwingAttempt(prefer_world=True))
         except RigError:
             return None
         return alternate if alternate.converged else None
 
     try:
-        result, replaced_world = _solve_ik(skeleton, pose, chain, target, pole=pole,
-                                           constraints=constraints, orientation=orientation)
+        result = _solve_ik(skeleton, pose, chain, target, pole=pole,
+                           constraints=constraints, orientation=orientation, attempt=attempt)
     except RigError as exc:
-        if exc.report['code'] == 'RIG_IK_SCALE':
+        if exc.report['code'] == 'RIG_IK_SCALE' or (attempt.replaced_world and exc.report['code'] == 'RIG_AIM_TARGET'):
             alternate = try_world_swings()
             if alternate is not None:
                 return alternate
         raise
-    if not result.converged and replaced_world:
+    if not result.converged and attempt.replaced_world:
         return try_world_swings() or result
     return result
 
 
 def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
-              constraints, orientation, prefer_world=False) -> tuple[IKResult, bool]:
+              constraints, orientation, attempt: _SwingAttempt) -> IKResult:
     validate_chain(skeleton, chain)
     target = vector(target);pole = vector(pole if pole is not None else chain['pole'])
     result = deepcopy(pose)
@@ -539,26 +556,11 @@ def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
         return current, applied
 
     changes, iterations, scale_error = [], 0, None
-    replaced_world = False
     tolerance = chain['tolerance']
     limit = chain['iterations']
 
     def orient_pass(current, targets):
-        nonlocal replaced_world
-        # FABRIK builds targets with the original lengths. If a constraint
-        # moved a child, measure its new offset in the original frame so
-        # only the stretch caused by reorientation counts against scale.
-        constrained_lengths = {}
-        if constrained and iterations > 1:
-            for name, child in zip(names, names[1:]):
-                offset = current['bones'].get(child, {}).get('translation')
-                original = pose['bones'].get(child, {}).get('translation')
-                if offset is not None and not np.array_equal(offset, original):
-                    constrained_lengths[name] = math.hypot(*(seed_world[name][:3, :3] @ vector(offset)))
-        oriented, error, replaced = _orient_chain(
-            skeleton, current, names, targets, tolerance, prefer_world, constrained_lengths)
-        replaced_world = replaced_world or replaced
-        return oriented, error
+        return _orient_chain(skeleton, current, names, targets, tolerance, attempt, seed_world)
 
     with np.errstate(over='ignore', invalid='ignore'):
         pole_delta = pole-origin
@@ -661,7 +663,7 @@ def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
         orientation_error = (qangle(decompose(final)['rotation'], orientation)
                              if orientation is not None else None)
     converged = reachable and error <= tolerance and (orientation_error is None or orientation_error <= 1e-5)
-    return IKResult(result, error, bool(reachable), bool(converged), iterations, changes, orientation_error), replaced_world
+    return IKResult(result, error, bool(reachable), bool(converged), iterations, changes, orientation_error)
 
 
 def match_fk_to_ik(skeleton: dict, pose: dict, chain: dict) -> dict:
