@@ -1,0 +1,130 @@
+"""Static gravity loads for a zero-pose tree, without a physics engine.
+
+``gravity_loads`` takes link and hinge dictionaries. Each link supplies a unique
+``link_id``, positive ``mass_kg``, world-space ``com_m`` and three nonnegative
+``principal_inertia_kg_m2`` values about its center of mass. Each hinge supplies
+``joint_id``, ``parent_link``, ``child_link``, world-space ``origin_m`` and unit
+``axis``, ordered ``limits_rad``, and nonnegative ``max_torque_nm``. All links
+must form one rooted tree. The root's mass is not carried by any hinge.
+
+The result maps joint IDs to absolute holding demand, capacity minus demand
+(``margin_nm``), and an ``underpowered`` flag. Gravity defaults to standard
+Earth gravity in world -Z. Positions are metres, mass kilograms, inertia kg m²,
+angles radians and torque N m. This is a single-pose static check only.
+Invalid input or non-finite intermediate results raise ValueError.
+"""
+import math
+
+
+def _number(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f'{label}: expected a finite number')
+    try:
+        value = float(value)
+    except (OverflowError, ValueError):
+        raise ValueError(f'{label}: expected a finite number') from None
+    if not math.isfinite(value):
+        raise ValueError(f'{label}: expected a finite number')
+    return value
+
+
+def _vector(value, size, label):
+    if not isinstance(value, (list, tuple)) or len(value) != size:
+        raise ValueError(f'{label}: expected {size} numbers')
+    return tuple(_number(v, label) for v in value)
+
+
+def _id(value, label):
+    if not isinstance(value, str) or not value:
+        raise ValueError(f'{label}: expected a nonempty ID')
+    return value
+
+
+def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
+    """Validate the tree and return joint-specific static holding demands."""
+    gravity = _vector(gravity_m_s2, 3, 'gravity_m_s2')
+    if not isinstance(links, (list, tuple)) or not links:
+        raise ValueError('links: expected a nonempty sequence')
+    if not isinstance(joints, (list, tuple)):
+        raise ValueError('joints: expected a sequence')
+    bodies = {}
+    try:
+        for link in links:
+            name = _id(link['link_id'], 'link_id')
+            if name in bodies:
+                raise ValueError(f'{name}: duplicate link ID')
+            mass = _number(link['mass_kg'], f'{name} mass_kg')
+            if mass <= 0:
+                raise ValueError(f'{name}: mass must be positive')
+            com = _vector(link['com_m'], 3, f'{name} com_m')
+            inertia = _vector(link['principal_inertia_kg_m2'], 3, f'{name} inertia')
+            if min(inertia) < 0 or max(inertia) > sum(sorted(inertia)[:2]):
+                raise ValueError(f'{name}: impossible principal inertia')
+            bodies[name] = (mass, com)
+        children = {name: [] for name in bodies}
+        incoming = {}
+        ids = set()
+        records = {}
+        for joint in joints:
+            name = _id(joint['joint_id'], 'joint_id')
+            if name in ids:
+                raise ValueError(f'{name}: duplicate joint ID')
+            ids.add(name)
+            parent = _id(joint['parent_link'], f'{name} parent_link')
+            child = _id(joint['child_link'], f'{name} child_link')
+            if parent not in bodies or child not in bodies or parent == child or child in incoming:
+                raise ValueError(f'{name}: invalid tree reference')
+            origin = _vector(joint['origin_m'], 3, f'{name} origin_m')
+            axis = _vector(joint['axis'], 3, f'{name} axis')
+            if not math.isclose(math.hypot(*axis), 1.0, rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(f'{name}: axis must be unit length')
+            limits = _vector(joint['limits_rad'], 2, f'{name} limits_rad')
+            if limits[0] > limits[1]:
+                raise ValueError(f'{name}: limits must be ordered')
+            capacity = _number(joint['max_torque_nm'], f'{name} max_torque_nm')
+            if capacity < 0:
+                raise ValueError(f'{name}: capacity must be nonnegative')
+            incoming[child] = name
+            children[parent].append(child)
+            records[child] = (name, origin, axis, capacity)
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f'malformed link or joint: {exc}') from None
+
+    roots = set(bodies) - set(incoming)
+    if len(roots) != 1:
+        raise ValueError('links must form one rooted tree')
+    order = []
+    stack = [next(iter(roots))]
+    while stack:
+        node = stack.pop()
+        order.append(node)
+        stack.extend(children[node])
+    if len(order) != len(bodies):
+        raise ValueError('links must form one connected tree')
+
+    totals = {}
+    results = {}
+    for node in reversed(order):
+        mass, com = bodies[node]
+        try:
+            total_mass = math.fsum([mass] + [totals[c][0] for c in children[node]])
+            moment = tuple(math.fsum([mass * com[i]] + [totals[c][1][i] for c in children[node]])
+                           for i in range(3))
+            if not all(math.isfinite(v) for v in (total_mass, *moment)):
+                raise ValueError('non-finite mass or first moment')
+            totals[node] = (total_mass, moment)
+            if node in records:
+                name, origin, axis, capacity = records[node]
+                lever = tuple(moment[i] - total_mass * origin[i] for i in range(3))
+                cross = (lever[1]*gravity[2] - lever[2]*gravity[1],
+                         lever[2]*gravity[0] - lever[0]*gravity[2],
+                         lever[0]*gravity[1] - lever[1]*gravity[0])
+                demand = abs(math.fsum(axis[i] * cross[i] for i in range(3)))
+                margin = capacity - demand
+                if not math.isfinite(demand) or not math.isfinite(margin):
+                    raise ValueError(f'{name}: non-finite torque')
+                results[name] = dict(demand_nm=demand, margin_nm=margin,
+                                     underpowered=demand > capacity)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f'{node}: invalid gravity calculation: {exc}') from None
+    return results

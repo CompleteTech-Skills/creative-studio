@@ -1,0 +1,74 @@
+import copy
+import math
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import robotics_sim_validate as validation
+
+
+def link(name, mass, com):
+    return dict(link_id=name, mass_kg=mass, com_m=com, principal_inertia_kg_m2=[1, 1, 1])
+
+
+def hinge(name, parent, child, capacity=20, origin=(0, 0, 0), axis=(0, 1, 0)):
+    return dict(joint_id=name, parent_link=parent, child_link=child, origin_m=origin,
+                axis=axis, limits_rad=[-1, 1], max_torque_nm=capacity)
+
+
+class GravityTest(unittest.TestCase):
+    def test_arm_and_capacity(self):
+        links = [link('base', 1, [0, 0, 0]), link('arm', 2, [1, 0, 0]),
+                 link('tip', 3, [2, 0, 0])]
+        joints = [hinge('shoulder', 'base', 'arm', 79),
+                  hinge('elbow', 'arm', 'tip', 29.43, origin=(1, 0, 0))]
+        result = validation.gravity_loads(links, joints)
+        self.assertAlmostEqual(result['shoulder']['demand_nm'], 78.48)
+        self.assertAlmostEqual(result['shoulder']['margin_nm'], .52)
+        self.assertFalse(result['shoulder']['underpowered'])
+        self.assertAlmostEqual(result['elbow']['demand_nm'], 29.43)
+        self.assertFalse(result['elbow']['underpowered'])
+        joints[0]['max_torque_nm'] = 70
+        self.assertTrue(validation.gravity_loads(links, joints)['shoulder']['underpowered'])
+
+    def test_vertical_and_counterbalanced_branches(self):
+        links = [link('base', 1, [0, 0, 0]), link('hub', 1, [0, 0, 1]),
+                 link('left', 2, [-1, 0, 0]), link('right', 2, [1, 0, 0])]
+        joints = [hinge('root', 'base', 'hub', 0), hinge('left', 'hub', 'left'),
+                  hinge('right', 'hub', 'right')]
+        result = validation.gravity_loads(links, joints)
+        self.assertEqual(result['root']['demand_nm'], 0)
+        self.assertFalse(result['root']['underpowered'])
+        self.assertAlmostEqual(result['left']['demand_nm'], 19.62)
+        self.assertAlmostEqual(result['right']['demand_nm'], 19.62)
+
+    def test_invalid_inputs(self):
+        links = [link('base', 1, [0, 0, 0]), link('arm', 1, [1, 0, 0])]
+        joints = [hinge('shoulder', 'base', 'arm')]
+        cases = []
+        for key, value in [('mass_kg', 0), ('mass_kg', math.inf),
+                           ('principal_inertia_kg_m2', [1, 1, 3]),
+                           ('principal_inertia_kg_m2', [-1, 1, 1]), ('com_m', [0, math.nan, 0])]:
+            ls = copy.deepcopy(links); ls[1][key] = value; cases.append((ls, joints))
+        for key, value in [('axis', [0, 2, 0]), ('axis', [0, 0, 0]),
+                           ('limits_rad', [1, -1]), ('max_torque_nm', -1),
+                           ('child_link', 'missing'), ('parent_link', 'arm')]:
+            js = copy.deepcopy(joints); js[0][key] = value; cases.append((links, js))
+        cases.extend([(links, joints + [hinge('other', 'base', 'arm')]),
+                      (links + [link('orphan', 1, [0, 0, 0])], joints)])
+        for ls, js in cases:
+            with self.subTest(links=ls, joints=js), self.assertRaises(ValueError):
+                validation.gravity_loads(ls, js)
+
+    def test_order_and_non_origin_axis(self):
+        links = [link('base', 1, [0, 0, 0]), link('arm', 1, [3, 1, 0]), link('tip', 2, [4, 1, 0])]
+        joints = [hinge('tip', 'arm', 'tip', origin=(3, 1, 0)),
+                  hinge('base', 'base', 'arm', origin=(2, 1, 0))]
+        result = validation.gravity_loads(links, joints, gravity_m_s2=(0, 0, -10))
+        self.assertEqual(result['base']['demand_nm'], 50)
+        self.assertEqual(result['tip']['demand_nm'], 20)
+
+
+if __name__ == '__main__':
+    unittest.main()
