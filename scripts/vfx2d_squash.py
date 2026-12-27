@@ -24,9 +24,21 @@ import sys
 import tempfile
 import warnings
 
-from PIL import Image, ImageChops, __version__ as PILLOW_VERSION
-
-from asset_contracts import MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS
+# The affine API can be imported without Pillow. The shared asset limits
+# also depend on Pillow, so only load them when it is available.
+try:
+    from PIL import Image, ImageChops, __version__ as PILLOW_VERSION
+except ModuleNotFoundError as exc:
+    if exc.name != 'PIL':
+        raise
+    Image = None
+else:
+    if __package__:
+        from .asset_contracts import MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS
+        from .atomic_publish import _rename_no_replace
+    else:
+        from asset_contracts import MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS
+        from atomic_publish import _rename_no_replace
 
 MIN_FACTOR, MAX_FACTOR = .25, 4.
 MAX_SHEAR = 2.
@@ -39,6 +51,55 @@ AREA_TOLERANCE = .02
 _BENT_PATCH = 8                 # preferred step in pixels before enforcing the cell budget
 _MAX_BENT_CELLS = 32_768
 _EDGE_EPSILON = 1e-9            # pixel tolerance for forward and inverse transforms
+
+
+def _finite(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f'{name} must be a finite number')
+    try:
+        result = float(value)
+    except OverflowError:
+        raise ValueError(f'{name} must be a finite number') from None
+    if not math.isfinite(result):
+        raise ValueError(f'{name} must be a finite number')
+    return result
+
+
+def squash(image, squash_factor, *, shear_x=0, pivot_xy):
+    """Return a transformed copy on the original RGBA canvas.
+
+    Coordinates use pixel edges, x right and y down. The forward transform is
+    x' = px + (x-px)/factor + shear_x*(y-py), y' = py + factor*(y-py).
+    Thus the pivot remains fixed; place it on the bottom edge for ground
+    contact. Bilinear inverse sampling uses premultiplied alpha. The canvas
+    clips transformed content, and samples outside the source are transparent.
+    The identity returns an exact copy, including invisible RGB bytes.
+    For the command's lean direction, lattice and padding, use squash_with_summary().
+    """
+    factor = _finite(squash_factor, 'squash_factor')
+    shear = _finite(shear_x, 'shear_x')
+    if factor <= 0:
+        raise ValueError('squash_factor must be positive')
+    try:
+        px, py = pivot_xy
+    except (TypeError, ValueError):
+        raise ValueError('pivot_xy must contain two finite coordinates') from None
+    px, py = _finite(px, 'pivot x'), _finite(py, 'pivot y')
+    if getattr(image, 'mode', None) != 'RGBA':
+        raise ValueError('image must be RGBA')
+    if factor == 1 and shear == 0:
+        return image.copy()
+    try:
+        coefficients = (factor, -shear, px - factor * px + shear * py,
+                        0, 1 / factor, py - py / factor)
+    except OverflowError:
+        raise ValueError('transform coefficients must be finite') from None
+    if not all(math.isfinite(c) for c in coefficients):
+        raise ValueError('transform coefficients must be finite')
+    return image.convert('RGBa').transform(
+        image.size, Image.Transform.AFFINE, coefficients,
+        resample=Image.Resampling.BILINEAR, fillcolor=(0, 0, 0, 0)
+    ).convert('RGBA')
 
 
 def _number(value, low, high, label):
@@ -319,7 +380,7 @@ def _baseline(alpha):
     return box and box[3]
 
 
-def squash(image, squash_factor=1., *, shear_x=0., pivot_xy=None, lattice=None, padding=0):
+def squash_with_summary(image, squash_factor=1., *, shear_x=0., pivot_xy=None, lattice=None, padding=0):
     """Return (RGBA image, summary).
 
     squash_factor scales the height, and its inverse the width. shear_x moves a point
@@ -327,6 +388,8 @@ def squash(image, squash_factor=1., *, shear_x=0., pivot_xy=None, lattice=None, 
     lattice holds the offset of each control point; the points are spread evenly over
     the bounds of the drawing. padding adds clear pixels on every side of the canvas.
     """
+    if Image is None:
+        raise ValueError('Pillow is required to render a sprite')
     factor = _number(squash_factor, MIN_FACTOR, MAX_FACTOR, 'squash_factor')
     shear = _number(shear_x, -MAX_SHEAR, MAX_SHEAR, 'shear_x')
     if type(padding) is not int or not 0 <= padding <= MAX_PADDING:
@@ -452,7 +515,7 @@ def _load(path):
 
 
 def load_lattice(path):
-    """Read {"schema_version": 1, "offsets": [...]} and return the offsets, which squash() checks."""
+    """Read {"schema_version": 1, "offsets": [...]} and return the offsets, which squash_with_summary() checks."""
     data, name = _read(path, MAX_LATTICE_BYTES, 'lattice'), Path(path).name
 
     def unique_fields(pairs):
@@ -476,12 +539,13 @@ def load_lattice(path):
 
 def write_squash(source, destination, squash_factor=1., **options):
     """Write sprite.png and squash.json into a new folder, or nothing, and return the record."""
-    from atomic_publish import _rename_no_replace
+    if Image is None:
+        raise ValueError('Pillow is required to render a sprite')
     destination = Path(destination)
     if destination.exists() or destination.is_symlink():
         raise ValueError(f'output already exists: {destination.name}; choose a new folder')
     image, source_hash = _load(source)
-    result, summary = squash(image, squash_factor, **options)
+    result, summary = squash_with_summary(image, squash_factor, **options)
     encoded = io.BytesIO()
     result.save(encoded, format='PNG')
     record = {'schema_version': 1, 'kind': 'vfx2d-squash', 'source_sha256': source_hash, **summary,
@@ -503,6 +567,8 @@ def write_squash(source, destination, squash_factor=1., **options):
 
 
 def _pivot(text):
+    if Image is None:
+        raise argparse.ArgumentTypeError('Pillow is required to render a sprite')
     digits = len(str(MAX_SOURCE_PIXELS))
     coordinate = rf'([0-9]{{1,{digits}}}(?:\.[0-9]{{1,9}})?)'
     match = re.fullmatch(rf'{coordinate},{coordinate}', text)

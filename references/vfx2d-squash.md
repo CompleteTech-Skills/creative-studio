@@ -22,7 +22,10 @@ This writes `sprite.png`, here 0.8 times as tall and 1 / 0.8 = 1.25 times as wid
 
 The canvas keeps its size. If the changed drawing passes the size checks but extends beyond the canvas, the command reports how much padding would be needed. The padding and canvas limits still apply. Give all frames of one animation the same padding, so that they stay aligned, and the same `--pivot` if the pose changes between them.
 
-From Python, `squash(image, 0.8, shear_x=0, pivot_xy=None, lattice=None, padding=0)` returns the image and the record without the file hashes.
+## Python calls
+
+- `squash_with_summary(image, 0.8, shear_x=0, pivot_xy=None, lattice=None, padding=0)` uses the command’s settings and returns the image and the record without file hashes. Positive shear moves the top right by the given amount per pixel above the pivot after scaling. If the drawing would be clipped, the call reports the padding needed.
+- `squash(image, 0.8, shear_x=0, pivot_xy=(60, 80))` requires an RGBA image and an explicit pivot. It returns just the image, uses bilinear sampling and clips to the original canvas. Its shear adds `shear_x * (y - pivot_y)` to X using the original Y, so positive shear moves the top left.
 
 ## Bend it with a lattice
 
@@ -53,7 +56,7 @@ The points form an even grid over the bounds of all pixels with nonzero alpha, 2
 
 - **Pixel art loses thin lines.** Each new pixel copies one old pixel, so a one-pixel line can vanish or double, and a pointed foot can lose its tip when stretched. Touch up the result by hand, or draw the pose.
 - **Everything bends together.** Eyes and markings are squashed with the body.
-- **A bent drawing can cover itself**, for example when a tail curls past its own start. At each sample the more opaque part wins. Parts with equal opacity are drawn in order along the longer side of the original drawing, from left to right or top to bottom. The overlap can reduce the area and trigger a warning.
+- **A bent drawing can cover itself**, for example when a tail curls past its own start. At each sample the more opaque part wins. Parts with equal opacity are drawn in order along the longer side of the original drawing, from left to right or top to bottom. The command warns when the measured area changes by more than 2%. It does not detect overlap separately, so a small overlap can go unreported.
 - **It draws one pose.** Timing and easing come from the factors you choose for each frame.
 
 Input is a single-frame PNG or WebP up to 64 MiB. The command rejects images that Pillow opens as 16-bit grayscale. The input, the padded canvas and the transformed drawing’s bounding box are limited to 2,000,000 pixels each. The box includes gaps between visible pixels and rounds outward to whole pixels. A lattice uses at most 32,768 mesh cells, with coarser cells where needed to fit that budget.
