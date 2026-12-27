@@ -68,7 +68,15 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
     else:
         along = reach/2 + ((a-b)/reach) * (a/2+b/2)
         along = max(-a, min(a, along))
-    height = math.sqrt(max(0.0, a-along)) * math.sqrt(a+along) * bend_sign
+    if a > b and reach != abs(a-b):
+        # Measure the height from the shorter link, whose projection remains
+        # distinguishable even when the long-link projection rounds to a.
+        short_along = reach/2 + ((b-a)/reach) * (b/2+a/2)
+        short_along = max(-b, min(b, short_along))
+        height = math.sqrt(max(0.0, b-short_along)) * math.sqrt(b+short_along)
+    else:
+        height = math.sqrt(max(0.0, a-along)) * math.sqrt(a+along)
+    height *= bend_sign
     elbow = (root[0] + along*direction[0] - height*direction[1],
              root[1] + along*direction[1] + height*direction[0])
     tip = (root[0] + reach*direction[0], root[1] + reach*direction[1])
@@ -111,7 +119,11 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
             if previous_angle is not None:
                 turn = (angle-previous_angle+math.pi) % (2*math.pi)-math.pi
                 lo, hi = checked[i-1]
-                angle = previous_angle + max(lo, min(hi, turn))
+                if not lo <= turn <= hi:
+                    def circular_distance(a, b):
+                        return abs((a-b+math.pi) % (2*math.pi)-math.pi)
+                    turn = min((lo, hi), key=lambda bound: circular_distance(turn, bound))
+                angle = previous_angle + turn
             result.append((result[-1][0]+length*math.cos(angle),
                            result[-1][1]+length*math.sin(angle)))
             previous_angle = angle

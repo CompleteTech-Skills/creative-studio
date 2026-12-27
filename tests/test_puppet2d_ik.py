@@ -50,6 +50,27 @@ class PlanarIKTests(unittest.TestCase):
                     for a, b, length in zip(result.joints, result.joints[1:], lengths):
                         self.assertAlmostEqual(math.dist(a, b), length, places=10)
 
+    def test_two_link_asymmetric_lengths_keep_both_bends(self):
+        for chain in ([(0, 0), (4096, 0), (4096, 0.00001)],
+                      [(0, 0), (0.00001, 0), (4096.00001, 0)]):
+            lengths = [math.dist(a, b) for a, b in zip(chain, chain[1:])]
+            for sign in (1, -1):
+                with self.subTest(chain=chain, sign=sign):
+                    result = solve_two_link(chain, (4096, 0), bend_sign=sign)
+                    for a, b, length in zip(result.joints, result.joints[1:], lengths):
+                        self.assertTrue(math.isclose(math.dist(a, b), length, rel_tol=1e-8))
+                    self.assertGreater(sign * result.joints[1][1], 0)
+                    solve_two_link(result.joints, (4096, 0), bend_sign=sign)
+
+    def test_fabrik_preserves_folded_pin_at_pi(self):
+        for sign in (1, -1):
+            chain = [(0, 0), (1, 0), (0, 0), (0, sign)]
+            limits = [(0, math.pi) if sign == 1 else (-math.pi, 0),
+                      (-math.pi, math.pi)]
+            result = solve_fabrik(chain, chain[-1], limits=limits, max_iterations=1)
+            self.assertEqual(result.iterations, 0)
+            self.assert_pose(result, [1, 1, 1], chain[-1])
+
     def test_fabrik_keeps_full_extension_pin(self):
         chain = [(0, 0), (100, 0), (200, 0)]
         result = solve_fabrik(chain, (200, 0))
