@@ -181,10 +181,16 @@ class SceneBindingTests(unittest.TestCase):
         path = source / 'scene.json'
         scene = json.loads(path.read_bytes())
         actor = next(n for n in scene['nodes'] if n['id'] == 'aster')
+        imported = dict(id='imported-aster', kind='scene3d-asset', version='1.0.0',
+                        path='imported-aster.json', sha256='a' * 64)
+        actor.update(type='mesh_instance', asset=imported)
+        scene['dependencies'].append(imported)
         actor['metadata'].update(source_component='torso', role='lead')
         path.write_text(json.dumps(scene))
         target = self.root / 'component-project'
         bind_scene_project(source, target, self.frames)
+        self.assertEqual((target / 'source-scene.json').read_bytes(), path.read_bytes())
+        self.assertNotIn(imported, load_project(target)['project']['dependency_lock'])
         result = evaluate_scene(target, 'scene.json', 'establish', 0, sample_geometry=True)
         self.assertEqual(set(result['native_geometry']['aster']),
                          set(load_rig(source / 'rig-aster').geometry.by_id()))

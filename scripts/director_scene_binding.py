@@ -254,13 +254,13 @@ def bind_scene_project(performance_root, destination, key_frames):
                 render=deepcopy(SETTINGS),continuity=[],dependencies=[],metadata={'sequence_start':start,'sequence_end':end})
             shots.append(_write(stage,identifier+'-shot.json',shot))
         typed={}
-        for path in stage.glob('*.json'):
-            document=decode_json(path.read_bytes())
-            for reference in all_refs(document):
-                if 'kind' in reference:typed[(reference['kind'],reference['id'],reference['version'],reference['path'],reference['sha256'])]=reference
-        # Project root references must be included in its exhaustive lock too.
-        for reference in assets+shots+[scene_ref,*key_refs.values()]:
-            typed[(reference['kind'],reference['id'],reference['version'],reference['path'],reference['sha256'])]=reference
+        # The source scene is provenance only. Its replaced references are no longer live.
+        for manifest in assets + shots + [scene_ref, *key_refs.values()]:
+            document = decode_json((stage / manifest['path']).read_bytes())
+            for reference in (manifest, *all_refs(document)):
+                if 'kind' in reference:
+                    key = tuple(reference[field] for field in ('kind', 'id', 'version', 'path', 'sha256'))
+                    typed[key] = reference
         project=dict(schema_version=1,kind='scene3d-project',id='director-laboratory-project',version='1.0.0',
             name='Director two-robot laboratory',status='fixture',coordinate_system=COORDINATES,asset_catalog=None,
             assets=assets,characters=[a for a in assets if a['id'] in ACTORS],scenes=[scene_ref],shots=shots,
