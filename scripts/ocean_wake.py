@@ -20,7 +20,8 @@ def wake_height(x, z, samples):
 
     Samples are mappings with ``time``, ``position``, ``heading`` and ``speed``.
     Times must be finite and strictly increasing; speeds must be nonnegative.
-    Translated and rotated coordinates and sample spacing must be representable.
+    Translated and rotated coordinates, sample spacing and wake lengths
+    must be representable.
     Empty samples produce a zero field. Inputs are never modified.
     """
     x, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(z, dtype=float))
@@ -72,12 +73,14 @@ def wake_height(x, z, samples):
         # Smoothstep to zero at the Kelvin angle and at the stern.
         u = np.clip((_KELVIN_ANGLE - angle) / math.radians(3), 0, 1)
         envelope = u * u * (3 - 2 * u) * (aft > 0)
-        length = max(speed * speed / _GRAVITY, 1e-6)
+        length = max((speed / _GRAVITY) * speed, 1e-6)
+        if not math.isfinite(length):
+            raise ValueError('Wake length must be finite')
         # An unrepresentably large distance in wavelengths means complete decay.
         with np.errstate(over='ignore', under='ignore'):
-            distance = np.maximum(aft, 0)
-            envelope *= -np.expm1(-distance / length)
-            envelope *= np.exp(-distance / (80 * length))
+            scaled_distance = np.maximum(aft, 0) / length
+            envelope *= -np.expm1(-scaled_distance)
+            envelope *= np.exp(-scaled_distance / 80)
 
         active = envelope > 0
         if not np.any(active):

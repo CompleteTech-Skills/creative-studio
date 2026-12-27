@@ -39,6 +39,19 @@ class WakeTests(unittest.TestCase):
         self.assertNotEqual(heights[3], 0.)
         self.assertEqual(heights[3], wake_height(-1., 0., track))
 
+    def test_large_finite_wake_lengths(self):
+        # At 4e307 m directly aft, the amplitude is capped and the wedge is full.
+        for speed, phase in ((2e154, 0.981), (1e154, 3.924)):
+            with self.subTest(speed=speed):
+                track = [dict(self.track[0], speed=speed)]
+                waves = math.cos(phase) + 0.65 * math.cos(0.8 * phase)
+                expected = (1 - math.exp(-phase)) * math.exp(-phase / 80) * waves
+                self.assertAlmostEqual(wake_height(-4e307, 0., track).item(), expected, places=12)
+
+    def test_unrepresentable_wake_length(self):
+        with self.assertRaises(ValueError):
+            wake_height(-4e307, 0., [dict(self.track[0], speed=5e154)])
+
     def test_unrepresentable_coordinates_and_spacing(self):
         track = [dict(time=0., position=(-1e308, 0.), heading=0., speed=1.)]
         rotated = [dict(time=0., position=(0., 0.), heading=math.pi / 4, speed=1.)]
