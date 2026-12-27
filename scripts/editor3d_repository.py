@@ -405,10 +405,136 @@ def _scan(root, limits, *, replacement=None, bound_content=True):
     return files
 
 
+def _legacy_prefix(bundle):
+    legacy = bundle['project']['linked_2d_project']
+    if legacy is None:
+        return None
+    relative = Path(portable_name(legacy['path'], profile='scene3d'))
+    _require(relative.name == 'project.json' and relative.parent != Path('.'),
+             'LEGACY', 'Hybrid projects require a separate canonical legacy project directory.')
+    return relative.parent.as_posix()
+
+
+def _legacy_root(source, prefix):
+    root = Path(source).resolve(strict=True)
+    current = root
+    for part in Path(prefix).parts:
+        current = current / part
+        _require(not current.is_symlink() and not getattr(current, 'is_junction', lambda: False)(),
+                 'PATH', 'Linked 2D project traverses a symlink or junction.')
+    legacy_source = safe_path(root, prefix)
+    _require(legacy_source.is_dir(), 'LEGACY', 'Linked 2D project directory is missing.')
+    return legacy_source
+
+
+def _capture_legacy_files(source, bundle, limits):
+    prefix = _legacy_prefix(bundle)
+    if prefix is None:
+        return {}, {}
+    legacy_source = _legacy_root(source, prefix)
+    scanned = _scan(legacy_source, limits)
+    from production_workflow import archive_project, verify_project_archive
+    with tempfile.TemporaryDirectory(prefix='.editor-legacy-') as temporary:
+        temp_root = Path(temporary).resolve(strict=True)
+        staging = temp_root / 'legacy'
+        staging.mkdir(mode=0o700)
+        copied_bytes = 0
+        for name, expected_size in scanned.items():
+            with open_payload(legacy_source, name) as (stream, info):
+                _require(info.st_size == expected_size and info.st_size <= limits['max_file_bytes'],
+                         'LIMIT', 'Linked 2D resource exceeds bounds or changed while reading.')
+                payload = stream.read(limits['max_file_bytes'] + 1)
+                _require(len(payload) == expected_size, 'HASH', 'Linked 2D resource changed while reading.')
+            copied_bytes += len(payload)
+            _require(copied_bytes <= limits['max_bytes'], 'LIMIT', 'Linked 2D closure exceeds byte budget.')
+            target = staging / portable_name(name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open('xb') as out:
+                out.write(payload)
+        archive_path = temp_root / 'legacy.zip'
+        try:
+            archive_project(staging, archive_path)
+            receipt = verify_project_archive(archive_path)
+        except (ValueError, OSError, zipfile.BadZipFile) as exc:
+            if isinstance(exc, RigError):
+                raise
+            raise RigError('EDITOR3D_LEGACY', 'Linked 2D production project validation failed.',
+                           stage='editor3d-repository') from exc
+        files = {}
+        inventory = {}
+        total = 0
+        try:
+            with zipfile.ZipFile(archive_path) as archive:
+                for native_path, expected_sha in receipt['files'].items():
+                    portable_name(native_path, profile='scene3d')
+                    name = portable_name(prefix + '/' + native_path)
+                    info = archive.getinfo(native_path)
+                    _require(info.file_size <= limits['max_file_bytes'], 'LIMIT',
+                             'Linked 2D file exceeds repository file budget.')
+                    payload = archive.read(native_path)
+                    _require(len(payload) == info.file_size and hashlib.sha256(payload).hexdigest() == expected_sha,
+                             'HASH', 'Linked 2D archive content failed exact-byte verification.')
+                    record = dict(bytes=len(payload), sha256=expected_sha)
+                    if name in bundle['inventory']:
+                        _require(bundle['inventory'][name] == record, 'HASH',
+                                 'Linked 2D file differs from Scene3D inventory.')
+                    files[name] = payload
+                    inventory[name] = record
+                    total += len(payload)
+                    _require(total <= limits['max_bytes'], 'LIMIT', 'Linked 2D closure exceeds byte budget.')
+        except (KeyError, OSError, zipfile.BadZipFile, ValueError) as exc:
+            if isinstance(exc, RigError):
+                raise
+            raise RigError('EDITOR3D_LEGACY', 'Linked 2D production archive verification failed.',
+                           stage='editor3d-repository') from exc
+    _require(prefix + '/project.json' in inventory, 'LEGACY', 'Linked 2D archive is missing project.json.')
+    return inventory, files
+
+
+def _load_native_bundle(root, limits):
+    bundle = load_project(root)
+    legacy_inventory, _ = _capture_legacy_files(root, bundle, limits)
+    if not legacy_inventory:
+        return bundle
+    combined = dict(bundle['inventory'])
+    combined.update(legacy_inventory)
+    aliases = {_portable_alias(name) for name in combined}
+    _require(len(aliases) == len(combined), 'PATH', 'Portable path alias collision in hybrid closure.')
+    total = sum(record['bytes'] for record in combined.values())
+    _require(len(combined) <= limits['max_files'] and total <= limits['max_bytes'],
+             'LIMIT', 'Hybrid closure exceeds repository file or byte budget.')
+    budgets = bundle['project']['budgets']
+    _require(len(combined) <= budgets['max_files'] and total <= budgets['max_bytes'],
+             'LIMIT', 'Hybrid closure exceeds project file or byte budget.')
+    return dict(bundle, inventory=combined, bytes=total)
+
+
+def _materialize_inventory(source, destination, inventory, limits):
+    destination.mkdir(mode=0o700)
+    for name, record in inventory.items():
+        payload = _regular_bytes(source, name, record, limits['max_file_bytes'])
+        target = destination / portable_name(name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open('xb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
 def _copy_closure(source, destination, limits):
     bundle = load_project(source)
-    _require(len(bundle['inventory']) <= limits['max_files'], 'LIMIT', 'Native closure exceeds file budget.')
-    _require(bundle['bytes'] <= limits['max_bytes'], 'LIMIT', 'Native closure exceeds byte budget.')
+    legacy_inventory, legacy_files = _capture_legacy_files(source, bundle, limits)
+    combined = dict(bundle['inventory'])
+    combined.update(legacy_inventory)
+    aliases = {_portable_alias(name) for name in combined}
+    _require(len(aliases) == len(combined), 'PATH', 'Portable path alias collision in native closure.')
+    total = sum(record['bytes'] for record in combined.values())
+    _require(len(combined) <= limits['max_files'], 'LIMIT', 'Native closure exceeds file budget.')
+    _require(total <= limits['max_bytes'], 'LIMIT', 'Native closure exceeds byte budget.')
+    if legacy_inventory:
+        budgets = bundle['project']['budgets']
+        _require(len(combined) <= budgets['max_files'] and total <= budgets['max_bytes'],
+                 'LIMIT', 'Hybrid closure exceeds project file or byte budget.')
     destination.mkdir(mode=0o700)
     for name, record in bundle['inventory'].items():
         payload = _regular_bytes(source, name, record, limits['max_file_bytes'])
@@ -416,7 +542,14 @@ def _copy_closure(source, destination, limits):
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open('xb') as stream:
             stream.write(payload); stream.flush(); os.fsync(stream.fileno())
-    return load_project(destination)
+    for name, payload in legacy_files.items():
+        if name in bundle['inventory']:
+            continue
+        target = destination / portable_name(name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open('xb') as stream:
+            stream.write(payload); stream.flush(); os.fsync(stream.fileno())
+    return _load_native_bundle(destination, limits)
 
 
 def _validated_limits(values):
@@ -546,7 +679,7 @@ class EditorRepository:
         # Hash all retained closure bytes, including source/provenance inputs.
         for name, expected in record['inventory'].items():
             _regular_bytes(root, name, expected, self.limits['max_file_bytes'])
-        bundle = load_project(root)
+        bundle = _load_native_bundle(root, self.limits)
         _require(bundle['inventory'] == record['inventory'], 'HASH', 'Native closure differs from saved inventory.')
         scene = bundle['documents'].get(record['scene_path'])
         _require(scene is not None and scene['kind'] == 'scene3d-scene',
@@ -634,7 +767,8 @@ class EditorRepository:
         stage = safe_path(self.root, 'revisions/.editor-revision-' + secrets.token_hex(16))
         pending = dict(schema_version=FORMAT, transaction_id=transaction_id, request_sha256=transaction_hash,
                        expected_revision=head['revision'], expected_sha256=head['sha256'], revision=revision,
-                       status='building', new_head=None, stage=stage.name, stage_identity=None)
+                       status='building', new_head=None, stage=stage.name, stage_identity=None,
+                       record_sha256=None)
         _write_metadata(journal, pending)
         try:
             _sync_directory(self.root)
@@ -645,7 +779,7 @@ class EditorRepository:
             _sync_directory(stage)
             _write_metadata(journal, pending)
             scene_path = build(stage / 'native')
-            bundle = load_project(stage / 'native')
+            bundle = _load_native_bundle(stage / 'native', self.limits)
             _require(expected_inventory is None or bundle['inventory'] == expected_inventory,
                      'HASH', 'Staged history differs from the selected immutable revision.')
             _require(scene_path in bundle['documents'] and bundle['documents'][scene_path]['kind'] == 'scene3d-scene',
@@ -667,7 +801,7 @@ class EditorRepository:
                              undo=undo, redo=redo)
             _sync_directory_tree(stage)
             _sync_directory(stage.parent)
-            pending.update(status='verified', new_head=next_head)
+            pending.update(status='verified', new_head=next_head, record_sha256=_digest(record))
             _write_metadata(journal, pending)
             marker.rmdir()
             _sync_directory(stage)
@@ -721,9 +855,15 @@ class EditorRepository:
                 graph = SceneGraph.from_bundle(bundle, record['scene_path'], source_root=source)
                 library = PrefabLibrary.from_files(source, bundle)
                 batch = apply_commands(graph, library, commands)
-                result = snapshot_project(source, destination, graph, scene_path=record['scene_path'],
-                                          derived_documents=batch['derived_documents'], max_bytes=self.limits['max_bytes'],
-                                          expected_project_sha256=record['inventory']['project.json']['sha256'])
+                snapshot_source = source
+                with (tempfile.TemporaryDirectory(prefix='.editor-hybrid-')
+                      if bundle['project']['linked_2d_project'] is not None else nullcontext()) as staging:
+                    if staging is not None:
+                        snapshot_source = Path(staging).resolve(strict=True) / 'native'
+                        _materialize_inventory(source, snapshot_source, record['inventory'], self.limits)
+                    result = snapshot_project(snapshot_source, destination, graph, scene_path=record['scene_path'],
+                                              derived_documents=batch['derived_documents'], max_bytes=self.limits['max_bytes'],
+                                              expected_project_sha256=record['inventory']['project.json']['sha256'])
                 return result['active_scene']['path']
             return self._commit(head, transaction_id, request, label, 'apply', build,
                                 schedule_autosave=schedule_autosave)
@@ -775,7 +915,8 @@ class EditorRepository:
         item = _read_json(path)
         fields = {'schema_version','transaction_id','request_sha256','expected_revision','expected_sha256',
                   'revision','status','new_head','stage'}
-        _require(set(item) in (fields, fields | {'stage_identity'}) and
+        optional = {'stage_identity', 'record_sha256'}
+        _require(fields <= set(item) <= fields | optional and
                  type(item['schema_version']) is int and item['schema_version'] == FORMAT and
                  item['status'] in ('building','verified','published') and type(item['expected_revision']) is int and
                  type(item['revision']) is int and item['revision'] == item['expected_revision'] + 1 and
@@ -793,9 +934,13 @@ class EditorRepository:
             _require(isinstance(identity, list) and len(identity) == 2 and
                      all(type(part) is int and part >= 0 for part in identity) and identity[1] > 0
                      and item['stage'] is not None, 'RECOVERY', 'Invalid private stage identity.')
+        record_digest = item.get('record_sha256')
         if item['status'] == 'building':
-            _require(item['new_head'] is None, 'RECOVERY', 'A building transaction cannot have a new HEAD.')
+            _require(item['new_head'] is None and record_digest is None,
+                     'RECOVERY', 'A building transaction cannot have a new HEAD or record digest.')
         else:
+            _require(isinstance(record_digest, str) and re.fullmatch('[0-9a-f]{64}', record_digest) is not None,
+                     'RECOVERY', 'Verified journal requires an exact revision record digest.')
             value=item['new_head']
             _require(isinstance(value,dict) and set(value)=={'schema_version','revision','sha256','undo','redo'} and
                      type(value['schema_version']) is int and value['schema_version']==FORMAT and
@@ -833,6 +978,8 @@ class EditorRepository:
             _require(_stage_identity(directory) == item['stage_identity'],
                      'RECOVERY', 'Verified private stage identity changed.')
         record = self._record(item['revision'], directory=directory)
+        _require(_digest(record) == item['record_sha256'],
+                 'HASH', 'Recovery revision record differs from its verified journal.')
         _require(type(record['parent']) is int and record['parent'] == item['expected_revision'] and
                  record['transaction_id'] == item['transaction_id'] and record['request_sha256'] == item['request_sha256'],
                  'RECOVERY', 'Journal transaction or parent differs from the immutable revision.')

@@ -757,3 +757,109 @@ class EditorNativeStateTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual native-state browser proof explicitly.')
+    def test_undo_during_gizmo_drag_cancels_release_and_preserves_redo(self):
+        from playwright.sync_api import expect, sync_playwright
+        from browser_runtime import launch_chromium
+
+        repository, _ = self.fixture('plain')
+        initial = repository.snapshot()
+        server = EditorServer(repository)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with sync_playwright() as runtime, closing(launch_chromium(runtime)) as browser:
+                page = browser.new_page(viewport={'width': 1400, 'height': 900})
+                page_errors = []
+                page.on('pageerror', lambda error: page_errors.append(str(error)))
+                command_requests = []
+                page.on('request', lambda request: command_requests.append(request.url)
+                        if request.method == 'POST' and request.url.endswith('/api/commands') else None)
+                page.goto(server.url)
+                page.wait_for_function('() => window.editorReady === true')
+
+                handle_position = '''async () => {
+                    const THREE = await import('/vendor/build/three.module.min.js');
+                    const editor = window.hatchEditor, helper = editor.gizmo.getHelper();
+                    helper.updateWorldMatrix(true, true);
+                    const handles = [];
+                    helper.traverse(object => {
+                        if (object.name === 'X' && object.isMesh) {
+                            let visible = true;
+                            for (let p = object; p; p = p.parent) visible = visible && p.visible;
+                            if (visible) handles.push(object);
+                        }
+                    });
+                    if (!handles.length) throw Error('No visible native X gizmo handle');
+                    const center = new THREE.Box3().setFromObject(handles[0]).getCenter(new THREE.Vector3()).project(editor.camera);
+                    const rect = editor.renderer.domElement.getBoundingClientRect();
+                    return {x: rect.left + (center.x + 1) * rect.width / 2,
+                            y: rect.top + (1 - center.y) * rect.height / 2};
+                }'''
+
+                # Move mesh from X=2 to X=3 (revision 1).
+                page.locator('[data-id="mesh"]').click()
+                field = page.get_by_label('translation X', exact=True)
+                field.fill('3')
+                field.press('Tab')
+                page.wait_for_function('() => window.hatchEditor.snapshot.revision === 1')
+                moved = repository.snapshot()
+                self.assertEqual(len(command_requests), 1)
+
+                # Start another drag, press Ctrl+Z while holding the mouse, then release.
+                page.locator('[data-id="mesh"]').click()
+                point = page.evaluate(handle_position)
+                page.mouse.move(point['x'], point['y'])
+                page.mouse.down()
+                page.mouse.move(point['x'] + 60, point['y'], steps=8)
+                self.assertTrue(page.evaluate('() => window.hatchEditor.gizmo.dragging'))
+                page.keyboard.press('Control+z')
+                page.wait_for_function('() => window.hatchEditor.snapshot.revision === 2')
+                self.assertFalse(page.evaluate('() => window.hatchEditor.gizmo.dragging'))
+                page.mouse.move(point['x'] + 80, point['y'], steps=4)
+                page.mouse.up()
+                page.wait_for_timeout(150)
+
+                self.assertEqual(len(command_requests), 1)
+                undone = repository.snapshot()
+                self.assertEqual(undone['revision'], 2)
+                self.assertEqual(undone['sha256'], initial['sha256'])
+                self.assertAlmostEqual(page.evaluate("() => window.hatchEditor.objects.get('mesh').position.x"), 2)
+                self.assertTrue(undone['redo_available'])
+                expect(page.locator('#redo')).to_be_enabled()
+                page.click('#redo')
+                page.wait_for_function('() => window.hatchEditor.snapshot.revision === 3')
+                self.assertEqual(repository.snapshot()['sha256'], moved['sha256'])
+
+                # Undoing object creation while holding its gizmo handle must not fail or commit.
+                page.locator('[data-id="mesh"]').click()
+                page.click('#duplicate')
+                page.wait_for_function('() => window.hatchEditor.snapshot.revision === 4')
+                duplicated = repository.snapshot()
+                created_id = next(node['id'] for node in duplicated['scene']['nodes'] if node['id'].startswith('copy-'))
+                page.locator(f'[data-id="{created_id}"]').click()
+                point = page.evaluate(handle_position)
+                page.mouse.move(point['x'], point['y'])
+                page.mouse.down()
+                page.mouse.move(point['x'] + 50, point['y'], steps=6)
+                self.assertTrue(page.evaluate('() => window.hatchEditor.gizmo.dragging'))
+                page.keyboard.press('Control+z')
+                page.wait_for_function('() => window.hatchEditor.snapshot.revision === 5')
+                self.assertFalse(page.evaluate('() => window.hatchEditor.gizmo.dragging'))
+                page.mouse.up()
+                page.wait_for_timeout(150)
+
+                self.assertEqual(len(command_requests), 2)
+                self.assertEqual(repository.snapshot()['revision'], 5)
+                self.assertEqual(repository.snapshot()['sha256'], moved['sha256'])
+                expect(page.locator('#redo')).to_be_enabled()
+                page.click('#redo')
+                page.wait_for_function('() => window.hatchEditor.snapshot.revision === 6')
+                self.assertEqual(repository.snapshot()['sha256'], duplicated['sha256'])
+                self.assertEqual(page_errors, [])
+                self.assertEqual(page.evaluate('() => window.hatchEditor.errors'), [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)

@@ -606,7 +606,7 @@ raise AssertionError('writer was not excluded')
         with self.assertRaisesRegex(RigError, 'Only an unverified'):
             reopened.discard_incomplete('after-install', 0)
         # A stale building journal must not strand the installed revision.
-        module._write_metadata(journal, dict(json.loads(original), status='building', new_head=None))
+        module._write_metadata(journal, dict(json.loads(original), status='building', new_head=None, record_sha256=None))
         with self.assertRaisesRegex(RigError, 'installed revision'):
             reopened.discard_incomplete('after-install', 0)
         self.assertTrue(journal.exists())
@@ -1557,6 +1557,189 @@ r.transact_native(0,'crashed',{},crash)
         remaining, = set(failure_dir.glob('*.json')) - {original}
         self.assertEqual(remaining.read_bytes(), retry_bytes)
         self.assertEqual(reopened.apply(0,self.move(),'after-recovery')['revision'],1)
+
+    def _build_hybrid_source(self, destination):
+        from production_contracts import load_project as load_legacy_project
+        from production_fixture import build_fixture_project
+        from scene3d_contracts import canonical_bytes
+
+        bundle = build_example(destination)
+        legacy_root = destination / 'legacy'
+        build_fixture_project(legacy_root)
+        legacy = load_legacy_project(legacy_root)
+        legacy_payload = (legacy_root / 'project.json').read_bytes()
+        project = deepcopy(bundle['project'])
+        reference = dict(id=legacy['project']['id'], version=legacy['project']['version'], kind='project',
+                         path='legacy/project.json', sha256=hashlib.sha256(legacy_payload).hexdigest())
+        project['linked_2d_project'] = reference
+        project['dependency_lock'].append(reference)
+        project['budgets'].update(max_files=512, max_bytes=64 * 1024 * 1024)
+        (destination / 'project.json').write_bytes(canonical_bytes(project))
+        expected_legacy = {p.relative_to(legacy_root).as_posix(): p.read_bytes()
+                           for p in legacy_root.rglob('*') if p.is_file()}
+        return expected_legacy, legacy
+
+    def test_hybrid_project_captures_edits_and_restores_complete_legacy_closure(self):
+        from production_contracts import load_project as load_legacy_project
+
+        hybrid_source = self.root / 'hybrid-source'
+        expected_legacy, original_legacy = self._build_hybrid_source(hybrid_source)
+        source_before = sorted(p.relative_to(hybrid_source).as_posix() for p in hybrid_source.rglob('*'))
+
+        repo = EditorRepository.create(hybrid_source, self.root / 'hybrid-repo')
+        self.assertEqual(sorted(p.relative_to(hybrid_source).as_posix() for p in hybrid_source.rglob('*')),
+                         source_before)
+        initial = repo.snapshot()
+        for rel, payload in expected_legacy.items():
+            full = 'legacy/' + rel
+            self.assertIn(full, initial['inventory'])
+            self.assertEqual(repo.read_file(full, initial['sha256']), payload)
+
+        edited = repo.apply(0, self.move(8), 'hybrid-move', expected_sha256=initial['sha256'])
+        self.assertEqual(self.mesh_x(edited), 8)
+        self.assertEqual(set(p.relative_to(repo.root / 'revisions/00000000/native').as_posix()
+                             for p in (repo.root / 'revisions/00000000/native').rglob('*') if p.is_file()),
+                         set(initial['inventory']))
+        for rel, payload in expected_legacy.items():
+            self.assertEqual(repo.read_file('legacy/' + rel, edited['sha256']), payload)
+
+        undone = repo.undo(1, 'hybrid-undo', expected_sha256=edited['sha256'])
+        self.assertEqual(self.mesh_x(undone), 2)
+        redone = repo.redo(2, 'hybrid-redo', expected_sha256=undone['sha256'])
+        self.assertEqual(self.mesh_x(redone), 8)
+
+        cloned = repo.save_as(self.root / 'hybrid-copy')
+        self.assertEqual(cloned.snapshot(), repo.snapshot())
+        self.assertEqual(cloned.history(), repo.history())
+
+        archive = self.root / 'hybrid.zip'
+        repo.archive(archive)
+        restored = EditorRepository.restore_archive(archive, self.root / 'hybrid-restored')
+        self.assertEqual(restored.snapshot(), repo.snapshot())
+        self.assertEqual(restored.history(), repo.history())
+        native = restored.native_snapshot(redone['revision'], redone['sha256'])
+        restored_legacy = load_legacy_project(native['root'] / 'legacy')
+        self.assertEqual(restored_legacy['project'], original_legacy['project'])
+        for rel, payload in expected_legacy.items():
+            self.assertEqual((native['root'] / 'legacy' / rel).read_bytes(), payload)
+
+        after_restore = restored.apply(redone['revision'], self.move(11), 'after-restore',
+                                       expected_sha256=redone['sha256'])
+        self.assertEqual(self.mesh_x(after_restore), 11)
+        self.assertEqual(self.mesh_x(restored.undo(after_restore['revision'], 'undo-after-restore')), 8)
+
+        # Incomplete legacy sources must fail before publishing a repository.
+        broken_source = self.root / 'broken-hybrid-source'
+        self._build_hybrid_source(broken_source)
+        (broken_source / 'legacy/cast.json').unlink()
+        broken_dest = self.root / 'broken-hybrid-repo'
+        with self.assertRaises(RigError) as refused:
+            EditorRepository.create(broken_source, broken_dest)
+        self.assertEqual(refused.exception.report['code'], 'EDITOR3D_LEGACY')
+        self.assertFalse(broken_dest.exists())
+
+        # An archive whose hybrid revision omits legacy files from its inventory must fail restore.
+        single = EditorRepository.create(hybrid_source, self.root / 'single-hybrid')
+        single_zip = self.root / 'single-hybrid.zip'
+        single.archive(single_zip)
+        with zipfile.ZipFile(single_zip) as zipped:
+            members = {name: zipped.read(name) for name in zipped.namelist()}
+        receipt = json.loads(members.pop('archive-receipt.json'))
+        record_name = 'revisions/00000000/record.json'
+        record = json.loads(members[record_name])
+        stripped = [name for name in list(record['inventory'])
+                    if name.startswith('legacy/') and name != 'legacy/project.json']
+        self.assertTrue(stripped)
+        for name in stripped:
+            del record['inventory'][name]
+            full = 'revisions/00000000/native/' + name
+            del members[full]
+            del receipt['files'][full]
+        import editor3d_repository as module
+        record['snapshot_sha256'] = module._digest(record['inventory'])
+        members[record_name] = module._metadata_bytes(record)
+        head = json.loads(members['HEAD.json'])
+        head['sha256'] = record['snapshot_sha256']
+        members['HEAD.json'] = module._metadata_bytes(head)
+        receipt['head'] = head
+        for meta in (record_name, 'HEAD.json'):
+            receipt['files'][meta] = dict(bytes=len(members[meta]),
+                                          sha256=hashlib.sha256(members[meta]).hexdigest())
+        members['archive-receipt.json'] = module._bytes(receipt)
+        tampered = io.BytesIO()
+        with zipfile.ZipFile(tampered, 'w') as out:
+            for name, data in sorted(members.items()):
+                module._write_member(out, name, data)
+        tampered_dest = self.root / 'tampered-hybrid-restore'
+        with self.assertRaises(RigError) as caught:
+            EditorRepository.restore_archive(tampered, tampered_dest)
+        self.assertEqual(caught.exception.report['code'], 'EDITOR3D_LEGACY')
+        self.assertFalse(tampered_dest.exists())
+
+    def test_recovery_rejects_record_scene_substitution_on_staged_and_installed_paths(self):
+        import editor3d_repository as module
+
+        for mode in ('installed', 'staged'):
+            with self.subTest(mode=mode):
+                repo = EditorRepository.create(self.source, self.root / f'scene-sub-{mode}')
+                before = repo.snapshot()
+                if mode == 'installed':
+                    interruption = self.fail_head_once()
+                else:
+                    interruption = patch.object(module, '_rename_no_replace',
+                                                side_effect=OSError('injected publication stop'))
+                with interruption, self.assertRaises(RigError):
+                    repo.apply(0, self.move(8), 'move-1', expected_sha256=before['sha256'])
+
+                reopened = EditorRepository(repo.root)
+                item, = reopened.recovery()
+                self.assertTrue(item['can_recover'])
+                head_path = repo.root / 'HEAD.json'
+                head_bytes = head_path.read_bytes()
+                journal_path, = (repo.root / 'journal').glob('*.json')
+                journal_bytes = journal_path.read_bytes()
+                if mode == 'installed':
+                    record_path = repo.root / 'revisions/00000001/record.json'
+                else:
+                    record_path = repo.root / 'revisions' / item['stage'] / 'record.json'
+                original_record_bytes = record_path.read_bytes()
+                record = json.loads(original_record_bytes)
+                self.assertNotEqual(record['scene_path'], 'example-scene.json')
+                self.assertIn('example-scene.json', record['inventory'])
+
+                substituted = dict(record, scene_path='example-scene.json')
+                module._write_metadata(record_path, substituted)
+                self.assertFalse(reopened.recovery()[0]['can_recover'])
+                with self.assertRaises(RigError) as refused:
+                    reopened.recover('move-1', 0, expected_sha256=before['sha256'])
+                self.assertEqual(refused.exception.report['code'], 'EDITOR3D_HASH')
+                self.assertEqual(head_path.read_bytes(), head_bytes)
+                self.assertEqual(journal_path.read_bytes(), journal_bytes)
+                if mode == 'staged':
+                    self.assertFalse((repo.root / 'revisions/00000001').exists())
+                with self.assertRaises(RigError) as retry_blocked:
+                    reopened.apply(0, self.move(8), 'move-1', expected_sha256=before['sha256'])
+                self.assertEqual(retry_blocked.exception.report['code'], 'EDITOR3D_RECOVERY')
+                self.assertEqual(head_path.read_bytes(), head_bytes)
+
+                # Removing record_sha256 from a verified/published journal must also be refused.
+                record_path.write_bytes(original_record_bytes)
+                without_digest = json.loads(journal_bytes)
+                del without_digest['record_sha256']
+                module._write_metadata(journal_path, without_digest)
+                with self.assertRaises(RigError) as malformed:
+                    reopened.recover('move-1', 0, expected_sha256=before['sha256'])
+                self.assertEqual(malformed.exception.report['code'], 'EDITOR3D_RECOVERY')
+                self.assertEqual(head_path.read_bytes(), head_bytes)
+
+                journal_path.write_bytes(journal_bytes)
+                self.assertTrue(reopened.recovery()[0]['can_recover'])
+                recovered = reopened.recover('move-1', 0, expected_sha256=before['sha256'])
+                self.assertEqual(self.mesh_x(recovered), 8)
+                self.assertEqual(recovered['scene_path'], record['scene_path'])
+                self.assertFalse(reopened.recovery())
+                self.assertEqual(reopened.apply(0, self.move(8), 'move-1', expected_sha256=before['sha256']),
+                                 recovered)
 
 
 if __name__=='__main__':unittest.main()

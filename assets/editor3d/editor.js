@@ -25,6 +25,7 @@ let renderer,
   boneObjects = new Map(),
   busy = false,
   drag = null,
+  pointer = null,
   bookmark = null,
   copied = null,
   disposed = false,
@@ -168,6 +169,7 @@ function applyNativeState(value) {
 }
 function preview(scene) {
   if (!sceneAvailable) return;
+  cancelDrag();
   playing = false;
   gizmo.detach();
   applyNativeState(scene.nodes);
@@ -212,12 +214,15 @@ function sameTransform(a, b) {
 }
 function dragTransforms(current) {
   const primary = objects.get(current.primary);
+  if (!primary || (current.primaryObject && primary !== current.primaryObject)) return null;
   primary.updateMatrixWorld(true);
   const delta = primary.matrixWorld.clone().multiply(current.records.get(current.primary).world.clone().invert());
   const transforms = new Map([[current.primary, localTransform(primary)]]);
   for (const [id, record] of current.records) {
     if (id === current.primary || transformReason(id)) continue;
-    const parent = objects.get(id).parent.matrixWorld;
+    const object = objects.get(id);
+    if (!object || (record.object && object !== record.object) || !object.parent) return null;
+    const parent = object.parent.matrixWorld;
     const matrix = parent.clone().invert().multiply(delta).multiply(record.world);
     const position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
     if (!matrix.elements.every(Number.isFinite) || !(matrix.determinant() > 0)) return null;
@@ -312,6 +317,7 @@ function rejectPendingEdit() {
 }
 async function commit(commands) {
   if (!sceneAvailable || rejectPendingEdit() || !commands.length) return;
+  cancelDrag();
   const acknowledged = currentSnapshot;
   setBusy(true);
   gizmo?.detach();
@@ -340,6 +346,7 @@ async function commit(commands) {
   }
 }
 function select(id, add = false, toggle = false) {
+  cancelDrag();
   selectedBone = null;
   outlinerFlagTarget = null;
   if (!add && !toggle) selection.clear();
@@ -398,6 +405,7 @@ function refreshSelection() {
 }
 function attach() {
   if (!sceneAvailable || !gizmo || busy || lost || previewActive || selectedBone || !transformSelectionAllowed()) {
+    if (drag || gizmo?.dragging) cancelDrag(false);
     gizmo?.detach();
     return;
   }
@@ -413,6 +421,7 @@ function attach() {
   }
 }
 function disposeContent() {
+  cancelDrag(false);
   gizmo?.detach();
   mixers.forEach(({ mixer }) => mixer.stopAllAction());
   mixers = [];
@@ -528,6 +537,7 @@ function setSceneAvailable(available) {
 }
 async function install(snapshot) {
   if (snapshot.revision < revision) return false;
+  cancelDrag(false);
   const recoveringViewport = currentSnapshot?.viewport_state?.available === false;
   previewActive = false;
   currentSnapshot = snapshot;
@@ -871,7 +881,9 @@ function inspect() {
     $("details").textContent = JSON.stringify(boneSelection(), null, 2);
     return;
   }
-  const channels = drag && !transformReason(id) ? localTransform(object) : node.transform;
+  const channels = drag && drag.epoch === loadEpoch && drag.revision === revision &&
+    drag.sha256 === sha256 && objects.get(id) === drag.records.get(id)?.object &&
+    !transformReason(id) ? localTransform(object) : node.transform;
   const euler = new THREE.Euler().setFromQuaternion(new THREE.Quaternion().fromArray(channels.rotation), "ZYX");
   const values = {
     translation: channels.translation,
@@ -1337,6 +1349,7 @@ async function refreshAfterRejection(error) {
 }
 async function historyCommand(name) {
   if (rejectPendingEdit()) return;
+  cancelDrag();
   setBusy(true);
   try {
     const displayed = await install(
@@ -1375,17 +1388,27 @@ function resize() {
   camera.updateProjectionMatrix();
 }
 function restoreDragTransforms(current) {
-  for (const [id, record] of current.records)
-    setTransform(objects.get(id), record.local);
+  for (const [id, record] of current.records) {
+    const object = objects.get(id);
+    if (object && (!record.object || object === record.object))
+      setTransform(object, record.local);
+  }
   content.updateMatrixWorld(true);
 }
-function cancelDrag() {
-  if (!drag) return;
-  restoreDragTransforms(drag);
+function cancelDrag(restore = true) {
+  const current = drag;
   drag = null;
-  orbit.enabled = $("view").value !== "camera";
-  gizmo.reset();
-  inspect();
+  if (current || gizmo?.dragging) pointer = null;
+  if (restore && current && current.epoch === loadEpoch &&
+      current.revision === revision && current.sha256 === sha256)
+    restoreDragTransforms(current);
+  if (gizmo) {
+    if (restore && gizmo.object && gizmo.dragging) gizmo.reset();
+    gizmo.axis = null;
+    gizmo.dragging = false;
+  }
+  if (orbit) orbit.enabled = sceneAvailable && $("view").value !== "camera";
+  if (restore && current && !disposed) inspect();
 }
 function initialize() {
   try {
@@ -1407,25 +1430,64 @@ function initialize() {
     gizmo.addEventListener("dragging-changed", (e) => {
       orbit.enabled = sceneAvailable && $("view").value !== "camera" && !e.value;
       if (e.value) {
+        pointer = null;
+        if (!sceneAvailable || busy || lost || previewActive || !gizmo.object || !gizmo.object[editorNode]) {
+          drag = null;
+          gizmo.axis = null;
+          gizmo.dragging = false;
+          return;
+        }
         content.updateMatrixWorld(true);
+        const primary = gizmo.object[editorNode];
+        const primaryObject = objects.get(primary);
+        if (!primaryObject || primaryObject !== gizmo.object) {
+          drag = null;
+          gizmo.axis = null;
+          gizmo.dragging = false;
+          return;
+        }
         drag = {
-          primary: gizmo.object[editorNode],
+          revision,
+          sha256,
+          epoch: loadEpoch,
+          primary,
+          primaryObject,
           records: new Map(
-            roots().map((id) => [
-              id,
-              {
-                local: localTransform(objects.get(id)),
-                world: objects.get(id).matrixWorld.clone(),
-              },
-            ]),
+            roots()
+              .filter((id) => objects.has(id))
+              .map((id) => [
+                id,
+                {
+                  object: objects.get(id),
+                  local: localTransform(objects.get(id)),
+                  world: objects.get(id).matrixWorld.clone(),
+                },
+              ]),
           ),
         };
       } else if (drag) {
         const current = drag;
         drag = null;
+        if (
+          !sceneAvailable ||
+          busy ||
+          lost ||
+          previewActive ||
+          current.epoch !== loadEpoch ||
+          current.revision !== revision ||
+          current.sha256 !== sha256
+        )
+          return;
+        const primary = objects.get(current.primary);
+        if (
+          !primary ||
+          primary !== current.primaryObject ||
+          [...current.records].some(([id, record]) => objects.get(id) !== record.object)
+        )
+          return;
         // All secondary transforms derive from the primary delta. An identity
         // delta restores them exactly, without another matrix decomposition.
-        if (sameTransform(localTransform(objects.get(current.primary)), current.records.get(current.primary).local)) {
+        if (sameTransform(localTransform(primary), current.records.get(current.primary).local)) {
           restoreDragTransforms(current);
           refreshSelection();
           return;
@@ -1445,6 +1507,15 @@ function initialize() {
     });
     gizmo.addEventListener("objectChange", () => {
       if (drag) {
+        if (
+          drag.epoch !== loadEpoch ||
+          drag.revision !== revision ||
+          drag.sha256 !== sha256 ||
+          objects.get(drag.primary) !== drag.primaryObject
+        ) {
+          cancelDrag(false);
+          return;
+        }
         const transforms = dragTransforms(drag);
         if (transforms) {
           for (const [id, transform] of transforms) {
@@ -1458,18 +1529,19 @@ function initialize() {
       inspect();
       selectionHelpers.forEach((h) => h.update());
     });
-    let pointer;
     renderer.domElement.addEventListener(
       "pointerdown",
-      (e) => (pointer = [e.clientX, e.clientY]),
+      (e) => (pointer = drag || gizmo.dragging ? null : [e.clientX, e.clientY]),
     );
     renderer.domElement.addEventListener("pointerup", (e) => {
+      const start = pointer;
+      pointer = null;
       if (
         !sceneAvailable ||
         drag ||
         gizmo.dragging ||
-        !pointer ||
-        Math.hypot(e.clientX - pointer[0], e.clientY - pointer[1]) > 4
+        !start ||
+        Math.hypot(e.clientX - start[0], e.clientY - start[1]) > 4
       )
         return;
       const rect = renderer.domElement.getBoundingClientRect(),
@@ -1525,7 +1597,7 @@ function initialize() {
 }
 window.addEventListener("keydown", (e) => {
   if (e.target.matches("input,textarea,select")) return;
-  if ((e.ctrlKey || e.metaKey) && e.key === "z") {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
     e.preventDefault();
     historyCommand(e.shiftKey ? "redo" : "undo");
     return;
@@ -1541,7 +1613,7 @@ window.addEventListener("keydown", (e) => {
     ];
     gizmo.setMode($("tool").value);
   } else if (
-    !previewActive && transformSelectionAllowed() &&
+    !previewActive && !drag && !gizmo?.dragging && transformSelectionAllowed() &&
     ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)
   ) {
     e.preventDefault();
