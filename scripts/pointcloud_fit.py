@@ -1,0 +1,92 @@
+"""Seeded plane fitting for point positions already expressed in meters.
+
+Pass ``model3d_ply.read_ply(...).mesh.positions`` and, optionally, its
+``attributes.get('NORMAL')``. PLY does not record units; callers must convert
+them first. The plane equation is ``normal @ position + offset = 0``.
+"""
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class PlaneFit:
+    normal: np.ndarray
+    offset: float
+    inlier_mask: np.ndarray
+    residuals: dict[str, float]
+
+
+def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=None):
+    """Fit one plane using bounded RANSAC followed by orthogonal least squares.
+
+    Each of ``iterations`` samples is attempted once, including degenerate
+    samples. Maximize inlier count, breaking ties by squared distance. The
+    returned mask and absolute-distance statistics describe the refined plane.
+    Normals orient the result by their inlier sum; if absent or inconclusive,
+    the largest-magnitude component of the normal is made positive.
+    Raises ValueError if inputs are invalid or no non-collinear fit is found.
+    """
+    points = np.asarray(positions, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1:] != (3,) or len(points) < 3 or not np.isfinite(points).all():
+        raise ValueError('positions must be a finite N x 3 array with N >= 3')
+    if isinstance(threshold_m, (bool, np.bool_)) or not np.isscalar(threshold_m):
+        raise ValueError('threshold_m must be finite and positive')
+    try:
+        threshold_m = float(threshold_m)
+    except (TypeError, ValueError):
+        raise ValueError('threshold_m must be finite and positive') from None
+    if not math.isfinite(threshold_m) or threshold_m <= 0:
+        raise ValueError('threshold_m must be finite and positive')
+    if isinstance(iterations, bool) or not isinstance(iterations, int) or not 1 <= iterations <= 100000:
+        raise ValueError('iterations must be an integer from 1 to 100000')
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError('seed must be a nonnegative integer')
+    if normals is not None:
+        normals = np.asarray(normals, dtype=np.float64)
+        if normals.shape != points.shape or not np.isfinite(normals).all():
+            raise ValueError('normals must be a finite N x 3 array')
+
+    # Center before all distance computations to avoid translation cancellation.
+    anchor = points[0].copy()
+    centered = points - anchor
+    rng = np.random.default_rng(seed)
+    best_mask = None
+    best_score = (0, -math.inf)
+    for _ in range(iterations):
+        a, b, c = centered[rng.choice(len(points), 3, replace=False)]
+        u, v = b - a, c - a
+        cross = np.cross(u, v)
+        length = np.linalg.norm(cross)
+        scale = np.linalg.norm(u) * np.linalg.norm(v)
+        if scale == 0 or length <= scale * 1e-12:
+            continue
+        normal = cross / length
+        distances = np.abs((centered - a) @ normal)
+        mask = distances <= threshold_m
+        count = int(mask.sum())
+        score = (count, -float(np.dot(distances[mask], distances[mask])))
+        if score > best_score:
+            best_score, best_mask = score, mask
+    if best_mask is None or best_score[0] < 3:
+        raise ValueError('no non-collinear plane found')
+
+    inliers = centered[best_mask]
+    centroid = inliers.mean(axis=0)
+    _, singular, vh = np.linalg.svd(inliers - centroid, full_matrices=False)
+    if singular[0] == 0 or singular[1] <= singular[0] * 1e-12:
+        raise ValueError('plane inliers are collinear')
+    normal = vh[-1]
+    alignment = float(np.dot(normal, normals[best_mask].sum(axis=0))) if normals is not None else 0.
+    if alignment < 0 or (alignment == 0 and normal[np.argmax(np.abs(normal))] < 0):
+        normal = -normal
+    offset = -float(np.dot(normal, anchor + centroid))
+    distances = np.abs((centered - centroid) @ normal)
+    mask = distances <= threshold_m
+    values = distances[mask]
+    if len(values) < 3:
+        raise ValueError('refined plane has fewer than three inliers')
+    residuals = {'mean': float(values.mean()), 'rms': float(np.sqrt(np.mean(values ** 2))),
+                 'p95': float(np.percentile(values, 95)), 'max': float(values.max())}
+    return PlaneFit(normal, offset, mask, residuals)
