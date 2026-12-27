@@ -53,11 +53,7 @@ Read [cast production](references/cast-production.md) for the eight steps from i
 
 ## Recovery and operational scope
 
-`status` and `resume` reconcile existing claims and explain stale inputs; they never start duplicate model calls. Configure attempt, concurrency and call limits; optional budgets use explicit user estimates, not invented prices. Deterministic calibration changes reuse generation. Use `revise-profile` for controlled playback/extraction/export revisions. See [portability and operations](references/portability-and-operations.md) for migrations, verified archives and restoration.
-
-Installation is a separate, explicitly requested action with verified backups and rollback. Package creation, exported adapters, local browser exercises, installation and live integration are different outcomes. Do not claim an external consumer was exercised without evidence. No live installation, publishing or deployment is implied. Never shut down or terminate WSL.
-
-When authorized to delegate, one worker may own one existing generation claim or visual review; keep a single manifest owner. Handoffs retain token, prompt, image roles/hashes, identity and failure history. Workers follow imagegen's required output behavior and return the selected original source plus a QA note. Without delegation, execute sequentially.
+`status` and `resume` reconcile existing claims and explain stale inputs without duplicate model calls; `revise-profile` and calibration reuse generation where possible. Installation is explicit with verified backups and rollback; never imply live integration or shut down WSL. Keep a single manifest owner when delegating claims or reviews, and preview run-owned cleanup first. See [portability and operations](references/portability-and-operations.md) for limits, delegation, installation boundaries, cleanup, migrations and verified archives.
 
 ## Prerequisites
 
@@ -100,7 +96,7 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 - [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
 - [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
 - [Character decomposition](references/character-decomposition.md): image-to-layers workflow, masks, correction, reconstruction and reuse.
-- [Portability and operations](references/portability-and-operations.md): limits, stale work, schema migration, archives and restore.
+- [Portability and operations](references/portability-and-operations.md): limits, stale work, delegation, cleanup, schema migration, archives and restore.
 - See the [local artifact cache](references/studio-artifact-cache.md) for storing and restoring finished build outputs from Python.
 - [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
 - [Character states](references/character-states.md): catalog, packs, anatomy rules, compilation and migration.
@@ -112,8 +108,6 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 - [Continuity replay timelines](references/continuity-temporal.md): timeline prerequisite and unmeasured storage limits.
 - [Production contracts](references/production-contracts.md), [operations](references/production-operations.md), [rendering and editor handoff](references/production-rendering.md), [pilot recipe and migration](references/production-pilot.md).
 - [Production traceability](references/production-traceability.md): P01–P15; [current validation](references/production-validation.md) and [demonstration index](examples/production-pilot/README.md).
-
-Cleanup affects only exact run-owned files. Preview it first. Keep repair archives, original inputs, external imagegen outputs, failure history and unrelated files. Removing files cannot remove image payloads already embedded in a conversation.
 
 ## 3D document foundations
 

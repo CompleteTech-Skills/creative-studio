@@ -101,6 +101,21 @@ class SkillQuality(unittest.TestCase):
             with self.subTest(section=name):
                 self.assertTrue(section(name))
 
+    def test_entry_point_stays_within_budget_and_preserves_moved_operational_guidance(self):
+        size = len(TEXT.encode("utf-16-le")) // 2
+        self.assertLess(size, 15_000)
+        recovery = section("Recovery and operational scope")
+        self.assertIn("](references/portability-and-operations.md)", recovery)
+        guide = (ROOT / "references/portability-and-operations.md").read_text(encoding="utf-8")
+        for expected in (
+            "keep a single manifest owner",
+            "Never shut down or terminate WSL",
+            "live integration are different outcomes",
+            "Removing files cannot remove image payloads already embedded in a conversation",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, guide)
+
     def test_listed_scripts_run(self):
         table = rows("Available Scripts")
         self.assertTrue(table)

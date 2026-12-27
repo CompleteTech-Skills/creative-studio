@@ -53,3 +53,11 @@ New claims retain exact UTF-8 prompt snapshots, input roles/hashes and identity.
 The restore destination must remain absent until publication. A destination symlink is rejected even if its target is missing. If another writer creates the destination during restoration, even as an empty directory or symlink, restoration fails and preserves it. Only this attempt's temporary extraction directory is removed. The restore CLI locks the requested leaf without following a newly introduced destination link and does not recover unrelated interrupted prepare transactions; their journals and files remain available to the prepare workflow.
 
 Cleanup's compact repair archive can also be restored, but requires rebuilding removed deterministic artifacts. `minimal-delivery` omits decoded rows and therefore may need matching originals or new generation. Never use cleanup as an incidental way to delete external imagegen results, user art or unrelated files. Installed packages remain separate and require explicit installation authority.
+
+## Operational scope, delegation and cleanup
+
+Installation is a separate, explicitly requested action with verified backups and rollback. Package creation, exported adapters, local browser exercises, installation and live integration are different outcomes. Do not claim an external consumer was exercised without evidence. No live installation, publishing or deployment is implied. Never shut down or terminate WSL.
+
+When authorized to delegate, one worker may own one existing generation claim or visual review; keep a single manifest owner. Handoffs retain token, prompt, image roles/hashes, identity and failure history. Workers follow imagegen's required output behavior and return the selected original source plus a QA note. Without delegation, execute sequentially.
+
+Cleanup affects only exact run-owned files. Preview it first. Keep repair archives, original inputs, external imagegen outputs, failure history and unrelated files. Removing files cannot remove image payloads already embedded in a conversation.
