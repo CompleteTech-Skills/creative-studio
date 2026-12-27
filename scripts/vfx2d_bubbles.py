@@ -24,6 +24,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import unicodedata
 
 STYLES = ('speech', 'thought', 'shout')
 MIN_FRAME, MAX_FRAME = 32, 4096
@@ -185,7 +186,66 @@ def _wrap(paragraphs, widths, limit):
     return lines
 
 
-def _fit(paragraphs, area, font, size):
+def _cjk(char):
+    code = ord(char)
+    return (0x3400 <= code <= 0x9fff or 0x20000 <= code <= 0x323af or
+            0x3040 <= code <= 0x30ff or 0x31f0 <= code <= 0x31ff or
+            0xf900 <= code <= 0xfaff)
+
+
+def _check_selected_text(text):
+    """Accept scripts that can be drawn one character at a time, without shaping."""
+    for char in text:
+        category = unicodedata.category(char)
+        direction = unicodedata.bidirectional(char)
+        if direction in ('R', 'AL', 'AN', 'RLE', 'RLO', 'RLI', 'LRE', 'LRO', 'LRI', 'FSI', 'PDI', 'PDF'):
+            raise ValueError(f'right-to-left or directional text is not supported (U+{ord(char):04X})')
+        if char.isspace():
+            continue
+        name = unicodedata.name(char, '')
+        if (category[0] in ('M', 'C') or
+            (category[0] == 'L' and not (name.startswith(('LATIN ', 'GREEK ', 'CYRILLIC ',
+                'CJK UNIFIED IDEOGRAPH-', 'CJK COMPATIBILITY IDEOGRAPH-', 'HIRAGANA ', 'KATAKANA ',
+                'HANGUL SYLLABLE ')))) or category == 'So'):
+            raise ValueError(f'text requires unsupported shaping or symbols (U+{ord(char):04X})')
+
+
+def _wrap_selected(paragraphs, widths, limit):
+    """Wrap at word and CJK character boundaries, preserving spaces and punctuation."""
+    lines = []
+    opening = '（［｛〈《「『【〔〖〘〚“‘('
+    closing = '、。，．！？：；）］｝〉》」』】〕〗〙〛”’!?.,:;'
+    for words in paragraphs:
+        chunks = []
+        for word in words:
+            pieces = []
+            for char in word:
+                if not pieces:
+                    pieces.append(char)
+                elif char in closing or pieces[-1][-1] in opening:
+                    pieces[-1] += char
+                elif _cjk(char) or _cjk(pieces[-1][-1]):
+                    pieces.append(char)
+                else:
+                    pieces[-1] += char
+            for index, piece in enumerate(pieces):
+                chunks.append(((' ' if chunks and index == 0 else ''), piece))
+        line, used = '', 0
+        for separator, piece in chunks:
+            size = sum(widths[char] for char in piece)
+            if size > limit:
+                return None
+            spacing = widths.get(' ', 0) if separator and line else 0
+            if line and used + spacing + size > limit:
+                lines.append(line)
+                line, used, spacing = '', 0, 0
+            line += (separator if line else '') + piece
+            used += spacing + size
+        lines.append(line)
+    return lines
+
+
+def _fit(paragraphs, area, font, size, wrap=_wrap):
     """Largest font size that fits, or the given one, with its lines and the height above the baseline."""
     inked = [y for words in paragraphs for word in words for letter in word for ring in font.outlines[letter]
              for step in (ring.start, *ring.steps) for y in step[1::2]]
@@ -195,7 +255,7 @@ def _fit(paragraphs, area, font, size):
     width, height = area.right - area.left, area.bottom - area.top
     for each in range(MAX_FONT, MIN_FONT - 1, -1) if size is None else (size,):
         limit = width / each * font.unit
-        lines = _wrap(paragraphs, font.widths, limit)
+        lines = wrap(paragraphs, font.widths, limit)
         if lines and ((len(lines) - 1) * LINE_HEIGHT + top - bottom) * each <= height:
             break
     else:
@@ -205,7 +265,7 @@ def _fit(paragraphs, area, font, size):
     low, high = 0, math.floor(limit)
     while high - low > 1:
         middle = (low + high) // 2
-        tried = _wrap(paragraphs, font.widths, middle)
+        tried = wrap(paragraphs, font.widths, middle)
         if tried and len(tried) == len(lines):
             high, lines = middle, tried
         else:
@@ -526,7 +586,7 @@ def _letter_shapes(letters):
 
 
 def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_size=None, outline=3,
-                  fill='#ffffff', ink='#111111'):
+                  fill='#ffffff', ink='#111111', font=None):
     """Return (SVG text, RGBA image, record).
 
     frame is the width and height of the picture, bubble_rect the left, top, right and
@@ -558,7 +618,14 @@ def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_
     fill, ink = _color(fill, 'fill'), _color(ink, 'ink')
 
     paragraphs = [line.split() for line in text.strip().splitlines()]
-    font = _font()
+    chosen = font is not None
+    if chosen:
+        from bubble_truetype import load_font
+        _check_selected_text(text)
+        characters = ''.join(' '.join(words) for words in paragraphs)
+        font = load_font(font, characters)
+    else:
+        font = _font()
     for letter in ''.join(word for words in paragraphs for word in words):
         if letter not in font.widths:
             raise ValueError(f'the built-in lettering has no character U+{ord(letter):04X}; it covers unaccented Latin letters, '
@@ -569,7 +636,7 @@ def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_
     if side < 8 * outline:
         raise ValueError('the outline is too thick for this bubble; use a thinner outline or a larger bubble_rect')
     body = _BODIES[style](inner, side)
-    size, lines, top, bottom = _fit(paragraphs, body.text, font, font_size)
+    size, lines, top, bottom = _fit(paragraphs, body.text, font, font_size, _wrap_selected if chosen else _wrap)
     tail, tip = _tail(style, body, side, speaker, frame, outline)
     shape = [_round(ring) for ring in (*body.rings, *tail)]
     letters = [[_round(ring) for ring in rings] for rings in _letter_rings(lines, body.text, font, size, top, bottom)]
@@ -647,6 +714,7 @@ def main(argv=None):
                         help='where the tail aims; write negative numbers as --speaker=-40,90')
     parser.add_argument('--output', required=True, help='new folder for bubble.svg, bubble.png and bubble.json')
     parser.add_argument('--style', choices=STYLES, default='speech', help='default: %(default)s')
+    parser.add_argument('--font', metavar='FILE', help='local TrueType font file for lettering')
     parser.add_argument('--font-size', type=int, metavar='PX', help='exact letter size (default: the largest that fits)')
     parser.add_argument('--outline', type=int, default=3, metavar='PX', help='line thickness (default: %(default)s)')
     parser.add_argument('--fill', default='#ffffff', metavar='COLOR', help='#rrggbb inside the bubble (default: %(default)s)')
@@ -654,7 +722,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         record = write_bubble(args.output, args.text, speaker_xy=args.speaker, bubble_rect=args.rect, frame=args.frame,
-                              style=args.style, font_size=args.font_size, outline=args.outline, fill=args.fill, ink=args.ink)
+                              style=args.style, font_size=args.font_size, outline=args.outline, fill=args.fill, ink=args.ink, font=args.font)
     except (ValueError, OSError) as exc:
         # An OSError names a local path in its text; its reason alone is enough.
         reason = f'cannot write the output: {exc.strerror or "unknown reason"}' if isinstance(exc, OSError) else str(exc)

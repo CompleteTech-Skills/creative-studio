@@ -22,11 +22,12 @@ Both pictures are as large as the frame and clear around the bubble, so they lie
 | `--rect` | required | Left, top, right and bottom of the bubble, outline included and tail excluded. |
 | `--speaker` | required | Point the tail aims at. Write a negative number as `--speaker=-40,90`. |
 | `--style` | `speech` | `speech`: rounded box. `thought`: cloud with three dots as a tail. `shout`: spiky burst, also for sound effects. |
+| `--font` | built-in | Local TrueType `glyf` font file. The file is read but never copied or embedded. |
 | `--font-size` | largest that fits | Exact letter size, 6 to 512 pixels. Use one size for all bubbles of a scene. |
 | `--outline` | 3 | Line thickness, 1 to 32 pixels. |
 | `--fill`, `--ink` | `#ffffff`, `#111111` | Color inside the bubble; color of the outline and the text. |
 
-From Python, `render_bubble(text, speaker_xy=..., bubble_rect=..., frame=..., style='speech')` returns the SVG text, the image and the record without the file hashes.
+From Python, `render_bubble(text, speaker_xy=..., bubble_rect=..., frame=..., style='speech', font=...)` returns the SVG text, the image and the record without the file hashes. `font` is optional and accepts a local file path. The record contains only its filename and SHA-256, not its path. `write_bubble` accepts the same option.
 
 ## Place the tail
 
@@ -45,7 +46,7 @@ Give a speaker point just beside the mouth or head to keep the tail clear of the
 
 ## What it cannot do
 
-- **Other alphabets, accents and emoji.** The letters come from the font inside Pillow, which supports unaccented Latin letters, digits and common ASCII punctuation. For example, it refuses en and em dashes (`U+2013` and `U+2014`). Python's whitespace and line separators are treated as spacing. Other unsupported characters are reported by their code.
+- **Lettering limits.** Without `--font`, the font inside Pillow supports unaccented Latin letters, digits and common ASCII punctuation. With a chosen TrueType font, supported characters include precomposed accented Latin, Greek, Cyrillic, Chinese and Japanese. Missing characters are reported by code. Collections, CFF fonts, combining marks, right-to-left text, emoji and scripts needing shaping are refused. There is no kerning, ligature shaping or system font lookup. Python whitespace and line separators are treated as spacing.
 - **Finding the head.** You choose both the bubble and the speaker point. It does not look at the picture or avoid covering something.
 - **Joined or curved tails, or captions without a tail.** Every bubble has one tail.
 - **Movement.** It draws one still bubble. For a moving speaker, draw one per frame with the same `--rect` and `--font-size`.
