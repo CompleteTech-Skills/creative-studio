@@ -9,23 +9,23 @@ from rig_errors import require
 
 
 def _cross(a, b, c):
-    return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
-
-
-def _orientation(a, b, c):
-    """Sign of the exact determinant of the input floats."""
+    """Determinant with an exact fallback when floating-point cancellation matters."""
     left = (b[0]-a[0]) * (c[1]-a[1])
     right = (b[1]-a[1]) * (c[0]-a[0])
     determinant = left - right
     # The filter covers rounding in the differences and products. Subnormal
     # results also take the exact path, where relative error bounds fail.
     if abs(determinant) > max(1e-300, 3.3306690738754716e-16 * (abs(left) + abs(right))):
-        return 1 if determinant > 0 else -1
+        return determinant
     ax, ay = map(Fraction, a)
     bx, by = map(Fraction, b)
     cx, cy = map(Fraction, c)
-    exact = (bx-ax)*(cy-ay) - (by-ay)*(cx-ax)
-    return (exact > 0) - (exact < 0)
+    return (bx-ax)*(cy-ay) - (by-ay)*(cx-ax)
+
+
+def _orientation(a, b, c):
+    determinant = _cross(a, b, c)
+    return (determinant > 0) - (determinant < 0)
 
 
 def _overlaps(a, b):
@@ -104,15 +104,22 @@ def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
     uv_triangles, boxes = [], []
     for tri in triangles:
         t = [uvs[i] for i in tri]
-        signed = _cross(*t) / 2
+        signed = _cross(*t)
         flipped += signed < 0
         deg_uv += signed == 0
         a, b, c = (positions[i] for i in tri)
-        v, w = ([b[i]-a[i] for i in range(3)], [c[i]-a[i] for i in range(3)])
-        surface = math.hypot(v[1]*w[2]-v[2]*w[1], v[2]*w[0]-v[0]*w[2], v[0]*w[1]-v[1]*w[0])/2
-        deg_3d += surface == 0
-        if signed and surface:
-            ratio = abs(signed)/surface
+        components = [_cross(*[(p[j], p[k]) for p in (a, b, c)])
+                      for j, k in ((1, 2), (2, 0), (0, 1))]
+        scale = max(map(abs, components))
+        deg_3d += scale == 0
+        if signed and scale:
+            # Scale before converting to float so even determinants smaller
+            # than the smallest subnormal still contribute to the norm.
+            norm = math.hypot(*(float(Fraction(component) / Fraction(scale)) for component in components))
+            try:
+                ratio = float(abs(Fraction(signed)) / Fraction(scale) / Fraction(norm))
+            except OverflowError:
+                require(False, 'UV_INVALID', 'UV measurements exceed the numeric range.')
             value = math.sqrt(ratio) * math.sqrt(texture_resolution[0]*texture_resolution[1])
             require(math.isfinite(ratio) and math.isfinite(value), 'UV_INVALID', 'UV measurements exceed the numeric range.')
             areas.append(ratio)

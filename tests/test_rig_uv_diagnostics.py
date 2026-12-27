@@ -21,6 +21,38 @@ def square():
 
 
 class UVTests(unittest.TestCase):
+    def test_cancellation_and_tiny_areas_in_cyclic_orders(self):
+        unit = np.array([[0., 0.], [1., 0.], [0., 1.]])
+        for small in (1e-17, 1e-200):
+            thin = np.array([[1., 1.], [0., 0.], [0., small]])
+            for axis in range(3):
+                thin_3d = np.zeros((3, 3))
+                thin_3d[:, [i for i in range(3) if i != axis]] = thin
+                unit_3d = np.column_stack((unit, np.zeros(3)))
+                for offset in range(3):
+                    for uvs, positions, expected in ((thin, unit_3d, small),
+                                                      (unit, thin_3d, 1 / small),
+                                                      (thin, thin_3d, 1.)):
+                        with self.subTest(small=small, axis=axis, offset=offset, expected=expected):
+                            mesh = Mesh('thin', positions, np.array([[offset, (offset+1)%3, (offset+2)%3]]),
+                                        attributes={'TEXCOORD_0': uvs})
+                            report = inspect_uvs(mesh)
+                            self.assertEqual(report['degenerate_uv_triangles'], 0)
+                            self.assertEqual(report['degenerate_3d_triangles'], 0)
+                            self.assertEqual(report['flipped_triangles'], int(uvs is thin))
+                            self.assertAlmostEqual(report['area_stretch']['median'] / expected, 1.)
+                            self.assertAlmostEqual(report['texel_density_px_per_m']['median'] / (1024 * expected**.5), 1.)
+
+    def test_areas_below_float_range(self):
+        uv = np.array([[0., 0.], [1e-200, 0.], [0., 1e-200]])
+        mesh = Mesh('tiny', np.column_stack((uv, np.zeros(3))), np.array([[0, 1, 2]]),
+                    attributes={'TEXCOORD_0': uv})
+        report = inspect_uvs(mesh)
+        self.assertEqual(report['degenerate_uv_triangles'], 0)
+        self.assertEqual(report['degenerate_3d_triangles'], 0)
+        self.assertEqual(report['area_stretch']['median'], 1.)
+        self.assertEqual(report['texel_density_px_per_m']['median'], 1024.)
+
     def test_square_and_non_square(self):
         report = inspect_uvs(square())
         self.assertEqual(report['islands'][0]['bounds'], [[0., 0.], [1., 1.]])
