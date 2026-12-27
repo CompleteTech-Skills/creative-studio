@@ -1,3 +1,5 @@
+import hashlib
+import os
 import sys
 import json
 import subprocess
@@ -12,6 +14,110 @@ import storyboard_dopesheet as ds
 
 
 class DopesheetTests(unittest.TestCase):
+    def test_project_references_require_portable_paths_and_matching_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            folder = base / 'nested'
+            folder.mkdir()
+            scene = folder / 'scene.json'
+            payload = b'{"time": 0.02}'
+            scene.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            record = {'path': 'nested/scene.json', 'sha256': digest}
+            self.assertEqual(ds.read_ref(base, record), {'time': Fraction(1, 50)})
+            with self.assertRaisesRegex(ValueError, 'hash'):
+                ds.read_ref(base, dict(record, sha256='0' * 64))
+            for name in (str(scene), './nested/scene.json', 'nested//scene.json',
+                         'nested/../nested/scene.json', r'nested\scene.json', 'a:b', 'a' * 1025):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    ds.read_ref(base, dict(record, path=name))
+
+    def test_project_rejects_internal_file_and_directory_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            folder = base / 'nested'
+            folder.mkdir()
+            scene = folder / 'scene.json'
+            scene.write_bytes(b'{}')
+            try:
+                (base / 'alias.json').symlink_to(scene)
+                (base / 'alias').symlink_to(folder, target_is_directory=True)
+            except OSError as error:
+                if os.name == 'nt' and error.winerror == 1314:
+                    self.skipTest('Creating symlinks requires Windows privileges')
+                raise
+            for name in ('alias.json', 'alias/scene.json'):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    ds.read_ref(base, {'path': name, 'sha256': hashlib.sha256(b'{}').hexdigest()})
+
+    def test_production_manifest_size_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            scene = base / 'scene.json'
+            scene.write_bytes(b'{"shots":[]}'.ljust(16 * 1024 * 1024))
+            self.assertEqual(ds.read_ref(base, {'path': scene.name}), {'shots': []})
+            with scene.open('ab') as stream:
+                stream.write(b' ')
+            with self.assertRaisesRegex(ValueError, '16 MiB'):
+                ds.read_ref(base, {'path': scene.name})
+            result = subprocess.run([sys.executable, ds.__file__, scene, '--format', 'production-scene',
+                                     '--svg', base / 'out.svg', '--html', base / 'out.html'],
+                                    capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'16 MiB', result.stderr)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'Requires named pipes')
+    def test_project_rejects_fifo_without_waiting_for_writer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            os.mkfifo(base / 'pipe')
+            project = base / 'project.json'
+            project.write_text('{"scenes":[{"path":"pipe"}],"clips":[]}', encoding='utf-8')
+            result = subprocess.run([sys.executable, ds.__file__, project, '--format', 'production-project',
+                                     '--svg', base / 'out.svg', '--html', base / 'out.html'],
+                                    timeout=5, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'regular file', result.stderr)
+
+    def test_subframe_rig_duration_sets_last_tick_and_terminal_key(self):
+        rig = {'duration': 0.02, 'fps': 24,
+               'tracks': [{'target': 'joint', 'path': 'rotation', 'times': [0, 0.02]}]}
+        root = ET.fromstring(ds.to_svg(ds.from_rig_clip(rig)))
+        tick = root.findall('{*}text')[-1]
+        self.assertEqual((tick.text, tick.get('x')), ('12/25', '1420'))
+        key = root.findall('.//*[@data-kind="key"]')[-1]
+        self.assertEqual((key.get('data-frame'), key.get('points').split(',')[0]), ('12/25', '1420'))
+        empty = ET.fromstring(ds.to_svg(ds.Chart(end=Fraction(0))))
+        self.assertEqual(empty.findall('{*}text')[-1].text, '1')
+
+    def test_sparse_adjacent_spans_keep_visible_hover_targets(self):
+        starts = (0, 5000001, 5000003)
+        placements = [{'actor_id': 'actor', 'start_frame': start, 'duration_frames': 2,
+                       'clip': {'id': str(start)}} for start in starts]
+        placements[0]['weight_track'] = {'id': 'fade', 'keys': [{'time': {'frame': 1}}]}
+        sequence = {'total_frames': 5000005, 'shots': [{'clip_placements': placements}]}
+        clip = {'duration_frames': 5000005, 'contacts': [
+            {'id': str(start), 'start_frame': start, 'end_frame': start + 2} for start in starts]}
+        for chart, kind in [(ds.from_animation3d_sequence(sequence), 'clip'),
+                            (ds.from_animation3d_clip(clip), 'contact')]:
+            with self.subTest(kind=kind):
+                svg = ds.to_svg(chart)
+                self.assertIn(svg, ds.to_html(chart))
+                bars = ET.fromstring(svg).findall(f'.//{{*}}rect[@data-kind="{kind}"]')
+                self.assertEqual(len(bars), 3)
+                if kind == 'clip':
+                    key = ET.fromstring(svg).find('.//*[@data-kind="key"]')
+                    key_top = int(key.get('points').split()[0].split(',')[1])
+                    self.assertGreaterEqual(key_top, int(bars[0].get('y')) + int(bars[0].get('height')))
+                for bar, start in zip(bars, starts):
+                    self.assertEqual((bar.get('data-frame'), bar.get('data-end')), (str(start), str(start + 2)))
+                    self.assertIn(f'{kind}: {start} ', bar.find('{*}title').text)
+                    width = float(bar.get('width'))
+                    self.assertGreaterEqual(width, 12)
+                    self.assertLessEqual(float(bar.get('x')) + width, ds.LEFT + ds.PLOT_WIDTH)
+                self.assertEqual(bars[0].get('y'), bars[1].get('y'))
+                self.assertNotEqual(bars[1].get('y'), bars[2].get('y'))
+
     def test_nearby_keys_use_rendered_width_and_reuse_rows(self):
         keys = [{'time': {'frame': frame, 'subframe_ticks': tick}}
                 for frame, tick in [(1, 0), (1, 1), (20, 0), (31, 0)]]

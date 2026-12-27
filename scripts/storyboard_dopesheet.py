@@ -14,10 +14,12 @@ from fractions import Fraction
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 PLOT_WIDTH = 1200
 LEFT = 220
 ROW = 34
 DIAMOND_RADIUS = 6
+MIN_SPAN_WIDTH = 2 * DIAMOND_RADIUS
 CUT_WIDTH = 2
 MAX_LANES = 512
 MAX_MARKS = 50000
@@ -59,7 +61,7 @@ class Lane:
 @dataclass
 class Chart:
     lanes: list = field(default_factory=list)
-    end: Fraction = Fraction(1)
+    end: Fraction = Fraction(0)
     budget: list = field(default_factory=lambda: [0])
     _by_key: dict = field(default_factory=dict, init=False, repr=False)
 
@@ -152,7 +154,7 @@ def from_production(scenes, clips=()):
             for change in prop.get('ownership', []):
                 add(chart.lane(prop['id'], 'Prop'), 'handoff', origin + change['frame'], label=change.get('event', ''))
         origin += shot['duration_frames']
-    chart.end = max(Fraction(origin), Fraction(1))
+    chart.end = Fraction(origin)
     return chart
 
 
@@ -259,6 +261,12 @@ def allocate_rows(intervals):
     return len(ends), placed
 
 
+def span_bounds(mark, point_x):
+    """Widen short spans within the plot, including at the terminal edge."""
+    left = min(point_x(mark.start), LEFT + PLOT_WIDTH - MIN_SPAN_WIDTH)
+    return left, max(point_x(mark.end), left + MIN_SPAN_WIDTH)
+
+
 def layout_lane(lane, point_x):
     """Keep subrows in one toggle group. Points can overlay their clip bar."""
     spans = []
@@ -269,12 +277,13 @@ def layout_lane(lane, point_x):
             center = point_x(mark.start)
             footprints.append((center - radius, center + radius, mark))
         else:
-            spans.append((mark.start, mark.end, mark))
+            spans.append((*span_bounds(mark, point_x), mark))
 
     bar_rows, bars = allocate_rows(spans)
     point_rows, points = allocate_rows(footprints)
-    # Keep contacts clear of diamonds, including short contacts under a key.
-    if any(mark.kind == 'contact' for mark, _ in bars):
+    # A diamond can obscure most of a short bar or a thin contact.
+    if any(mark.kind == 'contact' or right - left <= MIN_SPAN_WIDTH
+           for left, right, mark in spans):
         points = [(mark, row + bar_rows) for mark, row in points]
         point_rows += bar_rows
     return max(1, bar_rows, point_rows), bars + points
@@ -283,7 +292,10 @@ def layout_lane(lane, point_x):
 def to_svg(chart):
     if len(chart.lanes) > MAX_LANES or sum(len(l.marks) for l in chart.lanes) > MAX_MARKS:
         raise ValueError('Chart exceeds lane or mark limit')
-    end = max(chart.end, Fraction(1), *(m.end if m.end is not None else m.start for lane in chart.lanes for m in lane.marks))
+    last_mark = max((m.end if m.end is not None else m.start
+                     for lane in chart.lanes for m in lane.marks), default=Fraction(0))
+    end = max(chart.end, last_mark) or Fraction(1)
+
     def x(frame):
         return LEFT + float(frame / end) * PLOT_WIDTH
 
@@ -318,14 +330,18 @@ def to_svg(chart):
             attrs = {'data-kind': xml_text(mark.kind), 'data-frame': show(mark.start)}
             if mark.end is not None:
                 attrs['data-end'] = show(mark.end)
-            px = x(mark.start) if mark.end is not None else point_x(mark.start)
-            if mark.kind in ('clip', 'contact') and mark.end is not None:
-                attrs.update({'class': mark.kind, 'x': fmt(px), 'y': str(y - (8 if mark.kind == 'clip' else 3)), 'width': fmt(x(mark.end) - px), 'height': '16' if mark.kind == 'clip' else '6'})
+            if mark.end is not None:
+                left, right = span_bounds(mark, point_x)
+                half_height = 8 if mark.kind == 'clip' else 3
+                attrs.update({'class': mark.kind, 'x': fmt(left), 'y': str(y - half_height),
+                              'width': fmt(right - left), 'height': str(2 * half_height)})
                 element = ET.SubElement(group, 'rect', attrs)
             elif mark.kind == 'cut':
+                px = point_x(mark.start)
                 attrs.update({'class': 'cut', 'x1': fmt(px), 'x2': fmt(px), 'y1': str(y - 12), 'y2': str(y + 12)})
                 element = ET.SubElement(group, 'line', attrs)
             else:
+                px = point_x(mark.start)
                 r = DIAMOND_RADIUS
                 attrs.update({'class': 'key' if mark.kind == 'key' else 'event', 'points': f'{fmt(px)},{y-r} {fmt(px+r)},{y} {fmt(px)},{y+r} {fmt(px-r)},{y}'})
                 element = ET.SubElement(group, 'polygon', attrs)
@@ -351,13 +367,21 @@ def read_json(path):
 
 
 def read_ref(base, record):
-    path = (base / record['path']).resolve()
-    if not path.is_relative_to(base.resolve()):
-        raise ValueError('Reference must stay inside the project directory')
-    data = path.read_bytes()
+    from rig_errors import open_payload
+
+    name = record['path']
+    if not isinstance(name, str) or not 0 < len(name) <= 1024:
+        raise ValueError('Expected a portable manifest path of at most 1024 characters')
+    # Use the standard-library payload reader so charts do not require Pillow.
+    with open_payload(base.resolve(), name) as (stream, info):
+        if info.st_size > MAX_MANIFEST_BYTES:
+            raise ValueError('Manifest exceeds 16 MiB')
+        data = stream.read(MAX_MANIFEST_BYTES + 1)
+        if len(data) != info.st_size:
+            raise ValueError('Manifest size changed while reading')
     if 'sha256' in record and hashlib.sha256(data).hexdigest() != record['sha256']:
         raise ValueError('Reference hash mismatch')
-    return json.loads(data, parse_float=Fraction)
+    return json.loads(data.decode('utf-8'), parse_float=Fraction)
 
 
 def main():
@@ -367,7 +391,10 @@ def main():
     parser.add_argument('--svg', type=Path, required=True)
     parser.add_argument('--html', type=Path, required=True)
     args = parser.parse_args()
-    data = read_json(args.input)
+    if args.format.startswith('production-'):
+        data = read_ref(args.input.parent, {'path': args.input.name})
+    else:
+        data = read_json(args.input)
     if args.format == 'production-project':
         scenes = [read_ref(args.input.parent, ref) for ref in data['scenes']]
         clips = [read_ref(args.input.parent, ref) for ref in data['clips']]

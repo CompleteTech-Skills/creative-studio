@@ -14,7 +14,9 @@ Use two distinct, new output paths. Existing files and links are refused.
 Choose `production-project`, `production-scene`, `production-clip`, `rig-clip`,
 `animation3d-clip`, or `animation3d-sequence` to identify the input contract.
 A [production project](production-contracts.md) loads its scene and clip references relative to the project
-file, verifies supplied SHA-256 hashes, and rejects paths outside that directory.
+file and verifies supplied SHA-256 hashes. References must use portable relative
+paths without symlinks. Production manifests must be regular files of at most
+16 MiB each.
 A standalone scene shows placement spans but cannot show clip-local details
 without the referenced clips; use a project for those. The Python functions
 `from_production`, `from_rig_clip`, `from_animation3d_clip`, and
@@ -51,7 +53,10 @@ are displayed as boundaries, not additional rendered frames.
 
 The horizontal axis scales to the full timeline and has eleven frame labels;
 SVG elements carry exact `data-frame` and `data-end` values (fractions where
-needed). The plot width is fixed, with at most 512 rows (including subrows)
+needed). Clip and contact bars are at least 12 pixels wide for hovering.
+Bars that would overlap at this width use separate rows. For short spans,
+read the exact interval in the tooltip or frame attributes.
+The plot width is fixed, with at most 512 rows (including subrows)
 and 50,000 marks;
 exceeding the limits raises an error rather than silently dropping content.
 The HTML and SVG escape labels. Existing contract validation remains the caller's
