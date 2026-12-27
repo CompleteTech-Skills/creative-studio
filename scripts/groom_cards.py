@@ -10,8 +10,8 @@ Twist is the total radians applied linearly from root to tip. Sampling is
 uniform in spline parameter, not arc length. Tube seams duplicate vertices.
 For tubes, twist per segment must be less than one cross-section side angle;
 increase segments when a guide exceeds that limit. Float32 intersection
-checks cover each strip and its immediate neighbors. Duplicate float32
-triangles and duplicate planar quads are rejected across the entire mesh.
+checks cover each strip and its immediate neighbors. Across the entire mesh,
+coplanar float32 triangles may share edges or vertices but no surface area.
 """
 from __future__ import annotations
 
@@ -89,6 +89,20 @@ def _check_tube_perimeters(near, far, diagonal_step):
                     raise ValueError('Guide produces a crossing at a float32 tube perimeter')
 
 
+def _coplanar_overlap(first, second, normal, *, include_contact):
+    """Test coplanar triangles or a segment and triangle for a separating axis."""
+    for shape in (first, second):
+        for u, v in zip(shape, shape[1:] + shape[:1]):
+            axis = _cross(normal, _difference(v, u))
+            left = [_dot(axis, p) for p in first]
+            right = [_dot(axis, p) for p in second]
+            low = max(min(left), min(right))
+            high = min(max(left), max(right))
+            if low > high or (low == high and not include_contact):
+                return False
+    return True
+
+
 def _segment_hits_triangle(p, q, a, b, c):
     """Test an exact segment against a triangle, including endpoint contact."""
     normal = _cross(_difference(b, a), _difference(c, a))
@@ -106,14 +120,7 @@ def _segment_hits_triangle(p, q, a, b, c):
                  for u, v in edges]
         return min(signs) >= 0 or max(signs) <= 0
 
-    # Coplanar: look for separation along each in-plane edge normal.
-    for u, v in (*edges, (p, q)):
-        axis = _cross(normal, _difference(v, u))
-        segment = (_dot(axis, p), _dot(axis, q))
-        triangle = (_dot(axis, a), _dot(axis, b), _dot(axis, c))
-        if max(segment) < min(triangle) or max(triangle) < min(segment):
-            return False
-    return True
+    return _coplanar_overlap((a, b, c), (p, q), normal, include_contact=True)
 
 
 def _check_edge_faces(strips, edges, faces):
@@ -168,6 +175,54 @@ def _check_strip_triangles(rows, triangles):
     _check_edge_faces(pairs, [(u + stride, v + stride) for u, v in edges if v >= stride], faces)
 
 
+def _overlapping_bounds(faces, normal):
+    """Sweep coplanar face bounds in the direction across successive rows."""
+    # Align the boxes to a row edge so even diagonal straight guides have
+    # narrow intervals along the sweep. Exact projections need no unit axes.
+    across = _difference(faces[0][1], faces[0][0])
+    along = _cross(normal, across)
+    bounds = []
+    for i, face in enumerate(faces):
+        x = [_dot(along, p) for p in face]
+        y = [_dot(across, p) for p in face]
+        bounds.append((min(x), max(x), min(y), max(y), i))
+
+    active = []
+    for start, end, low, high, i in sorted(bounds):
+        active = [box for box in active if box[0] > start]
+        for _, bottom, top, j in active:
+            if low < top and bottom < high:
+                yield faces[i], faces[j]
+        active.append((end, low, high, i))
+
+
+def _check_coplanar_overlap(positions, face_ids):
+    # A split return can cover a face without repeating any of its corners.
+    # Group by exact plane, independent of triangle winding and area.
+    points = [_exact_point(p) for p in positions]
+    planes = {}
+    for i, (a, b, c) in enumerate(face_ids):
+        if i % 2:
+            # Rotate the second triangle of each quad to put its row edge first.
+            a, b, c = b, c, a
+        p, q, r = points[a], points[b], points[c]
+        normal = _cross(_difference(q, p), _difference(r, p))
+        divisor = math.gcd(*normal)
+        if not divisor:
+            raise ValueError('Guide produces degenerate geometry')
+        if normal < (0, 0, 0):
+            divisor = -divisor
+        normal = tuple(x // divisor for x in normal)
+        planes.setdefault((normal, _dot(normal, p)), []).append((p, q, r))
+
+    for (normal, _), faces in planes.items():
+        if len(faces) < 2:
+            continue
+        for first, second in _overlapping_bounds(faces, normal):
+            if _coplanar_overlap(first, second, normal, include_contact=False):
+                raise ValueError('Coplanar float32 triangles overlap')
+
+
 def _check_duplicate_faces(portable, triangles):
     # Give equal exported positions the same index, including at tube seams.
     positions, position_ids = np.unique(portable, axis=0, return_inverse=True)
@@ -185,6 +240,7 @@ def _check_duplicate_faces(portable, triangles):
         normal = _cross(_difference(b, a), _difference(c, a))
         if _dot(normal, _difference(d, a)) == 0:
             raise ValueError('Guide produces a duplicate float32 quad')
+    _check_coplanar_overlap(positions, face_ids)
 
 
 def _sample(points, spline, t):

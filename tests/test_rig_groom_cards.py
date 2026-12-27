@@ -102,6 +102,37 @@ class GroomCardsTests(unittest.TestCase):
         rows = mesh.positions.astype(np.float32).reshape(-1, 2, 3)
         np.testing.assert_array_equal(rows[:2], rows[-2:][::-1])
 
+    def test_float32_split_return(self):
+        # The midpoint at Y=4.5 splits the first strip's area across two
+        # returning strips. Neither repeats its triangle or quad corners.
+        def returning(x, section):
+            xy = [(4, 4), (4, 5), (4, 6), (6, 6), (6, 9),
+                  (x, 9), (x, 5), (x, 4.5), (x, 4)]
+            return guide(spline='catmull-rom', cross_section=section, segments=8,
+                         twist_rad=0, width_profile=[.25, .25],
+                         control_points=[[a, b, 4] for a, b in xy])
+
+        for section in ('ribbon', 'tube4', 'tube6'):
+            with self.subTest(section=section):
+                with self.assertRaisesRegex(ValueError, 'overlap'):
+                    groom_cards.generate_geometry(returning(4.00000001, section))
+                groom_cards.generate_geometry(returning(4.000001, section))
+
+    def test_coplanar_overlap_requires_area(self):
+        # Two diamonds in the plane Z=X. Their boxes overlap even when the
+        # diamonds share just a sloping edge or are slightly separated.
+        diamond = np.array([[0, 0, 0], [2, 2, 2], [-2, 2, -2], [0, 4, 0]], dtype=float)
+        faces = np.array([[0, 1, 2], [1, 3, 2], [4, 5, 6], [5, 7, 6]])
+
+        def check(shift):
+            groom_cards._check_duplicate_faces(np.vstack((diamond, diamond + shift)), faces)
+
+        check([2, 2, 2])
+        check([2, 2 + 2**-20, 2])
+        check([2, 1, 2 + 2**-20])
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            check([2, 2 - 2**-20, 2])
+
     def test_duplicate_ribbon_faces_in_different_vertex_order(self):
         # A half turn exchanges the ribbon edges on the return trip.
         # The last strip repeats the first with cyclically permuted corners.
