@@ -1209,6 +1209,33 @@ class RealSceneImportTests(unittest.TestCase):
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.glob('source.*')})
         self.assertTrue((out/'imports/imported/1.0.0/preview.png').is_file())
 
+    def test_skinned_import_keeps_png16_when_preview_workspace_is_limited(self):
+        from io import BytesIO
+        from PIL import Image
+        from rig_models import TextureImage, load_rig
+
+        rig = rig_fixture(self.root, name='original')
+        encoded = BytesIO()
+        Image.new('I;16', (1024, 1024), 32768).save(encoded, format='PNG')
+        rig.geometry.images = [TextureImage('gray.png', 'image/png', encoded.getvalue())]
+        rig.geometry.textures = [dict(source=0)]
+        mesh = rig.geometry.meshes[0]
+        mesh.attributes['TEXCOORD_0'] = np.zeros((len(mesh.positions), 2))
+        rig.geometry.materials[mesh.material]['pbrMetallicRoughness'] = dict(baseColorTexture=dict(index=0))
+        source = self.root/'textured.glb'
+        export_gltf(rig, source)
+        validation = dict(ok=True, issues=dict(numErrors=0, numWarnings=0))
+        with patch('rig_interop.validate_gltf', return_value=validation):
+            imported = self.do_import(source, limits=dict(memory_bytes=128*1024**2))
+        materialize(self.library, imported.library_reference, self.root/'reopened')
+        base = self.root/'reopened/imports/imported/1.0.0'
+        self.assertEqual(load_rig(base/'native').geometry.images[0].data, encoded.getvalue())
+        self.assertIn(encoded.getvalue(), (base/'normalized.glb').read_bytes())
+        preview = imported.report['material_preview']
+        self.assertEqual(preview['textures'], 'base-color-only')
+        self.assertEqual(preview['texture_fallback'], 'memory-budget')
+        self.assertEqual(json.loads((base/'preview-settings.json').read_text())['texture_fallback'], 'memory-budget')
+
     def test_real_skinned_animated_glb_native_deformation_and_independent_export(self):
         rig = rig_fixture(self.root, name='original')
         source = self.root/'animated.glb'

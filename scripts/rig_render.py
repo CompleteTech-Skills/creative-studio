@@ -28,7 +28,8 @@ def _minimum_alpha(factor,cutoff,maximum):
 
 
 def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
-                       camera='three-quarter',transparent=False,skeleton=False,bounds=None, deadline=None, _reserved_bytes=0):
+                       camera='three-quarter',transparent=False,skeleton=False,bounds=None, deadline=None, _reserved_bytes=0,
+                       _allow_texture_fallback=False):
     require(type(width) is int and type(height) is int and 64<=width<=2048 and 64<=height<=2048,
             'RIG_RENDER_SIZE','Use dimensions from 64 to 2048 pixels.')
     require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
@@ -63,9 +64,43 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         top=np.array([17,26,39]);bottom=np.array([32,48,63])
         rgba[:,:,:3]=(top[None,None,:]+(bottom-top)[None,None,:]*np.linspace(0,1,height)[:,None,None]).astype(np.uint8);rgba[:,:,3]=255
     depth=np.full((height,width),-np.inf,dtype=np.float64);light=unit([-1,2,3])
-    # Decode each referenced image at most once, after enforcing the same pixel
-    # and aggregate working-memory limits used during texture admission.
-    textures={}; texture_bytes=0; thresholds={}; textured=False; opaque=[]; blended=[]
+    # Plan the whole frame before decoding. Scene imports can omit all sampling
+    # when its workspace would exceed the budget, without mixing shading modes.
+    bindings={}; planned={}; texture_bytes=0; peak=0
+    for mesh in rig.geometry.meshes:
+        check_deadline()
+        pbr=rig.geometry.materials[mesh.material].get('pbrMetallicRoughness',{})
+        info=pbr.get('baseColorTexture')
+        if info and info.get('texCoord',0)==0 and not info.get('extensions') and 'TEXCOORD_0' in mesh.attributes:
+            binding=rig.geometry.textures[info['index']]
+            bindings[mesh.id]=binding
+            index=binding['source']
+            if index in planned:continue
+            data=rig.geometry.images[index].data
+            w,h=image_dimensions(data);pixels=w*h
+            require(len(data)<=rig.manifest['limits']['source_bytes'] and 0<pixels<=16_777_216,
+                    'RIG_LIMIT_TEXTURE','Texture exceeds the source or pixel limit.')
+            png16=data.startswith(b'\x89PNG') and data[24]==16
+            planned[index]=png16
+            workspace=160*pixels+2*len(data) if png16 else 16*pixels
+            peak=max(peak,texture_bytes+workspace)
+            texture_bytes+=pixels*(8 if png16 else 4)
+    fallback=fixed+peak+1024>budget
+    if fallback:
+        require(_allow_texture_fallback,'RIG_LIMIT_TEXTURE','Decoded textures exceed the memory budget.')
+        bindings.clear();planned.clear();texture_bytes=0
+    textures={}
+    for index,png16 in planned.items():
+        check_deadline()
+        data=rig.geometry.images[index].data
+        if png16:
+            from lookdev_textures import png16_samples
+            textures[index],_=png16_samples(data,check_deadline)
+        else:
+            with Image.open(io.BytesIO(data)) as image:
+                textures[index]=np.asarray(image.convert('RGBA')).copy()
+
+    thresholds={}; textured=False; opaque=[]; blended=[]
     for mesh in rig.geometry.meshes:
         check_deadline()
         positions=evaluated[mesh.id]['positions'];normals=evaluated[mesh.id]['normals'];screen=project(positions)
@@ -74,36 +109,27 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         intensity=.30+.70*np.maximum(0,normals@light)
         colors=np.clip(base[:3][None,:]*intensity[:,None],0,1)
         colors=np.where(colors<=.0031308,colors*12.92,1.055*colors**(1/2.4)-.055)*255
-        info=pbr.get('baseColorTexture'); texture=None; sampler={}
-        if info and info.get('texCoord',0)==0 and not info.get('extensions') and 'TEXCOORD_0' in mesh.attributes:
-            binding=rig.geometry.textures[info['index']];index=binding['source']
-            if index not in textures:
-                data=rig.geometry.images[index].data;w,h=image_dimensions(data);pixels=w*h
-                png16=data.startswith(b'\x89PNG') and data[24]==16
-                # Include the compressed stream copy and LookDev's filter workspace.
-                workspace=160*pixels+2*len(data) if png16 else 16*pixels
-                require(len(data)<=rig.manifest['limits']['source_bytes'] and 0<pixels<=16_777_216 and
-                        fixed+texture_bytes+workspace+1024<=budget,
-                        'RIG_LIMIT_TEXTURE','Decoded textures exceed the pixel/memory budget.')
-                if png16:
-                    from lookdev_textures import png16_samples
-                    textures[index],_=png16_samples(data,check_deadline)
-                else:
-                    with Image.open(io.BytesIO(data)) as image:
-                        textures[index]=np.asarray(image.convert('RGBA')).copy()
-                texture_bytes+=textures[index].nbytes
-            texture=textures[index];sampler=rig.geometry.samplers[binding['sampler']] if 'sampler' in binding else {}
+        texture=None; sampler={}
+        if mesh.id in bindings:
+            binding=bindings[mesh.id]
+            texture=textures[binding['source']]
+            if 'sampler' in binding:sampler=rig.geometry.samplers[binding['sampler']]
         maximum=65535 if texture is not None and texture.dtype==np.uint16 else 255
         if texture is not None and material.get('alphaMode')=='MASK' and mesh.material not in thresholds:
             thresholds[mesh.material]=_minimum_alpha(base[3],material.get('alphaCutoff',.5),maximum)
         item=(mesh,screen,material,base,colors,intensity,texture,sampler,maximum)
         (blended if material.get('alphaMode','OPAQUE')=='BLEND' else opaque).append(item)
 
-    def wrap(values,mode):
-        if mode==33071:return np.clip(values,0,1)
-        if mode==33648:
-            value=np.mod(values,2);return np.where(value<=1,value,2-value)
-        return np.mod(values,1)
+    def texel(values,size,mode,tolerance):
+        # Snap roundoff at texel boundaries before wrapping, including repeat seams.
+        scaled=values*size
+        nearest=np.rint(scaled)
+        scaled=np.where(np.abs(scaled-nearest)<=tolerance*size,nearest,scaled)
+        if mode==33071:scaled=np.clip(scaled,0,size)
+        elif mode==33648:
+            value=np.mod(scaled,2*size);scaled=np.minimum(value,2*size-value)
+        else:scaled=np.mod(scaled,size)
+        return np.minimum(scaled.astype(int),size-1)
 
     tile_pixels=min(1024,(budget-fixed-texture_bytes)//1024)
     require(tile_pixels>=1,'RIG_RENDER_BUDGET','Preview has no space for raster work.')
@@ -125,6 +151,11 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         if abs(den)<1e-10:return
         if texture is not None:
             uv=mesh.attributes['TEXCOORD_0'][triangle].astype(np.float64)
+            ab=b-a;ac=c-a
+            du=uv[1]-uv[0];dv=uv[2]-uv[0]
+            grad_x=(du*ac[1]-dv*ab[1])/den
+            grad_y=(dv*ab[0]-du*ac[0])/den
+            tolerance=8*np.finfo(float).eps*np.max(np.abs(uv),axis=0)
         for ty0 in range(y0,y1+1,tile_side):
             for tx0 in range(x0,x1+1,tile_side):
                 check_deadline()
@@ -150,9 +181,10 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                 color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
                 alpha=np.full(wa.shape,base[3],dtype=float)
                 if texture is not None:
-                    coords=uv[0]+wb[:,:,None]*(uv[1]-uv[0])+wc[:,:,None]*(uv[2]-uv[0])
-                    u=wrap(coords[:,:,0],sampler.get('wrapS',10497));v=wrap(coords[:,:,1],sampler.get('wrapT',10497))
-                    h,w=texture.shape[:2];tx=np.minimum((u*w).astype(int),w-1);ty=np.minimum((v*h).astype(int),h-1)
+                    coords=uv[0]+(xs-a[0])[:,:,None]*grad_x+(ys-a[1])[:,:,None]*grad_y
+                    h,w=texture.shape[:2]
+                    tx=texel(coords[:,:,0],w,sampler.get('wrapS',10497),tolerance[0])
+                    ty=texel(coords[:,:,1],h,sampler.get('wrapT',10497),tolerance[1])
                     sample=texture[ty,tx]
                     # Texture RGB is sRGB; multiply factors and lighting in linear space.
                     rgb=sample[:,:,:3]/maximum;rgb=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
@@ -209,6 +241,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     check_deadline()
     result=Image.fromarray(rgba)
     result.info['texture_shading']='base-color-texture' if textured else 'base-color-only'
+    if fallback:result.info['texture_fallback']='memory-budget'
     if skeleton:
         draw=ImageDraw.Draw(result);world=evaluate_fk(rig.skeleton,pose)
         for bone in rig.skeleton['bones']:

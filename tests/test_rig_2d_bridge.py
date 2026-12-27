@@ -47,6 +47,14 @@ class Rig2DBridgeTests(unittest.TestCase):
         data=hatch.manifest(self.run)
         hatch.record_base_review(self.run,data,'Synthetic gate setup; no production visual approval.',True)
 
+    def test_decoder_change_invalidates_bridge(self):
+        result=self.render('decoder',job='base')
+        def changed_hash(path):
+            return '0'*64 if Path(path).name=='lookdev_textures.py' else sha256(path)
+        with patch.object(bridge,'sha256',side_effect=changed_hash), self.assertRaises(RigError) as error:
+            bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+        self.assertEqual(error.exception.report['code'],'RIG_BRIDGE_STALE')
+
     def test_textured_bridge_verification_and_import_preserve_renderer_description(self):
         from io import BytesIO
         from rig_models import TextureImage

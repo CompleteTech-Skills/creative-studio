@@ -52,6 +52,19 @@ class TexturePreviewTests(unittest.TestCase):
         return self.Mesh(name,points,self.triangles,material,{'TEXCOORD_0':self.uv})
     def render(self):
         return np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',transparent=True))
+    def test_interpolated_mask_edge_is_straight_across_both_triangles(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK'),
+                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
+        self.geometry.meshes=[self.card('front',1,0),self.card('back',0,1)]
+        for offset,mode in ((0,33071),(1,10497),(-2,33648)):
+            with self.subTest(offset=offset):
+                self.geometry.samplers=[dict(wrapS=mode)]
+                self.uv[:,0]=np.array([0,1,1,0])+offset
+                image=np.asarray(render_rig_preview(self.rig,width=125,height=125,camera='front',transparent=True))
+                self.assertTrue(np.all(image[:,62,0]==0))
+                self.assertTrue(np.all(image[12:110,62,2]>200))
+                self.assertTrue(np.all(image[12:110,61,0]>200))
+
     def test_constant_uv_repeat_keeps_mask_surface_uniform(self):
         self.geometry.samplers=[{}]
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK')]
