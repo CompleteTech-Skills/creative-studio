@@ -55,7 +55,6 @@ When authorized to delegate, one worker may own one existing generation claim or
 
 ## Reference map
 
-- [Standalone asset job journal](references/asset-library-job-journal.md) covers adapters and recovery.
 - [Workflow](references/workflow.md): preparation, acquisition, validation, review and delivery commands.
 - [Style catalog](references/style-catalog.md): complete IDs, aliases, modifiers, compatibility and extension schema.
 - [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
@@ -65,8 +64,9 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [Character decomposition](references/character-decomposition.md): image-to-layers workflow, masks, correction, reconstruction and reuse.
 - [2D ground shadows, rim light and glow](references/vfx2d-compositor.md)
 - [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie export profiles and 9-slice UI packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
-- [Portability and operations](references/portability-and-operations.md): limits, stale work, schema migration, archives and restore.
-- See the [local artifact cache](references/studio-artifact-cache.md) for storing and restoring finished build outputs from Python.
+- [Portability and operations](references/portability-and-operations.md) for limits and recovery
+- [Local artifact cache](references/studio-artifact-cache.md) for build outputs
+- [Standalone asset job journal](references/asset-library-job-journal.md)
 - [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
 - [Character states](references/character-states.md): catalog, packs, anatomy rules, compilation and migration.
 - [Character state validation](references/character-state-validation.md): acceptance mapping, tested workflows and capability boundaries.
@@ -94,6 +94,7 @@ Read [3D foundations](references/3d-foundations.md) before authoring separately 
 - **Cloth patterns:** `python scripts/cloth_pattern.py validate --file FILE`; see [cloth pattern contracts](references/cloth-pattern-contracts.md).
 - Use [studio gaffer rigs](references/lookdev-gaffer.md) to size and power lights from a subject's world bounding box.
 - See [Render3D image verification](references/render3d-verification.md) for independent PNG and EXR checks and their evidence limits.
+- [Archive and restore Render3D deliveries](references/render3d-archives.md).
 
 Preserve Y-up/meters/XYZW conventions and all existing 2D semantics; use explicit 2D/3D adapters. Structural validation never proves payload availability, execution or approval. Final cinematic media require independently verified zero audio streams.
 

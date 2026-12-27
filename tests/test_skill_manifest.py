@@ -32,6 +32,11 @@ class SkillManifestTests(unittest.TestCase):
         self.assertLessEqual(size, MAX_ENTRY_POINT_CHARS,
                              'move detail from SKILL.md into references/')
 
+    def test_entry_point_stays_under_15000_utf8_bytes(self):
+        # read() normalizes checkout line endings to the LF used in Git.
+        self.assertLess(len(self.skill.encode('utf-8')), 15_000,
+                        'move detail from SKILL.md into references/')
+
     def test_name_matches_the_documented_installation_and_invocation(self):
         readme = read('README.md')
         installed = re.findall(r'git clone \S+ "[^"]*/skills/([^"/]+)"', readme)
@@ -79,6 +84,14 @@ class SkillManifestTests(unittest.TestCase):
             for target in links:
                 with self.subTest(document=document, target=target):
                     self.assertTrue((ROOT / document).parent.joinpath(target).is_file())
+
+    def test_foundations_link_cloth_and_render3d_guides_once(self):
+        foundations = self.skill.partition('\n## 3D document foundations\n')[2].partition('\n## ')[0]
+        links = local_links(foundations)
+        for guide in ('references/cloth-pattern-contracts.md', 'references/render3d-archives.md',
+                      'references/render3d-verification.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count(guide), 1)
 
 
 if __name__ == '__main__':
