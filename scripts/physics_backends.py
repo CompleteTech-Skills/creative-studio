@@ -740,7 +740,7 @@ def _bounds_overlap(left, right):
                for a, b, r, s in zip(left_center, right_center, left_extent, right_extent))
 
 
-def _level_support(body, floor, up):
+def _level_support(body, floor, up, *, blender):
     """A centered sphere or flat box resting entirely on a static box face."""
     shape = floor['colliders'][0]['shape']
     if shape['type'] != 'box':
@@ -753,7 +753,12 @@ def _level_support(body, floor, up):
 
     if box and not any(parallel(axis) for axis in _box_axes(body)):
         return False
-    offset = [a-b for a, b in zip(body['transform']['translation'], floor['transform']['translation'])]
+    center = body['transform']['translation']
+    origin = floor['transform']['translation']
+    offset = [a-b for a, b in zip(center, origin)]
+    # Blender rounds both transforms and mesh bounds to single precision.
+    # Require clearance at their scale, even on a rotated support face.
+    inset = 1e-6 * max(1., math.hypot(*center), math.hypot(*origin), *shape['size']) if blender else 0.
     supported = False
     for axis, size in zip(_box_axes(floor), shape['size']):
         if parallel(axis):
@@ -762,7 +767,7 @@ def _level_support(body, floor, up):
         else:
             # A sphere's contact point is directly below its center.
             width = _half_extent(body, axis) if box else 0.
-            if abs(sum(x*y for x, y in zip(offset, axis))) + width > size/2:
+            if abs(sum(x*y for x, y in zip(offset, axis))) + width + inset > size/2:
                 return False
     return supported
 
@@ -850,14 +855,19 @@ def _step_travel_pairs(world):
                 continue
             bounds = (body['transform']['translation'], [_half_extent(body, axis) for axis in axes])
             contacts = [other for other in possible_contacts[key] if _bounds_overlap(bounds, contact_bounds[other])]
-            if len(contacts) == 1 and contacts[0] in static and _level_support(body, static[contacts[0]], up):
+            if (len(contacts) == 1 and contacts[0] in static and
+                    _level_support(body, static[contacts[0]], up, blender=world['solver']['backend'] == 'blender')):
                 resting[key] = static[contacts[0]]
+    # A first impact anywhere can send a body beyond its sweep and into
+    # another body, including one apparently at rest on isolated support.
+    redirectable = {key for key, contacts in possible_contacts.items() if contacts and key not in resting}
+    if redirectable:
+        resting.clear()
+    isolated = not has_kinematic and not redirectable
     pairs = []
     for body in dynamic:
         identifier = body['id']
-        # If any first contact is possible, a later contact can redirect the
-        # body outside its free-flight sweep. Kinematic motion is unknown here.
-        if not has_kinematic and not possible_contacts[identifier]:
+        if isolated and not possible_contacts[identifier]:
             continue
         if identifier in resting:
             # No fall distance on isolated support, only one gravity step.
@@ -876,7 +886,7 @@ def _step_travel_pairs(world):
             a, b = body['id'], other['id']
             if a in resting and b in resting:
                 continue
-            if not has_kinematic and not (possible_contacts[a] or possible_contacts[b]):
+            if isolated and not (possible_contacts[a] or possible_contacts[b]):
                 continue
             # A fixed collider's distance cannot bound a collision elsewhere
             # between dynamic bodies. Use the clip duration for this pair.
@@ -886,7 +896,7 @@ def _step_travel_pairs(world):
             ma = materials[body['colliders'][0]['material']]['linear_damping']
             mb = materials[other['colliders'][0]['material']]['linear_damping']
             can_sleep = body.get('sleep', {}).get('enabled', False) or other.get('sleep', {}).get('enabled', False)
-            if (not has_kinematic and ma == mb and not can_sleep and
+            if (not has_kinematic and redirectable <= {a, b} and ma == mb and not can_sleep and
                     not (possible_contacts[a] - {b} or possible_contacts[b] - {a})):
                 relative = _magnitude(Fraction(str(x))-Fraction(str(y))
                                       for x, y in zip(body['linear_velocity'], other['linear_velocity']))

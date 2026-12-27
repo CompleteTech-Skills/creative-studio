@@ -132,17 +132,23 @@ than the world schema.
   step needed to sample the clip. Force duration follows Blender's baked effector
   frames or PyBullet's exact step overlap. Swept free-flight bounds skip checks
   for an isolated dynamic body against static colliders and for pairs of isolated
-  dynamic bodies when there are no kinematic colliders. Kinematic motion, spin and
+  dynamic bodies when there are no kinematic colliders. A possible impact
+  can redirect a body outside its sweep. If any dynamic body could make
+  such contact, all pairs retain their travel checks and the resting
+  shortcut below is disabled. Kinematic motion, spin and
   speed passed on by collisions are not predicted. Dynamic pairs use a time-based
   bound, so long resting stacks can be refused conservatively. A stationary
   sphere or flat box resting on a level static box face is charged only one
   step of gravity against its support. Two such bodies skip their pair check.
   This requires centered mass, zero initial motion, no applied forces or impulses,
   no other potential contact at the resting position and no kinematic colliders.
+  Blender also requires clearance from the support edges to allow for
+  single-precision rounding of positions and dimensions.
   A positive PyBullet `contact_penetration_tolerance` disables this shortcut
   because the body can fall into its support. Common gravity
   cancels for pairs with equal linear damping and sleeping disabled when neither
-  body can hit another collider first and there are no kinematic colliders. PyBullet checks
+  body can hit another collider first, no third body can be redirected
+  into the pair and there are no kinematic colliders. PyBullet checks
   its velocity limit after each step. Admission estimates travel independently of
   that limit. In measured drops nothing passed
   through at or below 1/2. Between 1/2 and 2/3 about one drop in six still did.

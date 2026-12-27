@@ -206,6 +206,57 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                     floor['transform']['rotation'] = [0, 0, z, 0]
                     error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
 
+    def test_redirected_striker_keeps_thin_contact_checks(self):
+        for backend in (self.backend, physics.PyBulletBackend('/missing')):
+            for case in ('shelf', 'offset-floor', 'resting-pair', 'separated', 'shared-gravity'):
+                with self.subTest(backend=backend.backend_id, case=case):
+                    world = self.drop(.001, .002, .001)
+                    world['solver']['backend'] = backend.backend_id
+                    world['frame_range']['end'] = 49
+                    ball, floor = world['bodies']
+                    floor['transform']['translation'][1] = -2.001
+                    if case in ('shelf', 'resting-pair'):
+                        shelf = self.body('shelf', floor, dict(type='box', size=[.5, .002, .5]), [0, -.001, 0], 0)
+                        world['bodies'].append(shelf)
+                    if case == 'offset-floor':
+                        floor['transform']['translation'][0] = 6
+                    elif case != 'shelf':
+                        world['bodies'].remove(floor)
+                        position = [0, .1, 0] if case == 'shared-gravity' else [.1, .001, 0]
+                        world['bodies'].append(self.body('other', ball, dict(type='sphere', radius=.001), position, 1))
+
+                    # Only the striker can hit the ramp in free flight.
+                    striker = self.body('striker', ball, dict(type='sphere', radius=.5), [-2, 4, 0], 1)
+                    ramp = self.body('ramp', floor, dict(type='box', size=[2, .5, 2]), [-2, .5, 0], 0)
+                    ramp['transform']['rotation'] = [0, 0, -math.sin(math.pi/8), math.cos(math.pi/8)]
+                    world['bodies'].append(striker)
+                    if case == 'shelf':
+                        floor['colliders'][0]['shape']['size'][0] = 2
+                    backend.validate_scene(world)
+                    world['bodies'].append(ramp)
+                    error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                    target = 'floor' if case in ('shelf', 'offset-floor') else 'other'
+                    self.assertIn('against ' + target, str(error))
+
+    def test_blender_shelf_edge_accounts_for_single_precision(self):
+        for axis in (0, 2):
+            with self.subTest(axis=axis):
+                world = self.drop(.001, .002, .001)
+                world['frame_range']['end'] = 49
+                ball, floor = world['bodies']
+                floor['transform']['translation'][axis] = 8193
+                floor['transform']['translation'][1] = -2.001
+                shelf = self.body('shelf', floor, dict(type='box', size=[2, .002, 2]), [0, -.001, 0], 0)
+                shelf['colliders'][0]['shape']['size'][axis] = 2.0004
+                shelf['transform']['translation'][axis] = 8192.0004
+                world['bodies'].append(shelf)
+                ball['transform']['translation'][axis] = 8192.9
+                self.backend.validate_scene(world)
+                # In single precision the shelf rounds down and the ball rounds up.
+                ball['transform']['translation'][axis] = 8193.00059
+                error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: self.backend.validate_scene(world))
+                self.assertIn('against floor', str(error))
+
     def test_flat_plate_on_isolated_level_support(self):
         for backend in (self.backend, physics.PyBulletBackend('/missing')):
             with self.subTest(backend=backend.backend_id):
