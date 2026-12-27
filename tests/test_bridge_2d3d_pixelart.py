@@ -1,9 +1,13 @@
 import io
 import json
+from pathlib import Path
+import sys
 import unittest
 
 from PIL import Image
-from scripts.bridge_2d3d_pixelart import process_frame
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from bridge_2d3d_pixelart import process_frame
 
 
 class PixelArtTests(unittest.TestCase):
