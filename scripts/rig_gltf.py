@@ -28,13 +28,6 @@ MATERIAL_EXTENSIONS = {'KHR_materials_unlit', 'KHR_materials_clearcoat', 'KHR_ma
                        'KHR_texture_transform', 'KHR_materials_anisotropy'}
 
 
-def fixture_from_extras(extras):
-    """Only an explicit JSON boolean marks a source or rig as a fixture."""
-    return isinstance(extras, dict) and any(
-        isinstance(extras.get(key), dict) and extras[key].get('fixture') is True
-        for key in ('hatchSource', 'hatchRig'))
-
-
 def _index(value, size: int, label: str) -> int:
     require(type(value) is int and 0 <= value < size, 'RIG_GLTF_REFERENCE', 'Invalid '+label+' index.', observed=value)
     return value
@@ -203,6 +196,25 @@ def read_gltf(path: str | Path, limits=None, *, source_reader=None) -> GltfDocum
         if 'uri' not in buffer:require(len(content)-buffer['byteLength'] <= 3, 'RIG_GLB_PADDING', 'GLB BIN padding exceeds three bytes.')
         result.buffers.append(content[:buffer['byteLength']])
     return result
+
+
+def extras_object(item: dict, *keys: str) -> dict:
+    """Return the object at ``extras[key]...``, or an empty one if there is none.
+
+    glTF 2.0 allows any JSON value in extras, and other tools use the same
+    places. Only an object can hold a Hatch record, so anything else means that
+    the record is absent, not that the file is damaged.
+    """
+    value = item.get('extras')
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def asset_is_fixture(asset: dict) -> bool:
+    """Only an explicit JSON boolean marks a source or rig as a fixture."""
+    return any(extras_object(asset, key).get('fixture') is True
+               for key in ('hatchSource', 'hatchRig'))
 
 
 def node_matrix(node: dict) -> np.ndarray:
