@@ -60,6 +60,15 @@ class CorrectiveTests(unittest.TestCase):
                 result = evaluate_correctives(self.rig, pose, [binding])
                 self.assertEqual(result['morphs']['strip']['jaw'], 1.)
 
+    def test_native_perpendicular_half_turn_at_identity_rest(self):
+        rotation = axis_angle([1, 9, math.sqrt(174)], math.pi)
+        binding = {**self.binding, 'axis': [9, -1, 0], 'max_rad': .1}
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                self.pose['bones']['b1'] = {'rotation': (sign * rotation).tolist()}
+                result = evaluate_correctives(self.rig, self.pose, [binding])
+                self.assertEqual(result['morphs']['strip']['jaw'], 0.)
+
     def test_half_turn_cancellation_in_rotated_rest_frame(self):
         self.rig.skeleton['bones'][1]['rest']['rotation'] = [.1, .3, .3, .9]
         # Rest times local half-turns about Z and about (0, .6, .8).

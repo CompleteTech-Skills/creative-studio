@@ -31,15 +31,17 @@ def _local_twist(rest, posed, axis):
              (w*d, x*a, y*b, z*c))
     relative = [math.fsum(row) for row in terms]
     tolerance = 4 * math.ulp(1.)
-    if abs(relative[3]) > tolerance * math.fsum(map(abs, terms[3])):
-        return signed_twist(relative, axis)
 
-    # At a half-turn either sign of a nonzero projection gives -pi.
+    # A tiny scalar such as cos(pi/2) can amplify projection roundoff.
     # Weight each component's original products by its axis contribution
     # so a tiny isolated term is still distinguishable from zero.
     projection = math.fsum(relative[i] * axis[i] for i in range(3))
     scale = math.fsum(abs(axis[i] * term) for i in range(3) for term in terms[i])
-    return 0. if abs(projection) <= tolerance * scale else -math.pi
+    if abs(projection) <= tolerance * scale:
+        return 0.
+    if abs(relative[3]) <= tolerance * math.fsum(map(abs, terms[3])):
+        return -math.pi  # Either sign of a nonzero projection gives -pi.
+    return signed_twist(relative, axis)
 
 
 def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict:
