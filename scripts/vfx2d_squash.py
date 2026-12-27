@@ -24,7 +24,7 @@ import sys
 import tempfile
 import warnings
 
-from PIL import Image, ImageChops, ImageDraw, __version__ as PILLOW_VERSION
+from PIL import Image, ImageChops, __version__ as PILLOW_VERSION
 
 from asset_contracts import MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS
 
@@ -36,8 +36,9 @@ MAX_OFFSET = 10_000.            # pixels a control point may move
 MAX_LATTICE_BYTES = 65_536
 ALPHA_THRESHOLD = 16            # fainter rows do not count as the feet
 AREA_TOLERANCE = .02
-_PATCH, _BENT_PATCH = 256, 8    # largest piece drawn with one flat mapping, straight and bent
+_BENT_PATCH = 8                 # preferred step in pixels before enforcing the cell budget
 _MAX_BENT_CELLS = 32_768
+_EDGE_EPSILON = 1e-9            # pixel tolerance for forward and inverse transforms
 
 
 def _number(value, low, high, label):
@@ -88,7 +89,7 @@ def _lines(low, high, step, intervals=1):
 def _mesh_lines(box, offsets):
     """Choose a step along each axis and bound the mesh before allocating it."""
     if offsets is None:
-        return _lines(box[0], box[2], _PATCH), _lines(box[1], box[3], _PATCH)
+        return [box[0], box[2]], [box[1], box[3]]
     lengths = [box[2] - box[0], box[3] - box[1]]
     intervals = [len(offsets[0]) - 1, len(offsets) - 1]
     steps = [max(1, min(_BENT_PATCH, length // (4 * count))) for length, count in zip(lengths, intervals)]
@@ -175,7 +176,7 @@ def _triangle_ink(alpha, cell):
 def _snap_edge(value):
     """Snap roundoff at integer edges, including cancellation of large pivot terms."""
     nearest = round(value)
-    return nearest if abs(value - nearest) <= max(1e-9, 4 * math.ulp(value)) else value
+    return nearest if abs(value - nearest) <= max(_EDGE_EPSILON, 4 * math.ulp(value)) else value
 
 
 def _bounds(points):
@@ -235,67 +236,80 @@ def _bent_corners(alpha, xs, ys, grid, inked):
                         yield tuple(c[i] + u * (b[i] - c[i]) for i in (0, 1))
 
 
+def _sample(image, size, u, v):
+    # A perspective transform with zero perspective terms keeps double precision.
+    # Pillow's fixed-point affine sampler can round across a pixel boundary.
+    # A tie belongs to the pixel on the right or below. Account for cancellation
+    # in the inverse map just as for the forward bounds.
+    mapping = (*u[:2], u[2] + _EDGE_EPSILON, *v[:2], v[2] + _EDGE_EPSILON, 0, 0)
+    return image.transform(size, Image.Transform.PERSPECTIVE, mapping, Image.Resampling.NEAREST)
+
+
+def _triangle_mask(unit, size, u, v):
+    """Keep sample centers with barycentric coordinates u, v, 1-u-v all nonnegative."""
+    # Allow roundoff on shared edges. A wider outline would extrapolate one
+    # triangle's mapping into the other half of a bent cell.
+    margin = 1e-9
+
+    def inside(a, b, c):
+        return a / (1 + 2 * margin), b / (1 + 2 * margin), (c + margin) / (1 + 2 * margin)
+
+    def mask(first, second):
+        return unit.transform(size, Image.Transform.PERSPECTIVE, (*first, *second, 0, 0), Image.Resampling.NEAREST)
+
+    cell = mask(inside(*u), inside(*v))
+    diagonal = inside(u[0] + v[0], u[1] + v[1], u[2] + v[2])
+    return ImageChops.logical_and(cell, mask(diagonal, (0, 0, 0)))
+
+
 def _draw(source, box, xs, ys, grid, inked, extent, detail, *, bent):
     """Draw every inked cell at its new place, detail samples per pixel along each axis."""
     left, top, right, bottom = extent
-    canvas = Image.new('RGBa', ((right - left) * detail, (bottom - top) * detail))
-    if bent and source.width > source.height:
+    canvas_size = (right - left) * detail, (bottom - top) * detail
+    if not bent:
+        # One affine map covers the entire drawing, including any transparent corners.
+        (x, y), (end_x, _) = grid[0]
+        bottom_x, end_y = grid[1][0]
+        sx, sy = source.width / (end_x - x), source.height / (end_y - y)
+        skew = (x - bottom_x) / (end_y - y)
+        canvas = _sample(source, canvas_size,
+                         (sx / detail, sx * skew / detail, sx * (left - x + skew * (top - y))),
+                         (0, sy / detail, sy * (top - y)))
+        return (canvas.reduce(detail) if detail > 1 else canvas).convert('RGBA')
+
+    canvas = Image.new('RGBa', canvas_size)
+    if source.width > source.height:
         # Finish each cross section before drawing the next one along the long axis.
         inked.sort(key=lambda cell: (cell[1], cell[0]))
     keep_if_zero = [255] + [0] * 255
-    full_sample = Image.new('1', (1, 1), 1)
+    unit = Image.new('1', (1, 1), 1)
     for row, column in inked:
         width, height = xs[column + 1] - xs[column], ys[row + 1] - ys[row]
-        origin_x, origin_y = xs[column] - box[0], ys[row] - box[1]
-        patch = source
-        fractional = False
-        if bent:
-            # The outline includes a margin for rounding. Keep it from borrowing ink from neighboring cells.
-            cell = (origin_x, origin_y, xs[column + 1] - box[0], ys[row + 1] - box[1])
-            crop = _pixel_box(cell)
-            patch = source.crop(crop)
-            fractional = cell != crop
-            origin_x, origin_y = origin_x - crop[0], origin_y - crop[1]
         for corner, along, below, way in _triangles(grid, row, column):
             points = [((x - left) * detail, (y - top) * detail) for x, y in (corner, along, below)]
             # Refined bounds can exclude large transparent parts of a triangle.
-            start = [max(0, math.floor(min(point[i] for point in points))) - 2 for i in (0, 1)]
-            size = tuple(min(canvas.size[i], math.ceil(max(point[i] for point in points))) + 2 - start[i]
-                         for i in (0, 1))
+            x0, y0, x1, y1 = _bounds(points)
+            start = max(0, x0), max(0, y0)
+            size = min(canvas.width, x1) - start[0], min(canvas.height, y1) - start[1]
             if min(size) <= 0:
                 continue
             (x, y), (ax, ay), (bx, by) = [(u - start[0], v - start[1]) for u, v in points]
             ax, ay, bx, by, twice = ax - x, ay - y, bx - x, by - y, _cross(*points)
-            u = way * by * width / twice, -way * bx * width / twice
-            v = -way * ay * height / twice, way * ax * height / twice
-            home = (origin_x, origin_y) if way > 0 else (origin_x + width, origin_y + height)
-            offset_x = home[0] - u[0] * x - u[1] * y
-            offset_y = home[1] - v[0] * x - v[1] * y
-            piece = patch.transform(size, Image.Transform.AFFINE, (*u, offset_x, *v, offset_y), Image.Resampling.NEAREST)
-            # Neighbors agree along their border, and outside the drawing a piece is clear. So each may
-            # cover one more sample all round, which leaves no gap where Pillow rounds an outline inward.
-            mask, corners = Image.new('1', size), [(x - .5, y - .5), (x + ax - .5, y + ay - .5), (x + bx - .5, y + by - .5)]
-            pen = ImageDraw.Draw(mask)
-            pen.polygon(corners, fill=1)
-            pen.line([*corners, corners[0]], fill=1, width=3)
-            if bent:
-                if fractional:
-                    # Clip the margin to the true source cell, whose edges can cut through crop pixels.
-                    # A perspective transform with no perspective terms avoids Pillow's fixed-point
-                    # affine sampler. Leave room for roundoff at shared edges.
-                    margin = 1e-7
-                    clip_width, clip_height = width + 2 * margin, height + 2 * margin
-                    cell_mask = full_sample.transform(
-                        size, Image.Transform.PERSPECTIVE,
-                        (u[0] / clip_width, u[1] / clip_width, (offset_x - origin_x + margin) / clip_width,
-                         v[0] / clip_height, v[1] / clip_height, (offset_y - origin_y + margin) / clip_height, 0, 0),
-                        Image.Resampling.NEAREST)
-                    mask = ImageChops.logical_and(mask, cell_mask)
-                previous = canvas.crop((start[0], start[1], start[0] + size[0], start[1] + size[1]))
-                # Subtract clips at zero, so the incoming sample wins when it is at least as opaque.
-                alpha_loss = ImageChops.subtract(previous.getchannel('a'), piece.getchannel('a'))
-                mask = ImageChops.logical_and(mask, alpha_loss.point(keep_if_zero, '1'))
-            canvas.paste(piece, tuple(start), mask)
+            # Map destination samples back to coordinates along the two triangle edges.
+            u = by / twice, -bx / twice, (bx * y - by * x) / twice
+            v = -ay / twice, ax / twice, (ay * x - ax * y) / twice
+            mask = _triangle_mask(unit, size, u, v)
+            opposite = 1 if way < 0 else 0
+            origin_x = xs[column + opposite] - box[0]
+            origin_y = ys[row + opposite] - box[1]
+            piece = _sample(source, size,
+                            (way * width * u[0], way * width * u[1], origin_x + way * width * u[2]),
+                            (way * height * v[0], way * height * v[1], origin_y + way * height * v[2]))
+            previous = canvas.crop((*start, start[0] + size[0], start[1] + size[1]))
+            # Subtract clips at zero, so the incoming sample wins when it is at least as opaque.
+            alpha_loss = ImageChops.subtract(previous.getchannel('a'), piece.getchannel('a'))
+            mask = ImageChops.logical_and(mask, alpha_loss.point(keep_if_zero, '1'))
+            canvas.paste(piece, start, mask)
     return (canvas.reduce(detail) if detail > 1 else canvas).convert('RGBA')
 
 
@@ -345,8 +359,7 @@ def squash(image, squash_factor=1., *, shear_x=0., pivot_xy=None, lattice=None, 
             if min(halves) < .01 * size:
                 raise ValueError('the lattice folds the drawing over or flattens it; move its points less')
             if offsets is None:
-                if alpha.crop(cell).getbbox():
-                    inked.append((row, column))
+                inked.append((row, column))  # the single cell covers the nonzero-alpha bounds
             else:
                 ink = _triangle_ink(alpha, cell)
                 if not any(ink):
@@ -420,6 +433,7 @@ def _load(path):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('error', Image.DecompressionBombWarning)
+            warnings.simplefilter('error', UserWarning)
             with Image.open(io.BytesIO(data), formats=('PNG', 'WEBP')) as opened:
                 if getattr(opened, 'n_frames', 1) != 1:
                     raise ValueError('animated files are not single drawings')
@@ -432,7 +446,7 @@ def _load(path):
         raise ValueError(f'{name}: not a readable PNG or WebP drawing') from None
     except (Image.DecompressionBombWarning, Image.DecompressionBombError):
         raise ValueError(f'{name}: drawing exceeds {MAX_SOURCE_PIXELS} pixels') from None
-    except (ValueError, OSError, SyntaxError, EOFError, IndexError, struct.error) as exc:
+    except (ValueError, OSError, SyntaxError, EOFError, IndexError, struct.error, UserWarning) as exc:
         raise ValueError(f'{name}: {exc}') from exc
     return image, hashlib.sha256(data).hexdigest()
 
@@ -440,8 +454,15 @@ def _load(path):
 def load_lattice(path):
     """Read {"schema_version": 1, "offsets": [...]} and return the offsets, which squash() checks."""
     data, name = _read(path, MAX_LATTICE_BYTES, 'lattice'), Path(path).name
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError('duplicate lattice field')
+        return fields
+
     try:
-        value = json.loads(data)
+        value = json.loads(data, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
         raise ValueError(f'{name}: not readable JSON') from None
     if not isinstance(value, dict) or set(value) != {'schema_version', 'offsets'}:

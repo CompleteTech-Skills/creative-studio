@@ -134,6 +134,29 @@ class SquashTests(unittest.TestCase):
                     self.assertAlmostEqual((row[0] + row[2]) / 2 - 40, 60 + shear * (107.5 - y), delta=.6)
                 self.assertAlmostEqual(area(result), 1600, delta=32)
 
+    def test_a_lean_just_either_side_of_a_pixel_center(self):
+        image = drawing('rectangle', (0, 0, 40, 40), size=(80, 40), scale=1)
+        for lattice in (None, STILL):
+            for shear, left in ((.9999999, 39), (1.0000001, 40)):
+                with self.subTest(shear=shear, lattice=lattice):
+                    result, _ = squash(image, shear_x=shear, lattice=lattice)
+                    self.assertEqual(result.crop((0, 0, 80, 1)).getbbox(), (left, 0, left + 40, 1))
+
+    def test_pixel_centers_on_shared_edges_belong_to_one_source_pixel(self):
+        image = drawing('rectangle', (20, 20, 100, 100), scale=1)
+        image.paste((*BLUE, 255), (60, 20, 61, 100))
+        for lattice in (None, STILL):
+            for shear in (1 / 3, -1 / 3, .2, -.2):
+                with self.subTest(lattice=lattice, shear=shear):
+                    result, _ = squash(image, shear_x=shear, lattice=lattice, padding=20)
+                    for y in range(80):
+                        # At an exact tie, pixel x covers [x, x + 1).
+                        shift = math.ceil(round(shear * (79.5 - y) - .5, 10))
+                        row = result.crop((0, y + 40, result.width, y + 41))
+                        self.assertEqual(row.getbbox(), (40 + shift, 0, 120 + shift, 1), y)
+                        self.assertEqual(row.getpixel((80 + shift, 0)), (*BLUE, 255), y)
+                        self.assertEqual(row.getchannel('A').histogram()[255], 80, y)
+
     def test_the_pivot_stays_put(self):
         image = drawing('rectangle', (40, 40, 80, 80))
         for pivot, expected in (((40, 40), (40, 40, 90, 72)), ((80, 80), (30, 48, 80, 80)), ((60, 60), (35, 44, 85, 76)),
@@ -333,6 +356,18 @@ class LatticeTests(unittest.TestCase):
                             pixel = (math.floor(pivot_x + (x - pivot_x) * width_factor), math.floor(y))
                             color = BLUE if radial_offset == 0 and tip_alpha == 255 else RED
                             self.assertEqual(result.getpixel(pixel), (*color, 255), (degrees, radial_offset))
+
+    def test_bent_triangles_do_not_sample_across_the_diagonal(self):
+        image = drawing('rectangle', (0, 0, 40, 40), size=(80, 40), scale=1)
+        image.paste((*BLUE, 255), (2, 0, 3, 8))
+        lattice = [[(0, 0), (0, 0)], [(0, 0), (200, 0)]]
+        result, summary = squash(image, lattice=lattice, pivot_xy=(0, 0))
+        self.assertAlmostEqual(summary['width_factor'], 2 / 7)
+        # Undo width correction at the first sample in row 5. (1.75, 5.5)
+        # lies inside the unchanged top-left triangle (x + y < 8).
+        # Extending the other triangle here would sample x = 2.125 instead.
+        self.assertEqual(result.getpixel((0, 5)), (*RED, 255))
+        self.assertEqual(result.getpixel((1, 7)), (*BLUE, 255))
 
     def test_a_bent_pixel_block_has_no_pinhole_or_area_growth(self):
         image = drawing('rectangle', (20, 20, 39, 44), size=(100, 100), scale=1)
@@ -609,19 +644,20 @@ class CommandTests(unittest.TestCase):
                  'bomb error': (png((60_000, 60_000)), '2000000 pixels'),
                  'second header': (png(None, header=late), '2000000 pixels'),
                  'missing rows': (png((128, 128), b'\0' * 9), ''),
+                 'invalid animation': (good[:33] + chunk(b'acTL', bytes(8)) + good[33:], 'Invalid APNG'),
                  'empty late color profile': (good[:-12] + chunk(b'iCCP', b'') + good[-12:], '')}
         path = self.root / 'bad.png'
-        for name, (data, message) in cases.items():
+        for index, (name, (data, message)) in enumerate(cases.items()):
             with self.subTest(name):
                 path.write_bytes(data)
-                code, out, err = self.run_command(source=path)
+                code, out, err = self.run_command(source=path, output=f'out-{index}')
                 self.assertEqual((code, out), (1, ''))
                 error = json.loads(err)
                 self.assertIs(error['ok'], False)
                 self.assertTrue(error['error'].startswith('bad.png: '))
                 self.assertIn(message, err)
                 self.assertNotIn(str(self.root), err)
-                self.assertFalse((self.root / 'out').exists())
+                self.assertFalse((self.root / f'out-{index}').exists())
         self.assertEqual(self.run_command(source=self.root / 'missing.png')[0], 1)
         with mock.patch.object(vfx2d_squash, 'MAX_SOURCE_BYTES', 10):
             self.assertIn('file exceeds 10 bytes', self.run_command()[2])
@@ -639,15 +675,18 @@ class CommandTests(unittest.TestCase):
                  *(json.dumps({'schema_version': version, 'offsets': still}).encode() for version in (0, 2, True, 1., '1', None)),
                  json.dumps({'schema_version': 1, 'offsets': still, 'other': 1}).encode(),
                  b'{"schema_version": 1, "offsets": null}',
+                 b'{"schema_version": 2, "schema_version": 1, "offsets": [[[0,0],[0,0]],[[0,0],[0,0]]]}',
+                 b'{"schema_version": 1, "offsets": null, "offsets": [[[0,0],[0,0]],[[0,0],[0,0]]]}',
                  b'{"schema_version": 1, "offsets": [[[NaN, 0], [0, 0]], [[0, 0], [0, 0]]]}',
                  b'{"schema_version": 1, "offsets": [[[1e999, 0], [0, 0]], [[0, 0], [0, 0]]]}', b' ' * 65_537)
-        for data in cases:
+        for index, data in enumerate(cases):
             with self.subTest(data[:70]):
                 path.write_bytes(data)
-                code, out, err = self.run_command('--lattice', str(path))
-                self.assertEqual((code, out, json.loads(err)['ok']), (1, '', False))
+                code, out, err = self.run_command('--lattice', str(path), output=f'out-{index}')
+                self.assertEqual((code, out), (1, ''))
+                self.assertFalse(json.loads(err)['ok'])
                 self.assertNotIn(str(self.root), err)
-        self.assertFalse((self.root / 'out').exists())
+                self.assertFalse((self.root / f'out-{index}').exists())
 
     def test_never_waits_for_a_pipe_or_reads_a_folder(self):
         sources = [self.root]
