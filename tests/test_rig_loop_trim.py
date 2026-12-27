@@ -102,6 +102,42 @@ class RootMotionTests(unittest.TestCase):
                 with self.subTest(mode=clip['root_motion'], time=time):
                     self.assertEqual(evaluate_animation(self.rig, clip, time)['events'], expected)
 
+    def test_fractional_loop_boundary_survives_conversion_and_json(self):
+        marker = dict(schema_version=1, time=0, type='marker', target=self.root)
+        child = dict(schema_version=1, target='b1', path='translation', interpolation='STEP',
+                     values=[[0, 1, 0], [0, 2, 0]])
+        self.clip.update(loop=True, tracks=[self.track, child], events=[marker])
+        self.track['values'] = [[0, 0, 0], [1, 0, 0]]
+        for duration, cycles, time in ((Fraction(1, 10), 10, 1), (Fraction(1, 3), 3, 1),
+                                       (np.float32(.3), 2, 2 * float(np.float32(.3)))):
+            self.clip['duration'] = duration
+            self.track['times'] = [0, duration]
+            child['times'] = [0, duration / 2]
+            stationary, motion = extract_root_motion(self.rig, self.clip)
+            restored = restore_root_motion(self.rig, *json.loads(json.dumps([stationary, motion])))
+            for name, clip in (('original', self.clip), ('stationary', stationary), ('restored', restored)):
+                with self.subTest(duration=duration, clip=name):
+                    frame = evaluate_animation(self.rig, clip, time, loop=True)
+                    self.assertEqual((frame['cycle'], frame['time']), (cycles, 0.))
+                    self.assertEqual(frame['pose']['bones']['b1']['translation'], child['values'][0])
+                    self.assertEqual(frame['events'], [marker])
+                    self.assertEqual(frame['root_motion'][0], 0 if name == 'stationary' else cycles)
+                    before = evaluate_animation(self.rig, clip, np.nextafter(float(time), 0.), loop=True)
+                    self.assertEqual(before['cycle'], cycles - 1)
+                    self.assertEqual(before['pose']['bones']['b1']['translation'], child['values'][1])
+                    self.assertEqual(before['events'], [])
+
+    def test_fractional_loop_preserves_sub_float_remainders(self):
+        duration = Fraction(1, 10)
+        self.track.update(times=[0, duration], values=[[0, 0, 0], [1, 0, 0]])
+        self.clip.update(duration=duration, loop=True, tracks=[self.track])
+        delta = Fraction(1, 10**18)
+        for time in (1 - delta, 1 + delta):
+            with self.subTest(time=time):
+                frame = evaluate_animation(self.rig, self.clip, time, loop=True)
+                cycles, local = divmod(time, duration)
+                self.assertEqual((frame['cycle'], frame['time']), (cycles, float(local)))
+
     def test_event_beyond_duration_at_json_precision(self):
         for time, duration in ((np.float32(4.3), 4.3), (4.2, np.float32(4.2)),
                                (Decimal('1.00000000000000001'), 1.0),

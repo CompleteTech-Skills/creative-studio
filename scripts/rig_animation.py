@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal
+from fractions import Fraction
 import math
+from numbers import Integral, Rational
 from pathlib import Path
 import numpy as np
 from rig_contracts import DEFAULT_LIMITS, validate_contract
@@ -52,10 +55,18 @@ def validate_animation(rig: RigAsset, clip: dict) -> dict:
     for contact in clip['contacts']:
         require(contact['chain'] in chains, 'RIG_CONTACT_CHAIN', 'Contact references a missing IK chain.')
         validate_chain(skeleton, chains[contact['chain']])
-        require(0 <= contact['start'] < contact['end'] <= clip['duration'], 'RIG_CONTACT_INTERVAL', 'Contact interval is invalid.')
-        for start, end in intervals.setdefault(contact['chain'], []):
-            require(max(start, contact['start']) >= min(end, contact['end']), 'RIG_CONTACT_CONFLICT', 'One limb cannot have overlapping contact targets.')
-        intervals[contact['chain']].append((contact['start'], contact['end']))
+        # Rounding can collapse a short interval. Mixed NumPy comparisons can
+        # also hide an overlap that becomes visible at playback precision.
+        start, end = contact['start'], contact['end']
+        require(0 <= start < end <= clip['duration']
+                and 0 <= float(start) < float(end) <= float(clip['duration']),
+                'RIG_CONTACT_INTERVAL', 'Contact interval is invalid.')
+        previous = intervals.setdefault(contact['chain'], [])
+        for other_start, other_end in previous:
+            require((end <= other_start or other_end <= start)
+                    and (float(end) <= float(other_start) or float(other_end) <= float(start)),
+                    'RIG_CONTACT_CONFLICT', 'One limb cannot have overlapping contact targets.')
+        previous.append((start, end))
     require(all(e['time'] <= clip['duration'] and float(e['time']) <= float(clip['duration'])
                 for e in clip['events']), 'RIG_EVENT_TIME', 'Animation event exceeds its clip duration.')
     return dict(tracks=len(seen), keyframes=keys, contacts=len(clip['contacts']))
@@ -82,8 +93,22 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
 
 def contact_is_active(contact: dict, time: float, duration: float) -> bool:
     start, end = float(contact['start']), float(contact['end'])
-    time, duration = float(time), float(duration)
-    return start <= time < end or time == end == duration
+    time = float(time)
+    return start <= time < end or (time == end == float(duration) and contact['end'] == duration)
+
+
+def _loop_seconds(value) -> Fraction:
+    """Keep exact times and recover common fractions after a JSON round trip."""
+    if isinstance(value, Integral):
+        return Fraction(int(value))
+    if isinstance(value, (Rational, Decimal)):
+        return Fraction(value)
+    seconds = float(value)
+    exact = Fraction(seconds)
+    # Recover e.g. 1/3 only if it maps to this very float. A tolerance here
+    # would wrap a sample one representable instant before the boundary.
+    simple = exact.limit_denominator()
+    return simple if float(simple) == seconds else exact
 
 
 def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=False,
@@ -91,9 +116,12 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
     clip = rig.clips[clip] if isinstance(clip, str) else clip
     if not _validated:validate_animation(rig, clip)
     require(math.isfinite(time) and time >= 0, 'RIG_ANIMATION_TIME', 'Evaluation time must be finite and nonnegative.')
-    time = float(time)
-    duration = float(clip['duration']);cycles = int(time//duration) if loop and clip['loop'] else 0
-    local_time = time % duration if loop and clip['loop'] else min(duration, time)
+    duration = clip['duration']
+    if loop and clip['loop']:
+        cycles, remainder = divmod(_loop_seconds(time), _loop_seconds(duration))
+        local_time = float(remainder)
+    else:
+        cycles, local_time = 0, min(float(duration), float(time))
     pose = neutral_pose(rig.skeleton, clip['id']+'-pose')
     meshes = rig.geometry.by_id();root_id = rig.skeleton['root']
     root_rest = next(b['rest']['translation'] for b in rig.skeleton['bones'] if b['id'] == root_id)
