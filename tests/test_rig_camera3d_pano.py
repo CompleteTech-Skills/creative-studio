@@ -99,6 +99,15 @@ class PanoramaTest(unittest.TestCase):
         pano = cubemap_to_equirectangular(source, 1024, 512)
         np.testing.assert_allclose(pano[155, 895], pano[155, 896], atol=1e-12, rtol=0)
 
+    def test_float16_constant_cube_preserves_corner_values(self):
+        for channels in (3, 4):
+            for value in (1.0, 2.0 ** -24):
+                with self.subTest(channels=channels, value=value):
+                    source = {name: np.full((1, 1, channels), value, dtype=np.float16)
+                              for name in ('+X', '-X', '+Y', '-Y', '+Z', '-Z')}
+                    pano = cubemap_to_equirectangular(source, 12, 6)
+                    np.testing.assert_allclose(pano, value, rtol=1e-14, atol=0)
+
     def test_validation(self):
         source = faces(5)
         for bad in ({k: v for k, v in source.items() if k != '+X'},

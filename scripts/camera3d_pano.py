@@ -103,7 +103,7 @@ def _cube_sample(faces, x, y, z):
                         cj = np.where(cv < 0, 0, size-1)
                         for g in range(6):
                             select = ids == g
-                            average[select] += faces[g][cj[select], ci[select]] / 3.0
+                            average[select] += faces[g][cj[select], ci[select]].astype(np.float64) / 3.0
                     edge[corner] = average
                 values[~inside] = edge
             result[mask] += values * weight[mask, None]
