@@ -44,6 +44,21 @@ class LiquidSettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(core.BackendError,'collision margin'):
             admit(world,settings)
 
+    def test_obstacle_material_coefficients_are_fixed_for_kinematic_bodies(self):
+        world,_,settings=build_liquid_inputs(moving=True)
+        bodies={body['id']:body for body in world['bodies']}
+        world['materials'].append(dict(world['materials'][0],id='custom',restitution=.1))
+        bodies['inlet']['colliders'][0]['material']='custom'
+        admit(world,settings)
+        bodies['paddle']['colliders'][0]['material']='custom'
+        for field,value in [('static_friction',.6),('dynamic_friction',.4),('restitution',.1),
+                            ('linear_damping',.1),('angular_damping',.1),('density',900)]:
+            with self.subTest(field=field):
+                world['materials'][1]=dict(world['materials'][0],id='custom',**{field:value})
+                with self.assertRaises(core.BackendError) as error:
+                    admit(world,settings)
+                self.assertEqual(error.exception.report['code'],'PHYSICS_MATERIAL_UNSUPPORTED')
+
     def test_step_budget_covers_every_baked_frame_at_maximum_substeps(self):
         world,_,settings=build_liquid_inputs()
         for minimum,maximum in [(1,4),(4,4),(2,7)]:
@@ -80,10 +95,31 @@ class LiquidSettingsTests(unittest.TestCase):
         import jsonschema
         world,_,settings=build_liquid_inputs()
         schema=schemas()['physics-liquid-settings.schema.json']
+        path=Path(core.__file__).parents[1]/'profiles'/'physics-liquid-settings.schema.json'
+        self.assertEqual(core.parse(path.read_bytes()),schema)
         jsonschema.Draft202012Validator(schema).validate(settings)
         self.assertFalse(schema['additionalProperties'])
         self.assertEqual(set(schema['required']),set(settings))
         self.assertEqual(admit(world,settings)[1],settings)
+
+    def test_emission_end_frame_depends_on_flow_behavior(self):
+        import jsonschema
+        _,_,base=build_liquid_inputs()
+        validator=jsonschema.Draft202012Validator(schemas()['physics-liquid-settings.schema.json'])
+        for behavior in ('INFLOW','GEOMETRY'):
+            for end in (1,2,12,47):
+                settings=dict(base,flow_behavior=behavior,emission_end_frame=end)
+                valid=behavior=='INFLOW' or end==1
+                with self.subTest(behavior=behavior,end=end,check='schema'):
+                    self.assertEqual(validator.is_valid(settings),valid)
+                with self.subTest(behavior=behavior,end=end,check='runtime'):
+                    if valid:
+                        self.assertEqual(validate_settings(settings,48),settings)
+                    else:
+                        with self.assertRaisesRegex(core.BackendError,'emission_end_frame'):
+                            validate_settings(settings,48)
+        with self.assertRaisesRegex(core.BackendError,'emission_end_frame'):
+            validate_settings(dict(base,emission_end_frame=48),48)
 
     def test_integral_float_resolution_canonicalized_and_bounds_enforced(self):
         world,_,settings=build_liquid_inputs()

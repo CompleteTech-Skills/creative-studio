@@ -991,6 +991,31 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                         self._reject(root,manifest,'obstacle_motion')
                 path.write_bytes(original)
 
+    def test_floor_material_overrides_rejected_by_simulation_and_verification(self):
+        def change_floor(world):
+            material=dict(world['materials'][0],id='floor-only',
+                          static_friction=.9,dynamic_friction=.1,restitution=.8)
+            world['materials'].append(material)
+            floor=next(body for body in world['bodies'] if body['id']=='floor')
+            floor['colliders'][0]['material']=material['id']
+
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            with self.subTest(operation='simulate'),patch.object(core.BlenderBackend,'_discover') as discover:
+                discover.side_effect=AssertionError('Invalid material reached Blender discovery')
+                world,payloads,settings=build_liquid_inputs()
+                change_floor(world)
+                with self.assertRaises(core.BackendError) as error:
+                    simulate(world,payloads,root/'out',settings=settings)
+                self.assertEqual(error.exception.report['code'],'PHYSICS_MATERIAL_UNSUPPORTED')
+                discover.assert_not_called()
+                self.assertFalse((root/'out').exists())
+            with self.subTest(operation='verify'):
+                self._minimal_cache(root/'cache',world_override=change_floor)
+                with self.assertRaises(core.BackendError) as error:
+                    verify_cache(root/'cache')
+                self.assertEqual(error.exception.report['code'],'PHYSICS_MATERIAL_UNSUPPORTED')
+
     def test_rehashed_source_settings_must_match_native_observations(self):
         for field,value in [('collision_distance',.5),('initial_velocity',[1,2,3]),
                             ('flow_behavior','GEOMETRY'),('emission_end_frame',1)]:
@@ -998,6 +1023,8 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 path=root/'liquid-settings.json'
                 settings=core.parse(path.read_bytes())
                 settings[field]=value
+                if field=='flow_behavior':
+                    settings['emission_end_frame']=1
                 path.write_bytes(core.canonical(settings))
                 manifest['settings_sha256']=core.digest(path.read_bytes())
                 for name in ('liquid-job.json','liquid-report.json'):

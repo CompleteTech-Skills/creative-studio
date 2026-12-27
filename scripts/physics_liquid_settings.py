@@ -5,6 +5,10 @@ import math
 
 import physics_backends as core
 
+# Passive effectors have no rigid-body material controls in this profile.
+_OBSTACLE_MATERIAL = dict(density=1000, static_friction=.5, dynamic_friction=.5,
+    restitution=0, linear_damping=0, angular_damping=0)
+
 DEFAULT_SETTINGS = dict(schema_version=1, kind='hatch-3d-liquid-settings',
     emission_end_frame=12, flow_behavior='INFLOW', initial_velocity=[0.,0.,0.],
     particle_radius=1., mesh_scale=1, collision_distance=1.5,
@@ -27,8 +31,14 @@ def schemas():
         boundaries=dict(type='object',additionalProperties=False,properties={k:{'type':'boolean'} for k in DEFAULT_SETTINGS['boundaries']},required=list(DEFAULT_SETTINGS['boundaries'])),
         render_frames=dict(type='array',minItems=1,maxItems=8,uniqueItems=True,items=dict(type='integer',minimum=0,maximum=63)),
         render_size=dict(type='integer',minimum=64,maximum=256),render_samples=dict(type='integer',minimum=1,maximum=16))
-    return {'physics-liquid-settings.schema.json':dict(**{'$schema':'https://json-schema.org/draft/2020-12/schema'},
-        title='Hatch native liquid settings',type='object',additionalProperties=False,properties=props,required=list(props))}
+    schema={
+        '$schema':'https://json-schema.org/draft/2020-12/schema',
+        'title':'Hatch native liquid settings','type':'object','additionalProperties':False,
+        'properties':props,'required':list(props),
+        'if':{'properties':{'flow_behavior':{'const':'GEOMETRY'}}},
+        'then':{'properties':{'emission_end_frame':{'const':1}}},
+    }
+    return {'physics-liquid-settings.schema.json':schema}
 
 
 def validate_settings(value, frames):
@@ -48,6 +58,8 @@ def validate_settings(value, frames):
         'PHYSICS_LIQUID_SETTINGS','Invalid initial velocity.')
     core.require(value['flow_behavior'] in ('INFLOW','GEOMETRY') and value['minimum_substeps']<=value['maximum_substeps'],
         'PHYSICS_LIQUID_SETTINGS','Unsupported flow or adaptive-step policy.')
+    core.require(value['flow_behavior']!='GEOMETRY' or value['emission_end_frame']==1,
+        'PHYSICS_LIQUID_SETTINGS','GEOMETRY seeds only the initial frame and requires emission_end_frame to be 1.')
     b=value['boundaries']
     core.require(type(b) is dict and set(b)==set(DEFAULT_SETTINGS['boundaries']) and all(type(x) is bool for x in b.values()),
         'PHYSICS_LIQUID_SETTINGS','Every domain boundary requires an explicit boolean.')
@@ -97,7 +109,7 @@ def admit(world, settings):
         budgets['bodies']>=len(world['bodies']) and budgets['colliders']>=len(world['bodies']) and
         budgets['volume_cells']>=cells and budgets['liquid_cells']>=cells and budgets['output_frames']>=frames,
         'PHYSICS_RESOURCE_LIMIT','Liquid world budgets are below job demand or exceed 256MiB cache/temp limit.')
-    margins={m['id']:m['collision_margin'] for m in world['materials']}
+    materials={m['id']:m for m in world['materials']}
     for b in world['bodies']:
         core.require(len(b['id'].encode())<=63 and b['mode'] in ('static','kinematic') and b['parent'] is None and
             b['linear_velocity']==[0,0,0] and b['angular_velocity']==[0,0,0] and
@@ -108,9 +120,13 @@ def admit(world, settings):
             'PHYSICS_LIQUID_UNSUPPORTED','Liquid source admission currently supports actual sphere/box meshes.')
         c=b['colliders'][0]
         if b['id'] in d['colliders']:
-            core.require(margins[c['material']]==0,'PHYSICS_MARGIN_UNSUPPORTED',
+            material=materials[c['material']]
+            core.require(material['collision_margin']==0,'PHYSICS_MARGIN_UNSUPPORTED',
                 'Liquid obstacles require zero collision margin. Only the shared collision_distance is supported.',
                 category='capability-gap')
+            for field,required in _OBSTACLE_MATERIAL.items():
+                core.require(material[field]==required,'PHYSICS_MATERIAL_UNSUPPORTED',
+                    f'Liquid obstacles require {field} to be {required}.',category='capability-gap')
         dims=c['shape'].get('size',[c['shape'].get('radius',0)])
         core.require(all(.001<=x<=1000 for x in dims),'PHYSICS_LIQUID_SETTINGS','Liquid source dimensions must be .001..1000 meters.')
         core.require(c['transform']==dict(translation=[0,0,0],rotation=[0,0,0,1]) and not c['sensor'] and c['group']==1 and c['mask']==2**32-1,

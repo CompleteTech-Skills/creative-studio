@@ -27,8 +27,21 @@ Hashes establish integrity, not authenticated provenance.
 
 This separate adapter admits one unrotated cubic water domain with 8–64 cells
 per side, 2–64 zero-origin output frames, actual sphere/box source meshes,
-static obstacles, or authored translating kinematic obstacles. All obstacles
-share one `collision_distance`. Their materials must have zero `collision_margin`.
+static obstacles, or authored translating kinematic obstacles.
+
+All passive obstacles, including moving ones, share one `collision_distance`.
+Their materials require `density` of 1000, `static_friction` and
+`dynamic_friction` of 0.5 each, and zero `restitution`, `linear_damping`,
+`angular_damping` and `collision_margin`. These fixed values keep the world
+compatible with the engineering fixture. The worker sets only the effector's
+surface distance. Mantaflow does not apply Bullet contact coefficients here.
+Simulation and offline verification reject overrides on obstacle materials.
+
+Both flow modes require `emission_end_frame`. With `INFLOW`, emission starts
+at output frame 0 and stops before `emission_end_frame`, which must be between
+1 and the last output frame index, inclusive. With `GEOMETRY`, the source
+seeds liquid only at frame 0, so `emission_end_frame` must be 1.
+
 The adapter records native adaptive CFL timing separately from the common
 world output interval.
 Verification requires the bake report to describe that clock, one-way
