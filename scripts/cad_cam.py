@@ -1,5 +1,6 @@
 """Inspect and validate bounded fabrication request contracts offline."""
 import argparse
+from decimal import Decimal, DecimalException
 import json
 import sys
 
@@ -22,12 +23,12 @@ def main(argv=None):
             with open(args.file, 'rb') as stream:
                 payload = stream.read(MAX_JSON_BYTES + 1)
             result = validate_spec(decode_json(payload, max_bytes=MAX_JSON_BYTES,
-                                               mark_rounded_integers=True))
+                                               parse_float=Decimal))
         print(json.dumps(result, indent=2, allow_nan=False))
         return 0
     except RigError as exc:
         error = exc.report
-    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError, DecimalException) as exc:
         error = {'code': 'CAD_CAM_INPUT', 'message': str(exc)}
     print(json.dumps({'ok': False, 'error': error}, indent=2), file=sys.stderr)
     return 2

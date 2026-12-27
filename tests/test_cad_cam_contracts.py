@@ -84,6 +84,26 @@ class Contracts(unittest.TestCase):
                 code, result = self.run_raw(contents)
                 self.assertEqual(code, 0, result)
 
+    def test_decimal_boundaries_are_exact(self):
+        cases = [
+            (FFF, '"infill": 1', '"infill": 1.00000000000000001', False),
+            (FFF, '"infill": 1', '"infill": 0.99999999999999999', True),
+            (FFF, '"infill": 1', '"infill": -1e-999', False),
+            (CNC, '"step_over": 0.9', '"step_over": 0.90000000000000001', False),
+            (CNC, '"step_over": 0.9', '"step_over": 0.89999999999999999', True),
+            (CNC, '"step_over": 0.9', '"step_over": 0.9', True),
+            (CNC, '"cutter_diameter_mm": 3', '"cutter_diameter_mm": 1000000000.00000001', False),
+            (SHEET, '"edge_margin_mm": 0', '"edge_margin_mm": 39.999999999999999', True),
+            (SHEET, '"edge_margin_mm": 0', '"edge_margin_mm": 39.99999999999999999999999999999', True),
+            (SHEET, '"edge_margin_mm": 0', '"edge_margin_mm": 40.000000000000001', False),
+            (SHEET, '"edge_margin_mm": 0', '"edge_margin_mm": 40.00000000000000000000000000001', False),
+        ]
+        for spec, old, new, valid in cases:
+            with self.subTest(value=new):
+                code, result = self.run_raw(json.dumps(spec).replace(old, new))
+                self.assertEqual(code, 0 if valid else 2, result)
+                self.assertEqual(result['ok'], valid)
+
     def test_capabilities(self):
         result = subprocess.run([sys.executable, str(CLI), 'capabilities'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)

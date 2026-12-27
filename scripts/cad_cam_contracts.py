@@ -5,8 +5,9 @@ positive step in degrees up to 360. Cross-field constraints are checked by
 validate_spec after schema validation.
 """
 from copy import deepcopy
+from decimal import Decimal, MAX_EMAX, MIN_EMIN, localcontext
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, validators
 from rig_errors import RigError, RoundedJsonInteger, finite_json
 
 MAX_JSON_BYTES = 65536
@@ -53,6 +54,27 @@ SCHEMAS['sheet-nest-spec']['oneOf'] = [
     {'required': ['rotations_deg'], 'not': {'required': ['rotation_step_deg']}},
     {'required': ['rotation_step_deg'], 'not': {'required': ['rotations_deg']}}]
 
+# JSON Schema treats exact integral decimal spellings as integers. The default
+# type checker recognizes integral floats, but not Decimal instances.
+_types = Draft202012Validator.TYPE_CHECKER
+_types = _types.redefine('integer', lambda checker, value:
+                         (isinstance(value, Decimal) and value.is_finite() and
+                          value == value.to_integral_value()) or
+                         Draft202012Validator.TYPE_CHECKER.is_type(value, 'integer'))
+
+
+def _maximum(validator, maximum, instance, schema):
+    # Direct Python callers may supply floats; interpret their usual JSON
+    # spelling consistently with the exact JSON decoder.
+    if isinstance(maximum, Decimal) and isinstance(instance, float):
+        instance = Decimal(str(instance))
+    yield from Draft202012Validator.VALIDATORS['maximum'](validator, maximum, instance, schema)
+
+
+_ExactValidator = validators.extend(Draft202012Validator, {'maximum': _maximum}, type_checker=_types)
+_VALIDATION_SCHEMAS = deepcopy(SCHEMAS)
+_VALIDATION_SCHEMAS['cnc-toolpath-spec']['properties']['step_over']['maximum'] = Decimal('0.9')
+
 
 def schema(kind):
     """Return an independent schema suitable for offline use."""
@@ -75,11 +97,20 @@ def validate_spec(spec):
     for path, value in discrete:
         if isinstance(value, RoundedJsonInteger):
             raise RigError('CAD_CAM_SCHEMA', 'Discrete value must not be rounded.', asset=path)
-    error = next(Draft202012Validator(SCHEMAS[kind]).iter_errors(spec), None)
+    error = next(_ExactValidator(_VALIDATION_SCHEMAS[kind]).iter_errors(spec), None)
     if error is not None:
         path = '/' + '/'.join(str(part) for part in error.absolute_path)
         raise RigError('CAD_CAM_SCHEMA', error.message, asset=path)
-    if kind == 'sheet-nest-spec' and (spec['edge_margin_mm'] * 2 >= spec['width_mm'] or
-                                      spec['edge_margin_mm'] * 2 >= spec['height_mm']):
-        raise RigError('CAD_CAM_SHEET_AREA', 'Edge margins must leave positive sheet width and height.')
+    if kind == 'sheet-nest-spec':
+        margin = spec['edge_margin_mm']
+        if isinstance(margin, Decimal):
+            # Decimal arithmetic otherwise rounds to the default 28 digits.
+            with localcontext() as context:
+                context.prec = max(28, len(margin.as_tuple().digits) + 1)
+                context.Emax, context.Emin = MAX_EMAX, MIN_EMIN
+                double_margin = margin * 2
+        else:
+            double_margin = margin * 2
+        if double_margin >= spec['width_mm'] or double_margin >= spec['height_mm']:
+            raise RigError('CAD_CAM_SHEET_AREA', 'Edge margins must leave positive sheet width and height.')
     return {'ok': True, 'kind': kind, 'schema_version': 1}
