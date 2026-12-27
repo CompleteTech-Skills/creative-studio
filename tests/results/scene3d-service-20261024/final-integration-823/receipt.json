@@ -84,6 +84,7 @@
     "tests/test_rig_scene3d_service.py": "d3be81ce652d674b042fc601db0db291496f6183a592edc6929b6f70cd72f40f",
     "tests/test_scene3d_contracts.py": "ec58f9169359022a275e48e73ce0f4dbd46fb45d5897d7a0484f651c01d428ec"
   },
+  "path_scrub": "On 2026-12-25 the stored Blender output changed. Its size and digest below describe the relocated, redacted copy. Astra recorded the original digest. See tests/results/local-path-scrub-20261225/receipt.json.",
   "stored_evidence": {
     "astra-review.md": {
       "bytes": 7919,

@@ -21,7 +21,7 @@
       "README.md"
     ],
     "collector_union": "All current-main/source GROUPS set memberships preserved;compatibility retainsAnimation exclusion",
-    "legacy_evidence": "All originalsource receipts unchanged"
+    "legacy_evidence": "The source receipts were unchanged at tested merge f95b2345. On 2026-12-25 local paths were redacted in the retained Cinematics3D, silent-video and media foundations receipts. See tests/results/local-path-scrub-20261225/receipt.json."
   },
   "tests": {
     "focused": {

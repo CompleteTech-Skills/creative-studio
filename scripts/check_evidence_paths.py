@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Check added lines for local paths or tracked files for restricted folder names."""
+"""Check local paths in Git history or restricted folder names in the checkout."""
 
 import argparse
-import gzip
 import hashlib
 import io
+import lzma
 import os
 from pathlib import Path
 import re
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+import zlib
 
 from atomic_publish import pinned_directory_fd
 from portable_paths import existing_relative
@@ -26,6 +27,15 @@ LOCAL_PATH = re.compile(
 )
 HUNK_START = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 SAFE_FILENAME = re.compile(rb"[A-Za-z0-9._ /-]+")
+# Text that looks like a local path but is not one. Only the whole-tree scan
+# accepts it: reviewer IDs under a role label, and Blender's own build path.
+REVIEWER_FIELDS = {
+    b'"executed_by": "assistant:': b"/root" + b'/final_validation_current"',
+    b'"id": "assistant:': b"/root" + b'/persistence"',
+    b"Reviewer: `": b"/root" + b"/native_texture_integrity/review_texture`",
+}
+BUILD_FLAG = b"build link flags:  -Wl,--version-script='"
+BLENDER_BUILD = b"/home/" + b"blender/git/blender-v450/blender.git/source/creator/symbols_unix.map'"
 
 
 def git_output(*args):
@@ -51,6 +61,14 @@ def added_lines(patch):
             line_number += 1
 
 
+def report(filename, line_number, fallback):
+    location = fallback
+    if (filename and SAFE_FILENAME.fullmatch(filename) and not LOCAL_PATH.search(b"/" + filename)
+            and not contains_folder(filename)):
+        location = filename.decode("ascii")
+    print(f"{location}:{line_number}: absolute local path", file=sys.stderr)
+
+
 def report_paths(merge_base, head):
     matches = 0
     with subprocess.Popen(
@@ -66,10 +84,7 @@ def report_paths(merge_base, head):
             if not LOCAL_PATH.search(line):
                 continue
             matches += 1
-            location = "changed file"
-            if filename and SAFE_FILENAME.fullmatch(filename) and not LOCAL_PATH.search(b"/" + filename):
-                location = filename.decode("ascii")
-            print(f"{location}:{line_number}: absolute local path", file=sys.stderr)
+            report(filename, line_number, "changed file")
         if diff.wait():
             raise subprocess.CalledProcessError(diff.returncode, "git diff")
     return matches
@@ -96,17 +111,44 @@ def contains_folder(data):
     return False
 
 
+def scan_gzip(data, depth):
+    # gzip readers concatenate members. A ZIP reader would then see only the
+    # last central directory, so inspect each member and the joined stream.
+    parts = []
+    remaining = MAX_EXPANDED
+    offset = 0
+    while data.startswith(b"\x1f\x8b", offset):
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        part = io.BytesIO()
+        # Bound the suffix copied into unused_data for each short member.
+        while not decoder.eof:
+            chunk = data[offset:offset + 65536]
+            if not chunk:
+                raise ValueError("incomplete gzip member")
+            offset += len(chunk)
+            expanded = decoder.decompress(chunk, remaining + 1)
+            remaining -= len(expanded)
+            if remaining < 0:
+                raise ValueError("archive limit")
+            part.write(expanded)
+        if part.tell():
+            parts.append(part.getvalue())
+        offset -= len(decoder.unused_data)
+        while data.startswith(b"\0", offset):
+            offset += 1
+    if offset < len(data) and not zipfile.is_zipfile(io.BytesIO(data[offset:])):
+        raise ValueError("unexpected trailing gzip data")
+    if scan_bytes(b"".join(parts), depth):
+        return True
+    return len(parts) > 1 and any(scan_bytes(part, depth) for part in parts)
+
+
 def scan_bytes(data, depth=0):
     if contains_folder(data):
         return True
     if depth > 8 or len(data) > MAX_EXPANDED:
         raise ValueError("archive limit")
     stream = io.BytesIO(data)
-    if data.startswith(b"\x1f\x8b"):
-        with gzip.GzipFile(fileobj=stream) as archive:
-            expanded = archive.read(MAX_EXPANDED + 1)
-        return scan_bytes(expanded, depth + 1)
-
     # ZIP detection searches backwards and can select just the last ZIP in a TAR.
     try:
         archive = tarfile.open(fileobj=stream, mode="r:")
@@ -114,9 +156,11 @@ def scan_bytes(data, depth=0):
         pass
     else:
         with archive:
+            # A concatenated TAR can have additional members past the padding.
+            archive.ignore_zeros = True
             total = 0
             for member in archive:
-                if contains_folder(member.name.encode("utf-8")):
+                if contains_folder(os.fsencode(member.name)):
                     return True
                 if (member.issym() or member.islnk()) and contains_folder(os.fsencode(member.linkname)):
                     return True
@@ -126,21 +170,32 @@ def scan_bytes(data, depth=0):
                 if member.isfile() and scan_bytes(archive.extractfile(member).read(), depth + 1):
                     return True
 
-    # A separate ZIP can follow the TAR end marker.
+    # A ZIP can follow a TAR or another ZIP. ZipFile opens the last one,
+    # so probe the prefix before its first local header as well.
     stream.seek(0)
-    is_zip = zipfile.is_zipfile(stream)
-    stream.seek(0)
-    if is_zip:
+    total = 0
+    while zipfile.is_zipfile(stream):
+        stream.seek(0)
         with zipfile.ZipFile(stream) as archive:
-            total = 0
+            start = archive.start_dir
             for member in archive.infolist():
+                start = min(start, member.header_offset)
                 if contains_folder(member.filename.encode("utf-8")):
                     return True
                 total += member.file_size
                 if total > MAX_EXPANDED:
                     raise ValueError("archive limit")
-                if not member.is_dir() and scan_bytes(archive.read(member), depth + 1):
+                if member.file_size and scan_bytes(archive.read(member), depth + 1):
                     return True
+        if start == 0:
+            break
+        if start < 0 or start >= stream.seek(0, io.SEEK_END):
+            raise ValueError("invalid ZIP offset")
+        stream.truncate(start)
+        stream.seek(0)
+
+    if data.startswith(b"\x1f\x8b"):
+        return scan_gzip(data, depth + 1)
     return False
 
 
@@ -200,33 +255,75 @@ def report_tracked():
     return matches
 
 
+def is_known_text(line, start):
+    prefix = line[:start].lstrip()
+    if prefix == BUILD_FLAG:
+        return line[start:].rstrip() == BLENDER_BUILD
+    if prefix.startswith(b'"stdout": "Blender 4.5.3 LTS') and prefix.endswith(rb"\n\t" + BUILD_FLAG):
+        return line.startswith(BLENDER_BUILD + rb"\n\tbuild system:", start)
+    reviewer = REVIEWER_FIELDS.get(prefix)
+    return reviewer is not None and line.startswith(reviewer, start)
+
+
+def report_tracked_text(commit):
+    # git grep finds candidate lines and skips binary files. It ends with 1
+    # when there are none.
+    grep = subprocess.run(
+        [
+            "git", "grep", "-I", "-i", "-n", "-z", "--no-column", "--no-color", "--full-name",
+            "-E", "-e", r"(home|users|root)[/\\]", commit, "--", ":/",
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    if grep.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(grep.returncode, "git grep")
+    matches = 0
+    for record in grep.stdout.split(b"\n"):
+        fields = record.split(b"\0", 2)
+        if len(fields) != 3:
+            continue
+        location, line_number, line = fields
+        if all(is_known_text(line, match.start()) for match in LOCAL_PATH.finditer(line)):
+            continue
+        matches += 1
+        report(location.removeprefix(commit + b":"), int(line_number), "tracked file")
+    return matches
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tracked", action="store_true", help="scan tracked working-tree files")
     parser.add_argument("base", nargs="?", help="target branch commit")
     parser.add_argument("head", nargs="?", help="proposed branch commit")
+    parser.add_argument("--tracked", nargs="?", const=True, metavar="COMMIT",
+                        help="scan checkout for restricted names, or commit text for local paths")
     args = parser.parse_args()
+    if args.tracked is None and args.head is None:
+        parser.error("give a base and a head commit, or --tracked [COMMIT]")
+    if args.tracked is not None and args.base is not None:
+        parser.error("--tracked takes no base or head commit")
 
-    if args.tracked:
-        if args.base or args.head:
-            parser.error("--tracked does not take commit arguments")
+    if args.tracked is True:
         try:
             return 1 if report_tracked() else 0
-        except (OSError, ValueError, EOFError, zipfile.BadZipFile, tarfile.TarError, subprocess.CalledProcessError):
+        except (OSError, ValueError, EOFError, RuntimeError, zlib.error, lzma.LZMAError,
+                zipfile.BadZipFile, tarfile.TarError, subprocess.CalledProcessError):
             print("Tracked evidence scan could not complete.", file=sys.stderr)
             return 2
-    if not args.base or not args.head:
-        parser.error("base and head are required")
 
     try:
+        if args.tracked is not None:
+            commit = git_output("rev-parse", "--verify", "--end-of-options", args.tracked + "^{commit}")
+            return finish(report_tracked_text(commit))
         base = git_output("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}")
         head = git_output("rev-parse", "--verify", "--end-of-options", args.head + "^{commit}")
         merge_base = git_output("merge-base", base, head)
-        matches = report_paths(merge_base, head)
+        return finish(report_paths(merge_base, head))
     except (OSError, subprocess.CalledProcessError):
-        print("Evidence path check could not compare the Git commits.", file=sys.stderr)
+        print("Evidence path check could not read the Git commits.", file=sys.stderr)
         return 2
 
+
+def finish(matches):
     if matches:
         print("Use <local-work-dir>/ or a repository-relative path.", file=sys.stderr)
         return 1

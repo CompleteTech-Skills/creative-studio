@@ -1,5 +1,5 @@
 {
-  "reason": "Shorten historical evidence paths for Windows checkout without changing evidence bytes. Original records and embedded paths remain historical.",
+  "reason": "The Windows relocation preserved the bytes at the time of the move. After path redaction, sha256 identifies the retained copy and original_evidence identifies the original bytes.",
   "files": [
     {
       "original": "tests/results/scene3d-service-20261024/final-integration-823/independent/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_scene_clip_aliases_drive_reduced_motion/browser-mapped.json",
@@ -10,6 +10,7 @@
       "original": "tests/results/scene3d-service-20261024/final-integration-823/independent/review-scene60-823-native-evidence/test_rig_scene3d_service.RealSceneImportTests.test_actual_imported_service_asset_blender_reopens_and_deforms/blender.json",
       "relocated": "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/blender-reopen/blender.json",
       "sha256": "049b4142be6ce450e68bae17bbf7d8ef4741f8d8392e807cc663cc145c04b695",
+      "path_scrub": "2026-12-25 local path redaction. See tests/results/local-path-scrub-20261225/receipt.json.",
       "original_evidence": {
         "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
         "sha256": "284a22b0b99a318c44a1a1f31c61945fd163e3e75b87a50a6814f506fab451fd"

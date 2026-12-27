@@ -2,6 +2,7 @@
 
 import binascii
 from contextlib import chdir, redirect_stderr
+import gzip
 import hashlib
 import io
 import json
@@ -26,7 +27,7 @@ RECEIPT = "tests/results/synthetic/receipt.log"
 ACCOUNT = "synthetic-operator"
 LINUX = "/home/" + ACCOUNT + "/artifact"
 MACOS = "/Users/" + ACCOUNT + "/artifact"
-ROOT = "/root" + "/" + "synthetic-artifact"
+ROOT_PATH = "/root" + "/" + "synthetic-artifact"
 WINDOWS = "\\".join(("C:", "Users", ACCOUNT, "artifact"))
 ROOT_DIR = CHECK.parent.parent
 RESULTS = ROOT_DIR / "tests" / "results"
@@ -60,9 +61,9 @@ class EvidencePathGuard(unittest.TestCase):
         self.git("commit", "-qm", message)
         return self.git("rev-parse", "HEAD")
 
-    def scan(self, base, head="HEAD"):
+    def scan(self, *args, repo=None):
         return subprocess.run(
-            [sys.executable, str(CHECK), base, head], cwd=self.repo,
+            [sys.executable, str(CHECK), *args], cwd=repo or self.repo,
             capture_output=True, text=True, check=False,
         )
 
@@ -76,9 +77,9 @@ class EvidencePathGuard(unittest.TestCase):
 
     def test_rejects_added_local_paths_across_committed_files(self):
         escaped_windows = WINDOWS.replace("\\", "\\\\")
-        variants = [LINUX, MACOS, ROOT, WINDOWS, escaped_windows, "file://" + LINUX]
+        variants = [LINUX, MACOS, ROOT_PATH, WINDOWS, escaped_windows, "file://" + LINUX]
         self.write("new evidence.log", "\n".join(f"++ {path}" for path in variants))
-        self.write("docs/other.txt", f"receipt: {ROOT}\n")
+        self.write("docs/other.txt", f"receipt: {ROOT_PATH}\n")
         result = self.scan(self.base, self.commit("Add synthetic paths"))
 
         self.assertEqual(result.returncode, 1)
@@ -106,7 +107,7 @@ class EvidencePathGuard(unittest.TestCase):
         self.assertEqual(self.scan(target, head).returncode, 0)
 
     def test_omits_sensitive_filename(self):
-        self.write("home/" + ACCOUNT + "/new.txt", ROOT)
+        self.write("home/" + ACCOUNT + "/new.txt", ROOT_PATH)
         result = self.scan(self.base, self.commit("Add a synthetic filename"))
         self.assertEqual(result.returncode, 1)
         self.assertIn("changed file:1:", result.stderr)
@@ -129,15 +130,88 @@ class EvidencePathGuard(unittest.TestCase):
             self.assertFalse(guard.contains_folder(binascii.unhexlify(literal)),
                              "Fixture source contains an encoded restricted name.")
 
-    def test_tracked_scan_checks_compressed_members(self):
-        name = SYNTHETIC_NAMES[0]
-        with zipfile.ZipFile(self.repo / "evidence.zip", "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("receipt.txt", b"path/" + name)
-        self.git("add", "evidence.zip")
-        self.assertNotIn(name, (self.repo / "evidence.zip").read_bytes())
+    def assert_archive_rejected(self, path, name):
+        self.git("add", path.name)
+        self.assertNotIn(name, path.read_bytes())
         status, errors = self.scan_tracked()
         self.assertEqual(status, 1, errors)
         self.assertNotIn(name.decode(), errors)
+
+    def test_tracked_scan_checks_compressed_members(self):
+        name = SYNTHETIC_NAMES[0]
+        path = self.repo / "evidence.zip"
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("receipt.txt", b"path/" + name)
+        self.assert_archive_rejected(path, name)
+
+    def test_local_path_reports_hide_restricted_filenames(self):
+        name = SYNTHETIC_NAMES[0]
+        self.write(name.decode() + "/receipt.txt", LINUX)
+        head = self.commit("Add a synthetic receipt")
+        errors = io.StringIO()
+        digests = {name[:1]: {len(name): hashlib.sha256(name).digest()}}
+        with chdir(self.repo), redirect_stderr(errors), patch.object(guard, "FOLDER_DIGESTS", digests):
+            for args in ((self.base, head), ("--tracked", head)):
+                with patch.object(sys, "argv", [str(CHECK), *args]):
+                    self.assertEqual(guard.main(), 1)
+        self.assertIn("changed file:1:", errors.getvalue())
+        self.assertIn("tracked file:1:", errors.getvalue())
+        self.assertNotIn(name.decode(), errors.getvalue())
+
+    def test_tracked_scan_checks_zip_payload_with_directory_name(self):
+        name = SYNTHETIC_NAMES[0]
+        path = self.repo / "evidence.zip"
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("record/", name)
+        self.assert_archive_rejected(path, name)
+
+    def test_tracked_scan_checks_all_gzip_members_and_combined_stream(self):
+        name = SYNTHETIC_NAMES[0]
+        path = self.repo / "evidence.gz"
+        payloads = []
+        for content in (name, b"clean"):
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("receipt.txt", content)
+            payloads.append(payload.getvalue())
+        for parts in (payloads, (name[:5], name[5:])):
+            with self.subTest(size=len(parts[0])):
+                path.write_bytes(b"".join(gzip.compress(part) for part in parts))
+                self.assert_archive_rejected(path, name)
+
+    def test_tracked_scan_limits_total_gzip_expansion(self):
+        path = self.repo / "evidence.gz"
+        path.write_bytes(gzip.compress(bytes(700)) + gzip.compress(bytes(700)))
+        self.git("add", path.name)
+        with patch.object(guard, "MAX_EXPANDED", 1024):
+            self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_tracked_scan_checks_zip_after_gzip(self):
+        name = SYNTHETIC_NAMES[0]
+        path = self.repo / "evidence.gz"
+        path.write_bytes(gzip.compress(b"clean"))
+        with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("receipt.txt", name)
+        self.assert_archive_rejected(path, name)
+
+    def test_tracked_scan_checks_concatenated_tars(self):
+        name = SYNTHETIC_NAMES[0]
+        path = self.repo / "evidence.tar"
+        with path.open("wb") as output:
+            for data in (b"clean", gzip.compress(name)):
+                with tarfile.open(fileobj=output, mode="w") as archive:
+                    member = tarfile.TarInfo("receipt")
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+        self.assert_archive_rejected(path, name)
+
+    def test_tracked_scan_reports_invalid_deflate_privately(self):
+        path = self.repo / "evidence.gz"
+        data = bytearray(gzip.compress(b"clean", mtime=0))
+        data[10] = 0xff  # Reserved DEFLATE block type.
+        path.write_bytes(data)
+        self.git("add", path.name)
+        self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
 
     def test_tracked_scan_checks_zip_after_zero_padding(self):
         name = SYNTHETIC_NAMES[0]
@@ -145,11 +219,7 @@ class EvidencePathGuard(unittest.TestCase):
         path.write_bytes(bytes(512))
         with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("receipt.txt", b"path/" + name)
-        self.git("add", path.name)
-        self.assertNotIn(name, path.read_bytes())
-        status, errors = self.scan_tracked()
-        self.assertEqual(status, 1, errors)
-        self.assertNotIn(name.decode(), errors)
+        self.assert_archive_rejected(path, name)
 
     def test_tracked_scan_checks_zip_after_nonempty_tar(self):
         name = SYNTHETIC_NAMES[0]
@@ -158,11 +228,16 @@ class EvidencePathGuard(unittest.TestCase):
             archive.addfile(tarfile.TarInfo("metadata.txt"))
         with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("receipt.txt", b"path/" + name)
-        self.git("add", path.name)
-        self.assertNotIn(name, path.read_bytes())
-        status, errors = self.scan_tracked()
-        self.assertEqual(status, 1, errors)
-        self.assertNotIn(name.decode(), errors)
+        self.assert_archive_rejected(path, name)
+
+    def test_tracked_scan_checks_concatenated_zips(self):
+        name = SYNTHETIC_NAMES[0]
+        path = self.repo / "evidence.zip"
+        with path.open("wb") as output:
+            for data in (name, b"clean"):
+                with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr("receipt.txt", data)
+        self.assert_archive_rejected(path, name)
 
     def test_tracked_scan_checks_all_zips_in_tar(self):
         name = SYNTHETIC_NAMES[0]
@@ -177,11 +252,7 @@ class EvidencePathGuard(unittest.TestCase):
                 payload.seek(0)
                 archive.addfile(member, payload)
 
-        self.git("add", path.name)
-        self.assertNotIn(name, path.read_bytes())
-        status, errors = self.scan_tracked()
-        self.assertEqual(status, 1, errors)
-        self.assertNotIn(name.decode(), errors)
+        self.assert_archive_rejected(path, name)
 
     def test_tracked_scan_checks_compressed_tar_link_targets(self):
         name = SYNTHETIC_NAMES[0].decode()
@@ -213,6 +284,25 @@ class EvidencePathGuard(unittest.TestCase):
         status, errors = self.scan_tracked()
         self.assertEqual(status, 1, errors)
         self.assertNotIn(name, errors)
+
+    def test_tracked_scan_refuses_replaced_regular_file_and_parent(self):
+        self.write("records/receipt.txt", "clean")
+        self.git("add", "records/receipt.txt")
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(outside) / "receipt.txt"
+            target.write_bytes(SYNTHETIC_NAMES[0])
+            receipt = self.repo / "records/receipt.txt"
+            receipt.unlink()
+            for path, destination in ((receipt, target), (receipt.parent, target.parent)):
+                with self.subTest(component=path.name):
+                    if path.is_dir():
+                        path.rmdir()
+                    try:
+                        path.symlink_to(destination, target_is_directory=destination.is_dir())
+                    except (NotImplementedError, OSError):
+                        self.skipTest("Symlink creation unavailable")
+                    self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+                    path.unlink()
 
     def test_tracked_scan_checks_plain_file_symlink_checkout(self):
         self.git("config", "core.symlinks", "false")
@@ -248,9 +338,95 @@ class EvidencePathGuard(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_commit_returns_error_without_echoing_input(self):
-        result = self.scan("synthetic-missing-ref")
+        result = self.scan("synthetic-missing-ref", "HEAD")
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("synthetic-missing-ref", result.stderr)
+
+    def test_tracked_scan_reports_old_lines_of_each_path_form(self):
+        self.write(RECEIPT, f"kept\n{LINUX}\n")
+        self.write("docs/mac.md", f"`{MACOS}`\n")
+        self.write("windows.json", '{"path": "' + WINDOWS.replace("\\", "\\\\") + '"}\n')
+        self.write("home/" + ACCOUNT + "/log.txt", ROOT_PATH)
+        self.commit("Add synthetic paths")
+        self.write("unrelated.txt", "clean\n")
+        result = self.scan("--tracked", self.commit("Leave the old lines alone"))
+
+        self.assertEqual(result.returncode, 1)
+        for location in (RECEIPT + ":2:", "docs/mac.md:1:", "windows.json:1:", "tracked file:1:"):
+            self.assertIn(location, result.stderr)
+        self.assertEqual(result.stderr.count("absolute local path"), 4)
+        self.assertNotIn("synthetic-", result.stderr)
+
+    def test_tracked_scan_accepts_known_text_but_not_beside_a_local_path(self):
+        self.git("config", "grep.column", "true")
+        reviewer = "/root" + "/persistence"
+        native = "/root" + "/native_texture_integrity/review_texture"
+        blender = "/home" + "/blender/git/blender-v450/blender.git/source/creator/symbols_unix.map"
+        flag = "build link flags:  -Wl,--version-script="
+        allowed = [
+            f'"id": "assistant:{reviewer}"', f"Reviewer: `{native}`", f"{flag}'{blender}'",
+            '"executed_by": "assistant:' + "/root" + '/final_validation_current"',
+            "<cache-dir>/tool", "<local-work-dir>/tool", "examples" + LINUX, "~/.cache/tool", "home/page",
+        ]
+        self.write(RECEIPT, "\n".join(allowed) + "\n")
+        self.write("picture.bin", "\0" + LINUX)
+        result = self.scan("--tracked", self.commit("Add allowed text"))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+        rejected = [
+            f"Reviewer: `{native}` {LINUX}", f"Reviewer: `{ROOT_PATH}`",
+            f'"id": "assistant:{ROOT_PATH}"', f'"id": "assistant:{reviewer}/work"',
+            f'"path": "assistant:{reviewer}"', f"map='{blender}'",
+            f"{flag}'{blender}/work'", f"{flag}'{blender.split('blender-v450')[0]}work'",
+        ]
+        self.write(RECEIPT, "\n".join(rejected))
+        result = self.scan("--tracked", self.commit("Add local paths"))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.count("absolute local path"), len(rejected))
+
+    def test_tracked_scan_rejects_invalid_commit_arguments(self):
+        self.assertEqual(self.scan("--tracked", "synthetic-missing-ref").returncode, 2)
+        self.assertEqual(self.scan("--tracked", "HEAD", self.base).returncode, 2)
+        self.assertEqual(self.scan(self.base).returncode, 2)
+
+    def assert_clean_checkout(self, root):
+        if not (root / ".git").exists():
+            self.skipTest("Tracked evidence scan requires a Git checkout")
+        result = self.scan("--tracked", "HEAD", repo=root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_this_repository_has_no_local_paths(self):
+        self.assert_clean_checkout(ROOT_DIR)
+
+    def test_archive_inside_another_checkout_skips_only_the_repository_scan(self):
+        archive = self.repo / "archive"
+        archive.mkdir()
+        with self.assertRaises(unittest.SkipTest):
+            self.assert_clean_checkout(archive)
+
+    def test_scan_runs_in_normal_shallow_and_linked_checkouts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shallow = Path(directory) / "shallow"
+            linked = Path(directory) / "linked"
+            self.git("clone", "--depth=1", self.repo.as_uri(), str(shallow))
+            self.git("worktree", "add", "--detach", str(linked), "HEAD")
+            for root in (self.repo, shallow, linked):
+                with self.subTest(root=root.name), self.assertRaisesRegex(AssertionError, RECEIPT):
+                    self.assert_clean_checkout(root)
+
+    def test_checkout_failure_shows_all_locations_and_advice(self):
+        names = [f"record-{i}.txt" for i in range(30)]
+        for name in names:
+            self.write(name, f"result\n{LINUX}\n")
+        self.commit("Add many findings")
+        with self.assertRaises(AssertionError) as failure:
+            self.assert_clean_checkout(self.repo)
+        message = str(failure.exception)
+        for name in names:
+            self.assertIn(f"{name}:2:", message)
+        self.assertIn("Use <local-work-dir>/ or a repository-relative path.", message)
+        self.assertNotIn(ACCOUNT, message)
 
 
 class SanitizedEvidenceBindings(unittest.TestCase):
@@ -258,6 +434,7 @@ class SanitizedEvidenceBindings(unittest.TestCase):
         receipt = self.load_json(SANITIZATION)
         self.base = receipt["base_commit"]
         self.receipt_files = {item["path"]: item for item in receipt["files"]}
+        self.assertEqual(len(self.receipt_files), len(receipt["files"]))
 
     def load_json(self, path):
         return json.loads(path.read_bytes())
@@ -285,8 +462,12 @@ class SanitizedEvidenceBindings(unittest.TestCase):
         # Later changes to source files must not invalidate historical evidence.
         receipt_path = SANITIZATION.relative_to(ROOT_DIR).as_posix()
         revision = git("log", "-1", "--format=%H", "--", receipt_path).decode().strip()
-        for entry in self.load_json(SANITIZATION)["files"]:
-            for side, commit in (("before", self.base), ("after", revision)):
+        receipt = self.load_json(SANITIZATION)
+        changed = git("diff", "--name-only", "-z", receipt["main_commit"], revision).decode().split("\0")
+        self.assertCountEqual(changed[:-1], [*self.receipt_files, receipt_path])
+        for entry in receipt["files"]:
+            before = entry.get("before_commit", self.base)
+            for side, commit in (("before", before), ("after", revision)):
                 with self.subTest(path=entry["path"], side=side):
                     data = git("cat-file", "blob", f"{commit}:{entry['path']}")
                     self.assertEqual(
@@ -294,13 +475,44 @@ class SanitizedEvidenceBindings(unittest.TestCase):
                         (len(data), hashlib.sha256(data).hexdigest()),
                     )
 
+        scrub_path = "tests/results/local-path-scrub-20261225/receipt.json"
+        scrub = self.load_json(ROOT_DIR / scrub_path)
+        prior = git("cat-file", "blob", f"{scrub['original_receipt_commit']}:{scrub_path}")
+        self.assertEqual(hashlib.sha256(prior).hexdigest(), self.receipt_files[scrub_path]["before_sha256"])
+        for old, new in zip(json.loads(prior)["changed_files"], scrub["changed_files"], strict=True):
+            self.assertEqual((old["path"], old["before"]), (new["path"], new["before"]))
+
+    def test_scrub_receipts_agree_on_all_shared_evidence(self):
+        path = RESULTS / "local-path-scrub-20261225/receipt.json"
+        scrub = self.load_json(path)
+        self.assertEqual(scrub["sanitization_receipt"], SANITIZATION.relative_to(ROOT_DIR).as_posix())
+        for entry in scrub["changed_files"]:
+            name = entry["path"]
+            if name in self.receipt_files:
+                change = self.receipt_files[name]
+                for side in ("before", "after"):
+                    with self.subTest(path=name, side=side):
+                        self.assertEqual(entry[side], {
+                            "bytes": change[side + "_bytes"], "sha256": change[side + "_sha256"],
+                        })
+
+    def test_all_sanitized_cache_manifests_bind_their_files(self):
+        manifests = [ROOT_DIR / name for name in self.receipt_files if name.endswith("/cache.json")]
+        self.assertEqual(len(manifests), 10)
+        for manifest in manifests:
+            for item in self.load_json(manifest)["files"]:
+                with self.subTest(cache=manifest.parent.name, member=item["path"]):
+                    path = manifest.parent / item["path"]
+                    data = path.read_bytes()
+                    self.assertEqual((item["bytes"], item["sha256"]), (len(data), hashlib.sha256(data).hexdigest()))
+
     def test_relocation_record_verifies_each_retained_file(self):
         path = RESULTS / "scene3d-service-20261024/final-integration-823/independent/native-evidence-relocation.json"
         record = self.load_json(path)
         for entry in record["files"]:
             with self.subTest(path=entry["relocated"]):
                 evidence = ROOT_DIR / entry["relocated"]
-                if entry["relocated"].endswith("/blender-reopen/blender.json"):
+                if entry["relocated"] in self.receipt_files:
                     self.assert_binding(record, evidence, entry["sha256"], entry.get("original_evidence"))
                 else:
                     self.assertEqual(entry["sha256"], hashlib.sha256(evidence.read_bytes()).hexdigest())
@@ -396,6 +608,7 @@ class SanitizedEvidenceBindings(unittest.TestCase):
                 record = self.load_json(texture / name)
                 entry = record["artifacts"][inventory.relative_to(ROOT_DIR).as_posix()]
                 self.assert_binding(record, inventory, entry["sha256"], entry.get("original_evidence"))
+                self.assertEqual(entry["bytes"], inventory.stat().st_size)
         artifact = texture / "png-corrected-verification.json"
         record = self.load_json(texture / "verification.json")
         entry = record["artifacts"][artifact.relative_to(ROOT_DIR).as_posix()]

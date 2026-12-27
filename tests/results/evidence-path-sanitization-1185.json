@@ -1,6 +1,7 @@
 {
   "base_commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
-  "description": "Equal-length placeholders replace restricted folder names and local paths. Cache manifests bind the retained bytes. Updated evidence records link the current digests here and identify the pre-sanitization revision for the original digests. Historical checksums in reviewer records and old-commit inventories remain historical. This receipt excludes itself.",
+  "main_commit": "05164d7f5243fc3fb09c546d50ed617f2dfb6381",
+  "description": "Equal-length placeholders replace restricted folder names and local paths. Cache manifests bind the retained bytes. Updated evidence records link the current digests here and identify the pre-sanitization revision for the original digests. Historical checksums in reviewer records and old-commit inventories remain historical. This receipt excludes itself. The inventory covers differences from main_commit. Before values refer to base_commit unless before_commit names the revision for a file introduced on main.",
   "cache_verification": "All 14 retained cache results matched before and after: 12 verified, two historical caches retained their existing validation failures.",
   "files": [
     {
@@ -13,16 +14,16 @@
     {
       "path": "CONTRIBUTING.md",
       "before_sha256": "8e1c9ce9b07f7cbcbd01d37c38d6f0a38d3c54dc5ae212478f4fa4421dd4eeb2",
-      "after_sha256": "2a833dcad63533a711677dd5e5d666e7fe1c7ef7fe1bbc85ae90e3f81e78556c",
+      "after_sha256": "f22edc4aaad40d4fd03dfe494549049950d2a2c383ebcc065f2d1848860c0c83",
       "before_bytes": 6519,
-      "after_bytes": 6928
+      "after_bytes": 13482
     },
     {
       "path": "scripts/check_evidence_paths.py",
       "before_sha256": "2e5bea687930eea207b446f00eba7d3dc77f686aacaa413429a896e8a0b64fec",
-      "after_sha256": "143b8d0d0042502b8693e08de1197871856430694ee0011f4c16944aa3084b25",
+      "after_sha256": "59c57dcbe0c2943a3b3043a1c580a2a2c3f03db6e002a1db88f24dfcf02a8679",
       "before_bytes": 3151,
-      "after_bytes": 9051
+      "after_bytes": 13234
     },
     {
       "path": "scripts/model3d_mesh_asset.py",
@@ -46,11 +47,19 @@
       "after_bytes": 1494
     },
     {
+      "path": "tests/results/local-path-scrub-20261225/receipt.json",
+      "before_commit": "05164d7f5243fc3fb09c546d50ed617f2dfb6381",
+      "before_sha256": "59d8bcaefd4d73dc9eee198d8717323b47c1739d49462539a5bc01d611f86274",
+      "before_bytes": 41424,
+      "after_sha256": "3761092431878aed51c7604e919ffdb628a68bb5f7e3033636d98b6c76ebf882",
+      "after_bytes": 41858
+    },
+    {
       "path": "tests/results/media-core-release-20261114/receipt.json",
       "before_sha256": "82cc7cc8c6f228afbd8e447e858baa9f0d7c255b95e819343d6d762871908ed2",
-      "after_sha256": "a2dbe92d69d84f67d076f6e74ce4cf86af67d19d7fd3e1fc7e260b669516b090",
+      "after_sha256": "cf07521133257428e41e925f9d3ca6fa190f0710013e6890eda1f28c6512b57f",
       "before_bytes": 4427,
-      "after_bytes": 4427
+      "after_bytes": 4623
     },
     {
       "path": "tests/results/media-foundations-integration/receipt-capability-20261113.json",
@@ -104,9 +113,9 @@
     {
       "path": "tests/results/physics-backends-20261024/README.md",
       "before_sha256": "41121f38f2502b21fab9bb01a0b1aff46c3fe1adacf001d3cbdb7d4514926ba8",
-      "after_sha256": "79391e77020416f85e1c94d8dcfeaed588453349cfa031ad4606f10c859e5f06",
+      "after_sha256": "3fc0a418263a75865054833f38e20d0696f8862ba68237ab79e76b691b8e222b",
       "before_bytes": 977,
-      "after_bytes": 1205
+      "after_bytes": 1296
     },
     {
       "path": "tests/results/physics-backends-20261024/blender-probe.log",
@@ -174,9 +183,9 @@
     {
       "path": "tests/results/physics-backends-20261024/historical-index.json",
       "before_sha256": "034b7e3fe1c6f022cd939a951c41f03f016471a9a3acd89c45240c7c41dd75f9",
-      "after_sha256": "76c3687125b10e343175bfa8e18c2b300ecb978f8137ea1599991b355cc77554",
+      "after_sha256": "38d5466b9b287e32a7a2ae665d7a24e3bdb2d5fa420813c63cefe8a420a1aaf3",
       "before_bytes": 13102,
-      "after_bytes": 14846
+      "after_bytes": 15004
     },
     {
       "path": "tests/results/physics-backends-20261024/pybullet-demo/acceptance.json",
@@ -496,9 +505,9 @@
     {
       "path": "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence-relocation.json",
       "before_sha256": "20c93fef443d700b4dd97720f772274ec152adadf2c989b5ed77c2aae3b5cdcb",
-      "after_sha256": "cf01709673c257ba32003a0b279adc994382a0a180f46124bacd16f177d953ab",
+      "after_sha256": "eae9905fc9be9b89cf63fa83f30489037bd6ae354d7f557d2422cbed08b0f576",
       "before_bytes": 1656,
-      "after_bytes": 1921
+      "after_bytes": 2071
     },
     {
       "path": "tests/results/scene3d-service-20261024/final-integration-823/independent/native-evidence/blender-reopen/blender.json",
@@ -510,9 +519,9 @@
     {
       "path": "tests/results/scene3d-service-20261024/final-integration-823/receipt.json",
       "before_sha256": "b795c2dec6b2ee5026dcdfb18eb1ecc569419a3a2f3b1450c5a1cf17f0b240f9",
-      "after_sha256": "08c302a81906758562e72f566c970a7c7a32fc06ad1001661a64aa370658228d",
+      "after_sha256": "4c70cea692b7eac8ed4f05fa50ac4133872cb1889717e576c5c87e577e093803",
       "before_bytes": 12351,
-      "after_bytes": 12986
+      "after_bytes": 13213
     },
     {
       "path": "tests/results/silent-video-foundations.json",
@@ -524,9 +533,17 @@
     {
       "path": "tests/test_evidence_paths.py",
       "before_sha256": "cced63cb044ff8892e19613e181758301484c7fac6d2df0a02aa821074a9522a",
-      "after_sha256": "eee5ce60b78cdc608bb7ed78a113450786b4a67bf445c3b07a05d0fa23e92fb5",
+      "after_sha256": "2dc9cabd949c177e7014627d2f7b68026a45f5218d0435cea2c5df76b2445ef1",
       "before_bytes": 3925,
-      "after_bytes": 20286
+      "after_bytes": 31553
+    },
+    {
+      "path": "tests/test_evidence_scrub.py",
+      "before_commit": "05164d7f5243fc3fb09c546d50ed617f2dfb6381",
+      "before_sha256": "aae37c24502cb7f715804de11874a10645d1ac2a4a140ff668f8e52f5b3dedba",
+      "before_bytes": 5610,
+      "after_sha256": "4c1881b994818f31cb337179ef7ceb690eec97ddad600dabb764cd85924a8ef9",
+      "after_bytes": 5704
     },
     {
       "path": "tests/test_model3d_mesh_asset.py",
