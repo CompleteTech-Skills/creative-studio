@@ -44,14 +44,19 @@ canonical inventory hash for `sha256` and exact file reads.
 An OS lock serializes writers. Creation, Save As and restore check that the
 destination filesystem accepts the sibling lock name `.<folder>.rig.lock`.
 For example, a 255-byte filename limit leaves 245 bytes for the folder name.
+An existing lock must be a regular file that the writer can open for reading
+and appending. The publisher leaves its contents intact.
 Each writer checks the opened directory identity
 and repository metadata under the lock. Reads check both before and after
 loading data. The viewer checks again before returning a preview, including
 a cache hit. Reopen the project after replacement.
 The expected revision and inventory hash (optional in Python, required over HTTP)
-are checked under that lock. A stale client gets `EDITOR3D_STALE`; no automatic
-rebase or overwrite occurs. Repeating the same transaction identifier with the
-same request returns the original acknowledged revision. Reusing an identifier
+are checked under that lock. A stale write returns HTTP 409 with
+`error.code` set to `EDITOR3D_STALE`. The `error.current` object contains the
+`repository_id`, `revision` and inventory `sha256` seen at the failed comparison.
+The server never automatically rebases or overwrites a stale edit.
+Repeating the same transaction identifier with the same request returns the
+original acknowledged revision. Reusing an identifier
 with changed content or a different base fails. A returned revision means HEAD publication finished;
 exceptions before acknowledgement retain the last valid HEAD or an inspectable
 journal. A client should reload before reapplying a rejected optimistic edit.
@@ -253,6 +258,8 @@ The same application path is available to native sampled-frame adapters.
 
 Authored transform channels remain distinct from evaluated matrices. Numeric
 fields and copied channels describe the first selected root’s authored values.
+Numeric edits and arrow nudges start from each selected root’s saved transform.
+Align to ground applies the measured vertical displacement to that same transform.
 When a parent and child are both selected, transform edits target the parent
 and preserve the child’s local channels regardless of selection order.
 Nodes controlled by constraints, socket attachments or a nonzero pivot are transform-read-only

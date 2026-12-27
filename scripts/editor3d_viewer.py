@@ -24,6 +24,7 @@ import threading
 import time
 from urllib.parse import urlsplit, unquote
 
+from editor3d_repository import EditorRepository, StaleRevision
 from rig_errors import RigError, decode_json, require, safe_path
 
 MAX_BODY = 4 * 1024 * 1024
@@ -41,7 +42,10 @@ def _public_error(error):
         message = error.report['message']
         if re.search(r'(?<!\w)/', message) or '\\' in message or isinstance(error.__cause__, OSError):
             message = 'Could not access or validate editor data.'
-        return dict(code=code, message=message)
+        report = dict(code=code, message=message)
+        if isinstance(error, StaleRevision):
+            report['current'] = error.current
+        return report
     return dict(code='EDITOR3D_VIEW_INPUT', message='Could not process the editor request.')
 
 
@@ -465,7 +469,6 @@ class EditorHandler(BaseHTTPRequestHandler):
 
 def main(argv=None):
     import argparse
-    from editor3d_repository import EditorRepository
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('repository', type=Path)
     parser.add_argument('--port', type=int, default=8767)

@@ -48,6 +48,9 @@ class EditorNativeStateTests(unittest.TestCase):
             free = deepcopy(mesh); free.update(id='free', name='Free mesh')
             free['transform']['translation'] = [-2, 0, 0]; document['nodes'].append(free)
             mesh['transform'].update(rotation=[0,0,math.sqrt(.5),math.sqrt(.5)], pivot=[1,0,0])
+        elif mode == 'rounded-offset':
+            root['transform'].update(translation=[2**29, 0, 0], scale=[2**-25] * 3)
+            mesh['transform']['translation'] = [1, 0, 0]
         elif mode == 'multi-drag':
             root['transform']['scale'] = [2, 1, 1]
             free = deepcopy(mesh)
@@ -232,6 +235,38 @@ class EditorNativeStateTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     thread.join(timeout=5)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_partial_edits_preserve_rounded_local_offset_on_reopen(self):
+        from playwright.sync_api import expect
+
+        with self.open_editor('rounded-offset') as (page, repository):
+            def check(revision, translation, rotation=(0, 0, 0, 1)):
+                expect(page.locator('#status')).to_have_text(f'Saved revision {revision}')
+                reopened = EditorRepository(repository.root).snapshot()
+                mesh = next(n for n in reopened['scene']['nodes'] if n['id'] == 'mesh')
+                self.assertEqual(mesh['transform']['translation'], translation)
+                np.testing.assert_allclose(mesh['transform']['rotation'], rotation, atol=1e-12)
+                self.assertEqual(mesh['transform']['scale'], [1, 1, 1])
+
+            # The child's world X rounds to its parent's X in double precision.
+            expect(page.get_by_label('translation X', exact=True)).to_have_value('1')
+            field = page.get_by_label('translation Y', exact=True)
+            field.fill('3')
+            field.press('Tab')
+            check(1, [1, 3, 0])
+            page.locator('#viewport').focus()
+            page.keyboard.press('Shift+ArrowDown')
+            check(2, [1, 3, 1])
+            page.click('#ground')
+            check(3, [1, 0, 1])
+
+            # A preview rotation must not supply the other two inspector angles.
+            page.evaluate("hatchEditor.objects.get('mesh').quaternion.set(.5, .5, .5, .5)")
+            field = page.get_by_label('rotation Y', exact=True)
+            field.fill('60')
+            field.press('Tab')
+            check(4, [1, 0, 1], (0, .5, 0, math.sqrt(.75)))
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_invalid_numeric_edits_restore_inspector_without_commands(self):

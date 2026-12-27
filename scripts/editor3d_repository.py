@@ -134,6 +134,15 @@ def _archive_member(archive, info, snapshot):
                  'ARCHIVE', 'Archive member length or checksum differs.')
         return bytes(result)
 
+
+class StaleRevision(RigError):
+    """The verified repository identity and HEAD at the failed comparison."""
+    def __init__(self, repository_id, head):
+        self.current = dict(repository_id=repository_id, revision=head['revision'], sha256=head['sha256'])
+        super().__init__('EDITOR3D_STALE', 'Reload and reapply against the current revision.',
+                         stage='editor3d-repository', observed=self.current)
+
+
 def _fail(code, message):
     raise RigError('EDITOR3D_' + code, message, stage='editor3d-repository')
 
@@ -342,17 +351,30 @@ def _write_metadata(path, value):
     _sync_directory(path.parent)
 
 
-def _check_lock_name(destination, private):
-    """Probe the writer's exact basename in private space on the target volume."""
+def _check_lock_name(destination, private, *, parent_fd=None):
+    """Check the writer's sibling entry without changing or replacing it."""
     name = job_lock_name(destination)
-    # The probe stays outside the repository and is cleaned up with the stage.
+    lock = name if parent_fd is not None else destination.parent / name
     try:
-        if isinstance(private, int):
-            os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=private))
-        else:
-            (Path(private) / name).touch(exist_ok=False)
+        try:
+            info = os.stat(lock, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            # Test the filesystem's name limit without leaving a public probe.
+            if isinstance(private, int):
+                os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=private))
+            else:
+                (Path(private) / name).touch(exist_ok=False)
+            return
+        _require(stat.S_ISREG(info.st_mode), 'DESTINATION', 'Repository lock must be a regular file.')
+        # Match job_lock's append/update access, without creating a missing file.
+        flags = os.O_RDWR | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        fd = os.open(lock, flags, dir_fd=parent_fd)
+        try:
+            _require(os.path.samestat(info, os.fstat(fd)), 'DESTINATION', 'Repository lock changed.')
+        finally:
+            os.close(fd)
     except OSError as exc:
-        raise RigError('EDITOR3D_DESTINATION', 'Cannot create the repository lock name.',
+        raise RigError('EDITOR3D_DESTINATION', 'Cannot use the repository lock.',
                        stage='editor3d-repository') from exc
 
 
@@ -673,7 +695,6 @@ class EditorRepository:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination = destination.parent.resolve(strict=True) / destination.name
         with tempfile.TemporaryDirectory(prefix='.editor-create-', dir=destination.parent) as temporary:
-            _check_lock_name(destination, temporary)
             stage = Path(temporary) / 'repository'; stage.mkdir(mode=0o700)
             revision = stage / 'revisions' / '00000000'; revision.mkdir(parents=True)
             bundle = _copy_closure(Path(source), revision / 'native', limits)
@@ -696,6 +717,7 @@ class EditorRepository:
             _scan(stage, limits)
             cls(stage)
             _sync_directory_tree(stage)
+            _check_lock_name(destination, temporary)
             _rename_no_replace(stage, destination)
             _sync_directory(destination.parent)
         return cls(destination)
@@ -792,8 +814,9 @@ class EditorRepository:
         _fail('REVISION', 'Unknown snapshot digest.')
 
     def _check_expected(self, head, expected_revision, expected_sha256):
-        _require(type(expected_revision) is int and expected_revision == head['revision'] and
-                 (expected_sha256 is None or expected_sha256 == head['sha256']), 'STALE', 'Reload and reapply against the current revision.')
+        if (type(expected_revision) is not int or expected_revision != head['revision'] or
+                (expected_sha256 is not None and expected_sha256 != head['sha256'])):
+            raise StaleRevision(self._metadata['id'], head)
 
     def _existing_transaction(self, head, transaction_id, request_hash, expected_revision, expected_sha256):
         for revision in range(head['revision'] + 1):
@@ -1441,10 +1464,10 @@ class EditorRepository:
             with pin(destination.parent) as parent:
                 self._check_export_parent(parent.path, identity)
                 with tempfile.TemporaryDirectory(prefix='.editor-copy-', dir=parent.path) as temporary:
-                    _check_lock_name(destination, temporary)
                     stage = Path(temporary) / 'repository'
                     _materialize_inventory(self.root, stage, files, self.limits)
                     EditorRepository(stage)._verify_all()
+                    _check_lock_name(destination, temporary)
                     _rename_no_replace(stage, destination)
         except RigError:
             raise
@@ -1480,7 +1503,6 @@ class EditorRepository:
             _require((held.st_dev, held.st_ino) == identity, 'DESTINATION', 'Save As destination parent changed.')
             self._check_export_parent(destination.parent, identity)
             with private_stage_fd(parent, prefix='.editor-copy-') as private:
-                _check_lock_name(destination, private)
                 os.mkdir('repository', mode=0o700, dir_fd=private)
                 with _stage_directory(private, ('repository',)) as stage:
                     for name, record in files.items():
@@ -1499,6 +1521,7 @@ class EditorRepository:
                     self._check_export_parent(destination.parent, identity)
                     _require(os.path.samestat(os.fstat(stage), os.stat('repository', dir_fd=private, follow_symlinks=False)),
                              'PATH', 'Save As stage changed.')
+                    _check_lock_name(destination, private, parent_fd=parent)
                     _rename_no_replace('repository', destination.name, source_dir_fd=private, destination_dir_fd=parent)
                     os.fsync(parent)
 
@@ -1701,7 +1724,6 @@ class EditorRepository:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination = destination.parent.resolve(strict=True) / destination.name
         with tempfile.TemporaryDirectory(prefix='.editor-restore-', dir=destination.parent) as temporary:
-            _check_lock_name(destination, temporary)
             stage = Path(temporary) / 'repository'; stage.mkdir()
             with zipfile.ZipFile(io.BytesIO(snapshot)) as archive:
                 for name, record in receipt['files'].items():
@@ -1721,6 +1743,7 @@ class EditorRepository:
             _require(restored._verify_all() == receipt['head'], 'HASH', 'Archive HEAD differs from receipt.')
             _require(not restored.recovery(), 'RECOVERY', 'Archive contains interrupted transactions.')
             _sync_directory_tree(stage)
+            _check_lock_name(destination, temporary)
             _rename_no_replace(stage, destination)
             _sync_directory(destination.parent)
         return cls(destination)

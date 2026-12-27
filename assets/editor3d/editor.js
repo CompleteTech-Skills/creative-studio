@@ -993,7 +993,7 @@ function inspect() {
   const channels = drag && drag.epoch === loadEpoch && drag.revision === revision &&
     drag.sha256 === sha256 && objects.get(id) === drag.records.get(id)?.object &&
     !transformReason(id) ? localTransform(object) : node.transform;
-  const euler = new THREE.Euler().setFromQuaternion(new THREE.Quaternion().fromArray(channels.rotation), "ZYX");
+  const euler = inspectorEuler(channels.rotation);
   const values = {
     translation: channels.translation,
     rotation: [euler.x, euler.y, euler.z].map(THREE.MathUtils.radToDeg),
@@ -1023,6 +1023,13 @@ function inspect() {
     2,
   );
 }
+function inspectorEuler(rotation) {
+  return new THREE.Euler().setFromQuaternion(new THREE.Quaternion().fromArray(rotation), "ZYX");
+}
+function authoredTransform(id) {
+  // Inverting a parent world matrix can lose small local offsets in the viewport.
+  return structuredClone(nodes.get(id).transform);
+}
 function numeric(kind, index, number) {
   if (!transformSelectionAllowed()) { diagnostic("Selected transforms are read-only in the native viewport."); return; }
   if (
@@ -1036,15 +1043,13 @@ function numeric(kind, index, number) {
     inspect();
     return;
   }
-  // Restore every channel before copying the unedited ones from the viewport.
   cancelDrag();
   const commands = [];
   for (const id of roots()) {
     if (nodeLocked(id)) continue;
-    const object = objects.get(id),
-      transform = localTransform(object);
+    const transform = authoredTransform(id);
     if (kind === "rotation") {
-      const e = new THREE.Euler().setFromQuaternion(object.quaternion, "ZYX");
+      const e = inspectorEuler(transform.rotation);
       e["xyz"[index]] = THREE.MathUtils.degToRad(number);
       transform.rotation = new THREE.Quaternion().setFromEuler(e).toArray();
     } else transform[kind][index] = number;
@@ -1183,7 +1188,7 @@ $("reset").onclick = () =>
   );
 $("copy").onclick = () => {
   const id = roots()[0];
-  if (id) copied = structuredClone(nodes.get(id).transform);
+  if (id) copied = authoredTransform(id);
 };
 $("paste").onclick = () => {
   if (copied)
@@ -1202,11 +1207,11 @@ $("ground").onclick = () => {
   for (const id of roots()) {
     const object = objects.get(id),
       box = new THREE.Box3().setFromObject(object),
-      worldPosition = object.getWorldPosition(new THREE.Vector3());
-    worldPosition.y -= box.min.y;
-    const local = object.parent.worldToLocal(worldPosition),
-      transform = localTransform(object);
-    transform.translation = local.toArray();
+      transform = authoredTransform(id);
+    // Only the displacement needs conversion from world to parent space.
+    const offset = new THREE.Vector3(0, -box.min.y, 0)
+      .applyMatrix3(new THREE.Matrix3().setFromMatrix4(object.parent.matrixWorld).invert());
+    transform.translation = offset.add(new THREE.Vector3().fromArray(transform.translation)).toArray();
     commands.push({ op: "set-transform", id, transform });
   }
   commit(commands);
@@ -1795,7 +1800,7 @@ window.addEventListener("keydown", (e) => {
       roots()
         .filter((id) => !nodeLocked(id))
         .map((id) => {
-          const transform = localTransform(objects.get(id));
+          const transform = authoredTransform(id);
           transform.translation[axis] += step * sign;
           return { op: "set-transform", id, transform };
         }),

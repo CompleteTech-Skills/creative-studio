@@ -826,6 +826,52 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
         with self.assertRaises(RigError):self.repo.read_file('triangle.obj',view['sha256'])
         with self.assertRaises(RigError):self.repo.snapshot()
 
+    def test_publishers_check_and_reuse_the_actual_sibling_lock(self):
+        archive = self.root / 'source.zip'
+        self.repo.archive(archive)
+        for name, publish in (
+                ('create', lambda path: EditorRepository.create(self.source, path)),
+                ('copy', self.repo.save_as),
+                ('restore', lambda path: EditorRepository.restore_archive(archive, path))):
+            with self.subTest(operation=name):
+                destination = self.root / name / 'scene'
+                lock = destination.with_name('.scene.rig.lock')
+                lock.mkdir(parents=True)
+                marker = lock / 'keep'
+                marker.write_bytes(b'foreign')
+                with self.assertRaises(RigError) as refused:
+                    publish(destination)
+                self.assertEqual(refused.exception.report['code'], 'EDITOR3D_DESTINATION')
+                self.assertFalse(destination.exists())
+                self.assertEqual(marker.read_bytes(), b'foreign')
+                marker.unlink()
+                lock.rmdir()
+
+                lock.write_bytes(b'existing lock')
+                original = lock.stat()
+                published = publish(destination)
+                self.assertEqual(published.checkpoint(0)['revision'], 0)
+                self.assertTrue(os.path.samestat(original, lock.stat()))
+                self.assertEqual(lock.read_bytes(), b'existing lock')
+
+    def test_publication_requires_update_access_to_existing_lock(self):
+        destination = self.root / 'scene'
+        lock = self.root / '.scene.rig.lock'
+        lock.write_bytes(b'preserve')
+        real_open = os.open
+
+        def deny_update(path, flags, *args, **kwargs):
+            if Path(path).name == lock.name and flags & os.O_RDWR:
+                raise PermissionError(str(lock))
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch('os.open', side_effect=deny_update), self.assertRaises(RigError) as refused:
+            EditorRepository.create(self.source, destination)
+        self.assertEqual(refused.exception.report['code'], 'EDITOR3D_DESTINATION')
+        self.assertNotIn(str(lock), str(refused.exception.report))
+        self.assertFalse(destination.exists())
+        self.assertEqual(lock.read_bytes(), b'preserve')
+
     def test_repository_lock_name_boundary(self):
         archive = self.root / 'source.zip'
         self.repo.archive(archive)

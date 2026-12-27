@@ -273,6 +273,53 @@ class EditorHttpTests(unittest.TestCase):
         request = Request(self.base + route, headers=all_headers, data=data)
         return urlopen(request, timeout=10)
 
+    def test_stale_writes_report_the_revision_compared_under_lock(self):
+        from contextlib import contextmanager
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from editor3d_repository import EditorRepository
+
+        with TemporaryDirectory() as directory:
+            repo = EditorRepository.create(ROOT / 'examples/scene3d-contracts', Path(directory) / 'saved',
+                                           identifier='shared-scene')
+            self.server.repository = repo
+            with self.fetch('/api/snapshot') as response:
+                base = json.load(response)
+            other = EditorRepository(repo.root)
+            commands = dict(schema_version=1, commands=[dict(operation='configure-world',
+                parameters=dict(properties=dict(exposure=1)))])
+            current = other.apply(0, commands, 'first')
+            writer = repo._writer
+
+            @contextmanager
+            def advance_after_unlock():
+                try:
+                    with writer():
+                        yield
+                finally:
+                    # A later HEAD lookup would now report a different revision.
+                    other.undo(1, 'second')
+
+            for route in ('commands', 'undo', 'redo'):
+                body = dict(expected_revision=base['revision'], expected_sha256=base['sha256'],
+                            transaction_id='stale-' + route)
+                if route == 'commands':
+                    body['commands'] = commands
+                if route == 'redo':
+                    body.update(expected_revision=current['revision'], expected_sha256='0' * 64)
+                with self.subTest(route=route):
+                    with patch.object(repo, '_writer', advance_after_unlock if route == 'commands' else writer), \
+                            self.assertRaises(HTTPError) as caught:
+                        self.fetch('/api/' + route, data=json.dumps(body).encode(),
+                                   headers={'Content-Type': 'application/json'})
+                    self.assertEqual(caught.exception.code, 409)
+                    error = json.load(caught.exception)['error']
+                    self.assertEqual(error['code'], 'EDITOR3D_STALE')
+                    self.assertEqual(error.get('current'), dict(repository_id='shared-scene',
+                                     revision=current['revision'], sha256=current['sha256']))
+                current = other.snapshot()
+            self.assertEqual(current['revision'], 2)
+
     def test_mutations_require_exact_hash_before_dispatch(self):
         from editor3d_repository import EditorRepository
         from tempfile import TemporaryDirectory
