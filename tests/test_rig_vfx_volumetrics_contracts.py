@@ -100,8 +100,25 @@ class Contracts(unittest.TestCase):
                 with self.subTest(field=field, number=number), self.assertRaises(RigError):
                     validate_contract(record)
 
+    def test_cli_physical_precision(self):
+        cloud = json.dumps(CLOUD)
+        splash = json.dumps(SPLASH)
+        self.check_cli_cases([
+            (cloud.replace('"scattering_albedo": 1.0', '"scattering_albedo": 0.99999999999999999'), None),
+            (cloud.replace('"scattering_albedo": 1.0', '"scattering_albedo": 1.00000000000000001'),
+             '/scattering_albedo'),
+            (cloud.replace('0.95', '0.95000000000000001'), '/anisotropy'),
+            (cloud.replace('0.95', '-0.95000000000000001'), '/anisotropy'),
+            (cloud.replace('0.95', '-9.5e-1'), None),
+            (cloud.replace('"density_scale": 1.0', '"density_scale": -1e-400'), '/density_scale'),
+            (splash.replace('[0.2]', '[1e400]'), '/frames/0/radii/0'),
+            (splash.replace('0.5', '1.00000000000000001'), None),
+            (splash.replace('[0.2]', '[0.99999999999999999]'), None),
+            (splash.replace('[[0, 0, 0]]', '[[0, -0.99999999999999999, 0]]'), None),
+            (splash.replace('[[1, 0, 0]]', '[[9007199254740993.0, 0, 0]]'), None),
+        ])
+
     def test_cli_integer_precision(self):
-        script = Path(__file__).resolve().parents[1] / 'scripts' / 'vfx_volumetrics.py'
         cloud = json.dumps(CLOUD)
         splash = json.dumps(SPLASH)
         cases = [
@@ -114,6 +131,10 @@ class Contracts(unittest.TestCase):
             (cloud.replace('"seed": 4', '"seed": 9007199254740993'), None),
             (splash.replace('"frame": 1', '"frame": 10e-1'), None),
         ]
+        self.check_cli_cases(cases)
+
+    def check_cli_cases(self, cases):
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'vfx_volumetrics.py'
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'spec.json'
             for payload, asset in cases:

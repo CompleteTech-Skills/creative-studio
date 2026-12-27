@@ -1,17 +1,45 @@
 """Inspect and validate declarative cloud and particle contracts offline."""
 import argparse
+from decimal import Decimal, InvalidOperation
 import json
+import math
+import operator
 import sys
 from pathlib import Path
 
 from rig_errors import RigError, decode_json, require
-from vfx_volumetrics_contracts import DEFAULT_LIMITS, KINDS, STAGE, VERSION, validate_contract
+from vfx_volumetrics_contracts import (DEFAULT_LIMITS, KINDS, STAGE, VERSION,
+                                       _preflight, schemas, validate_contract)
 
 
 def capabilities():
     return dict(schema_version=1, implementation_version=VERSION, contracts=list(KINDS),
                 limits=dict(DEFAULT_LIMITS), implemented=['contract-validation'],
                 not_implemented=['simulation', 'compositor', 'cache-writing'], network_calls=False)
+
+
+def _normalize_numbers(value, schema, path=''):
+    """Check decimal tokens against the v1 schema before rounding to native floats."""
+    if isinstance(value, dict) and 'properties' in schema:
+        for key, child in schema['properties'].items():
+            if key in value:
+                value[key] = _normalize_numbers(value[key], child, f'{path}/{key}')
+    elif isinstance(value, list) and 'items' in schema:
+        for index, item in enumerate(value):
+            value[index] = _normalize_numbers(item, schema['items'], f'{path}/{index}')
+    elif isinstance(value, Decimal):
+        for key, compare in (('minimum', operator.ge), ('maximum', operator.le),
+                             ('exclusiveMinimum', operator.gt)):
+            if key in schema:
+                require(compare(value, Decimal(str(schema[key]))), 'VFX_VOLUMETRICS_CONTRACT',
+                        'Number outside bounds.', stage=STAGE, asset=path)
+        native = float(value)
+        require(math.isfinite(native), 'VFX_VOLUMETRICS_JSON', 'Number must be finite.', stage=STAGE, asset=path)
+        if schema.get('type') == 'integer':
+            require(native.is_integer() and value == Decimal.from_float(native),
+                    'VFX_VOLUMETRICS_CONTRACT', 'Expected an exact integer.', stage=STAGE, asset=path)
+        return native
+    return value
 
 
 def validate_file(path):
@@ -24,10 +52,14 @@ def validate_file(path):
             'Input exceeds the byte limit.', stage=STAGE)
 
     try:
-        # Keep rounded floats distinct from exact integers through preflight and schema checks.
-        value = decode_json(payload, max_bytes=DEFAULT_LIMITS['input_bytes'], mark_rounded_integers=True)
-    except RigError as exc:
+        value = decode_json(payload, max_bytes=DEFAULT_LIMITS['input_bytes'], parse_float=Decimal)
+    except (RigError, InvalidOperation) as exc:
         raise RigError('VFX_VOLUMETRICS_JSON', 'Invalid JSON.', stage=STAGE) from exc
+    if isinstance(value, dict) and value.get('kind') in KINDS:
+        # Bound particle arrays before visiting their elements. Validation rechecks
+        # voxel products once decimal dimensions have become native numbers.
+        _preflight(value)
+        _normalize_numbers(value, schemas()[value['kind'] + '.schema.json'])
     validate_contract(value)
     return dict(ok=True, schema_version=1, kind=value['kind'], contract_valid=True,
                 simulated=False, network_calls=False)
