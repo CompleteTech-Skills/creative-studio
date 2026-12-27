@@ -321,6 +321,22 @@ class SetupPoseTests(SpineCase):
                          list(canvas.getbbox()))
         self.assertEqual(tree(self.run_dir), before)
 
+    def test_svg_layers_export_in_order_with_the_original_manifest_digest(self):
+        from vector_svg_decomp import convert_svg
+
+        source = self.home / 'layers.svg'
+        source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">'
+                          '<rect id="torso" width="16" height="16"/>'
+                          '<rect id="badge" width="4" height="4" fill="red"/></svg>', encoding='utf-8')
+        run = self.home / 'layers'
+        convert_svg(source, run)
+        digest = file_sha(run / 'decomposition.json')
+        code, _, stderr = self.command(source=run)
+        self.assertEqual(code, 0, stderr)
+        document, report = self.read()
+        self.assertEqual([slot['name'] for slot in document['slots']], ['torso', 'badge'])
+        self.assertEqual(report['source']['decomposition_sha256'], digest)
+
     def test_bones_convert_pixel_pivots_to_y_up(self):
         self.command()
         document, report = self.read()

@@ -46,7 +46,7 @@ def completed_process_capture_schedule():
             child.wait(timeout=10)
         except subprocess.TimeoutExpired:
             child.kill()
-            child.wait(timeout=5)
+            child.wait(timeout=30)
             raise
         return child
 

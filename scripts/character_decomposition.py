@@ -32,6 +32,15 @@ from extract_strip_frames import atomic_json
 MAX_JSON_BYTES = 64 * 1024 * 1024
 
 
+class NoVisiblePixelsError(ValueError):
+    """A proposed component owns no pixels after foreground and overlap checks."""
+
+    def __init__(self, component_id, z_index):
+        self.z_index = z_index
+        super().__init__(f'component has no supported visible pixels: {component_id}; '
+                         'remove the hidden-only proposal or provide visible geometry')
+
+
 def _read_json_bytes(path):
     with Path(path).open('rb') as stream:
         payload = stream.read(MAX_JSON_BYTES + 1)
@@ -162,7 +171,7 @@ def _extract(root, source, annotation, foreground_mask, previous=None, corrected
         occluded_by = [identifier for identifier, mask in masks.items() if count(intersect(proposed, mask))]
         if not count(visible):
             # Completely hidden components cannot be claimed as extracted observed artwork.
-            raise ValueError('component has no supported visible pixels: ' + record['id'] + '; remove the hidden-only proposal or provide visible geometry')
+            raise NoVisiblePixelsError(record['id'], record['z_index'])
         if count(shared):
             record['occlusion']['status'] = 'partial'
             record['occlusion']['occluded_by'] = sorted(set(record['occlusion']['occluded_by']) | set(occluded_by))

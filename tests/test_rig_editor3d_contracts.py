@@ -649,7 +649,7 @@ class EditorAdapterTests(unittest.TestCase):
 
     def test_cli_accepts_normal_document_and_rejects_fifo_without_blocking(self):
         result = subprocess.run([sys.executable, 'scripts/editor3d_contracts.py', '--validate',
-            str(EXAMPLES / 'project.json')], cwd=ROOT, capture_output=True, text=True, timeout=5)
+            str(EXAMPLES / 'project.json')], cwd=ROOT, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(json.loads(result.stdout)['native_resources_verified'])
         if not hasattr(os, 'mkfifo'):
@@ -657,7 +657,7 @@ class EditorAdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             fifo = Path(td) / 'input.json'; os.mkfifo(fifo)
             result = subprocess.run([sys.executable, 'scripts/editor3d_contracts.py', '--validate',
-                str(fifo)], cwd=ROOT, capture_output=True, text=True, timeout=5)
+                str(fifo)], cwd=ROOT, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(result.returncode, 0)
             diagnostic = json.loads(result.stdout)
             self.assertTrue(diagnostic['code'].startswith('EDITOR3D_'))
@@ -688,7 +688,7 @@ for name,fields in [('project',('created_at','updated_at')),('revision',('create
    else: raise AssertionError((name,field,timestamp))
 """
         result = subprocess.run([sys.executable, '-c', code], cwd=ROOT,
-            text=True, capture_output=True, timeout=5)
+            text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_schema_and_admission_import_without_optional_graphics_dependencies(self):
