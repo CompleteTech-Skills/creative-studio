@@ -86,7 +86,7 @@ def publish_checked_directory(destination, build_files):
     committed = False
     receipt = None
     try:
-        with pinned_directory_fd(destination.parent) as parent:
+        with pinned_directory_fd(destination.parent, search_only=True) as parent:
             try:
                 os.stat(destination.name, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError:

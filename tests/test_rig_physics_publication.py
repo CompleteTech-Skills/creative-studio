@@ -49,14 +49,24 @@ class PublicationTests(unittest.TestCase):
     def test_search_only_ancestor(self):
         run = self.root / 'run'
         run.mkdir(mode=0o700)
-        occupied = run / 'occupied'
-        occupied.mkdir()
-        (occupied / 'existing').write_bytes(b'keep')
         self.addCleanup(self.root.chmod, 0o700)
         self.root.chmod(0o100)
+        self.check_destinations(run)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() != 0,
+                         'requires unprivileged Linux permissions')
+    def test_write_search_only_parent(self):
+        self.addCleanup(self.root.chmod, 0o700)
+        self.root.chmod(0o300)
+        self.check_destinations(self.root)
+
+    def check_destinations(self, parent):
+        occupied = parent / 'occupied'
+        occupied.mkdir()
+        (occupied / 'existing').write_bytes(b'keep')
 
         with self.subTest(destination='fresh'):
-            self.dest = run / 'out'
+            self.dest = parent / 'out'
             report = self.export()
             self.assertEqual(report['destination'], str(self.dest))
             self.assertTrue((self.dest / 'transforms.json').is_file())
@@ -149,9 +159,9 @@ class PublicationTests(unittest.TestCase):
                 self.assertFalse(self.dest.exists())
 
     def test_dangling_link_at_admission_prevents_staging(self):
-        def pin(path):
+        def pin(path, **kwargs):
             self.dest.symlink_to('missing')
-            return atomic_publish.pinned_directory_fd(path)
+            return atomic_publish.pinned_directory_fd(path, **kwargs)
 
         with patch.object(publication, 'pinned_directory_fd', side_effect=pin):
             with self.assertRaises(physics.BackendError) as error:

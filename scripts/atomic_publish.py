@@ -379,7 +379,7 @@ def macos_system_path(path):
 
 
 @contextmanager
-def _pinned_directory_common(path):
+def _pinned_directory_common(path, *, search_only=False):
     """Open every existing path component without following symbolic links.
 
     The borrowed descriptor is valid only inside this context. Do not call
@@ -394,15 +394,16 @@ def _pinned_directory_common(path):
     if any(part == '..' for part in path.parts):
         raise ValueError('pinned directory path must not contain parent traversal')
     path = macos_system_path(path)
-    # Traversal needs only search permission. Keep the borrowed leaf readable.
+    # Traversal needs only search permission. The leaf stays readable by default.
     parts = path.parts[1:]
     search = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', os.O_RDONLY))
     flags = os.O_DIRECTORY | os.O_NOFOLLOW
-    descriptor = os.open('/', flags | (search if parts else os.O_RDONLY))
+    leaf_access = search if search_only else os.O_RDONLY
+    descriptor = os.open('/', flags | (search if parts else leaf_access))
     error = None
     try:
         for index, part in enumerate(parts, 1):
-            access = os.O_RDONLY if index == len(parts) else search
+            access = leaf_access if index == len(parts) else search
             child = os.open(part, flags | access, dir_fd=descriptor)
             previous, descriptor = descriptor, child
             # Transfer ownership before closing: even if close reports failure,
@@ -431,8 +432,11 @@ def pinned_directory(path):
 
 
 @contextmanager
-def pinned_directory_fd(path):
+def pinned_directory_fd(path, *, search_only=False):
     """Lend a parent directory FD on POSIX without requiring procfs paths.
+
+    Set search_only for relative operations that need neither listing nor
+    syncing the parent. This uses O_PATH or O_SEARCH where available.
 
     The single canonical no-follow component walk is shared with the existing
     Linux adapter. Callers retain descriptor-relative I/O on macOS; this does not
@@ -440,7 +444,7 @@ def pinned_directory_fd(path):
     """
     if not private_stage_fd_supported():
         raise OSError(errno.ENOTSUP, 'descriptor-only parent pinning is unavailable')
-    with _pinned_directory_common(path) as descriptor:
+    with _pinned_directory_common(path, search_only=search_only) as descriptor:
         yield descriptor
 
 
