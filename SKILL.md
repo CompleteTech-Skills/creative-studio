@@ -90,3 +90,7 @@ Read [3D foundations](references/3d-foundations.md) before authoring separately 
 - Use [studio gaffer rigs](references/lookdev-gaffer.md) to size and power lights from a subject's world bounding box.
 
 Preserve Y-up/meters/XYZW conventions and all existing 2D semantics; use explicit 2D/3D adapters. Structural validation never proves payload availability, execution or approval. Final cinematic media require independently verified zero audio streams.
+
+## Music
+
+See [MIDI sequences, synth patches and score arrangements](references/midi-contracts.md) for record formats and validation.

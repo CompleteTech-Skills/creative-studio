@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "kind": "midi-sequence-spec",
+  "id": "night-shift",
+  "version": "1.0.0",
+  "conventions": {
+    "time_zero": "tick-0-is-second-0",
+    "tempo": "quarter-notes-per-minute-as-whole-microseconds-per-quarter",
+    "middle_c": 60,
+    "channels": "0-to-15",
+    "programs": "0-to-127",
+    "note_end": "first-tick-after-the-note"
+  },
+  "ppqn": 480,
+  "length_ticks": 3840,
+  "tempo_events": [
+    {"tick": 0, "bpm": 120}
+  ],
+  "time_signatures": [
+    {"tick": 0, "numerator": 4, "denominator": 4}
+  ],
+  "keys": [
+    {"tick": 0, "tonic": "D", "scale": "dorian"}
+  ],
+  "tracks": [
+    {
+      "id": "bell",
+      "name": "Bell melody",
+      "notes": [
+        {"tick": 480, "duration_ticks": 720, "channel": 0, "pitch": 81, "velocity": 96},
+        {"tick": 1200, "duration_ticks": 240, "channel": 0, "pitch": 83, "velocity": 80},
+        {"tick": 1440, "duration_ticks": 480, "channel": 0, "pitch": 84, "velocity": 100},
+        {"tick": 1920, "duration_ticks": 960, "channel": 0, "pitch": 83, "velocity": 104},
+        {"tick": 2880, "duration_ticks": 480, "channel": 0, "pitch": 79, "velocity": 84},
+        {"tick": 3360, "duration_ticks": 480, "channel": 0, "pitch": 76, "velocity": 72}
+      ],
+      "controls": [],
+      "programs": [
+        {"tick": 0, "channel": 0, "program": 10}
+      ]
+    },
+    {
+      "id": "pluck",
+      "name": "Plucked arpeggio",
+      "notes": [
+        {"tick": 0, "duration_ticks": 240, "channel": 1, "pitch": 74, "velocity": 90},
+        {"tick": 240, "duration_ticks": 240, "channel": 1, "pitch": 77, "velocity": 64},
+        {"tick": 480, "duration_ticks": 240, "channel": 1, "pitch": 81, "velocity": 64},
+        {"tick": 720, "duration_ticks": 240, "channel": 1, "pitch": 77, "velocity": 64},
+        {"tick": 960, "duration_ticks": 240, "channel": 1, "pitch": 84, "velocity": 90},
+        {"tick": 1200, "duration_ticks": 240, "channel": 1, "pitch": 81, "velocity": 64},
+        {"tick": 1440, "duration_ticks": 240, "channel": 1, "pitch": 77, "velocity": 64},
+        {"tick": 1680, "duration_ticks": 240, "channel": 1, "pitch": 74, "velocity": 64},
+        {"tick": 1920, "duration_ticks": 240, "channel": 1, "pitch": 74, "velocity": 90},
+        {"tick": 2160, "duration_ticks": 240, "channel": 1, "pitch": 79, "velocity": 64},
+        {"tick": 2400, "duration_ticks": 240, "channel": 1, "pitch": 83, "velocity": 64},
+        {"tick": 2640, "duration_ticks": 240, "channel": 1, "pitch": 79, "velocity": 64},
+        {"tick": 2880, "duration_ticks": 240, "channel": 1, "pitch": 77, "velocity": 90},
+        {"tick": 3120, "duration_ticks": 240, "channel": 1, "pitch": 79, "velocity": 64},
+        {"tick": 3360, "duration_ticks": 240, "channel": 1, "pitch": 83, "velocity": 64},
+        {"tick": 3600, "duration_ticks": 240, "channel": 1, "pitch": 86, "velocity": 64}
+      ],
+      "controls": [],
+      "programs": [
+        {"tick": 0, "channel": 1, "program": 24}
+      ]
+    },
+    {
+      "id": "organ",
+      "name": "Chords",
+      "notes": [
+        {"tick": 0, "duration_ticks": 1920, "channel": 2, "pitch": 62, "velocity": 70},
+        {"tick": 0, "duration_ticks": 1920, "channel": 2, "pitch": 65, "velocity": 70},
+        {"tick": 0, "duration_ticks": 1920, "channel": 2, "pitch": 69, "velocity": 70},
+        {"tick": 0, "duration_ticks": 1920, "channel": 2, "pitch": 72, "velocity": 70},
+        {"tick": 1920, "duration_ticks": 1920, "channel": 2, "pitch": 59, "velocity": 70},
+        {"tick": 1920, "duration_ticks": 1920, "channel": 2, "pitch": 62, "velocity": 70},
+        {"tick": 1920, "duration_ticks": 1920, "channel": 2, "pitch": 65, "velocity": 70},
+        {"tick": 1920, "duration_ticks": 1920, "channel": 2, "pitch": 67, "velocity": 70}
+      ],
+      "controls": [
+        {"tick": 0, "channel": 2, "controller": 7, "value": 100}
+      ],
+      "programs": [
+        {"tick": 0, "channel": 2, "program": 19}
+      ]
+    },
+    {
+      "id": "bass",
+      "name": "Bass",
+      "notes": [
+        {"tick": 0, "duration_ticks": 720, "channel": 3, "pitch": 38, "velocity": 110},
+        {"tick": 720, "duration_ticks": 240, "channel": 3, "pitch": 38, "velocity": 84},
+        {"tick": 960, "duration_ticks": 480, "channel": 3, "pitch": 45, "velocity": 96},
+        {"tick": 1440, "duration_ticks": 480, "channel": 3, "pitch": 41, "velocity": 96},
+        {"tick": 1920, "duration_ticks": 720, "channel": 3, "pitch": 43, "velocity": 110},
+        {"tick": 2640, "duration_ticks": 240, "channel": 3, "pitch": 43, "velocity": 84},
+        {"tick": 2880, "duration_ticks": 480, "channel": 3, "pitch": 50, "velocity": 96},
+        {"tick": 3360, "duration_ticks": 480, "channel": 3, "pitch": 45, "velocity": 96}
+      ],
+      "controls": [],
+      "programs": [
+        {"tick": 0, "channel": 3, "program": 38}
+      ]
+    },
+    {
+      "id": "drums",
+      "name": "Drums",
+      "notes": [
+        {"tick": 0, "duration_ticks": 120, "channel": 9, "pitch": 36, "velocity": 112},
+        {"tick": 0, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 88},
+        {"tick": 240, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 56},
+        {"tick": 480, "duration_ticks": 120, "channel": 9, "pitch": 38, "velocity": 104},
+        {"tick": 480, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 88},
+        {"tick": 720, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 56},
+        {"tick": 960, "duration_ticks": 120, "channel": 9, "pitch": 36, "velocity": 112},
+        {"tick": 960, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 88},
+        {"tick": 1200, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 56},
+        {"tick": 1440, "duration_ticks": 120, "channel": 9, "pitch": 38, "velocity": 104},
+        {"tick": 1440, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 88},
+        {"tick": 1680, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 56},
+        {"tick": 1920, "duration_ticks": 120, "channel": 9, "pitch": 36, "velocity": 112},
+        {"tick": 1920, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 88},
+        {"tick": 2160, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 56},
+        {"tick": 2400, "duration_ticks": 120, "channel": 9, "pitch": 38, "velocity": 104},
+        {"tick": 2400, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 88},
+        {"tick": 2640, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 56},
+        {"tick": 2880, "duration_ticks": 120, "channel": 9, "pitch": 36, "velocity": 112},
+        {"tick": 2880, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 88},
+        {"tick": 3120, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 56},
+        {"tick": 3360, "duration_ticks": 120, "channel": 9, "pitch": 38, "velocity": 104},
+        {"tick": 3360, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 88},
+        {"tick": 3600, "duration_ticks": 60, "channel": 9, "pitch": 42, "velocity": 56}
+      ],
+      "controls": [],
+      "programs": [
+        {"tick": 0, "channel": 9, "program": 0}
+      ]
+    }
+  ],
+  "beat_grid": null
+}
