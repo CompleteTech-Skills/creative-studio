@@ -15,6 +15,12 @@ import lookdev_udim as u
 import lookdev_textures as t
 
 
+CAN_READ_TILES = (os.name == 'posix' and os.open in os.supports_dir_fd and
+                  hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY'))
+requires_tile_reads = unittest.skipUnless(
+    CAN_READ_TILES, 'descriptor-relative no-follow open unavailable')
+
+
 def image(mode='RGB', size=(2, 2)):
     out = io.BytesIO()
     Image.new(mode, size).save(out, format='PNG')
@@ -44,6 +50,7 @@ class UdimTests(unittest.TestCase):
             self.verify(**kwargs)
         self.assertEqual(context.exception.report['code'], code)
 
+    @requires_tile_reads
     def test_sparse_tiles_feed_atlas_in_sorted_order(self):
         self.add(1011)
         self.add(1002)
@@ -51,6 +58,7 @@ class UdimTests(unittest.TestCase):
         self.assertEqual(list(tiles), [1002, 1011])
         self.assertEqual(t.atlas_udim(tiles)['missing_tiles'], [1001, 1012])
 
+    @requires_tile_reads
     def test_upper_boundary_tile_feeds_atlas(self):
         self.add(1100)
         self.add(1001)
@@ -62,11 +70,20 @@ class UdimTests(unittest.TestCase):
         self.assertEqual(atlas['uv_scale'], [0.1, 0.1])
         self.assertNotIn(1100, atlas['missing_tiles'])
 
+    def test_unsupported_platform_rejects_valid_manifest(self):
+        self.add(1001)
+        if CAN_READ_TILES:
+            with mock.patch.object(u.os, 'supports_dir_fd', set()):
+                self.error('UDIM_PLATFORM')
+        else:
+            self.error('UDIM_PLATFORM')
+
     def test_duplicate_id(self):
         self.add(1001)
         self.manifest['tiles'].append(dict(self.manifest['tiles'][0]))
         self.error('UDIM_MANIFEST')
 
+    @requires_tile_reads
     def test_missing_and_changed(self):
         self.add(1001)
         path = self.root / 'maps/tile.1001.png'
@@ -75,6 +92,7 @@ class UdimTests(unittest.TestCase):
         path.write_bytes(image(size=(3, 2)))
         self.error('UDIM_HASH')
 
+    @requires_tile_reads
     def test_incompatible_channels_dimensions_and_format(self):
         self.add(1001)
         jpeg = io.BytesIO()
@@ -92,14 +110,16 @@ class UdimTests(unittest.TestCase):
 
     def test_paths_and_ids(self):
         self.add(1001)
-        for pattern in ('../<UDIM>.png', '/<UDIM>.png', 'x.png', '<UDIM><UDIM>.png'):
+        for pattern, code in (('../<UDIM>.png', 'LOOKDEV_PATH'), ('/<UDIM>.png', 'LOOKDEV_PATH'),
+                              ('x.png', 'UDIM_MANIFEST'), ('<UDIM><UDIM>.png', 'UDIM_MANIFEST')):
             self.manifest['pattern'] = pattern
             with self.subTest(pattern=pattern):
-                with self.assertRaises(RigError): self.verify()
+                self.error(code)
         self.manifest['pattern'] = 'maps/tile.<UDIM>.png'
         self.manifest['tiles'][0]['id'] = 1101
         self.error('UDIM_MANIFEST')
 
+    @requires_tile_reads
     def test_role_encoding_and_memory_limit(self):
         self.add(1001)
         self.add(1002)
@@ -108,9 +128,13 @@ class UdimTests(unittest.TestCase):
         self.manifest['encoding'] = 'srgb'
         for number in range(1003, 1008): self.add(number)
         self.error('UDIM_LIMIT', limits=t.Limits(working_bytes=400))
+
+    def test_invalid_role_type(self):
+        self.add(1001)
         self.manifest['role'] = []
         self.error('UDIM_MANIFEST')
 
+    @requires_tile_reads
     def test_symlink_rejected(self):
         self.add(1001)
         path = self.root / 'maps/tile.1001.png'
@@ -119,9 +143,7 @@ class UdimTests(unittest.TestCase):
         except OSError: self.skipTest('symlinks unavailable')
         self.error('UDIM_FILE')
 
-    @unittest.skipUnless(os.name == 'posix' and os.open in os.supports_dir_fd and
-                         hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY'),
-                         'descriptor-relative no-follow open unavailable')
+    @requires_tile_reads
     def test_descriptor_failures_are_reported_and_acquired_descriptors_closed(self):
         self.add(1001)
         original_open, original_dup, original_close = os.open, os.dup, os.close
