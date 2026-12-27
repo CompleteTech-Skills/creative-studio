@@ -111,6 +111,37 @@ class Rig2DBridgeTests(unittest.TestCase):
                 self.assertTrue(np.any(np.asarray(image)[:,:,3]==128))
         bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
 
+    def test_textured_bridge_deadline_includes_texture_decoding(self):
+        import rig_render
+        from test_rig_render import BLUE, GREEN, RED, card_rig, texture
+        original_decode=rig_render._decode_rgba
+        for case,colors,step,expected_decodes in (
+            ('between-images',(RED,GREEN,BLUE),.6,2),
+            ('after-last-image',(RED,),2.,1),
+        ):
+            with self.subTest(case=case):
+                card=card_rig(*[(i*.1,texture([color]),{}) for i,color in enumerate(colors)])
+                with patch('rig_test_helpers.test_geometry',return_value=card.geometry):
+                    self.rig=fixture(self.home,name=f'timeout-{case}')
+                self.rig.manifest['limits']['timeout_seconds']=1
+                hatch.atomic(self.rig.root/'rig.json',self.rig.manifest)
+                now=[0.]
+                def slow_decode(data,size):
+                    result=original_decode(data,size)
+                    now[0]+=step
+                    return result
+                output=self.home/f'bridge-timeout-{case}'
+                with patch.object(bridge.clock,'monotonic',side_effect=lambda:now[0]), \
+                        patch.object(rig_render,'_decode_rgba',side_effect=slow_decode) as decode, \
+                        patch.object(rig_render,'_frame_bounds',side_effect=AssertionError('bounds ran after timeout')):
+                    with self.assertRaises(RigError) as caught:
+                        bridge.render_bridge(self.rig.root,output,profile=self.profile,job='base',clip='bend',
+                                             expected_rig_sha256=rig_signature(self.rig.manifest),width=64,height=64)
+                self.assertEqual(caught.exception.report['code'],'RIG_BRIDGE_TIMEOUT')
+                self.assertEqual(decode.call_count,expected_decodes)
+                self.assertFalse(output.exists())
+                self.assertFalse(list(self.home.glob('.rig-2d-*')))
+
     def test_bridge_releases_bounds_positions_before_next_deformation(self):
         import rig_render
         import rig_skinning

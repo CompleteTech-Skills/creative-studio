@@ -216,8 +216,8 @@ class RigTextureRenderTests(unittest.TestCase):
                 self.assertTrue(np.all(np.asarray(out)[10:88,59,3]==expected))
 
     def test_bilinear_mask_preserves_exact_halfway_weight_at_integral_texel_coordinate(self):
-        # Center column of a 65x65 or 129x129 front-facing card lands at exact texel coordinate 16.
-        for size in (65,129):
+        # Center column of a front-facing card at odd sizes lands at exact texel coordinate 16.
+        for size in (65,69,95,129):
             mid=size//2
             for reverse in (False,True):
                 row=([RED]*16+[CLEAR]*16) if reverse else ([CLEAR]*16+[RED]*16)
@@ -231,6 +231,32 @@ class RigTextureRenderTests(unittest.TestCase):
                         rows=np.flatnonzero(alpha[:,opaque_col]==255)
                         self.assertGreater(len(rows),size*7//10)
                         self.assertTrue(np.all(alpha[rows,mid]==expected))
+        # Genuine varying UV offsets away from the tie must not be snapped to 0.5.
+        for size,reverse,shift in ((69,True,1e-12),(95,False,-1e-12)):
+            mid=size//2
+            row=([RED]*16+[CLEAR]*16) if reverse else ([CLEAR]*16+[RED]*16)
+            opaque_col=mid-1 if reverse else mid+1
+            with self.subTest(case='genuine-offset',size=size,reverse=reverse):
+                rig=card_rig((0,texture(row),dict(alphaMode='MASK',alphaCutoff=.5)),
+                             sampler=dict(magFilter=9729,wrapS=33071,wrapT=33071))
+                mesh=rig.geometry.meshes[0]
+                mesh.attributes['TEXCOORD_0']=mesh.attributes['TEXCOORD_0'].astype(np.float64)+[shift,0.]
+                alpha=np.asarray(render_rig_preview(rig,width=size,height=size,camera='front',transparent=True))[:,:,3]
+                rows=np.flatnonzero(alpha[:,opaque_col]==255)
+                self.assertGreater(len(rows),size*7//10)
+                self.assertTrue(np.all(alpha[rows,mid]==0))
+        # Constant U coordinates remain exact and are not snapped across the tie.
+        for reverse,u_value,expected in ((False,.5,255),(True,.5,255),
+                                         (False,np.nextafter(.5,0.),0),(True,np.nextafter(.5,1.),0)):
+            row=([RED]*16+[CLEAR]*16) if reverse else ([CLEAR]*16+[RED]*16)
+            with self.subTest(case='constant-uv',reverse=reverse,u=u_value):
+                rig=card_rig((0,texture(row),dict(alphaMode='MASK',alphaCutoff=.5)),
+                             sampler=dict(magFilter=9729,wrapS=33071,wrapT=33071))
+                mesh=rig.geometry.meshes[0]
+                mesh.attributes['TEXCOORD_0']=np.full((4,2),u_value,dtype=np.float64)
+                alpha=np.asarray(render_rig_preview(rig,width=69,height=69,camera='front',transparent=True))[:,:,3]
+                if expected:self.assertTrue(np.all(alpha[10:58,10:58]==255))
+                else:self.assertFalse(np.any(alpha))
         # Row 73 of a 150x150 front-facing card (center 73.5 = 150 * 0.49) lands at V = 0.5 (texel 16).
         for reverse in (False,True):
             column=[[RED]]*16+[[CLEAR]]*16 if reverse else [[CLEAR]]*16+[[RED]]*16
@@ -834,6 +860,33 @@ class RigRenderTests(unittest.TestCase):
     def test_frame_memory_budget_fails_before_allocation(self):
         self.rig.manifest['limits']['memory_bytes']=4096
         with self.assertRaises(RigError):render_frame_sequence(self.rig,Path(self.temp.name)/'big',clip='bend',fps=60,width=2048,height=2048)
+
+    def test_frame_sequence_deadline_includes_texture_decoding(self):
+        original_decode=rig_render._decode_rgba
+        for case,colors,step,expected_decodes in (
+            ('between-images',(RED,GREEN,BLUE),.6,2),
+            ('after-last-image',(RED,),2.,1),
+        ):
+            with self.subTest(case=case):
+                rig=card_rig(*[(i*.1,texture([color]),{}) for i,color in enumerate(colors)])
+                rig.manifest.update(id='cards',source=self.rig.manifest['source'])
+                rig.manifest['limits']['timeout_seconds']=1
+                pose=neutral_pose(rig.skeleton)
+                rig.clips['static']=clip_from_poses(rig,'static',[0.,1.],[pose,pose])
+                now=[0.]
+                def slow_decode(data,size):
+                    result=original_decode(data,size)
+                    now[0]+=step
+                    return result
+                output=Path(self.temp.name)/f'timeout-{case}'
+                with patch.object(rig_render.clock,'monotonic',side_effect=lambda:now[0]), \
+                        patch.object(rig_render,'_decode_rgba',side_effect=slow_decode) as decode, \
+                        patch.object(rig_render,'_frame_bounds',side_effect=AssertionError('bounds ran after timeout')):
+                    with self.assertRaises(RigError) as caught:
+                        render_frame_sequence(rig,output,clip='static',fps=1,width=64,height=64,camera='front')
+                self.assertEqual(caught.exception.report['code'],'RIG_RENDER_TIMEOUT')
+                self.assertEqual(decode.call_count,expected_decodes)
+                self.assertFalse(output.exists())
 
     def test_frame_sequence_releases_bounds_positions_before_next_deformation(self):
         class TrackedArray(np.ndarray):

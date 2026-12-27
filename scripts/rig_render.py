@@ -92,27 +92,30 @@ class _Surface:
         minified=np.linalg.norm(gradient,axis=1).max()>1
         x,y=texels.T
         sx,sy=divisor
+        tx,ty=np.broadcast_to(tolerance,2)
         if self.sampler.get('minFilter' if minified else 'magFilter') in _NEAREST_FILTERS:
-            tx,ty=np.broadcast_to(tolerance,2)
             def nearest(position,scale,bound):
                 coord=position/scale
                 rounded=np.rint(coord)
                 return np.where((coord<rounded)&(rounded-coord<=bound),rounded,np.floor(coord))
             value=self._texels(nearest(x,sx,tx),nearest(y,sy,ty))
         else:
-            # Start at the nearer texel center. Use the unscaled offset near
-            # texel centers so small alpha weights keep full precision, and the
-            # divided fractional distance elsewhere so integral coordinates keep
-            # exact 0.5 halfway weights without scaled-center rounding error.
-            def neighbors(position,scale):
+            # Start at the nearer texel center. Resolve integral ties within the
+            # interpolation error bound so exact 0.5 halfway weights survive
+            # rounding. Use the unscaled offset near texel centers so small
+            # alpha weights keep full precision, and the divided fractional
+            # distance elsewhere without scaled-center rounding error.
+            def neighbors(position,scale,bound):
                 coord=position/scale
+                rounded=np.rint(coord)
+                coord=np.where(np.abs(coord-rounded)<=bound,rounded,coord)
                 center=np.floor(coord)
                 frac=coord-center-.5
                 offset=position-(center+.5)*scale
                 delta=np.where(np.abs(frac)<.25,offset/scale,frac)
                 return center,center+np.sign(delta),np.abs(delta)[:,None]
-            x0,x1,fx=neighbors(x,sx)
-            y0,y1,fy=neighbors(y,sy)
+            x0,x1,fx=neighbors(x,sx,tx)
+            y0,y1,fy=neighbors(y,sy,ty)
             top=self._texels(x0,y0);top+=(self._texels(x1,y0)-top)*fx
             bottom=self._texels(x0,y1);bottom+=(self._texels(x1,y1)-bottom)*fx
             value=top+(bottom-top)*fy
@@ -233,11 +236,13 @@ def _convert_rgba(image):
     return pixels
 
 
-def _load_surfaces(rig,*,sizes=None,memory_bytes=None):
+def _load_surfaces(rig,*,sizes=None,memory_bytes=None,check_deadline=None):
     geometry=rig.geometry;materials=_textured_materials(geometry);images={};surfaces={}
     if sizes is None:sizes=_texture_sizes(rig,materials.values(),memory_bytes=memory_bytes)
     for index,source in materials.items():
-        if source not in images:images[source]=_decode_rgba(geometry.images[source].data,sizes[source])
+        if source not in images:
+            if check_deadline is not None:check_deadline()
+            images[source]=_decode_rgba(geometry.images[source].data,sizes[source])
         material=geometry.materials[index];pbr=material['pbrMetallicRoughness'];info=pbr['baseColorTexture']
         texture=geometry.textures[info['index']];transform=info.get('extensions',{}).get('KHR_texture_transform',{})
         surfaces[index]=_Surface(images[source],np.asarray(pbr.get('baseColorFactor',[1.,1.,1.,1.]),dtype=np.float64),
@@ -323,9 +328,9 @@ def _shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask):
     uv_texels=uv[order]*surface.pixels.shape[1::-1]
     texels,divisor,slopes=interpolate(uv_texels)
     require(np.isfinite(texels).all(),'RIG_TEXTURE_UV','Texture interpolation overflow.')
-    # Bound screen-space interpolation error so nearest sampling resolves exact
-    # integer texel ties consistently across split strips, while staying zero
-    # on constant channels and not snapping coordinates genuinely below a tie.
+    # Bound screen-space interpolation error so nearest and bilinear sampling
+    # resolve exact integer texel ties consistently, while staying zero on
+    # constant channels and not snapping genuine offsets.
     origin=uv_texels[0];delta=uv_texels[1:]-origin
     varying=np.any(delta!=0,axis=0)
     xy_max=np.maximum(np.abs(xy).max(axis=0),[window[1].stop,window[0].stop])
@@ -574,12 +579,12 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     return result
 
 
-def _prepare_surfaces(rig,width,height,*,retained_frame_bytes=0,memory_bytes=None):
+def _prepare_surfaces(rig,width,height,*,retained_frame_bytes=0,memory_bytes=None,check_deadline=None):
     """Admit texture and preview budgets before decoding assigned surfaces once."""
     budget=_memory_budget(rig,memory_bytes)
     sizes=_texture_sizes(rig,_textured_materials(rig.geometry).values(),memory_bytes=budget)
     _preview_buffers(rig,width,height,bool(sizes),_cache_bytes(rig,sizes),retained_frame_bytes,budget)
-    return _load_surfaces(rig,sizes=sizes)
+    return _load_surfaces(rig,sizes=sizes,check_deadline=check_deadline)
 
 
 def _frame_bounds(rig,pose,lower,upper):
@@ -626,25 +631,32 @@ def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,cam
     _validate_dimensions(width,height)
     destination=Path(destination);require(not destination.exists(),'RIG_RENDER_EXISTS','Use a new output directory.')
     duration=rig.clips[clip]['duration'];count=int(math.ceil(duration*fps))
+    deadline=clock.monotonic()+rig.manifest['limits']['timeout_seconds']
+    def check_deadline(*,preserved=False):
+        extra={'preserved':str(destination)} if preserved else {}
+        require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',**extra)
     sizes=_texture_sizes(rig,_textured_materials(rig.geometry).values())
     texture_bytes=_cache_bytes(rig,sizes)
     require(count*width*height*4*3+rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX+texture_bytes<=rig.manifest['limits']['memory_bytes'],
             'RIG_RENDER_BUDGET','Frame sequence exceeds its estimated processing memory budget.')
     _preview_buffers(rig,width,height,bool(sizes),texture_bytes,(count-1)*width*height*4,_memory_budget(rig))
-    surfaces=_load_surfaces(rig,sizes=sizes);destination.mkdir(parents=True);frames=[];images=[]
-    lower=np.full(3,np.inf);upper=np.full(3,-np.inf);deadline=clock.monotonic()+rig.manifest['limits']['timeout_seconds']
+    surfaces=_load_surfaces(rig,sizes=sizes,check_deadline=check_deadline)
+    check_deadline()
+    destination.mkdir(parents=True);frames=[];images=[]
+    lower=np.full(3,np.inf);upper=np.full(3,-np.inf)
     for i in range(count):
-        require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
+        check_deadline(preserved=True)
         pose=evaluate_animation(rig,clip,i/fps)['pose']
         lower,upper=_frame_bounds(rig,pose,lower,upper)
     bounds=[lower.tolist(),upper.tolist()]
     for i in range(count):
-        require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
+        check_deadline(preserved=True)
         pose=evaluate_animation(rig,clip,i/fps)['pose']
         name=f'frame-{i:04d}.png';image=render_rig_preview(rig,destination/name,pose=pose,width=width,height=height,
                                                         camera=camera,transparent=transparent,bounds=bounds,surfaces=surfaces,
                                                         retained_frame_bytes=i*width*height*4)
         frames.append(dict(path=name,sha256=sha256(destination/name),time=i/fps,duration=min(1/fps,duration-i/fps)));images.append(image)
+    check_deadline(preserved=True)
     if images:images[0].save(destination/'animation.webp',save_all=True,append_images=images[1:],duration=round(1000/fps),loop=0,lossless=True)
     report=dict(schema_version=1,kind='hatch-3d-rendered-frames',rig_sha256=rig_signature(rig.manifest),
                 source_sha256=rig.manifest['source']['sha256'],fixture=rig.manifest['source']['fixture'],
