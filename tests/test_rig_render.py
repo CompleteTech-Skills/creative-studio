@@ -506,6 +506,21 @@ class RigTextureRenderTests(unittest.TestCase):
         rig=card_rig((0,texture([RED,BLUE]),{}));mesh=rig.geometry.meshes[0];mesh.attributes['TEXCOORD_1']=mesh.attributes['TEXCOORD_0'][:,::-1]*[0,1]+[.75,0]
         rig.geometry.materials[0]['pbrMetallicRoughness']['baseColorTexture']['texCoord']=1
         for pixel in self.quadrants(self.render(rig)):self.assertColor(pixel,lit(BLUE))
+    def test_packed_grayscale_transparency_reveals_background(self):
+        for depth,key in ((1,1),(2,3),(4,9)):
+            header=struct.pack('>IIBBBBB',2,1,depth,0,0,0,0)
+            # One unfiltered row with black and the keyed gray, packed high bits first.
+            raw=bytes([0,key << (8-2*depth)])
+            image=(b'\x89PNG\r\n\x1a\n'+png_chunk(b'IHDR',header)+
+                   png_chunk(b'tRNS',struct.pack('>H',key))+
+                   png_chunk(b'IDAT',zlib.compress(raw))+png_chunk(b'IEND',b''))
+            for mode in ('MASK','BLEND'):
+                with self.subTest(depth=depth,mode=mode):
+                    front=(.2,image,dict(alphaMode=mode))
+                    pixels=self.render(card_rig(front,(0,texture([BLUE]),{})))
+                    self.assertColor(pixels[63,39],[0,0,0,255])
+                    self.assertColor(pixels[63,89],[*lit(BLUE),255])
+
     def test_sixteen_bit_grayscale_is_scaled(self):
         rig=card_rig((0,png(np.full((2,2),0x8000,dtype=np.uint16)),{}));self.assertColor(self.render(rig)[63,64],lit((128,128,128)))
     def test_sixteen_bit_grayscale_conversion_stays_within_admitted_workspace(self):
@@ -582,22 +597,40 @@ class RigTextureRenderTests(unittest.TestCase):
                 render_rig_preview(rig,width=64,height=64,memory_bytes=400000)
         self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
 
-    def test_skinning_palette_workspace_admitted_before_deformation(self):
-        # 8,190 vertices in 2,730 separate triangles with 4 influences fit one
-        # skinning chunk, where two 4x4 float64 palettes coexist (~2.6 MiB).
-        triangles=np.arange(8190,dtype=np.int32).reshape(-1,3)
+    def _triangle_rig(self,vertices,joints):
+        triangles=np.arange(vertices,dtype=np.int32).reshape(-1,3)
         positions=np.tile(np.array([[-1.,-1.,0.],[1.,-1.,0.],[0.,1.,0.]]), (len(triangles),1))
         uv=np.tile(np.array([[0.,1.],[1.,1.],[.5,0.]],dtype=np.float32), (len(triangles),1))
         rig=card_rig((0,texture([RED]),{}))
         mesh=rig.geometry.meshes[0]
         mesh.positions=positions;mesh.triangles=triangles;mesh.attributes['TEXCOORD_0']=uv
+        rig.manifest['skeleton']=chain_skeleton(joints)
         rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
-        self.assertEqual(rig.weights[mesh.id].indices.shape,(8190,4))
+        return rig
+
+    def test_skinning_palette_workspace_admitted_before_deformation(self):
+        # 8,190 vertices in 2,730 separate triangles with 4 influences fit one
+        # skinning chunk, where two 4x4 float64 palettes coexist (~2.6 MiB).
+        rig=self._triangle_rig(8190,2)
+        self.assertEqual(rig.weights['card-0'].indices.shape,(8190,4))
         with patch.object(rig_render,'evaluate_deformation',side_effect=AssertionError('allocated')):
             with self.assertRaises(RigError) as caught:
                 render_rig_preview(rig,width=64,height=64,memory_bytes=2*1024**2)
         self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
         image=render_rig_preview(rig,width=64,height=64,camera='front',transparent=True,memory_bytes=3*1024**2)
+        self.assertEqual(image.info['texture_shading'],'base-color-texture')
+
+    def test_single_influence_palette_overlap_between_chunks(self):
+        # Even one influence needs two full palettes at the second chunk gather.
+        rig=self._triangle_rig(16386,1)
+        skin=rig.weights['card-0']
+        skin.indices=skin.indices[:,:1].copy()
+        skin.weights=skin.weights[:,:1].copy()
+        with patch.object(rig_render,'evaluate_deformation',side_effect=AssertionError('allocated')):
+            with self.assertRaises(RigError) as caught:
+                render_rig_preview(rig,width=64,height=64,memory_bytes=5*1024**2//2)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+        image=render_rig_preview(rig,width=64,height=64,camera='front',memory_bytes=4*1024**2)
         self.assertEqual(image.info['texture_shading'],'base-color-texture')
 
     def test_untextured_factor_alpha_writes_alpha_and_depth_without_blending(self):

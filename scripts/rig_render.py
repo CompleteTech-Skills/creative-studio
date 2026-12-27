@@ -211,7 +211,13 @@ def _decode_rgba(data,size):
                 require(image.size==size,'RIG_LIMIT_TEXTURE','Opened texture dimensions differ from its admitted header.')
                 require(getattr(image,'n_frames',1)==1,'RIG_TEXTURE_FORMAT','Expected a static texture.')
                 if _multichannel_png16(data):return _decode_png16(data,size,image.info.get('transparency'))
-                if image.format=='PNG':_verify_png_raster(data,size)
+                if image.format=='PNG':
+                    _verify_png_raster(data,size)
+                    # Pillow expands packed grayscale samples to L but leaves
+                    # their tRNS key in the original range. Mode 1 scales both.
+                    depth=data[24]
+                    if image.mode=='L' and depth in (2,4) and 'transparency' in image.info:
+                        image.info['transparency']*=255//((1<<depth)-1)
                 return _convert_rgba(image)
     except RigError:
         raise
@@ -489,10 +495,12 @@ def _deformation_bytes(rig):
         chunk=min(vertices,_SKIN_CHUNK_VERTICES)
         # In deform_mesh, prior meshes retain positions+normals (48 B/v), the
         # current mesh holds input copy+output (48 B/v) plus joint matrices.
-        # With >1 influence, gathering the next 4x4 float64 palette overlaps
-        # with the previous palette, transformed chunk and index conversion.
-        chunk_bytes=304 if influences>1 else 192 if influences==1 else 0
-        skin_peak=(prior+vertices)*48+joints*128+chunk*chunk_bytes
+        # The next gather can be another influence or the next vertex chunk.
+        # Allow a float64 palette and transformed XYZ (128+24 B) for each
+        # side of the overlap, or the single pass with arithmetic temporaries.
+        next_chunk=chunk if influences>1 else min(chunk,vertices-chunk)
+        chunk_bytes=max(192*chunk,152*(chunk+next_chunk)) if influences else 0
+        skin_peak=(prior+vertices)*48+joints*128+chunk_bytes
         # In vertex_normals, gathered edges and cross product scale with faces,
         # while the normal output and lengths scale with vertices.
         normal_peak=prior*48+vertices*24+max(faces*128,faces*24+vertices*32)
