@@ -428,6 +428,30 @@ around its own neighbor axis, which can differ from the root-to-endpoint axis.
 Runtime segment-length checks, joint limits, endpoint orientation, actual
 residuals and bounded convergence reporting remain authoritative.
 
+For nonclosed FABRIK chains with a short intermediate neighbor axis, a target
+and pole exactly matching the seed can retain that seed when its interior pole
+projections agree within a floating-point uncertainty bound. The bound tracks
+rounding in each coordinate through the matching pole's projection and
+normalization. The alignment test measures the scalar triple product of the
+neighbor axis, joint offset and pole offset, with roundoff bounded by the
+magnitudes of its individual products. It repeats the test with projected
+offsets from both neighbors to reduce cancellation. It also checks the supplied
+pole with an integer-scaled determinant of the four original points. This
+combines each point's contributions before bounding its rounding error and
+allows for cancellation of the two adjacent segments once per axis. Uncertainty
+in the first bend alone cannot mask a later mismatch.
+
+FABRIK runs normally if a joint or pole projection is poorly resolved, if
+the projected pole could fall below the solver's cutoff, or if the target or
+pole was edited. This can move the seed even for equal folds. Otherwise the
+solver tries constraints and endpoint orientation on a copy of the seed.
+It keeps the result only if it converges. A failed trial, including a pose
+error during orientation evaluation, leaves the full iteration budget for a
+normal solve from the original seed.
+
+The single-pole contract for unequal nested folds remains an owner design
+decision. This safeguard does not guarantee preservation for those cases.
+
 Twelve independent boundary tests exercise ordinary near-folded matching,
 small segments at large world translations, both explicit backfolded pole
 directions, actual blended skinning, length limits and the native orientation/
