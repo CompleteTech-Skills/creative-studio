@@ -276,6 +276,26 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertIn('ball passed through static box floor',message)
         self.assertEqual(frame,15)
 
+    def test_small_float32_overlap_exempts_only_the_penetrating_group(self):
+        radius=1/512
+        start=radius-2**-23
+        # Synthetic rise after Bullet pushes out a fifth of the overlap per step.
+        end=f32(.0019681584)
+        options=dict(fps=240,step=240,substeps=1000,gravity=(0,-1,0))
+        floor=self.body('floor','static',(4,2*radius,4),(0,-radius,0))
+        touching=self.body('touching','dynamic',radius,(1,radius,0))
+        for shape in (radius,(2*radius,)*3):
+            with self.subTest(shape=shape):
+                pushed=self.body('pushed','dynamic',shape,(0,start,0))
+                paths=dict(pushed=[(0,start,0),(0,end,0)])
+                self.assertIsNone(self.check([pushed,floor],paths,**options))
+                bodies=[pushed,touching,floor]
+                self.assertEqual(self.overlaps(bodies),{'pushed'})
+                paths['touching']=[(1,radius,0),(1,end,0)]
+                failure=self.trajectory_failure(bodies,paths,**options)
+                self.assertIsNotNone(failure)
+                self.assertEqual(failure.body_ids,['touching'])
+
     def test_float32_contact_tolerance_scales_with_position_and_size(self):
         # At -100 m the float32 spacing between these centers is just under .1 m.
         # With large shapes the half extents themselves can round up instead.

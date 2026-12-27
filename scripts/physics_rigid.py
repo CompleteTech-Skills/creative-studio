@@ -60,7 +60,8 @@ def overlap(first, second, *, float32_contact=False):
         reach = depth + abs(_dot(normal, offset))
         centers = sum(abs(v*n) for body in (first, second)
                       for v,n in zip(body['transform']['translation'], normal))
-        tolerance = max(2.**-22, 2.**-24*(centers+reach))
+        # A fixed meter threshold would hide real overlaps of small bodies.
+        tolerance = 2.**-24*(centers+reach)
         return 0. if depth <= tolerance else depth
 
     offset = [b-a for a,b in zip(first['transform']['translation'], second['transform']['translation'])]
