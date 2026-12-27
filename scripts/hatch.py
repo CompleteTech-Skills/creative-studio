@@ -19,8 +19,9 @@ import zipfile
 from PIL import Image
 from profile_spec import load_profile, parse_profile_bytes
 from asset_contracts import (MAX_SOURCE_BYTES, REVIEW_DIMENSIONS, check_image, extraction_projection,
-    generation_projection, hash_object, input_entry_exists, parse_input_json, read_input_bytes,
-    read_input_json, read_input_object, require_input_object, resolve_ref, versions)
+    generation_projection, hash_object, input_entry_exists, parse_input_json, read_input_at,
+    read_input_bytes, read_input_json, read_input_object, require_input_object, resolve_ref, versions,
+    write_input_copy)
 
 SCRIPTS = Path(__file__).resolve().parent
 SCHEMA = 3
@@ -1198,14 +1199,15 @@ def tree_hashes(root, exclude=(), *, metadata_hashes=None, validate_metadata=Fal
             files[relative] = metadata_hashes[relative]
         elif canonical in _PACKAGE_METADATA_LABELS:
             label = _PACKAGE_METADATA_LABELS[canonical]
-            payload = read_input_bytes(p, label)
+            snapshot = read_input_at(p, label)
+            payload = snapshot[1]
             if validate_metadata:
                 if canonical == 'profile.json':
                     parsed = parse_profile_bytes(payload)
                 else:
                     parsed = require_input_object(parse_input_json(payload, label), label)
                 if captured_metadata is not None:
-                    captured_metadata[canonical] = (relative, payload, parsed)
+                    captured_metadata[canonical] = (relative, payload, parsed, getattr(snapshot, 'mode', None))
             files[relative] = hashlib.sha256(payload).hexdigest()
         elif p.is_file():
             files[relative] = digest(p)
@@ -1246,8 +1248,12 @@ def package(root, data, destination):
     return {'package': str(destination), 'installed': False, 'fixture': data['fixture_mode']}
 
 
+def _package_receipt_snapshot(package):
+    return read_input_at(package / 'receipt.json', 'package receipt')
+
+
 def _package_receipt_bytes(package):
-    return read_input_bytes(package / 'receipt.json', 'package receipt')
+    return _package_receipt_snapshot(package)[1]
 
 
 _NO_RECEIPT_HASH = object()
@@ -1345,7 +1351,9 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
     record = data['gates'].get('packaged')
     if not record or Path(record['path']) != package_path:
         raise ValueError('package not bound to this reviewed run')
-    payload = _package_receipt_bytes(package_path)
+    receipt_snapshot = _package_receipt_snapshot(package_path)
+    payload = receipt_snapshot[1]
+    receipt_mode = getattr(receipt_snapshot, 'mode', None)
     metadata = {}
     receipt = verify_package(package_path, payload=payload, expected_hash=record['receipt_hash'],
                              mismatch='package not bound to this reviewed run', metadata=metadata)
@@ -1355,7 +1363,7 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
         raise ValueError('fixture package may only be installed with explicit --test-destination')
     if 'profile.json' not in metadata:
         raise ValueError('package receipt must include a profile')
-    _, _, profile = metadata['profile.json']
+    _, _, profile, _ = metadata['profile.json']
     if not profile['export'].get('codex_compatible') and not allow_fixture:
         raise ValueError('custom profile is an asset export, not a Codex pet')
     destination = Path(destination).resolve()
@@ -1377,9 +1385,9 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
     journal = destination.parent / ('.' + destination.name + '.install.json')
     with tempfile.TemporaryDirectory(prefix='.' + destination.name + '-stage-', dir=destination.parent) as temporary:
         stage = Path(temporary)
-        (stage / 'receipt.json').write_bytes(payload)
-        for name, content, _ in metadata.values():
-            (stage / name).write_bytes(content)
+        write_input_copy(stage / 'receipt.json', payload, receipt_mode)
+        for name, content, _, mode in metadata.values():
+            write_input_copy(stage / name, content, mode)
 
         def skip_staged(directory, names):
             if Path(directory) != package_path:

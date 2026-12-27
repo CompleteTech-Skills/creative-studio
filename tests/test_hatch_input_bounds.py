@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1291,6 +1292,137 @@ class HatchInputBoundsTests(unittest.TestCase):
                 if root.exists():
                     for directory in sorted((p for p in (root, *root.rglob('*')) if p.is_dir())):
                         directory.chmod(0o755)
+
+    def test_prepare_preserves_discovery_brief_permissions(self):
+        import prepare_pet_run
+
+        workspace = self.home / 'private-brief-workspace'
+        workspace.mkdir()
+        md_brief = workspace / 'private-brief.md'
+        md_original = b'Private founder notes: unpublished launch plan.\nAvoid: glitter\n'
+        md_brief.write_bytes(md_original)
+        json_brief = workspace / 'private-brief.json'
+        json_original = b'{"avoid": ["neon"], "brief": "Confidential brand summary"}\n'
+        json_brief.write_bytes(json_original)
+        md_run = workspace / 'md-run'
+        json_run = workspace / 'json-run'
+        old_umask = os.umask(0o022) if os.name == 'posix' else None
+        try:
+            if os.name == 'posix':
+                workspace.chmod(0o755)
+                md_brief.chmod(0o600)
+                json_brief.chmod(0o400)
+            actual_read = prepare_pet_run.read_input_at
+
+            def widen_after_read(source, label, *args):
+                value = actual_read(source, label, *args)
+                if Path(source) == md_brief:
+                    if os.name == 'posix':
+                        md_brief.chmod(0o644)
+                    md_brief.write_bytes(b'Avoid: neon\n')
+                return value
+
+            args = ['prepare_pet_run.py', '--output-dir', str(md_run), '--pet-name', 'Fixture',
+                    '--profile', str(self.profile), '--brand-discovery-file', str(md_brief)]
+            with patch.object(sys, 'argv', args), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(prepare_pet_run, 'read_input_at', side_effect=widen_after_read):
+                prepare_pet_run.main()
+            copied_md = md_run / 'references/brand-discovery.md'
+            self.assertEqual(md_brief.read_bytes(), b'Avoid: neon\n')
+            self.assertEqual(copied_md.read_bytes(), md_original)
+            self.assertEqual(hatch.read(md_run / 'pet_request.json')['constraints']['brand_avoid'], ['glitter'])
+
+            args = ['prepare_pet_run.py', '--output-dir', str(json_run), '--pet-name', 'Fixture',
+                    '--profile', str(self.profile), '--brand-discovery-file', str(json_brief)]
+            with patch.object(sys, 'argv', args), contextlib.redirect_stdout(io.StringIO()):
+                prepare_pet_run.main()
+            copied_json = json_run / 'references/brand-discovery.json'
+            self.assertEqual(copied_json.read_bytes(), json_original)
+            self.assertEqual(hatch.read(json_run / 'pet_request.json')['constraints']['brand_avoid'], ['neon'])
+
+            if os.name == 'posix':
+                self.assertEqual(stat.S_IMODE(md_run.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((md_run / 'references').stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(copied_md.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(copied_json.stat().st_mode), 0o400)
+        finally:
+            if old_umask is not None:
+                os.umask(old_umask)
+            for path in (md_brief, json_brief, md_run / 'references/brand-discovery.md',
+                         json_run / 'references/brand-discovery.json'):
+                if path.exists():
+                    path.chmod(0o600)
+
+    def test_install_preserves_verified_metadata_permissions(self):
+        from asset_library import read_source_at
+
+        run = self.home / 'private-install-run'
+        package = self.home / 'private-install-source'
+        target = self.home / 'private-install-target'
+        with in_process_scripts():
+            data = build_run(run)
+            record_fixture_review(run, data)
+            hatch.package(run, data, package)
+        pet_bytes = b'{"id": "fixture", "spritesheetPath": "spritesheet.webp"}\n'
+        (package / 'pet.json').write_bytes(pet_bytes)
+        receipt_doc = hatch.read(package / 'receipt.json')
+        receipt_doc['files'] = hatch.tree_hashes(package, ('receipt.json',))
+        hatch.atomic(package / 'receipt.json', receipt_doc)
+        receipt_bytes = (package / 'receipt.json').read_bytes()
+        profile_bytes = (package / 'profile.json').read_bytes()
+        data['gates']['packaged']['receipt_hash'] = hashlib.sha256(receipt_bytes).hexdigest()
+        hatch.save(run, data)
+
+        expected_modes = {'receipt.json': 0o640, 'profile.json': 0o600, 'pet.json': 0o400, 'metrics.json': 0o600}
+        old_umask = os.umask(0o022) if os.name == 'posix' else None
+        staged_modes_before_copytree = {}
+        real_copytree = shutil.copytree
+        try:
+            if os.name == 'posix':
+                package.chmod(0o755)
+                for name, mode in expected_modes.items():
+                    (package / name).chmod(mode)
+
+            def widen_profile_after_read(source, *args, **kwargs):
+                value = read_source_at(source, *args, **kwargs)
+                if source == package / 'profile.json':
+                    if os.name == 'posix':
+                        source.chmod(0o644)
+                    source.write_bytes(b'{}')
+                return value
+
+            def inspect_stage_before_copytree(src, dst, *args, **kwargs):
+                if Path(src) == package and os.name == 'posix':
+                    for name in ('receipt.json', 'profile.json', 'pet.json'):
+                        staged_modes_before_copytree[name] = stat.S_IMODE((Path(dst) / name).stat().st_mode)
+                return real_copytree(src, dst, *args, **kwargs)
+
+            with (patch('asset_library.read_source_at', side_effect=widen_profile_after_read),
+                  patch.object(shutil, 'copytree', side_effect=inspect_stage_before_copytree)):
+                code, output, errors = self.cli('install', '--run-dir', run, '--package-path', package,
+                                                '--destination', target, '--test-destination')
+            self.assertEqual(code, 0, errors)
+            self.assertEqual((package / 'profile.json').read_bytes(), b'{}')
+            self.assertEqual((target / 'receipt.json').read_bytes(), receipt_bytes)
+            self.assertEqual((target / 'profile.json').read_bytes(), profile_bytes)
+            self.assertEqual((target / 'pet.json').read_bytes(), pet_bytes)
+            self.assertEqual(hatch.verify_package(target)['files'], receipt_doc['files'])
+            self.assertEqual(json.loads(output)['receipt_hash'], hashlib.sha256(receipt_bytes).hexdigest())
+            if os.name == 'posix':
+                self.assertEqual(stat.S_IMODE((package / 'profile.json').stat().st_mode), 0o644)
+                self.assertEqual(staged_modes_before_copytree,
+                                 {'receipt.json': 0o640, 'profile.json': 0o600, 'pet.json': 0o400})
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+                for name, mode in expected_modes.items():
+                    self.assertEqual(stat.S_IMODE((target / name).stat().st_mode), mode, name)
+        finally:
+            if old_umask is not None:
+                os.umask(old_umask)
+            for root in (package, target):
+                if root.exists():
+                    for path in (root / 'pet.json', root / 'profile.json', root / 'receipt.json', root / 'metrics.json'):
+                        if path.exists():
+                            path.chmod(0o600)
 
     def test_parent_resolution_refuses_missing_or_inaccessible_dotdot_components(self):
         work = self.home / 'dotdot-parent'

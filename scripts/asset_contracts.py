@@ -78,6 +78,30 @@ def read_input_bytes(path, label, limit=MAX_SOURCE_BYTES):
     return read_input_at(path, label, limit)[1]
 
 
+def write_input_copy(destination, payload, mode=None):
+    """Write verified bytes while preserving the open source's permission bits."""
+    destination = Path(destination)
+    permissions = 0o600 if mode is None else (stat.S_IMODE(mode) & 0o777)
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+             | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0))
+    fd = os.open(destination, flags, permissions & 0o600)
+    try:
+        with os.fdopen(fd, 'wb', closefd=False) as stream:
+            stream.write(payload)
+            stream.flush()
+        if hasattr(os, 'fchmod'):
+            os.fchmod(fd, permissions)
+    except BaseException:
+        os.close(fd)
+        try:
+            destination.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+
+
 def input_entry_exists(path):
     """Only skip absent optional inputs. The reader handles invalid entries."""
     try:

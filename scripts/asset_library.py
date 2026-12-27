@@ -140,6 +140,17 @@ def _windows_long_leaf_path(path: str) -> str:
     return path
 
 
+class _VerifiedSource(tuple):
+    """(path, payload) pair carrying the opened descriptor's permission bits."""
+
+    mode: int
+
+    def __new__(cls, path: Path, payload: bytes, mode: int) -> _VerifiedSource:
+        value = super().__new__(cls, (path, payload))
+        value.mode = mode
+        return value
+
+
 def _read_source_at(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
                     *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> tuple[Path, bytes]:
     """Reject symlink/reparse components, bound allocation, detect changed files."""
@@ -205,12 +216,12 @@ def _read_source_at(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
         payload = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
     if (len(payload) != before.st_size or len(payload) > limit or
-        (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
-        (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+        (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+        (after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
         _fail('CHANGED', 'Source changed during bounded reading.', path)
     if windows and allow_windows_leaf_alias:
         path = path.with_name(ntpath.basename(expected_path))
-    return path, payload
+    return _VerifiedSource(path, payload, stat.S_IMODE(before.st_mode))
 
 
 def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,

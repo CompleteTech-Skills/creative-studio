@@ -17,7 +17,7 @@ from PIL import Image
 from PIL import ImageDraw
 from profile_spec import load_profile, parse_profile_bytes
 from asset_contracts import (InputFileError, check_image, expand_input_path, input_entry_exists, parse_input_json,
-                             read_input_at, read_input_json, reference_roles, validate_identity)
+                             read_input_at, read_input_json, reference_roles, validate_identity, write_input_copy)
 from style_registry import resolve_style, validate_snapshot, compatibility_warnings, preset_mapping
 
 # Module defaults come from the same profile as every deterministic consumer.
@@ -700,8 +700,11 @@ def main() -> None:
     if not args.pet_id:
         raise SystemExit("pet id must contain at least one letter or digit")
     discovery_bytes = None
+    discovery_mode = None
     if raw_brand_discovery_path is not None:
-        raw_brand_discovery_path, discovery_bytes = read_input_at(raw_brand_discovery_path, 'brand discovery')
+        discovery_snapshot = read_input_at(raw_brand_discovery_path, 'brand discovery')
+        raw_brand_discovery_path, discovery_bytes = discovery_snapshot
+        discovery_mode = getattr(discovery_snapshot, 'mode', None)
     discovery = discovery_guidance(raw_brand_discovery_path, payload=discovery_bytes)
     constraints = build_constraints(raw_constraints, args.require, args.avoid, discovery, args.brand_brief, args.brand_source)
     conflicts = set(x.casefold() for x in args.identity['markings'] + args.identity['approved_props']) & set(x.casefold() for x in constraints['avoid'])
@@ -758,7 +761,7 @@ def main() -> None:
     brand_discovery_path = ""
     if discovery_bytes is not None:
         copied_discovery = run_dir / ("references/brand-discovery.json" if raw_brand_discovery_path.suffix.lower() == ".json" else BRAND_DISCOVERY_PATH)
-        copied_discovery.write_bytes(discovery_bytes)
+        write_input_copy(copied_discovery, discovery_bytes, discovery_mode)
         brand_discovery_path = rel(copied_discovery, run_dir)
 
     args.chroma_key = choose_chroma_key(copied_ref_paths, args.chroma_key)
