@@ -201,6 +201,42 @@ def _two_sizes_fit(target, a_lo, a_hi, b_lo, b_hi):
     return lo + (target - lo) % 3 <= hi
 
 
+def _surplus_fits(vertices, copies, target, cycles):
+    """Can two nonnegative integer allocations on these cycles have this dot product?"""
+    small, large = sorted((vertices, copies))
+    if not 0 <= target <= small * large:
+        return False
+    if target in (0, small * large) or small == 1:
+        return True
+    if cycles == 2:
+        # Split the smaller total. Each unit moved to the longer part
+        # increases the dot product by the difference of the two parts.
+        for first in range(min(small // 2, target // large) + 1):
+            rest = target - first * large
+            step = small - 2 * first
+            if rest == 0 or (0 < rest <= step * large and rest % step == 0):
+                return True
+        return False
+
+    # For target = q*small + r, put r units opposite q+1 and the
+    # remaining small-r opposite q. A third cycle takes any unused units.
+    q, r = divmod(target, small)
+    if 2 * q + int(r > 0) <= large:
+        return True
+    # Above half capacity the largest part must exceed half of small.
+    # If it gets large-left units, the rest contribute between zero and
+    # (small-part)*left. These bounds narrow the search and each recursive
+    # step at least halves the smaller total.
+    for part in range(small, (target - 1) // large, -1):
+        gap = part * large - target
+        least = (gap + part - 1) // part
+        most = gap // (2 * part - small)
+        for left in range(least, most + 1):
+            if _surplus_fits(small - part, left, part * left - gap, cycles - 1):
+                return True
+    return False
+
+
 def _ngon_multi_fits(vertices, ngons, extra):
     if ngons == 0:
         return vertices == 0 and extra == 0
@@ -209,27 +245,19 @@ def _ngon_multi_fits(vertices, ngons, extra):
     if extra == ngons * (vertices - 5):
         return True
     max_k = min(ngons // 3, vertices // 5)
-    if max_k < 2:
-        return False
     k_lo = max(2, (vertices - extra // 3 + 4) // 5)
-    if k_lo > max_k:
-        return False
-    # The most extra corners come from putting all surplus copies on
-    # the longest cycle. This upper bound decreases with the cycle count.
-    if extra > (ngons - 3 * k_lo + 3) * (vertices - 5 * k_lo):
-        return False
-    if max_k == 2 or extra > (ngons - 6) * (vertices - 15):
-        # Reserve five vertices and three copies per cycle. The remaining
-        # extra corners are the dot product of the two surplus allocations.
-        small, large = sorted((vertices - 10, ngons - 6))
-        target = extra - 3 * (vertices - 10)
-        for first in range(small // 2 + 1):
-            rest = target - first * large
-            step = small - 2 * first
-            if rest == 0 or (0 < rest <= step * large and rest % step == 0):
-                return True
-        return False
-    return True
+    for cycles in range(k_lo, max_k + 1):
+        # Reserve five vertices and three copies per cycle. Each extra
+        # vertex already adds three corners. Further corners must come
+        # from whole extra copies of the cycles that got those vertices.
+        length = vertices - 5 * cycles
+        copies = ngons - 3 * cycles
+        target = extra - 3 * length
+        if target > length * copies:
+            break  # More cycles can only reduce capacity.
+        if _surplus_fits(length, copies, target, cycles):
+            return True
+    return False
 
 
 def _pure_multi_fits(multi, triangles, quads, ngons, extra):
@@ -612,6 +640,67 @@ def _degree_two_creases_fit(vertices, faces, boundary, loops, paths, max_new):
     return False
 
 
+def _triangle_creases_fit(adjacent, pairs, faces, boundary):
+    # Keep only counts for candidate triangles. A dense graph can have
+    # many more candidates than the cage has faces.
+    neighbours = {vertex: set(others) for vertex, others in adjacent.items()}
+    choices = {(a, b): len(neighbours[a] & neighbours[b]) for a, b in pairs}
+    forced_boundary = isolated_edges = 0
+    for (a, b), count in choices.items():
+        if not count:
+            return False
+        if count == 1:
+            # Only an isolated triangle may be doubled without pinching a vertex.
+            if len(neighbours[a]) == len(neighbours[b]) == 2:
+                isolated_edges += 1
+            else:
+                forced_boundary += 1
+    if forced_boundary > boundary:
+        return False
+    # Once the border is accounted for, every other edge needs two faces.
+    needed = 2 if forced_boundary == boundary else 1
+    if needed == 2:
+        faces -= isolated_edges // 3
+    pending = [edge for edge, count in choices.items() if count <= needed]
+    forced, sides = set(), Counter()
+
+    def use_side(u, v):
+        sides[u, v] += 1
+        if sides[u, v] == 1:
+            return True
+        # Filling this edge rules out each unused triangle on it.
+        # Remove the edge so no triangle is ruled out twice.
+        neighbours[u].remove(v)
+        neighbours[v].remove(u)
+        for w in neighbours[u] & neighbours[v]:
+            if tuple(sorted((u, v, w))) in forced:
+                continue
+            for other in (u, v):
+                edge = (other, w) if other < w else (w, other)
+                choices[edge] -= 1
+                if choices[edge] < needed:
+                    return False
+                if choices[edge] == needed:
+                    pending.append(edge)
+        return True
+
+    while pending:
+        a, b = pending.pop()
+        if b not in neighbours[a]:
+            continue
+        for c in neighbours[a] & neighbours[b]:
+            triangle = tuple(sorted((a, b, c)))
+            if triangle in forced:
+                continue
+            forced.add(triangle)
+            if len(forced) > faces:
+                return False
+            x, y, z = triangle
+            if not (use_side(x, y) and use_side(x, z) and use_side(y, z)):
+                return False
+    return True
+
+
 def _creases_fit(cage, pairs, degree):
     vertices, edges, faces, corners = (int(cage[name]) for name in ('vertices', 'edges', 'faces', 'face_corners'))
     boundary = 2 * edges - corners
@@ -653,27 +742,8 @@ def _creases_fit(cage, pairs, degree):
                     triangular += maximum
             if faces > capacity or corners < 4 * faces - triangular or (not triangular and corners % 2):
                 return False
-            if corners == 3 * faces:
-                # Every face is a triangle, so every edge needs a common neighbour;
-                # edges with only one in a component of four or more vertices must lie on the border.
-                neighbours = {vertex: set(others) for vertex, others in adjacent.items()}
-                forced_boundary = 0
-                for first, second in pairs:
-                    small, large = neighbours[first], neighbours[second]
-                    if len(small) > len(large):
-                        small, large = large, small
-                    common = 0
-                    for third in small:
-                        if third in large:
-                            common += 1
-                            if common == 2:
-                                break
-                    if not common:
-                        return False
-                    if common == 1 and (len(small) > 2 or len(large) > 2):
-                        forced_boundary += 1
-                        if forced_boundary > boundary:
-                            return False
+            if corners == 3 * faces and not _triangle_creases_fit(adjacent, pairs, faces, boundary):
+                return False
             if not boundary:
                 return faces >= 2 * components and euler <= 2 * components
             total = open_min = 0
@@ -749,7 +819,7 @@ def _creases_fit(cage, pairs, degree):
     return _loops_fit(loops, 2 * len(loops) - faces, boundary)
 
 
-def _is_graphical(runs):
+def _is_graphical(runs, max_crossing):
     # Erdős-Gallai checked at the end of each equal-degree run (and where a run crosses k = d).
     merged, total = {}, 0
     for value, count in runs:
@@ -772,12 +842,16 @@ def _is_graphical(runs):
             rest = count - take
             if rest:
                 rhs += rest * min(value, k)
-        return lhs <= rhs
+        # At most k*(k-1) ends stay within the first k vertices. The
+        # others must cross the cut, using sides on the reported faces.
+        return lhs <= min(rhs, k * (k - 1) + max_crossing)
 
     prefix = 0
     for value, count in items:
-        if prefix < value < prefix + count and not holds(value):
-            return False
+        # Within a run, the crossing demand peaks halfway to the degree.
+        for k in (value, (value + 1) // 2):
+            if prefix < k < prefix + count and not holds(k):
+                return False
         prefix += count
         if not holds(prefix):
             return False
@@ -812,7 +886,7 @@ def _pole_runs(poles, total, max_pole):
     return candidates
 
 
-def _valences_fit(vertices, edges, inner, outer, regular, poles, max_pole):
+def _valences_fit(vertices, edges, inner, outer, regular, poles, max_pole, max_crossing):
     vertices, edges, inner, outer, regular, poles, max_pole = (
         int(vertices), int(edges), int(inner), int(outer), int(regular), int(poles), int(max_pole))
     remaining = 2 * edges - 4 * regular
@@ -841,7 +915,7 @@ def _valences_fit(vertices, edges, inner, outer, regular, poles, max_pole):
             qo, ro = divmod(remaining - pole_total, outer)
             outer_runs = [(qo + 1, ro), (qo, outer - ro)]
         for pole_runs in _pole_runs(poles, pole_total, max_pole):
-            if _is_graphical([(4, regular), *outer_runs, *pole_runs]):
+            if _is_graphical([(4, regular), *outer_runs, *pole_runs], max_crossing):
                 return True
     return False
 
@@ -997,6 +1071,16 @@ def _result(value):
             required += 2
         check(boundary + min_odd == 0 or required <= max_odd,
               'Odd-sided edges must form cycles.')
+        if nonmanifold == 1:
+            # Each side needs another edge at each endpoint. Reusing a
+            # neighbour costs an inner edge, and the two ends cannot share it.
+            check(nonmanifold_sides <= vertices - 2 + inner // 2,
+                  'The shared edge needs more distinct neighbours.')
+            if triangles == nonmanifold_sides == faces:
+                # Every other vertex completes one triangle or a doubled
+                # pair. Only the latter uses two inner edges.
+                check(edges == 1 + 2 * (vertices - 2) and inner == 2 * interior and not regular,
+                      'The triangle fan must account for every vertex and edge.')
     if edges == vertices:
         check(outer == open_edges and _cycle_sizes_fit(boundary, interior, nonmanifold, nonmanifold_sides,
                                                        triangles, quads, ngons, ngon_corners - 5 * ngons),
@@ -1009,10 +1093,13 @@ def _result(value):
     # may still have valence four. Each interior vertex has one face per incident edge.
     max_interior = min(vertices - 1, faces)
     max_pole = 3 if max_interior == 4 else max_interior
+    # Each polygon crosses a cut an even number of times. A triangle
+    # supplies at most two crossing sides, and every closed edge uses two.
+    max_crossing = edges if open_edges else (corners - triangles) // 2
     check((not regular or max_interior >= 4) and
           4 * regular <= _max_interior_ends(inner, regular) and
           4 * regular + 2 * poles <= _max_interior_ends(inner, interior) and
-          _valences_fit(vertices, edges, inner, outer, regular, poles, max_pole),
+          _valences_fit(vertices, edges, inner, outer, regular, poles, max_pole, max_crossing),
           'This many vertices of valence 4 cannot fit the edge count.', '/interior_valence4_vertices')
     if not open_edges and triangles == faces:
         # At an interior vertex of degree two, both triangles use the same

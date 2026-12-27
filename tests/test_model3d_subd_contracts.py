@@ -376,6 +376,27 @@ class ContractTests(unittest.TestCase):
         validate_contract(large)
         self.rejects(edit(large, 'result/face_corners', 121), 'TOPOLOGY', '/result')
 
+    def test_three_nonmanifold_ngons_need_whole_copy_counts(self):
+        # After three copies each of 5,5,7 or 5,6,6, two more copies
+        # can add 12 or 14 corners but never 13.
+        for other in ([], [(17, 18, 19)], [(17, 18, 19)] * 3):
+            for copies in (4, 5):
+                value = report([tuple(range(5))] * (8 - copies) + [tuple(range(5, 10))] * 3 +
+                               [tuple(range(10, 17))] * copies + other)
+                self.assertEqual(value['result']['face_corners'], 55 + 2 * copies + 3 * len(other))
+                validate_contract(value)
+            self.rejects(edit(value, 'result/face_corners', 64 + 3 * len(other)), 'TOPOLOGY', '/result')
+        # With four surplus vertices and four surplus copies, splitting
+        # both as 3+1 gives ten more corners. Eleven is unreachable.
+        split = report([tuple(range(8))] * 6 + [tuple(range(8, 14))] * 4 + [tuple(range(14, 19))] * 3)
+        self.assertEqual(split['result']['face_corners'], 87)
+        validate_contract(split)
+        self.rejects(edit(split, 'result/face_corners', 88), 'TOPOLOGY', '/result')
+        # Four cycles also leave two extra copies and two surplus vertices.
+        four = report([tuple(range(i, i + 5)) for i in (0, 5, 10)] * 3 + [tuple(range(15, 22))] * 5)
+        validate_contract(four)
+        self.rejects(edit(four, 'result/face_corners', 79), 'TOPOLOGY', '/result')
+
     def test_split_nonmanifold_ngons_need_whole_copy_counts(self):
         # A boundary pentagon leaves seven faces on eleven nonmanifold edges:
         # 43, 44 and 82 corners are reachable, while 42 and 45 are not.
@@ -526,6 +547,36 @@ class ContractTests(unittest.TestCase):
         validate_contract(surface(tet_and_tri, edge_creases=creases(sides_of(tet_and_tri))))
         open_pyramid = [(4, i, (i + 1) % 4) for i in range(4)]
         validate_contract(surface(open_pyramid, edge_creases=creases(sides_of(open_pyramid))))
+
+    def test_forced_crease_triangles_share_faces_and_edge_sides(self):
+        def creases(pairs):
+            return [dict(vertices=list(pair), weight=1) for pair in pairs]
+
+        octahedron = [(tip, i, (i + 1) % 4) for tip in (4, 5) for i in range(4)]
+        validate_contract(surface(octahedron, edge_creases=creases(sides_of(octahedron))))
+        # Each of the last three vertices forces three different triangles.
+        crowded = [(i, j) for i in range(3) for j in range(i + 1, 6)]
+        self.rejects(surface(octahedron, edge_creases=creases(crowded)), 'CREASE', '/edge_creases')
+        # A second component with no forced triangles leaves room in the
+        # face total, but each edge of (0, 1, 2) still needs three sides.
+        projective = [(0, 1, 2), (0, 2, 3), (0, 3, 4), (0, 4, 5), (0, 5, 1),
+                      (1, 2, 4), (2, 3, 5), (3, 4, 1), (4, 5, 2), (5, 1, 3)]
+        extra = [tuple(v + 6 for v in face) for face in projective]
+        faces = octahedron + extra
+        validate_contract(surface(faces, edge_creases=creases(sides_of(faces))))
+        self.rejects(surface(faces, edge_creases=creases(crowded + list(sides_of(extra)))), 'CREASE', '/edge_creases')
+
+        # Insert a vertex in each of three faces. Moving the last one
+        # to (0,1,3) fills (0,1), (0,2) and (0,3), leaving (0,4)
+        # with only one possible triangle, (0,4,5).
+        def split(triangles):
+            return [(6 + i, a, b) for i, face in enumerate(triangles)
+                    for a, b in zip(face, face[1:] + face[:1])]
+
+        valid = projective[3:] + split(projective[:3])
+        validate_contract(surface(valid, edge_creases=creases(sides_of(valid))))
+        changed = projective + split(projective[:2] + [(0, 1, 3)])
+        self.rejects(surface(valid, edge_creases=creases(sides_of(changed))), 'CREASE', '/edge_creases')
 
     def test_full_crease_graph_fixes_component_euler_bound(self):
         creases = lambda pairs: [dict(vertices=list(pair), weight=1) for pair in pairs]
@@ -709,6 +760,16 @@ class ContractTests(unittest.TestCase):
                                 singularity_poles=0, interior_valence4_ratio=None)
         self.rejects(k5_gap, 'TOPOLOGY', '/result/boundary_edges')
 
+    def test_closed_triangle_valences_need_enough_faces(self):
+        octahedron = [(tip, i, (i + 1) % 4) for tip in (4, 5) for i in range(4)]
+        for volume in (None, 1):
+            value = edit(report(octahedron), 'result/signed_volume_m3', volume)
+            validate_contract(value)
+            # Degrees 5,5,5,3,3,3 force nine edges across the split.
+            # Each triangle can take just two of their eighteen sides.
+            value['result'].update(interior_valence4_vertices=0, singularity_poles=6, interior_valence4_ratio=0)
+            self.rejects(value, 'TOPOLOGY', '/result/interior_valence4_vertices')
+
     def test_regular_vertices_leave_enough_edge_ends_for_poles(self):
         octahedron = [(tip, i, (i + 1) % 4) for tip in (4, 5) for i in range(4)]
         value = report(octahedron)
@@ -774,6 +835,23 @@ class ContractTests(unittest.TestCase):
         # Four sides on the shared edge would require a fourth face.
         fan['result'].update(triangles=2, quads=1, quad_ratio=1 / 3, face_corners=10)
         self.rejects(fan, 'TOPOLOGY', '/result')
+
+    def test_triangle_fan_needs_distinct_third_vertices(self):
+        fan = [(0, 1, i) for i in range(2, 7)]
+        for faces, short in ((fan, 6), (fan + [(0, 1, 7), (0, 1, 8), (2, 3, 4)], 8)):
+            value = report(faces)
+            validate_contract(value)
+            self.rejects(edit(value, 'result/vertices', short), 'TOPOLOGY', '/result')
+        self.rejects(edit(report(fan), 'result/vertices', 8), 'TOPOLOGY', '/result')
+        # Repeating a third vertex is possible with two inner edges.
+        doubled = report(fan + fan[:1])
+        validate_contract(doubled)
+        self.rejects(edit(doubled, 'result/vertices', 6), 'TOPOLOGY', '/result')
+        # All interior vertices of a fan belong to doubled triangles.
+        repeated = report(fan + fan[:3])
+        validate_contract(repeated)
+        repeated['result'].update(interior_valence4_vertices=1, singularity_poles=2, interior_valence4_ratio=1 / 3)
+        self.rejects(repeated, 'TOPOLOGY', '/result')
 
     def test_report_edges_need_distinct_endpoints(self):
         value = report(TETRAHEDRON)
