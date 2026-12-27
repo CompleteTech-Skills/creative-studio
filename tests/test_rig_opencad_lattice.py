@@ -1,12 +1,42 @@
 import collections
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 import numpy as np
 
-from scripts.opencad_lattice import gyroid_slab
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+from opencad_lattice import gyroid_slab
 
 
 class GyroidTests(unittest.TestCase):
+    def test_delivery_discovery_without_repository_root_on_path(self):
+        scripts = Path(__file__).resolve().parents[1] / 'scripts'
+        code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from verify_public_delivery import _cases, load_module
+suite = load_module('test_rig_opencad_lattice.py')
+for case in _cases(suite):
+    print(case.id())
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, '-E', '-c', code, str(scripts)],
+                                    cwd=directory, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('test_rig_opencad_lattice.GyroidTests.test_decimal_two_step_wall',
+                      result.stdout.splitlines())
+
+    def test_decimal_two_step_wall(self):
+        vertices, faces = gyroid_slab((4.2, 4.2, 4.2), 4.2, 0.7, 12)
+        self.assertGreater(len(vertices), 0)
+        self.assertGreater(len(faces), 0)
+        with self.assertRaises(ValueError):
+            gyroid_slab((4.2, 4.2, 4.2), 4.2, 0.69, 12)
+
     def mesh(self, **kwargs):
         return gyroid_slab((24, 18, 8), cell_size_mm=kwargs.pop('cell_size_mm', 12),
                            wall_thickness_mm=2, grid_res=12, **kwargs)

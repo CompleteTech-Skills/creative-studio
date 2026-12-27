@@ -57,7 +57,8 @@ def gyroid_slab(box_mm, cell_size_mm, wall_thickness_mm, grid_res=12,
             or not 1 <= max_triangles <= MAX_TRIANGLES):
         raise ValueError('invalid triangle budget')
     step = cell / grid_res
-    if not step or wall / step < 2:
+    # Both divisions can round a nominal two-step wall slightly below two.
+    if not step or wall / step < 2 * (1 - 1e-15):
         raise ValueError('wall thickness requires at least two grid steps')
     # Check each ratio before ceil or allocation, including extreme floats.
     ratios = [v / step for v in box]
