@@ -123,29 +123,39 @@ def _loadout(value):
             _rotation(entry['offset'], slot)
 
 
-def _check_paths(files, *, allow_shared=False):
+def _check_portable_path(path):
+    _need(isinstance(path, str), 'PATH', 'Paths must be strings.')
+    _need(path == unicodedata.normalize('NFC', path), 'PATH', 'Paths must use Unicode NFC.', asset=path)
+    portable_name(path, profile='scene3d')
+    _need('\x7f' not in path, 'PATH', 'Path contains a nonportable character.', asset=path)
+    _need(all(len(part.encode('utf-8')) <= 255 for part in path.split('/')), 'PATH',
+          'A path component exceeds 255 UTF-8 bytes.', asset=path)
+
+
+def _check_paths(files, *, allow_shared=False, reserved=()):
     """Check one project tree, including the spelling and type of every parent."""
     root = {}
-    for item in files:
-        path = item['path']
+    entries = [(path, object()) for path in reserved] + [(item['path'], item) for item in files]
+    for path, reference in entries:
         parts = path.split('/')
         directory = root
         for index, part in enumerate(parts):
             # Canonical caseless matching requires decomposition before and after folding.
             key = unicodedata.normalize('NFD', unicodedata.normalize('NFD', part).casefold())
-            reference = item if index == len(parts) - 1 else None
+            leaf = reference if index == len(parts) - 1 else None
             if key in directory:
                 spelling, previous, children = directory[key]
                 _need(spelling == part, 'PATH', 'Use one spelling for each file and directory.',
                       asset=path, observed=spelling)
-                _need((previous is None) == (reference is None), 'PATH',
+                _need((previous is None) == (leaf is None), 'PATH',
                       'A declared file cannot also be a directory.', asset=path)
-                _need(reference is None or (allow_shared and previous == reference), 'PATH',
+                _need(leaf is None or (allow_shared and isinstance(previous, dict) and previous == leaf), 'PATH',
+                      'Reserved file paths cannot be shared.' if leaf is not None and not isinstance(previous, dict) else
                       'Shared files must have identical references.' if allow_shared else
                       'File paths must be distinct ignoring case.', asset=path)
             else:
                 children = {}
-                directory[key] = (part, reference, children)
+                directory[key] = (part, leaf, children)
             directory = children
 
 
@@ -185,10 +195,7 @@ def validate_contract(value):
         path = item['path']
         _need(not isinstance(item['bytes'], rig_errors.RoundedJsonInteger), 'SCHEMA',
               'The byte count must be an exact integer.', asset=path)
-        _need(path == unicodedata.normalize('NFC', path), 'PATH', 'Paths must use Unicode NFC.', asset=path)
-        portable_name(path, profile='scene3d')
-        _need(all(len(part.encode('utf-8')) <= 255 for part in path.split('/')), 'PATH',
-              'A path component exceeds 255 UTF-8 bytes.', asset=path)
+        _check_portable_path(path)
     _check_paths(files)
     _need(sum(item['bytes'] for item in files) <= LIMITS['total_bytes'], 'LIMIT',
           'Declared files exceed the total size limit.', expected=LIMITS['total_bytes'])
@@ -203,10 +210,12 @@ def read_contract(path):
     return validate_contract(rig_errors.decode_json(payload, mark_rounded_integers=True))
 
 
-def check_loadout_items(loadout, items):
+def check_loadout_items(loadout, items, loadout_path=None):
     """Check that each equipped item is the one the loadout names and fits its slot and rig.
 
     ``items`` maps every occupied slot to the item document read from its manifest.
+    When ``loadout_path`` is supplied, it must be a portable project-relative path
+    and is reserved as an unshareable file in the shared project tree.
     The caller verifies manifest bytes and checks the native rig's ID, version
     and archetype against the loadout.
     """
@@ -214,6 +223,8 @@ def check_loadout_items(loadout, items):
     _need(loadout['kind'] == 'wardrobe-loadout', 'KIND', 'Expected a wardrobe loadout.')
     _need(isinstance(items, Mapping) and items.keys() == loadout['slots'].keys(), 'ITEMS',
           'Supply a mapping with one item for each occupied slot.', expected=sorted(loadout['slots']))
+    if loadout_path is not None:
+        _check_portable_path(loadout_path)
     files = file_references(loadout)
     for slot, entry in loadout['slots'].items():
         item = validate_contract(items[slot])
@@ -223,5 +234,6 @@ def check_loadout_items(loadout, items):
             _need(item[field] == expected, 'MISMATCH', 'Item does not match the loadout: ' + field,
                   asset=slot, expected=expected, observed=item[field])
         files.extend(file_references(item))
-    _check_paths(files, allow_shared=True)
+    reserved = () if loadout_path is None else (loadout_path,)
+    _check_paths(files, allow_shared=True, reserved=reserved)
     return loadout

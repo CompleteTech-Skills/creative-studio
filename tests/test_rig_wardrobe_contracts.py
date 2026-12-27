@@ -340,6 +340,50 @@ class WardrobeContractTests(unittest.TestCase):
         blocker = dict(namespace='notes', payload=record('milo'))
         self.rejects(dict(belt, extensions=[blocker]), 'WARDROBE_PATH', check)
 
+    def test_loadout_path_is_reserved_as_an_unshareable_file_in_the_project_tree(self):
+        loadout = edit(LOADOUT, 'slots/belt', entry('rope-belt', 'belt'))
+        belt = dict(ITEM, id='rope-belt', slot_id='belt')
+        loadout_path = 'outfits/daily.json'
+
+        def check(value=loadout, helmet=ITEM, second=belt, path=loadout_path):
+            return check_loadout_items(value, {'helmet': helmet, 'belt': second}, loadout_path=path)
+
+        # Valid siblings and shared item meshes still pass with a reserved loadout path.
+        self.assertIs(check(), loadout)
+        self.assertIs(check(helmet=edit(ITEM, 'mesh/path', 'outfits/helmet.glb')), loadout)
+        self.assertIs(check(helmet=edit(ITEM, 'mesh/path', 'outfits/daily.json.glb')), loadout)
+        for bad_mesh in ('outfits/daily.json/helmet.glb', 'outfits/DAILY.JSON/helmet.glb', 'Outfits/helmet.glb'):
+            with self.subTest(bad_mesh=bad_mesh):
+                self.rejects(edit(ITEM, 'mesh/path', bad_mesh), 'WARDROBE_PATH',
+                             lambda item: check(helmet=item))
+        for bad_ext in (loadout_path, 'outfits/DAILY.JSON', 'outfits'):
+            with self.subTest(bad_ext=bad_ext):
+                payload = [dict(namespace='notes', payload=record(bad_ext))]
+                self.rejects(dict(ITEM, extensions=payload), 'WARDROBE_PATH', lambda item: check(helmet=item))
+                self.rejects(dict(loadout, extensions=payload), 'WARDROBE_PATH', lambda doc: check(value=doc))
+        # Empty loadouts and loadout manifests must also respect the reserved loadout path.
+        empty = edit(LOADOUT, 'slots', {})
+        self.rejects(edit(empty, 'rig/manifest/path', 'Outfits/rig.json'), 'WARDROBE_PATH',
+                     lambda doc: check_loadout_items(doc, {}, loadout_path=loadout_path))
+        self.rejects(dict(empty, extensions=[dict(namespace='notes', payload=record(loadout_path))]),
+                     'WARDROBE_PATH', lambda doc: check_loadout_items(doc, {}, loadout_path=loadout_path))
+        self.rejects(edit(LOADOUT, 'slots/helmet/item/manifest/path', loadout_path), 'WARDROBE_PATH',
+                     lambda doc: check_loadout_items(doc, {'helmet': ITEM}, loadout_path=loadout_path))
+        # Unicode equivalence applies to the reserved loadout path as well.
+        self.rejects(edit(ITEM, 'mesh/path', 'outfits/\u1fb7/helmet.glb'), 'WARDROBE_PATH',
+                     lambda item: check_loadout_items(LOADOUT, {'helmet': item},
+                                                      loadout_path='outfits/\u1fbc\u0342/daily.json'))
+        # Invalid loadout_path inputs are rejected when passed directly.
+        for bad_path, code in ((123, 'WARDROBE_PATH'), (Path(loadout_path), 'WARDROBE_PATH'),
+                               ('cafe\u0301/daily.json', 'WARDROBE_PATH'),
+                               ('outfits/a\x7fb.json', 'WARDROBE_PATH'),
+                               ('outfits/' + 'é' * 126 + '.json', 'WARDROBE_PATH'),
+                               ('', 'RIG_PATH'), ('../daily.json', 'RIG_PATH'),
+                               ('/daily.json', 'RIG_PATH'), ('outfits/NUL .json', 'RIG_PATH')):
+            with self.subTest(bad_path=bad_path):
+                self.rejects(bad_path, code, lambda path: check_loadout_items(LOADOUT, {'helmet': ITEM},
+                                                                              loadout_path=path))
+
     def test_items_must_be_a_mapping_even_for_an_empty_loadout(self):
         for items in (None, ['helmet'], [ITEM], 'helmet', []):
             with self.subTest(items=items):
@@ -450,6 +494,17 @@ class WardrobeContractTests(unittest.TestCase):
             (root / item_manifest['path']).write_bytes(payload)
             item_manifest.update(bytes=len(payload), sha256=sha256(payload).hexdigest())
             self.rejects(loadout, 'WARDROBE_SCHEMA', read)
+            for bad_item in (edit(ITEM, 'mesh/path', loadout_path + '/helmet.glb'),
+                             edit(ITEM, 'mesh/path', 'Outfits/helmet.glb'),
+                             edit(ITEM, 'mesh/path', 'outfits/Daily/helmet.glb'),
+                             dict(ITEM, extensions=[dict(namespace='notes', payload=record(loadout_path))]),
+                             dict(ITEM, extensions=[dict(namespace='notes', payload=record('outfits/daily'))])):
+                with self.subTest(mesh=bad_item['mesh']['path'], extensions=bad_item.get('extensions')):
+                    write_manifest(item_manifest, bad_item)
+                    self.rejects(loadout, 'WARDROBE_PATH', read)
+            sibling_item = edit(ITEM, 'mesh/path', 'outfits/daily/helmet.glb')
+            write_manifest(item_manifest, sibling_item)
+            self.assertEqual(read(loadout), (loadout, rig, {'helmet': sibling_item}))
 
     def test_generated_schemas_are_registered_valid_and_independent(self):
         from jsonschema import Draft202012Validator

@@ -11,7 +11,9 @@ record. For example, `items/helmet.json` refers to `items/helmet.glb` from the p
 Use portable NFC paths with at most 255 UTF-8 bytes per component. Give each directory
 one spelling, including its capitalization. Within a record, file paths must be unique
 ignoring case. Across the loadout and its items, `check_loadout_items` allows a shared
-file only if the path, byte count and SHA-256 agree. A file cannot also be a directory.
+file only if the path, byte count and SHA-256 agree. Pass the project-relative
+`loadout_path` so the loadout file itself is reserved in the same tree and cannot
+be shared. A file cannot also be a directory.
 
 The caller must verify the exact byte count and SHA-256 before using a referenced file.
 When opening `rig.json`, also validate the native rig manifest and compare its `id`,
@@ -55,7 +57,7 @@ def read_loadout_manifests(project_root, loadout_path):
                 f'Rig {field} does not match the loadout.', expected=rig_ref[field], observed=rig[field])
     items = {slot: read_pinned_manifest(project_root, entry['item']['manifest'])
              for slot, entry in loadout['slots'].items()}
-    check_loadout_items(loadout, items)
+    check_loadout_items(loadout, items, loadout_path=loadout_path)
     return loadout, rig, items
 ```
 
