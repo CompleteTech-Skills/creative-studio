@@ -16,6 +16,16 @@ MAX_LEVELS = 256
 MAX_SEGMENTS = 1_000_000
 
 
+def _saddle_determinant(values, level):
+    """Return the determinant scaled by a positive square, preserving its sign."""
+    # All denominators are powers of two. Scale to common integer units
+    # before subtraction so neither offsets nor products lose precision.
+    ratios = [v.as_integer_ratio() for v in (*values, level)]
+    scale = max(d for _, d in ratios)
+    a, b, c, d, h = (num * (scale // den) for num, den in ratios)
+    return (a - h) * (c - h) - (b - h) * (d - h)
+
+
 def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=MAX_LEVELS,
                      max_segments=MAX_SEGMENTS):
     """Return deterministic polylines in centered, Y-up meters.
@@ -107,8 +117,7 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
                 if len(crossings) == 2:
                     pairs = [tuple(crossings.values())]
                 elif len(crossings) == 4:
-                    f = [v - level for v in values]
-                    q = f[0] * f[2] - f[1] * f[3]
+                    q = _saddle_determinant(values, level)
                     pairs = [(crossings[a], crossings[b]) for a, b in
                              (((0, 1), (2, 3)) if q >= 0 else ((3, 0), (1, 2)))]
                 else:
@@ -148,7 +157,7 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
 def render_svg(terrain, contours):
     """Render extracted contours as major and minor SVG groups in meters."""
     root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg',
-                      viewBox=f'0 0 {terrain.width:.12g} {terrain.depth:.12g}')
+                      viewBox=f'0 0 {terrain.width} {terrain.depth}')
     for major, name, width in ((False, 'minor', 0.04), (True, 'major', 0.1)):
         group = ET.SubElement(root, 'g', id=name, fill='none', stroke='#222222',
                               **{'stroke-width': str(width)})
@@ -156,10 +165,10 @@ def render_svg(terrain, contours):
             if contour['major'] != major:
                 continue
             points = contour['points']
-            commands = [f'{"M" if i == 0 else "L"} {x + terrain.width / 2:.12g} {z + terrain.depth / 2:.12g}'
+            commands = [f'{"M" if i == 0 else "L"} {x + terrain.width / 2} {z + terrain.depth / 2}'
                         for i, (x, _, z) in enumerate(points)]
             if len(points) > 2 and points[0] == points[-1]:
                 commands[-1] = 'Z'
             ET.SubElement(group, 'path', d=' '.join(commands),
-                          **{'data-elevation': f'{contour["level"]:.12g}'})
+                          **{'data-elevation': str(contour['level'])})
     return ET.tostring(root, encoding='unicode')

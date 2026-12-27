@@ -45,6 +45,54 @@ class TerrainContoursTest(unittest.TestCase):
                               heights=[[4.25, 4.25], [below, below]])
         self.assertEqual(extract_contours(terrain, .1), [])
 
+    def test_saddle_endpoint_pairs(self):
+        e = 2**-52
+        negative = [('bottom', 'right'), ('left', 'top')]
+        positive_or_tied = [('bottom', 'left'), ('right', 'top')]
+
+        def side(point):
+            x, _, z = point
+            if abs(x) == 1:
+                return 'left' if x < 0 else 'right'
+            self.assertEqual(abs(z), 1)
+            return 'top' if z < 0 else 'bottom'
+
+        for level, heights, expected in (
+            (0, [[1+e, -1], [-1, 1-e]], negative),
+            (0, [[-1, 1+e], [1-e, -1]], positive_or_tied),
+            (0, [[1, -1], [-1, 1]], positive_or_tied),
+            # Subtracting the level can also erase a small offset.
+            (1, [[2, -e/4], [0, 2]], negative),
+        ):
+            with self.subTest(heights=heights):
+                terrain = Heightfield(width=2, depth=2, resolution=2, elevation=2,
+                                      heights=heights)
+                pairs = [tuple(sorted(map(side, c['points'])))
+                         for c in extract_contours(terrain, 1) if c['level'] == level]
+                self.assertCountEqual(pairs, expected)
+
+    def test_svg_layer_elevations_round_trip(self):
+        step = 2**-42
+        terrain = Heightfield(width=2, depth=2, resolution=2, elevation=2,
+                              heights=[[1, 1], [1+2*step, 1+2*step]])
+        contours = extract_contours(terrain, step, major_every=2)
+        root = ET.fromstring(render_svg(terrain, contours))
+        for major, name in ((False, 'minor'), (True, 'major')):
+            expected = [c['level'] for c in contours if c['major'] == major]
+            self.assertEqual(len(expected), 1)
+            group = root.find(f"{{*}}g[@id='{name}']")
+            self.assertEqual([float(p.get('data-elevation')) for p in group], expected)
+
+    def test_svg_preserves_narrow_ridge_and_bounds(self):
+        peak = 1 + 2**-42
+        terrain = Heightfield(width=2, depth=peak, resolution=3, elevation=2,
+                              heights=[[0, peak, 0]] * 3)
+        contours = extract_contours(terrain, 1)
+        root = ET.fromstring(render_svg(terrain, contours))
+        xs = [float(p.get('d').split()[1]) for p in root.findall('.//{*}path')]
+        self.assertEqual(xs, [c['points'][0][0] + 1 for c in contours])
+        self.assertEqual(float(root.get('viewBox').split()[-1]), peak)
+
     def test_cone_rings_and_svg(self):
         n = 41
         heights = [[max(0, 8 - math.hypot(x - 20, z - 20) * .5)
