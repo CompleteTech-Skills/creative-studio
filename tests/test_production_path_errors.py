@@ -82,6 +82,9 @@ class ProductionPathErrorTests(unittest.TestCase):
             self.assertEqual(chain[0].report["code"], rig_code)
             self.assertEqual(chain[0].report["message"], message)
             self.assertIsNone(chain[0].report["asset"])
+            if rig_code.startswith("AUDIO_"):
+                self.assertIsNone(chain[0].__cause__)
+                self.assertIsNone(chain[0].__context__)
         for text in expected:
             self.assertIn(text, message)
         return message
@@ -706,17 +709,34 @@ class ProductionPathErrorTests(unittest.TestCase):
             def __fspath__(self):
                 raise failure(path)
 
+        class WrappedLocation:
+            def __fspath__(self):
+                try:
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                except PermissionError as error:
+                    raise LookupError(str(error)) from error
+
+        fps = {"numerator": 12, "denominator": 1}
         try:
             (self.private/"primary.wav").read_bytes()
         except FileNotFoundError:
-            with self.subTest(step="measure input"):
-                self.assert_path_free(lambda: audio.measure_wav(Location()), rig_code="AUDIO_INPUT")
-            with self.subTest(step="master input"):
-                self.assert_path_free(lambda: audio.master_wav(Location(), path, ceiling_dbfs=-1),
-                                      rig_code="AUDIO_INPUT")
-            with self.subTest(step="master destination"):
-                self.assert_path_free(lambda: audio.master_wav(path, Location(), ceiling_dbfs=-1),
-                                      rig_code="AUDIO_DESTINATION")
+            for location in (Location(), WrappedLocation()):
+                with self.subTest(provider=type(location).__name__, step="measure input"):
+                    self.assert_path_free(lambda: audio.measure_wav(location), rig_code="AUDIO_INPUT")
+                with self.subTest(provider=type(location).__name__, step="master input"):
+                    self.assert_path_free(lambda: audio.master_wav(location, path, ceiling_dbfs=-1),
+                                          rig_code="AUDIO_INPUT")
+                with self.subTest(provider=type(location).__name__, step="master destination"):
+                    self.assert_path_free(lambda: audio.master_wav(path, location, ceiling_dbfs=-1),
+                                          rig_code="AUDIO_DESTINATION")
+                with self.subTest(provider=type(location).__name__, step="mix destination"):
+                    self.assert_path_free(lambda: render.mix_audio(self.private, [], location, 1, fps),
+                                          rig_code="AUDIO_DESTINATION")
+
+    def test_processor_read_error_without_errno_drops_the_filename(self):
+        failure = OSError("cannot read " + str(self.private/"processor.py"))
+        with patch.object(audio, "sha256", side_effect=failure):
+            self.assert_path_free(audio.processor_sha256, "mastering processor", "OSError")
 
     def test_mix_missing_source_keeps_reason_and_previous_output(self):
         source = self.private/"cue.wav"

@@ -344,7 +344,12 @@ def mastering_settings(target_lufs=None, ceiling_dbfs=None):
 
 def processor_sha256():
     """Read the currently installed processor for review and restore checks."""
-    return sha256(__file__)
+    try:
+        return sha256(__file__)
+    except OSError as error:
+        # Review and restore include this diagnostic in their reports.
+        reason = os.strerror(error.errno) if type(error.errno) is int else 'OSError'
+    raise ValueError('The audio mastering processor cannot be read: ' + reason)
 
 
 # Receipts identify the code loaded here even if the file changes during a render.
@@ -512,7 +517,7 @@ def check_wav_path(raw, *, destination=False):
 def _wav_path(value, *, destination=False):
     try:
         raw = os.fspath(value)
-    except (OSError, RuntimeError, ValueError):
+    except Exception:
         # A path provider's diagnostic can include the private filename.
         raw = None
     return Path(check_wav_path(raw, destination=destination))
