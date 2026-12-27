@@ -96,8 +96,15 @@ class WindTests(unittest.TestCase):
 
     def test_vortex_translated_fractional_axis_and_resolvable_offsets(self):
         args = dict(direction=(1, 3, 7), center=(100, 100, 100), speed=4, time=0)
-        self.assertEqual(sample_wind('radial_vortex', position=(100.1, 100.3, 100.7),
-                                     **args), (0, 0, 0))
+        position = (100.1, 100.3, 100.7)
+        # The supplied floats define the offset; their world origin cannot
+        # enlarge its axis tolerance or erase its resolved transverse part.
+        offset = tuple(p - c for p, c in zip(position, args['center']))
+        translated = sample_wind('radial_vortex', position=position, **args)
+        relative = sample_wind('radial_vortex', position=offset, time=0,
+                               direction=args['direction'], speed=4)
+        self.assertEqual(translated, relative)
+        self.assertAlmostEqual(math.hypot(*translated), 4)
         v = sample_wind('radial_vortex', position=(100.100001, 100.3, 100.7), **args)
         self.assertAlmostEqual(math.hypot(*v), 4)
         # Rounding along the axis must not hide a transverse displacement.
@@ -121,6 +128,24 @@ class WindTests(unittest.TestCase):
         v = sample_wind('radial_vortex', position=(0, .001, 1e16), time=0,
                         direction=(1, 0, 0), center=(0, 0, 1e16), speed=4)
         self.assertEqual(v, (0, 0, 4))
+
+    def test_vortex_oblique_offset_survives_common_translation(self):
+        for direction, offset, expected in (
+            ((1, 1, 0), (2, 0, 0), (0, 0, -4)),
+            ((0, 1, 1), (0, 2, 0), (-4, 0, 0)),
+            ((1, 0, -1), (0, 0, 2), (0, -4, 0)),
+        ):
+            for shift in (0, 1e16, -1e16):
+                center = (shift, shift, shift)
+                position = tuple(c + d for c, d in zip(center, offset))
+                for falloff in (0, 0.5):
+                    with self.subTest(direction=direction, shift=shift, falloff=falloff):
+                        velocity = sample_wind('radial_vortex', position=position, center=center,
+                                               direction=direction, speed=4, time=0,
+                                               falloff=falloff)
+                        factor = 1 / (1 + falloff * math.sqrt(2))
+                        for actual, target in zip(velocity, expected):
+                            self.assertAlmostEqual(actual, target * factor)
 
     def test_vortex_adjacent_transverse_coordinates(self):
         x = 1e16

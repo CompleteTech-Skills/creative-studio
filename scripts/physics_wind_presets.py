@@ -5,8 +5,9 @@ flow direction, or the right-hand-rule axis for a vortex. ``center`` is the
 falloff origin and vortex axis origin; ``falloff`` is inverse metres and gives
 an attenuation of 1/(1 + falloff * distance). Vortex distance is measured
 from its axis, with zero velocity on the axis (and within floating-point
-roundoff of it). Other fields use distance from
-center. ``period`` controls the characteristic time in seconds; the seeded
+roundoff of it, measured at the scale of the relative offset). Supplied
+coordinates are treated as exact floats. Other fields use distance from center.
+``period`` controls the characteristic time in seconds; the seeded
 incommensurate harmonics do not repeat after one period. ``amplitude`` is in
 m/s and the spatial harmonic scale is one metre. These are kinematic samples,
 not forces or a solver integration.
@@ -82,8 +83,17 @@ def _vortex_velocity(axis, norm, position, center, speed, falloff):
     # Subtraction and normalization can both lose the small transverse
     # displacement. Form the determinants exactly from the supplied floats.
     offset = tuple(Fraction(p) - Fraction(c) for p, c in zip(position, center))
-    offset_error = tuple((Fraction(math.ulp(p)) + Fraction(math.ulp(c))) / 2
-                         for p, c in zip(position, center))
+    # Treat the supplied coordinates as exact: uncertainty in their common
+    # translation cannot change the resolved displacement. Estimate rounding
+    # at the scale of each relative component instead.
+    def relative_error(value):
+        try:
+            return Fraction(math.ulp(float(value))) / 2
+        except OverflowError:
+            # A difference of two finite floats is less than 2**1025.
+            return Fraction(2) ** 971
+
+    offset_error = tuple(relative_error(v) for v in offset)
     tangent = []
     on_axis = True
     for i, j in ((1, 2), (2, 0), (0, 1)):
