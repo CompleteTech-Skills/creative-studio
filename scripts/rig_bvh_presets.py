@@ -26,11 +26,13 @@ def _template_roles() -> set[str]:
     return roles
 
 
-def _vendor_table(central, limbs, fingers=False):
+def _vendor_table(central, limbs, fingers=False, short_sides=False):
     table = dict(central)
     for side in ('left', 'right'):
         for bone, role in limbs.items():
             table[side + bone] = role + '.' + side
+            if short_sides:
+                table[side[0] + bone] = role + '.' + side
         if fingers:
             for vendor, role in (('thumb', 'thumb'), ('index', 'index'),
                                  ('middle', 'middle'), ('ring', 'ring'), ('pinky', 'pinky')):
@@ -53,7 +55,7 @@ PRESETS = {
     'mixamo': _vendor_table({'hips': 'pelvis', 'spine': 'spine', 'spine1': 'chest',
                              'neck': 'neck', 'head': 'head'}, _MIXAMO_LIMBS, True),
     'cmu_mocap': _vendor_table({'hips': 'pelvis', 'lowerback': 'spine', 'upperback': 'chest',
-                                'lowerneck': 'neck', 'head': 'head'}, _CMU_LIMBS),
+                                'lowerneck': 'neck', 'head': 'head'}, _CMU_LIMBS, short_sides=True),
     'rokoko': _vendor_table({'hips': 'pelvis', 'spine': 'spine', 'chest': 'chest',
                              'neck': 'neck', 'head': 'head'}, _ROKOKO_LIMBS),
     'rig_humanoid': {role.casefold(): role for role in _template_roles()},

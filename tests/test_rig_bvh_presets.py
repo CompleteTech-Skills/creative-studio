@@ -11,6 +11,24 @@ from rig_bvh_presets import PRESETS, normalize_name, resolve_bones
 
 
 class PresetTests(unittest.TestCase):
+    def test_cmu_limb_aliases_and_collisions(self):
+        limbs = {'clavicle': 'clavicle', 'humerus': 'upper-arm', 'radius': 'forearm',
+                 'hand': 'hand', 'femur': 'thigh', 'tibia': 'shin',
+                 'foot': 'foot', 'toes': 'toe'}
+        for side, prefix in (('left', 'l'), ('right', 'r')):
+            for bone, role in limbs.items():
+                with self.subTest(side=side, bone=bone):
+                    short, long = prefix + bone, side.title() + bone.title()
+                    expected = role + '.' + side
+                    for name in (short, long):
+                        self.assertEqual(resolve_bones([name], 'cmu_mocap')['mapping'], {name: expected})
+                    result = resolve_bones([short, long], 'cmu_mocap')
+                    self.assertEqual(result['mapping'], {})
+                    self.assertEqual(result['ambiguous_roles'], {expected: [short, long]})
+                    self.assertIn(expected, result['missing_roles'])
+        for preset in ('mixamo', 'rokoko'):
+            self.assertEqual(resolve_bones(['lfemur'], preset)['unmapped'], ['lfemur'])
+
     def test_names_and_sides(self):
         cases = {
             'mixamo': (['mixamorig:Hips', 'MIXAMORIG:LeftUpLeg', 'mixamorigRightUpLeg', 'mixamorig:LeftArm', 'mixamorig:RightArm'], ['pelvis', 'thigh.left', 'thigh.right', 'upper-arm.left', 'upper-arm.right']),
@@ -59,11 +77,12 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(profile['mapping'], {name: name for name in resolved['mapping']})
         for preset, names in (
             ('mixamo', ['mixamorig:Hips', 'mixamorig:LeftArm', 'mixamorig:RightUpLeg']),
-            ('cmu_mocap', ['Hips', 'LeftHumerus', 'RightFemur']),
+            ('cmu_mocap', ['Hips', 'lhumerus', 'rfemur']),
         ):
             with self.subTest(preset=preset):
                 source = deepcopy(rig)
                 pairs = resolve_bones(names, preset)['mapping']
+                self.assertEqual(len(pairs), len(names))
                 renames = {role: name for name, role in pairs.items()}
                 for bone in source.skeleton['bones']:
                     bone['id'] = renames.get(bone['id'], bone['id'])
