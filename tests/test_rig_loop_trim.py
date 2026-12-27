@@ -208,6 +208,71 @@ class RootMotionTests(unittest.TestCase):
         changed['tracks'][-1]['values'][1][0] += 1
         with self.assertRaises(RigError): restore_root_motion(self.rig, changed, motion)
 
+    def test_fixed_aim_refuses_travel_in_both_directions(self):
+        self.track.update(times=[0., 1.], values=[[0., 0., 0.], [1., 1., 0.]])
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        aim = dict(schema_version=1, id='look', bone=self.root, type='aim', point=[0, 1, 0])
+        self.rig.manifest['controllers']['constraints'] = [aim]
+        for time in (0., .5, 1.):
+            evaluate_animation(self.rig, self.clip, time)
+        with self.assertRaises(RigError) as caught:
+            evaluate_animation(self.rig, stationary, 1.)
+        self.assertEqual(caught.exception.report['code'], 'RIG_AIM_TARGET')
+        with self.assertRaises(RigError) as caught:
+            extract_root_motion(self.rig, self.clip)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_AIM')
+
+        # A changed rig can make restoring travel unsafe too.
+        aim['point'] = [1, 1, 0]
+        evaluate_animation(self.rig, stationary, 1.)
+        with self.assertRaises(RigError) as caught:
+            restore_root_motion(self.rig, stationary, motion)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_AIM')
+
+    def test_child_aim_detects_excursions_between_matching_endpoints(self):
+        self.rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='look', bone='b1', type='aim', point=[4, 5, 6])]
+        self.track.update(interpolation='STEP', values=[[2, 0, 3], [2, 1, 4], [2, 2, 3]])
+        with self.assertRaises(RigError) as caught:
+            extract_root_motion(self.rig, self.clip)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_AIM')
+        self.track['values'][1][2] = 3
+        self.track.update(interpolation='CUBICSPLINE',
+                          in_tangents=[[1, 0, 0], [0, 1, 0], [0, 0, 0]],
+                          out_tangents=[[0, 1, 0], [0, 0, 0], [0, 0, 1]])
+        # The first incoming and last outgoing tangent never affect playback.
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        self.assertEqual(restore_root_motion(self.rig, stationary, motion), self.clip)
+        for field in ('in_tangents', 'out_tangents'):
+            with self.subTest(field=field):
+                self.track[field][1][2] = 1
+                with self.assertRaises(RigError) as caught:
+                    extract_root_motion(self.rig, self.clip)
+                self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_AIM')
+                self.track[field][1][2] = 0
+
+    def test_fixed_aim_ignores_step_after_playback_ends(self):
+        self.rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='look', bone=self.root, type='aim', point=[0, 1, 0])]
+        self.clip.update(duration=.6, tracks=[self.track])
+        self.track.update(interpolation='STEP', times=[0., np.float32(.6)],
+                          values=[[0., 0., 0.], [1., 0., 0.]])
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        self.assertEqual(restore_root_motion(self.rig, stationary, motion), self.clip)
+        self.track['interpolation'] = 'LINEAR'
+        with self.assertRaises(RigError) as caught:
+            extract_root_motion(self.rig, self.clip)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_AIM')
+
+    def test_bone_aim_moves_with_root(self):
+        aim = dict(schema_version=1, id='look', bone='b1', type='aim', target=self.root)
+        self.rig.manifest['controllers']['constraints'] = [aim]
+        for extra in ({}, {'point': [0, 0, 0]}):
+            aim.update(extra)
+            stationary, motion = extract_root_motion(self.rig, self.clip)
+            evaluate_animation(self.rig, stationary, .5)
+            self.assertEqual(restore_root_motion(self.rig, stationary, motion), self.clip)
+
     def test_contacts_refused(self):
         # A live contact target requires time-varying rebasing.
         self.clip['contacts'] = [dict(schema_version=1, id='hold', chain='arm', start=0., end=1., kind='foot', target=[0, 0, 0])]

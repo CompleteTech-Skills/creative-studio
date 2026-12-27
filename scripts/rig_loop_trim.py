@@ -5,6 +5,7 @@ are absolute coordinates; displacement at a key is its coordinate minus the
 first coordinate. Keeping absolute keys avoids rounding loss on restoration.
 Tangents are derivatives per second, matching native cubic interpolation.
 Contacts need time-varying target rebasing and are deliberately refused.
+Fixed aim points also require rebasing when horizontal travel changes.
 Looping clips with net vertical travel are also refused: in-place playback
 does not accumulate any cycle displacement.
 """
@@ -43,7 +44,29 @@ def _check_input(rig, clip, mode):
             'Clip root motion mode does not match the requested conversion.')
 
 
-def _check_vertical_loop(clip, track):
+def _has_horizontal_travel(track, duration):
+    values = track['values']
+    for i, end in enumerate(track['times'][1:]):
+        if track['times'][i] >= duration:
+            break
+        if track['interpolation'] == 'STEP' and end > duration:
+            break  # Validation tolerates keys just beyond the playback interval.
+        if any(values[i][axis] != values[i + 1][axis] for axis in (0, 2)):
+            return True
+        # Equal endpoints can still enclose a cubic excursion.
+        if track['interpolation'] == 'CUBICSPLINE':
+            if any(track['out_tangents'][i][axis] or track['in_tangents'][i + 1][axis]
+                   for axis in (0, 2)):
+                return True
+    return False
+
+
+def _check_embedded_track(rig, clip, track):
+    constraints = rig.manifest.get('controllers', {}).get('constraints', [])
+    # Playback prefers a bone target and checks the direction even at zero influence.
+    if track is not None and any(c['type'] == 'aim' and 'target' not in c for c in constraints):
+        require(not _has_horizontal_travel(track, float(clip['duration'])), 'RIG_ROOT_MOTION_AIM',
+                'Horizontal root motion conversion cannot rebase fixed aim points.')
     if clip['loop'] and track is not None:
         start = evaluate_track(track, 0)[1]
         end = evaluate_track(track, clip['duration'])[1]
@@ -57,7 +80,7 @@ def extract_root_motion(rig, clip):
     result = _copy_clip_value(clip)
     finite_json(result)  # Check normalized NumPy scalars before moving XZ into the companion.
     track = _root_track(rig, result)
-    _check_vertical_loop(result, track)
+    _check_embedded_track(rig, result, track)
     companion = dict(version=1, rig_id=clip['rig_id'], clip_id=clip['id'],
                      root=rig.skeleton['root'], duration=result['duration'], track=None)
     if track is not None:
@@ -113,7 +136,7 @@ def restore_root_motion(rig, clip, companion):
         original = _root_track(rig, clip)['values'][0]
         require(data['values'][0] == [original[0], original[2]],
                 code, 'Root motion origin does not match the in-place track.')
-    _check_vertical_loop(result, track)
+    _check_embedded_track(rig, result, track)
     result['root_motion'] = 'embedded'
     validate_animation(rig, result)
     return result
