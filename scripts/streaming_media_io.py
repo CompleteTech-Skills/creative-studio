@@ -29,6 +29,7 @@ def write_glb(destination, document, segments, *, max_segment_bytes=1024 * 1024,
     caller must bound both its JSON document and each produced bytes-like item.
     Producer and callback exceptions propagate without publishing a partial file.
     """
+    path = Path(destination).absolute()
     for limit in (max_segment_bytes, max_bin_bytes, max_json_bytes, max_total_bytes):
         if type(limit) is not int or limit < 0:
             raise ValueError('limits must be nonnegative integers')
@@ -45,7 +46,6 @@ def write_glb(destination, document, segments, *, max_segment_bytes=1024 * 1024,
             or 'uri' in buffers[0] or type(buffers[0].get('byteLength')) is not int):
         raise ValueError('first buffer must be URI-free and match assembled byte length')
     declared_size = buffers[0]['byteLength']
-    path = Path(destination)
     with tempfile.TemporaryFile(mode='w+b') as spool:
         size = 0
         for segment in segments:

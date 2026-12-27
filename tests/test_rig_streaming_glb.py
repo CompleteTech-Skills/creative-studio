@@ -1,5 +1,7 @@
 """Streaming GLB layout, reader compatibility and bounded resource behavior."""
+from contextlib import chdir
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -47,6 +49,22 @@ class StreamingGlbTests(unittest.TestCase):
         self.assertEqual(parsed.accessor(0).ravel().tolist(), [97, 98, 99])
         self.assertEqual(parsed.accessor(1).ravel().tolist(), [104, 105, 106])
         self.assertEqual(GLTF2().load_binary(str(self.path)).binary_blob(), b'abc\0defghij\0')
+
+    def test_relative_destination_survives_producer_directory_change(self):
+        source = self.path.parent / 'source' / self.path.name
+        source.parent.mkdir()
+        source.write_bytes(b'original source')
+        self.path.write_bytes(b'old export')
+
+        def segments():
+            os.chdir(source.parent)
+            yield b'data'
+
+        with chdir(self.path.parent):
+            write_glb(self.path.name, self.document(4), segments())
+
+        self.assertEqual(source.read_bytes(), b'original source')
+        self.assertEqual(GLTF2().load_binary(str(self.path)).binary_blob(), b'data')
 
     def test_failed_producer_preserves_destination_and_cleans_up(self):
         self.path.write_bytes(b'original')
