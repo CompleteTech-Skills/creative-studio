@@ -527,15 +527,24 @@ class ForegroundContracts(unittest.TestCase):
     def test_manual_foreground_extension_survives_edit_and_zip(self):
         for identifier in ('hair', 'candidate-1'):
             with self.subTest(identifier=identifier):
-                self.check_manual_foreground_round_trip(identifier)
+                self.check_manual_foreground_round_trip(
+                    identifier, receipt='studio/brush.json', receipt_sha256='0' * 64)
 
-    def check_manual_foreground_round_trip(self, identifier):
+    def test_pathless_manual_extension_with_null_digest_survives_edit_and_zip(self):
+        self.check_manual_foreground_round_trip('candidate-1', receipt_sha256=None)
+
+    def test_pathless_selection_requires_a_valid_digest(self):
+        for digest in (False, 1, [], {}, '', '0' * 63, '0' * 65, 'g' * 64, '0' * 64 + '\n'):
+            with self.subTest(digest=digest):
+                record = {'receipt_sha256': digest, 'selected_ids': ['candidate-1']}
+                self.assertFalse(fg.is_native_selection(record))
+
+    def check_manual_foreground_round_trip(self, identifier, **receipt_fields):
         home = Path(self.temp.name) / identifier
         home.mkdir()
         run = home / 'manual'
         source = self.root / 'source/original.png'
-        studio = {'method': 'hand-painted', 'receipt': 'studio/brush.json',
-                  'receipt_sha256': '0' * 64, 'selected_ids': [identifier]}
+        studio = {'method': 'hand-painted', 'selected_ids': [identifier], **receipt_fields}
         annotation = {'schema_version': 1, 'source_sha256': sha(source), 'author': 'Fixture',
                       'note': 'Manual alpha', 'components': [],
                       'extensions': {'foreground_analysis': studio}}

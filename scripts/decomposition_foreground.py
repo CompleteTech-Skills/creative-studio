@@ -12,6 +12,7 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -601,8 +602,11 @@ def is_native_selection(record):
         return receipt == RETAINED_RECEIPT
     # Other applications can use the same candidate IDs. Fall back to the
     # digest and IDs only for historical records missing a receipt path.
+    digest = record.get('receipt_sha256')
+    if not isinstance(digest, str) or not re.fullmatch(HASH['pattern'], digest):
+        return False
     identifiers = record.get('selected_ids')
-    return ('receipt_sha256' in record and isinstance(identifiers, list) and
+    return (isinstance(identifiers, list) and
             any(isinstance(item, str) and item in CANDIDATE_IDS for item in identifiers))
 
 

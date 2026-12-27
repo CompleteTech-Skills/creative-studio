@@ -110,8 +110,13 @@ The validation signature covers the receipt digest in
 Keep new proposals in a sibling directory of the run. The run's
 `foreground-analysis/` directory is reserved for selection evidence.
 Readers also check historical receipt references and retained proposal files.
-Unrelated application data under the same key remains editable. The
-`ambiguous_overlap` record gives the unresolved pixel count, source-space runs
+For historical records without a receipt path, readers treat a valid
+`receipt_sha256` (64 lowercase hexadecimal digits) paired with a `selected_ids`
+entry from `candidate-1` through `candidate-32` as evidence of a native selection.
+Other applications can reuse those IDs with their own receipt path or with a
+missing or null digest when no other native evidence is present.
+
+The `ambiguous_overlap` record gives the unresolved pixel count, source-space runs
 and retained overlap-mask digest for selected pixels shared with another
 candidate. Ownership of those pixels remains unresolved. Run loading and package
 export or import verify the retained receipt, original source, selected masks
