@@ -58,10 +58,14 @@ hashes, so the lineage survives the existing archive/export workflow.
 
 The native CPU triangle renderer applies a fixed ambient and diffuse light
 in linear space and writes sRGB colors. When a material has a base-color
-texture, the renderer multiplies it by the base-color factor and supports
-opaque surfaces, MASK cutouts and BLEND transparency. Untextured materials
-remain opaque. The bridge describes these capabilities in `renderer.materials`.
-It makes no claim of physically based rendering or Blender equivalence.
+texture, the renderer multiplies it by the base-color factor (and `COLOR_0`
+when present) and supports opaque surfaces, MASK cutouts and BLEND
+transparency. For untextured materials, the renderer ignores `alphaMode`,
+writes the base-color factor's alpha directly, and updates depth without
+blending (so a translucent factor writes translucent PNG alpha while still
+occluding geometry behind it). The bridge describes these capabilities in
+`renderer.materials`. It makes no claim of physically based rendering or
+Blender equivalence.
 `verify` checks exact artifact/source bindings and decoded image dimensions; it
 is not a visual verdict or an independent re-render. Subjective identity, motion,
 style and extraction quality still require the normal review workflow.

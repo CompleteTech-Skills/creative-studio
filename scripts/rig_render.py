@@ -38,6 +38,8 @@ _FRAGMENT_TRIANGLE_BYTES=512  # Array objects and the tuple that holds them
 _BLEND_WORK_BYTES_PER_PIXEL=256
 # Live deformation, projected vertices, and per-vertex shading inputs.
 _PREVIEW_BYTES_PER_VERTEX=3*8*6
+# rig_skinning.deform_mesh processes vertices in 8,192-vertex chunks.
+_SKIN_CHUNK_VERTICES=8192
 # Coverage, depth tests, and flat-color encoding. Texturing also needs selected
 # weights, interpolated attributes, texel lookup, and bilinear/alpha temporaries.
 _FLAT_TRIANGLE_BYTES_PER_PIXEL=128
@@ -85,13 +87,18 @@ class _Surface:
             return np.column_stack([linear,texel[:,3]/65535])
         return np.column_stack([_LINEAR[texel[:,:3]],texel[:,3]/255])
 
-    def sample(self,texels,divisor,gradient):
+    def sample(self,texels,divisor,gradient,tolerance=0.):
         """Sample in texel space, deferring division until the texel lookup."""
         minified=np.linalg.norm(gradient,axis=1).max()>1
         x,y=texels.T
         sx,sy=divisor
         if self.sampler.get('minFilter' if minified else 'magFilter') in _NEAREST_FILTERS:
-            value=self._texels(np.floor(x/sx),np.floor(y/sy))
+            tx,ty=np.broadcast_to(tolerance,2)
+            def nearest(position,scale,bound):
+                coord=position/scale
+                rounded=np.rint(coord)
+                return np.where((coord<rounded)&(rounded-coord<=bound),rounded,np.floor(coord))
+            value=self._texels(nearest(x,sx,tx),nearest(y,sy,ty))
         else:
             # Start at the nearer texel center. Compute the shorter distance
             # before dividing so even a small contribution to alpha survives.
@@ -308,9 +315,24 @@ def _shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask):
         numerator=origin*divisor+dx[:,None]*slopes[0]+dy[:,None]*slopes[1]
         return numerator,divisor,slopes
 
-    texels,divisor,slopes=interpolate(uv[order]*surface.pixels.shape[1::-1])
+    uv_texels=uv[order]*surface.pixels.shape[1::-1]
+    texels,divisor,slopes=interpolate(uv_texels)
     require(np.isfinite(texels).all(),'RIG_TEXTURE_UV','Texture interpolation overflow.')
-    value=surface.sample(texels,divisor,slopes/area)
+    # Bound screen-space interpolation error so nearest sampling resolves exact
+    # integer texel ties consistently across split strips, while staying zero
+    # on constant channels and not snapping coordinates genuinely below a tie.
+    origin=uv_texels[0];delta=uv_texels[1:]-origin
+    varying=np.any(delta!=0,axis=0)
+    xy_max=np.maximum(np.abs(xy).max(axis=0),[window[1].stop,window[0].stop])
+    max_dx=float(np.abs(dx).max(initial=0.));max_dy=float(np.abs(dy).max(initial=0.))
+    area_err=(abs(ax*by)+abs(ay*bx)+(abs(ax)+abs(bx))*xy_max[1]+(abs(ay)+abs(by))*xy_max[0])
+    slope_err=np.abs(adjugate)@np.abs(delta)+np.outer(xy_max[::-1],np.abs(delta).sum(axis=0))
+    delta_bound=(max_dx*np.abs(slopes[0])+max_dy*np.abs(slopes[1]))/divisor
+    num_err=(max_dx*slope_err[0]+max_dy*slope_err[1]
+             +np.abs(slopes[0])*xy_max[0]+np.abs(slopes[1])*xy_max[1])/divisor
+    tolerance=np.where(varying,4*np.finfo(float).eps*(np.abs(origin)+delta_bound*(1+area_err/divisor)+num_err),0.)
+    tolerance=np.minimum(np.where(np.isfinite(tolerance),tolerance,0.),.25)
+    value=surface.sample(texels,divisor,slopes/area,tolerance)
     if vertex_color is not None:
         channels,divisor,_=interpolate(np.asarray(vertex_color,dtype=np.float64)[order])
         value*=np.clip(channels/divisor,0,1)
@@ -446,18 +468,37 @@ def _validate_dimensions(width,height):
             'RIG_RENDER_SIZE','Use dimensions from 64 to 2048 pixels.')
 
 
+def _deformation_bytes(rig):
+    """Peak working memory for evaluate_deformation(rig, pose, normals=True)."""
+    prior=0;peak=0
+    for mesh in rig.geometry.meshes:
+        vertices=len(mesh.positions);faces=len(mesh.triangles)
+        skin=rig.weights.get(mesh.id)
+        influences=skin.indices.shape[1] if skin is not None else 0
+        joints=len(skin.joints) if skin is not None else 0
+        chunk=min(vertices,_SKIN_CHUNK_VERTICES)
+        # In deform_mesh, prior meshes retain positions+normals (48 B/v), the
+        # current mesh holds input copy+output (48 B/v) plus joint matrices.
+        # With >1 influence, gathering the next 4x4 float64 palette overlaps
+        # with the previous palette, transformed chunk and index conversion.
+        chunk_bytes=304 if influences>1 else 192 if influences==1 else 0
+        skin_peak=(prior+vertices)*48+joints*128+chunk*chunk_bytes
+        # In vertex_normals, gathered edges and cross product scale with faces,
+        # while the normal output and lengths scale with vertices.
+        normal_peak=prior*48+vertices*24+max(faces*128,faces*24+vertices*32)
+        peak=max(peak,skin_peak,normal_peak)
+        prior+=vertices
+    return peak
+
+
 def _preview_buffers(rig,width,height,textured,texture_bytes,retained_frame_bytes,memory_bytes):
     # Textured passes compare against the same precision used to compute fragment depth.
     depth_type=np.dtype(np.float64 if textured else np.float32)
     live_bytes=(retained_frame_bytes+texture_bytes+width*height*(4+depth_type.itemsize)
                 +rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX)
-    # Normal generation precedes the framebuffer. Its two gathered edges,
-    # cross product and NumPy temporaries scale with faces, not vertices.
-    if textured:
-        faces=max(len(mesh.triangles) for mesh in rig.geometry.meshes)
-        evaluation_bytes=rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX+faces*128
-        require(retained_frame_bytes+texture_bytes+evaluation_bytes<=memory_bytes,
-                'RIG_RENDER_BUDGET','Deformation exceeds the processing memory budget.')
+    # Deformation and normal generation precede the framebuffer.
+    require(retained_frame_bytes+texture_bytes+_deformation_bytes(rig)<=memory_bytes,
+            'RIG_RENDER_BUDGET','Deformation exceeds the processing memory budget.')
     available_bytes=memory_bytes-live_bytes
     require(available_bytes>=0,'RIG_RENDER_BUDGET','Preview buffers exceed the processing memory budget.')
     return depth_type,available_bytes

@@ -146,6 +146,51 @@ class RigTextureRenderTests(unittest.TestCase):
                 self.assertTrue(np.all(lines[:45]==0))
                 self.assertTrue(np.all(lines[45:]==255))
 
+    def test_nearest_mask_resolves_split_strip_boundary_without_snapping_below(self):
+        # Split the square horizontally at world Y = -0.25. At 95x95 column 47
+        # lands on U = 0.5, where the two strip heights round differently.
+        positions=np.array([[-1.,-1.,0.],[1.,-1.,0.],[-1.,-.25,0.],[1.,-.25,0.],[-1.,1.,0.],[1.,1.,0.]])
+        triangles=np.array([[0,1,3],[0,3,2],[2,3,5],[2,5,4]])
+        uv=np.array([[0.,1.],[1.,1.],[0.,.625],[1.,.625],[0.,0.],[1.,0.]],dtype=np.float64)
+        rig=card_rig((0,texture([CLEAR,RED]),dict(alphaMode='MASK')))
+        mesh=rig.geometry.meshes[0]
+        mesh.positions=positions;mesh.triangles=triangles;mesh.attributes['TEXCOORD_0']=uv.copy()
+        rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+        for shift in range(3):
+            with self.subTest(case='exact-boundary',shift=shift):
+                alpha=np.asarray(render_rig_preview(rig,width=95,height=95,camera='front',transparent=True))[:,:,3]
+                rows=np.flatnonzero(alpha[:,48]==255)
+                self.assertGreater(len(rows),70)
+                self.assertTrue(np.all(alpha[rows,46]==0))
+                self.assertTrue(np.all(alpha[rows,47]==255))
+                mesh.triangles=np.roll(mesh.triangles,1,axis=1)
+        with self.subTest(case='genuinely-below-varying'):
+            mesh.attributes['TEXCOORD_0']=uv-[1e-12,0.]
+            alpha=np.asarray(render_rig_preview(rig,width=95,height=95,camera='front',transparent=True))[:,:,3]
+            rows=np.flatnonzero(alpha[:,48]==255)
+            self.assertTrue(np.all(alpha[rows,47]==0))
+        with self.subTest(case='genuinely-below-constant'):
+            mesh.attributes['TEXCOORD_0']=np.full_like(uv,np.nextafter(.5,0.))
+            alpha=np.asarray(render_rig_preview(rig,width=95,height=95,camera='front',transparent=True))[:,:,3]
+            self.assertFalse(np.any(alpha))
+        with self.subTest(case='vertical-split-v-boundary'):
+            # Split vertically at world X = -0.25 at height 150, where row 73's
+            # center (73.5 = 150 * 0.49) lands on V = 0.5.
+            v_rig=card_rig((0,texture([CLEAR],[RED]),dict(alphaMode='MASK')))
+            v_mesh=v_rig.geometry.meshes[0]
+            v_mesh.positions=np.array([[-1.,-1.,0.],[-.25,-1.,0.],[1.,-1.,0.],[-1.,1.,0.],[-.25,1.,0.],[1.,1.,0.]])
+            v_mesh.triangles=np.array([[0,1,4],[0,4,3],[1,2,5],[1,5,4]])
+            v_mesh.attributes['TEXCOORD_0']=np.array([[0.,1.],[.375,1.],[1.,1.],[0.,0.],[.375,0.],[1.,0.]])
+            v_rig.weights=generate_skin_weights(v_rig.geometry,v_rig.skeleton)
+            alpha=np.asarray(render_rig_preview(v_rig,width=150,height=150,camera='front',transparent=True))[:,:,3]
+            cols=np.flatnonzero(alpha[74]==255)
+            self.assertGreater(len(cols),110)
+            self.assertTrue(np.all(alpha[72,cols]==0))
+            self.assertTrue(np.all(alpha[73,cols]==255))
+            v_mesh.attributes['TEXCOORD_0']=v_mesh.attributes['TEXCOORD_0']-[0.,1e-12]
+            alpha=np.asarray(render_rig_preview(v_rig,width=150,height=150,camera='front',transparent=True))[:,:,3]
+            self.assertTrue(np.all(alpha[73,cols]==0))
+
     def test_mask_varying_vertex_alpha_at_cutoff_near_clear_edge(self):
         for reverse in (False,True):
             alpha=np.array([0.,1.,1.,0.])
@@ -479,6 +524,32 @@ class RigTextureRenderTests(unittest.TestCase):
             with self.assertRaises(RigError) as caught:
                 render_rig_preview(rig,width=64,height=64,memory_bytes=400000)
         self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+
+    def test_skinning_palette_workspace_admitted_before_deformation(self):
+        # 8,190 vertices in 2,730 separate triangles with 4 influences fit one
+        # skinning chunk, where two 4x4 float64 palettes coexist (~2.6 MiB).
+        triangles=np.arange(8190,dtype=np.int32).reshape(-1,3)
+        positions=np.tile(np.array([[-1.,-1.,0.],[1.,-1.,0.],[0.,1.,0.]]), (len(triangles),1))
+        uv=np.tile(np.array([[0.,1.],[1.,1.],[.5,0.]],dtype=np.float32), (len(triangles),1))
+        rig=card_rig((0,texture([RED]),{}))
+        mesh=rig.geometry.meshes[0]
+        mesh.positions=positions;mesh.triangles=triangles;mesh.attributes['TEXCOORD_0']=uv
+        rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+        self.assertEqual(rig.weights[mesh.id].indices.shape,(8190,4))
+        with patch.object(rig_render,'evaluate_deformation',side_effect=AssertionError('allocated')):
+            with self.assertRaises(RigError) as caught:
+                render_rig_preview(rig,width=64,height=64,memory_bytes=2*1024**2)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+        image=render_rig_preview(rig,width=64,height=64,camera='front',transparent=True,memory_bytes=3*1024**2)
+        self.assertEqual(image.info['texture_shading'],'base-color-texture')
+
+    def test_untextured_factor_alpha_writes_alpha_and_depth_without_blending(self):
+        front=(.2,None,dict(alphaMode='BLEND',pbrMetallicRoughness=dict(baseColorFactor=[1.,1.,1.,.5])))
+        back=(0,texture([BLUE]),{})
+        image=render_rig_preview(card_rig(front,back),width=128,height=128,camera='front',transparent=True)
+        pixel=np.asarray(image)[63,64]
+        self.assertColor(pixel,[*lit(WHITE),128])
+        self.assertEqual(image.info['texture_shading'],'base-color-only')
 
     def test_texture_budget_fails_before_decoding(self):
         rig=card_rig((0,texture([RED]),{}),(.1,texture([BLUE]),{}))
