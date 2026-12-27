@@ -26,12 +26,13 @@ import io
 import json
 import math
 import os
+import re
 import stat
 import struct
 from pathlib import Path, PureWindowsPath
 import sys
 
-from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
+from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -176,15 +177,15 @@ def _lines(draw, text, font, width):
     lines = []
     for paragraph in text.split('\n'):
         line = ''
-        for word in paragraph.split(' '):
-            candidate = (line + ' ' if line else '') + word
+        for run in re.findall(r' +|[^ ]+', paragraph):
+            candidate = line + run
             if draw.textlength(candidate, font=font) <= width:
                 line = candidate
                 continue
-            if line:
+            if line and not run.startswith(' '):
                 lines.append(line)
                 line = ''
-            for char in word:
+            for char in run:
                 if line and draw.textlength(line + char, font=font) > width:
                     lines.append(line)
                     line = ''
@@ -267,14 +268,21 @@ def export(panels, fps, destination, layout):
             x = margin + (i % cols) * (cell_w + gap)
             y = margin + (i // cols) * (cell_h + gap)
             draw.rectangle((x, y, x + cell_w, y + cell_h), outline='#333333', width=2)
-            with Image.open(io.BytesIO(panel.png)) as source:
+            png = panel.png
+            with Image.open(io.BytesIO(png)) as source:
+                source.load()  # PNG orientation metadata can follow the pixel data.
+                if source.getexif().get(ExifTags.Base.Orientation) in range(2, 9):
+                    ImageOps.exif_transpose(source, in_place=True)
+                    buffer = io.BytesIO()
+                    source.save(buffer, format='PNG')
+                    png = buffer.getvalue()
                 frame = source.convert('RGBA')
                 frame.thumbnail((cell_w - 24, image_h), Image.Resampling.LANCZOS)
                 page.paste(frame, (x + 12 + (cell_w - 24 - frame.width) // 2,
                                    y + 12 + (image_h - frame.height) // 2), frame)
             for index, line in enumerate(lines):
                 draw.text((x + 12, y + image_h + 22 + index * line_h), line, font=font, fill='#111111')
-            encoded = base64.b64encode(panel.png).decode('ascii')
+            encoded = base64.b64encode(png).decode('ascii')
             cards.append('<article><img alt="Keyframe" src="data:image/png;base64,' + encoded + '"><p>' + html.escape(caption) + '</p></article>')
         page.save(destination / f'page-{start // per_page + 1:03d}.png', dpi=(300, 300))
         html_pages.append('<section class="page">' + ''.join(cards) + '</section>')

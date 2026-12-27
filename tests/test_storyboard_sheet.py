@@ -1,5 +1,6 @@
 import base64
 import importlib.util
+import io
 import json
 import os
 from fractions import Fraction
@@ -10,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from PIL import Image
+from PIL import ExifTags, Image
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'storyboard_sheet.py'
 
@@ -61,6 +62,52 @@ class StoryboardTest(unittest.TestCase):
             target = self.root / layout
             module.export(panels, fps, target, layout)
             self.assertEqual(len(list(target.glob('page-*.png'))), 1)
+
+    def test_caption_spaces_reach_renderer(self):
+        self.shots = [dict(self.shots[0], action='Enter\n    pause  here  \nExit')]
+        self.write()
+        panels, fps = self.parse()
+        draw = self.module.ImageDraw.ImageDraw
+        with mock.patch.object(draw, 'text', autospec=True, side_effect=draw.text) as render:
+            self.module.export(panels, fps, self.root / 'output', '2x2')
+        self.assertIn('    pause  here  ', [call.args[2] for call in render.call_args_list])
+
+        font = self.module.ImageFont.load_default(size=22)
+        probe = draw(Image.new('RGB', (1, 1)))
+        text = '    pause' + ' ' * 40 + 'here  '
+        lines = self.module._lines(probe, text, font, 80)
+        self.assertEqual(''.join(lines), text)
+        self.assertTrue(all(probe.textlength(line, font=font) <= 80 for line in lines))
+
+    def test_exif_orientation_matches_sheet_and_deck(self):
+        self.shots = self.shots[:1]
+        self.write()
+        frame = Image.new('RGB', (40, 20))
+        colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
+        for point, color in zip(((0, 0), (39, 0), (0, 19), (39, 19)), colors):
+            frame.putpixel(point, color)
+        for orientation, size, order in ((6, (20, 40), (2, 0, 3, 1)),
+                                          (2, (40, 20), (1, 0, 3, 2))):
+            with self.subTest(orientation=orientation):
+                exif = Image.Exif()
+                exif[ExifTags.Base.Orientation] = orientation
+                frame.save(self.root / 'frame.png', exif=exif)
+                panels, fps = self.parse()
+                out = self.root / str(orientation)
+                self.module.export(panels, fps, out, '2x2')
+                html = (out / 'storyboard.html').read_text(encoding='utf-8')
+                encoded = html.split('data:image/png;base64,')[1].split('"')[0]
+                with Image.open(io.BytesIO(base64.b64decode(encoded))) as embedded:
+                    embedded.load()
+                    self.assertEqual(embedded.size, size)
+                    self.assertEqual(embedded.getexif().get(ExifTags.Base.Orientation, 1), 1)
+                    w, h = size
+                    corners = ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))
+                    self.assertEqual([embedded.getpixel(pt) for pt in corners], [colors[i] for i in order])
+                    with Image.open(out / 'page-001.png') as page:
+                        # Center of the first image slot in the 2x2 layout.
+                        x, y = 460 - w // 2, 277 - h // 2
+                        self.assertEqual(page.crop((x, y, x + w, y + h)).tobytes(), embedded.tobytes())
 
     def test_file_access_or_explicit_refusal(self):
         supported = (all(hasattr(os, name) for name in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK'))
