@@ -234,6 +234,41 @@ def _require_staging_support():
         raise OSError(errno.ENOTSUP, 'descriptor-only private staging is unavailable')
 
 
+class ArchivePublicationCleanupError(OSError):
+    """The destination was published. The receipt is the normal return value."""
+    committed = True
+
+    def __init__(self, receipt):
+        super().__init__(errno.EIO, 'Archive publication committed but cleanup failed.')
+        self.receipt = receipt
+
+
+class _Publication:
+    """Keep the verified receipt through payload, staging and parent cleanup."""
+
+    def __enter__(self):
+        self.receipt = None
+        return self
+
+    def rename(self, receipt, stage_fd, parent_fd, name):
+        rename_no_replace_at(stage_fd, 'payload', parent_fd, name)
+        self.receipt = receipt
+
+    def publish_windows(self, receipt, payload, destination):
+        try:
+            payload.publish_to(destination)
+        except BaseException:
+            # The inner parent pin can fail to close after the handle was renamed.
+            if payload.published:
+                self.receipt = receipt
+            raise
+        self.receipt = receipt
+
+    def __exit__(self, exc_type, exc, traceback):
+        if exc is not None and self.receipt is not None:
+            raise ArchivePublicationCleanupError(self.receipt) from exc
+
+
 @contextmanager
 def _owned_fd(descriptor):
     primary = None
@@ -399,39 +434,40 @@ def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, ma
     found, empty = _scan(root, destination, max_files)
     _require_staging_support()
     destination.parent.mkdir(parents=True, exist_ok=True)
+
+    def write_and_verify(fd):
+        with os.fdopen(fd, 'wb', closefd=False) as output:
+            records = _write_archive(output, kind, epoch, root, found, max_bytes)
+        result = _read(fd, max_files, max_bytes)
+        require(result['files'] == records, 'ARCHIVE_VERIFY',
+                'The finished archive does not match its source.', stage=STAGE)
+        return dict(result, archive=destination.name, mtime=epoch, empty_folders_omitted=empty,
+                    zlib=zlib.ZLIB_RUNTIME_VERSION)
+
     if _is_windows():
         from atomic_windows import pinned_directory as windows_pinned_directory, private_file as windows_private_file
         try:
-            with windows_pinned_directory(destination.parent) as parent:
+            with _Publication() as publication, windows_pinned_directory(destination.parent) as parent:
                 with windows_private_file(parent.path) as staged:
-                    with os.fdopen(staged.fd, 'wb', closefd=False) as output:
-                        records = _write_archive(output, kind, epoch, root, found, max_bytes)
-                    result = _read(staged.fd, max_files, max_bytes)
-                    require(result['files'] == records, 'ARCHIVE_VERIFY',
-                            'The finished archive does not match its source.', stage=STAGE)
-                    staged.publish_to(parent.path / destination.name)
+                    result = write_and_verify(staged.fd)
+                    publication.publish_windows(result, staged, parent.path / destination.name)
         except RigError:
             raise
         except ValueError as exc:
             raise RigError('ARCHIVE_DESTINATION', str(exc), stage=STAGE) from exc
     else:
-        with pinned_directory_fd(destination.parent) as parent_fd:
+        with _Publication() as publication, pinned_directory_fd(destination.parent) as parent_fd:
             with private_stage_fd(parent_fd, prefix='.archive-') as stage_fd:
                 flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                 with _owned_fd(os.open('payload', flags, 0o666, dir_fd=stage_fd)) as payload_fd:
-                    with os.fdopen(payload_fd, 'wb', closefd=False) as output:
-                        records = _write_archive(output, kind, epoch, root, found, max_bytes)
-                    result = _read(payload_fd, max_files, max_bytes)
-                    require(result['files'] == records, 'ARCHIVE_VERIFY',
-                            'The finished archive does not match its source.', stage=STAGE)
+                    result = write_and_verify(payload_fd)
                     held = os.fstat(payload_fd)
                     named = os.stat('payload', dir_fd=stage_fd, follow_symlinks=False)
                     require(stat.S_ISREG(named.st_mode)
                             and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino),
                             'ARCHIVE_VERIFY', 'The staged archive changed before publication.', stage=STAGE)
-                    rename_no_replace_at(stage_fd, 'payload', parent_fd, destination.name)
-    return dict(result, archive=destination.name, mtime=epoch, empty_folders_omitted=empty,
-                zlib=zlib.ZLIB_RUNTIME_VERSION)
+                    publication.rename(result, stage_fd, parent_fd, destination.name)
+    return result
 
 
 def _check_zip_directory(stream, max_files):
@@ -842,20 +878,19 @@ def extract(archive, destination, *, expected_sha256=None, max_files=MAX_FILES, 
     if _is_windows():
         from atomic_windows import pinned_directory as windows_pinned_directory
         try:
-            with windows_pinned_directory(destination.parent) as parent:
+            with _Publication() as publication, windows_pinned_directory(destination.parent) as parent:
                 with windows_private_stage(parent.path, prefix='.archive-',
                                            cleanup_max_depth=512,
                                            cleanup_max_entries=2 * max_files) as stage:
                     result = _read(archive, max_files, max_bytes, target=stage.path, expected=expected_sha256)
-                    stage.publish_to(parent.path / destination.name)
+                    publication.publish_windows(result, stage, parent.path / destination.name)
         except RigError:
             raise
         except ValueError as exc:
             raise RigError('ARCHIVE_DESTINATION', str(exc), stage=STAGE) from exc
     else:
-        with pinned_directory_fd(destination.parent) as parent_fd:
+        with _Publication() as publication, pinned_directory_fd(destination.parent) as parent_fd:
             with private_stage_fd(parent_fd, prefix='.archive-') as stage_fd:
-                published = False
                 primary = None
                 try:
                     os.mkdir('payload', 0o777, dir_fd=stage_fd)
@@ -867,13 +902,12 @@ def extract(archive, destination, *, expected_sha256=None, max_files=MAX_FILES, 
                         require(stat.S_ISDIR(current.st_mode)
                                 and (current.st_dev, current.st_ino) == (payload_info.st_dev, payload_info.st_ino),
                                 'ARCHIVE_VERIFY', 'The staged extraction changed before publication.', stage=STAGE)
-                        rename_no_replace_at(stage_fd, 'payload', parent_fd, destination.name)
-                        published = True
+                        publication.rename(result, stage_fd, parent_fd, destination.name)
                 except BaseException as exc:
                     primary = exc
                     raise
                 finally:
-                    if not published:
+                    if publication.receipt is None:
                         try:
                             _remove_tree_fd(stage_fd, 'payload')
                         except BaseException as cleanup_error:
@@ -895,16 +929,24 @@ def main(argv=None):
     command.add_argument('destination', help='New folder.')
     command.add_argument('--sha256', help='Refuse an archive with any other SHA-256.')
     args = parser.parse_args(argv)
+    result = None
     try:
         result = (pack(args.source, args.destination) if args.command == 'pack' else
                   extract(args.archive, args.destination, expected_sha256=args.sha256))
-        print(json.dumps(result, indent=2, allow_nan=False))
+        print(json.dumps(result, indent=2, allow_nan=False), flush=True)
         return 0
     except RigError as exc:
         error = exc.report
+    except ArchivePublicationCleanupError as exc:
+        result = exc.receipt
+        error = dict(code='ARCHIVE_IO', message=str(exc), cause=str(exc.__cause__))
     except OSError as exc:
         error = dict(code='ARCHIVE_IO', message=str(exc))
-    print(json.dumps(dict(ok=False, error=error), indent=2), file=sys.stderr)
+    report = dict(ok=False, error=error)
+    # A write to stdout can also fail after the operation returned its receipt.
+    if result is not None:
+        report.update(committed=True, receipt=result)
+    print(json.dumps(report, indent=2), file=sys.stderr)
     return 2
 
 

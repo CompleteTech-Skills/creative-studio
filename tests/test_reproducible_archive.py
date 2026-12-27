@@ -648,6 +648,67 @@ class ReproducibleArchiveTests(unittest.TestCase):
             self.assertEqual((foreign / 'payload' / 'foreign.txt').read_bytes(), b'keep foreign extract')
             self.assertEqual(list((extract_fail_dir / 'moved-wrapper').iterdir()), [])
 
+    def test_posix_cleanup_failure_preserves_published_receipts(self):
+        if os.name != 'posix':
+            return
+        source = self.tree('source', {'note.txt': b'hello'})
+        (source / 'empty').mkdir()
+        reference = self.root / 'reference' / 'packed.zip'
+        packed = archives.pack(source, reference)
+        extracted = archives.extract(reference, self.root / 'reference' / 'out')
+        close = os.close
+
+        for operation, original, name, expected in (
+                (archives.pack, source, 'packed.zip', packed),
+                (archives.extract, reference, 'out', extracted)):
+            for failure in ('close', 'stage'):
+                destination = self.root / failure / name
+                error = OSError('cleanup failed')
+
+                def fail_close(fd):
+                    published = destination.exists() and os.path.samestat(os.fstat(fd), destination.stat())
+                    close(fd)
+                    if published:
+                        raise error
+
+                with self.subTest(operation=operation.__name__, failure=failure):
+                    if failure == 'close':
+                        with mock.patch.object(os, 'close', fail_close), self.assertRaises(OSError) as caught:
+                            operation(original, destination)
+                        self.assertIsInstance(caught.exception, archives.ArchivePublicationCleanupError)
+                        self.assertIs(caught.exception.__cause__, error)
+                        self.assertTrue(caught.exception.committed)
+                        self.assertEqual(caught.exception.receipt, expected)
+                    else:
+                        with mock.patch.object(archives.atomic_publish, '_clear_private_directory_fd',
+                                               side_effect=error):
+                            code, output, errors = self.run_cli(operation.__name__, original, destination)
+                        report = json.loads(errors)
+                        self.assertEqual((code, output, report['ok']), (2, '', False))
+                        self.assertEqual(report['error']['code'], 'ARCHIVE_IO')
+                        self.assertEqual(report['error']['cause'], str(error))
+                        self.assertTrue(report['committed'])
+                        self.assertEqual(report['receipt'], expected)
+                    if operation is archives.pack:
+                        self.assertEqual(destination.read_bytes(), reference.read_bytes())
+                    else:
+                        self.assertEqual((destination / 'note.txt').read_bytes(), b'hello')
+
+    def test_failed_rename_does_not_report_a_commit(self):
+        if os.name != 'posix':
+            return
+        source = self.tree('source', {'note.txt': b'hello'})
+        archive = self.root / 'source.zip'
+        archives.pack(source, archive)
+        for command, original, name in (('pack', source, 'new.zip'), ('extract', archive, 'out')):
+            with self.subTest(command=command), mock.patch.object(
+                    archives, 'rename_no_replace_at', side_effect=OSError('rename failed')):
+                code, output, errors = self.run_cli(command, original, self.root / name)
+                self.assertEqual((code, output), (2, ''))
+                expected = dict(code='ARCHIVE_IO', message='rename failed')
+                self.assertEqual(json.loads(errors), dict(ok=False, error=expected))
+                self.assertFalse((self.root / name).exists())
+
     def test_windows_staging_contract_uses_protected_helpers(self):
         if os.name == 'nt':
             return
@@ -659,6 +720,13 @@ class ReproducibleArchiveTests(unittest.TestCase):
         published_file = out_dir / 'packed.zip'
         published_dir = out_dir / 'extracted'
         events = []
+        release_error = None
+
+        def publish(stage, path, dest):
+            os.rename(path, dest)
+            stage.published = True
+            if release_error:
+                raise release_error
 
         @contextlib.contextmanager
         def fake_pin(parent):
@@ -673,8 +741,9 @@ class ReproducibleArchiveTests(unittest.TestCase):
             try:
                 def publish_to(dest):
                     events.append(('publish_file', Path(dest)))
-                    os.rename(stage_file, dest)
-                yield mock.Mock(fd=fd, publish_to=publish_to)
+                    publish(stage, stage_file, dest)
+                stage = mock.Mock(fd=fd, publish_to=publish_to, published=False)
+                yield stage
             finally:
                 os.close(fd)
                 stage_file.unlink(missing_ok=True)
@@ -686,8 +755,9 @@ class ReproducibleArchiveTests(unittest.TestCase):
             stage_dir.mkdir()
             def publish_to(dest):
                 events.append(('publish_dir', Path(dest)))
-                os.rename(stage_dir, dest)
-            yield mock.Mock(path=stage_dir, publish_to=publish_to)
+                publish(stage, stage_dir, dest)
+            stage = mock.Mock(path=stage_dir, publish_to=publish_to, published=False)
+            yield stage
 
         def fake_validate(dest):
             events.append(('validate', Path(dest)))
@@ -701,6 +771,29 @@ class ReproducibleArchiveTests(unittest.TestCase):
               mock.patch.object(archives, 'windows_private_stage', fake_private_stage)):
             packed = archives.pack(source, published_file)
             extracted = archives.extract(published_file, published_dir, expected_sha256=packed['sha256'])
+
+            # publish_to can raise while releasing the inner parent pin after rename.
+            for operation, original, destination, expected in (
+                    (archives.pack, source, published_file, packed),
+                    (archives.extract, published_file, published_dir, extracted)):
+                with self.subTest(operation=operation.__name__):
+                    release_error = OSError('parent release failed')
+                    target = out_dir / 'another' / destination.name
+                    with self.assertRaises(OSError) as caught:
+                        operation(original, target)
+                    self.assertTrue(target.exists())
+                    self.assertIsInstance(caught.exception, archives.ArchivePublicationCleanupError)
+                    self.assertIs(caught.exception.__cause__, release_error)
+                    self.assertTrue(caught.exception.committed)
+                    self.assertEqual(caught.exception.receipt, expected)
+
+                    # The same call can fail before the handle is renamed.
+                    failure = OSError('rename failed')
+                    target = out_dir / 'failed' / destination.name
+                    with mock.patch.object(os, 'rename', side_effect=failure), self.assertRaises(OSError) as caught:
+                        operation(original, target)
+                    self.assertIs(caught.exception, failure)
+                    self.assertFalse(target.exists())
         self.assertEqual(extracted['sha256'], packed['sha256'])
         self.assertEqual((published_dir / 'a' / 'b.txt').read_bytes(), b'hello')
         self.assertIn(('validate', published_file.resolve()), events)
@@ -1774,6 +1867,17 @@ class ReproducibleArchiveTests(unittest.TestCase):
         self.write(b'a file', 'file')
         code, output, errors = self.run_cli('pack', source, self.root / 'file/o.zip')
         self.assertEqual((code, output, json.loads(errors)['ok']), (2, '', False))
+
+    def test_receipt_write_failure_reports_committed_output(self):
+        source = self.tree('source', {'note.txt': b'hello'})
+        expected = archives.pack(source, self.root / 'reference' / 'packed.zip')
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), mock.patch.object(sys.stdout, 'write', side_effect=OSError('full')):
+            code = archives.main(['pack', str(source), str(self.root / 'packed.zip')])
+        report = json.loads(errors.getvalue())
+        self.assertEqual((code, report['ok'], report['error']['code']), (2, False, 'ARCHIVE_IO'))
+        self.assertTrue(report['committed'])
+        self.assertEqual(report['receipt'], expected)
 
     def test_help_names_the_zlib_dependency_and_inventory_digest(self):
         output = io.StringIO()
