@@ -1,0 +1,84 @@
+import copy
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from rig_errors import RigError
+import subd_retopo_contracts as contracts
+
+
+def cage():
+    return dict(schema_version=1, kind='subd-surface-spec', level=1,
+                vertex_creases=[dict(vertex=0, weight=1.0)],
+                edge_creases=[dict(vertices=[0, 1], weight=0.5)],
+                uv_boundary='edge_and_corner', max_output_polygons=100000)
+
+
+def displacement():
+    return dict(schema_version=1, kind='multires-displacement-spec', base_cage_ref='meshes/base.obj',
+                sculpt_ref='meshes/sculpt.obj', space='object', encoding='float32_exr', scale=0.2)
+
+
+class ContractTests(unittest.TestCase):
+    def test_valid_endpoints_and_displacement(self):
+        for level in (1, 5):
+            contracts.validate_contract(dict(cage(), level=level))
+        contracts.validate_contract(displacement())
+        contracts.validate_contract(dict(displacement(), space='tangent', encoding='uint16_png', scale=-1))
+
+    def test_invalid_surface(self):
+        variants = [dict(cage(), level=x) for x in (0, 6, True, 1.0)]
+        variants += [dict(cage(), max_output_polygons=x) for x in (-1, 0, 10000001, None, True)]
+        variants += [dict(cage(), uv_boundary='smooth'), dict(cage(), vertex_creases=[dict(vertex=0, weight=1.1)]),
+                     dict(cage(), edge_creases=[dict(vertices=[0, 1], weight=-.1)]),
+                     dict(cage(), edge_creases=[dict(vertices=[0, 1], weight=1), dict(vertices=[1, 0], weight=0)]),
+                     dict(cage(), edge_creases=[dict(vertices=[1, 1], weight=1)]),
+                     dict(cage(), vertex_creases=[dict(vertex=0, weight=0), dict(vertex=0, weight=1)])]
+        for value in variants:
+            with self.subTest(value=value), self.assertRaises(RigError):
+                contracts.validate_contract(value)
+
+    def test_invalid_displacement(self):
+        for field, values in {'base_cage_ref': ['', '../a', '/tmp/a', 'C:/a'], 'sculpt_ref': ['', 'a\\b'],
+                              'space': ['world'], 'encoding': ['jpeg', 'float16_exr'],
+                              'scale': [math.nan, math.inf, -math.inf, True]}.items():
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaises(RigError):
+                    contracts.validate_contract(dict(displacement(), **{field: value}))
+
+    def test_schema_copy_and_lazy_import(self):
+        from jsonschema import Draft202012Validator
+        schemas = contracts.schemas()
+        for schema in schemas.values():
+            Draft202012Validator.check_schema(schema)
+        schemas['subd-surface-spec.schema.json']['properties'].clear()
+        self.assertIn('level', contracts.schemas()['subd-surface-spec.schema.json']['properties'])
+        proc = subprocess.run([sys.executable, '-c', "import sys; sys.path.insert(0, 'scripts'); import subd_retopo_contracts; print('jsonschema' in sys.modules)"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(proc.stdout.strip(), 'False')
+
+    def test_cli(self):
+        def run(*args):
+            return subprocess.run([sys.executable, str(ROOT / 'scripts/subd_retopo.py'), *args], capture_output=True, text=True, timeout=20)
+        result = run('capabilities')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('subd-surface-spec', json.loads(result.stdout)['contracts'])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'spec.json'
+            for value, expected in ((cage(), 0), (displacement(), 0), (dict(cage(), level=6), 2)):
+                path.write_text(json.dumps(value), encoding='utf-8')
+                result = run('validate', '--file', str(path))
+                self.assertEqual(result.returncode, expected, result.stderr)
+            path.write_bytes(b' ' * (contracts.LIMITS['record_bytes'] + 1))
+            self.assertEqual(run('validate', '--file', str(path)).returncode, 2)
+            path.write_text('{"kind": "x", "kind": "y"}', encoding='utf-8')
+            self.assertEqual(run('validate', '--file', str(path)).returncode, 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
