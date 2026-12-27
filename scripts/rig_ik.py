@@ -477,14 +477,85 @@ MIN_MATCHING_POLE_DISTANCE = 1e-6
 _POLE_CUTOFF = 1e-8
 
 
+def _pole_projection(direction, delta):
+    along = np.dot(delta, direction)
+    return delta - direction * along, along
+
+
 def _pole_perpendicular(direction, origin, pole, cutoff=_POLE_CUTOFF):
-    delta = pole-origin
-    perpendicular = delta-direction*np.dot(delta, direction)
+    perpendicular, _ = _pole_projection(direction, pole - origin)
     if np.linalg.norm(perpendicular) < cutoff:
         perpendicular = np.cross(direction, np.eye(3)[np.argmin(np.abs(direction))])
     if np.linalg.norm(perpendicular) <= 1e-10:
         perpendicular = perpendicular / np.max(np.abs(perpendicular))
     return unit(perpendicular)
+
+
+def _matching_pole(points, reach, reach_axis):
+    if len(points) == 3:
+        bend = _matching_bend(points[0], points[1], points[-1], reach)
+    else:
+        # FABRIK steers each joint around its own neighbor axis.
+        bend = _pole_perpendicular(reach_axis, points[0], points[1])
+    # Keep near-closed matching poles above the solver's projection cutoff.
+    return points[0] + bend * max(reach, MIN_MATCHING_POLE_DISTANCE)
+
+
+def _coordinate_resolution(value):
+    return np.array([math.ulp(float(coordinate)) for coordinate in value])
+
+
+def _normalized_error(value, direction, error):
+    """Bound each normalized component over a coordinate box excluding zero."""
+    lower, upper = value - error, value + error
+    min_abs = np.maximum(np.abs(value) - error, 0.)
+    max_abs = np.abs(value) + error
+    bounds = np.empty(3)
+    for i in range(3):
+        j, k = (i + 1) % 3, (i + 2) % 3
+        near = math.hypot(min_abs[j], min_abs[k])
+        far = math.hypot(max_abs[j], max_abs[k])
+        # Each component increases with its numerator. Increasing either
+        # other magnitude moves it toward zero.
+        lo = lower[i] / math.hypot(lower[i], near if lower[i] < 0 else far)
+        hi = upper[i] / math.hypot(upper[i], near if upper[i] > 0 else far)
+        bounds[i] = max(direction[i] - lo, hi - direction[i])
+    return bounds + 4 * _coordinate_resolution(direction)
+
+
+def _matching_pole_error(points, reach, reach_axis):
+    """Propagate coordinate resolution through the matching pole's construction."""
+    origin = points[0]
+    origin_error = _coordinate_resolution(origin)
+    offset = points[-1] - origin
+    offset_error = _coordinate_resolution(points[-1]) + origin_error + _coordinate_resolution(offset)
+    reach_error = math.hypot(*offset_error) + 3 * math.ulp(reach)
+    if reach_error >= reach:
+        return None
+    axis_error = _normalized_error(offset, reach_axis, offset_error)
+    first = points[1] - origin
+    first_error = _coordinate_resolution(points[1]) + origin_error + _coordinate_resolution(first)
+    bend, along = _pole_projection(reach_axis, first)
+    bend_length = np.linalg.norm(bend)
+    if bend_length < _POLE_CUTOFF:
+        return None
+    # Bound the dot product, then carry that scalar only along the reach axis.
+    along_error = (np.dot(np.abs(first), axis_error)
+                   + np.dot(np.abs(reach_axis) + axis_error, first_error)
+                   + 3 * np.finfo(float).eps * np.dot(np.abs(first), np.abs(reach_axis)))
+    projected_error = (np.abs(reach_axis) * along_error
+                       + (abs(along) + along_error) * axis_error
+                       + _coordinate_resolution(reach_axis * along))
+    bend_error = first_error + projected_error + _coordinate_resolution(bend)
+    if math.hypot(*bend_error) >= bend_length:
+        return None
+    bend_direction = bend / bend_length
+    direction_error = _normalized_error(bend, bend_direction, bend_error)
+    distance = max(reach, MIN_MATCHING_POLE_DISTANCE)
+    distance_error = min(reach_error, max(0., reach - MIN_MATCHING_POLE_DISTANCE + reach_error))
+    return (origin_error + (distance + distance_error) * direction_error
+            + np.abs(bend_direction) * distance_error
+            + _coordinate_resolution(bend_direction * distance))
 
 
 def carried_pole_cutoff(skeleton: dict, pose: dict | None, chain: dict) -> float:
@@ -552,6 +623,154 @@ def _orientation_barrier(skeleton: dict, constraints: list[dict], endpoint: str)
         pending.extend(dependents[name])
     return next((i for i, c in enumerate(constraints) if c['bone'] in affected),
                 len(constraints))
+
+
+def _cross_term_magnitudes(left, right):
+    """Sum the two product magnitudes for each cross product component."""
+    return left[[1, 2, 0]] * right[[2, 0, 1]] + left[[2, 0, 1]] * right[[1, 2, 0]]
+
+
+def _pole_determinant(axis, joint, toward, axis_error, joint_error, pole_error):
+    """Return the scalar triple product and its coordinate and arithmetic error."""
+    cross = np.cross(joint, toward)
+    determinant = np.dot(axis, cross)
+    linear_error = (np.dot(np.abs(cross), axis_error)
+                    + np.dot(np.abs(np.cross(toward, axis)), joint_error)
+                    + np.dot(np.abs(np.cross(axis, joint)), pole_error))
+    axis_abs, joint_abs, pole_abs = np.abs(axis), np.abs(joint), np.abs(toward)
+    # Expand the remaining terms with two or three perturbed coordinates.
+    mixed_error = (
+        np.dot(axis_abs + axis_error, _cross_term_magnitudes(joint_error, pole_error))
+        + np.dot(axis_error, _cross_term_magnitudes(joint_error, pole_abs)
+                 + _cross_term_magnitudes(joint_abs, pole_error)))
+    # Bound rounding in the determinant and its error terms by the sum of the
+    # six absolute products. Each term has two multiplications and at most
+    # three additions or subtractions in the cross and dot products.
+    magnitude = np.dot(axis_abs + axis_error,
+                       _cross_term_magnitudes(joint_abs + joint_error, pole_abs + pole_error))
+    rounding_error = 8 * np.finfo(float).eps * magnitude
+    return determinant, linear_error + mixed_error + rounding_error
+
+
+def _within_pole_resolution(start, end, joint, pole):
+    """Test the supplied pole against one coordinate step per original point."""
+    points = (start, end, joint, pole)
+    steps = [_coordinate_resolution(point) for point in points]
+    # The short axis can lose precision when its two segments cancel.
+    segment_steps = (_coordinate_resolution(joint - start), _coordinate_resolution(end - joint))
+
+    # Binary floats and their steps are dyadic. Scale to common integer
+    # units so cancellation in long offsets costs no extra tolerance.
+    scale = float(min(map(min, [*steps, *segment_steps]))).as_integer_ratio()[1]
+
+    def scaled(row):
+        ratios = (float(x).as_integer_ratio() for x in row)
+        return tuple(n * (scale // d) for n, d in ratios)
+
+    def cross(a, b):
+        return (a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0])
+
+    vertices = list(map(scaled, points))
+    a, b, c = [tuple(x - y for x, y in zip(vertex, vertices[0])) for vertex in vertices[1:]]
+    gradients = [cross(b, c), cross(c, a), cross(a, b)]
+    determinant = sum(x*y for x, y in zip(a, gradients[0]))
+    # Moving the origin changes all three offsets together. Combine
+    # their signed derivatives before taking any absolute values.
+    gradients.insert(0, tuple(-sum(column) for column in zip(*gradients)))
+    point_steps = list(map(scaled, steps))
+    axis_step = tuple(map(sum, zip(*map(scaled, segment_steps))))
+
+    def bound(axis_end):
+        errors = point_steps.copy()
+        errors[axis_end] = tuple(x+y for x, y in zip(errors[axis_end], axis_step))
+        total = sum(abs(x)*step for gradient, error in zip(gradients, errors)
+                    for x, step in zip(gradient, error))
+        # In the four-point determinant each pair of perturbations has
+        # the opposite edge as coefficient. Triple products have sign +/-1.
+        for i, j, k, l in permutations(range(4)):
+            total += errors[i][0] * errors[j][1] * errors[k][2]
+            if k < l:
+                for x, y, z in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+                    total += errors[i][x] * errors[j][y] * abs(vertices[k][z] - vertices[l][z])
+        return total
+
+    # Either neighbor can anchor the axis. Charge segment rounding only
+    # to the other end, and require agreement with both choices.
+    return abs(determinant) <= bound(0) and abs(determinant) <= bound(1)
+
+
+def _matched_nested_fold(points, target, pole, pole_cutoff):
+    """Recognize an already satisfied pole when its neighbor axes are ill-conditioned."""
+    if not np.array_equal(points[-1], target):
+        return False
+    axes = [points[i+1] - points[i-1] for i in range(1, len(points)-1)]
+    lengths = [np.linalg.norm(axis) for axis in axes]
+    segment_scale = max(np.linalg.norm(points[i+1] - points[i]) for i in range(len(points)-1))
+    if not any(0 < length and pole_cutoff <= length < .01 * segment_scale for length in lengths):
+        return False
+    # Only admit the actual matching pole, not an independently edited pole.
+    reach = np.linalg.norm(target-points[0])
+    if not 1e-9 < reach < math.inf:
+        return False
+    reach_axis = unit(target - points[0])
+    expected = _matching_pole(points, reach, reach_axis)
+    if not np.array_equal(pole, expected):
+        return False
+    match_error = _matching_pole_error(points, reach, reach_axis)
+    if match_error is None:
+        return False
+    for i, (axis, length) in enumerate(zip(axes, lengths), 1):
+        if length == 0 or length < pole_cutoff:
+            continue
+        neighbors = (points[i-1], points[i+1])
+        errors = tuple(_coordinate_resolution(point) for point in neighbors)
+        axis_error = errors[0] + errors[1] + _coordinate_resolution(axis)
+        if np.linalg.norm(axis_error) >= length * .01:
+            return False
+        axis = axis / length
+        # The determinant uses the same divisor for each axis component, so
+        # only the componentwise division error affects the coplanarity test.
+        axis_error = axis_error / length + _coordinate_resolution(axis)
+        # The change in the projection operator is the sine of the axis
+        # angle. Bound it by the relative axis error plus projection roundoff.
+        tilt = np.linalg.norm(axis_error) + 4 * np.finfo(float).eps
+        if not _within_pole_resolution(*neighbors, points[i], pole):
+            return False
+        # Changing the origin along the axis preserves the determinant.
+        # Long, nearly parallel offsets can inflate its rounding bound at
+        # one end, so require agreement from both neighbors independently.
+        for origin, origin_error in zip(neighbors, errors):
+            joint = points[i] - origin
+            toward = pole - origin
+            joint_error = _coordinate_resolution(points[i]) + origin_error + _coordinate_resolution(joint)
+            pole_error = _coordinate_resolution(pole) + origin_error + _coordinate_resolution(toward)
+            determinant, triple_error = _pole_determinant(
+                axis, joint, toward, axis_error, joint_error, pole_error + match_error)
+            # Even a zero determinant cannot establish the direction of a
+            # projection whose length is lost in roundoff.
+            joint_uncertainty = np.linalg.norm(joint_error) + tilt * np.linalg.norm(joint)
+            pole_uncertainty = np.linalg.norm(pole_error + match_error) + tilt * np.linalg.norm(toward)
+            joint, joint_along = _pole_projection(axis, joint)
+            toward, pole_along = _pole_projection(axis, toward)
+            jlen, plen = np.linalg.norm(joint), np.linalg.norm(toward)
+            if (jlen <= joint_uncertainty or plen - pole_uncertainty < pole_cutoff
+                    or np.dot(joint, toward) <= 0):
+                return False
+            if not abs(determinant) <= triple_error <= .01 * jlen * plen:
+                return False
+            # Both origins can give large products that nearly cancel.
+            # Subtracting any multiple of the axis preserves the determinant,
+            # so use the short projected offsets too. Treat the computed
+            # multiples as fixed and bound the multiply and subtract steps.
+            joint_error += _coordinate_resolution(axis * joint_along) + _coordinate_resolution(joint)
+            pole_error += _coordinate_resolution(axis * pole_along) + _coordinate_resolution(toward)
+            projected, projected_error = _pole_determinant(
+                axis, joint, toward, axis_error,
+                joint_error + abs(joint_along) * axis_error,
+                pole_error + match_error + abs(pole_along) * axis_error)
+            if not abs(projected) <= projected_error:
+                return False
+    return True
 
 
 def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
@@ -634,6 +853,17 @@ def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
             applied.extend(following)
         return current, applied
 
+    def finish(current, applied, count, scale_error=None) -> IKResult:
+        final = evaluate_fk(skeleton, current)[names[-1]]
+        error = _ik_distance(final[:3, 3], world_target)
+        if scale_error and error > tolerance:
+            raise scale_error
+        with _scale_diagnostics(names[-1]):
+            orientation_error = (qangle(decompose(final)['rotation'], orientation)
+                                 if orientation is not None else None)
+        converged = reachable and error <= tolerance and (orientation_error is None or orientation_error <= 1e-5)
+        return IKResult(current, error, bool(reachable), bool(converged), count, applied, orientation_error)
+
     changes, iterations, scale_error = [], 0, None
     tolerance = chain['tolerance']
     limit = chain['iterations']
@@ -654,10 +884,18 @@ def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
                          and np.linalg.norm(points[-1]-target) <= tolerance)
     matched_fold = (steer_closed_seed
                     and np.linalg.norm(pole_direction-unit(points[1]-origin)) <= 8*np.finfo(float).eps)
+    if chain['solver'] == 'fabrik' and _matched_nested_fold(points, target, pole, pole_cutoff):
+        try:
+            candidate, candidate_changes = apply_pass(deepcopy(result))
+            trial = finish(candidate, candidate_changes, 0)
+        except RigError:
+            # A failure may depend on the seed pose. Retry from the
+            # original and propagate errors from the ordinary solve.
+            pass
+        else:
+            if trial.converged:
+                return trial
     if matched_fold:
-        # A closed chain has no endpoint axis from which to reconstruct its
-        # interior. Keep its authoritative matched seed, then run the same
-        # constraint/orientation pass and residual checks as every other solve.
         result, changes = apply_pass(result)
     elif steer_closed_seed:
         # Rotate the closed seed coherently at its root. Reconstructing every
@@ -745,15 +983,7 @@ def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
             world = _solve_fk(skeleton, result, frame)
             points = np.array([world[name][:3, 3] for name in names])
             if _ik_distance(points[-1], target) <= tolerance or not reachable:break
-    final = evaluate_fk(skeleton, result)[names[-1]]
-    error = _ik_distance(final[:3, 3], world_target)
-    if scale_error and error > tolerance:
-        raise scale_error
-    with _scale_diagnostics(names[-1]):
-        orientation_error = (qangle(decompose(final)['rotation'], orientation)
-                             if orientation is not None else None)
-    converged = reachable and error <= tolerance and (orientation_error is None or orientation_error <= 1e-5)
-    return IKResult(result, error, bool(reachable), bool(converged), iterations, changes, orientation_error)
+    return finish(result, changes, iterations, scale_error)
 
 
 def _matching_bend(root, first, end, reach):
@@ -793,15 +1023,6 @@ def match_fk_to_ik(skeleton: dict, pose: dict, chain: dict) -> dict:
         # though its endpoint coincides with its root.
         pole = points[1]
     else:
-        if len(points) == 3:
-            bend = _matching_bend(points[0], points[1], points[-1], reach)
-        else:
-            # FABRIK steers each joint around its own neighbor axis, which
-            # need not agree with the first joint's root-to-end bend.
-            bend = _pole_perpendicular(unit(points[-1]-points[0]), points[0], points[1])
-        # Below the 1e-8 m pole-degeneracy cutoff a reach-distance pole would
-        # be replaced by an arbitrary axis, moving the elbow of a valid
-        # near-closed seed. Keep the same bend direction at a safe distance.
-        pole = points[0]+bend*max(reach, MIN_MATCHING_POLE_DISTANCE)
+        pole = _matching_pole(points, reach, unit(points[-1] - points[0]))
     return dict(target=points[-1].tolist(), pole=pole.tolist(),
                 orientation=decompose(world[chain['bones'][-1]])['rotation'])

@@ -28,6 +28,26 @@ def scaled_pose(skeleton, scales, bends=()):
 
 
 class RigIkScaleTests(unittest.TestCase):
+    def test_nested_fold_preserves_large_scale_and_reports_endpoint_shear(self):
+        skeleton = chain_skeleton(4)
+        chain = ik_chain(4, 'fabrik')
+        # Stretch perpendicular to the bend plane leaves the matched fold intact.
+        bend = ([1, 0, 0], math.pi - .001)
+        pose = scaled_pose(skeleton, dict(b2=[1e160, 1, 1]), dict(b1=bend, b2=bend))
+        with np.errstate(over='raise'):
+            controls = match_fk_to_ik(skeleton, pose, chain)
+            result = solve_ik(skeleton, pose, chain, **controls)
+        self.assertTrue(result.converged, result.report())
+        self.assertEqual(result.iterations, 0)
+        self.assertEqual(result.residual_m, 0.)
+        self.assertEqual(result.pose['bones']['b2'], pose['bones']['b2'])
+
+        # Turning across the stretch shears the endpoint on both the matched
+        # trial and the ordinary FABRIK pass.
+        controls['orientation'] = axis_angle([0, 1, 0], .3).tolist()
+        error = self.assert_scale_error(skeleton, pose, chain, **controls)
+        self.assertEqual(error.report['asset'], 'b3')
+
     def test_scaled_ik_clamps_endpoint_twist_across_half_turn(self):
         skeleton = chain_skeleton()
         pose = scaled_pose(skeleton, dict(b0=[1, 1, 2]))
