@@ -27,7 +27,7 @@ class InteropCapabilitiesTests(unittest.TestCase):
 
     def test_configured_blender_takes_precedence_over_path(self):
         with tempfile.TemporaryDirectory() as folder:
-            configured = Path(folder) / 'configured-blender'
+            configured = Path(folder) / 'configured-blender.exe'
             configured.touch()
             configured.chmod(0o755)
             for path_result in (None, 'other-blender'):
@@ -50,6 +50,53 @@ class InteropCapabilitiesTests(unittest.TestCase):
                 'interop.shutil.which', return_value='other-blender'
             ):
                 self.assertEqual(interop.capabilities()['tools']['blender'], {'available': False, 'path': None})
+
+    def test_blender_probe_error_preserves_other_capabilities(self):
+        with (
+            patch.dict(os.environ, {'HATCH_BLENDER': 'a' * 300 + '.exe'}),
+            patch.object(Path, 'is_file', side_effect=OSError('filename too long')),
+            patch('interop.importlib.util.find_spec', return_value=object()),
+            patch('interop.shutil.which', return_value='on-path') as which,
+        ):
+            result = interop.capabilities()
+        which.assert_called_once_with('usdchecker')
+        self.assertEqual(result['tools']['blender'], {'available': False, 'path': None})
+        self.assertEqual(result['tools']['usdchecker'], {'available': True, 'path': 'on-path'})
+        self.assertTrue(result['modules']['pxr']['available'])
+
+    def test_windows_blender_override_requires_exact_executable_extension(self):
+        with tempfile.TemporaryDirectory() as folder:
+            configured = Path(folder) / 'notes.txt'
+            configured.touch()
+            Path(folder, 'notes.txt.exe').touch()
+            with (
+                patch.object(sys, 'platform', 'win32'),
+                patch.dict(os.environ, {'HATCH_BLENDER': str(configured), 'PATHEXT': '.COM;.EXE'}),
+                patch('interop.os.access', return_value=True),
+                patch('interop.shutil.which', return_value='on-path') as which,
+            ):
+                blender = interop.capabilities()['tools']['blender']
+            self.assertEqual(blender, {'available': False, 'path': None})
+            which.assert_called_once_with('usdchecker')
+
+    def test_cli_rejects_deeply_nested_json(self):
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'interop.py'
+        nested = '[' * 20000 + '0' + ']' * 20000
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'request.json'
+            path.write_text(
+                '{"schema_version": 1, "kind": "usd-export-spec", '
+                '"format": "usda", "upAxis": "Y", "metersPerUnit": 1, '
+                '"material_mode": "UsdPreviewSurface", "include_camera": ' + nested + '}',
+                encoding='utf-8',
+            )
+            result = subprocess.run([sys.executable, str(script), 'validate', '--file', str(path)],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, '')
+        response = json.loads(result.stdout)
+        self.assertIs(response['valid'], False)
+        self.assertTrue(response['error'])
 
     def test_cli_preserves_numeric_precision(self):
         script = Path(__file__).resolve().parents[1] / 'scripts' / 'interop.py'

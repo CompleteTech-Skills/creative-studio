@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 
 
 def _unique_object(pairs):
@@ -25,6 +26,20 @@ def _exact_float(token):
     return 1 if value == 1 else value
 
 
+def _is_executable(path):
+    try:
+        if not Path(path).is_file() or not os.access(path, os.X_OK):
+            return False
+    except OSError:
+        return False
+    if sys.platform == 'win32':
+        # On Windows X_OK only checks existence. Never append an extension.
+        extensions = os.environ.get('PATHEXT') or '.COM;.EXE;.BAT;.CMD'
+        suffix = Path(path).suffix.upper()
+        return bool(suffix) and suffix in extensions.upper().split(';')
+    return True
+
+
 def capabilities():
     """Discover local modules and executables without importing or running them."""
     modules = {}
@@ -38,7 +53,7 @@ def capabilities():
     for name in ('usdchecker', 'blender'):
         configured = os.environ.get('HATCH_BLENDER') if name == 'blender' else None
         if configured:
-            path = configured if Path(configured).is_file() and os.access(configured, os.X_OK) else None
+            path = configured if _is_executable(configured) else None
         else:
             path = shutil.which(name)
         tools[name] = {'available': path is not None, 'path': path}
@@ -62,7 +77,7 @@ def main(argv=None):
         with open(args.file, encoding='utf-8') as stream:
             value = json.load(stream, object_pairs_hook=_unique_object, parse_float=_exact_float)
         validate_usd_export_spec(value)
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (OSError, RecursionError, ValueError) as exc:
         print(json.dumps({'valid': False, 'error': str(exc)}))
         return 1
     print(json.dumps({'valid': True, 'export_executed': False}))
