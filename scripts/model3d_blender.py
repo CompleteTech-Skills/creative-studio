@@ -1,6 +1,7 @@
 """Save, edit and independently verify named static Model3D parts with Blender."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 
@@ -94,7 +95,9 @@ def _profile(geometry, part, delta, color):
             and not np.allclose(color, old.get('pbrMetallicRoughness', {}).get('baseColorFactor', [1]*4),
                                 rtol=0, atol=1e-6),
             'MODEL3D_BLENDER_EDIT', 'Edit must move the mesh, preserve distinct positions and change its opaque color.')
-    require(_preserves_winding(positions, moved, target.triangles), 'MODEL3D_BLENDER_EDIT',
+    # Positive normal dot products across consecutive steps are not transitive.
+    require(_preserves_winding(positions, moved, target.triangles)
+            and _preserves_winding(np.asarray(target.positions), moved, target.triangles), 'MODEL3D_BLENDER_EDIT',
             'The float32 edit must preserve face winding and nonzero area.', asset=part)
     _require_scene_extent((moved if mesh_id == part else points for mesh_id, points in source_positions.items()),
                           'edited')
@@ -103,7 +106,7 @@ def _profile(geometry, part, delta, color):
     if shared:
         material_name = 'edited.' + part
         _names([m['name'] for m in geometry.materials] + [material_name])
-    return shared, material_name
+    return shared, material_name, source_positions
 
 
 def _faces(positions, indices):
@@ -217,7 +220,7 @@ def roundtrip_named_part(geometry, destination, *, part, offset_m, base_color, f
     delta = _vector(offset_m, 3, -10000, 10000)
     color = _vector(base_color, 4, 0, 1)
     require(base_color[3] == 1, 'MODEL3D_BLENDER_EDIT', 'The requested base color must be opaque.')
-    shared, material_name = _profile(geometry, part, delta, color)
+    shared, material_name, source_positions = _profile(geometry, part, delta, color)
     destination = Path(destination)
     require('\0' not in str(destination), 'MODEL3D_EXPORT_PATH',
             'Named-part export destination cannot contain a NUL byte.')
@@ -240,7 +243,11 @@ def roundtrip_named_part(geometry, destination, *, part, offset_m, base_color, f
         before = out / 'reopened-source.glb'
         edited = out / 'edited.blend'
         after = out / 'edited.glb'
-        export_geometry(geometry, source, provenance={'fixture': fixture})
+        # The encoder computes normals in the positions' dtype. Widen the
+        # admitted float32 coordinates before edge subtraction and cross products.
+        meshes = [replace(mesh, positions=source_positions[mesh.id].astype(np.float64))
+                  for mesh in geometry.meshes]
+        export_geometry(replace(geometry, meshes=meshes), source, provenance={'fixture': fixture})
         edit = dict(part=part, offset=delta.tolist(), color=color.tolist(), copy_material=shared, material_name=material_name)
         jobs = [dict(mode='model3d-create', input=str(source), output=str(original), fixture=fixture),
                 dict(mode='model3d-edit', input=str(original), output=str(edited), export=str(before), **edit),

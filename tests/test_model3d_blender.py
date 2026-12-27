@@ -34,6 +34,8 @@ def fixture_geometry():
 def simulated_blender(geometry, *, recolor=True):
     """Write real GLBs for both stages, optionally omitting just the RGB edit."""
     scene = deepcopy(geometry)
+    for mesh in scene.meshes:
+        mesh.positions = mesh.positions.astype(np.float32).astype(np.float64)
     for material in scene.materials:
         pbr = material['pbrMetallicRoughness']
         pbr['baseColorFactor'] = np.float32(pbr['baseColorFactor']).tolist()
@@ -231,6 +233,50 @@ class NamedBlenderPartTests(unittest.TestCase):
                     roundtrip_named_part(geometry, self.dest, executable=self.dest.parent/'absent',
                                          **{**self.args, 'offset_m': [offset, 0, 0]})
                 self.assertFalse(self.dest.exists())
+
+    def test_edit_must_preserve_original_winding_across_both_roundings(self):
+        # In units of u, the YZ components of the area vector go from (-.5, -.75)
+        # through (-.5, 0) to (-.5, 2). Only the first and last normals oppose.
+        u = 2**-13
+        fin = self.geometry.by_id()['fin']
+        fin.positions = np.array([[0, 1024, 0], [1, 1024 + 1.375*u, 0], [2, 1024 + 2*u, u/2]])
+        fin.triangles = np.array([[0, 1, 2]])
+        self.args['offset_m'] = [0, 1024, 0]
+        with mock.patch('model3d_blender._run', side_effect=AssertionError('Blender started')) as run:
+            with self.assertRaisesRegex(RigError, 'face winding') as caught:
+                roundtrip_named_part(self.geometry, self.dest, **self.args)
+            run.assert_not_called()
+        self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_EDIT')
+        self.assertEqual(caught.exception.report['asset'], 'fin')
+        self.assertFalse(self.dest.exists())
+
+    def test_source_normals_use_wide_arithmetic_on_interchange_positions(self):
+        u = 2**-13
+        cases = [
+            ('body', np.float16, [[0, 0, 0], [300, 0, 0], [0, 300, 0]], [0, 0, 1]),
+            ('fin', np.int16, [[0, 0, 0], [200, 0, 0], [0, 200, 0]], [0, 0, 1]),
+            # The two products differ by one, but round to the same float32.
+            ('fin', np.float32, [[0, 0, 0], [4097, 4096, 0], [4098, 4097, 0]], [0, 0, 1]),
+            # After rounding Y the cross product is (u/2) * (u, -1, 0).
+            ('fin', np.float64, [[0, 1024, 0], [1, 1024 + 1.375*u, 0], [2, 1024 + 2*u, u/2]], [u, -1, 0]),
+        ]
+        self.args['offset_m'] = [1, 0, 0]
+        for part, dtype, points, normal in cases:
+            with self.subTest(dtype=dtype):
+                geometry = fixture_geometry()
+                mesh = geometry.by_id()[part]
+                mesh.positions = original = np.array(points, dtype=dtype)
+                mesh.triangles = np.array([[0, 1, 2]])
+                destination = self.dest.with_name(dtype.__name__)
+                with mock.patch('model3d_blender._run', simulated_blender(geometry)):
+                    roundtrip_named_part(geometry, destination, **self.args)
+                document = read_gltf(destination / 'source.glb')
+                _, primitive = material_for_part(document.json, part)
+                attributes = primitive['attributes']
+                np.testing.assert_array_equal(document.accessor(attributes['POSITION']), original.astype(np.float32))
+                np.testing.assert_array_equal(document.accessor(attributes['NORMAL']), [normal] * 3)
+                self.assertIs(mesh.positions, original)
+                np.testing.assert_array_equal(mesh.positions, points)
 
     @unittest.skipUnless(np.finfo(np.longdouble).nmant >= 55, 'Requires extended precision.')
     def test_longdouble_winding_is_checked_before_float64_rounding(self):
