@@ -533,9 +533,9 @@
     {
       "path": "tests/test_evidence_paths.py",
       "before_sha256": "cced63cb044ff8892e19613e181758301484c7fac6d2df0a02aa821074a9522a",
-      "after_sha256": "2dc9cabd949c177e7014627d2f7b68026a45f5218d0435cea2c5df76b2445ef1",
+      "after_sha256": "bb82287e578b663ed05ef512edf0704695b38a5c8801d31bad06bc347570bd30",
       "before_bytes": 3925,
-      "after_bytes": 31553
+      "after_bytes": 38704
     },
     {
       "path": "tests/test_evidence_scrub.py",

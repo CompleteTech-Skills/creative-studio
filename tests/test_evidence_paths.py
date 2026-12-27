@@ -450,19 +450,29 @@ class SanitizedEvidenceBindings(unittest.TestCase):
         self.assertEqual(original, {"commit": self.base, "sha256": entry["before_sha256"]})
 
     def test_sanitization_receipt_matches_git_snapshots(self):
+        receipt_path = SANITIZATION.relative_to(ROOT_DIR).as_posix()
+        receipt = self.load_json(SANITIZATION)
+        retained = [entry for entry in receipt["files"] if entry["path"].startswith("tests/results/")]
+        self.assertTrue(retained)
+        for entry in retained:
+            with self.subTest(path=entry["path"], side="retained"):
+                data = (ROOT_DIR / entry["path"]).read_bytes()
+                self.assertEqual(
+                    (entry["after_bytes"], entry["after_sha256"]),
+                    (len(data), hashlib.sha256(data).hexdigest()),
+                )
+
         if not (ROOT_DIR / ".git").exists():
-            self.skipTest("Receipt verification requires Git history")
+            return
 
         def git(*args):
             return subprocess.check_output(["git", *args], cwd=ROOT_DIR)
 
         if git("rev-parse", "--is-shallow-repository").strip() == b"true":
-            self.skipTest("Receipt verification requires full history")
+            return
 
         # Later changes to source files must not invalidate historical evidence.
-        receipt_path = SANITIZATION.relative_to(ROOT_DIR).as_posix()
         revision = git("log", "-1", "--format=%H", "--", receipt_path).decode().strip()
-        receipt = self.load_json(SANITIZATION)
         changed = git("diff", "--name-only", "-z", receipt["main_commit"], revision).decode().split("\0")
         self.assertCountEqual(changed[:-1], [*self.receipt_files, receipt_path])
         for entry in receipt["files"]:
@@ -481,6 +491,144 @@ class SanitizedEvidenceBindings(unittest.TestCase):
         self.assertEqual(hashlib.sha256(prior).hexdigest(), self.receipt_files[scrub_path]["before_sha256"])
         for old, new in zip(json.loads(prior)["changed_files"], scrub["changed_files"], strict=True):
             self.assertEqual((old["path"], old["before"]), (new["path"], new["before"]))
+
+    def test_sanitization_receipt_checks_retained_evidence_without_skip_when_shallow(self):
+        receipt_rel = "tests/results/evidence-path-sanitization-1185.json"
+        scrub_rel = "tests/results/local-path-scrub-20261225/receipt.json"
+        evidence_rel = "tests/results/sample.json"
+        source_rel = "docs/source.txt"
+
+        def record(data):
+            return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+        def write(root, rel, data):
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+        def run_snapshot_check(root):
+            result = unittest.TestResult()
+            with patch.object(sys.modules[__name__], "ROOT_DIR", root), \
+                    patch.object(sys.modules[__name__], "SANITIZATION", root / receipt_rel):
+                SanitizedEvidenceBindings("test_sanitization_receipt_matches_git_snapshots").run(result)
+            return result
+
+        with tempfile.TemporaryDirectory() as directory:
+            base_dir = Path(directory)
+            origin = base_dir / "origin"
+            origin.mkdir()
+
+            def git(cwd, *args):
+                return subprocess.run(
+                    ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            git(origin, "init", "-q")
+            git(origin, "config", "user.name", "Synthetic Test")
+            git(origin, "config", "user.email", "synthetic@example.invalid")
+            git(origin, "config", "core.autocrlf", "false")
+
+            source_before = b"source before\n"
+            evidence_before = b'{"status": "before"}\n'
+            write(origin, source_rel, source_before)
+            write(origin, evidence_rel, evidence_before)
+            git(origin, "add", "--all")
+            git(origin, "commit", "-qm", "Base state")
+            base_commit = git(origin, "rev-parse", "HEAD")
+
+            scrub_before = json.dumps({
+                "changed_files": [
+                    {"path": evidence_rel, "before": record(evidence_before), "after": record(evidence_before)},
+                ],
+            }).encode()
+            write(origin, scrub_rel, scrub_before)
+            git(origin, "add", "--all")
+            git(origin, "commit", "-qm", "Main state")
+            main_commit = git(origin, "rev-parse", "HEAD")
+
+            source_after = b"source after\n"
+            evidence_after = b'{"status": "after"}\n'
+            scrub_after = json.dumps({
+                "original_receipt_commit": main_commit,
+                "sanitization_receipt": receipt_rel,
+                "changed_files": [
+                    {"path": evidence_rel, "before": record(evidence_before), "after": record(evidence_after)},
+                ],
+            }).encode()
+            receipt_data = {
+                "base_commit": base_commit,
+                "main_commit": main_commit,
+                "files": [
+                    {
+                        "path": source_rel,
+                        "before_bytes": len(source_before),
+                        "before_sha256": hashlib.sha256(source_before).hexdigest(),
+                        "after_bytes": len(source_after),
+                        "after_sha256": hashlib.sha256(source_after).hexdigest(),
+                    },
+                    {
+                        "path": scrub_rel,
+                        "before_commit": main_commit,
+                        "before_bytes": len(scrub_before),
+                        "before_sha256": hashlib.sha256(scrub_before).hexdigest(),
+                        "after_bytes": len(scrub_after),
+                        "after_sha256": hashlib.sha256(scrub_after).hexdigest(),
+                    },
+                    {
+                        "path": evidence_rel,
+                        "before_bytes": len(evidence_before),
+                        "before_sha256": hashlib.sha256(evidence_before).hexdigest(),
+                        "after_bytes": len(evidence_after),
+                        "after_sha256": hashlib.sha256(evidence_after).hexdigest(),
+                    },
+                ],
+            }
+            receipt_bytes = json.dumps(receipt_data).encode()
+            write(origin, source_rel, source_after)
+            write(origin, evidence_rel, evidence_after)
+            write(origin, scrub_rel, scrub_after)
+            write(origin, receipt_rel, receipt_bytes)
+            git(origin, "add", "--all")
+            git(origin, "commit", "-qm", "Sanitize synthetic evidence")
+
+            # A later source edit must not invalidate either full or shallow verification.
+            write(origin, source_rel, b"source later\n")
+            git(origin, "add", "--all")
+            git(origin, "commit", "-qm", "Later source edit")
+
+            shallow = base_dir / "shallow"
+            linked = base_dir / "linked"
+            archive = base_dir / "archive"
+            git(origin, "clone", "--depth=1", "-c", "core.autocrlf=false", origin.as_uri(), str(shallow))
+            self.assertEqual(git(shallow, "rev-parse", "--is-shallow-repository"), "true")
+            git(origin, "worktree", "add", "--detach", str(linked), "HEAD")
+            for rel in (source_rel, evidence_rel, scrub_rel, receipt_rel):
+                write(archive, rel, (origin / rel).read_bytes())
+
+            for checkout in (origin, linked, shallow, archive):
+                with self.subTest(checkout=checkout.name, mode="valid"):
+                    result = run_snapshot_check(checkout)
+                    self.assertEqual(result.skipped, [])
+                    self.assertEqual(result.errors, [])
+                    self.assertEqual(result.failures, [])
+                    self.assertTrue(result.wasSuccessful())
+
+            # Full checkouts must still verify Git history blobs.
+            tampered_receipt = json.loads(receipt_bytes)
+            tampered_receipt["files"][0]["before_sha256"] = "0" * 64
+            write(origin, receipt_rel, json.dumps(tampered_receipt).encode())
+            full_tampered = run_snapshot_check(origin)
+            self.assertEqual(full_tampered.skipped, [])
+            self.assertFalse(full_tampered.wasSuccessful())
+            write(origin, receipt_rel, receipt_bytes)
+
+            # Shallow and non-Git checkouts must still reject modified retained evidence.
+            for checkout in (shallow, archive):
+                with self.subTest(checkout=checkout.name, mode="tampered-evidence"):
+                    write(checkout, evidence_rel, b'{"status": "tampered"}\n')
+                    tampered = run_snapshot_check(checkout)
+                    self.assertEqual(tampered.skipped, [])
+                    self.assertFalse(tampered.wasSuccessful())
 
     def test_scrub_receipts_agree_on_all_shared_evidence(self):
         path = RESULTS / "local-path-scrub-20261225/receipt.json"
