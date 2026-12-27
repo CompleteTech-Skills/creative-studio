@@ -1,0 +1,78 @@
+"""Tests for the isolated, frame-aligned sidechain stage."""
+import copy
+import math
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from production_ducking import duck_effects
+
+
+class DuckingTests(unittest.TestCase):
+    def test_sustained_speech_and_recovery(self):
+        dialogue = [[0.6, -0.6]] * 2000 + [[0.0, 0.0]] * 1000
+        effects = [[math.sin(i * .17), .5 * math.sin(i * .17)] for i in range(3000)]
+        originals = copy.deepcopy((dialogue, effects))
+        output, state = duck_effects(dialogue, effects, 1000, attack_ms=20,
+                                     release_ms=100, duck_db=12, threshold=0.1)
+        before = sum(frame[0] ** 2 for frame in effects[1000:2000])
+        after = sum(frame[0] ** 2 for frame in output[1000:2000])
+        self.assertAlmostEqual(10 * math.log10(after / before), -12, delta=.5)
+        self.assertEqual(len(output), len(dialogue))
+        self.assertEqual((dialogue, effects), originals)
+        self.assertTrue(all(abs(frame[1] - frame[0] * .5) < 1e-12 for frame in output))
+        gains = [output[i][0] / effects[i][0] for i in range(2001, 2999) if abs(effects[i][0]) > .1]
+        self.assertTrue(all(a <= b for a, b in zip(gains, gains[1:])))
+        self.assertGreater(gains[-1], .999)
+        self.assertLess(state, 0.0001)
+
+    def test_silence_zero_attenuation_and_blocks(self):
+        dialogue = [[0.4] if i % 91 < 55 else [0.0] for i in range(1000)]
+        effects = [[.8, -.2] for _ in dialogue]
+        kwargs = dict(sample_rate=8000, attack_ms=4, release_ms=30, duck_db=9, threshold=.1)
+        whole, final_state = duck_effects(dialogue, effects, **kwargs)
+        pieces, state = [], 0.0
+        for a, b in zip([0, 1, 53, 107, 509, 777], [1, 53, 107, 509, 777, 1000]):
+            block, state = duck_effects(dialogue[a:b], effects[a:b], state=state, **kwargs)
+            pieces.extend(block)
+        self.assertEqual(pieces, whole)
+        self.assertEqual(state, final_state)
+        self.assertEqual(duck_effects([[0.0]] * 3, effects[:3], **kwargs)[0], effects[:3])
+        kwargs['duck_db'] = 0
+        self.assertEqual(duck_effects(dialogue, effects, **kwargs)[0], effects)
+
+    def test_invalid_inputs(self):
+        args = ([[.5]], [[.5, -.5]], 1000)
+        for kwargs in ({'sample_rate': 0}, {'sample_rate': float('nan')},
+                       {'attack_ms': 0}, {'release_ms': -1}, {'attack_ms': float('inf')},
+                       {'duck_db': -1}, {'duck_db': float('nan')}, {'threshold': -1},
+                       {'threshold': float('inf')}, {'state': -1}, {'state': float('nan')}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                if 'sample_rate' in kwargs:
+                    duck_effects(*args[:2], **kwargs)
+                else:
+                    duck_effects(*args, **kwargs)
+        for dialogue, effects in [([[.1]], []), ([[]], [[.1]]), ([[.1]], [[]]),
+                                  ([[.1], [.2, .3]], [[.1], [.2]]),
+                                  ([[.1], [.2]], [[.1], [.2, .3]]),
+                                  ([[float('nan')]], [[.1]]), ([[.1]], [[float('inf')]])]:
+            with self.subTest(dialogue=dialogue, effects=effects), self.assertRaises(ValueError):
+                duck_effects(dialogue, effects, 1000)
+
+    def test_attack_and_time_constants_follow_sample_rate(self):
+        for rate in (1000, 8000):
+            count = rate // 10
+            output, _ = duck_effects([[.5]] * count, [[1.0]] * count, rate,
+                                     attack_ms=20, release_ms=100, duck_db=12)
+            gains = [frame[0] for frame in output]
+            self.assertTrue(all(a >= b for a, b in zip(gains, gains[1:])))
+            expected = 1 - (1 - 10 ** (-12 / 20)) * (1 - math.exp(-1))
+            self.assertAlmostEqual(gains[rate // 50 - 1], expected, places=12)
+
+    def test_empty_block_preserves_state(self):
+        self.assertEqual(duck_effects([], [], 48000, state=.25), ([], .25))
+
+
+if __name__ == '__main__':
+    unittest.main()
