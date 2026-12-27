@@ -22,6 +22,44 @@ class FailedOperation:
 
 
 class UnsupportedRenameTests(unittest.TestCase):
+    def test_ancestry_close_failure_preserves_reused_fd_and_einval(self):
+        if os.name == 'nt':
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source'
+            source.mkdir()
+            parent = os.open(root, os.O_RDONLY)
+            upper = os.open(root.parent, os.O_RDONLY)
+            live = {parent, upper}
+            real_open, real_close = os.open, os.close
+
+            def close(fd):
+                real_close(fd)
+                live.remove(fd)
+                if len(closes.call_args_list) == 1:
+                    # Simulate another opener taking the number before close reports EIO.
+                    reused = real_open(os.devnull, os.O_RDONLY)
+                    live.add(reused)
+                    self.assertEqual(reused, parent)
+                    raise OSError(errno.EIO, 'close failed')
+
+            operation = FailedOperation(errno.EINVAL)
+            library = mock.Mock(renameat2=operation, renamex_np=operation)
+            try:
+                with (mock.patch.object(ctypes, 'CDLL', return_value=library),
+                      mock.patch.object(os, 'O_PATH', os.O_RDONLY, create=True),
+                      mock.patch.object(os, 'open', side_effect=[parent, upper]),
+                      mock.patch.object(os, 'close', side_effect=close) as closes,
+                      self.assertRaises(OSError) as caught):
+                    atomic._rename_no_replace(source, root / 'target')
+                self.assertEqual(caught.exception.errno, errno.EINVAL)
+                self.assertEqual(closes.call_args_list, [mock.call(parent), mock.call(upper)])
+                os.fstat(parent)
+            finally:
+                for fd in live:
+                    real_close(fd)
+
     def test_unsupported_rename_reports_the_validated_destination(self):
         destination = mock.MagicMock(spec=os.PathLike)
         destination.__fspath__.side_effect = ['target', 'different']

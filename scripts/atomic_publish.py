@@ -74,8 +74,8 @@ def _destination_inside_source(stage, destination, source_dir_fd, destination_di
                 if (current.st_dev, current.st_ino) == (above.st_dev, above.st_ino):
                     os.close(upper)
                     return False
-                os.close(parent)
-                parent = upper
+                previous, parent = parent, upper
+                os.close(previous)
         finally:
             os.close(parent)
     except OSError:
