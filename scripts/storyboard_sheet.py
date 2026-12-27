@@ -18,6 +18,7 @@ Grayscale PNGs without an alpha channel must use at most 8 bits per sample.
 For 16-bit RGB PNGs, use an alpha channel instead of a tRNS transparency key.
 Use sRGB or untagged PNGs, or RGB and palette PNGs with a valid RGB ICC
 profile. Sheets convert profiled colors to sRGB before compositing.
+Use valid EXIF metadata with orientation values from 1 to 8 when present.
 PNG text keywords that conflict with image settings are rejected.
 The deck re-encodes oriented pixels and retains only the RGB ICC profile
 when present. Remove private information from profiles before sharing.
@@ -38,6 +39,7 @@ import stat
 import struct
 from pathlib import Path, PureWindowsPath
 import sys
+import warnings
 
 from PIL import ExifTags, Image, ImageCms, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
@@ -58,6 +60,7 @@ class Panel:
     dialogue: str
     action: str
     png: bytes
+    orientation: int
 
 
 def _text(record, key, limit, required=False):
@@ -164,6 +167,19 @@ def _validate_color(image, has_srgb):
         raise ValueError('unsupported keyframe gamma or chromaticity, convert to sRGB first')
 
 
+def _orientation(image):
+    # Pillow reads raw EXIF text lazily and can warn and ignore truncated tags.
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', UserWarning)
+            orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
+    except (IndexError, OSError, SyntaxError, TypeError, UserWarning, ValueError, struct.error) as exc:
+        raise ValueError('invalid keyframe EXIF metadata') from exc
+    if type(orientation) is not int or not 1 <= orientation <= 8:
+        raise ValueError('invalid keyframe EXIF orientation, expected an integer from 1 to 8')
+    return orientation
+
+
 def _keyframe(root_fd, value):
     if not isinstance(value, str) or not value or '\x00' in value:
         raise ValueError('keyframe must be a relative PNG path')
@@ -187,11 +203,12 @@ def _keyframe(root_fd, value):
             pixels = image.width * image.height
             if not 0 < pixels <= MAX_IMAGE_PIXELS:
                 raise ValueError('keyframe exceeds the pixel limit')
-            image.load()
+            image.load()  # Orientation metadata can follow the pixel data.
+            orientation = _orientation(image)
             _validate_color(image, has_srgb)
     except (UnidentifiedImageError, OSError, SyntaxError, IndexError, Image.DecompressionBombError) as exc:
         raise ValueError(f'invalid keyframe PNG: {exc}') from exc
-    return data, pixels
+    return data, pixels, orientation
 
 
 def read_storyboard(manifest_path):
@@ -238,12 +255,12 @@ def _read_storyboard_data(data, root_fd):
         movement = _text(shot, 'movement', 300)
         dialogue = _text(shot, 'dialogue', 800)
         action = _text(shot, 'action', 800)
-        png, pixels = _keyframe(root_fd, shot.get('keyframe'))
+        png, pixels, orientation = _keyframe(root_fd, shot.get('keyframe'))
         total_bytes += len(png)
         total_pixels += pixels
         if total_bytes > MAX_TOTAL_BYTES or total_pixels > MAX_TOTAL_PIXELS:
             raise ValueError('aggregate keyframe limit exceeded')
-        panels.append(Panel(name, frames, focal, movement, dialogue, action, png))
+        panels.append(Panel(name, frames, focal, movement, dialogue, action, png, orientation))
     return panels, fps
 
 
@@ -344,9 +361,7 @@ def export(panels, fps, destination, layout):
             y = margin + (i // cols) * (cell_h + gap)
             draw.rectangle((x, y, x + cell_w, y + cell_h), outline='#333333', width=2)
             with Image.open(io.BytesIO(panel.png)) as source:
-                source.load()  # PNG orientation metadata can follow the pixel data.
-                if source.getexif().get(ExifTags.Base.Orientation) in range(2, 9):
-                    ImageOps.exif_transpose(source, in_place=True)
+                source.load()
                 # Pillow expands 2- and 4-bit grayscale to L but leaves tRNS
                 # in the original sample range. IHDR bit depth is byte 24.
                 depth = panel.png[24]
@@ -356,6 +371,10 @@ def export(panels, fps, destination, layout):
                 # Encode full-size pixels before the sheet's sRGB conversion.
                 # Do not copy source metadata, unused palette entries or trailing data.
                 frame.info.clear()
+                if panel.orientation != 1:
+                    # Give Pillow only the validated tag so it never rewrites source EXIF.
+                    frame.getexif()[ExifTags.Base.Orientation] = panel.orientation
+                    ImageOps.exif_transpose(frame, in_place=True)
                 with io.BytesIO() as buffer:
                     frame.save(buffer, format='PNG', icc_profile=source.info.get('icc_profile'))
                     encoded = base64.b64encode(buffer.getbuffer()).decode('ascii')

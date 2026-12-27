@@ -35,18 +35,19 @@ class StoryboardTest(unittest.TestCase):
         self.addCleanup(sys.modules.pop, spec.name, None)
 
     def parse(self):
-        data = self.manifest.read_bytes()
-        png = (self.root / 'frame.png').read_bytes()
-        with mock.patch.object(self.module, '_read_regular', return_value=png):
-            return self.module._read_storyboard_data(data, None)
+        def read_frame(root_fd, parts, limit):
+            return self.root.joinpath(*parts).read_bytes()
+
+        with mock.patch.object(self.module, '_read_regular', side_effect=read_frame):
+            return self.module._read_storyboard_data(self.manifest.read_bytes(), None)
 
     def write(self):
         self.manifest.write_text(json.dumps({'fps': {'numerator': 24000, 'denominator': 1001},
                                              'shots': self.shots}), encoding='utf-8')
 
-    def embedded_png(self, out):
+    def embedded_png(self, out, number=1):
         html = (out / 'storyboard.html').read_text(encoding='utf-8')
-        encoded = html.split('data:image/png;base64,')[1].split('"')[0]
+        encoded = html.split('data:image/png;base64,')[number].split('"')[0]
         return base64.b64decode(encoded, validate=True)
 
     def test_deck_excludes_private_data(self):
@@ -245,6 +246,44 @@ class StoryboardTest(unittest.TestCase):
                         png, (kind, keyword + suffix), after_pixels=kind == b'iTXt'))
                     with self.assertRaisesRegex(ValueError, 'PNG text'):
                         self.parse()
+
+    def test_later_malformed_exif_allows_retry(self):
+        from test_silent_video_frame_color import tagged
+
+        png = (self.root / 'frame.png').read_bytes()
+        self.shots[4]['keyframe'] = 'last.png'
+        self.write()
+        last = self.root / 'last.png'
+        out = self.root / 'retry-output'
+
+        last.write_bytes(tagged(png, (b'tEXt', b'Raw profile type exif\0\nexif\n1\nzz'), after_pixels=True))
+        with self.assertRaises(ValueError) as error:
+            self.module.export(*self.parse(), out, '2x2')
+        self.assertFalse(out.exists())
+        self.assertIn('EXIF', str(error.exception))
+
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = 6
+        profile = exif.tobytes()
+        raw = f'\nexif\n{len(profile)}\n{profile.hex()}\n'.encode()
+        last.write_bytes(tagged(png, (b'tEXt', b'Raw profile type exif\0' + raw), after_pixels=True))
+        self.module.export(*self.parse(), out, '2x2')
+        self.assertEqual(len(list(out.glob('page-*.png'))), 2)
+        with Image.open(io.BytesIO(self.embedded_png(out, number=5))) as embedded:
+            self.assertEqual(embedded.size, (20, 40))
+
+    def test_reader_rejects_invalid_exif(self):
+        from test_silent_video_frame_color import tagged
+
+        path = self.root / 'frame.png'
+        png = path.read_bytes()
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = 9
+        for data in (b'bad', b'II*\0', b'II*\0\x08\0\0\0', exif.tobytes()[6:]):
+            with self.subTest(data=data):
+                path.write_bytes(tagged(png, (b'eXIf', data)))
+                with self.assertRaisesRegex(ValueError, 'EXIF'):
+                    self.parse()
 
     def test_exif_orientation_matches_sheet_and_deck(self):
         self.shots = self.shots[:1]
