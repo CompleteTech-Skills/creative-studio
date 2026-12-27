@@ -133,6 +133,15 @@ class InbetweenTests(unittest.TestCase):
                 self.assertAlmostEqual(int(alpha.sum()), 8 * value, delta=8)
                 self.assertTrue(np.all(alpha[:, 3:5] > 0))
 
+    def test_faint_horizontal_translation_keeps_each_row(self):
+        a = Image.new('RGBA', (8, 8))
+        b = Image.new('RGBA', (8, 8))
+        ImageDraw.Draw(a).line((0, 0, 0, 7), fill=(40, 30, 20, 1))
+        ImageDraw.Draw(b).line((7, 0, 7, 7), fill=(40, 30, 20, 1))
+        alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[:, :, 3]
+        np.testing.assert_array_equal(alpha.sum(axis=1), np.ones(8))
+        np.testing.assert_array_equal(alpha.sum(axis=0), [0, 0, 0, 4, 4, 0, 0, 0])
+
     def test_disabling_alignment_does_not_move_matching_masks(self):
         a = Image.new('RGBA', (8, 8))
         b = Image.new('RGBA', (8, 8))

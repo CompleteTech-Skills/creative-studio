@@ -153,12 +153,11 @@ def interpolate(a, b, t, align_centroids=True):
     output = np.empty((h, w, 4), dtype=np.uint8)
     output[:, :, :3] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
     if translated:
-        # Largest remainders preserve the rounded total; stable order breaks ties.
+        # Carry fractional coverage forward so rounding stays local while the
+        # rounded total is preserved across the whole canvas.
         values = np.clip(alpha, 0, 255)
-        rounded = np.floor(values)
-        count = int(np.rint(values.sum()) - rounded.sum())
-        order = np.argsort(-(values - rounded).ravel(), kind='stable')
-        rounded.flat[order[:count]] += 1
+        cumulative = np.rint(np.cumsum(values.ravel()))
+        rounded = np.diff(cumulative, prepend=0).reshape(values.shape)
         output[:, :, 3] = rounded.astype(np.uint8)
     else:
         output[:, :, 3] = np.rint(alpha).astype(np.uint8)
