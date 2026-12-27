@@ -105,13 +105,28 @@ def keys(node):
                 yield from keys(child)
 
 
-def placed_intervals(records, base, limit):
-    """Place half-open clip intervals within the current repetition."""
+def placed_intervals(records, base, end, clip):
+    """Map local contact and drawing spans to one pass of a placement."""
+    mode = clip.get('mode')
+    boundary = base + clip['duration_frames']
+    limit = min(boundary, end)
+    completion = clip.get('completion') if mode == 'once' and boundary < end else None
     for record in records:
-        start = base + record['start_frame']
-        end = min(base + record['end_frame'], limit)
-        if start < end:
-            yield record, start, end
+        first, stop = record['start_frame'], record['end_frame']
+        if mode == 'hold':
+            if first <= 0 < stop:
+                yield record, base, end
+            continue
+        start = base + first
+        finish = min(base + stop, limit)
+        # A longer one-shot can freeze the last pose or return to frame zero.
+        returns = completion == 'return-to-start' and first == 0
+        if finish == boundary and (completion == 'hold' or returns):
+            finish = end
+        if start < finish:
+            yield record, start, finish
+        if returns and finish < boundary:
+            yield record, boundary, end
 
 
 def from_production(scenes, clips=()):
@@ -142,23 +157,25 @@ def from_production(scenes, clips=()):
                 full_frames = clip.get('full_frames', [])
                 if not (clip_keys or contacts or full_frames or events):
                     continue
-                if clip.get('mode') == 'loop' and (end - start + duration - 1) // duration > MAX_MARKS:
+                loop = clip.get('mode') == 'loop'
+                hold = clip.get('mode') == 'hold'
+                if loop and (end - start + duration - 1) // duration > MAX_MARKS:
                     raise ValueError('Too many clip repetitions')
-                offsets = range(0, end - start, duration) if clip.get('mode') == 'loop' else (0,)
+                offsets = range(0, end - start, duration) if loop else (0,)
                 for offset in offsets:
                     base = origin + start + offset
-                    limit = origin + min(end, start + offset + duration)
+                    limit = min(origin + end, base + duration)
                     for frame in clip_keys:
-                        if base + frame <= limit:
+                        if base + frame <= limit and (not hold or frame == 0):
                             add(lane, 'key', base + frame, label='clip key')
-                    for contact, a, b in placed_intervals(contacts, base, limit):
+                    for contact, a, b in placed_intervals(contacts, base, origin + end, clip):
                         label = ' / '.join(contact[k] for k in ('kind', 'component', 'anchor', 'target')
                                            if k in contact)
                         add(lane, 'contact', a, b, label or 'contact')
-                    for drawing, a, b in placed_intervals(full_frames, base, limit):
+                    for drawing, a, b in placed_intervals(full_frames, base, origin + end, clip):
                         add(lane, 'full_frame', a, b, drawing['image']['path'])
                     for event in events:
-                        if base + event['frame'] < limit:
+                        if base + event['frame'] < limit and (not hold or event['frame'] == 0):
                             add(lane, event['type'], base + event['frame'], label=event.get('id', ''))
         for frame in keys(shot.get('camera', {})):
             add(chart.lane('Camera'), 'key', origin + frame, label='camera key')
@@ -167,6 +184,16 @@ def from_production(scenes, clips=()):
                 add(chart.lane(prop['id'], 'Prop'), 'key', origin + frame, label='prop key')
             for change in prop.get('ownership', []):
                 add(chart.lane(prop['id'], 'Prop'), 'handoff', origin + change['frame'], label=change.get('event', ''))
+        for audio in shot.get('audio', []):
+            speaker = audio.get('speaker')
+            lane = chart.lane(f'Audio: {speaker}' if speaker else 'Audio (no speaker)', 'Audio')
+            label = audio['id'] + (f' / speaker {speaker}' if speaker else '')
+            start = origin + audio['start_frame']
+            add(lane, 'audio', start, start + audio['duration_frames'], label)
+            # Mouth endpoints are already in shot frames, even for delayed audio.
+            for cue in audio.get('mouth_cues', []):
+                add(lane, 'mouth_cue', origin + cue['start_frame'], origin + cue['end_frame'],
+                    f"{label} / {cue['shape']}")
         origin += shot['duration_frames']
     chart.end = Fraction(origin)
     return chart
@@ -335,7 +362,7 @@ def to_svg(chart):
     root = ET.Element('{' + SVG + '}svg', {'width': str(width), 'height': str(height),
                                           'viewBox': f'0 0 {width} {height}', 'role': 'img'})
     ET.SubElement(root, 'title').text = 'Read-only timing chart'
-    ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px monospace;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.full_frame{fill:#278477}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:%d}.event{fill:#a64c79}' % CUT_WIDTH
+    ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px monospace;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.full_frame{fill:#278477}.audio{fill:#6355a5}.mouth_cue{fill:#bc5068}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:%d}.event{fill:#a64c79}' % CUT_WIDTH
     def fmt(value):
         return f'{value:.6f}'.rstrip('0').rstrip('.')
     for i in range(TICK_INTERVALS + 1):
@@ -368,8 +395,8 @@ def to_svg(chart):
                 half_height = 8 if mark.kind == 'clip' else 3
                 attrs.update({'class': mark.kind, 'x': fmt(left), 'y': str(y - half_height),
                               'width': fmt(right - left), 'height': str(2 * half_height)})
-                if mark.kind == 'full_frame':
-                    attrs['rx'] = '3'  # Keep adjacent drawings visually distinct.
+                if mark.kind in ('full_frame', 'audio', 'mouth_cue'):
+                    attrs['rx'] = '3'  # Keep adjacent drawings and cues visually distinct.
                 element = ET.SubElement(group, 'rect', attrs)
             elif mark.kind == 'cut':
                 px = point_x(mark.start)
@@ -437,8 +464,12 @@ def main():
     elif args.format == 'production-scene':
         chart = from_production([data])
     elif args.format == 'production-clip':
-        scene = {'shots': [{'id': data['id'], 'duration_frames': data['duration_frames'], 'instances': [{'id': data['id'], 'clips': [{'clip': data['id'] + '@' + data['version'], 'start_frame': 0, 'end_frame': data['duration_frames']}]}]}]}
-        chart = from_production([scene], [data])
+        # Inspect one pass of the authored source, even for a fixed-pose hold.
+        placement = {'clip': data['id'] + '@' + data['version'],
+                     'start_frame': 0, 'end_frame': data['duration_frames']}
+        scene = {'shots': [{'id': data['id'], 'duration_frames': data['duration_frames'],
+                            'instances': [{'id': data['id'], 'clips': [placement]}]}]}
+        chart = from_production([scene], [dict(data, mode='once')])
     else:
         chart = {'rig-clip': from_rig_clip, 'animation3d-clip': from_animation3d_clip, 'animation3d-sequence': from_animation3d_sequence}[args.format](data)
     svg, page = to_svg(chart), to_html(chart)

@@ -26,11 +26,24 @@ and `to_html` return strings.
 Production shots are concatenated in scene/project order. Placements, instance
 keys and ownership changes are relative to the shot start. Clip keys, events,
 contacts and full-frame drawings are relative to the placement start.
-Each `full_frames` override has its own bar on the instance lane. Hover over
+Each active `full_frames` override has its own bar on the instance lane. Hover over
 the bar to see the image path and frame interval. Looped clips repeat their
 local marks and intervals, trimming the last repeat at the placement end.
+A placed `hold` samples local frame zero for the entire placement. Only contacts
+and drawings active at zero span the placement. Frame-zero keys and entry
+events appear once. Standalone clips show all authored intervals and keys.
+When a `once` placement outlasts its source, contacts and drawings follow its
+completion setting. They hold the last pose, return to the first pose, or
+end at exit.
 Shot boundaries appear on the Cuts lane. An explicit placement cut
 appears on the instance lane at the placement start, even in a standalone scene.
+
+Audio lanes group clips and mouth cues by speaker. Sounds without a speaker
+share a separate lane. Audio starts at the shot start plus `start_frame`
+and lasts `duration_frames`. Both mouth cue endpoints are relative to the
+shot start. Hover over a cue to see its shape. Mouth drawing keys remain
+independent on the instance lane.
+
 Animation3D sequence placement and shot
 positions are already sequence-relative. The chart groups enabled
 placements by actor and layer, or by layer alone when the actor is absent.
@@ -59,7 +72,7 @@ Long lane names show their beginning and end. The horizontal axis scales to
 the full timeline and has eleven frame labels. A label starting with ≈ shows
 a rounded frame value. Hover over a lane name or frame label to read it in full.
 SVG elements carry exact `data-frame` and `data-end` values (fractions where
-needed). Clip, contact and drawing bars are at least 12 pixels wide for hovering.
+needed). All bars are at least 12 pixels wide for hovering.
 Bars that would overlap at this width use separate rows. For short spans,
 read the exact interval in the tooltip or frame attributes.
 The plot width is fixed, with at most 512 rows (including subrows)

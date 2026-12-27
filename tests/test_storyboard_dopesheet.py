@@ -470,6 +470,95 @@ class DopesheetTests(unittest.TestCase):
         self.assertEqual(root.find('.//*[@data-kind="clip"]').get('data-frame'), '5000001')
         self.assertLess(len(list(root.iter())), 100)
 
+    def test_audio_and_mouth_cues_use_independent_shot_offsets(self):
+        dialogue = {'id': 'facial-dialogue', 'duration_frames': 48,
+                    'instances': [{'id': 'a', 'tracks': {'mouth': {'keys': [{'frame': 8}]}}},
+                                  {'id': 'b'}],
+                    'audio': [
+                        {'id': 'cue-a', 'speaker': 'a', 'start_frame': 8, 'duration_frames': 18,
+                         'mouth_cues': [{'start_frame': 8, 'end_frame': 16, 'shape': 'open'},
+                                        {'start_frame': 20, 'end_frame': 26, 'shape': 'open'}]},
+                        {'id': 'cue-b', 'speaker': 'b', 'start_frame': 30, 'duration_frames': 12,
+                         'mouth_cues': [{'start_frame': 30, 'end_frame': 40, 'shape': 'round'}]},
+                        {'id': 'bell', 'speaker': None, 'start_frame': 8, 'duration_frames': 2,
+                         'mouth_cues': []}]}
+        chart = ds.from_production([{'shots': [{'id': 'intro', 'duration_frames': 192}, dialogue]}])
+        svg = ds.to_svg(chart)
+        page = ds.to_html(chart)
+        self.assertIn(svg, page)
+        root = ET.fromstring(svg)
+        self.assertEqual([m.get('data-frame') for m in root.findall('.//*[@data-kind="key"]')], ['200'])
+        bars = [(g.findtext('{*}text'), b.get('data-kind'), b.get('data-frame'), b.get('data-end'),
+                 b.findtext('{*}title')) for g in root.findall('{*}g') for b in g.findall('{*}rect')]
+        self.assertCountEqual(bars, [
+            ('Audio: a', 'audio', '200', '218', 'audio: cue-a / speaker a (200–218)'),
+            ('Audio: a', 'mouth_cue', '200', '208', 'mouth_cue: cue-a / speaker a / open (200–208)'),
+            ('Audio: a', 'mouth_cue', '212', '218', 'mouth_cue: cue-a / speaker a / open (212–218)'),
+            ('Audio: b', 'audio', '222', '234', 'audio: cue-b / speaker b (222–234)'),
+            ('Audio: b', 'mouth_cue', '222', '232', 'mouth_cue: cue-b / speaker b / round (222–232)'),
+            ('Audio (no speaker)', 'audio', '200', '202', 'audio: bell (200–202)')])
+        for speaker in ('a', 'b'):
+            self.assertIn(f'> Audio: {speaker}</label>', page)
+
+    def hold_clip(self):
+        return {'id': 'reg-hold', 'version': '1.0.0', 'duration_frames': 12, 'mode': 'hold',
+                'completion': 'hold', 'events': [{'type': 'marker', 'frame': 0, 'id': 'entered'}],
+                'root': {'offset': {'keys': [{'frame': 0}, {'frame': 6}]}},
+                'contacts': [{'start_frame': 0, 'end_frame': 12, 'kind': 'hand'},
+                             {'start_frame': 4, 'end_frame': 12, 'kind': 'foot'}],
+                'full_frames': [
+                    {'start_frame': 0, 'end_frame': 4, 'image': {'path': 'first.png'}},
+                    {'start_frame': 4, 'end_frame': 12, 'image': {'path': 'later.png'}}]}
+
+    def test_placed_hold_samples_frame_zero_for_the_whole_placement(self):
+        clip = self.hold_clip()
+        for end in (36, 42, 54):
+            with self.subTest(end=end):
+                placement = {'clip': 'reg-hold@1.0.0', 'start_frame': 10, 'end_frame': end - 20}
+                scene = {'shots': [{'id': 'intro', 'duration_frames': 20},
+                                   {'id': 'hold', 'duration_frames': 40,
+                                    'instances': [{'id': 'actor', 'clips': [placement]}]}]}
+                chart = ds.from_production([scene], [clip])
+                svg = ds.to_svg(chart)
+                self.assertIn(svg, ds.to_html(chart))
+                marks = ET.fromstring(svg).findall('.//*[@data-kind]')
+                self.assertCountEqual([m.findtext('{*}title') for m in marks], [
+                    'cut: hold (20)', f'clip: reg-hold@1.0.0 (30–{end})',
+                    f'contact: hand (30–{end})', f'full_frame: first.png (30–{end})',
+                    'key: clip key (30)', 'marker: entered (30)'])
+
+    def test_cli_standalone_hold_keeps_authored_intervals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / 'clip.json').write_text(json.dumps(self.hold_clip()), encoding='utf-8')
+            subprocess.run([sys.executable, ds.__file__, base / 'clip.json', '--format', 'production-clip',
+                            '--svg', base / 'out.svg', '--html', base / 'out.html'], check=True)
+            svg = (base / 'out.svg').read_text(encoding='utf-8')
+            self.assertIn(svg, (base / 'out.html').read_text(encoding='utf-8'))
+            marks = ET.fromstring(svg).findall('.//*[@data-kind]')
+            self.assertCountEqual([m.findtext('{*}title') for m in marks], [
+                'clip: reg-hold@1.0.0 (0–12)', 'contact: hand (0–12)', 'contact: foot (4–12)',
+                'full_frame: first.png (0–4)', 'full_frame: later.png (4–12)',
+                'key: clip key (0)', 'key: clip key (6)', 'marker: entered (0)'])
+
+    def test_long_once_placement_respects_completion_without_replaying_events(self):
+        scene = {'shots': [{'duration_frames': 30, 'instances': [{'id': 'actor', 'clips': [
+            {'clip': 'reg-hold@1.0.0', 'start_frame': 3, 'end_frame': 27}]}]}]}
+        for completion, expected in [
+            ('hold', [('first.png', 3, 7), ('later.png', 7, 27)]),
+            ('return-to-start', [('first.png', 3, 7), ('later.png', 7, 15), ('first.png', 15, 27)]),
+            ('exit', [('first.png', 3, 7), ('later.png', 7, 15)]),
+        ]:
+            with self.subTest(completion=completion):
+                clip = dict(self.hold_clip(), mode='once', completion=completion)
+                marks = ds.from_production([scene], [clip]).lanes[0].marks
+                self.assertCountEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'full_frame'],
+                                      expected)
+                self.assertCountEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'contact'],
+                                      [('hand', 3, 15 if completion == 'exit' else 27),
+                                       ('foot', 7, 27 if completion == 'hold' else 15)])
+                self.assertEqual([m.start for m in marks if m.kind == 'marker'], [3])
+
     def test_full_frame_drawings_repeat_and_clip_on_the_instance_lane(self):
         clip = {'id': 'reg-full-frame', 'version': '1.0.0', 'duration_frames': 36,
                 'mode': 'loop', 'full_frames': [
