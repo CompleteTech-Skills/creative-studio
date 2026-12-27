@@ -44,7 +44,7 @@ def fixture(root):
     scene.update(nodes=[node('root'),node('aster',parent='root'),node('moss',parent='root'),wide,close],cameras=['wide','investigation'])
     (root/'scene.json').write_text(json.dumps(scene))
     rig=load_rig(root/'rig-aster')
-    matrix=evaluate_fk(rig.skeleton,evaluate_animation(rig,'aster-investigation',3.,contacts=False,constraints=False)['pose'])['hand.right'].tolist()
+    matrix=evaluate_fk(rig.skeleton,evaluate_animation(rig,'aster-investigation',3.)['pose'])['hand.right'].tolist()
     return [dict(frame=i,matrix=matrix) for i in range(121)]
 
 
@@ -92,6 +92,49 @@ class SceneBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'shot clips'):
             bind_scene_project(source,target,self.frames)
         self.assertFalse(target.exists())
+
+    def test_saved_full_clip_contact_must_match_shot(self):
+        source = self.root / 'contact'
+        shutil.copytree(self.source, source)
+        rig = load_rig(source / 'rig-moss')
+        clip = rig.clips['moss-investigation']
+        clip['contacts'] = [dict(schema_version=1, id='reach', chain='arm.right',
+                                 start=1., end=2., target=[.30, 1.10, .37], kind='hand')]
+        self.assertTrue(evaluate_animation(rig, clip, 1.5)['contacts'][0]['reachable'])
+        save_rig(rig)
+        export_gltf(rig, source / 'moss-animated.glb')
+        target = self.root / 'contact-project'
+        with self.assertRaisesRegex(ValueError, 'moss establish pose differs'):
+            bind_scene_project(source, target, self.frames)
+        self.assertFalse(target.exists())
+
+    def test_saved_mesh_edit_with_matching_export_lacks_fixture_provenance(self):
+        source = self.root / 'edited'
+        shutil.copytree(self.source, source)
+        rig = load_rig(source / 'rig-aster')
+        rig.geometry.by_id()['torso'].positions[:, 0] += .1
+        save_rig(rig)
+        export_gltf(rig, source / 'aster-animated.glb')
+        target = self.root / 'edited-project'
+        with self.assertRaisesRegex(ValueError, 'rig geometry'):
+            bind_scene_project(source, target, self.frames)
+        self.assertFalse(target.exists())
+
+    def test_whole_actor_replaces_imported_component_binding(self):
+        source = self.root / 'component'
+        shutil.copytree(self.source, source)
+        path = source / 'scene.json'
+        scene = json.loads(path.read_bytes())
+        actor = next(n for n in scene['nodes'] if n['id'] == 'aster')
+        actor['metadata'].update(source_component='torso', role='lead')
+        path.write_text(json.dumps(scene))
+        target = self.root / 'component-project'
+        bind_scene_project(source, target, self.frames)
+        result = evaluate_scene(target, 'scene.json', 'establish', 0, sample_geometry=True)
+        self.assertEqual(set(result['native_geometry']['aster']),
+                         set(load_rig(source / 'rig-aster').geometry.by_id()))
+        bound = json.loads((target / 'scene.json').read_bytes())
+        self.assertEqual(next(n for n in bound['nodes'] if n['id'] == 'aster')['metadata']['role'], 'lead')
 
     def test_rejects_another_actors_animated_glb(self):
         source = self.root / 'swapped'

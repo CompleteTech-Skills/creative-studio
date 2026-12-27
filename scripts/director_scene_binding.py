@@ -117,9 +117,8 @@ def _verify_segments(actor, rig):
         validate_animation(rig, segment)
         for local in range(61):
             frame = start + local
-            canonical = evaluate_animation(rig, full, frame/24, contacts=False, constraints=False,
-                                           _validated=True)['pose']
-            # Match Scene3D playback, including native constraints and contacts.
+            # Match GLB baking and Scene3D playback, including constraints and contacts.
+            canonical = evaluate_animation(rig, full, frame/24, _validated=True)['pose']
             bound = evaluate_animation(rig, segment, local/24, _validated=True)['pose']
             expected = evaluate_fk(rig.skeleton, canonical)
             actual = evaluate_fk(rig.skeleton, bound)
@@ -172,7 +171,7 @@ def bind_scene_project(performance_root, destination, key_frames):
         scene=decode_json((stage/'source-scene.json').read_bytes())
         validate_document(scene,'scene')
         # Capture once so a later source replacement cannot change verified props.
-        from director_scene import _copy_assets
+        from director_scene import _copy_assets, _verify_actor_geometry
         with tempfile.TemporaryDirectory(dir=stage) as scratch:
             captured = Path(scratch)/'assets'
             records = _copy_assets(source/'assets', captured)['assets']
@@ -183,6 +182,7 @@ def bind_scene_project(performance_root, destination, key_frames):
             rig,rig_ref,clip_refs,dependencies=_copy_native(source,stage,actor,budget)
             _check(rig.manifest['source']['sha256'] == records[actor]['identity']['source_sha256'],
                    'Working rig differs from the captured actor source.')
+            _verify_actor_geometry(rig, records[actor]['identity'])
             content=actor+'-animated.glb'
             _copy_file(source/content,stage/content,budget)
             _verify_animated_glb(stage/content, rig)
@@ -220,6 +220,8 @@ def bind_scene_project(performance_root, destination, key_frames):
         for item in scene['nodes']:
             if item['id'] not in native:continue
             actor=item['id'];reference,clips=native[actor]
+            # A whole native rig supersedes any imported component selection.
+            item['metadata'].pop('source_component', None)
             item.update(type='skinned_character',asset=reference,bounds=bounds[actor],animation_bindings=[])
         for identifier in ('laboratory','access-key'):
             item=node(identifier,'animated_prop' if identifier=='access-key' else 'mesh_instance','root')

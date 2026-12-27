@@ -96,13 +96,13 @@ def evaluate_frame(rigs, scene, frame, *, include_vertices=True):
     transforms=evaluate_transforms(scene)
     actors={}
     for actor,rig in rigs.items():
-        sampled=evaluate_animation(rig,actor+'-investigation',frame/24,contacts=False,constraints=False)
+        sampled=evaluate_animation(rig,actor+'-investigation',frame/24)
         world=np.asarray(transforms[actor]['world_matrix'])
         fk=evaluate_fk(rig.skeleton,sampled['pose'])
         deformed=evaluate_deformation(rig,sampled['pose']) if include_vertices else {}
         actors[actor]=dict(bones={name:(world@matrix).tolist() for name,matrix in fk.items()},
             vertices={name:transform_points(world,value['positions']).tolist() for name,value in deformed.items()})
-    pickup=evaluate_animation(rigs['aster'],'aster-investigation',3.,contacts=False,constraints=False)['pose']
+    pickup=evaluate_animation(rigs['aster'],'aster-investigation',3.)['pose']
     hand=evaluate_fk(rigs['aster'].skeleton,pickup)['hand.right']
     key=(np.asarray(transforms['aster']['world_matrix'])@hand) if frame<72 else np.asarray(actors['aster']['bones']['hand.right'])
     return dict(frame=frame,time=dict(numerator=frame,denominator=24),nodes=transforms,actors=actors,
@@ -194,6 +194,12 @@ def _verify_sources(root, report):
                 'DIRECTOR_SOURCE', 'Fixture geometry differs for '+name+'.')
 
 
+def _verify_actor_geometry(rig, identity):
+    from director_assets import geometry_digest
+    require(geometry_digest(rig.geometry) == identity['geometry_sha256'],
+            'DIRECTOR_SOURCE', 'Working rig geometry differs from the captured actor.')
+
+
 def _working_rigs(stage, report):
     rigs = {}
     for actor in ACTORS:
@@ -202,6 +208,7 @@ def _working_rigs(stage, report):
         require(rig.manifest['id'] == actor and
                 rig.manifest['source']['sha256'] == report['assets'][actor]['identity']['source_sha256'],
                 'DIRECTOR_SOURCE', 'Native rig source differs from the original actor GLB.')
+        _verify_actor_geometry(rig, report['assets'][actor]['identity'])
         rigs[actor] = rig
     return rigs
 

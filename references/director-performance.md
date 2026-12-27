@@ -7,7 +7,8 @@ regular-file reads, and original GLB hashes remain bound to their identities.
 The two native rig writer-lock files are coordination state and are omitted
 from the immutable asset copy. The builder checks the recorded payload
 inventory (excluding those locks) and matches each native source digest to its
-actor GLB. Both the builder and standalone binder check the separate identities, identity
+actor GLB. Both the builder and standalone binder match the working geometry
+to the recorded actor geometry digest. They check the separate identities, identity
 hashes, sealed manifests, license and registered library payloads before assigning
 fixture provenance. The original files stay under `assets/`. Animation is saved and
 bound from separate `rig-aster/` and `rig-moss/` working copies.
@@ -47,8 +48,9 @@ GLB and checks its clip inventory against the staged native rig. It reproduces
 the GLB in the original clip order using the native exporter and compares the
 file hashes. This fixture requires the exact native export, including its rig
 identity, source digest, geometry, skinning and animation channels. Regenerate
-the GLB from the saved working rig after editing. The binder checks timing
-and compares each shot pose with the full clip at every frame boundary,
+the GLB from the saved working rig after editing animation. The binder checks timing
+and compares each shot pose with the full clip using live contacts and
+constraints at every frame boundary,
 including both sides of the cut. Pickup and subsequent key motion must match
 the bound discovery hand.
 

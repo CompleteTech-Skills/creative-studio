@@ -1,5 +1,8 @@
 """Actual native skinned geometry and pure timeline checks for Director #29."""
+from copy import deepcopy
 import json
+import os
+import runpy
 from pathlib import Path
 import tempfile
 import unittest
@@ -16,6 +19,7 @@ from director_scene import (author_clip, scene_document, evaluate_frame, validat
                             _copy_assets, build_performance, _run_blender, _verify_laboratory)
 from rig_animation import evaluate_animation
 from rig_models import load_rig
+from rig_jobs import save_rig
 
 
 class PerformanceEvidenceTests(unittest.TestCase):
@@ -94,12 +98,23 @@ class DirectorSceneTests(unittest.TestCase):
         for frame in [0,59,60,72,119]:validate_visibility(evaluate_frame(self.rigs,self.scene,frame))
         self.assertEqual(before['camera'],'investigation')
 
+    def test_live_hand_contact_moves_actor_and_initial_key(self):
+        rigs = dict(self.rigs, aster=deepcopy(self.rigs['aster']))
+        clip = rigs['aster'].clips['aster-investigation']
+        clip['contacts'] = [dict(schema_version=1, id='lift', chain='arm.right',
+                                 start=3., end=4., target=[.30, 1.35, .20], kind='hand')]
+        before = evaluate_frame(rigs, self.scene, 0, include_vertices=False)
+        pickup = evaluate_frame(rigs, self.scene, 72, include_vertices=False)
+        hand = pickup['actors']['aster']['bones']['hand.right']
+        self.assertEqual(before['key_matrix'], hand)
+        self.assertAlmostEqual(hand[1][3], 1.35, delta=.01)
+
     def test_shot_segments_match_continuous_native_motion(self):
         for actor,rig in self.rigs.items():
             for segment,offset in [('establish',0),('discovery',2.5)]:
                 for time in [0.,.5,2.5]:
-                    full=evaluate_animation(rig,actor+'-investigation',time+offset,contacts=False,constraints=False)
-                    part=evaluate_animation(rig,actor+'-'+segment,time,contacts=False,constraints=False)
+                    full=evaluate_animation(rig,actor+'-investigation',time+offset)
+                    part=evaluate_animation(rig,actor+'-'+segment,time)
                     self.assertEqual(full['pose']['bones'],part['pose']['bones'])
 
     def test_bad_frame_and_source_links_rejected(self):
@@ -183,6 +198,22 @@ class DirectorSceneTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'original actor GLB'):
             build_performance(source, self.root / 'bad-source')
 
+    def test_builder_rejects_saved_mesh_edit_with_updated_inventory(self):
+        source = self.root / 'edited-assets'
+        shutil.copytree(self.root / 'assets', source)
+        rig = load_rig(source / 'rig-moss')
+        rig.geometry.by_id()['torso'].positions[:, 0] += .1
+        save_rig(rig)
+        receipt = source / 'assets.json'
+        report = json.loads(receipt.read_bytes())
+        report['inventory'] = [item for item in _bundle_inventory(source)
+                               if item['path'] != 'assets.json' and not item['path'].startswith('library/')]
+        receipt.write_text(json.dumps(report))
+        target = self.root / 'edited-performance'
+        with self.assertRaisesRegex(ValueError, 'rig geometry'):
+            build_performance(source, target)
+        self.assertFalse(target.exists())
+
     def test_growth_after_enumeration_spends_actual_budget(self):
         source = self.root / 'growth'
         source.mkdir()
@@ -200,21 +231,47 @@ class DirectorSceneTests(unittest.TestCase):
                 _copy_assets(source, self.root / 'bounded')
         self.assertEqual(limits, [10, 4])
 
-    @unittest.skipUnless(shutil.which('blender'), 'Requires Blender for create and reopen')
+    def test_native_round_trip_respects_opt_in_independent_of_path(self):
+        for switch, executable in [('0', 'blender'), ('1', None)]:
+            with self.subTest(switch=switch), patch.dict(os.environ, HATCH_RIG_BLENDER_TEST=switch), \
+                    patch('shutil.which', return_value=executable):
+                case = runpy.run_path(__file__)['DirectorSceneTests']
+                method = case.test_build_preserves_inventory_and_captured_receipt
+                self.assertEqual(getattr(method, '__unittest_skip__', False), switch != '1')
+
+    @staticmethod
+    def _replace_live_receipt_after_capture(source):
+        def capture(original, destination):
+            report = _copy_assets(original, destination)
+            if original == source:
+                (original / 'assets.json').write_bytes(b'{}')
+            return report
+        return capture
+
+    def test_second_capture_preserves_staged_receipt(self):
+        source = self.root / 'live-copy'
+        shutil.copytree(self.root / 'assets', source)
+        expected = sha256(source / 'assets.json')
+        snapshot = self.root / 'staged-copy'
+        capture = self._replace_live_receipt_after_capture(source)
+        capture(source, snapshot)
+        self.assertEqual((source / 'assets.json').read_bytes(), b'{}')
+        capture(snapshot, self.root / 'binder-copy')
+        self.assertEqual(sha256(snapshot / 'assets.json'), expected)
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Requires Blender opt-in')
     def test_build_preserves_inventory_and_captured_receipt(self):
         source = self.root / 'live'
         shutil.copytree(self.root / 'assets', source)
+        expected = sha256(source / 'assets.json')
         target = self.root / 'performance'
 
-        def capture(original, destination):
-            report = _copy_assets(original, destination)
-            (original / 'assets.json').write_bytes(b'{}')
-            return report
-
-        with patch('director_scene._copy_assets', capture):
+        with patch('director_scene._copy_assets', self._replace_live_receipt_after_capture(source)):
             report = build_performance(source, target)
         snapshot = target / 'assets'
-        self.assertEqual(report['source_assets_sha256'], sha256(snapshot / 'assets.json'))
+        self.assertEqual((source / 'assets.json').read_bytes(), b'{}')
+        self.assertEqual(sha256(snapshot / 'assets.json'), expected)
+        self.assertEqual(report['source_assets_sha256'], expected)
         inventory = json.loads((snapshot / 'assets.json').read_bytes())['inventory']
         for item in inventory:
             if item['path'] not in {'.rig-aster.rig.lock', '.rig-moss.rig.lock'}:
