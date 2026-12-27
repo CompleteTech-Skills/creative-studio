@@ -150,18 +150,21 @@ class NineSliceTests(unittest.TestCase):
                         ns.pack_nineslice(source, out)
                     self.assertFalse(out.exists())
 
-    @unittest.skipUnless(os.name == 'posix', 'Windows normalizes parent segments before lookup')
-    def test_invalid_source_components_before_dotdot(self):
+    def test_invalid_source_components(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             frame().save(root / 'frame.png')
             (root / 'frame.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>')
+            parents = [root / 'missing']
+            if os.name == 'posix':
+                # Windows normalizes '..' before looking up the preceding component.
+                parents.extend([root / 'missing' / '..', root / 'frame.png' / '..'])
             for name in ('frame.png', 'frame.svg'):
-                for component in ('missing', 'frame.png'):
-                    with self.subTest(name=name, component=component):
-                        out = root / (component + name)
+                for parent in parents:
+                    with self.subTest(name=name, parent=parent):
+                        out = root / 'out'
                         with self.assertRaises(ValueError):
-                            ns.pack_nineslice(root / component / '..' / name, out, margins=(1, 1, 1, 1))
+                            ns.pack_nineslice(parent / name, out, margins=(1, 1, 1, 1))
                         self.assertFalse(out.exists())
 
     def test_unsupported_png_profiles_are_rejected_before_publication(self):
