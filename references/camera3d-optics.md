@@ -50,7 +50,9 @@ Orthographic height is converted to Blender's horizontal `ortho_scale`. Physical
 DOF sets focus distance, f-stop, blade count, blade rotation and aperture ratio.
 Orthographic physical DOF, blade counts one/two, non-Cycles engines, unsupported
 RNA ranges and silent numeric clamping fail instead of producing a misleading
-render. Exposure is a separate scene color-management value; motion shutter is
+render. The [supported ranges](camera3d-contracts.md#coordinate-and-projection-reference)
+are listed with the contracts.
+Exposure is a separate scene color-management value; motion shutter is
 measured in frame intervals. Exposure is bounded to ±32 stops and shutter to
 zero through one frame. ISO/white-balance simulation is not claimed.
 
