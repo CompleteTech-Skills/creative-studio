@@ -1103,6 +1103,30 @@ class ReproducibleArchiveTests(unittest.TestCase):
                     self.refuses('ARCHIVE_DESTINATION', archives.pack, 'Models', target, allow_empty_stage=False)
                     self.assertFalse(target.parent.exists() and target.parent.name == 'missing')
 
+    def test_pack_refuses_bind_mount_of_nested_source_directory(self):
+        source = self.tree('art', {'work/frame.png': b'frame'})
+        releases = source / 'work' / 'releases'
+        releases.mkdir()
+        exports = self.root / 'exports'
+        exports.mkdir()
+        mount = exports.resolve()
+        original_stat = Path.stat
+
+        # A bind mount keeps its own path and parents but shares directory identity.
+        def mounted_stat(path, *args, **kwargs):
+            return original_stat(releases if path == mount else path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'stat', mounted_stat):
+            for target in (exports / 'one.zip', exports / 'new' / 'sub' / 'two.tar.gz'):
+                with self.subTest(target=target):
+                    self.refuses('ARCHIVE_DESTINATION', archives.pack, source, target, allow_empty_stage=False)
+
+            # Only a higher ancestor of this destination aliases a scanned folder.
+            (exports / 'existing').mkdir()
+            (releases / 'existing').mkdir()
+            self.refuses('ARCHIVE_DESTINATION', archives.pack, source,
+                         exports / 'existing' / 'new' / 'three.tgz', allow_empty_stage=False)
+
     def test_invalid_inputs_are_refused_before_staging(self):
         missing = self.root / 'missing'
         with self.subTest(name=''), _chdir(self.tree('cwd', {'file': b'content'})):

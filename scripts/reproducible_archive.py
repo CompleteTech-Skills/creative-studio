@@ -161,17 +161,20 @@ def _portable_archive_name(name):
     return name
 
 
-def _inside_source(root, destination):
-    if destination.is_relative_to(root):
-        return True
-    # Case-insensitive POSIX volumes can preserve different spellings after resolve().
+def _directory_id(path):
+    # On Windows DirEntry.stat() can omit the device and inode.
+    info = path.stat()
+    return info.st_dev, info.st_ino
+
+
+def _destination_ancestors(destination):
+    ancestors = set()
     for ancestor in destination.parents:
         try:
-            if ancestor.samefile(root):
-                return True
+            ancestors.add(_directory_id(ancestor))
         except FileNotFoundError:
             continue
-    return False
+    return ancestors
 
 
 def _new_destination(path, *, directory=False, portable=False):
@@ -255,12 +258,17 @@ def _is_link(info):
             == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', None))
 
 
-def _scan(root, max_files):
+def _scan(root, destination, max_files):
     """Return sorted (archive name, name on disk) pairs and the number of empty folders."""
+    # A bind mount can alias any source subfolder without aliasing the root.
+    ancestors = _destination_ancestors(destination)
     names, found, empty, pending = _Names(max_files), [], 0, ['']
     while pending:
         folder = pending.pop()
-        with os.scandir(root / folder) as entries:
+        directory = root / folder
+        require(_directory_id(directory) not in ancestors, 'ARCHIVE_DESTINATION',
+                'Write the archive outside its source folder.', asset=destination.name, stage=STAGE)
+        with os.scandir(directory) as entries:
             entry = None
             for entry in entries:
                 relative = folder + entry.name
@@ -386,9 +394,9 @@ def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, ma
     require(source.is_dir() and not _is_link(source.lstat()), 'ARCHIVE_SOURCE', 'Choose an existing folder, not a link.',
             asset=source.name, stage=STAGE)
     root = source.resolve()
-    require(not _inside_source(root, destination), 'ARCHIVE_DESTINATION', 'Write the archive outside its source folder.',
+    require(not destination.is_relative_to(root), 'ARCHIVE_DESTINATION', 'Write the archive outside its source folder.',
             asset=destination.name, stage=STAGE)
-    found, empty = _scan(root, max_files)
+    found, empty = _scan(root, destination, max_files)
     _require_staging_support()
     destination.parent.mkdir(parents=True, exist_ok=True)
     if _is_windows():
