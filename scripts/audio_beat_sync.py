@@ -45,6 +45,8 @@ def estimate_beats(path):
     empty = {'status': 'insufficient_signal', 'bpm': None, 'beat_times_s': []}
     if len(signal) < _FRAME or np.max(np.abs(signal), initial=0) < 1e-6:
         return empty
+    # Remove channel offsets so padding edges cannot mask quiet onsets.
+    signal -= signal.mean(axis=0, dtype=np.float64)
     # Average channel magnitudes, not waveforms: opposite-polarity stereo must
     # not cancel. Batches keep the temporary STFT matrix bounded.
     padded = np.pad(signal, ((_FRAME, _FRAME), (0, 0)))
