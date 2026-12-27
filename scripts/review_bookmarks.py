@@ -10,6 +10,7 @@ pin IDs. Use the load/dump helpers to enforce both parts of the contract.
 """
 import json
 import math
+from fractions import Fraction
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
@@ -67,22 +68,27 @@ def _finite(number):
         return False
 
 
+def _authored_text(item, keys):
+    for key in keys:
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in item[key]):
+            raise ValueError(f'{key} must contain valid Unicode scalar values')
+
+
 def validate_bookmarks(value):
     """Validate a bookmark document, returning it unchanged or raising ValueError."""
     _shape(value, BOOKMARKS_SCHEMA)
     for item in value['bookmarks']:
+        _authored_text(item, ('label', 'active_mode'))
         if not all(_finite(n) for key in ('position', 'target', 'up') for n in item[key]) or not _finite(item['fov_deg']):
             raise ValueError('camera values must be finite')
+        differences = [Fraction(t) - Fraction(p)
+                       for p, t in zip(item['position'], item['target'])]
         try:
-            direction = [float(t - p) if isinstance(t, int) and isinstance(p, int)
-                         else float(t) - float(p)
-                         for p, t in zip(item['position'], item['target'])]
+            direction = [float(n) for n in differences]
         except OverflowError:
-            direction = [math.inf]
-        if not all(math.isfinite(n) for n in direction):
             # Opposite large coordinates can overflow on subtraction.
-            scale = max(abs(n) for key in ('position', 'target') for n in item[key])
-            direction = [t / scale - p / scale for p, t in zip(item['position'], item['target'])]
+            scale = max(abs(n) for n in differences)
+            direction = [float(n / scale) for n in differences]
         up = item['up']
         dscale = max(abs(n) for n in direction)
         uscale = max(abs(n) for n in up)
@@ -104,6 +110,7 @@ def validate_annotations(value):
     _shape(value, ANNOTATIONS_SCHEMA)
     ids = set()
     for item in value['annotations']:
+        _authored_text(item, ('pin_id', 'severity', 'note'))
         if item['pin_id'] in ids:
             raise ValueError('duplicate pin ID')
         ids.add(item['pin_id'])

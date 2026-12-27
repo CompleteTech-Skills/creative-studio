@@ -58,6 +58,37 @@ class ReviewBookmarksTest(unittest.TestCase):
             bookmark(position=[10**308, 0, 0], target=[-(10**308), 0, 0], up=[0, 1, 0])]}
         self.assertEqual(review.loads_bookmarks(review.dumps_bookmarks(data)), data)
 
+    def test_mixed_camera_direction_preserves_precision(self):
+        for position, target in (([9007199254740993, 0, 0], [9007199254740994.0, 1, 0]),
+                                 ([9007199254740994.0, 1, 0], [9007199254740993, 0, 0])):
+            for up in ([1, 1, 0], [-1, -1, 0]):
+                data = {'schema_version': 1, 'bookmarks': [bookmark(position=position, target=target, up=up)]}
+                with self.subTest(position=position, up=up), self.assertRaisesRegex(ValueError, 'parallel'):
+                    review.loads_bookmarks(json.dumps(data))
+            data = {'schema_version': 1, 'bookmarks': [bookmark(position=position, target=target, up=[1, 0, 0])]}
+            self.assertEqual(review.loads_bookmarks(review.dumps_bookmarks(data)), data)
+
+    def test_authored_strings_are_utf8_encodable(self):
+        for collection, factory, fields, validate, dumps, loads in (
+            ('bookmarks', bookmark, ('label', 'active_mode'), review.validate_bookmarks, review.dumps_bookmarks, review.loads_bookmarks),
+            ('annotations', pin, ('pin_id', 'severity', 'note'), review.validate_annotations, review.dumps_annotations, review.loads_annotations),
+        ):
+            for field in fields:
+                for invalid in ('\ud800', '\udfff', '\ud800\udc00'):
+                    data = {'schema_version': 1, collection: [factory(**{field: invalid})]}
+                    with self.subTest(collection=collection, field=field, invalid=ascii(invalid)):
+                        for operation in (lambda: validate(data), lambda: dumps(data)):
+                            with self.assertRaises(ValueError):
+                                operation()
+                        # A JSON surrogate pair represents a valid Unicode character;
+                        # only lone escapes must be rejected on input.
+                        if len(invalid) == 1:
+                            with self.assertRaises(ValueError):
+                                loads(json.dumps(data))
+                good = {'schema_version': 1, collection: [factory(**{field: '😀 café'})]}
+                self.assertEqual(loads(dumps(good).encode('utf-8').decode('utf-8')), good)
+                self.assertEqual(loads(json.dumps(good)), good)
+
     def test_invalid_camera(self):
         for changes in (dict(position=[0, 0, 0]), dict(up=[0, 2, 6]), dict(up=[0, 0, 0]),
                         dict(fov_deg=0), dict(fov_deg=180), dict(fov_deg=float('nan')),
