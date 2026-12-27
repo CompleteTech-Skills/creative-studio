@@ -305,6 +305,62 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(count(grid(3, 4, wrap=True))['singularity_poles'], 0)
         self.assertIsNone(count([(0, 1, 2, 3)])['interior_valence4_ratio'])
 
+    def test_regular_vertices_leave_enough_edge_ends_for_poles(self):
+        octahedron = [(tip, i, (i + 1) % 4) for tip in (4, 5) for i in range(4)]
+        value = report(octahedron)
+        validate_contract(value)
+        # Five regular vertices leave four edge ends for the sixth, making it regular too.
+        value['result'].update(interior_valence4_vertices=5, singularity_poles=1, interior_valence4_ratio=5 / 6)
+        self.rejects(value, 'TOPOLOGY', '/result/interior_valence4_vertices')
+        # One more edge would require six distinct neighbours for the lone pole.
+        value['result'].update(edges=13, face_corners=26, triangles=6, quads=2, quad_ratio=.25)
+        self.rejects(value, 'TOPOLOGY', '/result/interior_valence4_vertices')
+
+        # Fourteen ends split among three poles would require degrees 5, 5 and 4.
+        value['result'].update(interior_valence4_vertices=3, singularity_poles=3, interior_valence4_ratio=.5)
+        self.rejects(value, 'TOPOLOGY', '/result/interior_valence4_vertices')
+
+    def test_poles_cannot_use_four_when_it_is_the_maximum_valence(self):
+        pyramid = report([(0, 1, 2, 3)] + [(4, i, (i + 1) % 4) for i in range(4)])
+        validate_contract(pyramid)
+        pyramid['result'].update(interior_valence4_vertices=0, singularity_poles=5, interior_valence4_ratio=0)
+        self.rejects(pyramid, 'TOPOLOGY', '/result/interior_valence4_vertices')
+
+    def test_interior_valence_cannot_exceed_the_face_count(self):
+        # Three faces meet at the two ends of three paths between vertices 0 and 1.
+        value = report([(0, 2, 1, 4, 3), (0, 3, 4, 1, 6, 5), (0, 5, 6, 1, 2)])
+        validate_contract(value)
+        value['result'].update(interior_valence4_vertices=1, singularity_poles=6, interior_valence4_ratio=1 / 7)
+        self.rejects(value, 'TOPOLOGY', '/result/interior_valence4_vertices')
+
+    def test_faces_need_distinct_vertices_and_edges(self):
+        hexagon = [(0, 1, 2, 3, 4, 5)]
+        validate_contract(surface(hexagon, edge_creases=[]))
+        validate_contract(report(hexagon))
+        for faces, vertices, edges, boundary in ((hexagon, 4, 5, 4), ([(0, 1, 2, 3, 4)] * 2, 4, 5, 0)):
+            with self.subTest(faces=faces):
+                cage = surface(faces, edge_creases=[])
+                cage['cage'].update(vertices=vertices, edges=edges)
+                self.rejects(cage, 'CAGE', '/cage')
+                value = report(faces)
+                value['result'].update(vertices=vertices, edges=edges, boundary_edges=boundary,
+                                       interior_vertices=vertices - boundary, singularity_poles=vertices - boundary)
+                self.rejects(value, 'TOPOLOGY', '/result')
+        # The triangle cannot lend its unused vertices to a six-corner ngon.
+        mixed = report([(0, 1, 2), (0, 1, 2, 3, 4, 5)])
+        mixed['result'].update(vertices=5, edges=6, boundary_edges=3, interior_vertices=2, singularity_poles=2)
+        self.rejects(mixed, 'TOPOLOGY', '/result')
+
+    def test_nonmanifold_sides_need_distinct_faces(self):
+        pair = report(grid(2, 1))
+        pair['result'].update(vertices=5, edges=6, boundary_edges=5, non_manifold_edges=1)
+        self.rejects(pair, 'TOPOLOGY', '/result')
+        fan = report([(0, 1, 2), (0, 1, 3), (0, 1, 4)])
+        validate_contract(fan)
+        # Four sides on the shared edge would require a fourth face.
+        fan['result'].update(triangles=2, quads=1, quad_ratio=1 / 3, face_corners=10)
+        self.rejects(fan, 'TOPOLOGY', '/result')
+
     def test_report_edges_need_distinct_endpoints(self):
         value = report(TETRAHEDRON)
         value['result'].update(interior_valence4_vertices=1, singularity_poles=3, interior_valence4_ratio=.25)

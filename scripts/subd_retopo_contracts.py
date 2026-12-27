@@ -155,7 +155,8 @@ def subdivided_counts(cage, level):
     # Open borders are disjoint loops of at least three distinct vertices.
     boundary = 2 * edges - corners
     _need((boundary == 0 or 3 <= boundary <= vertices) and
-          3 * faces <= corners and vertices <= edges <= corners <= 2 * edges and
+          3 * faces <= corners <= faces * vertices and
+          vertices <= edges <= corners <= min(2, faces) * edges and
           2 * edges <= vertices * (vertices - 1), 'CAGE', 'The counts cannot belong to one manifold cage.',
           asset='/cage')
     for _ in range(int(level)):
@@ -199,13 +200,17 @@ def _result(value):
     interior, regular, poles = (value[name] for name in
                                 ('interior_vertices', 'interior_valence4_vertices', 'singularity_poles'))
     faces = triangles + quads + ngons
-    spare = corners - 3 * triangles - 4 * quads
-    check(faces > 0 and (spare >= 5 * ngons if ngons else spare == 0), 'Face corners must agree with the face counts.')
+    ngon_corners = corners - 3 * triangles - 4 * quads
+    check(faces > 0 and (not quads or vertices >= 4) and 5 * ngons <= ngon_corners <= vertices * ngons,
+          'Face corners must agree with the face counts.')
     check(2 * edges <= vertices * (vertices - 1), 'Each edge needs a distinct vertex pair.', '/edges')
     check(boundary + nonmanifold <= edges, 'A defect count exceeds its element count.')
     # Each corner starts one side. Inner edges have two sides, boundary edges one, nonmanifold edges three or more.
-    spare = corners - (2 * edges - boundary + nonmanifold)
-    check(spare >= 0 if nonmanifold else spare == 0, 'Face and edge counts cannot belong to one mesh.')
+    # A simple face can contribute at most one side to any edge.
+    inner = edges - boundary - nonmanifold
+    nonmanifold_sides = corners - boundary - 2 * inner
+    check((not inner or faces >= 2) and 3 * nonmanifold <= nonmanifold_sides <= faces * nonmanifold,
+          'Face and edge counts cannot belong to one mesh.')
     # An interior vertex touches no boundary or nonmanifold edge, and each of those edges has two ends.
     outer, open_edges = vertices - interior, boundary + nonmanifold
     check(2 <= outer <= 2 * open_edges if open_edges else outer == 0,
@@ -216,8 +221,17 @@ def _result(value):
         check(3 <= outer <= boundary, 'Boundary edges must form cycles.', '/boundary_edges')
     check(value['signed_volume_m3'] is None or open_edges == 0, 'Only a closed manifold mesh has a volume.',
           '/signed_volume_m3')
-    # The valences sum to 2 * edges; a used vertex has at least two edges and a regular one has four.
-    check((regular == 0 or vertices >= 5) and vertices + regular <= edges and (regular < vertices or edges == 2 * vertices),
+    # Each remaining vertex needs at least two distinct neighbours. Only outer vertices
+    # may still have valence four. Each interior vertex has one face per incident edge.
+    remaining = 2 * edges - 4 * regular
+    max_interior = min(vertices - 1, faces)
+    max_pole = 3 if max_interior == 4 else max_interior
+    # With a maximum of five, falling one short of the total forces a four too.
+    forced_four = outer == 0 and ((poles == 1 and remaining == 4) or
+                                  (max_pole == 5 and remaining == 5 * poles - 1))
+    check((not regular or max_interior >= 4) and
+          2 * (outer + poles) <= remaining <= outer * (vertices - 1) + poles * max_pole and
+          not forced_four,
           'This many vertices of valence 4 cannot fit the edge count.', '/interior_valence4_vertices')
     for name, part, total in (('quad_ratio', quads, faces), ('interior_valence4_ratio', regular, interior)):
         ratio = part / total if total else None
