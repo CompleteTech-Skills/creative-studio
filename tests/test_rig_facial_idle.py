@@ -1,5 +1,6 @@
 from copy import deepcopy
 import unittest
+from unittest.mock import patch
 
 from rig_animation import evaluate_track, evaluate_animation, validate_animation
 from rig_facial import refresh_gaze_eyelids
@@ -72,6 +73,47 @@ class FacialIdleTests(unittest.TestCase):
         clip = facial_idle_clip(rig, duration=.2, seed=3, blink_rate_hz=100)
         self.assertEqual([(t['target'], len(t['times'])) for t in clip['tracks']], [('lid.right', 4)])
         self.assertEqual(validate_animation(rig, clip)['keyframes'], 4)
+
+    def test_shared_blink_rejects_over_budget_before_sampling_poses(self):
+        rig = fixture()
+        rig.manifest['facial']['expressions']['blink']['morphs'] = {'lift': 1.}
+        for mesh in rig.geometry.meshes:
+            mesh.morph_defaults['lift'] = 0.
+        for duration, keys in ((.2, 8), (.04, 6)):
+            with self.subTest(duration=duration):
+                rig.manifest['limits']['keyframes'] = keys - 1
+                with patch('rig_facial_idle.neutral_pose', wraps=neutral_pose) as sample:
+                    with self.assertRaises(RigError) as error:
+                        facial_idle_clip(rig, duration=duration, blink_rate_hz=100, reduced_motion=True)
+                    self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_KEYFRAMES')
+                    sample.assert_not_called()
+                rig.manifest['limits']['keyframes'] = keys
+                clip = facial_idle_clip(rig, duration=duration, blink_rate_hz=100, reduced_motion=True)
+                self.assertEqual(validate_animation(rig, clip)['keyframes'], keys)
+
+    def test_budget_counts_only_emitted_keys_before_validation(self):
+        rig = fixture()
+        blink = rig.manifest['facial']['expressions']['blink']
+        blink['morphs'] = {'lift': 1., 'lid.left::lift': -1., 'blink': 1.}
+        for default, keys in ((.25, 6), (0., 4)):
+            with self.subTest(default=default):
+                rig.geometry.by_id()['lid.left'].morph_defaults['lift'] = default
+                rig.manifest['limits']['keyframes'] = keys
+                clip = facial_idle_clip(rig, duration=.2, blink_rate_hz=100, reduced_motion=True)
+                self.assertEqual(validate_animation(rig, clip)['keyframes'], keys)
+                rig.manifest['limits']['keyframes'] = keys - 1
+                with patch('rig_facial_idle.validate_animation'), self.assertRaises(RigError) as error:
+                    facial_idle_clip(rig, duration=.2, blink_rate_hz=100, reduced_motion=True)
+                self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_KEYFRAMES')
+
+    def test_eye_and_gaze_budget_checked_before_validation(self):
+        rig = fixture()
+        for keys in (7, 11):
+            rig.manifest['limits']['keyframes'] = keys
+            with self.subTest(keys=keys), patch('rig_facial_idle.validate_animation'):
+                with self.assertRaises(RigError) as error:
+                    facial_idle_clip(rig, duration=1.2, blink_rate_hz=0)
+                self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_KEYFRAMES')
 
     def test_unscheduled_blinks_do_not_claim_mesh(self):
         for rate in (0, .01):

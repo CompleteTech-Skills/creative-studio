@@ -25,6 +25,49 @@ from rig_math import axis_angle, qmul
 from rig_skeleton import neutral_pose, rotate_bone
 
 
+def _blink_curves(rig, blink, blinks, key_times, gaze_channels):
+    """Share samples across meshes and identify tracks with nonzero blinks."""
+    if not blinks:
+        return {}, set()
+    require(not blink.get('bones'), 'RIG_FACIAL_IDLE_BLINK',
+            'The blink expression must use morph controls only.')
+    amounts = []
+    for time in key_times:
+        amount = 0.
+        for start in blinks:
+            elapsed = time - start
+            if 0 <= elapsed <= .08:
+                amount = max(amount, elapsed / .08)
+            elif .08 < elapsed <= .22:
+                amount = max(amount, (.22 - elapsed) / .14)
+        amounts.append(min(1., max(0., amount)))
+    # Resolve and validate all targets at the largest sampled intensity.
+    # Blink channels start at zero and cannot overlap gaze, so the same
+    # authored weights can share one curve across all matching meshes.
+    peak = apply_expressions(rig, {'morphs': {}}, {'blink': max(amounts)}, reset=False)
+    blink_curves = {}
+    active = set()
+    curves = {}
+    weights = blink['morphs']
+    for mesh_id, channels in peak['morphs'].items():
+        blink_curves[mesh_id] = {}
+        for name in channels:
+            target = mesh_id + '::' + name
+            require((mesh_id, name) not in gaze_channels, 'RIG_FACIAL_IDLE_BLINK',
+                    'Blink and gaze cannot drive the same eyelid morph.', asset=target)
+            pair = (weights.get(name, 0.), weights.get(target, 0.))
+            if pair not in curves:
+                # Scale before adding, as in apply_expressions.
+                samples = [pair[0] * amount + pair[1] * amount for amount in amounts]
+                curves[pair] = samples, any(samples)
+            samples, nonzero = curves[pair]
+            blink_curves[mesh_id][name] = samples
+            if nonzero:
+                active.add(mesh_id)
+    return blink_curves, active
+
+
+
 def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
                      saccade_amplitude_deg=3., reduced_motion=False,
                      identifier='facial-idle'):
@@ -79,20 +122,27 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
                 'RIG_FACIAL_IDLE_CONSTRAINT',
                 'Eye rotation constraints must be idempotent during playback.')
     gaze_channels = {(b['mesh'], b['morph']) for b in facial.get('eyelids', [])} if len(darts) > 1 else set()
-    owned_meshes = {mesh_id for mesh_id, _ in gaze_channels}
-    if blinks:
-        require(not blink.get('bones'), 'RIG_FACIAL_IDLE_BLINK',
-                'The blink expression must use morph controls only.')
-        for target in blink['morphs']:
-            qualifier, name = target.split('::', 1) if '::' in target else (None, target)
-            for mesh in rig.geometry.meshes:
-                if name not in mesh.morphs or qualifier not in (None, mesh.id):
-                    continue
-                require((mesh.id, name) not in gaze_channels, 'RIG_FACIAL_IDLE_BLINK',
-                        'Blink and gaze cannot drive the same eyelid morph.', asset=mesh.id+'::'+name)
-                owned_meshes.add(mesh.id)
+    key_times = sorted(times)
+    remaining = limits['keyframes']
+
+    def reserve(count):
+        nonlocal remaining
+        require(count <= remaining, 'RIG_LIMIT_KEYFRAMES', 'Clip key budget exceeded.')
+        remaining -= count
+
+    gaze_meshes = {mesh_id for mesh_id, _ in gaze_channels}
+    blink_curves, reserved_meshes = _blink_curves(rig, blink, blinks, key_times, gaze_channels)
+    for mesh in rig.geometry.meshes:
+        if mesh.id not in blink_curves and mesh.id not in gaze_meshes:
+            continue
+        # An untouched nonzero default also requires a full-width track.
+        if any(value and name not in blink_curves.get(mesh.id, {}) and (mesh.id, name) not in gaze_channels
+               for name, value in mesh.morph_defaults.items()):
+            reserved_meshes.add(mesh.id)
+    reserve(len(reserved_meshes) * len(key_times))
+
     poses = []
-    for time in sorted(times):
+    for time in key_times:
         pose = neutral_pose(rig.skeleton)
         if len(darts) > 1:
             previous = darts[0]
@@ -112,20 +162,10 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
                 pose = rotate_bone(rig.skeleton, pose, eye, delta)
             pose, _ = apply_constraints(rig.skeleton, pose, constraints)
             pose = refresh_gaze_eyelids(rig, pose)
-        amount = 0.
-        for start in blinks:
-            elapsed = time - start
-            if 0 <= elapsed <= .08:
-                amount = max(amount, elapsed / .08)
-            elif .08 < elapsed <= .22:
-                amount = max(amount, (.22 - elapsed) / .14)
-        if blinks:
-            pose = apply_expressions(rig, pose, {'blink': min(1., max(0., amount))}, reset=False)
         poses.append(pose)
     # Timestamp is fixed because this is generated content, not a receipt.
     provenance = dict(schema_version=1, tool_version='1.0.0', operation='Procedural facial idle',
                       created_at='2000-01-01T00:00:00Z', input_hashes={}, ancestry=[])
-    key_times = sorted(times)
     tracks = []
     if len(darts) > 1:
         for bone in rig.skeleton['bones']:
@@ -137,19 +177,27 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
                 if np.dot(values[i], values[i-1]) < 0:
                     values[i] *= -1
             if np.any(values != np.asarray(bone['rest']['rotation'])):
+                reserve(len(key_times))
                 tracks.append(dict(schema_version=1, target=bone['id'], path='rotation',
                                    interpolation='LINEAR', times=key_times, values=values.tolist()))
     for mesh in rig.geometry.meshes:
-        if mesh.id not in owned_meshes or not mesh.morphs:
+        if mesh.id not in gaze_meshes and mesh.id not in blink_curves:
             continue
-        values = [[pose.get('morphs', {}).get(mesh.id, {}).get(name, mesh.morph_defaults.get(name, 0.))
-                   for name in mesh.morphs] for pose in poses]
-        if not np.any(values) and not any(mesh.morph_defaults.values()):
-            continue
+        channels = blink_curves.get(mesh.id, {})
         track_times = key_times
-        if not np.any(values):
-            track_times = [key_times[0], key_times[-1]]
-            values = [values[0], values[-1]]
+        indices = range(len(key_times))
+        if mesh.id not in reserved_meshes:
+            # Only gaze can still contribute a nonzero sample.
+            if mesh.id not in gaze_meshes or not any(
+                    any(pose['morphs'].get(mesh.id, {}).values()) for pose in poses):
+                if not any(mesh.morph_defaults.values()):
+                    continue
+                track_times = [key_times[0], key_times[-1]]
+                indices = (0, -1)
+            reserve(len(track_times))
+        values = [[channels[name][i] if name in channels else
+                   poses[i]['morphs'].get(mesh.id, {}).get(name, mesh.morph_defaults.get(name, 0.))
+                   for name in mesh.morphs] for i in indices]
         tracks.append(dict(schema_version=1, target=mesh.id, path='weights',
                            interpolation='LINEAR', times=track_times, values=values))
     require(bool(tracks), 'RIG_FACIAL_IDLE_EMPTY', 'No active facial animation to generate.')
