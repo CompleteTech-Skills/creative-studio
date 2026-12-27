@@ -22,6 +22,7 @@ def carve(terrain, points, *, width, falloff, elevation=0):
     The centerline is a uniform Catmull-Rom spline through XZ control points,
     approximated at half the smaller grid spacing. Each grid vertex blends to
     the constant bed elevation using physical distance to that polyline.
+    At least one grid vertex must lie within the bed, including its edge.
     Reject out-of-bounds, collapsed, inverted or over-budget results.
     """
     require(isinstance(terrain, Heightfield), 'Expected a heightfield.')
@@ -65,6 +66,8 @@ def carve(terrain, points, *, width, falloff, elevation=0):
     for a, d, length in zip(path[:-1], segments, lengths):
         t = np.clip(((gx-a[0])*d[0] + (gz-a[1])*d[1]) / length**2, 0, 1)
         distance = np.minimum(distance, np.hypot(gx-a[0]-t*d[0], gz-a[1]-t*d[1]))
+    require((distance <= half).any(),
+            'Path bed misses all grid vertices. Increase terrain resolution or path width.')
     blend = np.clip((distance-half)/falloff, 0, 1)
     blend = blend*blend*(3-2*blend)
     result = copy.copy(terrain)

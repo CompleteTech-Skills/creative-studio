@@ -46,6 +46,18 @@ class SplineCarveTests(unittest.TestCase):
             a, b, c = vertices[face]
             self.assertGreater(np.cross(b-a, c-a)[1], 0)
 
+    def test_reject_bed_between_grid_rows(self):
+        source = Heightfield(width=20, depth=20, resolution=3, heights=np.full((3, 3), 2.0))
+        # The bank misses the grid, just touches it, or reaches it without the bed.
+        for falloff in (1, 1.5, 2):
+            with self.subTest(falloff=falloff), self.assertRaisesRegex(RigError, 'resolution'):
+                carve(source, [[-5, 2], [5, 2]], width=1, falloff=falloff, elevation=0)
+        np.testing.assert_array_equal(source.heights, 2.0)
+
+        # The same narrow bed can be represented on a grid row.
+        result, _ = carve(source, [[-5, 0], [5, 0]], width=1, falloff=1, elevation=0)
+        self.assertEqual(result.sample(0, 0)['height'], 0)
+
     def test_straight_rectangular_road_and_falloff(self):
         source = Heightfield(width=20, depth=10, resolution=81, elevation=3,
                              heights=np.full((81, 81), 2.0))
