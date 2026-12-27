@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
+import bubble_truetype
 from bubble_truetype import load_font
 
 
@@ -23,20 +24,30 @@ def compound(target=1, count=2):
         pack('HHhh', 0x23 if i < count - 1 else 3, target, i * 100, 0) for i in range(count))
 
 
-def font(glyphs, fmt=12):
+def font(glyphs, fmt=12, *, code=65, array=None, metrics=None, vertical=None):
     offsets = [0]
     for glyph in glyphs:
         offsets.append(offsets[-1] + len(glyph))
     head = bytearray(54); struct.pack_into('>H', head, 18, 1000); struct.pack_into('>h', head, 50, 1)
-    hhea = bytearray(36); struct.pack_into('>H', hhea, 34, len(glyphs))
+    hhea = bytearray(36)
+    struct.pack_into('>hh', hhea, 4, 800, -200)
+    wide = len(metrics)//2 - len(glyphs) if metrics else len(glyphs)
+    struct.pack_into('>H', hhea, 34, wide)
     maxp = pack('IH', 0x10000, len(glyphs))
     if fmt == 12:
-        sub = pack('HHIII', 12, 0, 28, 0, 1) + pack('III', 65, 65, len(glyphs)-1)
+        sub = pack('HHIII', 12, 0, 28, 0, 1) + pack('III', code, code, len(glyphs)-1)
     else:
-        sub = pack('HHHHHHH', 4, 32, 0, 4, 4, 1, 0) + pack('HHH', 65, 65535, 0) + pack('HH', 65, 65535) + pack('HH', (len(glyphs)-1-65) % 65536, 1) + pack('HH', 0, 0)
+        extra = b'' if array is None else pack('H', array)
+        sub = (pack('HHHHHHH', 4, 32 + len(extra), 0, 4, 4, 1, 0) +
+               pack('HHH', code, 65535, 0) + pack('HH', code, 65535) +
+               pack('HH', (len(glyphs)-1-code) % 65536, 1) +
+               pack('HH', 4 if extra else 0, 0) + extra)
     tables = {b'head': bytes(head), b'hhea': bytes(hhea), b'maxp': maxp,
-              b'hmtx': pack('Hh', 500, 0) * len(glyphs), b'loca': pack('I' * len(offsets), *offsets),
+              b'hmtx': metrics or pack('Hh', 500, 0) * len(glyphs), b'loca': pack('I' * len(offsets), *offsets),
               b'glyf': b''.join(glyphs), b'cmap': pack('HHHHI', 0, 1, 3, 10 if fmt == 12 else 1, 12) + sub}
+    if vertical:
+        tables[b'vhea'] = bytes(34) + pack('H', len(glyphs))
+        tables[b'vmtx'] = vertical
     at = 12 + 16 * len(tables); directory = b''; body = b''
     for tag, value in tables.items():
         directory += pack('4sIII', tag, 0, at, len(value)); body += value; at += len(value)
@@ -59,6 +70,85 @@ class TrueTypeTests(unittest.TestCase):
             self.assertEqual(result.sha256, hashlib.sha256(data).hexdigest())
             self.assertEqual(len(result.outlines['A']), 2)
             self.assertEqual(result.outlines['A'][1].start[0] - result.outlines['A'][0].start[0], 100)
+
+    def test_padded_components_share_buffer(self):
+        padded = simple()[:12] + pack('H', 4096) + bytes(4096) + simple()[14:] + bytes(1024**2)
+        data = font([b'', padded, compound(count=16)])
+        checked = []
+        original = bubble_truetype._slice
+
+        def observe(buffer, at, size):
+            part = original(buffer, at, size)
+            if size == 4096:
+                self.assertIsInstance(part, memoryview)
+                checked.append(part.obj)
+            return part
+
+        with mock.patch.object(bubble_truetype, '_slice', observe):
+            self.assertEqual(len(self.read(data).outlines['A']), 16)
+        self.assertEqual(len(checked), 16)
+        self.assertTrue(all(obj is checked[0] for obj in checked))
+
+    def test_nested_use_my_metrics(self):
+        inner = compound()[:10] + pack('HHhh', 0x223, 1, 0, 0) + compound()[-8:]
+        outer = compound()[:10] + pack('HHhh', 0x203, 2, 0, 0)
+        metrics = b''.join(pack('Hh', width, 0) for width in (400, 500, 600, 700))
+        for parent, expected in ((outer, 500), (compound(2, 1), 700)):
+            result = self.read(font([b'', simple(), inner, parent], metrics=metrics))
+            self.assertEqual(result.widths['A'], expected)
+
+    def test_header_only_space(self):
+        for tail in (b'', pack('H', 2) + bytes(2)):
+            result = self.read(font([b'', bytes(10) + tail], code=32), ' ')
+            self.assertEqual(result.outlines[' '], ())
+            self.assertEqual(result.widths[' '], 500)
+        for tail in (bytes(1), pack('H', 1)):
+            with self.assertRaises(ValueError):
+                self.read(font([b'', bytes(10) + tail], code=32), ' ')
+
+    def test_format4_zero(self):
+        glyphs = [b'', simple()]
+        self.assertEqual(self.read(font(glyphs, 4, code=0), '\0').widths['\0'], 500)
+        with self.assertRaisesRegex(ValueError, 'no character'):
+            self.read(font(glyphs, 4, code=0, array=0), '\0')
+
+    def test_phantom_attachment(self):
+        metrics = pack('HhHhHh', 400, 0, 500, 20, 600, 30)
+        vertical = pack('HhHhHh', 800, 0, 900, 40, 1000, 60)
+
+        def attach(parent, child):
+            glyph = compound()[:-8] + pack('HHHHh', 9, 1, parent, child, 8192)
+            return self.read(font([b'', simple(), glyph], metrics=metrics, vertical=vertical))
+
+        for parent, child, start in ((0, 3, (10, 0)), (4, 0, (570, 0)),
+                                     (3, 4, (-270, 0)), (5, 6, (0, 540)), (6, 5, (0, -910))):
+            with self.subTest(parent=parent, child=child):
+                rings = attach(parent, child).outlines['A']
+                self.assertEqual(rings[1].start, start)
+                self.assertEqual([len(r.steps) for r in rings], [3, 3])
+        for args in ((7, 0), (0, 7)):
+            with self.assertRaisesRegex(ValueError, 'point index'):
+                attach(*args)
+
+    def test_shared_advance_and_synthesized_vertical_phantoms(self):
+        metrics = pack('Hhhh', 500, 0, -15, 30)
+        for parent, child, expected in ((4, 3, (455, 0)), (5, 6, (0, 1000))):
+            glyph = compound()[:-8] + pack('HHHH', 1, 1, parent, child)
+            result = self.read(font([b'', simple(), glyph], metrics=metrics))
+            self.assertEqual(result.outlines['A'][1].start, expected)
+
+        # Even phantom points cannot anchor the very first component.
+        invalid = compound()[:10] + pack('HHHH', 1, 1, 0, 3)
+        with self.assertRaises(ValueError):
+            self.read(font([b'', simple(), invalid]))
+
+    def test_early_instruction_flag(self):
+        glyph = compound()[:10] + pack('HHhh', 0x123, 1, 0, 0) + compound()[-8:]
+        for tail in (b'', pack('H', 2) + bytes(1)):
+            with self.assertRaises(ValueError):
+                self.read(font([b'', simple(), glyph + tail]))
+        result = self.read(font([b'', simple(), glyph + pack('H', 2) + bytes(2)]))
+        self.assertEqual(len(result.outlines['A']), 2)
 
     def test_damaged_and_missing(self):
         for data in (b'ttcf' + bytes(20), font([b'', simple()])[:-1], font([b'', compound(1, 1)]), font([b'', simple()[:12]])):

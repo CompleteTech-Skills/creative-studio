@@ -35,6 +35,7 @@ def _slice(data, at, size):
 
 
 def _tables(data):
+    data = memoryview(data)
     if data[:4] == b'ttcf':
         raise ValueError('font collections are not supported')
     if data[:4] == b'OTTO':
@@ -113,7 +114,7 @@ def _mapping(cmap, codes):
                 for code in codes[bisect_left(codes, start):bisect_right(codes, end)]:
                     if code not in result:
                         glyph = _u16(sub, offsets+2*i+offset+2*(code-start)) if offset else code
-                        if glyph:
+                        if not offset or glyph:
                             result[code] = (glyph + delta) & 0xffff
     return result
 
@@ -139,6 +140,31 @@ def _rings(contours):
     return tuple(rings)
 
 
+class _Metrics:
+    def __init__(self, header, data, count):
+        self.data = data
+        self.wide = _u16(header, 34)
+        if not 1 <= self.wide <= count:
+            raise ValueError('damaged font: invalid metrics count')
+        _slice(data, 0, 4*self.wide + 2*(count-self.wide))
+
+    def get(self, glyph):
+        # After the last full record only the side bearings are stored.
+        record = min(glyph, self.wide-1)
+        advance = _u16(self.data, 4*record)
+        bearing = _s16(self.data, 4*record + 2 + 2*(glyph-record))
+        return advance, bearing
+
+
+def _attachment(points, phantoms, index):
+    if index < len(points):
+        return points[index][:2]
+    index -= len(points)
+    if index >= len(phantoms):
+        raise ValueError('damaged font: compound point index')
+    return phantoms[index]
+
+
 class _Reader:
     def __init__(self, tables):
         self.glyf = tables[b'glyf']
@@ -156,12 +182,31 @@ class _Reader:
         self.locations = [(_u32(loca, i*4) if locfmt else 2*_u16(loca, i*2)) for i in range(self.count+1)]
         if self.locations != sorted(self.locations) or self.locations[-1] > len(self.glyf):
             raise ValueError('damaged font: invalid glyph offsets')
-        self.metrics = tables[b'hmtx']
-        self.wide = _u16(tables[b'hhea'], 34)
-        if not 1 <= self.wide <= self.count:
-            raise ValueError('damaged font: invalid metrics count')
-        _slice(self.metrics, 0, 4*self.wide + 2*(self.count-self.wide))
+        self.horizontal = _Metrics(tables[b'hhea'], tables[b'hmtx'], self.count)
+        self.vertical = None
+        if b'vhea' in tables and b'vmtx' in tables:
+            self.vertical = _Metrics(tables[b'vhea'], tables[b'vmtx'], self.count)
+        else:
+            # Synthesize vertical origins and advances from typographic line metrics.
+            os2 = tables.get(b'OS/2', b'')
+            if len(os2) >= 72 and _u16(os2, 0) != 0xffff:
+                self.vertical_bounds = struct.unpack_from('>hh', os2, 68)
+            else:
+                self.vertical_bounds = struct.unpack_from('>hh', tables[b'hhea'], 4)
         self.budget = MAX_EXPANSION
+
+    def _phantoms(self, glyph, data):
+        xmin = _s16(data, 2) if data else 0
+        advance, lsb = self.horizontal.get(glyph)
+        left = xmin - lsb
+        if self.vertical:
+            ymax = _s16(data, 8) if data else 0
+            height, tsb = self.vertical.get(glyph)
+            top = ymax + tsb
+            bottom = top - height
+        else:
+            top, bottom = self.vertical_bounds
+        return ((left, 0), (left + advance, 0), (0, top), (0, bottom))
 
     def outline(self, glyph, active=()):
         if glyph >= self.count:
@@ -172,10 +217,13 @@ class _Reader:
         if self.budget < 0:
             raise ValueError('font expansion limit exceeded')
         data = self.glyf[self.locations[glyph]:self.locations[glyph+1]]
+        phantoms = self._phantoms(glyph, data)
         if not data:
-            return []
+            return [], phantoms
         _slice(data, 0, 10)
         count = _s16(data, 0)
+        if count == 0 and len(data) == 10:
+            return [], phantoms
         if count >= 0:
             _slice(data, 10, 2*count+2)
             ends = [_u16(data, 10+2*i) for i in range(count)]
@@ -212,13 +260,19 @@ class _Reader:
             for end in ends:
                 contours.append([(axes[0][i], axes[1][i], bool(flags[i]&1)) for i in range(first, end+1)])
                 first = end+1
-            return contours
+            return contours, phantoms
         if count != -1:
             raise ValueError('damaged font: invalid contour count')
         at, contours, all_points = 10, [], []
+        first_component = True
+        has_instructions = False
         while True:
             flags, child = struct.unpack_from('>HH', data, at); at += 4
+            has_instructions |= bool(flags & 0x100)
             words, xy = flags & 1, flags & 2
+            if first_component and not xy:
+                raise ValueError('damaged font: first compound component needs offsets')
+            first_component = False
             size = 2 if words else 1
             fmt = ('h' if xy else 'H') if words else ('b' if xy else 'B')
             args = struct.unpack_from('>'+fmt*2, data, at); at += size*2
@@ -229,25 +283,26 @@ class _Reader:
                 a, d = _s16(data, at)/16384, _s16(data, at+2)/16384; at += 4
             elif flags & 128:
                 a, b, c, d = [v/16384 for v in struct.unpack_from('>hhhh', data, at)]; at += 8
-            parts = self.outline(child, active+(glyph,))
+            parts, child_phantoms = self.outline(child, active+(glyph,))
             transformed = [[(a*x+c*y, b*x+d*y, on) for x,y,on in contour] for contour in parts]
-            child_points = [p for contour in transformed for p in contour]
             if xy:
                 dx, dy = args
                 if flags & 0x800:
                     dx, dy = a*dx+c*dy, b*dx+d*dy
             else:
-                if args[0] >= len(all_points) or args[1] >= len(child_points):
-                    raise ValueError('damaged font: compound point index')
-                dx = all_points[args[0]][0]-child_points[args[1]][0]
-                dy = all_points[args[0]][1]-child_points[args[1]][1]
+                px, py = _attachment(all_points, phantoms, args[0])
+                child_points = [p for contour in parts for p in contour]
+                x, y = _attachment(child_points, child_phantoms, args[1])
+                dx, dy = px - (a*x+c*y), py - (b*x+d*y)
+            if flags & 0x200:  # USE_MY_METRICS inherits the child's unscaled metrics.
+                phantoms = child_phantoms
             transformed = [[(x+dx, y+dy, on) for x,y,on in contour] for contour in transformed]
             contours.extend(transformed)
             all_points.extend(p for contour in transformed for p in contour)
             if not flags & 32:
-                if flags & 256:
+                if has_instructions:
                     length = _u16(data, at); _slice(data, at+2, length)
-                return contours
+                return contours, phantoms
 
 
 def load_font(path, characters):
@@ -277,9 +332,10 @@ def load_font(path, characters):
             if glyph >= reader.count:
                 raise ValueError('damaged font: glyph index out of range')
             if glyph not in cached:
-                cached[glyph] = _rings(reader.outline(glyph))
-            widths[char] = _u16(reader.metrics, 4*min(glyph, reader.wide-1))
-            outlines[char] = cached[glyph]
+                contours, phantoms = reader.outline(glyph)
+                advance = phantoms[1][0] - phantoms[0][0]
+                cached[glyph] = advance, _rings(contours)
+            widths[char], outlines[char] = cached[glyph]
         return Font(Path(path).name, hashlib.sha256(data).hexdigest(), reader.unit, widths, outlines)
     except (struct.error, IndexError, OverflowError, StopIteration) as exc:
         raise ValueError('damaged font: truncated or invalid record') from exc
