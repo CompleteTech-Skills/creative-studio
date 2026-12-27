@@ -1,4 +1,4 @@
-"""Pack data textures or flip normal-map green into a new PNG.
+"""Pack 8-bit data textures or flip normal-map green into a new PNG.
 
 Prints a JSON receipt with input and output hashes to standard output. Scalar
 inputs use their red channel; at least one input supplies the output dimensions.
@@ -22,32 +22,51 @@ def digest(data):
 def read_inputs(paths, limits, max_resolution):
     """Admit the aggregate working set before decoding any raster."""
     from PIL import Image
+    selected = [(role, path) for role, path in paths.items() if path is not None]
+    require(selected, 'TEXTURE_PACK', 'At least one input map is required to determine dimensions.')
     payloads = {}
-    sizes = {}
+    dimensions = None
     total = 0
-    for role, path in paths.items():
-        if path is None:
-            continue
+    count = len(selected)
+    # Every valid input is at least 1x1; once the first image header is read, all
+    # inputs must share those dimensions. Covers resident decoded arrays, the
+    # most expensive shared decoder, and packing/encoding temporaries, plus two
+    # copies of the encoded inputs/output buffers.
+    pixel_cost = 160 * count + 128
+    for role, path in selected:
+        remaining_encoded = limits.encoded_bytes - total
+        require(remaining_encoded > 0, 'TEXTURE_LIMIT', 'Aggregate encoded inputs exceed byte limit.')
+        remaining_working = (limits.working_bytes - pixel_cost - 2 * total) // 2
+        require(remaining_working > 0, 'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
+        read_limit = min(remaining_encoded, remaining_working)
         with open(path, 'rb') as stream:
-            data = stream.read(limits.encoded_bytes + 1)
-        require(0 < len(data) <= limits.encoded_bytes, 'TEXTURE_LIMIT', 'Input exceeds encoded byte limit.')
+            data = stream.read(read_limit + 1)
+        require(len(data) > 0, 'TEXTURE_LIMIT', 'Input cannot be empty.')
+        require(len(data) <= limits.encoded_bytes, 'TEXTURE_LIMIT', 'Input exceeds encoded byte limit.')
         total += len(data)
         require(total <= limits.encoded_bytes, 'TEXTURE_LIMIT', 'Aggregate encoded inputs exceed byte limit.')
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as image:
-                width, height = image.size
+        require(pixel_cost + 2 * total <= limits.working_bytes,
+                'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', Image.DecompressionBombWarning)
+                with Image.open(io.BytesIO(data)) as image:
+                    width, height = image.size
+        except (Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
+            raise RigError('TEXTURE_LIMIT', 'Input exceeds resolution or pixel limit.') from exc
+        except (OSError, ValueError, SyntaxError) as exc:
+            raise RigError('TEXTURE_DECODE', 'Texture cannot be decoded safely: ' + str(exc)) from exc
         require(0 < width <= max_resolution and 0 < height <= max_resolution and width * height <= limits.pixels,
                 'TEXTURE_LIMIT', 'Input exceeds resolution or pixel limit.')
+        if dimensions is None:
+            dimensions = (width, height)
+            pixel_cost = width * height * (160 * count + 128)
+            require(pixel_cost + 2 * total <= limits.working_bytes,
+                    'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
+        else:
+            require((width, height) == dimensions, 'TEXTURE_PACK', 'Input maps must have matching dimensions.')
         payloads[role] = data
-        sizes[role] = (width, height)
-    require(payloads, 'TEXTURE_PACK', 'At least one input map is required to determine dimensions.')
-    require(len(set(sizes.values())) == 1, 'TEXTURE_PACK', 'Input maps must have matching dimensions.')
-    width, height = next(iter(sizes.values()))
-    # Covers resident decoded arrays, the most expensive shared decoder, and
-    # packing/encoding temporaries, plus encoded inputs and output buffers.
-    estimate = width * height * (160 * len(payloads) + 128) + 2 * total
-    require(estimate <= limits.working_bytes, 'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
+    width, height = dimensions
     return payloads, width, height
 
 
@@ -67,6 +86,8 @@ def execute(args):
         textures = []
         for role, default in (('occlusion', 1.0), ('roughness', 1.0), ('metallic', 0.0)):
             if role in decoded:
+                require(decoded[role].bit_depth == 8, 'TEXTURE_FORMAT',
+                        'ORM packing requires 8-bit inputs to preserve samples.')
                 textures.append(decoded[role])
             else:
                 pixels = np.broadcast_to(np.array([default] * 4, dtype=np.float32), (height, width, 4))
@@ -77,6 +98,7 @@ def execute(args):
     else:
         texture = decoded['normal']
         require(texture.bit_depth == 8, 'TEXTURE_FORMAT', 'Normal conversion requires 8-bit input to preserve samples.')
+        require(texture.channels >= 3, 'TEXTURE_FORMAT', 'Normal conversion requires at least RGB channels.')
         pixels = texture.pixels.copy()
         pixels[:, :, 1] = 1.0 - pixels[:, :, 1]
         output = encode_png(pixels, encoding='data', limits=limits)
@@ -84,13 +106,22 @@ def execute(args):
                    'orientation': ('opengl-positive-y' if args.direction == 'directx-to-opengl' else 'directx-negative-y'),
                    'sources': sources}
     # Exclusive creation also rejects an output that aliases an existing input.
-    with open(args.output, 'xb') as stream:
-        try:
+    stream = open(args.output, 'xb')
+    try:
+        with stream:
             stream.write(output)
-        except BaseException:
-            stream.close()
+    except BaseException as exc:
+        try:
+            if not stream.closed:
+                stream.close()
+        except OSError:
+            pass
+        try:
             Path(args.output).unlink(missing_ok=True)
-            raise
+        except OSError as cleanup_error:
+            if hasattr(exc, 'add_note'):
+                exc.add_note(f'Output cleanup also failed: {cleanup_error}')
+        raise
     receipt.update(width=width, height=height, encoding='data', sha256=digest(output))
     return receipt
 
@@ -98,10 +129,10 @@ def execute(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
-    pack = sub.add_parser('pack-orm', help='Pack red channels into ORM; missing maps use white, white, black.')
+    pack = sub.add_parser('pack-orm', help='Pack 8-bit red channels into ORM; missing maps use white, white, black.')
     for role in ('occlusion', 'roughness', 'metallic'):
         pack.add_argument('--' + role)
-    normal = sub.add_parser('convert-normal', help='Flip the green channel of an 8-bit normal map.')
+    normal = sub.add_parser('convert-normal', help='Flip the green channel of an 8-bit RGB or RGBA normal map.')
     normal.add_argument('--input', required=True)
     normal.add_argument('--direction', required=True, choices=('directx-to-opengl', 'opengl-to-directx'))
     for command in (pack, normal):

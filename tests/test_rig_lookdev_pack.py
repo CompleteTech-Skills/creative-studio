@@ -1,19 +1,44 @@
+import argparse
+import builtins
+import errno
 import hashlib
+import io
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import zlib
 
 import numpy as np
 from PIL import Image
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'lookdev_pack.py'
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / 'scripts'
+SCRIPT = SCRIPTS_DIR / 'lookdev_pack.py'
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import lookdev_pack
+from lookdev_textures import Limits
+from rig_errors import RigError
 
 
-def png(path, values):
-    Image.fromarray(np.array(values, dtype=np.uint8)).save(path)
+def png(path, values, mode=None):
+    Image.fromarray(np.array(values, dtype=np.uint8), mode=mode).save(path)
+
+
+def png16(path, values, color_type):
+    def chunk(kind, payload):
+        return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff)
+    array = np.array(values, dtype='>u2')
+    height, width = array.shape[:2]
+    raw = b''.join(b'\x00' + row.tobytes() for row in array)
+    header = struct.pack('>IIBBBBB', width, height, 16, color_type, 0, 0, 0)
+    data = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+    Path(path).write_bytes(data)
 
 
 def run(*args):
@@ -66,16 +91,211 @@ class PackTests(unittest.TestCase):
 
     def test_failures_do_not_write_or_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp); a = root/'a.png'; b = root/'b.png'; out = root/'out.png'
+            root = Path(tmp); a = root/'a.png'; b = root/'b.png'; normal = root/'n.png'; out = root/'out.png'
             png(a, [[1,2],[3,4]]); png(b, [[1]])
-            for args in [('pack-orm','--occlusion',a,'--roughness',b), ('pack-orm','--occlusion',a,'--max-working-bytes','100'), ('pack-orm',), ('convert-normal','--input',a,'--direction','directx-to-opengl','--max-output-bytes','1')]:
+            png(normal, [[[128, 128, 255], [128, 200, 255]], [[128, 50, 255], [128, 0, 255]]], mode='RGB')
+            for args in [('pack-orm','--occlusion',a,'--roughness',b), ('pack-orm','--occlusion',a,'--max-working-bytes','100'), ('pack-orm',)]:
                 result = run(*args, '--output', out)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(out.exists())
+            output_limit = run('convert-normal', '--input', normal, '--direction', 'directx-to-opengl',
+                               '--max-output-bytes', '1', '--output', out)
+            self.assertNotEqual(output_limit.returncode, 0)
+            self.assertEqual(json.loads(output_limit.stderr)['error']['code'], 'TEXTURE_LIMIT')
+            self.assertIn('output budget', output_limit.stderr)
+            self.assertFalse(out.exists())
             out.write_bytes(b'keep')
             result = run('pack-orm', '--occlusion', a, '--output', out)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(out.read_bytes(), b'keep')
+
+    def test_pack_orm_rejects_16bit_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); gray16 = root/'gray16.png'; rgb16 = root/'rgb16.png'
+            # Adjacent 16-bit samples 0 and 1 differ only in the low bit and would collapse to 0 in 8-bit PNG.
+            png16(gray16, [[0, 1]], color_type=0)
+            png16(rgb16, [[[0, 0, 0], [1, 0, 0]]], color_type=2)
+            for idx, (flag, path) in enumerate((('--roughness', gray16), ('--occlusion', gray16), ('--metallic', rgb16))):
+                out = root / f'out-{idx}.png'
+                with self.subTest(flag=flag, path=path.name):
+                    result = run('pack-orm', flag, path, '--output', out)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(json.loads(result.stderr)['error']['code'], 'TEXTURE_FORMAT')
+                    self.assertFalse(out.exists())
+
+    def test_convert_normal_requires_at_least_rgb_channels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); gray = root/'gray.png'; gray_alpha = root/'gray_alpha.png'; rgb = root/'rgb.png'
+            png(gray, [[10, 10], [10, 10]], mode='L')
+            png(gray_alpha, [[[10, 255], [10, 128]], [[10, 64], [10, 0]]], mode='LA')
+            for idx, path in enumerate((gray, gray_alpha)):
+                out = root / f'bad-{idx}.png'
+                with self.subTest(path=path.name):
+                    result = run('convert-normal', '--input', path, '--direction', 'directx-to-opengl', '--output', out)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(json.loads(result.stderr)['error']['code'], 'TEXTURE_FORMAT')
+                    self.assertFalse(out.exists())
+            out = root / 'rgb-out.png'
+            rgb_values = [[[10, 20, 255], [30, 128, 255]], [[50, 255, 255], [70, 0, 255]]]
+            png(rgb, rgb_values, mode='RGB')
+            ok = run('convert-normal', '--input', rgb, '--direction', 'directx-to-opengl', '--output', out)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            expected = np.full((2, 2, 4), 255, dtype=np.uint8)
+            expected[:, :, :3] = np.array(rgb_values, dtype=np.uint8)
+            expected[:, :, 1] = 255 - expected[:, :, 1]
+            np.testing.assert_array_equal(np.array(Image.open(out)), expected)
+
+    def test_read_inputs_caps_reads_to_remaining_budgets(self):
+        class CountingStream:
+            def __init__(self, size, prefix=b''):
+                self.size = size
+                self.prefix = prefix
+                self.offset = 0
+                self.read_calls = []
+
+            def read(self, amount=-1):
+                self.read_calls.append(amount)
+                remaining = self.size - self.offset
+                take = remaining if amount is None or amount < 0 else min(amount, remaining)
+                start, end = self.offset, self.offset + take
+                self.offset = end
+                chunk = self.prefix[start:end]
+                if len(chunk) < take:
+                    chunk += b'\x00' * (take - len(chunk))
+                return chunk
+
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            small_2x2 = root/'small.png'
+            small_4x4 = root/'four.png'
+            png(small_2x2, [[10, 20], [30, 40]], mode='L')
+            png(small_4x4, np.arange(16, dtype=np.uint8).reshape(4, 4), mode='L')
+            small_2x2_bytes = small_2x2.read_bytes()
+            small_4x4_bytes = small_4x4.read_bytes()
+
+            # 1) 20 MiB input with 1 MiB working budget and default 64 MiB encoded limit must stop near 512 KiB.
+            huge = CountingStream(20 * 1024 * 1024)
+            with mock.patch.object(builtins, 'open', return_value=huge):
+                with self.assertRaises(RigError) as caught:
+                    lookdev_pack.read_inputs({'normal': 'huge.png'}, Limits(working_bytes=1048576), 16384)
+            self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
+            self.assertLessEqual(huge.offset, 1048576 // 2 + 1)
+
+            # 2) Second input read is capped to the remaining aggregate encoded allowance + 1.
+            first_stream = CountingStream(len(small_2x2_bytes), small_2x2_bytes)
+            second_stream = CountingStream(10000)
+            streams = {'first.png': first_stream, 'second.png': second_stream}
+            encoded_cap = len(small_2x2_bytes) + 50
+            with mock.patch.object(builtins, 'open', side_effect=lambda p, m='r': streams[p]):
+                with self.assertRaises(RigError) as caught:
+                    lookdev_pack.read_inputs({'occlusion': 'first.png', 'roughness': 'second.png'},
+                                             Limits(encoded_bytes=encoded_cap), 16384)
+            self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
+            self.assertEqual(second_stream.offset, 51)
+
+            # 3) Once first input dimensions are known, second input read is capped by remaining working budget.
+            first_4x4 = CountingStream(len(small_4x4_bytes), small_4x4_bytes)
+            second_4x4 = CountingStream(10000)
+            streams_4x4 = {'a.png': first_4x4, 'b.png': second_4x4}
+            # 4x4 with 2 inputs -> pixel_cost = 16 * (160*2 + 128) = 7168; leave 80 working bytes (= 40 encoded bytes).
+            working_cap = 16 * (160 * 2 + 128) + 2 * len(small_4x4_bytes) + 80
+            with mock.patch.object(builtins, 'open', side_effect=lambda p, m='r': streams_4x4[p]):
+                with self.assertRaises(RigError) as caught:
+                    lookdev_pack.read_inputs({'occlusion': 'a.png', 'roughness': 'b.png'},
+                                             Limits(working_bytes=working_cap), 16384)
+            self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
+            self.assertEqual(second_4x4.offset, 41)
+
+            # 4) If first input's dimensions already blow the 2-input working budget, second input is never opened.
+            opened = []
+            def open_only_first(p, m='r'):
+                opened.append(p)
+                return CountingStream(len(small_2x2_bytes), small_2x2_bytes)
+            with mock.patch.object(builtins, 'open', side_effect=open_only_first):
+                with self.assertRaises(RigError) as caught:
+                    lookdev_pack.read_inputs({'occlusion': 'a.png', 'roughness': 'b.png'},
+                                             Limits(working_bytes=1500), 16384)
+            self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
+            self.assertEqual(opened, ['a.png'])
+
+    def test_output_flush_and_close_failures_remove_new_file_and_preserve_existing(self):
+        real_open = builtins.open
+
+        class FailingFlushRaw(io.RawIOBase):
+            def __init__(self, real_file):
+                self._real = real_file
+            def writable(self): return True
+            def write(self, data):
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            def close(self):
+                self._real.close()
+                super().close()
+
+        class FailingWriteAndClose:
+            def __init__(self, real_file):
+                self._real = real_file
+                self.closed = False
+            def __enter__(self): return self
+            def __exit__(self, *exc):
+                self.close()
+                return False
+            def write(self, data):
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            def close(self):
+                self._real.close()
+                self.closed = True
+                raise OSError(errno.EIO, 'Close failed after write error')
+
+        def make_args(src, out):
+            return argparse.Namespace(
+                command='pack-orm', occlusion=str(src), roughness=None, metallic=None,
+                output=str(out), max_resolution=16384, max_pixels=Limits.pixels,
+                max_encoded_bytes=Limits.encoded_bytes, max_working_bytes=Limits.working_bytes,
+                max_output_bytes=Limits.output_bytes,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); src = root/'src.png'; out = root/'out.png'
+            png(src, [[10, 20], [30, 40]], mode='L')
+
+            # 1) Buffered write succeeds, then flush fails on context exit (ENOSPC).
+            def open_failing_flush(path, mode='r', *args, **kwargs):
+                if mode == 'xb':
+                    raw = real_open(path, 'xb', buffering=0)
+                    return io.BufferedWriter(FailingFlushRaw(raw), buffer_size=65536)
+                return real_open(path, mode, *args, **kwargs)
+
+            with mock.patch.object(builtins, 'open', side_effect=open_failing_flush):
+                with self.assertRaises(OSError):
+                    lookdev_pack.execute(make_args(src, out))
+            self.assertFalse(out.exists(), 'Failed flush left a partial output file behind')
+
+            # A retry to the same path must now succeed.
+            receipt = lookdev_pack.execute(make_args(src, out))
+            self.assertTrue(out.exists())
+            self.assertEqual(receipt['operation'], 'pack-orm')
+
+            # 2) Pre-existing output is never removed when exclusive open fails.
+            existing = root/'existing.png'
+            existing.write_bytes(b'preserve-me')
+            with self.assertRaises(FileExistsError):
+                lookdev_pack.execute(make_args(src, existing))
+            self.assertEqual(existing.read_bytes(), b'preserve-me')
+
+            # 3) Write failure followed by close failure still removes the newly created file.
+            out2 = root/'out2.png'
+            def open_failing_both(path, mode='r', *args, **kwargs):
+                if mode == 'xb':
+                    return FailingWriteAndClose(real_open(path, 'xb'))
+                return real_open(path, mode, *args, **kwargs)
+
+            with mock.patch.object(builtins, 'open', side_effect=open_failing_both):
+                with self.assertRaises(OSError):
+                    lookdev_pack.execute(make_args(src, out2))
+            self.assertFalse(out2.exists(), 'Close failure prevented cleanup of newly created output')
 
 
 if __name__ == '__main__': unittest.main()
