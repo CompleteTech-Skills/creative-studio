@@ -80,3 +80,44 @@ class VoxelTests(unittest.TestCase):
     def test_cancelling_normals_are_rejected(self):
         with self.assertRaises(ValueError):
             voxel_downsample(cloud([[0, 0, 0], [0, 0, 0]], NORMAL=[[1, 0, 0], [-1, 0, 0]]), 1)
+
+    def test_fully_attributed_distinct_cells_respect_budget(self):
+        count = 262144
+        points = np.zeros((count, 3), dtype=np.int64)
+        points[:, 0] = np.arange(count, dtype=np.int64) + 2**31
+        points[:, 1:] = 2**31
+        source = Mesh('scan', points, np.empty((0, 3), dtype=np.int64),
+                      attributes={'NORMAL': np.tile([1., 0., 0.], (count, 1)),
+                                  'COLOR_0': np.ones((count, 4))}, name='scan')
+        with self.assertRaisesRegex(ValueError, 'budget'):
+            voxel_downsample(source, 1)
+        class OversizedPositions:
+            def __len__(self):
+                return count
+
+            def __array__(self, *args, **kwargs):
+                raise AssertionError('budget must be checked before conversion')
+
+        source.positions = OversizedPositions()
+        with self.assertRaisesRegex(ValueError, 'budget'):
+            voxel_downsample(source, 1)
+
+    def test_integer_cell_indices_and_output_representation(self):
+        def int_cloud(xs):
+            points = np.array([[x, 0, 0] for x in xs], dtype=np.int64)
+            return Mesh('scan', points, np.empty((0, 3), dtype=np.int64), name='scan')
+
+        # Adjacent exact integer cells must not silently collapse in float64.
+        with self.assertRaisesRegex(ValueError, 'represented'):
+            voxel_downsample(int_cloud([2**53, 2**53 + 1]), 1)
+        with self.assertRaisesRegex(ValueError, 'represented'):
+            voxel_downsample(int_cloud([2**63 - 1]), 1)
+        result = voxel_downsample(int_cloud([0, 2**53]), 2**53 + 1)
+        np.testing.assert_array_equal(result.positions[:, 0], [2**52])
+
+    def test_repeated_boundary_points_are_stable_on_second_pass(self):
+        source = cloud([[9.5, 0, 0]] + [[10, 0, 0]] * 11)
+        first = voxel_downsample(source, 1)
+        second = voxel_downsample(first, 1)
+        np.testing.assert_array_equal(first.positions, [[9.5, 0, 0], [10, 0, 0]])
+        np.testing.assert_array_equal(second.positions, first.positions)
