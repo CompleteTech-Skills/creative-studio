@@ -6,6 +6,7 @@ integrated analytically for the same interpolation used by sample_candela.
 """
 from bisect import bisect_right
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import math
 
 MAX_TEXT = 4_000_000
@@ -58,13 +59,18 @@ class Photometry:
             parts = []
             for a, b, va, vb in zip(vertical, vertical[1:], row, row[1:]):
                 half = math.radians(b - a) / 2
-                mid = math.radians(a) + half
+                if a + (b - a) / 2 > 90:
+                    pole_distance = math.radians(180 - b) + half
+                    sin_mid, cos_mid = math.sin(pole_distance), -math.cos(pole_distance)
+                else:
+                    mid = math.radians(a) + half
+                    sin_mid, cos_mid = math.sin(mid), math.cos(mid)
                 # Avoid cancellation for closely spaced angles.
                 difference_over_half = (half**2 / 3 - half**4 / 30 + half**6 / 840
                                         if half < 0.001 else
                                         (math.sin(half) - half * math.cos(half)) / half)
-                parts.append((va + vb) * math.sin(mid) * math.sin(half)
-                             + (vb - va) * math.cos(mid) * difference_over_half)
+                parts.append((va + vb) * sin_mid * math.sin(half)
+                             + (vb - va) * cos_mid * difference_over_half)
             integrated.append(math.fsum(parts))
         if len(integrated) == 1:
             return 2 * math.pi * integrated[0]
@@ -91,13 +97,17 @@ def parse_ies(text):
         raise ValueError('invalid numeric field') from exc
     if len(values) < 13 or any(not math.isfinite(v) or abs(v) > MAX_VALUE for v in values):
         raise ValueError('invalid or missing numeric fields')
-    def integer(value):
-        if not value.is_integer():
+    def integer(index):
+        try:
+            value = Decimal(tokens[index])
+        except InvalidOperation as exc:
+            raise ValueError('invalid integer field') from exc
+        if value != value.to_integral_value():
             raise ValueError('integer field required')
-        return int(value)
-    lamps, lumens, multiplier = integer(values[0]), values[1], values[2]
-    nv, nh = integer(values[3]), integer(values[4])
-    photometric, units = integer(values[5]), integer(values[6])
+        return int(values[index])
+    lamps, lumens, multiplier = integer(0), values[1], values[2]
+    nv, nh = integer(3), integer(4)
+    photometric, units = integer(5), integer(6)
     if not (1 <= lamps <= MAX_ANGLES and (lumens == -1 or lumens >= 0) and multiplier > 0
             and 2 <= nv <= MAX_ANGLES and 1 <= nh <= MAX_ANGLES and nv * nh <= MAX_SAMPLES
             and photometric == 1 and units in (1, 2)):

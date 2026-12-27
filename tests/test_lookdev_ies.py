@@ -35,6 +35,23 @@ class IESTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_ies(fixture(vertical='0 5e-324 90', samples='10 10 10'))
 
+    def test_narrow_ramp_at_south_pole(self):
+        data = parse_ies(fixture(vertical='0 179.99999999999997 180',
+                                 samples='0 0 1e32'))
+        width = math.radians(180 - float('179.99999999999997'))
+        expected = 2 * math.pi * 1e32 * (width**2 / 6 - width**4 / 120)
+        self.assertAlmostEqual(data.luminous_flux() / expected, 1.0, places=14)
+
+    def test_integer_fields_are_checked_before_float_rounding(self):
+        for old, new in (('1 1000', '1.0000000000000001 1000'),
+                         ('3 1 1 2', '3.0000000000000001 1 1 2'),
+                         ('3 1 1 2', '3 1.0000000000000001 1 2'),
+                         ('3 1 1 2', '3 1 1.0000000000000001 2'),
+                         ('3 1 1 2', '3 1 1 2.0000000000000001')):
+            with self.subTest(field=new), self.assertRaises(ValueError):
+                parse_ies(fixture().replace(old, new, 1))
+        self.assertEqual(parse_ies(fixture(counts='3.0 1e0')).lamp_count, 1)
+
     def test_constant_intensity_all_symmetries(self):
         for angles, rows in [('0', 1), ('0 90', 2), ('0 180', 2), ('0 180 360', 3)]:
             with self.subTest(angles=angles):
