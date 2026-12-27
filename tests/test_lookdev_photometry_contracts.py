@@ -1,6 +1,7 @@
 """Photometry request validation and read-only command boundary."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -52,6 +53,11 @@ class PhotometryTests(unittest.TestCase):
                 else: value['extra'] = 1
                 with self.assertRaises(RigError): validate(value)
 
+    def test_large_integer_step_reports_grid_error(self):
+        with self.assertRaises(RigError) as error:
+            validate(dict(SPD, d_lambda_nm=10**5000))
+        self.assertEqual(error.exception.report['code'], 'PHOTOMETRY_GRID')
+
     def test_schema_version_agrees_with_cli(self):
         from jsonschema import Draft202012Validator
         script = str(ROOT / 'scripts' / 'lookdev_photometry.py')
@@ -72,6 +78,7 @@ class PhotometryTests(unittest.TestCase):
         cases = [
             (SPD, 'd_lambda_nm', '100.000000000000001', False),
             (SPD, 'd_lambda_nm', '100.000000000000000', True),
+            (SPD, 'd_lambda_nm', '100.' + '0' * 700, True),
             (SPD, 'wavelength_start_nm', '379.999999999999999', False),
             (SPD, 'wavelength_end_nm', '780.000000000000001', False),
             (IES, 'candela_multiplier', '-1e-400', False),
@@ -86,6 +93,7 @@ class PhotometryTests(unittest.TestCase):
                     payload = json.dumps(request).replace('"NUMBER"', number)
                     path.write_text(payload, encoding='utf-8')
                     proc = subprocess.run([sys.executable, '-S', script, 'validate', '--file', str(path)],
+                                          env=dict(os.environ, PYTHONINTMAXSTRDIGITS='640'),
                                           capture_output=True, text=True, timeout=10)
                     self.assertEqual(proc.returncode == 0, accepted, proc.stderr)
 

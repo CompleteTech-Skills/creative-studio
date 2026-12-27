@@ -76,6 +76,11 @@ def _field(value, rule):
     return False
 
 
+def _grid_fraction(value):
+    # Only floats need their decimal spelling to avoid binary rounding artifacts.
+    return Fraction(str(value) if isinstance(value, float) else value)
+
+
 def validate(value):
     """Validate a request in memory, raising RigError on rejection."""
     require(isinstance(value, dict), 'PHOTOMETRY_SCHEMA', 'Expected a request object.')
@@ -86,7 +91,7 @@ def validate(value):
     for name, rule in properties.items():
         require(_field(value[name], rule), 'PHOTOMETRY_SCHEMA', 'Invalid field: ' + name)
     if kind == KINDS[1]:
-        start, end, step = (Fraction(str(value[name])) for name in
+        start, end, step = (_grid_fraction(value[name]) for name in
                             ('wavelength_start_nm', 'wavelength_end_nm', 'd_lambda_nm'))
         # Exact decimal fractions avoid rounding at grid endpoints.
         require(end >= start and start + step * (len(value['weights']) - 1) == end,
