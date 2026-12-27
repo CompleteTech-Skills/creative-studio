@@ -271,6 +271,28 @@ class RigTextureRenderTests(unittest.TestCase):
                     self.assertGreater(len(cols),110)
                     self.assertTrue(np.all(alpha[73,cols]==expected))
 
+    def test_bilinear_mask_at_texel_center_preserves_stripe_and_real_offsets(self):
+        # Column 32 on a 50.7-pixel card maps to the center of texel 20.
+        stripe=[CLEAR]*20+[RED]+[CLEAR]*20
+        for axis,data in enumerate((texture(stripe),texture(*[[pixel] for pixel in stripe]))):
+            rig=card_rig((0,data,dict(alphaMode='MASK',alphaCutoff=1)),sampler=dict(magFilter=9729))
+            mesh=rig.geometry.meshes[0]
+            uv=mesh.attributes['TEXCOORD_0'].astype(float)
+            # Use the same projected horizontal ramp for U and V.
+            uv[:,axis]=uv[:,0]
+            for constant in (False,True):
+                for offset in (0.,-1e-12,1e-12):
+                    with self.subTest(axis=axis,constant=constant,offset=offset):
+                        coords=uv.copy()
+                        # A constant channel has zero interpolation error. Even
+                        # a single representable step off center must survive.
+                        coords[:,axis]=np.nextafter(.5,.5+offset) if constant else uv[:,axis]+offset
+                        mesh.attributes['TEXCOORD_0']=coords
+                        image=render_rig_preview(rig,width=65,height=65,camera='front',transparent=True)
+                        alpha=np.asarray(image)[7:57,31:34,3]
+                        expected=[255,255,255] if constant else [0,255,0]
+                        np.testing.assert_array_equal(alpha,np.broadcast_to(expected if offset==0 else 0,alpha.shape))
+
     def test_mask_combines_texel_and_material_alpha_at_cutoff(self):
         pbr=dict(baseColorFactor=[1,1,1,.75])
         for cutoff,expected in ((.45,255),(.450000000000001,0)):
@@ -556,6 +578,32 @@ class RigTextureRenderTests(unittest.TestCase):
             self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
             self.assertFalse(output.exists())
             decode.assert_not_called()
+
+    def test_png_preview_skips_compressed_metadata_within_caller_budget(self):
+        # Each set of small chunks would retain 12 MiB of text in Pillow.
+        compressed=zlib.compress(b'a'*(512*1024))
+        stream=io.BytesIO()
+        palette=Image.new('P',(2,1))
+        palette.putpalette([*RED[:3],*BLUE[:3]])
+        palette.putpixel((1,0),1)
+        palette.save(stream,format='PNG',transparency=0)
+        original=stream.getvalue()
+        limit=8*1024**2
+        for kind,header,split in ((b'zTXt',b'\0\0',33),(b'iTXt',b'\0\1\0\0\0',-12)):
+            with self.subTest(kind=kind):
+                metadata=b''.join(png_chunk(kind,str(i).encode()+header+compressed) for i in range(24))
+                data=original[:split]+metadata+original[split:]
+                rig=card_rig((0,data,dict(alphaMode='MASK')))
+                tracemalloc.start()
+                try:
+                    image=self.render(rig,memory_bytes=limit)
+                    _,peak=tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak,limit)
+                self.assertEqual(rig.geometry.images[0].data,data)
+                self.assertEqual(image[63,39,3],0)
+                self.assertColor(image[63,89],[*lit(BLUE),255])
 
     def test_native_texture_decode_diagnostics(self):
         good=texture([RED])
@@ -963,6 +1011,28 @@ class RigRenderTests(unittest.TestCase):
                                               width=2048,height=2048,camera='front')
                 self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
                 grid.__getitem__.assert_not_called()
+
+    def test_flat_vertex_encoding_stays_within_caller_budget(self):
+        rig=card_rig((0,None,{}))
+        mesh=rig.geometry.meshes[0]
+        copies=112500
+        mesh.positions=np.tile(mesh.positions,(copies,1))
+        mesh.triangles=np.arange(len(mesh.positions),dtype=np.int32).reshape(-1,3)
+        skin=rig.weights[mesh.id]
+        skin.indices=np.tile(skin.indices,(copies,1))
+        skin.weights=np.tile(skin.weights,(copies,1))
+        limit=64*1024**2
+        # Stop at the first triangle to measure the vertex pass in isolation.
+        class RasterStarted(Exception):pass
+        with patch.object(rig_render,'_draw_flat',side_effect=RasterStarted):
+            tracemalloc.start()
+            try:
+                with self.assertRaises(RasterStarted):
+                    render_rig_preview(rig,width=64,height=64,memory_bytes=limit)
+                _,peak=tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+        self.assertLess(peak,limit)
 
     def test_flat_preview_tiles_match_full_triangle_rasterization(self):
         rig=card_rig((0,None,{}))

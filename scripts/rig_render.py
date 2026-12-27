@@ -100,11 +100,9 @@ class _Surface:
                 return np.where((coord<rounded)&(rounded-coord<=bound),rounded,np.floor(coord))
             value=self._texels(nearest(x,sx,tx),nearest(y,sy,ty))
         else:
-            # Start at the nearer texel center. Resolve integral ties within the
-            # interpolation error bound so exact 0.5 halfway weights survive
-            # rounding. Use the unscaled offset near texel centers so small
-            # alpha weights keep full precision, and the divided fractional
-            # distance elsewhere without scaled-center rounding error.
+            # Resolve both halfway ties and exact centers within the interpolation
+            # error bound. Near a center, subtract before division to preserve
+            # small genuine weights. Elsewhere use the divided fraction.
             def neighbors(position,scale,bound):
                 coord=position/scale
                 rounded=np.rint(coord)
@@ -113,6 +111,7 @@ class _Surface:
                 frac=coord-center-.5
                 offset=position-(center+.5)*scale
                 delta=np.where(np.abs(frac)<.25,offset/scale,frac)
+                delta[np.abs(delta)<=bound]=0.
                 return center,center+np.sign(delta),np.abs(delta)[:,None]
             x0,x1,fx=neighbors(x,sx,tx)
             y0,y1,fy=neighbors(y,sy,ty)
@@ -162,7 +161,69 @@ def _texture_sizes(rig,sources,*,memory_bytes=None):
     return sizes
 
 
-def _decode_png16(data,size,key):
+class _PngRasterView:
+    """Seekable view of a verified PNG without metadata that Pillow would expand."""
+
+    def __init__(self,data,size):
+        self.filtered=bytearray() if _multichannel_png16(data) else None
+        _verify_png_raster(data,size,filtered=self.filtered)
+        # The verifier checked all lengths and CRCs, and guarantees one IHDR,
+        # at most one PLTE, consecutive IDATs and a final IEND. Keep only a
+        # bounded header, one view of the compressed raster, and the trailer.
+        view=memoryview(data)
+        header=bytearray(view[:33])
+        offset=33
+        first=last=None
+        transparency=False
+        while offset<len(data):
+            end=offset+12+int.from_bytes(view[offset:offset+4],'big')
+            kind=data[offset+4:offset+8]
+            if kind==b'IDAT':
+                if first is None:first=offset
+                last=end
+            elif kind==b'PLTE':
+                header.extend(view[offset:end])
+            elif kind==b'tRNS':
+                require(not transparency and first is None and end-offset<=12+256,
+                        'RIG_TEXTURE_DECODE','Invalid PNG transparency chunk.')
+                transparency=True
+                header.extend(view[offset:end])
+            elif kind==b'iCCP':
+                # Keep the malformed-profile diagnostic without inflating the profile.
+                separator=data.find(b'\0',offset+8,end-4)
+                require(offset+8<separator<end-6 and data[separator+1]==0,
+                        'RIG_TEXTURE_DECODE','Invalid PNG profile header.')
+            elif kind==b'acTL':
+                require(end-offset==20 and data[offset+8:offset+12]==b'\0\0\0\1',
+                        'RIG_TEXTURE_FORMAT','Expected a static texture.')
+            elif kind==b'fdAT':
+                raise RigError('RIG_TEXTURE_FORMAT','Expected a static texture.')
+            offset=end
+        self.parts=(memoryview(header),view[first:last],view[-12:])
+        self.position=0
+
+    def tell(self):return self.position
+
+    def seek(self,offset):
+        self.position=offset
+        return offset
+
+    def read(self,size):
+        start=self.position
+        pieces=[]
+        for part in self.parts:
+            if start<len(part):
+                piece=part[start:start+size]
+                pieces.append(piece)
+                size-=len(piece)
+                if not size:break
+            start=max(0,start-len(part))
+        result=b''.join(pieces)
+        self.position+=len(result)
+        return result
+
+
+def _decode_png16(data,size,key,raw):
     """Unfilter high and low bytes separately to avoid Pillow's 8-bit conversion.
 
     Every PNG filter predicts each byte from the same byte of nearby pixels.
@@ -172,8 +233,6 @@ def _decode_png16(data,size,key):
     width,height=size
     mode={2:'RGB',4:'LA',6:'RGBA'}[data[25]]
     channels=len(mode);interlace=data[28]
-    raw=bytearray()
-    _verify_png_raster(data,size,filtered=raw)
     plane=np.empty(len(raw)-width*height*channels,dtype=np.uint8)
     pixels=np.empty((height,width,4),dtype='>u2')
     lanes=pixels.view(np.uint8).reshape(height,width,4,2)
@@ -206,13 +265,15 @@ def _decode_rgba(data,size):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('error',Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as image:
+            png=data.startswith(b'\x89PNG')
+            stream=_PngRasterView(data,size) if png else io.BytesIO(data)
+            with Image.open(stream,formats=('PNG',) if png else ('JPEG',)) as image:
                 # Exact agreement keeps the per-image and aggregate admission valid.
                 require(image.size==size,'RIG_LIMIT_TEXTURE','Opened texture dimensions differ from its admitted header.')
                 require(getattr(image,'n_frames',1)==1,'RIG_TEXTURE_FORMAT','Expected a static texture.')
-                if _multichannel_png16(data):return _decode_png16(data,size,image.info.get('transparency'))
-                if image.format=='PNG':
-                    _verify_png_raster(data,size)
+                if png:
+                    if stream.filtered is not None:
+                        return _decode_png16(data,size,image.info.get('transparency'),stream.filtered)
                     # Pillow expands packed grayscale samples to L but leaves
                     # their tRNS key in the original range. Mode 1 scales both.
                     depth=data[24]
@@ -335,7 +396,7 @@ def _shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask):
     texels,divisor,slopes=interpolate(uv_texels)
     require(np.isfinite(texels).all(),'RIG_TEXTURE_UV','Texture interpolation overflow.')
     # Bound screen-space interpolation error so nearest and bilinear sampling
-    # resolve exact integer texel ties consistently, while staying zero on
+    # resolve exact texel boundaries and centers, while staying zero on
     # constant channels and not snapping genuine offsets.
     origin=uv_texels[0];delta=uv_texels[1:]-origin
     varying=np.any(delta!=0,axis=0)
@@ -568,8 +629,14 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                                          vertex_color,available_bytes)
             continue
         material=rig.geometry.materials[mesh.material];base=np.array(material.get('pbrMetallicRoughness',{}).get('baseColorFactor',[.7,.7,.7,1.]))
-        # glTF base colors are linear; output uses the sRGB transfer function.
-        colors=_encode_srgb(np.clip(base[:3][None,:]*intensity[:,None],0,1))*255
+        # Positions, normals, screen, intensity and output use 104 of the
+        # reserved 144 bytes/vertex. The sRGB input, both branches, result
+        # and mask need 99 bytes per vertex in the current chunk.
+        colors=np.empty((len(intensity),3),dtype=np.float64)
+        chunk=min(8192,max(1,len(intensity)//3))
+        for start in range(0,len(intensity),chunk):
+            block=slice(start,start+chunk)
+            colors[block]=_encode_srgb(np.clip(base[:3]*intensity[block,None],0,1))*255
         alpha=round(base[3]*255)
         for triangle in mesh.triangles:
             _draw_flat(rgba,depth,screen[triangle],colors[triangle],alpha,available_bytes)
