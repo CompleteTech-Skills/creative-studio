@@ -64,6 +64,24 @@ class PlanarIKTests(unittest.TestCase):
                     self.assertGreater(sign * result.joints[1][1], 0)
                     solve_two_link(result.joints, (4096, 0), bend_sign=sign)
 
+    def test_world_precision_cannot_preserve_link(self):
+        root = (0, 4096)
+        target = (4096, 4096)
+        # The smaller link disappears. The larger rounds to a different length.
+        for length in (1e-13, 7e-13):
+            chain = [(0, 0), (4096, 0), (4096, length)]
+            for solver, options in ((solve_two_link, {'bend_sign': 1}),
+                                    (solve_two_link, {'bend_sign': -1}),
+                                    (solve_fabrik, {})):
+                with self.subTest(length=length, solver=solver.__name__, options=options):
+                    with self.assertRaisesRegex(ValueError, 'precision'):
+                        solver(chain, target, root=root, **options)
+
+    def test_fabrik_checks_interior_link_after_iterations(self):
+        chain = [(0, 0), (4096, 0), (4096, 1e-13), (8192, 1e-13)]
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            solve_fabrik(chain, (9000, 4096), root=(0, 4096), max_iterations=2)
+
     def test_fabrik_preserves_folded_pin_at_pi(self):
         for sign in (1, -1):
             chain = [(0, 0), (1, 0), (0, 0), (0, sign)]

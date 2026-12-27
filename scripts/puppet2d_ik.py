@@ -6,6 +6,8 @@ elbow to the left of the root-to-target vector in the supplied coordinates.
 FABRIK limits are signed turns from one segment to the next, in radians, in
 [-pi, pi]; there is no absolute root orientation limit. A previous result
 can be passed as joints with a new root to seed a moving-root world pin.
+Both solvers raise ValueError if world-coordinate precision cannot preserve
+a segment length to within 1e-8 relative error.
 Constrained FABRIK is iterative and may stop at a local minimum; its residual
 is authoritative even when the iteration budget is exhausted.
 """
@@ -46,7 +48,11 @@ def _unit(dx, dy, fallback=(1.0, 0.0)):
     return (dx / length, dy / length) if length else fallback
 
 
-def _result(points, target, iterations):
+def _result(points, target, iterations, lengths):
+    # A pinned tip can still hide a link lost to world-space rounding.
+    for a, b, length in zip(points, points[1:], lengths):
+        if not math.isclose(math.dist(a, b), length, rel_tol=1e-8):
+            raise ValueError("insufficient world-coordinate precision to preserve segment length")
     return IKResult(tuple(points), math.dist(points[-1], target), iterations)
 
 
@@ -86,7 +92,7 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
     elbow = (root[0] + along*direction[0] - height*direction[1],
              root[1] + along*direction[1] + height*direction[0])
     tip = (root[0] + reach*direction[0], root[1] + reach*direction[1])
-    return _result((root, elbow, tip), target, 1)
+    return _result((root, elbow, tip), target, 1, lengths)
 
 
 def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_iterations=1000):
@@ -138,7 +144,7 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
     best = forward(points)
     best_error = math.dist(best[-1], target)
     if best_error <= tolerance:
-        return _result(best, target, 0)
+        return _result(best, target, 0, lengths)
 
     # The backward pass replaces the tip, so only the remaining joints
     # determine whether the chain starts at a collinear fixed point.
@@ -191,4 +197,4 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
             best, best_error = points[:], error
         if best_error <= tolerance:
             break
-    return _result(best, target, iteration)
+    return _result(best, target, iteration, lengths)
