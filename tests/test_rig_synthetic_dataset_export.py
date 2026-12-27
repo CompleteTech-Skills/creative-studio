@@ -52,6 +52,29 @@ class RasterTests(unittest.TestCase):
             self.assertEqual(set(out['boxes']), {2})
             self.assertTrue((out['semantic'][out['instance'] == 2] == 9).all())
 
+    def test_shared_diagonal_has_no_cracks_and_uses_smaller_id(self):
+        a, b = [-1.5, 1.5, -2], [1.5, -1.5, -2]
+        triangles = [self.triangle([b, [-1.5, -1.5, -2], a], 7),
+                     self.triangle([b, [1.5, 1.5, -2], a], 3)]
+        for scene in (triangles, triangles[::-1]):
+            out = self.render(scene)
+            self.assertTrue((out['instance'][1:7, 1:7] != 0).all())
+            np.testing.assert_array_equal(out['instance'][range(1, 7), range(1, 7)], 3)
+
+    def test_far_plane_inclusive_clipping(self):
+        self.projection[2, 2], self.projection[2, 3] = -5/3, -8/3
+        on = self.triangle([[-2, -2, -4], [2, -2, -4], [0, 2, -4]])
+        out = self.render([on])
+        self.assertGreater(np.count_nonzero(out['instance']), 0)
+        np.testing.assert_allclose(out['depth'][out['instance'] != 0], 4)
+        across = self.triangle([[-2, -2, -3], [2, -2, -5], [0, 2, -3]])
+        out = self.render([across])
+        depths = out['depth'][out['instance'] != 0]
+        self.assertGreater(len(depths), 0)
+        self.assertTrue((depths <= 4 + 1e-12).all())
+        beyond = self.triangle([[-2, -2, -4.01], [2, -2, -4.01], [0, 2, -4.01]])
+        self.assertFalse(self.render([beyond])['instance'].any())
+
     def test_near_clipping_and_perspective_depth(self):
         tri = self.triangle([[-.5, -.5, -.5], [2, -2, -4], [0, 2, -4]])
         out = self.render([tri])

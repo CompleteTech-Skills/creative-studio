@@ -66,6 +66,12 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near):
             or not math.isclose(near, projection_near, rel_tol=1e-8, abs_tol=0)
             or not math.isfinite(far) or far <= near):
         raise ValueError('near must match the projection near plane')
+    # Recovering far divides by a+1, amplifying projection coefficient
+    # rounding when the far plane is distant. Allow a few floating-point
+    # rounding errors in the homogeneous comparison z_clip <= w_clip.
+    far_tolerance = (4 * np.finfo(np.float64).eps * far
+                     * (abs(a) + 1 + abs(b / far)) / abs(a + 1))
+    far_clip = far + far_tolerance
     view = np.linalg.inv(world)
     prepared = []
     semantics = {}
@@ -87,7 +93,7 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near):
         poly = _clip(list(camera), near, True)
         if not poly:
             continue
-        poly = _clip(poly, far, False)
+        poly = _clip(poly, far_clip, False)
         for i in range(1, len(poly)-1):
             points = np.array([poly[0], poly[i], poly[i+1]])
             clip = (projection @ np.column_stack((points, np.ones(3))).T).T
@@ -118,7 +124,7 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near):
         x, y = np.meshgrid(np.arange(x0, x1+1)+.5, np.arange(y0, y1+1)+.5)
         w0 = ((bx-x)*(cy-y)-(by-y)*(cx-x))/area
         w1 = ((cx-x)*(ay-y)-(cy-y)*(ax-x))/area
-        w2 = 1-w0-w1
+        w2 = ((ax-x)*(by-y)-(ay-y)*(bx-x))/area
         covered = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
         with np.errstate(divide='ignore', invalid='ignore'):
             candidate = 1/(w0/z[0]+w1/z[1]+w2/z[2])
