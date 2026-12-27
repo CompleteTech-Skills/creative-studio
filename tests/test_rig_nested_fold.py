@@ -100,6 +100,26 @@ class NestedFoldTests(unittest.TestCase):
                 self.assertGreater(np.linalg.norm(after - before), .0009)
                 self.assertGreater(result.iterations, 0)
 
+    def test_oblique_small_first_bend_does_not_hide_later_pole_mismatch(self):
+        skeleton = chain_skeleton(5)
+        declaration = chain(5)
+        h = 2**-10
+        basis = np.array([[1., 2., 2.], [2., 1., -2.], [-2., 2., -1.]])
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                points = np.array([[0, 0, 0], [1, 2**-26, 0], [h, -h, 0],
+                                   [0, 1 + h, sign * 2**-23], [1, 0, 0]]) @ basis
+                pose = neutral_pose(skeleton)
+                for i, offset in enumerate(np.diff(points, axis=0), 1):
+                    pose['bones'][f'b{i}'] = dict(translation=offset.tolist())
+                controls = match_fk_to_ik(skeleton, pose, declaration)
+                np.testing.assert_array_equal(controls['pole'], basis[1])
+                before = evaluate_fk(skeleton, pose)['b2'][:3, 3]
+                result = solve_ik(skeleton, pose, declaration, **controls)
+                after = evaluate_fk(skeleton, result.pose)['b2'][:3, 3]
+                self.assertGreater(np.linalg.norm(after - before), .00033)
+                self.assertGreater(result.iterations, 0)
+
     def test_long_parallel_offsets_do_not_hide_later_pole_mismatch(self):
         skeleton = chain_skeleton(4)
         declaration = chain(4)
@@ -195,6 +215,7 @@ class NestedFoldTests(unittest.TestCase):
         limit = dict(schema_version=1, id='root-hinge', bone='b0', type='hinge',
                      axis=[1, 0, 0], minimum=.001, maximum=.001)
         targets = match_fk_to_ik(skeleton, pose, declaration)
+        self.assertEqual(solve_ik(skeleton, pose, declaration, **targets).iterations, 0)
         result = solve_ik(skeleton, pose, declaration, **targets, constraints=[limit])
         self.assertTrue(result.converged, result.report())
         self.assertGreaterEqual(result.iterations, 2)
@@ -223,6 +244,90 @@ class NestedFoldTests(unittest.TestCase):
         self.assertGreater(result.iterations, 0)
         self.assertGreater(np.linalg.norm(after - before), 1.)
         self.assertLess(np.dot(after - origin, pole_projection), 0.)
+
+    def test_uncertain_joint_projection_length_uses_solver(self):
+        skeleton = chain_skeleton(4)
+        declaration = chain(4)
+        pose = neutral_pose(skeleton)
+        translation = 2.**27
+        delta = math.ulp(translation)
+        pose['bones']['b0'] = dict(translation=[0, translation, 0])
+        pose['bones']['b1'] = dict(translation=[1, delta, 0])
+        pose['bones']['b2'] = dict(translation=[-.999, -delta, 0])
+        pose['bones']['b3'] = dict(translation=[.999, -.5, 0])
+        controls = match_fk_to_ik(skeleton, pose, declaration)
+        # The first joint lies one world-coordinate step above the X axis.
+        world = evaluate_fk(skeleton, pose)
+        self.assertEqual(world['b1'][1, 3] - world['b2'][1, 3], delta)
+        result = solve_ik(skeleton, pose, declaration, **controls)
+        self.assertGreater(result.iterations, 0)
+
+    def test_uncertain_pole_projection_length_uses_solver(self):
+        skeleton = chain_skeleton(4)
+        declaration = chain(4)
+        pose = neutral_pose(skeleton)
+        translation = 2.**27
+        delta = math.ulp(translation)
+        pose['bones']['b0'] = dict(translation=[0, translation, 0])
+        pose['bones']['b1'] = dict(translation=[0, -1-delta, 0])
+        pose['bones']['b2'] = dict(translation=[.001, 1+delta, 0])
+        pose['bones']['b3'] = dict(translation=[.999, 0, 0])
+        controls = match_fk_to_ik(skeleton, pose, declaration)
+        # The nominal projection exceeds the cutoff but loses its direction
+        # within the resolution of the two world-space Y coordinates.
+        world = evaluate_fk(skeleton, pose)
+        separation = controls['pole'][1] - world['b1'][1, 3]
+        self.assertEqual(separation, delta)
+        self.assertGreater(separation / math.hypot(1, 1+delta), 1e-8)
+        result = solve_ik(skeleton, pose, declaration, **controls)
+        self.assertGreater(result.iterations, 0)
+
+    def admitted_seed(self, skeleton, z, gap=.001, stretch=1.):
+        # The second joint is one world-coordinate step out of the pole
+        # plane. This qualifies for preservation, but a pole sweep moves it.
+        pose = neutral_pose(skeleton)
+        dz = math.ulp(z)
+        pose['bones']['b0'] = dict(translation=[0, 0, z])
+        pose['bones']['b1'] = dict(translation=[0, -2, 0])
+        pose['bones']['b2'] = dict(translation=[gap, 2, dz], scale=[1, 1, stretch])
+        pose['bones']['b3'] = dict(translation=[1-gap, 0, -dz/stretch])
+        declaration = chain(4)
+        controls = match_fk_to_ik(skeleton, pose, declaration)
+        self.assertEqual(solve_ik(skeleton, pose, declaration, **controls).iterations, 0)
+        return pose, declaration, controls
+
+    def test_aim_failure_on_admitted_seed_retries_from_original_pose(self):
+        skeleton = chain_skeleton(5)
+        skeleton['bones'][4]['parent'] = 'b2'
+        pose, declaration, controls = self.admitted_seed(skeleton, 2.**28)
+        head = evaluate_fk(skeleton, pose)['b4'][:3, 3]
+        aim = dict(schema_version=1, id='aim', bone='b4', type='aim',
+                   axis=[0, 1, 0], point=head.tolist())
+        result = solve_ik(skeleton, pose, declaration, **controls, constraints=[aim])
+        self.assertGreater(result.iterations, 0)
+        self.assertTrue(result.converged, result.report())
+        self.assertGreater(np.linalg.norm(evaluate_fk(skeleton, result.pose)['b4'][:3, 3] - head), 1e-8)
+
+    def test_trial_endpoint_shear_retries_with_corrected_parent(self):
+        skeleton = chain_skeleton(4)
+        z = 2.**32
+        pose, declaration, controls = self.admitted_seed(skeleton, z, stretch=2.)
+        # The desired world rotation shears the endpoint under the seed's
+        # stretch. FABRIK turns the parent into alignment with that goal.
+        controls['orientation'] = quaternion([0, -1, 0], math.atan2(math.ulp(z), .999))
+        result = solve_ik(skeleton, pose, declaration, **controls)
+        self.assertGreater(result.iterations, 0)
+        self.assertTrue(result.converged, result.report())
+
+    def test_trial_orientation_miss_retries_with_locked_endpoint(self):
+        skeleton = chain_skeleton(4)
+        z = 2.**36
+        pose, declaration, controls = self.admitted_seed(skeleton, z, gap=.009)
+        controls['orientation'] = quaternion([0, -1, 0], math.atan2(math.ulp(z), .991))
+        lock = dict(schema_version=1, id='lock', bone='b3', type='locked')
+        result = solve_ik(skeleton, pose, declaration, **controls, constraints=[lock])
+        self.assertTrue(result.converged, result.report())
+        self.assertGreater(result.iterations, 0)
 
     def test_trial_aim_failure_retries_and_normal_failure_propagates(self):
         from rig_errors import RigError

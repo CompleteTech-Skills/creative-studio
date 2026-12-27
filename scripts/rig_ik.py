@@ -477,6 +477,13 @@ def _matched_nested_fold(points, target, pole):
         # The determinant uses the same divisor for each axis component, so
         # only the componentwise division error affects the coplanarity test.
         axis_error = axis_error / length + _coordinate_resolution(axis)
+        # The change in the projection operator is the sine of the axis
+        # angle. Bound it by the relative axis error plus projection roundoff.
+        tilt = np.linalg.norm(axis_error) + 4 * np.finfo(float).eps
+        # A second estimate uses the two incident segments whose sum forms
+        # this axis. Their coordinate resolution matters when they nearly cancel.
+        segment_error = (_coordinate_resolution(points[i] - neighbors[0])
+                         + _coordinate_resolution(neighbors[1] - points[i])) / length
         # Changing the origin along the axis preserves the determinant.
         # Long, nearly parallel offsets can inflate its rounding bound at
         # one end, so require agreement from both neighbors independently.
@@ -484,13 +491,18 @@ def _matched_nested_fold(points, target, pole):
             joint = points[i] - origin
             toward = pole - origin
             joint_error = _coordinate_resolution(points[i]) + origin_error + _coordinate_resolution(joint)
-            pole_error = _coordinate_resolution(pole) + origin_error + _coordinate_resolution(toward) + match_error
+            pole_error = _coordinate_resolution(pole) + origin_error + _coordinate_resolution(toward)
             determinant, triple_error = _pole_determinant(
-                axis, joint, toward, axis_error, joint_error, pole_error)
+                axis, joint, toward, axis_error, joint_error, pole_error + match_error)
+            # Even a zero determinant cannot establish the direction of a
+            # projection whose length is lost in roundoff.
+            joint_uncertainty = np.linalg.norm(joint_error) + tilt * np.linalg.norm(joint)
+            pole_uncertainty = np.linalg.norm(pole_error + match_error) + tilt * np.linalg.norm(toward)
             joint, joint_along = _pole_projection(axis, joint)
             toward, pole_along = _pole_projection(axis, toward)
             jlen, plen = np.linalg.norm(joint), np.linalg.norm(toward)
-            if jlen == 0 or plen < POLE_PROJECTION_CUTOFF or np.dot(joint, toward) <= 0:
+            if (jlen <= joint_uncertainty or plen - pole_uncertainty < POLE_PROJECTION_CUTOFF
+                    or np.dot(joint, toward) <= 0):
                 return False
             if not abs(determinant) <= triple_error <= .01 * jlen * plen:
                 return False
@@ -498,14 +510,21 @@ def _matched_nested_fold(points, target, pole):
             # Subtracting any multiple of the axis preserves the determinant,
             # so use the short projected offsets too. Treat the computed
             # multiples as fixed and bound the multiply and subtract steps.
-            joint_error += (abs(joint_along) * axis_error
-                            + _coordinate_resolution(axis * joint_along) + _coordinate_resolution(joint))
-            pole_error += (abs(pole_along) * axis_error
-                           + _coordinate_resolution(axis * pole_along) + _coordinate_resolution(toward))
-            projected, projected_error = _pole_determinant(
-                axis, joint, toward, axis_error, joint_error, pole_error)
-            if not abs(projected) <= projected_error:
-                return False
+            joint_error += _coordinate_resolution(axis * joint_along) + _coordinate_resolution(joint)
+            pole_error += _coordinate_resolution(axis * pole_along) + _coordinate_resolution(toward)
+            # Also check the actual control at the resolution of these two
+            # segments. An ill-conditioned first bend can give a large error
+            # box even for an exactly represented pole. That box alone must
+            # never excuse a resolved mismatch elsewhere in the chain.
+            bounds = ((axis_error, pole_error + match_error),
+                      (axis_error + segment_error, pole_error))
+            for axis_bound, pole_bound in bounds:
+                projected, projected_error = _pole_determinant(
+                    axis, joint, toward, axis_bound,
+                    joint_error + abs(joint_along) * axis_bound,
+                    pole_bound + abs(pole_along) * axis_bound)
+                if not abs(projected) <= projected_error:
+                    return False
     return True
 
 
@@ -544,6 +563,14 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
             applied.extend(following)
         return current, applied
 
+    def finish(current, applied, count) -> IKResult:
+        final = evaluate_fk(skeleton, current)[names[-1]]
+        error = float(np.linalg.norm(final[:3, 3]-target))
+        orientation_error = (qangle(decompose(final)['rotation'], orientation)
+                             if orientation is not None else None)
+        converged = reachable and error <= tolerance and (orientation_error is None or orientation_error <= 1e-5)
+        return IKResult(current, error, bool(reachable), bool(converged), count, applied, orientation_error)
+
     changes, iterations = [], 0
     tolerance = chain['tolerance']
     limit = chain['iterations']
@@ -556,26 +583,19 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
                     and np.linalg.norm(points[-1]-target) <= tolerance
                     and pole_length > 1e-9
                     and np.linalg.norm(pole_direction-unit(points[1]-origin)) <= 8*np.finfo(float).eps)
-    matched_nested = (chain['solver'] == 'fabrik' and
-                      _matched_nested_fold(points, target, pole))
-    if matched_nested and not matched_fold:
+    if chain['solver'] == 'fabrik' and _matched_nested_fold(points, target, pole):
         try:
             candidate, candidate_changes = apply_pass(deepcopy(result))
-            endpoint = evaluate_fk(skeleton, candidate)[names[-1]][:3, 3]
+            trial = finish(candidate, candidate_changes, 0)
         except RigError:
-            # A constraint can fail only for the seed pose. Let the ordinary
-            # solver move it and propagate any error from that path.
-            matched_nested = False
+            # A failure may depend on the seed pose. Retry from the
+            # original and propagate errors from the ordinary solve.
+            pass
         else:
-            if np.linalg.norm(endpoint - target) <= tolerance:
-                result, changes = candidate, candidate_changes
-            else:
-                matched_nested = False
-    if matched_fold or matched_nested:
-        # Keep the already matched seed, then run the same
-        # constraint/orientation pass and residual checks as every other solve.
-        if matched_fold:
-            result, changes = apply_pass(result)
+            if trial.converged:
+                return trial
+    if matched_fold:
+        result, changes = apply_pass(result)
     elif (distance <= 1e-9 and np.linalg.norm(points[-1]-origin) <= 1e-9
           and np.linalg.norm(points[-1]-target) <= tolerance
           and pole_length > 1e-9):
@@ -653,12 +673,7 @@ def solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole=None,
             world = evaluate_fk(skeleton, result)
             points = np.array([world[name][:3, 3] for name in names])
             if np.linalg.norm(points[-1]-target) <= tolerance or not reachable:break
-    final = evaluate_fk(skeleton, result)[names[-1]]
-    error = float(np.linalg.norm(final[:3, 3]-target))
-    orientation_error = (qangle(decompose(final)['rotation'], orientation)
-                         if orientation is not None else None)
-    converged = reachable and error <= tolerance and (orientation_error is None or orientation_error <= 1e-5)
-    return IKResult(result, error, bool(reachable), bool(converged), iterations, changes, orientation_error)
+    return finish(result, changes, iterations)
 
 
 def match_fk_to_ik(skeleton: dict, pose: dict, chain: dict) -> dict:
