@@ -7,6 +7,7 @@ The reference renderer turns a validated production project into indexed RGBA PN
 - [Render a shot or scene](#render-a-shot-or-scene)
 - [Coordinate, layer, and color contract](#coordinate-layer-and-color-contract)
 - [Exact timing, audio, and optional movies](#exact-timing-audio-and-optional-movies)
+- [Captions for dialogue](#captions-for-dialogue)
 - [Resume, dependency reuse, and resource bounds](#resume-dependency-reuse-and-resource-bounds)
 - [Review actual output locally](#review-actual-output-locally)
 - [Portable editor handoff](#portable-editor-handoff)
@@ -102,6 +103,27 @@ PYTHONPATH=scripts python -c \
 
 Movie creation runs the available FFmpeg with one encoder thread, explicit H.264/AAC settings, and the manifest's rational frame rate. ffprobe then verifies the actual decoded frame count, frame rate, and audio duration. AAC duration is allowed one 1,024-sample packet of codec tolerance; exact PCM timing remains in the WAV. The receipt records the source manifest, resulting file hash, tools, and observed measurements. Identical PNG/WAV inputs and renderer identity are deterministic; encoded movie bytes are not promised identical across different FFmpeg builds.
 
+## Captions for dialogue
+
+Export a scene's or shot's dialogue as SubRip and WebVTT. The project must be complete, so restore an archived example first; rendering it is not required:
+
+```bash
+python scripts/production_sources.py restore-pilot --destination output/milo-luma
+python scripts/production_subtitles.py \
+  --project output/milo-luma \
+  --scene seed-exchange \
+  --destination work/seed-captions
+```
+
+The command validates the project like a render does, then writes `subtitles.srt` and `subtitles.vtt` into a new folder. It never replaces existing files. `--shot exchange` captions one shot from its own frame 0. Success prints JSON with the cue count and file hashes; a failure prints a JSON error and exits with status 2.
+
+- **Timing.** Cues follow the authored frames on the `audio.wav` timeline. Each boundary is rounded down to a whole millisecond so it falls after the previous frame’s onset and at or before the authored frame’s onset, without accumulated drift.
+- **Overlapping speech:** cues never overlap. Where lines do, the interval is split and both lines are shown for the shared part.
+- **Speakers.** Each spoken line starts with the character's `name`, as in `Milo: Hello.` By default, audio with no speaker, such as sound effects or narration, is omitted and counted in `omitted_unattributed`, even at zero gain. `--include-unattributed` adds audible lines without a label. All remaining lines with zero gain are omitted and counted in `omitted_muted`. Each omitted line is counted once.
+- **Text.** Line breaks and control characters become spaces. WebVTT escapes `&`, `<` and `>`. SubRip uses `‹`, `›`, `(` and `)` in place of `<`, `>`, `{` and `}` to prevent players from reading them as styling. FFmpeg-based players may display literal `\N` and `\h` as a line break and a space, respectively.
+
+Captions repeat the authored `text`. The command does not listen to the audio, so check the wording against the recording. If no lines remain after filtering, the command returns an error. Implementation: [`production_subtitles.py`](../scripts/production_subtitles.py).
+
 ## Resume, dependency reuse, and resource bounds
 
 Every completed frame updates an atomic checkpoint. A process lock protects a shot or scene destination. Both new and resumed scene rendering check retained ownership before any writes, including a first-shot interruption that has only a nested shot checkpoint. A different project, scene, render kind, corrupt checkpoint, or unowned scene output produces an error; disabling cache reuse does not bypass ownership. Preserve the earlier output and use a new destination for a different render. The OS releases a process lock after a terminated process; there is no force-unlock workflow that ignores a live owner.
@@ -183,6 +205,7 @@ python -m unittest discover -s tests -p 'test_production_render.py' -v
 python -m unittest discover -s tests -p 'test_production_adapter.py' -v
 python -m unittest discover -s tests -p 'test_production_preview.py' -v
 python -m unittest discover -s tests -p 'test_production_pilot.py' -v
+python -m unittest discover -s tests -p 'test_production_subtitles.py' -v
 ```
 
 The preview suite uses Playwright against a local server and checks actual canvas pixels, frame stepping, stalled-thread catch-up, layer visibility, pinned comparison, audio seeking, and reduced-motion behavior. Configure `PLAYWRIGHT_BROWSERS_PATH` or `HATCH_BROWSER_EXECUTABLE` to an installed supported browser. A missing optional browser can be reported as unavailable; once a binary is found, launch or behavior failures are test failures. Current focused logs are in [`tests/results`](../tests/results). The adapter's optional real Krita exercise is reported separately from its format tests; synthetic fixtures exercise software behavior and do not substitute for production-art acceptance.
