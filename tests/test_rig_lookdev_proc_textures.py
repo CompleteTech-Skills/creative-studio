@@ -202,6 +202,29 @@ class PixelTests(unittest.TestCase):
             for name, code in (('roughness', roughness), ('metallic', metallic), ('height', height)):
                 self.assertEqual(np.unique(decode(maps[name])).tolist(), [code])
 
+    def test_tone_one_preserves_high_endpoints_at_rounding_boundaries(self):
+        boundary = proc._SRGB_THRESHOLDS[0]
+        high = [np.nextafter(boundary, 0), boundary, np.nextafter(boundary, 1)]
+        # The scalar endpoints scale to 25.5 and 76.5, both rounded to even.
+        for low in (0, 1):
+            spec, maps = small('micro_noise', color_low=[low] * 3, color_high=high,
+                               parameters=dict(contrast=0, bias=1, roughness_low=low, roughness_high=.1,
+                                               metallic_low=low, metallic_high=.3))
+            for name, expected in (('base_color', [0, 1, 1]), ('roughness', 26), ('metallic', 76)):
+                with self.subTest(low=low, name=name):
+                    pixels = decode(maps[name])
+                    np.testing.assert_array_equal(pixels, np.broadcast_to(expected, pixels.shape))
+        self.assertNotEqual(spec['version'], '1.0.0')  # Earlier recipes can produce different pixels.
+
+    def test_full_fiber_strength_ignores_the_rings(self):
+        def wood(rings):
+            spec = proc.recipe('wood_grain', width=96, height=64,
+                               parameters=dict(rings=rings, fibers=12, fiber_strength=1))
+            return proc._Field(np, spec).pattern(np.arange(64), np.arange(96))
+
+        for first, second in zip(wood(1), wood(5)):
+            np.testing.assert_array_equal(first, second)
+
     def test_first_synthesis_ignores_decimal_traps(self):
         _, expected = proc.synthesize('grid_tile')
         with localcontext() as context:

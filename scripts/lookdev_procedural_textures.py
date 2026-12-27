@@ -25,7 +25,7 @@ from lookdev_textures import Limits, verify_texture_document
 from rig_errors import RigError, decode_json, require, timestamp
 
 # Raise this whenever a recipe gives different pixels than before.
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 GENERATOR = 'lookdev_procedural_textures'
 MIN_SIZE, MAX_SIZE = 16, 4096
 # A base feature narrower than this many texels would alias into noise.
@@ -350,7 +350,8 @@ class _Field:
         late = late * late * (1 - self._smooth(np.clip((inside - .85) / .15, 0, 1)))
         tone = 1 - late * (.6 + .4 * self._hash(2, ring % value['rings'], 0))
         fibers = self._layers(16, y, x, value['fibers'], value['wave_cells'], 2, .5)
-        tone = tone + (fibers - tone) * value['fiber_strength']
+        strength = value['fiber_strength']
+        tone = fibers if strength == 1 else tone + (fibers - tone) * strength
         return tone, tone
 
     def _woven_fabric(self, y, x):
@@ -403,8 +404,14 @@ def _band(np, spec, field, first, last):
     def codes(value):
         return np.rint(value * 255).astype(np.uint8)
 
-    def blend(name):
-        return codes(values[name + '_low'] + tone * (values[name + '_high'] - values[name + '_low']))
+    # Reconstructing high as low + (high - low) can cross a rounding boundary.
+    at_high = tone == 1
+
+    def blend(low, high):
+        return np.where(at_high, high, low + tone * (high - low))
+
+    def scalar(name):
+        return codes(blend(values[name + '_low'], values[name + '_high']))
 
     here = shifted(0, 0)
     # Height differences become slopes: real relief over the real size of one texel.
@@ -430,10 +437,10 @@ def _band(np, spec, field, first, last):
         ao = np.full(here.shape, 255, dtype=np.uint8)
 
     thresholds = np.array(_SRGB_THRESHOLDS)
-    color = np.stack([np.searchsorted(thresholds, low + tone * (high - low), side='right')
+    color = np.stack([np.searchsorted(thresholds, blend(low, high), side='right')
                       for low, high in zip(spec['color_low'], spec['color_high'])], axis=-1).astype(np.uint8)
-    return dict(base_color=color, normal=codes(normal * .5 + .5), roughness=blend('roughness'),
-                metallic=blend('metallic'), height=codes(here), ao=ao)
+    return dict(base_color=color, normal=codes(normal * .5 + .5), roughness=scalar('roughness'),
+                metallic=scalar('metallic'), height=codes(here), ao=ao)
 
 
 def _synthesis_digest(key, recipe_hash, pixel_hash, png_hash):
