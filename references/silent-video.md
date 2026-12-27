@@ -153,7 +153,9 @@ at most 64 KiB of element headers and document-type data, and seeks over
 other payloads such as `Void` after checking their extents. The header must
 declare a single document type `webm`. MP4 walks all top-level box extents
 on one open snapshot descriptor. The metadata budget is 4096 boxes and
-64 KiB of headers, file-type data and any inspected sample-table counts.
+64 KiB of headers, file-type data, timing fields, edit entries and inspected
+sample-table counts. Identity and duration checks share both limits, including
+nested boxes. Each shared header is read once.
 After `ftyp`, separate allowances cover one `moof`/`mdat`
 pair, one DASH `styp` segment type, one `sidx` index, and one `prft` producer
 reference time per supported frame, including 64-bit box extents. Each box type
@@ -203,8 +205,23 @@ It requires exactly one video and zero audio/subtitle/data/attachment streams;
 checks the explicit codec, container, pixel format, resolution, square samples,
 display aspect, untagged SDR properties, rational FPS and actual counted frames;
 and verifies every presentation timestamp against its exact frame index.
-Timestamp tolerance is one stream timebase tick. Container duration permits two
-ticks for the independent rounding of the last timestamp and frame duration.
+Timestamp tolerance is one stream timebase tick. The media duration permits two
+ticks, capped at half a frame. The receipt records the two ticks as
+`timebase_tolerance`. For MP4 the verifier checks the media header on its own
+clock. With rate-one edits, the stored media must cover each selected interval.
+Trims can leave unused media, and overlapping or repeated selections can make
+the presentation longer than the stored media.
+Edit starts use media ticks relative to the first composition timestamp, so
+H.264 reordering delay does not count as a trim. Without edits, or with gaps,
+dwells or rate changes, the full media duration must match the request.
+The movie and track headers may store either adjacent value of the movie
+clock. When ffprobe reports that movie-header value, the verifier accepts its
+rounding after checking the media duration. An edit list must also agree with
+the expected duration within half a frame. A probe may report that edit length
+rounded to the stream clock. When independent full-movie media timing is
+unavailable (including fragmented MP4s whose `moov` headers cover only initial
+samples), the probe summary must pass the strict two-tick and half-frame
+checks.
 The order is presentation order, so H.264 B-frame decode reordering is valid.
 Absent `nb_frames` is harmless: actual counted/decoded frames are mandatory.
 When `root` is supplied, original hashes are rechecked and three representative
