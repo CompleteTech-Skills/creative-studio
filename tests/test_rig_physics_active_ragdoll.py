@@ -9,6 +9,24 @@ from physics_active_ragdoll import PDConfig, track_joint
 
 
 class ActiveRagdollTests(unittest.TestCase):
+    def test_float16_config_keeps_stationary_joint_at_rest(self):
+        cfg = PDConfig(np.float16(1), np.float16(1), np.float16(1),
+                       np.float16(2**-17), np.float16(1), np.float16(1))
+        for name in ('kp', 'kd', 'max_torque', 'inertia', 'dt', 'alpha'):
+            self.assertIs(type(getattr(cfg, name)), float)
+        result = track_joint([[0, 0, 0, 1]], [0, 0, 0, 1], [0, 0, 0], cfg)
+        np.testing.assert_array_equal(result['rotations'], [[0, 0, 0, 1]] * 2)
+        np.testing.assert_array_equal(result['angular_velocities'], [[0, 0, 0]] * 2)
+
+    def test_tiny_torque_obeys_zero_and_nonzero_caps(self):
+        for cap in (0., 1e-200):
+            with self.subTest(cap=cap):
+                cfg = PDConfig(1, 0, cap, 1, .01, 1e-200)
+                result = track_joint([[1, 0, 0, 0]], [0, 0, 0, 1], [0, 0, 0], cfg)
+                self.assertTrue(result['saturated'][0])
+                self.assertEqual(result['torques'][0, 0], cap)
+                np.testing.assert_array_equal(result['torques'][0, 1:], [0, 0])
+
     def test_impulse_recovery_and_determinism(self):
         targets = np.tile([0., 0., 0., 1.], (600, 1))
         cfg = PDConfig(kp=25, kd=10, max_torque=20, inertia=1, dt=.01, alpha=1)

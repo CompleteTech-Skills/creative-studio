@@ -26,6 +26,7 @@ class PDConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
                 raise ValueError(f'{name} must be a finite number')
+            object.__setattr__(self, name, float(value))
         if not (0 <= self.kp <= 1e6 and 0 <= self.kd <= 1e6 and
                 0 <= self.max_torque <= 1e6 and 1e-6 <= self.inertia <= 1e6 and
                 1e-6 <= self.dt <= 1 and 0 <= self.alpha <= 1):
@@ -94,7 +95,7 @@ def track_joint(targets, initial_rotation, initial_angular_velocity, config):
     rotations[0], velocities[0] = q, omega
     for i, target in enumerate(targets):
         torque = config.alpha * (config.kp * _error(target, q) - config.kd * omega)
-        magnitude = np.linalg.norm(torque)
+        magnitude = math.hypot(*torque)
         if magnitude > config.max_torque:
             torque *= config.max_torque / magnitude
             saturated[i] = True
