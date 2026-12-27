@@ -68,8 +68,11 @@ def carve(terrain, points, *, width, falloff, elevation=0):
     blend = np.clip((distance-half)/falloff, 0, 1)
     blend = blend*blend*(3-2*blend)
     result = copy.copy(terrain)
-    result.heights = elevation*(1-blend) + terrain.heights*blend
-    result.mesh()  # Check the original elevation and triangle-slope contracts.
+    blended = elevation*(1-blend) + terrain.heights*blend
+    # Rounding can push the weighted sum past either endpoint, even on flat ground.
+    result.heights = np.clip(blended, np.minimum(terrain.heights, elevation),
+                            np.maximum(terrain.heights, elevation))
+    result.mesh()  # Check triangle slopes.
 
     tangents = np.empty_like(path)
     tangents[0], tangents[-1] = segments[0], segments[-1]

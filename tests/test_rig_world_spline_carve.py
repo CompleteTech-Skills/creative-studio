@@ -59,6 +59,17 @@ class SplineCarveTests(unittest.TestCase):
         for z in (1.125, 2.875):
             self.assertLess(abs(result.sample(0, z)['height'] - (0 if z < 2 else 2)), .03)
 
+    def test_flat_bed_at_elevation_limits_preserves_lod(self):
+        for height in (-10, 10):
+            with self.subTest(height=height):
+                heights = np.full((21, 21), float(height))
+                source = Heightfield(width=20, depth=20, resolution=21,
+                                     elevation=10, heights=heights)
+                result, _ = carve(source, [[-4, 0], [4, 0]], width=2, falloff=5,
+                                  elevation=height)
+                np.testing.assert_array_equal(result.heights, heights)
+                result.lod_mesh(2).validate()
+
     def test_curved_hillside_and_distant_ground(self):
         n = 65
         x, z = np.meshgrid(np.linspace(-10, 10, n), np.linspace(-6, 6, n))
