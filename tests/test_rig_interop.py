@@ -100,6 +100,17 @@ class RigInterchangeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Clip contents differ'):
             generate_sidecar(reopened, output, 'unity')
 
+    def test_sidecar_accepts_integer_key_times_before_reload(self):
+        from export_game_3d import generate_sidecar
+        from rig_models import load_rig
+
+        self.rig.clips['neutral']['tracks'][0]['times'] = [0, 1]
+        save_rig(self.rig)
+        output = Path(self.temp.name) / 'integer-times.glb'
+        export_gltf(self.rig, output)
+        sidecar = generate_sidecar(self.rig, output, 'unity')
+        self.assertEqual(sidecar, generate_sidecar(load_rig(self.rig.root), output, 'unity'))
+
     def test_sidecar_accepts_native_cubic_rotation_before_reload(self):
         from export_game_3d import generate_sidecar
         from rig_models import load_rig
@@ -178,7 +189,7 @@ class RigInterchangeTests(unittest.TestCase):
         self.assertEqual(restored['rotation_signs'], 'authored')
         np.testing.assert_allclose(evaluate_track(restored, .5), np.array([0, 0, -3, 1])/np.sqrt(10))
         # A new unmarked document can reuse the same clip ID.
-        clip['provenance']['operation'] = 'new native edit'
+        track['times'] = [0, 1]
         path = Path(self.temp.name) / 'new.json'
         atomic_json(path, clip)
         new = animate(path)

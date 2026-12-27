@@ -46,14 +46,15 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
         validate_contract(clip, 'AnimationClip')
         # Bind the interpolation policy to the clip digest without editing caller data.
         clip = with_rotation_signs(clip, 'aligned')
+        digest = object_hash(clip)
         previous = previous_clips.get(key)
         if previous:
             path = safe_path(root, previous['path'], exists=True)
             if (sha256(path) == previous['sha256'] and
-                    with_rotation_signs(read_json(path), 'authored') == clip):
+                    object_hash(with_rotation_signs(read_json(path), 'authored')) == digest):
                 manifest['animations'].append(deepcopy(previous))
                 continue
-        digest = object_hash(clip);name = f'animations/{slug(key)}-{digest}.json'
+        name = f'animations/{slug(key)}-{digest}.json'
         target = safe_path(root, name)
         if not target.exists():atomic_json(target, clip)
         manifest['animations'].append(dict(id=key, version=clip['version'], path=name, sha256=sha256(target)))

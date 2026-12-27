@@ -2,7 +2,7 @@
 from copy import deepcopy
 from pathlib import Path
 import numpy as np
-from rig_errors import atomic_json, read_json, require, safe_path, sha256
+from rig_errors import atomic_json, object_hash, read_json, require, safe_path, sha256
 from rig_jobs import run_step, save_rig, configure_limits, next_version
 from rig_models import load_rig, rig_signature, with_rotation_signs
 
@@ -85,7 +85,6 @@ def mutate(root,operation,parameters=None):
             from rig_validation import validate_rig,test_motion_ranges
             result=validate_rig(rig,require_animation=parameters.get('require_animation',False)) if operation=='validate' else test_motion_ranges(rig)
             name='validation/'+('rig' if operation=='validate' else 'motion-ranges')+'.json';atomic_json(rig.root/name,result);artifacts=[name]
-            from rig_errors import object_hash
             retained='validation/reports/'+object_hash(result)+'.json';atomic_json(rig.root/retained,result)
             rig.manifest['validation'].append(dict(path=retained,sha256=sha256(rig.root/retained)))
             atomic_json(rig.root/'rig.json',rig.manifest)
@@ -108,7 +107,8 @@ def mutate(root,operation,parameters=None):
             # A pre-policy file lacks the markers restored by load_rig. Compare
             # the whole document so a new edit can reuse the same identifier.
             stored = rig.clips.get(clip['id'])
-            if stored is not None and with_rotation_signs(clip, 'authored') == stored:
+            if (stored is not None and
+                    object_hash(with_rotation_signs(clip, 'authored')) == object_hash(stored)):
                 clip = stored
             if parameters.get('reduce'):clip=reduce_keys(clip,tolerance=parameters['reduce'])
             rig.clips[clip['id']]=clip;save_rig(rig,operation='author-animation');result=dict(clip=clip['id'],tracks=len(clip['tracks']))
