@@ -139,6 +139,17 @@ class PlanarIKTests(unittest.TestCase):
             self.assertLessEqual(angle, limits[i][1]+1e-12)
         self.assertAlmostEqual(result.residual, math.dist(result.joints[-1], (10, 1)))
 
+    def test_moving_root_leaves_only_old_tip_off_axis(self):
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                pin = (300, sign * 100)
+                root = (-50, pin[1])
+                chain = [(0, 0), (100, 0), (200, 0), (300, 0), pin]
+                result = solve_fabrik(chain, pin, root=root)
+                self.assertEqual(result.joints[0], root)
+                self.assert_pose(result, [100]*4, pin, 1e-5)
+                self.assertLess(sign * (result.joints[-2][1] - pin[1]), 0)
+
     def test_moving_root_uses_previous_pose(self):
         pose = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
         pin = (2, 1)

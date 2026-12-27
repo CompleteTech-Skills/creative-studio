@@ -140,13 +140,25 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
     if best_error <= tolerance:
         return _result(best, target, 0)
 
-    # A perfectly straight seed aimed at the target is a FABRIK fixed point.
-    # Give intermediate joints a small deterministic in-plane displacement.
+    # The backward pass replaces the tip, so only the remaining joints
+    # determine whether the chain starts at a collinear fixed point.
     dx, dy = target[0]-root[0], target[1]-root[1]
     first = _unit(points[1][0]-root[0], points[1][1]-root[1])
     ux, uy = _unit(dx, dy, first)
-    if all(abs((p[0]-root[0])*uy - (p[1]-root[1])*ux) < 1e-12 for p in points):
+
+    def lateral_offset(p):
+        return (p[1]-root[1])*ux - (p[0]-root[0])*uy
+
+    if all(abs(lateral_offset(p)) < 1e-12 for p in points[1:-1]):
+        # Keep the last joint on its previous side of the root-to-tip line.
+        # When the tip lands on that joint, the backward fallback already
+        # preserves the old link direction if it points off axis.
+        tip_offset = lateral_offset(points[-1])
         scale = sum(lengths)*0.01
+        if tip_offset > 1e-12:
+            scale = -scale
+        if target == points[-2] and abs(tip_offset) > 1e-12:
+            scale = 0.0
         points = [p if i in (0, len(points)-1) else
                   (p[0]-uy*scale*math.sin(math.pi*i/len(lengths)),
                    p[1]+ux*scale*math.sin(math.pi*i/len(lengths)))
