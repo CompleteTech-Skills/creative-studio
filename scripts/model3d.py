@@ -35,6 +35,8 @@ def main(argv=None):
     mesh = commands.add_parser('mesh', help='Bounded primitive/import/measurement/export workflows.')
     mesh.add_argument('mesh_args', nargs=argparse.REMAINDER)
     commands.add_parser('capabilities', help='Report installed packages without network or provider calls.')
+    uvs = commands.add_parser('check-uvs', help='Inspect indexed TEXCOORD_0 UVs in a model.')
+    uvs.add_argument('--file', required=True, help='Model file to inspect.')
     validate = commands.add_parser('validate', help='Validate contracts, exact payload closure and actual asset geometry.')
     validate.add_argument('--file', required=True, help='Model3D JSON document.')
     validate.add_argument('--root', help='Common root for every referenced path (default: manifest directory).')
@@ -44,7 +46,12 @@ def main(argv=None):
         if args.command == 'mesh':
             from model3d_mesh import main as mesh_main
             return mesh_main(args.mesh_args)
-        if args.command == 'capabilities':
+        if args.command == 'check-uvs':
+            from rig_import import load_character_model
+            from uv_diagnostics import inspect_uvs
+            geometry = load_character_model(args.file).geometry
+            result = dict(schema_version=1, meshes=[inspect_uvs(mesh) for mesh in geometry.meshes])
+        elif args.command == 'capabilities':
             result = capabilities()
         else:
             from model3d_validation import validate_file
