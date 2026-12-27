@@ -93,6 +93,22 @@ class BladeTextureTests(unittest.TestCase):
             maps = botany_foliage.generate_blade_textures(shape=shape, **base)
             self.assertIsNotNone(maps['alpha'].getbbox())
 
+    def test_narrow_blade_boundary_has_mirrored_coverage(self):
+        from PIL import ImageOps
+        width = 0.010418758611866018
+        for candidate in (math.nextafter(width, 0.0), width,
+                          math.nextafter(width, math.inf)):
+            with self.subTest(width=candidate):
+                try:
+                    maps = botany_foliage.generate_blade_textures(
+                        shape='lanceolate', size=24, length=1, width=candidate,
+                        vein_count=2)
+                except ValueError as exc:
+                    self.assertIn('too small for the sampling grid', str(exc))
+                    continue
+                alpha = maps['alpha']
+                self.assertEqual(alpha.tobytes(), ImageOps.mirror(alpha).tobytes())
+
     def test_deterministic_and_vein_parameters_matter(self):
         a, b = self.make(), self.make()
         self.assertEqual({k: v.tobytes() for k, v in a.items()},

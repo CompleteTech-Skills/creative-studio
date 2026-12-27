@@ -56,7 +56,7 @@ def generate_blade_textures(*, shape, size, length, width, vein_count,
                     profile_t = t ** 1.5 if shape == 'ovate' else t
                     half = width * 0.5 * math.sin(math.pi * profile_t) ** exponent
                     for sx in (0.125, 0.375, 0.625, 0.875):
-                        covered += abs((col + sx) / size - 0.5) <= half
+                        covered += abs((col + sx - size / 2) / size) <= half
             a = round(covered * 255 / 16)
             alpha.append(a)
             if not a:
@@ -64,7 +64,7 @@ def generate_blade_textures(*, shape, size, length, width, vein_count,
                 normal.extend((0, 0, 0, 0))
                 subsurface.append(0)
                 continue
-            x = (col + 0.5) / size - 0.5
+            x = (col + 0.5 - size / 2) / size
             t = ((row + 0.5) / size - top) / length
             mid = math.exp(-(x / midrib_width) ** 2)
             # Analytic height gradients keep normal direction consistent with
