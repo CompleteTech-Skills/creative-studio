@@ -1,0 +1,77 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from ocean_buoyancy import hydrostatics
+
+
+def box(origin=(0, 0, 0), size=(2, 2, 2)):
+    x, y, z = origin
+    a, b, c = size
+    vertices = [(x+i*a, y+j*b, z+k*c) for i, j, k in
+                [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+                 (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]]
+    faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+             (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+             (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+    return vertices, faces
+
+
+class HydrostaticsTests(unittest.TestCase):
+    def assertVectorAlmostEqual(self, actual, expected):
+        for a, b in zip(actual, expected):
+            self.assertAlmostEqual(a, b, places=9)
+
+    def test_half_submerged_equilibrium_and_offset_torque(self):
+        vertices, faces = box(origin=(-1, -1, -1))
+        result = hydrostatics(vertices, faces, 0, 1000, (0, 0, 0))
+        self.assertAlmostEqual(result.volume, 4)
+        self.assertVectorAlmostEqual(result.center_of_buoyancy, (0, 0, -0.5))
+        self.assertVectorAlmostEqual(result.force, (0, 0, 1000 * 9.81 * 4))
+        self.assertAlmostEqual(result.force[2], 0.5 * 1000 * 8 * 9.81)
+        self.assertVectorAlmostEqual(result.torque, (0, 0, 0))
+        offset = hydrostatics(vertices, faces, 0, 1000, (0.25, 0, 0))
+        self.assertVectorAlmostEqual(offset.torque, (0, 0.25 * result.force[2], 0))
+
+    def test_translated_and_fully_submerged(self):
+        vertices, faces = box((10, -7, 3), (2, 4, 6))
+        partial = hydrostatics(vertices, faces, 5, 2, (10, -7, 3), gravity=10)
+        self.assertAlmostEqual(partial.volume, 16)
+        self.assertVectorAlmostEqual(partial.center_of_buoyancy, (11, -5, 4))
+        self.assertVectorAlmostEqual(partial.force, (0, 0, 320))
+        self.assertVectorAlmostEqual(partial.torque, (640, -320, 0))
+        full = hydrostatics(vertices, faces, 12, 2, (11, -5, 6), gravity=10)
+        self.assertAlmostEqual(full.volume, 48)
+        self.assertVectorAlmostEqual(full.center_of_buoyancy, (11, -5, 6))
+        self.assertVectorAlmostEqual(full.torque, (0, 0, 0))
+        reverse = hydrostatics(vertices, [f[::-1] for f in faces], 12, 2, (11, -5, 6))
+        self.assertAlmostEqual(reverse.volume, 48)
+        self.assertVectorAlmostEqual(reverse.center_of_buoyancy, (11, -5, 6))
+
+    def test_dry_and_waterline_touching(self):
+        vertices, faces = box()
+        for level in (-1, 0):
+            result = hydrostatics(vertices, faces, level, 1000, (0, 0, 0))
+            self.assertEqual(result.volume, 0)
+            self.assertIsNone(result.center_of_buoyancy)
+            self.assertEqual(result.force, (0, 0, 0))
+            self.assertEqual(result.torque, (0, 0, 0))
+
+    def test_reject_open_and_inconsistent_mesh(self):
+        vertices, faces = box()
+        with self.assertRaises(ValueError):
+            hydrostatics(vertices, faces[:-1], 1, 1000, (0, 0, 0))
+        with self.assertRaises(ValueError):
+            hydrostatics(vertices, [faces[0][::-1]] + faces[1:], 1, 1000, (0, 0, 0))
+
+    def test_tetrahedron_cut_at_sloping_faces(self):
+        vertices = [(0, 0, 0), (2, 0, 0), (0, 2, 0), (0, 0, 2)]
+        faces = [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)]
+        result = hydrostatics(vertices, faces, 1, 1, (0, 0, 0))
+        self.assertAlmostEqual(result.volume, 7 / 6)
+        self.assertVectorAlmostEqual(result.center_of_buoyancy, (15 / 28, 15 / 28, 11 / 28))
+
+
+if __name__ == '__main__':
+    unittest.main()
