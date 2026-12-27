@@ -7,6 +7,7 @@ about the input origin, followed by the reported translation. Sheet indices
 are zero based. Touching boundaries are allowed. This finite candidate heuristic
 is deterministic, but does not promise globally optimal packing.
 """
+import heapq
 import math
 
 _EPS = 1e-9
@@ -17,7 +18,8 @@ def _cross(a, b, c):
 
 
 def _area(poly):
-    return sum(a[0]*b[1]-b[0]*a[1] for a, b in zip(poly, poly[1:]+poly[:1])) / 2
+    origin = poly[0]
+    return math.fsum(_cross(origin, a, b) for a, b in zip(poly, poly[1:]+poly[:1])) / 2
 
 
 def _bounds(poly):
@@ -102,9 +104,10 @@ def _triangles_overlap(a, b):
     for tri in (a, b):
         for p, q in zip(tri, tri[1:]+tri[:1]):
             axis = (q[1]-p[1], p[0]-q[0])
-            aa = [v[0]*axis[0]+v[1]*axis[1] for v in a]
-            bb = [v[0]*axis[0]+v[1]*axis[1] for v in b]
-            if min(max(aa), max(bb))-max(min(aa), min(bb)) <= _EPS:
+            length = math.hypot(*axis)
+            aa = [(v[0]-p[0])*axis[0]+(v[1]-p[1])*axis[1] for v in a]
+            bb = [(v[0]-p[0])*axis[0]+(v[1]-p[1])*axis[1] for v in b]
+            if min(max(aa), max(bb))-max(min(aa), min(bb)) <= _EPS*length:
                 return False
     return True
 
@@ -121,6 +124,13 @@ def polygons_overlap(a, b):
     """Return whether two simple polygons have positive-area intersection."""
     a, b = _prepare(a), _prepare(b)
     return _overlap(a, b, _triangles(a), _triangles(b))
+
+
+def _candidate_stream(xs, ys, bounds, order):
+    """Yield one rotation's candidates in bottom-left order without a grid."""
+    for dy in ys:
+        for dx in xs:
+            yield (dy+bounds[1], dx+bounds[0], order, dx, dy)
 
 
 def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
@@ -172,7 +182,7 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
         chosen = None
         for sheet_index in range(len(sheets)+1):
             occupied = sheets[sheet_index] if sheet_index < len(sheets) else []
-            candidates = []
+            streams = []
             for order, (angle, rotated, bounds) in enumerate(variants):
                 xs, ys = {margin-bounds[0]}, {margin-bounds[1]}
                 for existing, _ in occupied:
@@ -180,13 +190,12 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
                         for qx, qy in rotated:
                             xs.add(px-qx)
                             ys.add(py-qy)
-                for dx in xs:
-                    for dy in ys:
-                        if (dx+bounds[0] < margin-_EPS or dy+bounds[1] < margin-_EPS or
-                            dx+bounds[2] > width-margin+_EPS or dy+bounds[3] > height-margin+_EPS):
-                            continue
-                        candidates.append((dy+bounds[1], dx+bounds[0], order, dx, dy))
-            for _, _, order, dx, dy in sorted(candidates):
+                xs = sorted(dx for dx in xs if margin-_EPS <= dx+bounds[0]
+                            and dx+bounds[2] <= width-margin+_EPS)
+                ys = sorted(dy for dy in ys if margin-_EPS <= dy+bounds[1]
+                            and dy+bounds[3] <= height-margin+_EPS)
+                streams.append(_candidate_stream(xs, ys, bounds, order))
+            for _, _, order, dx, dy in heapq.merge(*streams):
                 angle, rotated, _ = variants[order]
                 placed = [(x+dx, y+dy) for x,y in rotated]
                 triangles = _triangles(placed)

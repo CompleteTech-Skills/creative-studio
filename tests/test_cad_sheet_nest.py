@@ -1,7 +1,13 @@
 """Placement contracts for pre-compensated simple polygons."""
+import subprocess
+import sys
+import tracemalloc
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from scripts.cad_sheet_nest import nest, polygons_overlap
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from cad_sheet_nest import nest, polygons_overlap
 
 
 def rect(w, h):
@@ -50,6 +56,44 @@ class NestTests(unittest.TestCase):
         result = nest([{'id': 'a', 'polygon': a}, {'id': 'b', 'polygon': a}], 4, 2)
         self.assertEqual(result['sheets_used'], 1)
         self.assert_grid_clear(result, 4, 2)
+
+    def test_small_polygon_overlap(self):
+        self.assertTrue(polygons_overlap(rect(.00002, .0001), rect(.00004, .00004)))
+
+    def test_small_polygon_placement(self):
+        a, b = rect(.00002, .0001), rect(.00004, .00004)
+        result = nest([{'id': 'a', 'polygon': a}, {'id': 'b', 'polygon': b}], 1, 1)
+        placed = result['placements']
+        self.assertTrue(placed[0]['sheet'] != placed[1]['sheet'] or
+                        min(x for x, _ in placed[1]['polygon']) >= .00002 - 1e-12 or
+                        min(y for _, y in placed[1]['polygon']) >= .0001 - 1e-12)
+
+    def test_translated_area_and_fit(self):
+        n = 100000000
+        square = [(n+x, n+y) for x, y in rect(1, 1)]
+        result = nest([{'id': 'square', 'polygon': square}], 1, 1)
+        self.assertEqual(result['sheets_used'], 1)
+        self.assertAlmostEqual(result['material_utilization_pct'], 100)
+        self.assertEqual(result['placements'][0]['polygon'], rect(1, 1))
+
+    def test_candidates_use_bounded_memory(self):
+        large = [(100*i, 10000*i*i) for i in range(24)]
+        small = [(i, i*i) for i in range(24)]
+        tracemalloc.start()
+        try:
+            with patch('cad_sheet_nest._overlap', return_value=False):
+                nest([{'id': 'large', 'polygon': large},
+                      {'id': 'small', 'polygon': small}], 10000, 100000000,
+                     rotations=[0, 180])
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    def test_import_without_repository_root(self):
+        tests = str(Path(__file__).resolve().parent)
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import test_cad_sheet_nest"
+        subprocess.run([sys.executable, '-I', '-c', code, tests], check=True)
 
     def test_oversize_margin_and_invalid_inputs(self):
         with self.assertRaises(ValueError):
