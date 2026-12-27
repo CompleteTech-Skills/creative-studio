@@ -7,6 +7,8 @@ to the margins. Automatic detection selects the unique longest run of identical
 whole columns and rows on each axis. A run must contain at least two pixels and
 have pixels on both sides; uniform images, ties and absent runs need explicit
 margins. This conservative rule cannot infer artistic intent.
+Tagged PNGs must have RGB pixels (or a palette) and a readable RGB ICC profile;
+tagged grayscale images and incompatible profiles are rejected.
 
 The destination must be new. The metadata records CSS slices in top, right,
 bottom, left order and Godot/Android values by side name. Preview corners are
@@ -20,7 +22,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageCms, UnidentifiedImageError
 
 from atomic_publish import _rename_no_replace
 from rig_errors import open_payload
@@ -70,6 +72,14 @@ def _load(source):
                 _size(png.size)
                 if getattr(png, 'n_frames', 1) != 1:
                     raise ValueError('Animated PNG is not supported.')
+                profile = png.info.get('icc_profile')
+                if profile is not None:
+                    try:
+                        colorspace = ImageCms.ImageCmsProfile(io.BytesIO(profile)).profile.xcolor_space.strip()
+                    except (ImageCms.PyCMSError, OSError, TypeError, ValueError) as exc:
+                        raise ValueError('Cannot read the PNG ICC profile.') from exc
+                    if png.mode not in ('RGB', 'RGBA', 'P') or colorspace != 'RGB':
+                        raise ValueError('PNG ICC profile must match RGB or palette pixels.')
                 image = png.convert('RGBA')
         except (OSError, UnidentifiedImageError) as exc:
             raise ValueError('Cannot read the PNG.') from exc

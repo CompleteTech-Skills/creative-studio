@@ -1,5 +1,7 @@
 """Offline nine-slice packing and pixel/metadata checks."""
+import io
 import json
+import struct
 from pathlib import Path
 import sys
 import tempfile
@@ -27,7 +29,36 @@ def frame():
     return im
 
 
+def gray_profile():
+    # Minimal grayscale display profile with a D50 white point and gamma 2.2.
+    white = struct.pack('>3i', 63190, 65536, 54061)
+    tags = [(b'wtpt', b'XYZ \0\0\0\0' + white),
+            (b'kTRC', b'curv\0\0\0\0' + struct.pack('>IH', 1, 563))]
+    table, body = b'', b''
+    for name, value in tags:
+        table += name + struct.pack('>II', 132 + 12 * len(tags) + len(body), len(value))
+        body += value + bytes(-len(value) % 4)
+    header = (struct.pack('>I', 132 + len(table) + len(body)) + bytes(4)
+              + bytes((2, 16, 0, 0)) + b'mntrGRAYXYZ ' + bytes(12) + b'acsp'
+              + bytes(28) + white + bytes(48))
+    return header + struct.pack('>I', len(tags)) + table + body
+
+
 class NineSliceTests(unittest.TestCase):
+    def test_unsupported_png_profiles_are_rejected_before_publication(self):
+        gray = gray_profile()
+        self.assertEqual(ImageCms.ImageCmsProfile(io.BytesIO(gray)).profile.xcolor_space, 'GRAY')
+        rgb = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for mode, profile in [('L', gray), ('LA', gray), ('RGB', gray),
+                                  ('L', rgb), ('RGBA', b'invalid profile')]:
+                with self.subTest(mode=mode, profile=profile[:20]):
+                    Image.new(mode, (5, 5)).save(root / 'source.png', icc_profile=profile)
+                    with self.assertRaisesRegex(ValueError, 'ICC profile'):
+                        ns.pack_nineslice(root / 'source.png', root / 'out', margins=(1, 1, 1, 1))
+                    self.assertEqual({p.name for p in root.iterdir()}, {'source.png'})
+
     def test_failed_save_preserves_competing_destination(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
