@@ -439,6 +439,33 @@ class CommandTests(unittest.TestCase):
             self.assertEqual((status, result['ok'], result['sources_verified'], result['rendered']),
                              (0, True, False, False), result)
 
+    def test_rounded_json_integers(self):
+        almost_one = '0.99999999999999999'
+        glass = gray(1, transmission=clear())
+        extension = dict(namespace='studio.notes', payload=record('notes.json'))
+        cases = (
+            (metal(), 'metallic', almost_one),
+            (glass, 'metallic', '1e-400'),
+            (glass, 'transmission/weight', almost_one),
+            (dielectric(), 'schema_version', almost_one),
+            (dielectric(**FULL), 'texture_recipe/seed', '7.0000000000000001'),
+            (dielectric(extensions=[extension]), 'extensions/0/payload/bytes', '7.0000000000000001'),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'preset.json'
+            (path.parent / 'notes.json').write_bytes(b'fixture')
+            for preset, field, literal in cases:
+                with self.subTest(field=field, literal=literal):
+                    # Insert the literal after serialization to preserve its exact digits.
+                    raw = json.dumps(edit(preset, field, 'TOKEN')).replace('"TOKEN"', literal)
+                    path.write_text(raw, encoding='utf-8')
+                    status, result = self.run_cli('--file', path)
+                    self.assertEqual(status, 2, result)
+                    self.assertEqual(result['error']['code'], 'PBR_SCHEMA')
+                    self.assertEqual(result['error']['asset'], '/' + field)
+            path.write_text(json.dumps(gray(1, metallic=0.0, transmission=clear(1.0))), encoding='utf-8')
+            self.assertEqual(self.run_cli('--file', path)[0], 0)
+
     def test_payload_bytes_and_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

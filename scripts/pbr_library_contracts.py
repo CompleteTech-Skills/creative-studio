@@ -20,7 +20,7 @@ import unicodedata
 from lookdev_contracts import definitions as lookdev_definitions
 from model3d_contracts import IDENTIFIER_PATTERN, schemas as model3d_schemas
 from rig_contracts import arr, obj, ref
-from rig_errors import RigError, decode_json, finite_json, open_payload, portable_name, require
+from rig_errors import RigError, RoundedJsonInteger, decode_json, finite_json, open_payload, portable_name, require
 
 VERSION = '1.0.0'
 KIND = 'pbr-material-preset'
@@ -143,6 +143,23 @@ def base_color_role(preset):
     return 'albedo'
 
 
+def _exact_integers(value):
+    # JSON Schema sees only the rounded float. Preserve exact integer requirements
+    # and the endpoints that select the metal and transmission exceptions.
+    def check(number, path):
+        _check(not isinstance(number, RoundedJsonInteger), 'PBR_SCHEMA',
+               'A fractional value rounded to an integer at this field.', path)
+
+    check(value['schema_version'], '/schema_version')
+    check(value['metallic'], '/metallic')
+    if value['transmission'] is not None:
+        check(value['transmission']['weight'], '/transmission/weight')
+    if value['texture_recipe'] is not None:
+        check(value['texture_recipe']['seed'], '/texture_recipe/seed')
+    for index, extension in enumerate(value.get('extensions', [])):
+        check(extension['payload']['bytes'], f'/extensions/{index}/payload/bytes')
+
+
 def _material(value):
     metal = value['metallic'] == 1
     _check(not metal or (value['transmission'] is None and value['subsurface'] is None), 'PBR_CONFLICT',
@@ -223,6 +240,7 @@ def validate_preset(value):
     if error:
         raise RigError('PBR_SCHEMA', error.message[:2048], stage='pbr-library',
                        asset='/' + '/'.join(map(str, error.absolute_path)))
+    _exact_integers(value)
     _material(value)
     _luminance(value)
     _evidence(value)
@@ -281,7 +299,8 @@ def validate_file(path, root=None):
     _check(directory.is_relative_to(root), 'PBR_PATH', 'Preset is outside the selected project root.', path.name)
     relative = (directory / path.name).relative_to(root).as_posix()
     with _path_errors(relative), open_payload(root, relative) as (stream, _):
-        value = validate_preset(decode_json(stream.read(MAX_PRESET_BYTES + 1), max_bytes=MAX_PRESET_BYTES))
+        data = stream.read(MAX_PRESET_BYTES + 1)
+        value = validate_preset(decode_json(data, max_bytes=MAX_PRESET_BYTES, mark_rounded_integers=True))
     files = _extensions(value)
     for name, record in files.items():
         with _path_errors(name), open_payload(root, name) as (stream, info):
