@@ -23,6 +23,7 @@ import asset_library
 import hatch
 import production
 import production_adapter as adapter
+import production_audio_dsp as audio
 import production_render as render
 import production_workflow as workflow
 import rig_errors
@@ -672,6 +673,50 @@ class ProductionPathErrorTests(unittest.TestCase):
 
         with patch.object(adapter, "_wave_info", lose_audio):
             self.assert_path_free(lambda: adapter.validate_handoff(root), os.strerror(errno.ENOENT))
+
+    def test_wav_fallback_errors_drop_the_callers_private_filename(self):
+        source = self.private/"cue.wav"
+        render.audio_fixture(source, duration_frames=1, sample_rate=8000)
+        missing = self.private/"fallback.wav"
+        output = self.private/"out.wav"
+
+        def master(path, destination=output):
+            return audio.master_wav(path, destination, ceiling_dbfs=-1)
+
+        try:
+            (self.private/"primary.wav").read_bytes()
+        except FileNotFoundError:
+            for operation in (audio.measure_wav, master):
+                with self.subTest(reader=operation.__name__):
+                    self.assert_path_free(lambda: operation(missing), rig_code="AUDIO_INPUT")
+            with self.subTest(step="existing destination"):
+                self.assert_path_free(lambda: master(source, source), rig_code="AUDIO_DESTINATION")
+            with self.subTest(step="staging"):
+                self.assert_path_free(lambda: master(source, source/"out.wav"), rig_code="AUDIO_OUTPUT")
+            with self.subTest(step="publication"), patch(
+                    "atomic_publish._rename_no_replace", side_effect=self.host_error(errno.EACCES)(output)):
+                self.assert_path_free(lambda: master(source), rig_code="AUDIO_OUTPUT")
+        self.assertEqual(list(self.private.iterdir()), [source])
+
+    def test_wav_fallback_path_provider_errors_are_path_free(self):
+        failure = self.host_error(errno.EIO)
+        path = self.private/"fallback.wav"
+
+        class Location:
+            def __fspath__(self):
+                raise failure(path)
+
+        try:
+            (self.private/"primary.wav").read_bytes()
+        except FileNotFoundError:
+            with self.subTest(step="measure input"):
+                self.assert_path_free(lambda: audio.measure_wav(Location()), rig_code="AUDIO_INPUT")
+            with self.subTest(step="master input"):
+                self.assert_path_free(lambda: audio.master_wav(Location(), path, ceiling_dbfs=-1),
+                                      rig_code="AUDIO_INPUT")
+            with self.subTest(step="master destination"):
+                self.assert_path_free(lambda: audio.master_wav(path, Location(), ceiling_dbfs=-1),
+                                      rig_code="AUDIO_DESTINATION")
 
     def test_mix_missing_source_keeps_reason_and_previous_output(self):
         source = self.private/"cue.wav"

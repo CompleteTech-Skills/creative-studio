@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from array import array
 from contextlib import ExitStack, contextmanager, suppress
+from functools import wraps
 import io
 import json
 import math
@@ -508,9 +509,30 @@ def check_wav_path(raw, *, destination=False):
     return raw
 
 
+def _wav_path(value, *, destination=False):
+    try:
+        raw = os.fspath(value)
+    except (OSError, RuntimeError, ValueError):
+        # A path provider's diagnostic can include the private filename.
+        raw = None
+    return Path(check_wav_path(raw, destination=destination))
+
+
+def _path_free_wav_errors(function):
+    """Keep only the audio diagnostic, even inside a caller's fallback handler."""
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except RigError as error:
+            error.__context__ = error.__cause__ = None
+            raise
+    return guarded
+
+
 def _with_wave(path, use):
     """Open one local WAV without following links and pass its signal to use()."""
-    path = Path(check_wav_path(os.fspath(path)))
+    path = _wav_path(path)
     failure = 'The input is missing, linked, not a regular file or cannot be read.'
     try:
         # Resolving a missing or non-directory component followed by ".."
@@ -545,7 +567,6 @@ def _with_wave(path, use):
             raise
     except (OSError, RuntimeError, ValueError):
         pass
-    # Raised outside the handlers, so no local path survives in the error's context.
     raise RigError('AUDIO_INPUT', failure, stage='production-audio')
 
 
@@ -554,6 +575,7 @@ def _shape(signal):
             'sample_count': signal.count}
 
 
+@_path_free_wav_errors
 def measure_wav(path):
     """Read-only levels of one 16-bit PCM WAV."""
     return _with_wave(path, lambda signal: {'ok': True, 'version': VERSION, **_shape(signal),
@@ -572,12 +594,13 @@ def audio_stage(parent):
             directory.cleanup()
 
 
+@_path_free_wav_errors
 def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
     """Write a mastered copy to a new file; the input is never changed."""
     from atomic_publish import _rename_no_replace, _validate_publication_path
     settings = mastering_settings(target_lufs, ceiling_dbfs)
     _need(settings is not None, 'AUDIO_SETTINGS', 'Give a loudness target, a peak ceiling or both.')
-    destination = Path(check_wav_path(os.fspath(destination), destination=True))
+    destination = _wav_path(destination, destination=True)
     try:
         encoded = _validate_publication_path(destination)
     except ValueError:
