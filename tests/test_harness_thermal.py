@@ -70,6 +70,26 @@ class ThermalTests(unittest.TestCase):
                                              min_boundary_gap_m=minimum))
                     self.assertEqual(result.choked, choked)
 
+    def test_fully_packed_fins_rejected(self):
+        with self.assertRaises(ValueError):
+            evaluate(sample(width_m=0.003, fin_count=5, fin_thickness_m=0.0006))
+        result = evaluate(sample(width_m=0.003000001, fin_count=5,
+                                 fin_thickness_m=0.0006))
+        self.assertGreater(result.gap_m, 0)
+
+    def test_radiation_junction_at_boundary(self):
+        for power, overheated in ((0.98760345125098 - 1e-10, False),
+                                  (0.98760345125098, False),
+                                  (0.98760345125098 + 1e-10, True)):
+            with self.subTest(power=power):
+                result = evaluate(sample(width_m=0.125, length_m=0.125,
+                                         fin_count=4, fin_thickness_m=0.001953125,
+                                         fin_height_m=0, convection_w_m2k=0,
+                                         emissivity=1, ambient_c=25, power_w=power,
+                                         junction_case_c_w=0, case_sink_c_w=0,
+                                         max_junction_c=35))
+                self.assertEqual(result.overheated, overheated)
+
     def test_junction_at_boundary(self):
         # A flat plate with 1 W/K conductance rises by 0.2 degrees at 0.2 W.
         for limit, overheated in ((0.3 - 1e-12, True), (0.3, False),

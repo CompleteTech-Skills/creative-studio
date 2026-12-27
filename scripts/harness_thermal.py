@@ -54,9 +54,11 @@ def evaluate(spec: FinArray) -> ThermalResult:
             raise ValueError(f'{field.name} must be finite')
     if not isinstance(spec.fin_count, int) or spec.fin_count < 2:
         raise ValueError('fin_count must be an integer of at least two')
+    # The packed width and its subtraction can each round at the array scale.
     if (spec.width_m <= 0 or spec.length_m <= 0 or spec.fin_thickness_m <= 0
             or spec.fin_height_m < 0 or spec.conductivity_w_mk <= 0
-            or spec.fin_count * spec.fin_thickness_m >= spec.width_m):
+            or spec.width_m - spec.fin_count * spec.fin_thickness_m
+            <= 2 * math.ulp(spec.width_m)):
         raise ValueError('invalid fin dimensions or conductivity')
     if (spec.convection_w_m2k < 0 or not 0 <= spec.emissivity <= 1
             or (spec.convection_w_m2k == 0 and spec.emissivity == 0)
@@ -82,7 +84,8 @@ def evaluate(spec: FinArray) -> ThermalResult:
 
     def losses(delta):
         convection = conductance * delta
-        radiation = radiation_factor * ((ambient_k + delta) ** 4 - ambient_k ** 4)
+        radiation = radiation_factor * delta * (2 * ambient_k + delta) * (
+            (ambient_k + delta) ** 2 + ambient_k ** 2)
         return convection, radiation
 
     if spec.power_w:
