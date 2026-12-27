@@ -57,8 +57,11 @@ The 2D import receipt retains the complete bridge manifest and original frame
 hashes, so the lineage survives the existing archive/export workflow.
 
 The renderer is the existing native CPU triangle z-buffer: it uses material base
-colors, a fixed ambient/diffuse light and an sRGB output transfer. It does not
-claim texture shading, physically based rendering or Blender equivalence.
+colors, a fixed ambient/diffuse light and an sRGB output transfer. It samples
+embedded base-color textures with nearest filtering on TEXCOORD_0 when present
+and when the texture binding has no extensions. Other UV sets and texture
+transforms are not sampled. Mask cutouts and depth-ordered blends are supported;
+this is not full physically based rendering or Blender equivalence.
 `verify` checks exact artifact/source bindings and decoded image dimensions; it
 is not a visual verdict or an independent re-render. Subjective identity, motion,
 style and extraction quality still require the normal review workflow.

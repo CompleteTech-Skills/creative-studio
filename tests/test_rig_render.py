@@ -52,6 +52,36 @@ class TexturePreviewTests(unittest.TestCase):
         return self.Mesh(name,points,self.triangles,material,{'TEXCOORD_0':self.uv})
     def render(self):
         return np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',transparent=True))
+    def test_constant_uv_repeat_keeps_mask_surface_uniform(self):
+        self.geometry.samplers=[{}]
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK')]
+        card=self.card('card',0,0)
+        card.attributes['TEXCOORD_0']=np.tile([1.,0.],(4,1))
+        self.geometry.meshes=[card]
+        image=self.render()
+        self.assertTrue(np.all(image[13, 12:88, 3]==255))
+        self.assertGreater(image[13,87,0],200)
+
+    def test_blend_over_untextured_opaque_ignores_factor_alpha(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,.5],baseColorTexture=dict(index=0)),alphaMode='BLEND'),
+                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,0]))]
+        front=self.card('front',1,0);back=self.card('back',0,1)
+        for meshes in ([front,back],[back,front]):
+            self.geometry.meshes=meshes
+            pixel=self.render()[49,30]
+            self.assertGreater(pixel[0],100);self.assertGreater(pixel[2],100);self.assertEqual(pixel[3],255)
+
+    def test_blend_just_in_front_of_opaque_at_close_depth(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND'),
+                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
+        front=self.card('front',.30000001,0);back=self.card('back',.3,1)
+        for meshes in ([front,back],[back,front]):
+            self.geometry.meshes=meshes
+            image=np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',transparent=True,
+                                                bounds=[[-1,-1,-1],[1,1,1]]))
+            pixel=image[49,30]
+            self.assertGreater(pixel[0],100);self.assertGreater(pixel[2],100);self.assertEqual(pixel[3],255)
+
     def test_mask_texture_holes_and_cutoff_equality(self):
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,1],baseColorTexture=dict(index=0)),alphaMode='MASK',alphaCutoff=1),
                                  dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]

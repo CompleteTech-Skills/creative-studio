@@ -27,7 +27,7 @@ MAX_VERTEX_SAMPLES=2_000_000
 
 RENDERER = {
     'name': 'native-cpu-triangle-z-buffer',
-    'materials': 'linear baseColorFactor converted to sRGB; no texture shading',
+    'materials': 'linear baseColorFactor with nearest embedded base-color texture sampling on TEXCOORD_0 when supported, converted to sRGB',
     'lighting': 'fixed ambient 0.30 plus diffuse 0.70 from normalized [-1,2,3]',
     'transparent': True,
     'review_status': 'pending',

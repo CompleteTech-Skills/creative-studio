@@ -54,7 +54,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     if not transparent:
         top=np.array([17,26,39]);bottom=np.array([32,48,63])
         rgba[:,:,:3]=(top[None,None,:]+(bottom-top)[None,None,:]*np.linspace(0,1,height)[:,None,None]).astype(np.uint8);rgba[:,:,3]=255
-    depth=np.full((height,width),-np.inf,dtype=np.float32);light=unit([-1,2,3])
+    depth=np.full((height,width),-np.inf,dtype=np.float64);light=unit([-1,2,3])
     # Decode each referenced image at most once, after enforcing the same pixel
     # and aggregate working-memory limits used during texture admission.
     textures={}; total_pixels=0; textured=False; opaque=[]; blended=[]
@@ -125,7 +125,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                 alpha=np.full(wa.shape,base[3],dtype=float)
                 if texture is not None:
                     uv=mesh.attributes['TEXCOORD_0'][triangle]
-                    coords=wa[:,:,None]*uv[0]+wb[:,:,None]*uv[1]+wc[:,:,None]*uv[2]
+                    coords=uv[0]+wb[:,:,None]*(uv[1]-uv[0])+wc[:,:,None]*(uv[2]-uv[0])
                     u=wrap(coords[:,:,0],sampler.get('wrapS',10497));v=wrap(coords[:,:,1],sampler.get('wrapT',10497))
                     h,w=texture.shape[:2];tx=np.minimum((u*w).astype(int),w-1);ty=np.minimum((v*h).astype(int),h-1)
                     sample=texture[ty,tx].astype(float)/255
@@ -138,7 +138,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                 mode=material.get('alphaMode','OPAQUE')
                 if mode=='MASK':
                     mask &= alpha>=material.get('alphaCutoff',.5);alpha[:]=1
-                elif mode=='OPAQUE' and texture is not None:alpha[:]=1
+                elif mode=='OPAQUE':alpha[:]=1
                 yield (slice(ty0,ty1+1),slice(tx0,tx1+1)),z,mask,color,alpha
 
     for item in opaque:

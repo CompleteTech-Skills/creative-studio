@@ -47,6 +47,30 @@ class Rig2DBridgeTests(unittest.TestCase):
         data=hatch.manifest(self.run)
         hatch.record_base_review(self.run,data,'Synthetic gate setup; no production visual approval.',True)
 
+    def test_textured_bridge_verification_and_import_preserve_renderer_description(self):
+        from io import BytesIO
+        from rig_models import TextureImage
+        from test_rig_skinning import test_geometry
+
+        geometry=test_geometry()
+        image=Image.new('RGBA',(1,1),(255,0,0,255));encoded=BytesIO();image.save(encoded,format='PNG')
+        geometry.images=[TextureImage('red.png','image/png',encoded.getvalue())]
+        geometry.textures=[dict(source=0)]
+        geometry.meshes[0].attributes['TEXCOORD_0']=np.zeros((4,2))
+        geometry.materials[0]['pbrMetallicRoughness']=dict(baseColorTexture=dict(index=0))
+        with patch('rig_test_helpers.test_geometry',return_value=geometry):
+            self.rig=fixture(self.home,name='textured')
+        result=self.render('textured-bridge',job='base',camera='front')
+        info=bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+        self.assertIn('TEXCOORD_0',info['renderer']['materials'])
+        self.assertIn('nearest',info['renderer']['materials'])
+        with Image.open(Path(result['path'])/info['frames'][0]['path']) as frame:
+            pixels=np.asarray(frame)
+            self.assertTrue(np.any((pixels[:,:,0]>100)&(pixels[:,:,1]==0)&(pixels[:,:,3]==255)))
+        bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='Textured fixture.')
+        receipt=hatch.job_for(hatch.manifest(self.run),'base')['import_receipt']
+        self.assertEqual(receipt['rig_2d_bridge']['manifest']['renderer'],info['renderer'])
+
     def test_base_import_uses_admitted_descriptor_and_verified_inputs(self):
         import source_interface
 
