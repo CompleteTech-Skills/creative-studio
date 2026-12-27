@@ -17,6 +17,10 @@ def _cross(a, b, c):
     return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
 
 
+def _orientation_tolerance(a, b):
+    return _EPS * math.hypot(b[0]-a[0], b[1]-a[1])
+
+
 def _area(poly):
     origin = poly[0]
     return math.fsum(_cross(origin, a, b) for a, b in zip(poly, poly[1:]+poly[:1])) / 2
@@ -28,7 +32,7 @@ def _bounds(poly):
 
 
 def _on_segment(a, b, p):
-    return (abs(_cross(a, b, p)) <= _EPS and
+    return (abs(_cross(a, b, p)) <= _orientation_tolerance(a, b) and
             min(a[0], b[0])-_EPS <= p[0] <= max(a[0], b[0])+_EPS and
             min(a[1], b[1])-_EPS <= p[1] <= max(a[1], b[1])+_EPS)
 
@@ -36,8 +40,9 @@ def _on_segment(a, b, p):
 def _segments_intersect(a, b, c, d):
     ab_c, ab_d = _cross(a, b, c), _cross(a, b, d)
     cd_a, cd_b = _cross(c, d, a), _cross(c, d, b)
-    if ((ab_c > _EPS and ab_d < -_EPS or ab_c < -_EPS and ab_d > _EPS) and
-            (cd_a > _EPS and cd_b < -_EPS or cd_a < -_EPS and cd_b > _EPS)):
+    ab_tol, cd_tol = _orientation_tolerance(a, b), _orientation_tolerance(c, d)
+    if ((ab_c > ab_tol and ab_d < -ab_tol or ab_c < -ab_tol and ab_d > ab_tol) and
+            (cd_a > cd_tol and cd_b < -cd_tol or cd_a < -cd_tol and cd_b > cd_tol)):
         return True
     return any((_on_segment(a,b,c), _on_segment(a,b,d),
                 _on_segment(c,d,a), _on_segment(c,d,b)))
@@ -71,7 +76,8 @@ def _prepare(points):
                 changed = True
                 break
     area = _area(poly)
-    if abs(area) <= _EPS:
+    x1, y1, x2, y2 = _bounds(poly)
+    if abs(area) <= _EPS * max(x2-x1, y2-y1):
         raise ValueError('polygon has zero area')
     if area < 0:
         poly.reverse()
@@ -84,10 +90,11 @@ def _triangles(poly):
     while len(vertices) > 3:
         for i, b in enumerate(vertices):
             a, c = vertices[i-1], vertices[(i+1) % len(vertices)]
-            if _cross(a, b, c) <= _EPS:
+            if _cross(a, b, c) <= _orientation_tolerance(a, b):
                 continue
-            if any(_cross(a,b,p) >= -_EPS and _cross(b,c,p) >= -_EPS and
-                   _cross(c,a,p) >= -_EPS for j, p in enumerate(vertices)
+            if any(_cross(a,b,p) >= -_orientation_tolerance(a,b) and
+                   _cross(b,c,p) >= -_orientation_tolerance(b,c) and
+                   _cross(c,a,p) >= -_orientation_tolerance(c,a) for j, p in enumerate(vertices)
                    if j not in (i-1 if i else len(vertices)-1, i, (i+1)%len(vertices))):
                 continue
             result.append((a, b, c))
@@ -169,10 +176,13 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
         total_area += _area(poly)
         variants = []
         for angle in angles:
-            rad = math.radians(angle % 360)
-            c, s = math.cos(rad), math.sin(rad)
-            c = 0.0 if abs(c) < _EPS else c
-            s = 0.0 if abs(s) < _EPS else s
+            normalized = angle % 360
+            if normalized in (0, 90, 180, 270):
+                c, s = ((1.0, 0.0), (0.0, 1.0),
+                        (-1.0, 0.0), (0.0, -1.0))[int(normalized // 90)]
+            else:
+                rad = math.radians(normalized)
+                c, s = math.cos(rad), math.sin(rad)
             rotated = [(x*c-y*s, x*s+y*c) for x,y in poly]
             bounds = _bounds(rotated)
             if bounds[2]-bounds[0] <= width-2*margin+_EPS and bounds[3]-bounds[1] <= height-2*margin+_EPS:
@@ -184,7 +194,12 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
             occupied = sheets[sheet_index] if sheet_index < len(sheets) else []
             streams = []
             for order, (angle, rotated, bounds) in enumerate(variants):
-                xs, ys = {margin-bounds[0]}, {margin-bounds[1]}
+                dx, dy = margin-bounds[0], margin-bounds[1]
+                if dx+bounds[0] < margin-_EPS:
+                    dx = math.nextafter(dx, math.inf)
+                if dy+bounds[1] < margin-_EPS:
+                    dy = math.nextafter(dy, math.inf)
+                xs, ys = {dx}, {dy}
                 for existing, _ in occupied:
                     for px, py in existing:
                         for qx, qy in rotated:
@@ -205,6 +220,8 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
                     break
             if chosen:
                 break
+        if chosen is None:
+            raise ValueError('no representable placement for part: ' + ident)
         sheet_index, angle, dx, dy, placed, triangles = chosen
         if sheet_index == len(sheets):
             sheets.append([])

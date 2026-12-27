@@ -1,4 +1,5 @@
 """Placement contracts for pre-compensated simple polygons."""
+import math
 import subprocess
 import sys
 import tracemalloc
@@ -75,6 +76,44 @@ class NestTests(unittest.TestCase):
         self.assertEqual(result['sheets_used'], 1)
         self.assertAlmostEqual(result['material_utilization_pct'], 100)
         self.assertEqual(result['placements'][0]['polygon'], rect(1, 1))
+
+    def test_small_corners_and_area_survive(self):
+        poly = [(0, 0), (.00002, 0), (.00002, .00002),
+                (.0001, .0001), (0, .0001)]
+        result = nest([{'id': 'corner', 'polygon': poly}], .0001, .0001)
+        self.assertEqual(result['placements'][0]['polygon'], poly)
+        self.assertAlmostEqual(result['material_utilization_pct'], 52)
+        self.assertTrue(polygons_overlap(poly, [(.000015, .000002),
+                                                (.000019, .000002),
+                                                (.000019, .000006),
+                                                (.000015, .000006)]))
+
+    def test_translated_margin_and_exhausted_search(self):
+        n = 100000000
+        square = [(n+x, n+y) for x, y in rect(1, 1)]
+        placement = nest([{'id': 'square', 'polygon': square}], 2, 2,
+                         margin=.1)['placements'][0]
+        for x, y in placement['polygon']:
+            self.assertGreaterEqual(x, .1 - 1e-9)
+            self.assertLessEqual(x, 1.9 + 1e-9)
+            self.assertGreaterEqual(y, .1 - 1e-9)
+            self.assertLessEqual(y, 1.9 + 1e-9)
+        with patch('cad_sheet_nest._candidate_stream', return_value=iter(())):
+            with self.assertRaisesRegex(ValueError, 'placement'):
+                nest([{'id': 'square', 'polygon': square}], 2, 2)
+
+    def test_small_rotation_transform_replays(self):
+        n = 100000000
+        square = [(n+x, n+y) for x, y in rect(1, 1)]
+        for angle in (1e-8, 90 + 1e-8, 180 + 1e-8, 270 + 1e-8):
+            with self.subTest(angle=angle):
+                placement = nest([{'id': 'square', 'polygon': square}], 2, 2,
+                                 rotations=[angle])['placements'][0]
+                radians = math.radians(placement['rotation'] % 360)
+                c, s = math.cos(radians), math.sin(radians)
+                dx, dy = placement['translation']
+                replay = [(x*c-y*s+dx, x*s+y*c+dy) for x, y in square]
+                self.assertEqual(placement['polygon'], replay)
 
     def test_candidates_use_bounded_memory(self):
         large = [(100*i, 10000*i*i) for i in range(24)]
