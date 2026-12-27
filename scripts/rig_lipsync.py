@@ -1,0 +1,134 @@
+"""Offline audio-only mouth motion from bounded PCM WAV files.
+
+This is an energy, spectral-band and zero-crossing heuristic, not phoneme
+recognition: tones, music, noise, accents and recording levels can be
+misclassified. It does not align words, infer geometry or judge performance.
+Only authored viseme and optional jaw-open morph bindings are used. The caller
+should review and edit the result for the intended character and dialogue.
+"""
+from __future__ import annotations
+
+import math
+import wave
+
+import numpy as np
+
+from rig_animation import clip_from_poses
+from rig_errors import RigError, require
+from rig_facial import VISEMES, expression_catalog
+from rig_skeleton import neutral_pose
+
+_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _read_pcm(path, duration_limit):
+    try:
+        with wave.open(str(path), 'rb') as source:
+            channels, width, rate, count = (source.getnchannels(), source.getsampwidth(),
+                                             source.getframerate(), source.getnframes())
+            require(source.getcomptype() == 'NONE' and channels in (1, 2) and width in (1, 2, 3, 4)
+                    and 0 < rate <= 192000 and 0 < count <= duration_limit * rate
+                    and count * channels * width <= _MAX_BYTES,
+                    'RIG_LIPSYNC_AUDIO', 'WAV must be bounded nonempty mono or stereo PCM.')
+            raw = source.readframes(count)
+            require(len(raw) == count * channels * width, 'RIG_LIPSYNC_AUDIO', 'WAV PCM data is truncated.')
+    except (wave.Error, EOFError, OSError) as exc:
+        raise RigError('RIG_LIPSYNC_AUDIO', 'Cannot read PCM WAV: ' + str(exc)) from exc
+    if width == 1:
+        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128) / 128
+    elif width == 3:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+        values = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)
+        samples = ((values ^ 0x800000) - 0x800000).astype(np.float64) / 8388608
+    else:
+        samples = np.frombuffer(raw, dtype={2: '<i2', 4: '<i4'}[width]).astype(np.float64) / (2 ** (8 * width - 1))
+    return samples.reshape(-1, channels), rate
+
+
+def _bindings(rig):
+    catalog = expression_catalog(rig)['controls']
+    authored = rig.manifest['facial']['expressions']
+    meshes = rig.geometry.meshes
+    result = {}
+    for semantic in ['viseme-' + v for v in VISEMES] + ['jaw-open']:
+        control = authored.get(semantic, catalog.get(semantic))
+        if not control:
+            continue
+        require(not control['bones'], 'RIG_LIPSYNC_BINDING', 'Lip sync requires morph-only authored controls.')
+        targets = []
+        for target, weight in control['morphs'].items():
+            qualifier, name = target.split('::', 1) if '::' in target else (None, target)
+            matches = [(m.id, name, weight) for m in meshes if name in m.morphs and (qualifier is None or m.id == qualifier)]
+            require(matches and math.isfinite(weight) and 0 <= weight <= 1, 'RIG_LIPSYNC_BINDING',
+                    'Lip sync morph bindings must exist and have weights in [0,1].')
+            targets.extend(matches)
+        if targets:
+            result[semantic] = targets
+    require('viseme-sil' in result and any('viseme-' + v in result for v in VISEMES if v != 'sil'),
+            'RIG_LIPSYNC_BINDING', 'Lip sync needs authored silence and at least one speech viseme morph.')
+    owners = [pair[:2] for targets in result.values() for pair in targets]
+    require(len(owners) == len(set(owners)), 'RIG_LIPSYNC_BINDING', 'Lip sync controls cannot share a morph target.')
+    return result
+
+
+def _features(window, rate):
+    rms = float(np.sqrt(np.mean(window * window)))
+    activity = min(1., max(0., (rms - .008) / .16))
+    if not activity:
+        return activity, np.zeros(4)
+    spectrum = np.abs(np.fft.rfft(window * np.hanning(len(window))[:, None], axis=0)) ** 2
+    frequencies = np.fft.rfftfreq(len(window), 1 / rate)
+    power = spectrum.sum(axis=1)
+    total = float(power.sum()) + 1e-20
+    low = float(power[frequencies < 700].sum()) / total
+    high = float(power[frequencies >= 2000].sum()) / total
+    crossings = float(np.mean((window[1:] >= 0) != (window[:-1] >= 0))) if len(window) > 1 else 0.
+    # Broad overlapping categories, not estimates of actual spoken phonemes.
+    scores = np.array([.15 + low, .2 + max(0., 1 - low - high),
+                       .05 + 2 * high + crossings, .1 + max(0., .25 - rms)])
+    return activity, scores / scores.sum()
+
+
+def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
+    """Build a validated clip with exact sample-count duration at integer FPS.
+
+    Analysis uses 30 ms windows centered on frame times, with per-channel power
+    (so opposite-polarity stereo does not cancel). A causal 60 ms envelope
+    smooths categories and decays through silence. Partial bindings are allowed;
+    missing categories are omitted, never synthesized. Input is limited to 64
+    MiB, two channels, 192 kHz and the rig's animation duration/key budgets.
+    """
+    limits = rig.manifest.get('limits')
+    from rig_contracts import DEFAULT_LIMITS
+    limits = limits or DEFAULT_LIMITS
+    require(type(fps) is int and 1 <= fps <= min(60, limits['fps']), 'RIG_LIPSYNC_FPS', 'FPS must be a supported positive integer.')
+    bindings = _bindings(rig)
+    samples, rate = _read_pcm(audio, min(120, limits['duration']))
+    duration = len(samples) / rate
+    count = math.ceil(duration * fps)
+    times = [i / fps for i in range(count) if i / fps < duration] + [duration]
+    require(len(times) * max(1, len({m for targets in bindings.values() for m, _, _ in targets})) <= limits['keyframes'],
+            'RIG_LIMIT_KEYFRAMES', 'Lip sync exceeds the clip key budget.')
+    state = np.zeros(4)
+    poses = []
+    previous = 0.
+    half = max(1, round(rate * .015))
+    for time in times:
+        center = min(len(samples) - 1, int(time * rate))
+        window = samples[max(0, center - half):min(len(samples), center + half)]
+        activity, scores = _features(window, rate)
+        target = activity * scores
+        alpha = 1. if not poses else 1 - math.exp(-(time - previous) / .06)
+        state += alpha * (target - state)
+        state[state < 1e-5] = 0.
+        strength = min(1., float(state.sum()))
+        amounts = {'viseme-sil': 1 - strength, 'viseme-oh': float(state[0]),
+                   'viseme-aa': float(state[1]), 'viseme-SS': float(state[2]),
+                   'viseme-PP': float(state[3]), 'jaw-open': min(1., float(state[0] + state[1]))}
+        pose = neutral_pose(rig.skeleton)
+        for semantic, targets in bindings.items():
+            for mesh, name, weight in targets:
+                pose['morphs'].setdefault(mesh, {})[name] = amounts.get(semantic, 0.) * weight
+        poses.append(pose)
+        previous = time
+    return clip_from_poses(rig, identifier, times, poses, fps=fps)

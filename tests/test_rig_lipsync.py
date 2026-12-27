@@ -1,0 +1,124 @@
+import math
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import numpy as np
+from rig_animation import validate_animation
+from rig_errors import RigError
+from rig_facial import VISEMES, create_morph_target
+from rig_lipsync import generate_lipsync
+from rig_test_helpers import fixture
+
+
+class LipSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.rig = fixture(self.temp.name)
+        mesh = self.rig.geometry.meshes[0]
+        for name in (*VISEMES, 'jawOpen'):
+            mesh = create_morph_target(mesh, 'viseme_' + name if name != 'jawOpen' else name,
+                                       deltas=np.zeros_like(mesh.positions))
+        self.rig.geometry.meshes[0] = mesh
+        self.path = Path(self.temp.name) / 'audio.wav'
+
+    def wav(self, samples, rate=8000, channels=1):
+        data = np.asarray(samples, dtype='<i2')
+        with wave.open(str(self.path), 'wb') as out:
+            out.setnchannels(channels); out.setsampwidth(2); out.setframerate(rate)
+            out.writeframes(data.tobytes())
+        return len(data) / channels / rate
+
+    def tracks(self, clip):
+        mesh = self.rig.geometry.meshes[0]
+        track = next(t for t in clip['tracks'] if t['target'] == mesh.id and t['path'] == 'weights')
+        return track, {name: i for i, name in enumerate(mesh.morphs)}
+
+    def test_silence_and_fractional_endpoint(self):
+        duration = self.wav(np.zeros(2101))
+        clip = generate_lipsync(self.rig, self.path, fps=24)
+        validate_animation(self.rig, clip)
+        self.assertEqual(clip['duration'], duration)
+        track, names = self.tracks(clip)
+        self.assertEqual(track['times'][-1], duration)
+        for row in track['values']:
+            self.assertEqual(row[names['viseme_sil']], 1.)
+            self.assertEqual(row[names['jawOpen']], 0.)
+            self.assertTrue(all(row[names['viseme_' + v]] == 0 for v in VISEMES if v != 'sil'))
+
+    def test_tone_bursts_stereo_decay_and_repeatability(self):
+        rate = 8000
+        t = np.arange(rate) / rate
+        burst = np.where((t >= .15) & (t < .45), .7 * np.sin(2 * math.pi * 300 * t), 0)
+        stereo = np.column_stack((burst, -burst))
+        self.wav((stereo * 32767).astype('<i2').reshape(-1), channels=2)
+        first = generate_lipsync(self.rig, self.path, fps=24)
+        second = generate_lipsync(self.rig, self.path, fps=24)
+        self.assertEqual(first['tracks'], second['tracks'])
+        track, names = self.tracks(first)
+        jaw = [row[names['jawOpen']] for row in track['values']]
+        sil = [row[names['viseme_sil']] for row in track['values']]
+        self.assertGreater(max(jaw), .1)
+        self.assertLess(jaw[-1], .001)
+        self.assertGreater(sil[-1], .999)
+        self.assertTrue(all(0 <= v <= 1 for row in track['values'] for name, i in names.items()
+                            if name.startswith('viseme_') or name == 'jawOpen' for v in [row[i]]))
+
+    def test_spectral_bands_produce_different_shapes(self):
+        rate = 8000
+        t = np.arange(rate // 2) / rate
+        peaks = []
+        for frequency in (250, 2800):
+            self.wav((.6 * 32767 * np.sin(2 * math.pi * frequency * t)).astype('<i2'))
+            clip = generate_lipsync(self.rig, self.path)
+            track, names = self.tracks(clip)
+            row = track['values'][len(track['values']) // 2]
+            peaks.append((row[names['viseme_oh']], row[names['viseme_SS']]))
+        self.assertGreater(peaks[0][0], peaks[1][0])
+        self.assertGreater(peaks[1][1], peaks[0][1])
+
+    def test_pcm_widths_and_truncated_input(self):
+        for width, zero in ((1, b'\x80'), (2, b'\x00' * 2),
+                            (3, b'\x00' * 3), (4, b'\x00' * 4)):
+            with self.subTest(width=width):
+                with wave.open(str(self.path), 'wb') as out:
+                    out.setnchannels(1); out.setsampwidth(width); out.setframerate(8000)
+                    out.writeframes(zero * 1000)
+                clip = generate_lipsync(self.rig, self.path)
+                track, names = self.tracks(clip)
+                self.assertTrue(all(row[names['viseme_sil']] == 1 for row in track['values']))
+        self.path.write_bytes(self.path.read_bytes()[:-20])
+        with self.assertRaises(RigError):
+            generate_lipsync(self.rig, self.path)
+
+    def test_authored_qualified_binding_and_partial_catalog(self):
+        mesh = self.rig.geometry.meshes[0]
+        self.rig.manifest['facial']['expressions']['viseme-aa'] = dict(
+            schema_version=1, morphs={mesh.id + '::viseme_aa': .5}, bones={}, incompatible=[])
+        self.wav((np.sin(2 * math.pi * 1000 * np.arange(4000) / 8000) * 25000).astype('<i2'))
+        track, names = self.tracks(generate_lipsync(self.rig, self.path))
+        self.assertTrue(any(0 < row[names['viseme_aa']] <= .5 for row in track['values']))
+        for name in list(mesh.morphs):
+            if name.startswith('viseme_') and name not in ('viseme_sil', 'viseme_aa'):
+                del mesh.morphs[name]
+        validate_animation(self.rig, generate_lipsync(self.rig, self.path))
+
+    def test_missing_bindings_rejected(self):
+        self.rig.geometry.meshes[0].morphs.clear()
+        self.wav(np.zeros(1000))
+        with self.assertRaises(RigError):
+            generate_lipsync(self.rig, self.path)
+
+    def test_bad_audio_and_fps_rejected(self):
+        self.wav(np.zeros(100))
+        for fps in (0, 61, 1.5, True):
+            with self.subTest(fps=fps), self.assertRaises(RigError):
+                generate_lipsync(self.rig, self.path, fps=fps)
+        self.wav([])
+        with self.assertRaises(RigError):
+            generate_lipsync(self.rig, self.path)
