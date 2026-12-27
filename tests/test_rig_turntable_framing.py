@@ -47,6 +47,27 @@ class TurntableFramingTests(unittest.TestCase):
         self.assertEqual(view['world_to_camera'][0][:3], (1, 0, 0))
         self.assertEqual(view['world_to_camera'][1][:3], (0, 1, 0))
 
+    def test_evaluated_skin_positions(self):
+        import numpy as np
+        from rig_skinning import evaluate_deformation
+        from test_rig_skinning import bound_fixture
+
+        positions = evaluate_deformation(bound_fixture())['strip']['positions']
+        self.assertEqual(positions.dtype, np.float64)
+        self.assertEqual(frame_turntable([positions]), frame_turntable([positions.tolist()]))
+        for value in (np.bool_(True), np.float64('inf'), np.float64(1_000_001)):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                frame_turntable([[(value, 0, 0), (1, 1, 1)]])
+
+    def test_top_down_ignores_height(self):
+        with self.assertRaisesRegex(ValueError, 'zero extent'):
+            frame_turntable([[(0, 0, 0), (0, 1, 0)]], elevation_deg=90)
+        result = frame_turntable([[(1, 0, 0), (1, 100, 0)]], elevation_deg=90)
+        for view in result['views']:
+            up = view['world_to_camera'][1]
+            self.assertEqual(up[1], 0.0)
+            self.assertEqual(up[0] + up[3], up[0] + 100 * up[1] + up[3])
+
     def test_invalid_inputs(self):
         pose = [[(0, 0, 0), (1, 1, 1)]]
         for kwargs in ({'width': 0}, {'height': -1}, {'width': True}, {'width': 1.5},

@@ -6,6 +6,7 @@ Pixel coordinates refer to cell edges, with the origin at the top left.
 This module does not evaluate poses, render, or publish bridge artifacts.
 """
 import math
+from numbers import Real
 
 MAX_VERTEX_SAMPLES = 2_000_000
 MAX_POSES = 4096
@@ -40,10 +41,12 @@ def frame_turntable(poses, *, directions=8, elevation_deg=30, width=256, height=
                 count += 1
                 if len(points) >= MAX_VERTEX_SAMPLES:
                     raise ValueError('too many vertex samples')
-                if len(point) != 3 or any(type(v) not in (int, float) or not math.isfinite(v)
-                                          or abs(v) > MAX_COORDINATE for v in point):
+                if len(point) != 3 or any(isinstance(v, bool) or not isinstance(v, Real) for v in point):
                     raise ValueError('vertices must be bounded finite XYZ triples')
-                points.append(tuple(point))
+                point = tuple(float(v) for v in point)
+                if any(not math.isfinite(v) or abs(v) > MAX_COORDINATE for v in point):
+                    raise ValueError('vertices must be bounded finite XYZ triples')
+                points.append(point)
             if not count:
                 raise ValueError('poses must not be empty')
     except (TypeError, OverflowError) as error:
@@ -53,7 +56,7 @@ def frame_turntable(poses, *, directions=8, elevation_deg=30, width=256, height=
 
     names = ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
     elevation = math.radians(elevation_deg)
-    se, ce = math.sin(elevation), math.cos(elevation)
+    se, ce = (1.0, 0.0) if elevation_deg == 90 else (math.sin(elevation), math.cos(elevation))
     bases = []
     xmin = xmax = ymin = ymax = 0.0  # Include the ground pivot even outside the geometry.
     for index in range(directions):
