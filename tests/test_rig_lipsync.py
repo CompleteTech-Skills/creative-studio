@@ -1,3 +1,5 @@
+from copy import deepcopy
+from unittest.mock import patch
 import math
 import struct
 import tempfile
@@ -40,6 +42,47 @@ class LipSyncTests(unittest.TestCase):
         mesh = self.rig.geometry.meshes[0]
         track = next(t for t in clip['tracks'] if t['target'] == mesh.id and t['path'] == 'weights')
         return track, {name: i for i, name in enumerate(mesh.morphs)}
+
+    def assert_key_budget(self, expected):
+        limits = self.rig.manifest['limits']
+        limits['keyframes'] = sum(expected)
+        clip = generate_lipsync(self.rig, self.path, fps=24)
+        self.assertEqual([len(track['times']) for track in clip['tracks']], expected)
+        limits['keyframes'] -= 1
+        with patch('rig_lipsync.neutral_pose', side_effect=AssertionError('Pose created before budget check')) as pose:
+            with self.assertRaises(RigError) as error:
+                generate_lipsync(self.rig, self.path, fps=24)
+            self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_KEYFRAMES')
+            pose.assert_not_called()
+
+    def test_split_mesh_key_budget(self):
+        self.wav(np.zeros(8000))
+        face = self.rig.geometry.meshes[0]
+        speech = deepcopy(face)
+        speech.id = 'speech'
+        speech.morphs = {'viseme_aa': face.morphs.pop('viseme_aa')}
+        speech.morph_defaults = {}
+        self.rig.geometry.meshes.append(speech)
+        self.assert_key_budget([25])
+        speech.morph_defaults['viseme_aa'] = .5
+        self.assert_key_budget([25, 2])
+        self.wav([0] * 4000 + [16000] * 1000 + [0] * 3000)
+        self.assert_key_budget([25, 25])
+
+    def test_unbound_default_key_budget(self):
+        self.wav(np.zeros(8000))
+        extra = deepcopy(self.rig.geometry.meshes[0])
+        extra.id = 'extra'
+        extra.morphs = {'blink': extra.morphs['blink']}
+        extra.morph_defaults = {'blink': .25}
+        self.rig.geometry.meshes.append(extra)
+        self.assert_key_budget([25, 25])
+
+    def test_zero_silence_weight_uses_fallback_budget(self):
+        self.wav(np.zeros(8000))
+        self.rig.manifest['facial']['expressions']['viseme-sil'] = dict(
+            schema_version=1, morphs={'viseme_sil': 0.}, bones={}, incompatible=[])
+        self.assert_key_budget([2])
 
     def test_silence_and_fractional_endpoint(self):
         duration = self.wav(np.zeros(2101))

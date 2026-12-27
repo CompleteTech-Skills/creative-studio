@@ -116,6 +116,27 @@ def _features(window, rate):
     return activity, scores / scores.sum()
 
 
+def _key_count(meshes, bindings, frames):
+    # Each target has one owner and nonnegative weights, so its peak
+    # determines whether clip_from_poses sees any nonzero sample.
+    peaks = {}
+    for semantic, targets in bindings.items():
+        peak = max(frame.get(semantic, 0.) for frame in frames)
+        for mesh, name, weight in targets:
+            peaks[mesh, name] = peak * weight
+
+    keys = 0
+    for mesh in meshes:
+        if not mesh.morphs:
+            continue
+        if any(peaks.get((mesh.id, name), mesh.morph_defaults.get(name, 0.))
+               for name in mesh.morphs):
+            keys += len(frames)
+        elif any(mesh.morph_defaults.values()):
+            keys += 2  # Explicit zero overrides a nonzero default.
+    return keys or 2  # Neutral rotation when all morph tracks are omitted.
+
+
 def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
     """Build a validated clip with exact sample-count duration at integer FPS.
 
@@ -134,10 +155,8 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
     duration = len(samples) / rate
     count = math.ceil(duration * fps)
     times = [i / fps for i in range(count) if i / fps < duration] + [duration]
-    require(len(times) * max(1, len({m for targets in bindings.values() for m, _, _ in targets})) <= limits['keyframes'],
-            'RIG_LIMIT_KEYFRAMES', 'Lip sync exceeds the clip key budget.')
     state = np.zeros(4)
-    poses = []
+    frames = []
     previous_active = set()
     previous = 0.
     half = max(1, round(rate * .015))
@@ -146,7 +165,7 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
         window = samples[max(0, center - half):min(len(samples), center + half)]
         activity, scores = _features(window, rate)
         target = activity * scores
-        alpha = 1. if not poses else 1 - math.exp(-(time - previous) / .06)
+        alpha = 1. if not frames else 1 - math.exp(-(time - previous) / .06)
         state += alpha * (target - state)
         state[state < 1e-5] = 0.
         # Normalized scores can sum to a few ulps below full activity.
@@ -163,11 +182,17 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
         for name in segment_active:
             require(not set(incompatible[name]) & segment_active, 'RIG_EXPRESSION_CONFLICT',
                     'Incompatible facial expressions were combined.', asset=name)
+        frames.append(amounts)
+        previous_active = active
+        previous = time
+
+    require(_key_count(rig.geometry.meshes, bindings, frames) <= limits['keyframes'],
+            'RIG_LIMIT_KEYFRAMES', 'Lip sync exceeds the clip key budget.')
+    poses = []
+    for amounts in frames:
         pose = neutral_pose(rig.skeleton)
         for semantic, targets in bindings.items():
             for mesh, name, weight in targets:
                 pose['morphs'].setdefault(mesh, {})[name] = amounts.get(semantic, 0.) * weight
         poses.append(pose)
-        previous_active = active
-        previous = time
     return clip_from_poses(rig, identifier, times, poses, fps=fps)
