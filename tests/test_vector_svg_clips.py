@@ -57,6 +57,48 @@ class ClipTests(unittest.TestCase):
                        'stroke="blue" stroke-width="1" clip-path="url(#c)"/>')
         self.assertEqual(rasterize(doc).getpixel((1, 5)), (128, 0, 128, 255))
 
+    def test_group_composites_before_averaging_clip_edges(self):
+        for edge in ('x="0.5"', 'y="0.5"'):
+            with self.subTest(edge=edge):
+                doc = document(f'<defs><clipPath id="c"><rect {edge} width="10" height="10"/>'
+                               '</clipPath></defs><g clip-path="url(#c)">'
+                               '<rect width="10" height="10" fill="red"/>'
+                               '<rect width="10" height="10" fill="blue"/></g>')
+                self.assertEqual(rasterize(doc).getpixel((0, 0)), (0, 0, 255, 128))
+
+    def test_partial_overlap_in_clipped_group_preserves_paint_order(self):
+        doc = document('<defs><clipPath id="c"><rect x=".25" width="9" height="10"/></clipPath></defs>'
+                       '<g clip-path="url(#c)"><rect width="10" height="10" fill="red"/>'
+                       '<rect width="10" height="10" fill="blue"/>'
+                       '<rect transform="translate(.75 0)" width="5" height="10" fill="lime"/></g>')
+        image = rasterize(doc)
+        self.assertEqual(image.getpixel((0, 5)), (0, 85, 170, 191))
+        self.assertEqual(image.getpixel((3, 5)), (0, 255, 0, 255))
+        self.assertEqual(image.getpixel((5, 5)), (0, 191, 64, 255))
+
+    def test_nested_clipped_group_fades_after_compositing(self):
+        doc = document('<defs><clipPath id="c"><rect x=".5" width="9" height="10"/></clipPath>'
+                       '<clipPath id="d"><rect x=".75" width="9" height="10"/></clipPath></defs>'
+                       '<g clip-path="url(#c)" opacity=".5"><rect width="10" height="10" fill="red"/>'
+                       '<g clip-path="url(#d)" opacity=".5"><rect width="10" height="10" fill="lime"/>'
+                       '<rect width="10" height="10" fill="blue"/></g></g>')
+        image = rasterize(doc)
+        self.assertEqual(image.getpixel((0, 5)), (191, 0, 64, 64))
+        self.assertEqual(image.getpixel((1, 5)), (128, 0, 128, 128))
+
+    def test_clip_animations_leave_base_state_unchanged(self):
+        def make(extra):
+            return document(f'<defs><clipPath id="c">{extra}<rect width="5" height="10"/>'
+                            '</clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/>')
+
+        plain = make('')
+        for extra in ('<animateTransform attributeName="transform" type="translate" to="5 0" dur="1s"/>',
+                      '<g><animate/><animateMotion/><animateColor/><set/><discard/></g>'):
+            with self.subTest(extra=extra):
+                animated = make(extra)
+                self.assertEqual(omitted(animated), omitted(plain))
+                self.assertEqual(rasterize(animated).tobytes(), rasterize(plain).tobytes())
+
     def test_frame_and_empty(self):
         doc = document('<defs><clipPath id="c"><rect x="2" y="2" width="4" height="4"/></clipPath><clipPath id="e"/></defs><g clip-path="url(#c)"><rect width="10" height="10" fill="red"/><rect width="10" height="10" fill="blue"/></g><rect width="10" height="10" clip-path="url(#e)"/>')
         self.assertFalse(omitted(doc))

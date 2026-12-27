@@ -14,8 +14,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
+import heapq
 import io
-from itertools import count
+from itertools import count, groupby
 import json
 import math
 import os
@@ -45,6 +46,8 @@ UNSUPPORTED_FEATURES = ('blend-mode', 'clip-path', 'conditional', 'dash-pattern'
 
 SHAPES = frozenset(('path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon'))
 GROUPS = frozenset(('g', 'a'))
+CLIP_NONPAINTING = frozenset(('title', 'desc', 'metadata', 'animate', 'animateColor',
+                              'animateMotion', 'animateTransform', 'set', 'discard'))
 OMITTED_ELEMENTS = dict(text='text', flowRoot='text', textArea='text',
                         image='image', use='use', switch='switch', svg='nested-svg')
 SCRIPT_ELEMENTS = frozenset(('script', 'foreignobject', 'handler', 'listener'))
@@ -1105,7 +1108,7 @@ class _Builder:
         if root or element.tag in GROUPS:
             children = []
             for child in element.children:
-                if child.namespace == SVG_NS and child.tag in ('title', 'desc', 'metadata'):
+                if child.namespace == SVG_NS and child.tag in CLIP_NONPAINTING:
                     continue
                 node, child_height = self.clip_node(child, inherited, remaining - 1)
                 if node is not None:
@@ -1471,7 +1474,7 @@ class _Canvas:
         result.sort()
         return result
 
-    def paint(self, image, edges, rule, color, opacity, clips=()):
+    def paint(self, image, edges, rule, color, opacity):
         """Composite the area inside `edges` in one flat color."""
         if not edges or opacity <= 0:
             return
@@ -1510,16 +1513,8 @@ class _Canvas:
                         crossings += [key + (sample << shift) + (int(min(right, max(0, x + sample * slope)) + .5) << 1)
                                       for sample in range(start, end)]
                 crossings.sort()
-                spans = []
                 for left, end in _spans(crossings, rule):
-                    sample = left >> shift
-                    intervals = [(left >> 1 & low_bits, end >> 1 & low_bits)]
-                    for clip in clips:
-                        intervals = self.intersect(intervals, self.clip_spans(clip, begin + sample, right))
-                        if not intervals:
-                            break
-                    spans.extend(intervals)
-                for left, end in spans:
+                    left, end = left >> 1 & low_bits, end >> 1 & low_bits
                     pixel, part = left >> 8, left & 255
                     changes[pixel] += 256 - part
                     changes[pixel + 1] += part
@@ -1556,62 +1551,94 @@ class _Canvas:
         ink.putalpha(Image.frombytes('L', size, bytes(mask)))
         image.alpha_composite(ink, (low, top))
 
-    def paint_pair(self, image, fill_edges, fill, rule, stroke_edges, stroke, opacity, clips):
-        """Composite both paints at each scanline before averaging pixel coverage."""
-        sets = (fill_edges, stroke_edges)
-        edges = fill_edges + stroke_edges
-        if not edges:
+    def paint_samples(self, edges, rule, paint):
+        """Yield sorted, disjoint intervals with premultiplied RGBA for each active scanline."""
+        if not edges or not paint.opacity:
             return
-        top = min(edge[0] for edge in edges) // SAMPLES
-        bottom = (max(edge[1] for edge in edges) - 1) // SAMPLES + 1
-        self.spend('rows', bottom - top)
+        first, stop = edges[0][0], max(edge[1] for edge in edges)
+        self.spend('rows', (stop - 1) // SAMPLES + 1 - first // SAMPLES)
         self.spend('crossings', sum(edge[1] - edge[0] for edge in edges))
+        color = (*(c * paint.opacity for c in paint.color), paint.opacity)
         right = self.width * 256
-        active = [[], []]
-        following = [0, 0]
-        af, ast = fill.opacity * opacity, stroke.opacity * opacity
-        colors = ((*(c * af for c in fill.color), af),
-                  (*(c * ast for c in stroke.color), ast),
-                  (*(stroke.color[i] * ast + fill.color[i] * af * (1 - ast) for i in range(3)),
-                   ast + af * (1 - ast)))
-        for row in range(top, bottom):
-            begin, stop = row * SAMPLES, (row + 1) * SAMPLES
-            for i in range(2):
-                while following[i] < len(sets[i]) and sets[i][following[i]][0] < stop:
-                    active[i].append(sets[i][following[i]])
-                    following[i] += 1
+        active, following = [], 0
+        for sample in range(first, stop):
+            while following < len(edges) and edges[following][0] == sample:
+                active.append(edges[following])
+                following += 1
+            crossings = sorted((int(min(right, max(0, x + (sample - start) * slope)) + .5) << 1) + winding
+                               for start, last, x, slope, winding in active)
+            spans = [(a >> 1, b >> 1, color) for a, b in _spans(crossings, rule) if a >> 1 < b >> 1]
+            if spans:
+                yield sample, spans
+            active = [edge for edge in active if edge[1] > sample + 1]
+
+    @staticmethod
+    def overlay(lower, upper):
+        """Split two scanlines at every paint boundary and blend in document order."""
+        def boundaries(spans, index):
+            for left, end, color in spans:
+                yield left, index, color
+                yield end, index, None
+
+        colors = [None, None]
+        result = []
+        previous = 0
+        for x, index, color in heapq.merge(boundaries(lower, 0), boundaries(upper, 1), key=lambda e: e[0]):
+            bottom, top = colors
+            if previous < x and (bottom or top):
+                mixed = top or bottom
+                if bottom and top and top[3] < 1:
+                    mixed = tuple(t + b * (1 - top[3]) for b, t in zip(bottom, top))
+                result.append((previous, x, mixed))
+            colors[index] = color
+            previous = x
+        return result
+
+    def node_samples(self, node, matrix, opacity):
+        clip = self.compile_clip(node.clip.node, matrix) if node.clip else None
+        if isinstance(node, Group):
+            streams = [self.node_samples(child, self.node_matrix(matrix, child), child.opacity)
+                       for child in node.children if child.opacity]
+        else:
+            streams = [self.paint_samples(edges, rule, paint)
+                       for edges, rule, paint in self.shape_paints(node, matrix)]
+
+        if len(streams) == 1 and not clip and opacity == 1:
+            yield from streams[0]
+            return
+
+        # Stable merge preserves sibling order and skips inactive children. Combine
+        # adjacent pairs in rounds to avoid rescanning a growing line for every child.
+        samples = heapq.merge(*streams, key=lambda item: item[0])
+        for sample, lines in groupby(samples, key=lambda item: item[0]):
+            parts = [line for _, line in lines]
+            while len(parts) > 1:
+                merged = [self.overlay(parts[i], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
+                if len(parts) % 2:
+                    merged.append(parts[-1])
+                parts = merged
+            spans = parts[0]
+            if clip:
+                mask = self.clip_spans(clip, sample, self.width * 256)
+                spans = self.intersect(spans, mask)
+            if spans:
+                if opacity < 1:
+                    spans = [(a, b, tuple(v * opacity for v in color)) for a, b, color in spans]
+                yield sample, spans
+
+    def paint_clipped(self, image, node, matrix, opacity):
+        """Average only after all children, paints, clips and opacities are resolved."""
+        samples = self.node_samples(node, matrix, opacity)
+        for row, lines in groupby(samples, key=lambda item: item[0] // SAMPLES):
             changes = defaultdict(lambda: [0.0] * 4)
-            for sample in range(begin, stop):
-                events = []
-                clip_intervals = [(0, right)]
-                for clip in clips:
-                    clip_intervals = self.intersect(clip_intervals, self.clip_spans(clip, sample, right))
-                    if not clip_intervals:
-                        break
-                if not clip_intervals:
-                    continue
-                for i, edge_set in enumerate(active):
-                    crossings = sorted((int(min(right, max(0, x + (sample - first) * slope)) + .5) << 1) + winding
-                                       for first, last, x, slope, winding in edge_set if first <= sample < last)
-                    spans = [(a >> 1, b >> 1) for a, b in _spans(crossings, rule if i == 0 else 'nonzero')]
-                    for left, end in self.intersect(spans, clip_intervals):
-                        events.extend(((left, i, 1), (end, i, -1)))
-                events.sort()
-                counts = [0, 0]
-                previous = 0
-                for x, i, delta in events:
-                    if previous < x and (counts[0] or counts[1]):
-                        color = colors[2 if counts[0] and counts[1] else 0 if counts[0] else 1]
-                        for pos, weight in ((previous >> 8, 256 - (previous & 255)),
-                                            ((previous >> 8) + 1, previous & 255),
-                                            (x >> 8, -(256 - (x & 255))),
-                                            ((x >> 8) + 1, -(x & 255))):
-                            for channel in range(4):
-                                changes[pos][channel] += weight * color[channel]
-                    counts[i] += delta
-                    previous = x
-            for i in range(2):
-                active[i] = [edge for edge in active[i] if edge[1] > stop]
+            for _, spans in lines:
+                for left, end, color in spans:
+                    for pos, weight in ((left >> 8, 256 - (left & 255)),
+                                        ((left >> 8) + 1, left & 255),
+                                        (end >> 8, -(256 - (end & 255))),
+                                        ((end >> 8) + 1, -(end & 255))):
+                        for channel in range(4):
+                            changes[pos][channel] += weight * color[channel]
             if not changes:
                 continue
             low, high = min(changes), min(self.width, max(changes))
@@ -1620,12 +1647,15 @@ class _Canvas:
             self.spend('painted_pixels', high - low)
             pixels = bytearray()
             values = [0.0] * 4
-            for x in range(low, high):
-                values = [a + b for a, b in zip(values, changes.get(x, (0, 0, 0, 0)))]
+            positions = sorted(changes)
+            for x, end in zip(positions, positions[1:]):
+                if x >= high:
+                    break
+                values = [a + b for a, b in zip(values, changes[x])]
                 alpha = max(0, min(255, int(values[3] * 255 / (256 * SAMPLES) + .5)))
                 rgb = [max(0, min(255, int(v / values[3] + .5))) if alpha and values[3] > 0 else 0
                        for v in values[:3]]
-                pixels.extend((*rgb, alpha))
+                pixels.extend(bytes((*rgb, alpha)) * (min(end, high) - x))
             image.alpha_composite(Image.frombytes('RGBA', (high - low, 1), bytes(pixels)), (low, row))
 
     def fade(self, image, opacity):
@@ -1633,12 +1663,13 @@ class _Canvas:
 
     @staticmethod
     def intersect(a, b):
+        """Intersect sorted spans, retaining any paint carried by the first operand."""
         result = []
         i = j = 0
         while i < len(a) and j < len(b):
             left, right = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
             if left < right:
-                result.append((left, right))
+                result.append((left, right, *a[i][2:]))
             if a[i][1] < b[j][1]:
                 i += 1
             else:
@@ -1685,46 +1716,48 @@ class _Canvas:
             spans = self.intersect(spans, self.clip_spans(nested, sample, right))
         return spans
 
-    def draw(self, image, node, matrix, opacity=1.0, clips=()):
+    @staticmethod
+    def node_matrix(matrix, node):
         matrix = _multiply(matrix, node.matrix)
-        opacity *= node.opacity
-        if node.clip is not None:
-            clips = (*clips, self.compile_clip(node.clip.node, matrix))
         if not all(math.isfinite(value) and abs(value) <= 1e12 for value in matrix):
             _fail('SVG_TRANSFORM', 'The combined transforms are too large.')
+        return matrix
+
+    def draw(self, image, node, matrix, opacity=1.0):
+        matrix = self.node_matrix(matrix, node)
+        opacity *= node.opacity
         if opacity <= 0:
+            return
+        if node.clip:
+            self.paint_clipped(image, node, matrix, opacity)
             return
         shape = isinstance(node, Shape)
         parts = [part for part in (node.fill, node.stroke) if part] if shape else node.children
         if opacity < 1 and len(parts) > 1:
             # Overlapping parts fade together, not one by one.
             target = self.new()
-            self.parts(target, node, matrix, 1.0, clips)
+            self.parts(target, node, matrix, 1.0)
             self.fade(target, opacity)
             image.alpha_composite(target)
             self.buffers -= self.width * self.height
         else:
-            self.parts(image, node, matrix, opacity, clips)
+            self.parts(image, node, matrix, opacity)
 
-    def parts(self, image, node, matrix, opacity, clips):
+    def parts(self, image, node, matrix, opacity):
         if isinstance(node, Group):
             for child in node.children:
-                self.draw(image, child, matrix, opacity, clips)
+                self.draw(image, child, matrix, opacity)
             return
-        if clips and node.fill and node.stroke:
-            contours = (flatten(subpath, matrix, _canvas=self)[0] for subpath in node.subpaths)
-            fill_edges = self.edges(contours, matrix)
-            pieces = (piece for subpath in node.subpaths for piece in _stroke_pieces(self, subpath, node.stroke, matrix))
-            self.paint_pair(image, fill_edges, node.fill, node.fill_rule, self.edges(pieces, matrix, True),
-                            node.stroke, opacity, clips)
-            return
+        for edges, rule, paint in self.shape_paints(node, matrix):
+            self.paint(image, edges, rule, paint.color, paint.opacity * opacity)
+
+    def shape_paints(self, node, matrix):
         if node.fill:
             contours = (flatten(subpath, matrix, _canvas=self)[0] for subpath in node.subpaths)
-            self.paint(image, self.edges(contours, matrix), node.fill_rule, node.fill.color, node.fill.opacity * opacity, clips)
+            yield self.edges(contours, matrix), node.fill_rule, node.fill
         if node.stroke:
             pieces = (piece for subpath in node.subpaths for piece in _stroke_pieces(self, subpath, node.stroke, matrix))
-            self.paint(image, self.edges(pieces, matrix, True), 'nonzero', node.stroke.color,
-                       node.stroke.opacity * opacity, clips)
+            yield self.edges(pieces, matrix, True), 'nonzero', node.stroke
 
 
 def _positive(value, label):
