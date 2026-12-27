@@ -141,6 +141,15 @@ class ProbeCleanupTests(unittest.TestCase):
             self.assertEqual(error.exception.report['code'], 'ASSET_IMPORT_IO')
 
 
+class ImportGuideTests(unittest.TestCase):
+    def test_fixture_marking_documents_replacement_and_source_preservation(self):
+        guide = (ROOT / 'references/asset-library/import.md').read_text(encoding='utf-8')
+        guide = ' '.join(guide.split())
+        self.assertIn('Fixture marking replaces a non-object value at either '
+                      '`asset.extras` or `asset.extras.hatchSource` in `normalized.glb`.', guide)
+        self.assertIn('The retained source preserves the original bytes.', guide)
+
+
 @unittest.skipUnless(shutil.which('node') and (VALIDATOR / 'package.json').is_file(),
                      'Requires the pinned offline Khronos glTF validator')
 class NativeImportTests(unittest.TestCase):
@@ -746,6 +755,83 @@ class NativeImportTests(unittest.TestCase):
             self.pipeline.probe(path)
         self.assertEqual(error.exception.report['code'], 'ASSET_IMPORT_FORMAT')
         self.assertEqual(self.library.list_references(), [])
+
+    def test_cancel_and_retry_fixture_with_non_object_extras(self):
+        source = self.external_source()
+        document = json.loads(source.read_bytes())
+        document['asset']['extras'] = ['original notes']
+        source.write_text(json.dumps(document), encoding='utf-8')
+        cancelled = Event()
+        self.pipeline = ImportPipeline(self.library, cancelled=cancelled.is_set)
+        register = self.library.register
+
+        def cancel_on_registration(*args, **kwargs):
+            cancelled.set()
+            return register(*args, **kwargs)
+
+        with patch.object(self.library, 'register', cancel_on_registration):
+            with self.assertRaises(RigError) as error:
+                self.import_source(source, fixture=True)
+        self.assertEqual(error.exception.report['code'], 'LIBRARY_IMPORT_CANCELLED')
+        self.assertEqual(AssetLibrary(self.library_path).list_references(), [])
+
+        cancelled.clear()
+        reference = self.import_source(source, fixture=True)
+        self.assertTrue(resolve_import(self.library, reference)['fixture'])
+        self.assertEqual(self.library.read_file(reference, 'source/model.gltf'), source.read_bytes())
+
+    def test_any_json_in_asset_extras_imports_and_can_still_be_marked(self):
+        path = self.external_source()
+        value = json.loads(path.read_bytes())
+        cases = [(extras, {}) for extras in ('made by hand', ['notes'], None, 7)]
+        cases += [({'author': 'A', 'hatchSource': record}, {'author': 'A'}) for record in ('text', ['notes'], None)]
+        cases.append(({'hatchSource': {'tool': 'T'}, 'hatchRig': None}, {'hatchRig': None}))
+        # A record that says it is no fixture must not win over the caller's word.
+        cases.append(({'hatchSource': {'tool': 'T', 'fixture': False}}, {}))
+        for index, (extras, kept) in enumerate(cases):
+            value['asset']['extras'] = extras
+            path.write_text(json.dumps(value), encoding='utf-8')
+            for fixture in (False, True):
+                with self.subTest(extras=extras, fixture=fixture):
+                    reference = self.pipeline.import_asset(
+                        path, identity=IDENTITY, version=f'1.{index}.{int(fixture)}', metadata=METADATA,
+                        license_file=self.license, fixture=fixture)
+                    self.assertIs(self.library.resolve(reference)['provenance']['fixture'], fixture)
+                    self.assertIs(resolve_import(self.library, reference)['fixture'], fixture)
+                    self.assertEqual(self.library.read_file(reference, 'source/model.gltf'), path.read_bytes())
+                    normalized = self.root / 'normalized.glb'
+                    normalized.write_bytes(self.library.read_file(reference, 'normalized.glb'))
+                    self.assertIs(load_character_model(normalized).report['fixture'], fixture)
+                    record = extras.get('hatchSource') if isinstance(extras, dict) else None
+                    marked = {**kept, 'hatchSource': {**(record if isinstance(record, dict) else {}), 'fixture': True}}
+                    self.assertEqual(read_gltf(normalized).json['asset']['extras'], marked if fixture else extras)
+
+    def test_a_marked_file_stays_a_fixture_beside_other_extras(self):
+        path = self.external_source()
+        value = json.loads(path.read_bytes())
+        for index, extras in enumerate(({'hatchSource': {'fixture': True}, 'hatchRig': None},
+                                        {'hatchSource': 'text', 'hatchRig': {'fixture': True}})):
+            with self.subTest(extras=extras):
+                value['asset']['extras'] = extras
+                path.write_text(json.dumps(value), encoding='utf-8')
+                reference = self.pipeline.import_asset(path, identity=IDENTITY, version=f'1.0.{index}',
+                                                       metadata=METADATA, license_file=self.license)
+                self.assertTrue(self.library.resolve(reference)['provenance']['fixture'])
+
+    def test_unit_conversion_accepts_any_json_in_node_extras(self):
+        path = self.external_source()
+        value = json.loads(path.read_bytes())
+        for index, extras in enumerate(('made by hand', ['notes'], None, {'hatchBone': None},
+                                        {'hatchBone': {'tail': [0, 1, 0]}})):
+            with self.subTest(extras=extras):
+                value['nodes'][0]['extras'] = extras
+                path.write_text(json.dumps(value), encoding='utf-8')
+                reference = self.pipeline.import_asset(path, identity=IDENTITY, version=f'1.0.{index}',
+                                                       metadata=METADATA, license_file=self.license, unit_scale=2.0)
+                normalized = self.root / 'normalized.glb'
+                normalized.write_bytes(self.library.read_file(reference, 'normalized.glb'))
+                scaled = {'hatchBone': {'tail': [0, 2, 0]}} if index == 4 else extras
+                self.assertEqual(read_gltf(normalized).json['nodes'][0]['extras'], scaled)
 
     def test_projected_output_and_combined_memory_fail_before_writing_or_validation(self):
         source = self.external_source()

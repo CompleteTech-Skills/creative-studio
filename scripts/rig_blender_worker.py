@@ -55,11 +55,11 @@ def inspect_scene(job):
             mesh_id=obj.data.get('hatchMeshId',obj.name)
             indices=request.get('vertices',{}).get(mesh_id)
             if indices is not None:
-                sample['meshes'][mesh_id]=[canonical(evaluated.matrix_world@mesh.vertices[i].co) for i in indices]
+                sample['meshes'][mesh_id]=[canonical(evaluated.matrix_world @ mesh.vertices[i].co) for i in indices]
             evaluated.to_mesh_clear()
         for arm in armatures:
             for name in request.get('bones',[]):
-                if name in arm.pose.bones:sample['bones'][name]=canonical(arm.matrix_world@arm.pose.bones[name].head)
+                if name in arm.pose.bones:sample['bones'][name]=canonical(arm.matrix_world @ arm.pose.bones[name].head)
         report['samples'].append(sample)
     return report
 

@@ -1,4 +1,4 @@
 Pillow>=10.1
+defusedxml>=0.7.1,<0.8
 jsonschema>=4
 playwright>=1.40
-defusedxml>=0.7.1,<0.8

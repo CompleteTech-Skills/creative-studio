@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from typing import Any
 from rig_errors import RigError, finite_json, require
 
@@ -12,6 +13,26 @@ DEFAULT_LIMITS = dict(source_bytes=256*1024**2, dependency_bytes=1024**3, vertic
                       keyframes=250_000, duration=120, fps=60, memory_bytes=2*1024**3,
                       solver_iterations=128, timeout_seconds=300, archive_files=10000,
                       archive_bytes=1024**3, attempts=3)
+
+
+def merge_limits(limits: dict | None = None) -> dict:
+    """Return DEFAULT_LIMITS with validated partial overrides, leaving the input unchanged."""
+    result = dict(DEFAULT_LIMITS)
+    if limits is None:
+        return result
+    require(isinstance(limits, dict), 'RIG_LIMIT', 'Limits must be an object.')
+    for key, value in limits.items():
+        if key not in result:
+            try:
+                label = str(key)
+            except Exception:
+                label = '<unprintable limit>'
+            raise RigError('RIG_LIMIT', 'Unknown resource limit.', asset=label)
+        require(type(value) in (int, float) and value > 0
+                and (type(value) is int or math.isfinite(value) and value.is_integer()),
+                'RIG_LIMIT', 'Resource limits must be positive whole numbers.', asset=key)
+        result[key] = int(value)
+    return result
 
 
 def valid_import_scale(scale: Any) -> bool:
@@ -188,10 +209,14 @@ def definitions() -> dict:
     # are not validation reports and do not confer independent verification.
     count = dict(type='integer', minimum=1, maximum=2_000_000_000)
     error_distance = dict(type='number', minimum=0, maximum=1e9)
+    glb_size = dict(type='integer', minimum=1, maximum=2**32-1)
     gltf_export = obj(dict(schema_version={'const': 1}, format={'enum': ['glb', 'gltf']},
                            path=text, sha256=digest, rig_sha256=digest, vertices=count,
                            skins=count, joints=count, animations=arr(identifier, 0, 64),
-                           keyframes=integer, independently_verified={'const': False}))
+                           keyframes=integer, independently_verified={'const': False},
+                           warnings=arr(obj(dict(code=text, message=text, expected=glb_size, observed=glb_size)), 1, 16)))
+    # Present only when import refuses the written file for its size.
+    gltf_export['required'].remove('warnings')
     blender_sample = obj(dict(clip=identifier, time=dict(type='number', minimum=0, maximum=120),
                               matched=arr(text), meshes=mapping(arr(vec)), bones=mapping(vec)))
     blender_fields = dict(schema_version={'const': 1}, format={'const': 'blend'},

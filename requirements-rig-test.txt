@@ -1,5 +1,5 @@
 -r requirements-rig.txt
 Pillow==13.0.0
+defusedxml==0.7.1
 playwright==1.55.0
 pygltflib==1.16.5
-defusedxml>=0.7.1,<0.8
