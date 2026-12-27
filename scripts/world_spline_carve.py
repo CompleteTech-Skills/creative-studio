@@ -7,6 +7,7 @@ The bank is a smoothstep at grid vertices; the resulting terrain is piecewise
 linear, as with all Heightfield meshes.
 """
 import copy
+from fractions import Fraction
 import math
 
 import numpy as np
@@ -14,6 +15,37 @@ import numpy as np
 from scene3d_geometry import Mesh, numeric_array, positive
 from scene3d_graph import require
 from scene3d_terrain import Heightfield
+
+
+def _span(points, i):
+    """Evaluate the same Catmull-Rom span with floats or exact fractions."""
+    a, b = points[i], points[i+1]
+    prev, nxt = points[max(0, i-1)], points[min(len(points)-1, i+2)]
+    # Evaluate relative to a so a constant axis stays exact at the bed edge.
+    delta = b - a
+    start_tangent = (b - prev) / 2
+    end_tangent = (nxt - a) / 2
+    quadratic = 3*delta - 2*start_tangent - end_tangent
+    cubic = start_tangent + end_tangent - 2*delta
+
+    def sample(t):
+        return a + t*(start_tangent + t*(quadratic + t*cubic))
+
+    return sample
+
+
+def _edge_gap(x, z, a, b, half):
+    """Resolve an ambiguous projection before rounding the gap to meters."""
+    offset = np.array([Fraction(x), Fraction(z)]) - a
+    d = b - a
+    t = min(1, max(0, (offset @ d) / (d @ d)))
+    residual = offset - t*d
+    squared = residual @ residual
+    # Rationalize distance - half so even a sub-ulp bank gap keeps its sign.
+    difference = squared - Fraction(half)**2
+    if difference <= 0:
+        return 0.
+    return float(difference / Fraction(math.hypot(*residual) + half))
 
 
 def carve(terrain, points, *, width, falloff, elevation=0):
@@ -38,6 +70,7 @@ def carve(terrain, points, *, width, falloff, elevation=0):
     step = min(terrain.width, terrain.depth) / (terrain.resolution - 1) / 2
     require(step > 0, 'Path sampling budget exceeded.')
     samples = []
+    intervals = []
     for i in range(len(p)-1):
         a, b = p[i], p[i+1]
         prev, nxt = p[max(0, i-1)], p[min(len(p)-1, i+2)]
@@ -46,21 +79,17 @@ def carve(terrain, points, *, width, falloff, elevation=0):
         require(length_bound <= step * (10000 - len(samples)), 'Path sampling budget exceeded.')
         subdivisions = max(1, math.ceil(length_bound / step))
         require(len(samples) + subdivisions <= 10000, 'Path sampling budget exceeded.')
-        # Evaluate relative to a so a constant axis stays exact at the bed edge.
-        delta = b - a
-        start_tangent = (b - prev) / 2
-        end_tangent = (nxt - a) / 2
-        quadratic = 3*delta - 2*start_tangent - end_tangent
-        cubic = start_tangent + end_tangent - 2*delta
+        sample = _span(p, i)
         for j in range(subdivisions):
-            t = j/subdivisions
-            samples.append(a + t*(start_tangent + t*(quadratic + t*cubic)))
+            samples.append(sample(j/subdivisions))
+            intervals.append((i, j, subdivisions))
     samples.append(p[-1])
     path = np.asarray(samples)
     segments = np.diff(path, axis=0)
     lengths = np.linalg.norm(segments, axis=1)
     require((lengths > 1e-9).all(), 'Path collapses at a sampled span.')
     half = width/2
+    require(half > 0, 'Ribbon half-width collapses to zero.')
     require((np.abs(path[:, 0]) + half <= terrain.width/2).all()
             and (np.abs(path[:, 1]) + half <= terrain.depth/2).all(), 'Path exceeds terrain bounds.')
 
@@ -70,17 +99,25 @@ def carve(terrain, points, *, width, falloff, elevation=0):
     xs = indices * terrain.width / (n - 1) - terrain.width / 2
     zs = indices * terrain.depth / (n - 1) - terrain.depth / 2
     gx, gz = np.meshgrid(xs, zs)
-    distance = np.full(gx.shape, np.inf)
-    for a, d, length in zip(path[:-1], segments, lengths):
+    gap = np.full(gx.shape, np.inf)
+    exact_points = np.array([[Fraction(v) for v in point] for point in p])
+    # Coordinate scale only selects projections to recheck. It must never
+    # extend the bed across a narrow bank perpendicular to a long span.
+    uncertainty = 32 * math.ulp(max(half, np.abs(p).max()))
+    for (i, j, count), a, d, length in zip(intervals, path[:-1], segments, lengths):
         t = np.clip(((gx-a[0])*d[0] + (gz-a[1])*d[1]) / length**2, 0, 1)
-        distance = np.minimum(distance, np.hypot(gx-a[0]-t*d[0], gz-a[1]-t*d[1]))
-    # Spline sampling and projection can shift an exact edge by a few ulps.
-    # Use the same boundary for coverage and the start of the bank blend.
-    edge_tol = 8 * math.ulp(max(half, np.abs(p).max()))
-    distance[np.abs(distance - half) <= edge_tol] = half
-    require((distance <= half).any(),
+        candidate = np.hypot(gx-a[0]-t*d[0], gz-a[1]-t*d[1]) - half
+        rows, cols = np.nonzero(np.abs(candidate) <= uncertainty)
+        if rows.size:
+            # Recompute both samples too, since the cubic itself can round outward.
+            sample = _span(exact_points, i)
+            start, end = sample(Fraction(j, count)), sample(Fraction(j+1, count))
+            for row, col in zip(rows, cols):
+                candidate[row, col] = _edge_gap(xs[col], zs[row], start, end, half)
+        gap = np.minimum(gap, candidate)
+    require((gap <= 0).any(),
             'Path bed misses all grid vertices. Increase terrain resolution or path width.')
-    blend = np.clip((distance-half)/falloff, 0, 1)
+    blend = np.clip(gap/falloff, 0, 1)
     blend = blend*blend*(3-2*blend)
     result = copy.copy(terrain)
     blended = elevation*(1-blend) + terrain.heights*blend

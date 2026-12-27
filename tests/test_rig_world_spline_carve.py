@@ -1,3 +1,4 @@
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -63,8 +64,31 @@ class SplineCarveTests(unittest.TestCase):
                 result, _ = carve(source, points, width=2.5, falloff=falloff)
                 self.assertEqual(result.heights[1, 1], 0)
 
-        with self.assertRaisesRegex(RigError, 'bed misses'):
-            carve(source, points, width=2.5 - 1e-10, falloff=1)
+        for width in (2.5 - 1e-10, math.nextafter(2.5, 0)):
+            with self.subTest(width=width), self.assertRaisesRegex(RigError, 'bed misses'):
+                carve(source, points, width=width, falloff=1)
+
+    def test_long_span_does_not_widen_narrow_bed(self):
+        source = Heightfield(width=10000, depth=10000, resolution=3,
+                             heights=np.full((3, 3), 2.0))
+        # The closest sample is 5e-12 m from the origin, beyond even the bank.
+        for points in ([[-4500, 5e-12], [4500, 5e-12]],
+                       [[5e-12, -4500], [5e-12, 4500]]):
+            with self.subTest(points=points), self.assertRaisesRegex(RigError, 'bed misses'):
+                carve(source, points, width=2e-12, falloff=1e-12)
+
+    def test_reject_underflowed_half_width(self):
+        source = Heightfield(width=10000, depth=10000, resolution=5)
+        with self.assertRaisesRegex(RigError, 'half-width'):
+            carve(source, [[-4000, 0], [4000, 5e-324]], width=5e-324, falloff=1)
+
+    def test_long_span_preserves_narrow_bank(self):
+        source = Heightfield(width=10000, depth=10000, resolution=5,
+                             heights=np.full((5, 5), 2.0))
+        # Along the middle row, x = -2500 is in the bed, 0 halfway up the
+        # bank, and 2500 beyond it. The origin projects between samples.
+        result, _ = carve(source, [[-4000, 0], [4000, 3e-12]], width=2e-12, falloff=1e-12)
+        np.testing.assert_allclose(result.heights[2, 1:4], [0, 1, 2], atol=1e-14)
 
     def test_reject_bed_between_grid_rows(self):
         source = Heightfield(width=20, depth=20, resolution=3, heights=np.full((3, 3), 2.0))
