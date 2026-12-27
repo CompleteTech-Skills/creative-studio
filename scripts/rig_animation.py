@@ -9,7 +9,7 @@ from rig_contracts import DEFAULT_LIMITS, validate_contract
 from rig_constraints import apply_constraints, constraint_order
 from rig_errors import atomic_json, read_json, require
 from rig_ik import solve_ik, validate_chain
-from rig_math import IDENTITY_Q, qangle, qinverse, qmul, quaternion, slerp
+from rig_math import IDENTITY_Q, qangle, qinverse, qmul, quaternion, signed_twist, slerp, swing_twist, unit
 from rig_models import RigAsset
 from rig_skeleton import evaluate_fk, neutral_pose
 
@@ -157,6 +157,11 @@ def blend_poses(rig: RigAsset, base: dict, overlay: dict, weight: float, *, mask
 def crossfade(rig: RigAsset, source: dict | str, target: dict | str, source_time: float,
               target_time: float, weight: float, *, mask=None, align_root=True) -> dict:
     a = evaluate_animation(rig, source, source_time)['pose'];b = evaluate_animation(rig, target, target_time)['pose']
+    for mesh_id, weights in a.get('morphs', {}).items():
+        defaults = rig.geometry.by_id()[mesh_id].morph_defaults
+        destination = b['morphs'].setdefault(mesh_id, {})
+        for name in weights:
+            destination.setdefault(name, defaults.get(name, 0.))
     if align_root:
         root = rig.skeleton['root'];rest = next(x['rest']['translation'] for x in rig.skeleton['bones'] if x['id'] == root)
         start = evaluate_animation(rig, target, 0)['pose']
@@ -182,8 +187,12 @@ def clip_from_poses(rig: RigAsset, identifier: str, times: list[float], poses: l
     for mesh in rig.geometry.meshes:
         if not mesh.morphs:continue
         values = [[pose.get('morphs', {}).get(mesh.id, {}).get(name, mesh.morph_defaults.get(name, 0.)) for name in mesh.morphs] for pose in poses]
-        if not np.any(values):continue
-        tracks.append(dict(schema_version=1, target=mesh.id, path='weights', interpolation='LINEAR', times=list(times), values=values))
+        track_times = list(times)
+        if not np.any(values):
+            if not any(mesh.morph_defaults.values()):continue
+            track_times = [times[0], times[-1]]
+            values = [values[0], values[-1]]
+        tracks.append(dict(schema_version=1, target=mesh.id, path='weights', interpolation='LINEAR', times=track_times, values=values))
     if not tracks:
         bone = rig.skeleton['bones'][0]
         tracks = [dict(schema_version=1, target=bone['id'], path='rotation', interpolation='LINEAR',
@@ -197,6 +206,43 @@ def clip_from_poses(rig: RigAsset, identifier: str, times: list[float], poses: l
                   root_motion=root_motion, interruptible=True, reduced_motion_pose='neutral', provenance=provenance)
     validate_animation(rig, result)
     return result
+
+
+def _check_baked_twist_interpolation(rig: RigAsset, poses: list[dict], *, bone_id=None,
+                                     tolerance: float = 1e-12) -> None:
+    # A SLERP projects onto the twist plane as a positive combination of its
+    # endpoint projections. Track its unwrapped angle along that path; it must
+    # fit in one copy of the allowed arc for the whole interval.
+    bones = {b['id']: b for b in rig.skeleton['bones']}
+    for c in rig.manifest.get('controllers', {}).get('constraints', []):
+        if (bone_id is not None and c['bone'] != bone_id) or c['type'] not in ('hinge', 'swing-twist') or c['maximum'] - c['minimum'] >= math.tau - 1e-14:
+            continue
+        bone = bones[c['bone']]; rest = bone['rest']['rotation']; axis = unit(c.get('axis', [0, 1, 0]))
+        keys = [np.asarray(p['bones'].get(c['bone'], {}).get('rotation', rest), dtype=float) for p in poses]
+        for qa, qb in zip(keys, keys[1:]):
+            # Match Three.js's component order before normalizing the keys.
+            dot = sum(float(qa[i]) * float(qb[i]) for i in range(4))
+            if dot < 0:qb = -qb
+            a = quaternion(qmul(qinverse(rest), qa))
+            if np.array_equal(qa, qb):
+                # A held pose has no arc. Match native evaluation, including
+                # its identity twist when the projection vanishes.
+                _, twist = swing_twist(a, axis)
+                start = end = signed_twist(twist, axis)
+            else:
+                b = quaternion(qmul(qinverse(rest), qb))
+                av = np.array([a[3], np.dot(a[:3], axis)])
+                bv = np.array([b[3], np.dot(b[:3], axis)])
+                require(np.linalg.norm(av) > 1e-9 and np.linalg.norm(bv) > 1e-9,
+                        'RIG_BAKE_TWIST', 'Cannot safely bake an ambiguous twist interpolation.')
+                start = signed_twist(a, axis)
+                delta = 2 * math.atan2(av[0]*bv[1]-av[1]*bv[0], float(np.dot(av, bv)))
+                end = start + delta
+            safe = any(c['minimum'] - tolerance <= min(start, end) + shift and
+                       max(start, end) + shift <= c['maximum'] + tolerance
+                       for shift in (-math.tau, 0., math.tau))
+            require(safe, 'RIG_BAKE_TWIST',
+                    'Baked rotation would interpolate outside a twist limit; adjust the clip or bake rate.')
 
 
 def bake_clip(rig: RigAsset, clip: dict, *, fps=None) -> dict:
@@ -213,6 +259,7 @@ def bake_clip(rig: RigAsset, clip: dict, *, fps=None) -> dict:
     # Contact boundaries and original step transitions are explicit sample points.
     times = sorted(set(times+[x[k] for x in clip['contacts'] for k in ('start', 'end')]))
     poses = [evaluate_animation(rig, clip, t, _validated=True)['pose'] for t in times]
+    _check_baked_twist_interpolation(rig, poses)
     result = clip_from_poses(rig, clip['id'], times, poses, fps=fps, loop=clip['loop'],
                              events=clip['events'], root_motion=clip['root_motion'], provenance=clip['provenance'])
     result['version'] = clip['version'];result['interruptible'] = clip['interruptible']

@@ -439,12 +439,39 @@ class TransitionTests(PoseCase):
                 pose_transition(self.rig, first, second, samples=samples)
 
     def test_small_swing_and_twist_corrections_can_exceed_tolerance_together(self):
-        self.limit(bone='b0', type='swing-twist', minimum=-math.pi, maximum=math.pi-8e-7, swing=.5-8e-7)
         swing = axis_angle([1, 0, 0], .5)
         first, second = (edit_pose(self.rig, self.pose, bones={'b0': {
             'rotation': qmul(swing, axis_angle([0, 1, 0], angle)).tolist(),
         }}) for angle in (math.pi-.1, -math.pi+.1))
-        self.refuses('ANIMATION_POSE_LIMIT', blend_pose, self.rig, first, second, .5-2.5e-7)
+        # Circular clamping halves the worst-case twist error across the gap at +-pi.
+        self.limit(bone='b0', type='swing-twist', minimum=-math.pi, maximum=math.pi-8e-7, swing=.5-8e-7)
+        blend_pose(self.rig, first, second, .5-2e-6)
+        pose_transition(self.rig, first, second)
+
+        self.limit(bone='b0', type='swing-twist', minimum=-math.pi, maximum=math.pi-1.6e-6, swing=.5-8e-7)
+        self.refuses('ANIMATION_POSE_LIMIT', blend_pose, self.rig, first, second, .5-4e-6)
+        self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, second)
+
+    def test_circular_twist_limits_accept_half_turn_endpoints_and_small_seam_gaps(self):
+        for kind in ('hinge', 'swing-twist'):
+            with self.subTest(kind=kind):
+                self.limit(bone='b0', type=kind, axis=[0, 1, 0], minimum=0., maximum=math.pi)
+                near, half = (edit_pose(self.rig, self.pose, bones={'b0': {
+                    'rotation': axis_angle([0, 1, 0], angle).tolist(),
+                }}) for angle in (math.pi-.1, math.pi))
+                for source, target in ((near, half), (half, near)):
+                    clip = pose_transition(self.rig, source, target)
+                    for time in (0., .5, 1.):
+                        raw = evaluate_animation(self.rig, clip, time, constraints=False)['pose']
+                        played = evaluate_animation(self.rig, clip, time)['pose']
+                        self.assertLess(qangle(raw['bones']['b0']['rotation'], played['bones']['b0']['rotation']), 1e-12)
+
+        self.limit(bone='b0', type='hinge', axis=[0, 1, 0], minimum=-math.pi, maximum=math.pi-1.5e-6)
+        first, second = (edit_pose(self.rig, self.pose, bones={'b0': {
+            'rotation': axis_angle([0, 1, 0], angle).tolist(),
+        }}) for angle in (math.pi-.1, -math.pi+.1))
+        pose_transition(self.rig, first, second)
+        self.limit(bone='b0', type='hinge', axis=[0, 1, 0], minimum=-math.pi, maximum=math.pi-2.5e-6)
         self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, first, second)
 
     def test_a_short_hinge_gap_at_rest_is_refused_in_both_directions(self):

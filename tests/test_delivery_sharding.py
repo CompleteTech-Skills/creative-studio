@@ -6,6 +6,7 @@ import re
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -86,6 +87,26 @@ class ShardedRegressionTests(unittest.TestCase):
             self.assertTrue(report['ok'], report)
             self.assertEqual(len(report['skipped']), 1)
 
+    def test_only_windows_allows_the_two_posix_particle_skips(self):
+        cases = list(gate._cases(gate.load_module('test_vfx2d_particles.py')))
+        names = {'test_a_missing_parent_that_becomes_a_symlink_is_refused',
+                 'test_missing_parents_are_created_inside_the_pinned_ancestor'}
+        skips = [{'test': case.id(), 'reason': 'requires POSIX'} for case in cases
+                 if case.id().split('.')[-1] in names]
+        self.assertEqual(len(skips), 2)
+        other = {'test': 'test_vfx2d_particles.HostileInputTests.test_existing_output_is_never_replaced',
+                 'reason': 'unexpected'}
+        for system, skipped, unexpected in (('nt', skips, []), ('nt', skips + [other], [other]),
+                                            ('posix', skips, skips)):
+            summary = gate._merge_results([], {}, {}, {})
+            summary['skipped'] = skipped
+            with self.subTest(system=system, skipped=skipped), \
+                    patch.object(gate, 'os', SimpleNamespace(name=system, environ={})), \
+                    patch.object(gate, '_merge_results', return_value=summary):
+                report, _ = self.run_gate({}, workers=1)
+                self.assertEqual(report['unexpected_skips'], unexpected)
+                self.assertEqual(report['ok'], not unexpected)
+
     def test_module_that_cannot_be_imported_fails_the_gate(self):
         report, log = self.run_gate({**self.passing('a'), 'test_shard_z.py': 'import no_such_module_here\n'}, workers=2)
         self.assertFalse(report['ok'])
@@ -164,6 +185,21 @@ class ShardedRegressionTests(unittest.TestCase):
         with patch.object(gate, 'MODULE_SECONDS', {'gone.py': 900, 'slow.py': 51.0, 'also_slow.py': 46.5}):
             self.assertEqual(gate.plan_shards({'also_slow.py': 1, 'many.py': 100, 'slow.py': 1}, 2),
                              [['slow.py'], ['also_slow.py', 'many.py']])
+
+    def test_each_system_plans_with_its_own_costs(self):
+        windows, posix = gate.WINDOWS_MODULE_SECONDS, gate.POSIX_MODULE_SECONDS
+        self.assertIs(gate.MODULE_SECONDS, windows if sys.platform == 'win32' else posix)
+        modules = dict.fromkeys(gate.regression_modules(), 20)
+        for table in (windows, posix):
+            slowest = sorted(table, key=table.get, reverse=True)
+            for workers in range(gate.MIN_TEST_WORKERS, gate.MAX_TEST_WORKERS + 1):
+                with self.subTest(slowest=slowest[0], workers=workers), \
+                        patch.object(gate, 'MODULE_SECONDS', table):
+                    shards = gate.plan_shards(modules, workers)
+                    self.assertEqual(sorted(name for shard in shards for name in shard), sorted(modules))
+                    # The slowest files must not wait for each other.
+                    for shard in shards:
+                        self.assertLessEqual(len(set(shard) & set(slowest[:workers])), 1)
 
     def test_every_module_that_must_run_alone_still_exists(self):
         modules = set(gate.regression_modules())

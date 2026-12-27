@@ -258,14 +258,17 @@ def _max_projection(start, tangent, length):
 
 
 def _twist_error(first, last, limit):
-    # On a continuous branch of the signed twist, clamping yields a monotone
-    # angular correction. A difference of an odd multiple of pi is the peak.
+    # Circular clamping moves an angle to the nearest limit endpoint on S^1.
+    # Its error is max(0, |remainder(angle - center, tau)| - half), peaking
+    # where angle - center is an odd multiple of pi.
     low, high = sorted((first, last))
-    low -= min(limit['maximum'], max(limit['minimum'], low))
-    high -= min(limit['maximum'], max(limit['minimum'], high))
-    if math.ceil((low-math.pi)/math.tau) <= math.floor((high-math.pi)/math.tau):
-        return math.pi
-    return max(abs(math.remainder(low, math.tau)), abs(math.remainder(high, math.tau)))
+    center = (limit['minimum'] + limit['maximum']) / 2
+    half = (limit['maximum'] - limit['minimum']) / 2
+    if high - low >= math.tau or math.ceil((low-center-math.pi)/math.tau) <= math.floor((high-center-math.pi)/math.tau):
+        return max(0., math.pi - half)
+    peak = max(abs(math.remainder(low-center, math.tau)),
+               abs(math.remainder(high-center, math.tau)))
+    return max(0., peak - half)
 
 
 def _twist_phases(start, tangent, length):
@@ -478,7 +481,7 @@ def _correction_bound(start, tangent, end, length, limit, prior):
     else:
         low, high = sorted(2*math.atan((q[:3] @ axis)/q[3]) for q in (start, end))
         margin = 2*math.asin(min(1., prior/(2*radius)))
-        low, high = max(-math.pi, low-margin), min(math.pi, high+margin)
+        low, high = low-margin, high+margin
     return _swing_error(swing, cap) + _twist_error(low, high, limit)
 
 
