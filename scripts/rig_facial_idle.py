@@ -5,14 +5,18 @@ Weight tracks contain all morphs of a mesh, as required by the native format;
 other morphs on those meshes are held at their authored defaults. Compose with
 an appropriate morph mask if another layer owns those channels. Eye rotations
 are rest-relative, so callers should not apply this overlay over an explicit
-eye look-at target without resolving ownership first.
+eye look-at target without resolving ownership first. Eye aim/copy-rotation
+constraints and multiple rotation constraints on one eye are not supported,
+because their repeated application during playback may change the baked pose.
 """
 from __future__ import annotations
 
 import math
 import random
 
-from rig_animation import clip_from_poses, validate_animation
+import numpy as np
+
+from rig_animation import validate_animation
 from rig_constraints import apply_constraints
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
@@ -68,6 +72,14 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
             time += rng.uniform(.4, 1.2)
     constraints = [c for c in rig.manifest.get('controllers', {}).get('constraints', [])
                    if c['bone'] in eyes]
+    if len(darts) > 1:
+        for eye in eyes:
+            rotation_constraints = [c for c in constraints if c['bone'] == eye
+                                    and c['type'] not in ('translation', 'copy-position')]
+            require(len(rotation_constraints) <= 1 and all(
+                c['type'] not in ('aim', 'copy-rotation') for c in rotation_constraints),
+                'RIG_FACIAL_IDLE_CONSTRAINT',
+                'Eye rotation constraints must be idempotent during playback.')
     poses = []
     for time in sorted(times):
         pose = neutral_pose(rig.skeleton)
@@ -102,24 +114,43 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
     # Timestamp is fixed because this is generated content, not a receipt.
     provenance = dict(schema_version=1, tool_version='1.0.0', operation='Procedural facial idle',
                       created_at='2000-01-01T00:00:00Z', input_hashes={}, ancestry=[])
-    clip = clip_from_poses(rig, identifier, sorted(times), poses, fps=fps,
-                           root_motion='in-place', provenance=provenance)
     owned_meshes = {b['mesh'] for b in facial.get('eyelids', [])} if len(darts) > 1 else set()
     if blink:
         for target in blink['morphs']:
             qualifier, name = target.split('::', 1) if '::' in target else (None, target)
             owned_meshes.update(mesh.id for mesh in rig.geometry.meshes
                                 if name in mesh.morphs and (qualifier is None or qualifier == mesh.id))
-    tracks = [track for track in clip['tracks']
-              if (track['path'] == 'rotation' and track['target'] in eyes and len(darts) > 1)
-              or (track['path'] == 'weights' and track['target'] in owned_meshes)]
-    # Native clips require at least one track; retain the neutral fallback when
-    # there are no available or active facial controls.
-    if not tracks:
-        bone = rig.skeleton['bones'][0]
-        tracks = [dict(schema_version=1, target=bone['id'], path='rotation',
-                       interpolation='LINEAR', times=[0., float(duration)],
-                       values=[list(bone['rest']['rotation']) for _ in range(2)])]
-    clip['tracks'] = tracks
+    key_times = sorted(times)
+    tracks = []
+    if len(darts) > 1:
+        for bone in rig.skeleton['bones']:
+            if bone['id'] not in eyes:
+                continue
+            values = np.array([pose['bones'].get(bone['id'], {}).get('rotation', bone['rest']['rotation'])
+                               for pose in poses], dtype=float)
+            for i in range(1, len(values)):
+                if np.dot(values[i], values[i-1]) < 0:
+                    values[i] *= -1
+            if np.max(np.abs(values - np.asarray(bone['rest']['rotation']))) >= 1e-9:
+                tracks.append(dict(schema_version=1, target=bone['id'], path='rotation',
+                                   interpolation='LINEAR', times=key_times, values=values.tolist()))
+    for mesh in rig.geometry.meshes:
+        if mesh.id not in owned_meshes or not mesh.morphs:
+            continue
+        values = [[pose.get('morphs', {}).get(mesh.id, {}).get(name, mesh.morph_defaults.get(name, 0.))
+                   for name in mesh.morphs] for pose in poses]
+        if not np.any(values) and not any(mesh.morph_defaults.values()):
+            continue
+        track_times = key_times
+        if not np.any(values):
+            track_times = [key_times[0], key_times[-1]]
+            values = [values[0], values[-1]]
+        tracks.append(dict(schema_version=1, target=mesh.id, path='weights',
+                           interpolation='LINEAR', times=track_times, values=values))
+    require(bool(tracks), 'RIG_FACIAL_IDLE_EMPTY', 'No active facial animation to generate.')
+    clip = dict(schema_version=1, kind='hatch-3d-animation', id=identifier, version='1.0.0',
+                rig_id=rig.manifest['id'], skeleton_version=rig.skeleton['version'], duration=float(duration),
+                fps=fps, loop=False, tracks=tracks, events=[], contacts=[], root_motion='in-place',
+                interruptible=True, reduced_motion_pose='neutral', provenance=provenance)
     validate_animation(rig, clip)
     return clip

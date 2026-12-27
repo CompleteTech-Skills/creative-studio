@@ -1,10 +1,12 @@
 from copy import deepcopy
 import unittest
 
-from rig_animation import evaluate_track, validate_animation
+from rig_animation import evaluate_track, evaluate_animation, validate_animation
 from rig_facial import refresh_gaze_eyelids
-from rig_math import qangle
-from rig_skeleton import neutral_pose
+from rig_contracts import DEFAULT_LIMITS
+from rig_errors import RigError
+from rig_math import axis_angle, qangle
+from rig_skeleton import neutral_pose, rotate_bone
 from test_rig_specializations import eyelid_fixture
 from rig_facial_idle import facial_idle_clip
 
@@ -12,6 +14,8 @@ from rig_facial_idle import facial_idle_clip
 def fixture():
     rig = eyelid_fixture()
     rig.manifest['id'] = 'idle-test'
+    rig.manifest['limits'] = dict(DEFAULT_LIMITS)
+    rig.manifest['controllers'].setdefault('ik', [])
     mesh = rig.geometry.by_id()['lid.right']
     mesh.morphs['blink'] = deepcopy(mesh.morphs['lift'])
     mesh.morph_defaults['blink'] = 0.
@@ -46,7 +50,44 @@ class FacialIdleTests(unittest.TestCase):
         rig.manifest['facial']['eyes'] = []
         rig.manifest['facial']['eyelids'] = []
         rig.manifest['facial']['expressions'] = {}
-        validate_animation(rig, facial_idle_clip(rig, duration=1, seed=1))
+        with self.assertRaises(RigError) as error:
+            facial_idle_clip(rig, duration=1, seed=1)
+        self.assertEqual(error.exception.report['code'], 'RIG_FACIAL_IDLE_EMPTY')
+
+    def test_inactive_overlay_cannot_overwrite_turning_root(self):
+        rig = fixture()
+        rig.manifest['facial']['expressions'] = {}
+        root = rig.skeleton['root']
+        base = rotate_bone(rig.skeleton, neutral_pose(rig.skeleton), root, axis_angle([0, 1, 0], .7))
+        before = deepcopy(base)
+        with self.assertRaises(RigError) as error:
+            facial_idle_clip(rig, duration=4, reduced_motion=True)
+        self.assertEqual(error.exception.report['code'], 'RIG_FACIAL_IDLE_EMPTY')
+        self.assertEqual(base, before)
+        self.assertGreater(qangle(base['bones'][root]['rotation'], [0, 0, 0, 1]), .1)
+
+    def test_unowned_defaults_do_not_consume_key_budget(self):
+        rig = fixture()
+        rig.manifest['limits']['keyframes'] = 4
+        clip = facial_idle_clip(rig, duration=.2, seed=3, blink_rate_hz=100)
+        self.assertEqual([(t['target'], len(t['times'])) for t in clip['tracks']], [('lid.right', 4)])
+        self.assertEqual(validate_animation(rig, clip)['keyframes'], 4)
+
+    def test_non_idempotent_eye_constraints_are_rejected(self):
+        rig = fixture()
+        for kind in ('copy-rotation', 'aim'):
+            rig.manifest['controllers']['constraints'] = [dict(
+                schema_version=1, id='follow', bone='eye.left', type=kind,
+                target='head', influence=.5)]
+            with self.subTest(kind=kind), self.assertRaises(RigError) as error:
+                facial_idle_clip(rig, duration=4, seed=8)
+            self.assertEqual(error.exception.report['code'], 'RIG_FACIAL_IDLE_CONSTRAINT')
+        rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='lock1', bone='eye.left', type='locked'),
+            dict(schema_version=1, id='lock2', bone='eye.left', type='locked')]
+        with self.assertRaises(RigError) as error:
+            facial_idle_clip(rig, duration=4, seed=8)
+        self.assertEqual(error.exception.report['code'], 'RIG_FACIAL_IDLE_CONSTRAINT')
 
     def test_reduced_motion_and_constrained_lids(self):
         rig = fixture()
@@ -63,7 +104,8 @@ class FacialIdleTests(unittest.TestCase):
             for track in clip['tracks']:
                 if track['path'] == 'rotation':
                     pose['bones'][track['target']] = {'rotation': evaluate_track(track, t).tolist()}
-            expected = refresh_gaze_eyelids(rig, pose)['morphs']['lid.left']['lift']
+            evaluated = evaluate_animation(rig, clip, t)['pose']
+            expected = refresh_gaze_eyelids(rig, evaluated)['morphs']['lid.left']['lift']
             self.assertAlmostEqual(weights[0], expected)
         reduced = facial_idle_clip(rig, duration=4, seed=8, reduced_motion=True)
         self.assertFalse(any(t['target'].startswith('eye.') for t in reduced['tracks']))
