@@ -91,11 +91,11 @@ def apply_aerial_haze(rgb, depth, scatter_rgb, density, mask=None):
     # Multiplication can overflow for very large finite depths; infinity means
     # complete extinction and is well-defined in the exponential.
     with np.errstate(over='ignore'):
-        optical_depth = depth * density
-        if mask is not None:
-            optical_depth = np.where(mask == 0, 0, optical_depth * mask)
+        covered_depth = depth if mask is None else depth * mask
+        optical_depth = covered_depth * density
     transmittance = np.exp(-optical_depth)[..., None]
-    result = (rgb.astype(np.float64) * transmittance + scatter * (1 - transmittance)).astype(np.float32)
+    scatter_weight = -np.expm1(-optical_depth)[..., None]
+    result = (rgb.astype(np.float64) * transmittance + scatter * scatter_weight).astype(np.float32)
     if mask is not None:
         result[mask == 0] = rgb[mask == 0]
     return result
