@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""Pack a folder into a byte-reproducible ZIP or TAR.GZ, and extract one safely.
+
+An archive depends only on relative names, file bytes, the owner's execute
+permission and SOURCE_DATE_EPOCH, never on where or when it was packed. Standard
+library only.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import struct
+import sys
+import tarfile
+import tempfile
+import time
+import unicodedata
+import zipfile
+import zlib
+
+from atomic_publish import _rename_no_replace
+from rig_errors import RigError, object_hash, open_payload, portable_name, require
+
+VERSION = 1
+KIND = 'reproducible-archive'
+STAGE = 'archive'
+MAX_FILES = 10000
+MAX_BYTES = 1024 * 1024 * 1024
+FORMATS = {'.zip': 'zip', '.tar.gz': 'tar.gz', '.tgz': 'tar.gz'}
+CHUNK = 64 * 1024
+# ZIP dates cover 1980 to 2107 in steps of two seconds.
+ZIP_EPOCH = 315532800
+MAX_EPOCH = 4354819198
+# What a damaged or hostile archive can make the standard library raise.
+_MALFORMED = (zipfile.BadZipFile, tarfile.TarError, gzip.BadGzipFile, zlib.error, struct.error,
+              EOFError, RuntimeError, ValueError, OverflowError, LookupError)
+
+
+def _limits(max_files, max_bytes):
+    for value, ceiling in ((max_files, MAX_FILES), (max_bytes, MAX_BYTES)):
+        require(type(value) is int and 0 < value <= ceiling, 'ARCHIVE_LIMIT',
+                f'Limits are positive integers and can only be lowered from {MAX_FILES} files and {MAX_BYTES} bytes.',
+                stage=STAGE)
+
+
+def _container_limit(max_files, max_bytes):
+    # Room for incompressible data and for each member's headers and padding.
+    return max_bytes + max_bytes // 1000 + 8192 * (max_files + 8)
+
+
+class _Names:
+    """Admit portable NFC names that can coexist in one folder on every platform."""
+
+    def __init__(self, max_files):
+        self.max_files, self.files, self.seen = max_files, 0, {}
+
+    def add(self, name):
+        self.files += 1
+        require(self.files <= self.max_files, 'ARCHIVE_LIMIT', 'Archive has too many files.',
+                stage=STAGE, expected=self.max_files)
+        try:
+            for profile in ('default', 'scene3d'):
+                portable_name(name, profile=profile)
+            parts = PurePosixPath(name).parts
+            valid = all(len(part.encode('utf-8')) <= 255 for part in parts)
+        except RigError:
+            valid = False
+        require(valid, 'ARCHIVE_PATH', 'Names must be portable NFC relative paths without traversal.',
+                asset=name, stage=STAGE)
+        for depth in range(1, len(parts) + 1):
+            path = '/'.join(parts[:depth])
+            entry = (path, depth == len(parts))
+            known = self.seen.setdefault(unicodedata.normalize('NFC', path.casefold()), entry)
+            # A shared parent folder is the only entry that may repeat.
+            require(known is entry or (known == entry and not entry[1]), 'ARCHIVE_COLLISION',
+                    'Names collide on a case-insensitive filesystem.', asset=name, stage=STAGE)
+        require(len(self.seen) <= 2 * self.max_files, 'ARCHIVE_LIMIT', 'Archive has too many folders.', stage=STAGE)
+
+
+def _format(path):
+    for suffix, name in FORMATS.items():
+        if path.name.lower().endswith(suffix):
+            return name
+    raise RigError('ARCHIVE_FORMAT', 'Name the archive .zip, .tar.gz or .tgz.', asset=path.name, stage=STAGE)
+
+
+def _epoch(value):
+    if value is None:
+        value = os.environ.get('SOURCE_DATE_EPOCH')
+    if value is None:
+        return 0
+    if isinstance(value, str) and re.fullmatch('[0-9]{1,10}', value):
+        value = int(value)
+    require(type(value) is int and 0 <= value <= MAX_EPOCH, 'ARCHIVE_EPOCH',
+            f'SOURCE_DATE_EPOCH must be whole seconds from 0 to {MAX_EPOCH}.', stage=STAGE)
+    return value
+
+
+def _new_destination(path):
+    path = Path(os.path.abspath(path))
+    path = path.parent.resolve() / path.name
+    require(not os.path.lexists(path), 'ARCHIVE_EXISTS', 'Choose a new destination; existing files are preserved.',
+            asset=path.name, stage=STAGE)
+    return path
+
+
+def _scan(root, max_files):
+    """Return sorted (archive name, name on disk) pairs and the number of empty folders."""
+    names, found, empty, pending = _Names(max_files), [], 0, ['']
+    while pending:
+        folder = pending.pop()
+        with os.scandir(root / folder) as entries:
+            entry = None
+            for entry in entries:
+                relative = folder + entry.name
+                info = entry.stat(follow_symlinks=False)
+                # A Windows junction is a folder link that is not reported as a symlink.
+                require(not stat.S_ISLNK(info.st_mode) and getattr(info, 'st_reparse_tag', 0)
+                        != getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', None),
+                        'ARCHIVE_LINK', 'Links cannot be archived.', asset=relative, stage=STAGE)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(relative + '/')
+                    continue
+                require(stat.S_ISREG(info.st_mode), 'ARCHIVE_TYPE', 'Only regular files can be archived.',
+                        asset=relative, stage=STAGE)
+                # Some filesystems return decomposed names for the same file.
+                name = unicodedata.normalize('NFC', relative)
+                names.add(name)
+                found.append((name, relative))
+            empty += entry is None and bool(folder)
+    require(bool(found), 'ARCHIVE_EMPTY', 'The folder has no files to archive.', stage=STAGE)
+    return sorted(found), empty
+
+
+class _HashingReader:
+    """Read exactly the admitted size and hash what was handed out."""
+
+    def __init__(self, stream, size):
+        self.stream, self.left, self.digest = stream, size, hashlib.sha256()
+
+    def read(self, size):
+        block = self.stream.read(min(size, self.left))
+        self.left -= len(block)
+        self.digest.update(block)
+        return block
+
+
+@contextmanager
+def _zip_writer(output, epoch):
+    date = time.gmtime(epoch)[:6]
+    with zipfile.ZipFile(output, 'w') as archive:
+        def add(name, executable, size, source):
+            info = zipfile.ZipInfo(name, date)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | (0o755 if executable else 0o644)) << 16
+            info.file_size = size
+            with archive.open(info, 'w') as target:
+                shutil.copyfileobj(source, target, CHUNK)
+        yield add
+
+
+@contextmanager
+def _tar_writer(output, epoch):
+    # At level 9 every supported Python writes the same gzip header.
+    with (gzip.GzipFile(filename='', mode='wb', compresslevel=9, fileobj=output, mtime=0) as compressed,
+          tarfile.TarFile(fileobj=compressed, mode='w', format=tarfile.PAX_FORMAT, encoding='utf-8') as archive):
+        def add(name, executable, size, source):
+            # TarInfo defaults to a regular file with uid and gid 0 and no owner names.
+            info = tarfile.TarInfo(name)
+            info.mode, info.mtime, info.size = 0o755 if executable else 0o644, epoch, size
+            archive.addfile(info, source)
+        yield add
+
+
+def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, max_bytes=MAX_BYTES):
+    """Archive every regular file under source as the new file destination.
+
+    The destination suffix selects the format. source_date_epoch defaults to the
+    SOURCE_DATE_EPOCH environment variable, then to 1980-01-01 in a ZIP and 0 in a
+    TAR. Nothing is published unless the finished archive reads back unchanged.
+    """
+    _limits(max_files, max_bytes)
+    source, destination = Path(source), _new_destination(destination)
+    kind, epoch = _format(destination), _epoch(source_date_epoch)
+    if kind == 'zip':
+        epoch = max(epoch, ZIP_EPOCH) // 2 * 2
+    require(source.is_dir() and not source.is_symlink(), 'ARCHIVE_SOURCE', 'Choose an existing folder, not a link.',
+            asset=source.name, stage=STAGE)
+    root = source.resolve()
+    require(not destination.is_relative_to(root), 'ARCHIVE_DESTINATION', 'Write the archive outside its source folder.',
+            asset=destination.name, stage=STAGE)
+    found, empty = _scan(root, max_files)
+    records, total = [], 0
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.archive-', dir=destination.parent, ignore_cleanup_errors=True) as stage:
+        staged = Path(stage).resolve() / 'payload'
+        with open(staged, 'xb') as output:
+            with (_zip_writer if kind == 'zip' else _tar_writer)(output, epoch) as add:
+                for name, relative in found:
+                    # open_payload rejects a file that was swapped or changed meanwhile.
+                    with open_payload(root, relative) as (stream, info):
+                        total += info.st_size
+                        require(total <= max_bytes, 'ARCHIVE_LIMIT', 'Files exceed the byte limit.',
+                                asset=name, stage=STAGE, expected=max_bytes)
+                        # Windows derives this permission from the file extension.
+                        executable = os.name != 'nt' and bool(info.st_mode & stat.S_IXUSR)
+                        reader = _HashingReader(stream, info.st_size)
+                        add(name, executable, info.st_size, reader)
+                    records.append(dict(path=name, sha256=reader.digest.hexdigest(), bytes=info.st_size,
+                                        executable=executable))
+            output.flush()
+            os.fsync(output.fileno())
+        result = _read(staged, max_files, max_bytes)
+        require(result['files'] == records, 'ARCHIVE_VERIFY', 'The finished archive does not match its source.',
+                stage=STAGE)
+        _rename_no_replace(staged, destination)
+    return dict(result, archive=destination.name, mtime=epoch, empty_folders_omitted=empty,
+                zlib=zlib.ZLIB_RUNTIME_VERSION)
+
+
+def _check_zip_directory(stream, max_files):
+    """Count the directory entries before zipfile builds an object for each one."""
+    def valid(condition):
+        require(condition, 'ARCHIVE_INVALID', 'Malformed or unsupported ZIP directory.', stage=STAGE)
+    length = stream.seek(0, os.SEEK_END)
+    start = stream.seek(max(0, length - 65557))
+    tail = stream.read(65557)
+    end = tail.rfind(b'PK\x05\x06')
+    # A ZIP64 locator would send zipfile to another directory than the one checked here.
+    valid(end >= 0 and tail[max(0, end - 20):end][:4] != b'PK\x06\x07')
+    disk, directory_disk, disk_count, count, size, offset, comment = struct.unpack_from('<4H2LH', tail, end + 4)
+    valid(disk == directory_disk == 0 and disk_count == count and end + 22 + comment == len(tail)
+          and offset + size == start + end)
+    actual = 0
+    while size:
+        stream.seek(offset)
+        header = stream.read(46)
+        valid(len(header) == 46 and header[:4] == b'PK\x01\x02')
+        entry = 46 + sum(struct.unpack_from('<3H', header, 28))
+        valid(entry <= size)
+        offset, size, actual = offset + entry, size - entry, actual + 1
+        require(actual <= max_files, 'ARCHIVE_LIMIT', 'Archive has too many files.', stage=STAGE, expected=max_files)
+    valid(actual == count)
+
+
+def _zip_members(stream, max_files, _):
+    _check_zip_directory(stream, max_files)
+    with zipfile.ZipFile(stream) as archive:
+        members = archive.infolist()
+        require(len({info.header_offset for info in members}) == len(members), 'ARCHIVE_INVALID',
+                'ZIP members share their data.', stage=STAGE)
+        for info in members:
+            mode = info.external_attr >> 16
+            require(stat.S_IFMT(mode) in (0, stat.S_IFREG) and not info.flag_bits & 1
+                    and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
+                    'ARCHIVE_TYPE', 'Only plain regular files can be extracted.', asset=info.orig_filename, stage=STAGE)
+            # zipfile rewrites separators and cuts names at NUL; judge the stored name.
+            with archive.open(info) as source:
+                yield info.orig_filename, bool(mode & stat.S_IXUSR), info.file_size, source
+
+
+class _TarStream:
+    """Forward-only view that bounds each read and the whole decompressed stream."""
+
+    def __init__(self, stream, limit):
+        self.stream, self.limit = stream, limit
+
+    def tell(self):
+        return self.stream.tell()
+
+    def read(self, size):
+        # tarfile reads a whole extended header at once, whatever size it claims.
+        require(0 <= size <= CHUNK, 'ARCHIVE_INVALID', 'Unsupported TAR header size.', stage=STAGE)
+        block = self.stream.read(size)
+        require(self.tell() <= self.limit, 'ARCHIVE_LIMIT', 'Archive expands beyond its limit.', stage=STAGE)
+        return block
+
+    def seek(self, position):
+        require(position >= self.tell(), 'ARCHIVE_INVALID', 'Malformed TAR member size.', stage=STAGE)
+        while position > self.tell() and self.read(min(CHUNK, position - self.tell())):
+            pass
+
+
+def _tar_members(stream, max_files, max_bytes):
+    with gzip.GzipFile(fileobj=stream, mode='rb') as expanded:
+        bounded = _TarStream(expanded, _container_limit(max_files, max_bytes))
+        with tarfile.TarFile(fileobj=bounded, mode='r', encoding='utf-8') as archive:
+            while (info := archive.next()) is not None:
+                archive.members.clear()
+                require(info.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not info.issparse() and info.size >= 0,
+                        'ARCHIVE_TYPE', 'Only plain regular files can be extracted.', asset=info.name, stage=STAGE)
+                with archive.extractfile(info) as source:
+                    yield info.name, bool(info.mode & stat.S_IXUSR), info.size, source
+        # Reaching the end checks the gzip CRC and finds data hidden behind the end marker.
+        while block := bounded.read(CHUNK):
+            require(not block.strip(b'\0'), 'ARCHIVE_INVALID', 'Data follows the end of the TAR.', stage=STAGE)
+
+
+def _unpack(members, stream, max_files, max_bytes, target):
+    """Check every member and return the inventory; write files only if target is given."""
+    names, records, total = _Names(max_files), [], 0
+    for name, executable, size, source in members(stream, max_files, max_bytes):
+        names.add(name)
+        total += size
+        require(total <= max_bytes, 'ARCHIVE_LIMIT', 'Files exceed the byte limit.', asset=name, stage=STAGE,
+                expected=max_bytes)
+        output = None
+        if target is not None:
+            path = target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # The umask applies, as it does to any other new file.
+            output = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0),
+                                       0o755 if executable else 0o644), 'wb')
+        digest, written = hashlib.sha256(), 0
+        try:
+            while block := source.read(CHUNK):
+                written += len(block)
+                digest.update(block)
+                if output is not None:
+                    output.write(block)
+        finally:
+            if output is not None:
+                output.close()
+        require(written == size, 'ARCHIVE_INVALID', 'Member is shorter than declared.', asset=name, stage=STAGE)
+        records.append(dict(path=name, sha256=digest.hexdigest(), bytes=size, executable=executable))
+    require(bool(records), 'ARCHIVE_EMPTY', 'The archive has no files.', stage=STAGE)
+    return sorted(records, key=lambda record: record['path'])
+
+
+def _read(path, max_files, max_bytes, *, target=None, expected=None):
+    path = Path(os.path.abspath(path))
+    # One open file is hashed and unpacked, and open_payload rejects changes to it.
+    with open_payload(path.parent.resolve(), path.name) as (stream, info):
+        require(info.st_size <= _container_limit(max_files, max_bytes), 'ARCHIVE_LIMIT',
+                'Archive file is too large.', asset=path.name, stage=STAGE)
+        digest = hashlib.sha256()
+        while block := stream.read(CHUNK):
+            digest.update(block)
+        digest = digest.hexdigest()
+        require(expected in (None, digest), 'ARCHIVE_HASH', 'Archive does not match the expected SHA-256.',
+                asset=path.name, stage=STAGE, expected=expected, observed=digest)
+        stream.seek(0)
+        kind, members = ('tar.gz', _tar_members) if stream.read(2) == b'\x1f\x8b' else ('zip', _zip_members)
+        stream.seek(0)
+        try:
+            records = _unpack(members, stream, max_files, max_bytes, target)
+        except RigError:
+            raise
+        except _MALFORMED as exc:
+            raise RigError('ARCHIVE_INVALID', 'Damaged or unsupported archive: ' + str(exc),
+                           asset=path.name, stage=STAGE) from exc
+    # inventory_sha256 identifies the content whatever the format or zlib build.
+    return dict(ok=True, schema_version=VERSION, kind=KIND, archive=path.name, format=kind, sha256=digest,
+                bytes=info.st_size, inventory_sha256=object_hash(records), files=records)
+
+
+def extract(archive, destination, *, expected_sha256=None, max_files=MAX_FILES, max_bytes=MAX_BYTES):
+    """Extract a ZIP or TAR.GZ of regular files as the new folder destination.
+
+    Accepts archives from other tools too. The folder appears only after every
+    member has passed the path, type, size and checksum guards.
+    """
+    _limits(max_files, max_bytes)
+    destination = _new_destination(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.archive-', dir=destination.parent, ignore_cleanup_errors=True) as stage:
+        payload = Path(stage) / 'payload'
+        payload.mkdir()
+        result = _read(archive, max_files, max_bytes, target=payload, expected=expected_sha256)
+        _rename_no_replace(payload, destination)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    command = commands.add_parser('pack', help='Archive a folder; honors SOURCE_DATE_EPOCH.')
+    command.add_argument('source', help='Folder to archive.')
+    command.add_argument('destination', help='New .zip, .tar.gz or .tgz file outside the folder.')
+    command = commands.add_parser('extract', help='Extract into a new folder after checking every member.')
+    command.add_argument('archive', help='ZIP or TAR.GZ file.')
+    command.add_argument('destination', help='New folder.')
+    command.add_argument('--sha256', help='Refuse an archive with any other SHA-256.')
+    args = parser.parse_args(argv)
+    try:
+        result = (pack(args.source, args.destination) if args.command == 'pack' else
+                  extract(args.archive, args.destination, expected_sha256=args.sha256))
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return 0
+    except RigError as exc:
+        error = exc.report
+    except OSError as exc:
+        error = dict(code='ARCHIVE_IO', message=str(exc))
+    print(json.dumps(dict(ok=False, error=error), indent=2), file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

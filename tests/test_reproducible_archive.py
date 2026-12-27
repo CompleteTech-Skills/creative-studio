@@ -1,0 +1,450 @@
+"""Archives depend only on content, and hostile ones never reach the destination."""
+import contextlib
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import struct
+import sys
+import tarfile
+import tempfile
+import unicodedata
+import unittest
+from unittest import mock
+import warnings
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import reproducible_archive as archives
+from rig_errors import RigError
+
+FORMATS = ('.zip', '.tar.gz')
+LONG = 'textures/' + 'n' * 120 + '/caf\u00e9.txt'
+CONTENT = {'model.glb': b'glTF' * 5000,
+           'a/b/c.json': b'{}\n', 'a/b/d.bin': bytes(range(256)), 'a-b.txt': b'', LONG: b'long name'}
+
+
+def zip_bytes(members, *, compression=zipfile.ZIP_STORED):
+    """members: (name, data) or (name, data, unix mode)."""
+    stream = io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')  # Duplicate names are part of the test.
+        with zipfile.ZipFile(stream, 'w', compression) as archive:
+            for name, data, *mode in members:
+                info = zipfile.ZipInfo('placeholder')
+                info.filename = info.orig_filename = name  # Keep separators as given on Windows.
+                info.compress_type = compression
+                info.create_system = 3
+                info.external_attr = (mode[0] if mode else stat.S_IFREG | 0o644) << 16
+                archive.writestr(info, data)
+    return stream.getvalue()
+
+
+def tar_bytes(members, *, tail=b'', **options):
+    """members: (name, data) or (name, data, dict of TarInfo attributes)."""
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode='w', **options) as archive:
+        for name, data, *attributes in members:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            for key, value in (attributes[0] if attributes else {}).items():
+                setattr(info, key, value)
+            archive.addfile(info, io.BytesIO(data))
+    return gzip.compress(stream.getvalue() + tail)
+
+
+class ReproducibleArchiveTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='reproducible-archive-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('SOURCE_DATE_EPOCH', None)
+
+    def tree(self, name, content=CONTENT, *, seconds=1_700_000_000):
+        root = self.root / name
+        for relative, data in content.items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            os.utime(path, (seconds, seconds))
+        return root
+
+    def write(self, payload, name='hostile.bin'):
+        path = self.root / name
+        path.write_bytes(payload)
+        return path
+
+    def refuses(self, code, operation, *args, **options):
+        """The operation fails with this code and leaves the folder as it was."""
+        before = sorted(self.root.rglob('*'))
+        with self.assertRaises(RigError) as caught:
+            operation(*args, **options)
+        self.assertEqual(caught.exception.report['code'], code, caught.exception)
+        self.assertEqual(sorted(self.root.rglob('*')), before)
+        return caught.exception.report
+
+    def refuses_archive(self, code, payload, **options):
+        return self.refuses(code, archives.extract, self.write(payload), self.root / 'out', **options)
+
+    # Packing
+
+    def test_same_content_gives_the_same_bytes_at_another_time_and_place(self):
+        first = self.tree('first')
+        second = self.tree('elsewhere/second', dict(reversed(CONTENT.items())), seconds=1_234_567_891)
+        for path in second.rglob('*'):
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        for suffix in FORMATS:
+            with self.subTest(suffix=suffix):
+                one = archives.pack(first, self.root / ('one' + suffix))
+                with mock.patch('time.time', return_value=2_000_000_000.5):
+                    two = archives.pack(second, self.root / ('two' + suffix))
+                payload = (self.root / ('one' + suffix)).read_bytes()
+                self.assertEqual(payload, (self.root / ('two' + suffix)).read_bytes())
+                self.assertEqual(one['sha256'], two['sha256'])
+                self.assertEqual(one['sha256'], hashlib.sha256(payload).hexdigest())
+                self.assertEqual(one['bytes'], len(payload))
+
+    def test_zip_metadata_is_fixed(self):
+        archives.pack(self.tree('source'), self.root / 'o.zip')
+        with zipfile.ZipFile(self.root / 'o.zip') as archive:
+            infos = archive.infolist()
+        self.assertEqual([info.filename for info in infos], sorted(CONTENT))
+        for info in infos:
+            self.assertEqual((info.date_time, info.create_system, info.external_attr, info.extra, info.comment),
+                             ((1980, 1, 1, 0, 0, 0), 3, (stat.S_IFREG | 0o644) << 16, b'', b''))
+
+    def test_tar_stream_is_pinned_across_platforms_and_python_versions(self):
+        archives.pack(self.tree('source'), self.root / 'o.tar.gz')
+        payload = (self.root / 'o.tar.gz').read_bytes()
+        # Magic, deflate, no name, zero time, best compression, unknown system.
+        self.assertEqual(payload[:10], b'\x1f\x8b\x08\0\0\0\0\0\x02\xff')
+        with tarfile.open(self.root / 'o.tar.gz') as archive:
+            members = archive.getmembers()
+        self.assertEqual([member.name for member in members], sorted(CONTENT))
+        for member in members:
+            self.assertEqual((member.mtime, member.uid, member.gid, member.uname, member.gname, member.mode),
+                             (0, 0, 0, '', '', 0o644))
+        # Compressed bytes depend on the zlib build; the TAR inside must not.
+        self.assertEqual(hashlib.sha256(gzip.decompress(payload)).hexdigest(),
+                         '8dc5684f1b05e5870c574df2491ab399e6ad7920b4b75abd6dc47cb48dc4b03d')
+
+    def test_source_date_epoch_sets_the_member_times(self):
+        source = self.tree('source')
+        os.environ['SOURCE_DATE_EPOCH'] = '1700000001'
+        for suffix in FORMATS:
+            archives.pack(source, self.root / ('env' + suffix))
+            os.environ['SOURCE_DATE_EPOCH'] = '5'
+            archives.pack(source, self.root / ('argument' + suffix), source_date_epoch=1700000001)
+            os.environ['SOURCE_DATE_EPOCH'] = '1700000001'
+            self.assertEqual((self.root / ('env' + suffix)).read_bytes(),
+                             (self.root / ('argument' + suffix)).read_bytes())
+        with zipfile.ZipFile(self.root / 'env.zip') as archive:
+            self.assertEqual({info.date_time for info in archive.infolist()}, {(2023, 11, 14, 22, 13, 20)})
+        with tarfile.open(self.root / 'env.tar.gz') as archive:
+            self.assertEqual({member.mtime for member in archive.getmembers()}, {1700000001})
+        self.assertEqual((self.root / 'env.tar.gz').read_bytes()[4:8], bytes(4))
+
+    def test_zip_times_stay_inside_the_dos_range(self):
+        source = self.tree('source')
+        for epoch, expected, date in ((0, archives.ZIP_EPOCH, (1980, 1, 1, 0, 0, 0)),
+                                      (archives.MAX_EPOCH, archives.MAX_EPOCH, (2107, 12, 31, 23, 59, 58))):
+            result = archives.pack(source, self.root / f'{epoch}.zip', source_date_epoch=epoch)
+            self.assertEqual(result['mtime'], expected)
+            with zipfile.ZipFile(self.root / f'{epoch}.zip') as archive:
+                self.assertEqual(archive.infolist()[0].date_time, date)
+
+    def test_malformed_source_date_epoch_is_refused(self):
+        source = self.tree('source')
+        for value in ('', ' 1', '1.5', '-1', '+1', '1_0', '0x10', '\u0661', 'now', '1\n', '9' * 5000,
+                      str(archives.MAX_EPOCH + 1)):
+            with self.subTest(value=value[:20]):
+                self.refuses('ARCHIVE_EPOCH', archives.pack, source, self.root / 'o.zip', source_date_epoch=value)
+                os.environ['SOURCE_DATE_EPOCH'] = value
+                self.refuses('ARCHIVE_EPOCH', archives.pack, source, self.root / 'o.zip')
+                del os.environ['SOURCE_DATE_EPOCH']
+        for value in (True, 1.0, -1):
+            self.refuses('ARCHIVE_EPOCH', archives.pack, source, self.root / 'o.zip', source_date_epoch=value)
+
+    def test_decomposed_names_are_stored_composed(self):
+        composed = self.tree('composed', {'caf\u00e9.txt': b'x'})
+        decomposed = self.tree('decomposed', {unicodedata.normalize('NFD', 'caf\u00e9.txt'): b'x'})
+        for suffix in FORMATS:
+            results = [archives.pack(source, self.root / (source.name + suffix)) for source in (composed, decomposed)]
+            self.assertEqual(results[0]['sha256'], results[1]['sha256'])
+            self.assertEqual(results[1]['files'][0]['path'], 'caf\u00e9.txt')
+
+    def test_links_are_refused(self):
+        outside = self.tree('outside', {'secret.txt': b'secret'})
+        cases = {'folder': outside}
+        if os.name != 'nt':
+            cases.update(file=outside / 'secret.txt', dangling=self.root / 'missing')
+        for label, target in cases.items():
+            source = self.tree('with-' + label, {'sub/ok.txt': b'ok'})
+            link = source / 'sub' / 'link'
+            if os.name == 'nt':
+                import _winapi
+                _winapi.CreateJunction(str(target), str(link))  # Needs no privilege, unlike a symlink.
+            else:
+                link.symlink_to(target)
+            for suffix in FORMATS:
+                with self.subTest(label=label, suffix=suffix):
+                    report = self.refuses('ARCHIVE_LINK', archives.pack, source, self.root / ('o' + suffix))
+                    self.assertEqual(report['asset'], 'sub/link')
+            if os.name == 'nt':
+                os.rmdir(link)
+        if os.name != 'nt':
+            (self.root / 'root-link').symlink_to(outside)
+            self.refuses('ARCHIVE_SOURCE', archives.pack, self.root / 'root-link', self.root / 'o.zip')
+            os.mkfifo(outside / 'pipe')
+            self.refuses('ARCHIVE_TYPE', archives.pack, outside, self.root / 'o.zip')
+
+    def test_names_that_collide_or_are_not_portable_are_refused(self):
+        source = self.tree('source', {'a.txt': b'1', 'A.TXT': b'2'})
+        if len(list(source.iterdir())) == 2:  # The filesystem is case-sensitive.
+            self.refuses('ARCHIVE_COLLISION', archives.pack, source, self.root / 'o.zip')
+        if os.name != 'nt':
+            for name in ('back\\slash', 'co:lon', 'aux.txt', 'dot.', 'new\nline', ' space'):
+                with self.subTest(name=name):
+                    source = self.tree('source-' + str(len(name)) + name[0], {name: b''})
+                    self.refuses('ARCHIVE_PATH', archives.pack, source, self.root / 'o.zip')
+
+    def test_pack_limits(self):
+        source = self.tree('source')
+        size = sum(map(len, CONTENT.values()))
+        archives.pack(source, self.root / 'fits.zip', max_files=5, max_bytes=size)
+        self.refuses('ARCHIVE_LIMIT', archives.pack, source, self.root / 'o.zip', max_files=4)
+        self.refuses('ARCHIVE_LIMIT', archives.pack, source, self.root / 'o.zip', max_bytes=size - 1)
+        source = self.tree('small', {'a': b'x'})
+        archives.pack(source, self.root / 'small.zip', max_files=1, max_bytes=1)
+        for limits in (dict(max_files=0), dict(max_files=True), dict(max_files=archives.MAX_FILES + 1),
+                       dict(max_bytes=-1), dict(max_bytes=1.5), dict(max_bytes=archives.MAX_BYTES + 1)):
+            with self.subTest(limits=limits):
+                self.refuses('ARCHIVE_LIMIT', archives.pack, source, self.root / 'o.zip', **limits)
+                self.refuses('ARCHIVE_LIMIT', archives.extract, self.root / 'small.zip', self.root / 'out', **limits)
+
+    def test_destination_rules(self):
+        source = self.tree('source')
+        existing = self.write(b'keep', 'existing.zip')
+        self.refuses('ARCHIVE_EXISTS', archives.pack, source, existing)
+        self.assertEqual(existing.read_bytes(), b'keep')
+        self.refuses('ARCHIVE_DESTINATION', archives.pack, source, source / 'a' / 'o.zip')
+        self.refuses('ARCHIVE_FORMAT', archives.pack, source, self.root / 'o.tar')
+        self.refuses('ARCHIVE_SOURCE', archives.pack, self.root / 'missing', self.root / 'o.zip')
+        self.refuses('ARCHIVE_SOURCE', archives.pack, existing, self.root / 'o.zip')
+
+    def test_empty_folders_are_counted_not_stored(self):
+        source = self.tree('source', {'a.txt': b'x'})
+        (source / 'empty/inner').mkdir(parents=True)
+        result = archives.pack(source, self.root / 'o.tgz')
+        self.assertEqual((result['empty_folders_omitted'], len(result['files'])), (1, 1))
+        self.refuses('ARCHIVE_EMPTY', archives.pack, source / 'empty', self.root / 'o.zip')
+
+    def test_a_file_that_changes_while_it_is_packed_stops_the_archive(self):
+        source = self.tree('source', {'a.bin': b'x' * 200_000})
+        read = archives._HashingReader.read
+
+        def grow(reader, size):
+            with open(source / 'a.bin', 'ab') as stream:
+                stream.write(b'more')
+            return read(reader, size)
+
+        for suffix in FORMATS:
+            with mock.patch.object(archives._HashingReader, 'read', grow):
+                self.refuses('RIG_PAYLOAD_CHANGED', archives.pack, source, self.root / ('o' + suffix))
+
+    def test_an_archive_that_does_not_read_back_is_not_published(self):
+        source = self.tree('source')
+        read = archives._read
+        with mock.patch.object(archives, '_read', lambda *args: dict(read(*args), files=[])):
+            self.refuses('ARCHIVE_VERIFY', archives.pack, source, self.root / 'o.zip')
+
+    # Extracting
+
+    def test_round_trip_restores_content_and_repacks_to_the_same_bytes(self):
+        source = self.tree('source')
+        (source / 'a/b/c.json').chmod(0o755)
+        for suffix in FORMATS:
+            with self.subTest(suffix=suffix):
+                packed = archives.pack(source, self.root / ('o' + suffix))
+                out = self.root / ('out' + suffix)
+                result = archives.extract(self.root / ('o' + suffix), out, expected_sha256=packed['sha256'])
+                self.assertEqual({path.relative_to(out).as_posix(): path.read_bytes()
+                                  for path in out.rglob('*') if path.is_file()}, CONTENT)
+                self.assertEqual({key: packed[key] for key in result}, result)
+                self.assertEqual([record['path'] for record in result['files'] if record['executable']],
+                                 [] if os.name == 'nt' else ['a/b/c.json'])
+                self.assertEqual(archives.pack(out, self.root / ('again' + suffix))['sha256'], packed['sha256'])
+                self.refuses('ARCHIVE_EXISTS', archives.extract, self.root / ('o' + suffix), out)
+        # The inventory digest does not depend on the format.
+        self.assertEqual(archives.pack(source, self.root / 'x.tgz')['inventory_sha256'],
+                         archives.pack(source, self.root / 'x.zip')['inventory_sha256'])
+
+    def test_expected_digest_is_enforced(self):
+        payload = zip_bytes([('a.txt', b'x')])
+        self.refuses_archive('ARCHIVE_HASH', payload, expected_sha256='0' * 64)
+        for value in ('', 'A' * 64, '0' * 63, 0, b'0' * 64):
+            self.refuses_archive('ARCHIVE_HASH', payload, expected_sha256=value)
+
+    def test_unsafe_member_names_are_refused(self):
+        names = ['../up.txt', 'a/../../up.txt', '/absolute.txt', '//host/share', './a', 'a//b', 'a\\..\\b', 'C:/x',
+                 'a.txt:stream', 'NUL', 'com1.txt', 'trailing.', 'trailing /x', 'e\u0301.txt', 'n' * 256,
+                 'd/' * 512 + 'x', 'line\nbreak']
+        for name in names:
+            for build in (zip_bytes, tar_bytes):
+                with self.subTest(name=name[:20], build=build.__name__):
+                    self.refuses_archive('ARCHIVE_PATH', build([('ok.txt', b'ok'), (name, b'bad')]))
+        # zipfile would cut this name at the NUL and hide the rest.
+        payload = zip_bytes([('good.txt_evil', b'x')]).replace(b'good.txt_evil', b'good.txt\0evil')
+        self.refuses_archive('ARCHIVE_PATH', payload)
+
+    def test_colliding_member_names_are_refused(self):
+        for names in (('a', 'a'), ('a.txt', 'A.TXT'), ('stra\u00dfe', 'STRASSE'), ('a', 'a/b'), ('a/b', 'a'),
+                      ('dir/x', 'DIR/y')):
+            for build in (zip_bytes, tar_bytes):
+                with self.subTest(names=names, build=build.__name__):
+                    self.refuses_archive('ARCHIVE_COLLISION', build([(name, b'') for name in names]))
+
+    def test_links_and_special_members_are_refused(self):
+        for mode in (stat.S_IFLNK | 0o777, stat.S_IFIFO | 0o644, stat.S_IFDIR | 0o755, stat.S_IFCHR | 0o644):
+            self.refuses_archive('ARCHIVE_TYPE', zip_bytes([('member', b'../target', mode)]))
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE, tarfile.BLKTYPE,
+                     tarfile.DIRTYPE, tarfile.CONTTYPE, b'Z'):
+            with self.subTest(kind=kind):
+                self.refuses_archive('ARCHIVE_TYPE', tar_bytes(
+                    [('ok.txt', b'ok'), ('member', b'', dict(type=kind, linkname='../../target'))]))
+        sparse = {'GNU.sparse.map': '0,1', 'GNU.sparse.size': str(2 ** 40), 'GNU.sparse.numblocks': '1'}
+        self.refuses_archive('ARCHIVE_TYPE', tar_bytes([('sparse', b'x', dict(pax_headers=sparse))]))
+        encrypted = bytearray(zip_bytes([('a.txt', b'x')]))
+        encrypted[encrypted.index(b'PK\x01\x02') + 8] |= 1
+        self.refuses_archive('ARCHIVE_TYPE', bytes(encrypted))
+        self.refuses_archive('ARCHIVE_TYPE', zip_bytes([('a.txt', b'x')], compression=zipfile.ZIP_LZMA))
+
+    def test_extraction_limits(self):
+        for build in (zip_bytes, tar_bytes):
+            with self.subTest(build=build.__name__):
+                many = build([(f'{index}.txt', b'') for index in range(6)])
+                archives.extract(self.write(many), self.root / build.__name__, max_files=6)
+                self.refuses_archive('ARCHIVE_LIMIT', many, max_files=5)
+                large = build([('a', b'x' * 60), ('b', b'x' * 60)])
+                self.refuses_archive('ARCHIVE_LIMIT', large, max_bytes=119)
+                deep = build([('/'.join(f'{index}-{level}' for level in range(9)), b'') for index in range(3)])
+                self.refuses_archive('ARCHIVE_LIMIT', deep, max_files=3)
+        self.refuses_archive('ARCHIVE_LIMIT', bytes(200_000), max_files=1, max_bytes=1)
+        # Zeros after the end marker expand without belonging to any member.
+        self.refuses_archive('ARCHIVE_LIMIT', tar_bytes([('a', b'x')], tail=bytes(2 ** 20)), max_files=1, max_bytes=1)
+
+    def test_malformed_zip_directories_are_refused(self):
+        payload = zip_bytes([('a.txt', b'one'), ('b.txt', b'two')])
+        end = payload.rindex(b'PK\x05\x06')
+
+        def patched(layout, offset, *values):
+            result = bytearray(payload)
+            struct.pack_into(layout, result, offset, *values)
+            return bytes(result)
+
+        second = payload.rindex(b'PK\x01\x02')
+        cases = {'forged counts': patched('<2H', end + 8, 1, 1), 'forged disk count': patched('<H', end + 8, 1),
+                 'second disk': patched('<2H', end + 4, 1, 1), 'shared data': patched('<L', second + 42, 0),
+                 'prefix': b'MZ' + payload, 'suffix': payload + b'x', 'no directory': payload[:end],
+                 'empty file': b'', 'text': b'hello'}
+        for label, value in cases.items():
+            with self.subTest(label=label):
+                self.refuses_archive('ARCHIVE_INVALID', value)
+
+    def test_zipfile_cannot_be_sent_to_an_unchecked_directory(self):
+        good, evil = zip_bytes([('good', b'1')]), zip_bytes([('evil', b'2')])
+        start = good.index(b'PK\x01\x02')
+        end = good.index(b'PK\x05\x06')
+        size = end - start
+
+        def directory(source, offset, comment=b''):
+            entry = bytearray(source[start:end])
+            struct.pack_into('<H', entry, 32, len(comment))
+            struct.pack_into('<L', entry, 42, offset)
+            return bytes(entry) + comment
+
+        def trailer(length, offset):
+            return struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, 1, 1, length, offset, 0)
+
+        # zipfile trusts the end of the directory over its stated offset.
+        padded = good[:start] + bytes(size) + evil[:start]
+        shifted = padded + directory(good, 0) + directory(evil, start) + trailer(size, len(padded))
+        # A ZIP64 record hidden in the last comment points to a directory in that comment.
+        members = good[:start] + evil[:start]
+        inner = len(members) + size
+        comment = (directory(evil, start)
+                   + struct.pack('<4sQ2H2L4Q', b'PK\x06\x06', 44, 45, 45, 0, 0, 1, 1, size, inner)
+                   + struct.pack('<4sLQL', b'PK\x06\x07', 0, inner + size, 1))
+        zip64 = members + directory(good, 0, comment) + trailer(size + len(comment), len(members))
+        for label, payload in (('shifted', shifted), ('zip64', zip64)):
+            with self.subTest(label=label):
+                self.refuses_archive('ARCHIVE_INVALID', payload)
+
+    def test_the_directory_is_counted_before_zipfile_reads_it(self):
+        payload = zip_bytes([(f'{index}.txt', b'') for index in range(6)])
+        with mock.patch('zipfile.ZipFile', side_effect=AssertionError('parsed an unchecked directory')):
+            self.refuses_archive('ARCHIVE_LIMIT', payload, max_files=5)
+
+    def test_damaged_members_are_refused(self):
+        stored = bytearray(zip_bytes([('a.txt', b'payload')]))
+        stored[stored.index(b'payload')] ^= 1
+        self.refuses_archive('ARCHIVE_INVALID', bytes(stored))
+        short = bytearray(zip_bytes([('a.txt', b'x' * 100)], compression=zipfile.ZIP_DEFLATED))
+        struct.pack_into('<L', short, short.index(b'PK\x01\x02') + 24, 5000)  # Declares more than it holds.
+        self.refuses_archive('ARCHIVE_INVALID', bytes(short))
+        packed = tar_bytes([('a.txt', b'payload' * 1000)])
+        self.refuses_archive('ARCHIVE_INVALID', packed[:-8] + bytes(4) + packed[-4:])
+        self.refuses_archive('ARCHIVE_INVALID', packed[:len(packed) // 2])
+        self.refuses_archive('ARCHIVE_INVALID', gzip.compress(b'not a tar' * 200))
+
+    def test_hostile_tar_headers_are_refused(self):
+        self.refuses_archive('ARCHIVE_INVALID', tar_bytes([('a', b'x')], tail=bytes(1024) + b'hidden'))
+        self.refuses_archive('ARCHIVE_INVALID', tar_bytes([('a', b'x', dict(pax_headers={'comment': 'x' * 100_000}))]))
+        self.refuses_archive('ARCHIVE_INVALID', tar_bytes([('n' * 100_000, b'x')], format=tarfile.GNU_FORMAT))
+        self.refuses_archive('ARCHIVE_EMPTY', tar_bytes([]))
+        # A negative size would send the reader back to the same header for ever.
+        for kind in (tarfile.REGTYPE, tarfile.XHDTYPE):
+            info = tarfile.TarInfo('a')
+            info.type = kind
+            header = bytearray(info.tobuf(tarfile.GNU_FORMAT))
+            header[124:136] = b'\xff' * 10 + b'\xfc\x00'
+            header[148:156] = b' ' * 8
+            header[148:156] = b'%06o\0 ' % sum(header)
+            with self.subTest(kind=kind):
+                with self.assertRaises(RigError):
+                    archives.extract(self.write(gzip.compress(bytes(header) + bytes(1024))), self.root / 'out')
+                self.assertFalse((self.root / 'out').exists())
+
+    # Command line
+
+    def run_cli(self, *args):
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = archives.main([str(value) for value in args])
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_command_line(self):
+        source = self.tree('source')
+        os.environ['SOURCE_DATE_EPOCH'] = '1700000000'
+        code, output, _ = self.run_cli('pack', source, self.root / 'o.tar.gz')
+        packed = json.loads(output)
+        self.assertEqual((code, packed['ok'], packed['mtime'], packed['archive']), (0, True, 1700000000, 'o.tar.gz'))
+        code, output, errors = self.run_cli('extract', self.root / 'o.tar.gz', self.root / 'out', '--sha256', '0' * 64)
+        self.assertEqual((code, output, json.loads(errors)['error']['code']), (2, '', 'ARCHIVE_HASH'))
+        code, output, _ = self.run_cli('extract', self.root / 'o.tar.gz', self.root / 'out',
+                                       '--sha256', packed['sha256'])
+        self.assertEqual((code, json.loads(output)['inventory_sha256']), (0, packed['inventory_sha256']))
+        self.assertEqual((self.root / 'out/model.glb').read_bytes(), CONTENT['model.glb'])
+        self.write(b'a file', 'file')
+        code, output, errors = self.run_cli('pack', source, self.root / 'file/o.zip')
+        self.assertEqual((code, output, json.loads(errors)['ok']), (2, '', False))
+
+
+if __name__ == '__main__':
+    unittest.main()
