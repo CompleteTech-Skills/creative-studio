@@ -1,0 +1,116 @@
+"""Offline waveform rendering, alignment and bounded input checks."""
+import io
+from fractions import Fraction
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+import wave
+import xml.etree.ElementTree as ET
+
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import audio_timeline_viz as viz
+
+
+class TimelineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.wav = Path(self.tmp.name) / 'audio.wav'
+
+    def make_wav(self, samples, channels=1, rate=100):
+        with wave.open(str(self.wav), 'wb') as out:
+            out.setnchannels(channels)
+            out.setsampwidth(2)
+            out.setframerate(rate)
+            out.writeframes(struct.pack('<' + 'h' * len(samples), *samples))
+
+    def test_stereo_impulse_markers_and_determinism(self):
+        samples = [0, 0] * 100
+        samples[2 * 37 + 1] = 32767
+        self.make_wav(samples, channels=2)
+        options = dict(beats=[Fraction(0), Fraction(1, 2), Fraction(1)],
+                       shots=[(Fraction(0), '<start & "x">'), (Fraction(1), 'end')],
+                       fps=Fraction(30000, 1001), width=360, height=200)
+        svg, png = viz.render(self.wav, **options)
+        self.assertEqual((svg, png), viz.render(self.wav, **options))
+        root = ET.fromstring(svg)
+        ns = {'s': 'http://www.w3.org/2000/svg'}
+        beats = root.findall('.//s:line[@class="beat"]', ns)
+        shots = root.findall('.//s:line[@class="shot"]', ns)
+        self.assertEqual(len(beats), 3)
+        self.assertEqual(len(shots), 2)
+        self.assertEqual([int(b.attrib['x1']) for b in beats], [40, 180, 320])
+        self.assertEqual([int(s.attrib['x1']) for s in shots], [40, 320])
+        self.assertIn('<start & "x">', [el.text for el in root.findall('.//s:text', ns)])
+        self.assertIn('30 frames', [el.text for el in root.findall('.//s:text', ns)])
+        image = Image.open(io.BytesIO(png)).convert('RGB')
+        for b in beats:
+            x = int(b.attrib['x1'])
+            self.assertEqual(image.getpixel((x, 55)), viz.BEAT_COLOR)
+        for shot in shots:
+            x = int(shot.attrib['x1'])
+            self.assertEqual(image.getpixel((x, 75)), viz.SHOT_COLOR)
+        peak = root.findall('.//s:line[@class="wave"]', ns)
+        tall = [p for p in peak if int(p.attrib['y1']) < 100]
+        self.assertEqual(len(tall), 1)
+        x = int(tall[0].attrib['x1'])
+        self.assertLessEqual(abs(x - (40 + 37 * 280 / 100)), 1)
+        self.assertEqual(image.getpixel((x, int(tall[0].attrib['y1']))), viz.WAVE_COLOR)
+
+    def test_downsample_preserves_single_sample_peak(self):
+        samples = [0] * 1000
+        samples[501] = -32768
+        self.make_wav(samples, rate=1000)
+        svg, _ = viz.render(self.wav, width=360, height=200)
+        root = ET.fromstring(svg)
+        lines = root.findall('.//{http://www.w3.org/2000/svg}line[@class="wave"]')
+        self.assertTrue(any(int(p.attrib['y2']) > 145 for p in lines))
+
+    def test_fractional_frame_rate_and_pcm_widths(self):
+        for size, positive, negative in ((1, b'\xff', b'\x00'),
+                                         (2, b'\xff\x7f', b'\x00\x80'),
+                                         (3, b'\xff\xff\x7f', b'\x00\x00\x80'),
+                                         (4, b'\xff\xff\xff\x7f', b'\x00\x00\x00\x80')):
+            with self.subTest(size=size):
+                with wave.open(str(self.wav), 'wb') as out:
+                    out.setnchannels(1)
+                    out.setsampwidth(size)
+                    out.setframerate(1)
+                    out.writeframes(positive + negative * 1000)
+                svg, _ = viz.render(self.wav, fps=Fraction(30000, 1001), width=360, height=200)
+                root = ET.fromstring(svg)
+                labels = [e.text for e in root.findall('.//{http://www.w3.org/2000/svg}text')]
+                self.assertIn('30000 frames', labels)
+                lines = root.findall('.//{http://www.w3.org/2000/svg}line[@class="wave"]')
+                self.assertTrue(any(int(e.attrib['y1']) < 100 for e in lines))
+                self.assertTrue(any(int(e.attrib['y2']) > 150 for e in lines))
+
+    def test_truncated_audio_and_oversized_header(self):
+        self.make_wav([0] * 100)
+        data = self.wav.read_bytes()
+        self.wav.write_bytes(data[:-1])
+        with self.assertRaises(ValueError):
+            viz.render(self.wav)
+        # Modify the data chunk size to claim more than the frame limit.
+        self.wav.write_bytes(data[:40] + struct.pack('<I', 2 * (viz.MAX_FRAMES + 1)) + data[44:])
+        with self.assertRaises(ValueError):
+            viz.render(self.wav)
+
+    def test_rejects_invalid_inputs_and_limits(self):
+        self.make_wav([0] * 100)
+        for kwargs in ({'width': 100000}, {'height': 2}, {'fps': Fraction(0)},
+                       {'beats': [-1]}, {'shots': [(2, 'late')]},
+                       {'shots': [(0, 'bad\x01name')]}, {'beats': [0] * 10001}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                viz.render(self.wav, **kwargs)
+        self.wav.write_bytes(b'not wave')
+        with self.assertRaises(ValueError):
+            viz.render(self.wav)
+
+
+if __name__ == '__main__':
+    unittest.main()
