@@ -58,6 +58,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [Workflow](references/workflow.md): preparation, acquisition, validation, review and delivery commands.
 - [Style catalog](references/style-catalog.md): complete IDs, aliases, modifiers, compatibility and extension schema.
 - [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
+- [Duplicate an asset](references/asset-library-versions.md#duplicate-as-a-new-asset)
 - [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
 - [Comic bubbles](references/vfx2d-bubbles.md) covers speech, thought and shout bubbles with wrapped lettering and tails.
 - [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.

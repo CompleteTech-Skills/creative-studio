@@ -213,10 +213,16 @@ An interrupted canonical commit uses normal `AssetLibrary.recover()`; inspect th
 recovered exact reference before retrying. Retrying an already recovered identity
 fails rather than publishing a second version.
 
+Copies must retain the rights, source records and fixture status required for
+the first unused patch after the source on the same major and minor line.
+For example, a restriction in 1.0.2 applies to a copy of 1.0.0 if 1.0.1 exists.
 
-Copies retain the rights, source records, author, license and fixture status required
-for the first unused patch after the source on the same major and minor line.
-For example, a restriction in 1.0.2 applies to a copy of 1.0.0 if 1.0.1 already
-exists. If 1.0.1 is free, a backport is possible and that restriction does not
-apply. Copy a later version if the source lacks required protections. Later minor
-or major releases do not block the copy. Later changes do not update existing copies.
+For author and license, `create` checks the chosen parent. `duplicate` also
+requires `metadata.author` and `metadata.license` to match the source in every
+consecutive later patch before the first gap. A correction to either field in
+1.0.1 blocks copying 1.0.0 even when 1.0.2 is free. Copy the corrected version
+instead.
+
+If 1.0.1 is missing, restrictions and corrections in 1.0.2 do not block copying
+1.0.0. Later minor or major releases also do not block the copy. Later changes
+do not update existing copies.

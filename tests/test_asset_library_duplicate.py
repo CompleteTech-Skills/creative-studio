@@ -84,6 +84,39 @@ class DuplicateTests(unittest.TestCase):
         copied = self.versions.duplicate(restricted, identity=self.identity())
         self.assertEqual(self.library.resolve(copied)['publication']['distribution'], 'restricted')
 
+    def test_skill_links_to_duplicate_attribution_rules(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertLess(len(skill), 15000)
+        guide = 'references/asset-library-versions.md'
+        self.assertIn(f']({guide}#duplicate-as-a-new-asset)', skill)
+        text = (ROOT / guide).read_text(encoding='utf-8')
+        section = text.split('## Duplicate as a new asset\n', 1)[1].split('\n## ', 1)[0]
+        for field in ('metadata.author', 'metadata.license'):
+            self.assertIn(field, section)
+
+    def test_author_correction_blocks_copy_even_when_next_patch_can_be_created(self):
+        corrected = self.fixture.newer(self.source)
+        corrected['metadata']['author'] = 'Corrected credit'
+        self.library.register(seal(corrected), self.fixture.sources)
+
+        with self.assertRaisesRegex(RigError, 'author and license'):
+            self.versions.duplicate(self.source, identity=self.identity())
+        self.versions.create(self.fixture.newer(self.source, '1.0.2'),
+                             self.fixture.sources, previous=self.source)
+
+    def test_license_correction_blocks_copy_only_in_consecutive_patch_history(self):
+        for version in ('2.0.0', '1.1.0', '1.0.2'):
+            corrected = self.fixture.newer(self.source, version)
+            corrected['metadata']['license'] = 'CC-BY-4.0'
+            self.library.register(seal(corrected), self.fixture.sources)
+
+        copied = self.versions.duplicate(self.source, identity=self.identity('gap-copy'))
+        self.assertEqual(self.library.resolve(copied)['metadata']['license'],
+                         self.fixture.manifest['metadata']['license'])
+        self.library.register(self.fixture.newer(self.source), self.fixture.sources)
+        with self.assertRaisesRegex(RigError, 'author and license'):
+            self.versions.duplicate(self.source, identity=self.identity())
+
     def test_duplicate_checks_consecutive_patches_only_until_first_gap(self):
         restricted = self.fixture.newer(self.source, '1.0.2')
         restricted['publication']['distribution'] = 'restricted'
