@@ -166,9 +166,16 @@ def _verify(path, geometry, part, delta, color, material_name, fixture):
             and all('mesh' in n and type(n.get('extras', {}).get('hatchFixture')) is bool
                     and n['extras']['hatchFixture'] == fixture for n in nodes),
             'MODEL3D_BLENDER_VERIFY', 'Exported node identity or fixture provenance changed.')
-    # Optional instancing can draw multiple copies of a single decoded mesh.
-    require(all('EXT_mesh_gpu_instancing' not in node.get('extensions', {}) for node in nodes),
-            'MODEL3D_BLENDER_VERIFY', 'Named parts cannot use GPU instancing.')
+    # The rig reader counts a mesh once even if a viewer hides or instances it.
+    for node in nodes:
+        extensions = node.get('extensions', {})
+        require(isinstance(extensions, dict), 'MODEL3D_BLENDER_VERIFY',
+                'Expected a node extension object.', asset=node['name'])
+        require('EXT_mesh_gpu_instancing' not in extensions, 'MODEL3D_BLENDER_VERIFY',
+                'Named parts cannot use GPU instancing.', asset=node['name'])
+        visibility = extensions.get('KHR_node_visibility', {})
+        require(isinstance(visibility, dict) and visibility.get('visible', True) is True,
+                'MODEL3D_BLENDER_VERIFY', 'Named parts must remain visible.', asset=node['name'])
     # Rest faces alone cannot reveal animation, skinning or morph deformation.
     require('animations' not in document and 'skins' not in document
             and all('skin' not in node for node in nodes)

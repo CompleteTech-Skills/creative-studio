@@ -65,8 +65,10 @@ exactly, it omits normals for that part so readers can use flat shading.
 Verification checks every oriented triangle and its owning part. It permits
 vertex renumbering and normal splits, provided every vertex in each reopened
 part belongs to a triangle. Unused vertices can change the imported bounds
-even when all faces match. Both reopened exports
-must omit GPU instancing (`EXT_mesh_gpu_instancing`), animations, skins,
+even when all faces match. Every part must remain visible in both reopened
+exports. Setting `KHR_node_visibility.visible` to `false` on any node stops
+publication with `MODEL3D_BLENDER_VERIFY`. Both exports must omit GPU
+instancing (`EXT_mesh_gpu_instancing`), animations, skins,
 joint and weight attributes, morph targets and mesh or node weights.
 The color and scalar material tolerance is 1e-6.
 The target's bound RGB must also differ between the two reopened exports,

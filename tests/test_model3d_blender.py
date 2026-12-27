@@ -485,6 +485,33 @@ class NamedBlenderPartTests(unittest.TestCase):
                     self.args['base_color'], 'Clay', False)
 
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
+    def test_native_exports_require_visible_parts(self):
+        roundtrip_named_part(self.geometry, self.dest, **self.args)
+        changed = self.dest.parent / 'changed.glb'
+        delta = np.array(self.args['offset_m'])
+        for filename, edited_part in [('reopened-source.glb', None), ('edited.glb', 'fin')]:
+            args = (changed, self.geometry, edited_part, delta, self.args['base_color'], 'edited.fin', True)
+            for part in ('body', 'fin'):
+                for visibility, allowed in (({'visible': False}, False), ({'visible': True}, True), ({}, True),
+                                            ({'visible': 1}, False), (None, False)):
+                    with self.subTest(export=filename, part=part, visibility=visibility):
+                        def set_visibility(document, binary):
+                            extension = 'KHR_node_visibility'
+                            document.setdefault('extensionsUsed', []).append(extension)
+                            node, = (n for n in document['nodes'] if n['name'] == part)
+                            node.setdefault('extensions', {})[extension] = visibility
+
+                        mutate_glb(self.dest / filename, changed, set_visibility)
+                        if allowed:
+                            _verify(*args)
+                            continue
+                        self.assertEqual(set(load_character_model(changed).geometry.by_id()), {'body', 'fin'})
+                        with self.assertRaisesRegex(RigError, 'visible') as caught:
+                            _verify(*args)
+                        self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_VERIFY')
+                        self.assertEqual(caught.exception.report['asset'], part)
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
     def test_native_exports_reject_animation_skinning_and_instancing(self):
         roundtrip_named_part(self.geometry, self.dest, **self.args)
         changed = self.dest.parent / 'changed.glb'
