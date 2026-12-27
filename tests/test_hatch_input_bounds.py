@@ -78,6 +78,23 @@ def _effective_owning_group_perm(path):
     return group_bits
 
 
+class SharedDecoderTests(unittest.TestCase):
+    def test_strict_depth_with_custom_float_parser(self):
+        from rig_errors import RigError, decode_json
+
+        parse = Mock(side_effect=float)
+        value = decode_json('[1.250]', parse_float=parse, strict_container_depth=True)
+        parse.assert_called_once_with('1.250')
+        self.assertEqual(value, [1.25])
+
+        # An empty innermost array has no scalar child to trip the default limit.
+        nested = '[' * 65 + ']' * 65
+        decode_json(nested, parse_float=parse)
+        with self.assertRaises(RigError) as caught:
+            decode_json(nested, parse_float=parse, strict_container_depth=True)
+        self.assertEqual(caught.exception.report['code'], 'RIG_JSON_DEPTH')
+
+
 class HatchInputBoundsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

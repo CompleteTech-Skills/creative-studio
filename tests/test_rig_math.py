@@ -263,3 +263,14 @@ class RigMathTests(unittest.TestCase):
             skeleton = skeleton_from_heads(specs)
             world = evaluate_fk(skeleton)
             np.testing.assert_allclose(np.array([world[f'b{i}'][:3, 3] for i in range(20)]), heads, atol=1e-10)
+
+    def test_decompose_tolerances_match_numpy_allclose(self):
+        # Shear is accepted up to 1e-6 and a stray projective row up to 1e-8.
+        for row, column, limit, code in ((0, 1, 1e-6, 'RIG_SHEAR'), (3, 0, 1e-8, 'RIG_MATRIX')):
+            for sign in (-1, 1):
+                with self.subTest(row=row, sign=sign):
+                    matrix = np.eye(4); matrix[row, column] = sign*limit*.99
+                    decompose(matrix)
+                    matrix[row, column] = sign*limit*1.01
+                    with self.assertRaises(RigError) as caught: decompose(matrix)
+                    self.assertEqual(caught.exception.report['code'], code)

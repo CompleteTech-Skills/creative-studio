@@ -30,6 +30,33 @@ class StorageTests(unittest.TestCase):
         self.library = fixture.library
         self.root = fixture.root
 
+    def test_new_library_reports_exclusive_rename_failures(self):
+        if not sys.platform.startswith('linux'):
+            return
+        import atomic_publish
+        from test_atomic_unsupported import FailedOperation
+        from unittest import mock
+        for error, advice in ((errno.EINVAL, 'system or drive may lack support'),
+                              (errno.EOPNOTSUPP, 'choose a folder on another drive'),
+                              (errno.ENOSYS, 'unavailable on this system')):
+            library = mock.Mock(renameat2=FailedOperation(error))
+            target = self.root / f'unsupported-{error}'
+            with self.subTest(error=error), patch.object(atomic_publish.ctypes, 'CDLL', return_value=library):
+                try:
+                    AssetLibrary(target, create=True)
+                except RigError as caught:
+                    shown = [str(caught), json.dumps(caught.report), traceback.format_exc()]
+                    self.assertEqual(caught.report['code'], 'LIBRARY_DURABILITY')
+                    self.assertIsNone(caught.report['asset'])
+                else:
+                    self.fail('Expected library creation to fail')
+                self.assertIn(advice, shown[0])
+                if error == errno.ENOSYS:
+                    self.assertNotIn('drive', shown[0].lower())
+                for text in shown:
+                    self.assertNotIn(target.name, text)
+                    self.assertNotIn(self.root.name, text)
+
     def register(self):
         return self.fixture.register()
 
@@ -900,6 +927,78 @@ class PathFreeFailureTests(unittest.TestCase):
         self.assertEqual((raised.exception.report['code'], raised.exception.report['asset']),
                          ('LIBRARY_PAYLOAD', 'plain'))
         self.assert_path_free('LIBRARY_SOURCE', lambda: read_source_bytes(os.fsencode(plain)))
+
+    def test_exclusive_rename_diagnostics_stay_path_free(self):
+        import atomic_publish
+        windows_native = OSError(errno.EINVAL, 'native error')
+        windows_native.winerror = 50
+        cases = (
+            ('unsupported', OSError(errno.ENOTSUP, atomic_publish._UNSUPPORTED_MESSAGE, str(self.private / 'target')),
+             'choose a folder on another drive'),
+            ('ambiguous', OSError(errno.ENOTSUP, atomic_publish._AMBIGUOUS_MESSAGE, str(self.private / 'target')),
+             'system or drive may lack support'),
+            ('unavailable', OSError(errno.ENOTSUP, atomic_publish._UNAVAILABLE_MESSAGE, str(self.private / 'target')),
+             'unavailable on this system'),
+            ('windows', atomic_publish._windows_rename_error(windows_native, self.private / 'target'),
+             'choose a folder on another drive'),
+        )
+        for label, failure, expected in cases:
+            with self.subTest(operation='create', case=label):
+                with patch('asset_library_storage._rename_no_replace', side_effect=failure):
+                    message = self.assert_path_free(
+                        'LIBRARY_DURABILITY',
+                        lambda name=label: AssetLibrary(self.private / f'create-{name}', create=True),
+                    )
+                self.assertIn(expected, message)
+                if label == 'unavailable':
+                    self.assertNotIn('drive', message.lower())
+
+        self.fixture.register()
+        original = atomic_publish._rename_no_replace
+        for label, failure, expected in cases:
+            with self.subTest(operation='backup', case=label):
+                def fail_backup(stage, destination, *, _failure=failure, **kwargs):
+                    if Path(destination).name == f'backup-{label}':
+                        raise _failure
+                    return original(stage, destination, **kwargs)
+                with patch('atomic_publish._rename_no_replace', side_effect=fail_backup):
+                    message = self.assert_path_free(
+                        'LIBRARY_STORAGE',
+                        lambda name=label: self.library.backup(self.private / f'backup-{name}'),
+                    )
+                self.assertIn(expected, message)
+                self.assertFalse((self.private / f'backup-{label}').exists())
+
+        root = self.private / 'library'
+        self.library.root.rename(root)
+        (root / 'library.sqlite3').unlink()
+        for label, failure, expected in cases:
+            with self.subTest(operation='rebuild_index', case=label):
+                with patch('atomic_publish._rename_no_replace', side_effect=failure):
+                    message = self.assert_path_free('LIBRARY_STORAGE', lambda: AssetLibrary.rebuild_index(root))
+                self.assertIn(expected, message)
+
+        host_text = OSError(errno.ENOTSUP, f'host detail {self.private}', str(self.private))
+        with patch('asset_library_storage._rename_no_replace', side_effect=host_text):
+            message = self.assert_path_free('LIBRARY_DURABILITY',
+                                            lambda: AssetLibrary(self.private / 'host-text', create=True))
+        self.assertNotIn('host detail', message)
+        self.assertIn(os.strerror(errno.ENOTSUP), message)
+
+    def test_only_the_checked_diagnostic_is_reported(self):
+        import atomic_publish
+
+        class ChangingError(OSError):
+            @property
+            def strerror(self):
+                return next(messages)
+
+        messages = iter((atomic_publish._UNSUPPORTED_MESSAGE, atomic_publish._UNSUPPORTED_MESSAGE,
+                         str(self.private)))
+        with patch('asset_library_storage._rename_no_replace', side_effect=ChangingError(errno.ENOTSUP, '')):
+            message = self.assert_path_free('LIBRARY_DURABILITY',
+                                            lambda: AssetLibrary(self.private / 'changing', create=True))
+        self.assertIn('choose a folder on another drive', message)
 
     def test_logical_paths_stay_complete(self):
         reference = self.fixture.register()

@@ -18,7 +18,7 @@ import zipfile
 
 from PIL import Image
 from profile_spec import load_profile, parse_profile_bytes
-from asset_contracts import (MAX_SOURCE_BYTES, REVIEW_DIMENSIONS, check_image, extraction_projection,
+from asset_contracts import (LocationError, MAX_SOURCE_BYTES, REVIEW_DIMENSIONS, check_image, extraction_projection,
     generation_projection, hash_object, input_entry_exists, parse_input_json, read_input_at,
     read_input_bytes, read_input_json, read_input_object, require_input_object, resolve_input_parent,
     resolve_ref, versions, write_input_copy)
@@ -45,7 +45,7 @@ def input_bytes(path):
     try:
         return read_source_bytes(path, MAX_SOURCE_BYTES)
     except RigError as exc:
-        raise ValueError('cannot safely read bounded native input: ' + exc.report['code']) from exc
+        raise LocationError('cannot safely read bounded native input: ' + exc.report['code']) from exc
 
 
 
@@ -151,11 +151,13 @@ def atomic(path, value):
             out.flush()
             os.fsync(out.fileno())
         os.replace(temporary, path)
-    except BaseException:
+    except BaseException as failure:
         try:
             temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as cleanup:
+            # Preserve the primary exception for native callers. Production
+            # can report both reasons without retaining the temporary path.
+            failure._hatch_cleanup_errno = cleanup.errno
         raise
     else:
         temporary.unlink(missing_ok=True)
@@ -183,7 +185,7 @@ def ownership(root, *, resolve_leaf=True):
                 import fcntl
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise ValueError('run is owned by another controller') from exc
+            raise LocationError('run is owned by another controller') from exc
         try:
             yield
         finally:
@@ -198,7 +200,7 @@ def inside(root, relative):
     root = Path(root).resolve()
     path = (root / str(relative).replace('\\', '/')).resolve()
     if not path.is_relative_to(root):
-        raise ValueError('path escapes run: ' + str(relative))
+        raise LocationError('path escapes run')
     return path
 
 

@@ -53,7 +53,7 @@ def _definitions():
     timestamp = {'anyOf': [dict(type='string', format='date-time', maxLength=64), {'type': 'null'}]}
     history = arr(obj(dict(operation=identifier, evidence=ref('file'))), 0, 128)
     vec = arr(number, 3, 3)
-    from decomposition_package import _RESERVED
+    from portable_paths import _RESERVED
     end = r'(?![\s\S])'
     reserved = '|'.join(''.join('[' + c.lower() + c.upper() + ']' if c.isalpha() else re.escape(c)
                                 for c in word) for word in sorted(_RESERVED))
