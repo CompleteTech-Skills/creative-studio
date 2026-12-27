@@ -75,6 +75,12 @@ class RigInterchangeTests(unittest.TestCase):
                 self.assertLess(gltf_sample(doc, sampler, 0)[2], -.9)
 
     def test_saved_legacy_import_preserves_authored_playback_and_export(self):
+        self._check_legacy_import('Imported existing glTF animation')
+
+    def test_saved_scene3d_import_preserves_authored_playback_and_export(self):
+        self._check_legacy_import('Native scene import; original clip walk')
+
+    def _check_legacy_import(self, operation):
         from rig_animation import evaluate_track
         from rig_models import load_rig
         clip = next(iter(self.rig.clips.values()))
@@ -83,7 +89,7 @@ class RigInterchangeTests(unittest.TestCase):
             values=[[0, 0, 0, 1], [0, 0, -.6, -.8]],
             in_tangents=[[0]*4, [0]*4], out_tangents=[[0]*4, [0]*4])]
         clip['contacts'] = []
-        clip['provenance']['operation'] = 'Imported existing glTF animation'
+        clip['provenance']['operation'] = operation
         save_rig(self.rig)
         descriptor = next(d for d in self.rig.manifest['animations'] if d['id'] == clip['id'])
         stored = (self.rig.root / descriptor['path']).read_bytes()
@@ -103,6 +109,43 @@ class RigInterchangeTests(unittest.TestCase):
         native = load_rig(self.rig.root).clips[clip['id']]['tracks'][0]
         self.assertNotIn('rotation_signs', native)
         self.assertGreater(evaluate_track(native, .5)[2], 0)
+
+    def _antipodal_track(self, times, tangent):
+        clip = next(iter(self.rig.clips.values()))
+        track = dict(schema_version=1, target=self.rig.skeleton['root'], path='rotation',
+            interpolation='CUBICSPLINE', times=times,
+            values=[[0, 0, 0, 1], [0, 0, 0, -1]],
+            out_tangents=[tangent, [0]*4], in_tangents=[[0]*4, tangent])
+        clip.update(tracks=[track], duration=times[-1], contacts=[])
+        return track
+
+    def test_large_cubic_tangents_sample_and_round_trip(self):
+        from rig_animation import evaluate_track
+        track = self._antipodal_track([0., 10.], [1e9, 0, 0, 0])
+        expected = [1., 0., 0., 4e-10]
+        np.testing.assert_allclose(evaluate_track(track, 5.), expected)
+        output = Path(self.temp.name) / 'large.glb'
+        export_gltf(self.rig, output, bake=False)
+        imported = next(iter(load_character_model(output).clips.values()))['tracks'][0]
+        np.testing.assert_allclose(evaluate_track(imported, 5.), expected)
+
+    def test_export_refuses_float32_rotation_drift(self):
+        from rig_animation import evaluate_track
+        track = self._antipodal_track([0., 1.], [4e-8, 0, 0, -3.99999992])
+        np.testing.assert_allclose(evaluate_track(track, .5), np.array([1, 0, 0, 2])/np.sqrt(5))
+        rounded = deepcopy(track)
+        for field in ('in_tangents', 'out_tangents'):
+            rounded[field] = np.asarray(track[field], dtype=np.float32).tolist()
+        np.testing.assert_allclose(evaluate_track(rounded, .5), [1, 0, 0, 0])
+        output = Path(self.temp.name) / 'drift.glb'
+        for times, tangent in (([0., 1.], [4e-8, 0, 0, -3.99999992]),
+                               ([1.00000005, 2.], [1e8, 0, 0, 0])):
+            with self.subTest(times=times):
+                self._antipodal_track(times, tangent)
+                with self.assertRaises(RigError) as error:
+                    export_gltf(self.rig, output, bake=False)
+                self.assertEqual(error.exception.report['code'], 'RIG_GLTF_CUBIC_ROTATION')
+                self.assertFalse(output.exists())
 
     def test_export_refuses_float32_degenerate_cubic_rotation(self):
         from rig_animation import evaluate_track

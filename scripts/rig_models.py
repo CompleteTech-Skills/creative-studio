@@ -699,7 +699,9 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
     # Legacy glTF imports predate the per-track marker. Recover it in memory
     # only after verifying the stored clip and all referenced evidence.
     for clip in clips.values():
-        if clip['provenance']['operation'] == 'Imported existing glTF animation':
+        operation = clip['provenance']['operation']
+        if (operation == 'Imported existing glTF animation'
+                or operation.startswith('Native scene import; original clip ')):
             for track in clip['tracks']:
                 if track['path'] == 'rotation' and track['interpolation'] == 'CUBICSPLINE':
                     track.setdefault('rotation_signs', 'authored')

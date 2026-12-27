@@ -9,7 +9,7 @@ from rig_contracts import DEFAULT_LIMITS, validate_contract
 from rig_constraints import apply_constraints, constraint_order
 from rig_errors import atomic_json, read_json, require
 from rig_ik import solve_ik, validate_chain
-from rig_math import IDENTITY_Q, qangle, qinverse, qmul, quaternion, signed_twist, slerp, swing_twist, unit
+from rig_math import EPS, IDENTITY_Q, qangle, qinverse, qmul, quaternion, signed_twist, slerp, swing_twist, unit
 from rig_models import RigAsset
 from rig_skeleton import evaluate_fk, neutral_pose
 
@@ -70,22 +70,88 @@ def _cubic_rotation_flip(track: dict, left: int) -> bool:
     dt = track['times'][left+1] - track['times'][left]
     m0 = dt*np.asarray(track['out_tangents'][left], dtype=float)
     m1 = -dt*np.asarray(track['in_tangents'][left+1], dtype=float)
-    return _cubic_rotation_safe(a, -b, m0, m1)
+    if _rotation_safe(_rotation_controls(a, -b, m0, m1)):
+        return True
+    require(_rotation_safe(_rotation_controls(a, b, m0, -m1)), 'RIG_QUATERNION',
+            'Both sign choices produce an unsafe cubic rotation segment.')
+    return False
 
 
-def _cubic_rotation_safe(a, b, m0, m1):
-    """Check the whole Hermite segment, including its interior extrema."""
-    # Power coefficients of the Hermite curve, in ascending order.
-    coeff = np.array([a, m0, -3*a-2*m0+3*b-m1, 2*a+m0-2*b+m1])
-    norm2 = np.zeros(7)
-    for i in range(4):
-        norm2 += np.convolve(coeff[:, i], coeff[:, i])
-    roots = np.polynomial.polynomial.polyroots(np.polynomial.polynomial.polyder(norm2))
-    candidates = [0., 1.] + [float(r.real) for r in roots
-                              if abs(r.imag) < 1e-7 and 0 < r.real < 1]
-    scale = max(1., float(np.linalg.norm(coeff)))
-    return all(np.linalg.norm(np.polynomial.polynomial.polyval(u, coeff)) > 1e-10*scale
-               for u in candidates)
+def _rotation_controls(a, b, m0, m1):
+    """Bezier controls with a fifth coordinate bounding local arithmetic scale."""
+    points = np.array([a, a + m0/3, b - m1/3, b])
+    scale = np.linalg.norm([abs(a), abs(a)+abs(m0)/3, abs(b)+abs(m1)/3, abs(b)], axis=1)
+    return np.column_stack((points, scale))
+
+
+def _split_rotation(points, u=.5, v=.5):
+    """Subdivide by de Casteljau, retaining small endpoint distances separately."""
+    p, q, r = v*points[:-1] + u*points[1:]
+    s, t = v*p + u*q, v*q + u*r
+    mid = v*s + u*t
+    return np.array([points[0], p, s, mid]), np.array([mid, t, r, points[3]])
+
+
+def _rotation_safe(points, rounded=None):
+    """Certify nonzero norm and, for export, at most 1e-4 radians of drift."""
+    pending = [(points, rounded, 0)]
+    for _ in range(2048):
+        if not pending:
+            return True
+        curve, other, depth = pending.pop()
+        # Each component stays inside its control range. Distance from that
+        # box to zero bounds the norm below, even near a repeated minimum.
+        xyz = curve[:, :4]
+        nearest = np.maximum(0., np.maximum(xyz.min(axis=0), -xyz.max(axis=0)))
+        # Subdivide the absolute contributions too, so large handles only
+        # affect the error margin where their basis weights are appreciable.
+        margin = (16 + 4*depth)*np.finfo(float).eps
+        lower = np.linalg.norm(nearest) - margin*curve[:, 4].max()
+        if other is None:
+            if lower > EPS:
+                continue
+        else:
+            # The difference is itself a Bezier curve. A ball of radius e
+            # around q subtends at most asin(e/|q|) in quaternion space.
+            error = np.linalg.norm(xyz - other[:, :4], axis=1).max()
+            error += margin*(curve[:, 4] + other[:, 4]).max()
+            if lower - error > EPS and error <= math.sin(5e-5)*lower:
+                continue
+        if depth >= 64 or np.any(np.linalg.norm(xyz[::3], axis=1) <= EPS):
+            return False
+        left, right = _split_rotation(curve)
+        first, second = (None, None) if other is None else _split_rotation(other)
+        pending.extend(((left, first, depth+1), (right, second, depth+1)))
+    return False
+
+
+def _rotation_intervals(times, keys, incoming, outgoing, boundaries):
+    """Restrict each segment to common playback times, holding outside the keys."""
+    i = 0
+    for start, end in zip(boundaries, boundaries[1:]):
+        if end <= times[0] or start >= times[-1]:
+            key = keys[0 if end <= times[0] else -1]
+            yield np.tile(np.append(key, np.linalg.norm(key)), (4, 1))
+            continue
+        while start >= times[i+1]:
+            i += 1
+        lo, hi = times[i:i+2]
+        dt = hi - lo
+        points = _rotation_controls(keys[i], keys[i+1], dt*outgoing[i], dt*incoming[i+1])
+        if start > lo:
+            _, points = _split_rotation(points, (start-lo)/dt, (hi-start)/dt)
+        if end < hi:
+            points, _ = _split_rotation(points, (end-start)/(hi-start), (hi-end)/(hi-start))
+        yield points
+
+
+def cubic_rotation_export_safe(track, times32, keys32, ins32, outs32):
+    times, keys, incoming, outgoing = (np.asarray(track[field], dtype=float)
+        for field in ('times', 'values', 'in_tangents', 'out_tangents'))
+    boundaries = np.union1d(times, times32)
+    native = _rotation_intervals(times, keys, incoming, outgoing, boundaries)
+    rounded = _rotation_intervals(times32, keys32, ins32, outs32, boundaries)
+    return all(_rotation_safe(a, b) for a, b in zip(native, rounded))
 
 
 def signed_cubic_rotation(track: dict) -> dict:
@@ -115,8 +181,12 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
         out_tangent = np.asarray(track['out_tangents'][left]);in_tangent = np.asarray(track['in_tangents'][right])
         if track['path'] == 'rotation' and _cubic_rotation_flip(track, left):
             b = -b;in_tangent = -in_tangent
+        if track['path'] == 'rotation':
+            v = (times[right]-time)/dt
+            return quaternion(v*v*(1+2*u)*a + u*u*(1+2*v)*b
+                              + dt*u*v*(v*out_tangent - u*in_tangent))
         result = (2*u**3-3*u**2+1)*a+(u**3-2*u**2+u)*dt*out_tangent+(-2*u**3+3*u**2)*b+(u**3-u**2)*dt*in_tangent
-        return quaternion(result) if track['path'] == 'rotation' else result
+        return result
     if track['path'] == 'rotation':return slerp(values[left], values[right], u)
     return values[left]*(1-u)+values[right]*u
 

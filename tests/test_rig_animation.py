@@ -64,6 +64,16 @@ class RigAnimationTests(unittest.TestCase):
         for t in (.499999, .500001):
             self.assertLess(qangle(expected, evaluate_track(track, t)), 1e-4)
 
+    def test_cubic_rotation_rejects_two_degenerate_sign_choices(self):
+        track = dict(times=[0., 1.], path='rotation', interpolation='CUBICSPLINE',
+                     values=[[0, 0, 0, 1], [0, 0, 0, -1]],
+                     in_tangents=[[0]*4, [0, 0, 0, -4]],
+                     out_tangents=[[0, 0, 0, -4], [0]*4])
+        # Both signs cancel at the midpoint, so even an earlier sample must fail.
+        with self.assertRaises(RigError) as error:
+            evaluate_track(track, .25)
+        self.assertEqual(error.exception.report['code'], 'RIG_QUATERNION')
+
     def test_cubic_rotation_orientation_is_continuous_at_adjacent_keys(self):
         track = dict(times=[0., 1., 3.5], path='rotation', interpolation='CUBICSPLINE',
                      values=[[0, 0, 0, 1], [0, 0, 0, -1], [0, 0, -.6, -.8]],
