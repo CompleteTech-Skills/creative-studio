@@ -357,6 +357,33 @@ class ContractTests(unittest.TestCase):
         repeated['result'].update(triangles=2, quads=2, ngons=2, face_corners=24, quad_ratio=1 / 3)
         self.rejects(repeated, 'TOPOLOGY', '/result')
 
+    def test_degree_two_multiple_cycles_need_three_copies_each(self):
+        tri_and_quad = [(0, 1, 2)] * 3 + [(3, 4, 5, 6)] * 3
+        valid = report(tri_and_quad)
+        validate_contract(valid)
+        # Seven triangles and one quad cannot cover seven nonmanifold edges:
+        # the lone quad would need a four-edge cycle with at least three copies.
+        lone_quad = deepcopy(valid)
+        lone_quad['result'].update(triangles=7, quads=1, face_corners=25, quad_ratio=1 / 8)
+        self.rejects(lone_quad, 'TOPOLOGY', '/result')
+        # A three-edge boundary can take only a triangle, leaving the lone quad stranded.
+        with_boundary = report([(7, 8, 9)] + tri_and_quad)
+        validate_contract(with_boundary)
+        with_boundary['result'].update(triangles=8, quads=1, face_corners=28, quad_ratio=1 / 9)
+        self.rejects(with_boundary, 'TOPOLOGY', '/result')
+        # A lone pentagon on eight nonmanifold edges also lacks three copies.
+        tri_and_pent = report([(0, 1, 2)] * 3 + [(3, 4, 5, 6, 7)] * 3)
+        validate_contract(tri_and_pent)
+        tri_and_pent['result'].update(triangles=7, ngons=1, face_corners=26)
+        self.rejects(tri_and_pent, 'TOPOLOGY', '/result')
+        # A five-edge boundary cannot absorb a lone quad alongside split n-gons.
+        split_ngons = report([(0, 1, 2, 3, 4)] + [(5, 6, 7, 8, 9, 10, 11)] * 3)
+        validate_contract(split_ngons)
+        split_ngons['result'].update(quads=1, ngons=4, face_corners=30, quad_ratio=1 / 5)
+        self.rejects(split_ngons, 'TOPOLOGY', '/result')
+        # Mixed boundary, interior and multiple multi-sided cycles remain valid.
+        validate_contract(report([(0, 1, 2)] + [(3, 4, 5)] * 2 + [(6, 7, 8)] * 3 + [(9, 10, 11, 12)] * 3))
+
     def test_crease_loop_must_fit_a_whole_boundary_or_interior_component(self):
         faces = [(0, 1, 2, 3)] + [(4, 5, 6, 7)] * 2
         triangle = [dict(vertices=list(pair), weight=.5) for pair in sides_of([(0, 1, 2)])]
@@ -376,6 +403,30 @@ class ContractTests(unittest.TestCase):
         # No bridge here, but the two triangles meet only at vertex 2.
         pinch = sides_of([(0, 1, 2), (2, 3, 4)])
         self.rejects(surface([(0, 1, 2), (0, 2, 3, 4)], edge_creases=creases(pinch)), 'CREASE')
+
+    def test_full_crease_graph_fixes_component_euler_bound(self):
+        creases = lambda pairs: [dict(vertices=list(pair), weight=1) for pair in pairs]
+        all_cube = creases(sides_of(CUBE))
+        # The six-face cube is a valid connected closed manifold with Euler characteristic 2.
+        validate_contract(surface(CUBE, edge_creases=all_cube))
+        # Eight faces on the same connected cube graph give Euler characteristic 4 > 2.
+        eight_faces = surface(CUBE, edge_creases=all_cube)
+        eight_faces['cage']['faces'] = 8
+        self.rejects(eight_faces, 'CREASE', '/edge_creases')
+        # Even a spanning tree of creases already forces one connected component.
+        tree = creases([(0, 1), (1, 3), (2, 3), (0, 4), (1, 5), (2, 6), (3, 7)])
+        eight_tree = surface(CUBE, edge_creases=tree)
+        eight_tree['cage']['faces'] = 8
+        self.rejects(eight_tree, 'CREASE', '/edge_creases')
+        # The same 8-face counts do fit two disconnected tetrahedra.
+        two_tets = TETRAHEDRON + [tuple(v + 4 for v in face) for face in TETRAHEDRON]
+        validate_contract(surface(two_tets, edge_creases=creases(sides_of(two_tets))))
+        # An open connected cube has Euler characteristic at most 1, so five faces pass and six fail.
+        open_cube = CUBE[1:]
+        validate_contract(surface(open_cube, edge_creases=all_cube))
+        six_open = surface(open_cube, edge_creases=all_cube)
+        six_open['cage']['faces'] = 6
+        self.rejects(six_open, 'CREASE', '/edge_creases')
 
     def test_crease_paths_must_fit_the_components_and_face_count(self):
         path = [dict(vertices=[i, i + 1], weight=1) for i in range(3)]
@@ -652,6 +703,26 @@ class ContractTests(unittest.TestCase):
         self.rejects(edit(single, 'result/interior_valence4_ratio', 1), 'TOPOLOGY', '/result/interior_valence4_ratio')
         crowded = dict(interior_valence4_vertices=23, singularity_poles=3, interior_valence4_ratio=23 / 26)
         self.rejects(report(result=dict(count(subdivide(CUBE)), **crowded)), 'TOPOLOGY')
+
+    def test_signed_volume_requires_closed_orientable_manifold(self):
+        audit = dict(output=None, target_faces=None, symmetry_axis=None, preserve_sharp=None)
+        # Two tetrahedra sharing only vertex 0 have Euler characteristic 3 (odd, pinched vertex).
+        shared_vertex = TETRAHEDRON + [tuple(v + 3 if v else 0 for v in face) for face in TETRAHEDRON]
+        pinched = report(shared_vertex, **audit)
+        self.assertEqual((pinched['result']['vertices'], pinched['result']['edges'],
+                          pinched['result']['triangles'], pinched['result']['singularity_poles']), (7, 12, 8, 7))
+        validate_contract(pinched)
+        self.rejects(edit(pinched, 'result/signed_volume_m3', 1), 'TOPOLOGY', '/result/signed_volume_m3')
+        # A 6-vertex real projective plane is a closed non-orientable manifold (Euler characteristic 1).
+        rp2 = [(0, 1, 2), (0, 2, 3), (0, 3, 4), (0, 4, 5), (0, 5, 1),
+               (1, 2, 4), (2, 3, 5), (3, 4, 1), (4, 5, 2), (5, 1, 3)]
+        non_orientable = report(rp2, **audit)
+        validate_contract(non_orientable)
+        self.rejects(edit(non_orientable, 'result/signed_volume_m3', 1), 'TOPOLOGY', '/result/signed_volume_m3')
+        # Disconnected closed orientable manifolds and tori still allow a signed volume.
+        two_tets = TETRAHEDRON + [tuple(v + 4 for v in face) for face in TETRAHEDRON]
+        for faces in (two_tets, grid(3, 4, wrap=True)):
+            validate_contract(edit(report(faces, **audit), 'result/signed_volume_m3', 1))
 
     def test_volume_bounds_use_decimal_limits_for_integer_tokens(self):
         for sign in (-1, 1):

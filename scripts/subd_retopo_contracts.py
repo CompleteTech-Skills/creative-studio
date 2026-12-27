@@ -191,34 +191,173 @@ def _paired_cycles_fit(interior, triangles, quads, ngons, extra):
     return False
 
 
+def _two_sizes_fit(target, a_lo, a_hi, b_lo, b_hi):
+    if a_lo > a_hi or b_lo > b_hi:
+        return False
+    lo = max(b_lo, (target - 3 * a_hi + 3) // 4)
+    hi = min(b_hi, (target - 3 * a_lo) // 4)
+    if lo > hi:
+        return False
+    return lo + (target - lo) % 3 <= hi
+
+
+def _ngon_multi_fits(vertices, ngons, extra):
+    if ngons == 0:
+        return vertices == 0 and extra == 0
+    if ngons < 3 or vertices < 5:
+        return False
+    if extra == ngons * (vertices - 5):
+        return True
+    max_k = min(ngons // 3, vertices // 5)
+    if max_k < 2:
+        return False
+    k_lo = max(2, (vertices - extra // 3 + 4) // 5)
+    if k_lo > max_k:
+        return False
+    if k_lo == max_k == 2 and vertices == 12:
+        return extra == ngons or (extra % 2 == 0 and 6 <= extra <= 2 * (ngons - 3))
+    return extra <= (ngons - 3 * k_lo + 3) * (vertices - 5 * k_lo)
+
+
+def _pure_multi_fits(multi, triangles, quads, ngons, extra):
+    if any(count in (1, 2) for count in (triangles, quads, ngons)) or (not ngons and extra):
+        return False
+    t_lo, t_hi = int(triangles > 0), triangles // 3
+    q_lo, q_hi = int(quads > 0), quads // 3
+    if not ngons:
+        return _two_sizes_fit(multi, t_lo, t_hi, q_lo, q_hi)
+    if extra % ngons == 0 and _two_sizes_fit(multi - 5 - extra // ngons, t_lo, t_hi, q_lo, q_hi):
+        return True
+    if ngons < 6:
+        return False
+    lo_m = max(10, multi - 3 * t_hi - 4 * q_hi)
+    hi_m = multi - 3 * t_lo - 4 * q_lo
+    if lo_m > hi_m:
+        return False
+    if extra:
+        if extra < 3:
+            return False
+        div = extra // 3
+        max_k = min(ngons // 3, (ngons + 3 - (extra + div - 1) // div) // 3)
+        if max_k < 2:
+            return False
+        lo_m = max(lo_m, 10 + (extra + ngons - 4) // (ngons - 3))
+        hi_m = min(hi_m, 5 * max_k + div)
+    else:
+        hi_m = min(hi_m, 5 * (ngons // 3))
+    if lo_m > hi_m:
+        return False
+    for m in (*range(lo_m, min(hi_m + 1, lo_m + 20)), *range(max(lo_m + 20, hi_m - 19), hi_m + 1)):
+        if _two_sizes_fit(multi - m, t_lo, t_hi, q_lo, q_hi) and _ngon_multi_fits(m, ngons, extra):
+            return True
+    return False
+
+
+def _bi_fits(boundary, interior, triangles, quads, ngons, extra):
+    if min(triangles, quads, ngons, extra) < 0 or (not ngons and extra):
+        return False
+    return (_cycle_faces(boundary, interior, triangles + quads + ngons) and
+            _paired_cycles_fit(interior, triangles, quads, ngons, extra))
+
+
+def _fixed_ngons_fit(boundary, interior, multi, sides, triangles, quads, ngons, extra, nm, em):
+    nbi, ebi = ngons - nm, extra - em
+    if nm in (1, 2) or min(nbi, ebi, nm, em) < 0 or (not nm and em) or (not nbi and ebi):
+        return False
+    rem = sides - 5 * nm - em
+    if rem < 0:
+        return False
+    q_lo = max(0, (rem - 3 * triangles + 3) // 4)
+    q_hi = min(quads, rem // 4)
+    q0 = q_lo + (rem - q_lo) % 3
+    if q0 > q_hi:
+        return False
+    t0 = (rem - 4 * q0) // 3
+    j_max = (q_hi - q0) // 3
+    j_q3 = (max(0, 3 - q0) + 2) // 3
+    j_t3 = (t0 - 3) // 4
+    fewest = int(boundary > 0) + 2 * int(interior > 0)
+    most = boundary // 3 + 2 * (interior // 3)
+    f0 = (triangles - t0) + (quads - q0) + nbi
+    pivots = (0, j_max, j_q3, j_t3, max(j_q3, fewest - f0), min(j_t3, most - f0),
+              (t0 - multi) // 4, (multi // 4 * 3 - q0) // 3,
+              (t0 - triangles + 2 * (interior // 3)) // 4, (quads - 2 * (interior // 4) - q0) // 3)
+    for j in {c + d for c in pivots for d in range(-6, 7) if 0 <= c + d <= j_max}:
+        qm, tm = q0 + 3 * j, t0 - 4 * j
+        if (_bi_fits(boundary, interior, triangles - tm, quads - qm, nbi, ebi) and
+                _pure_multi_fits(multi, tm, qm, nm, em)):
+            return True
+    return False
+
+
 def _cycle_sizes_fit(boundary, interior, multi, sides, triangles, quads, ngons, extra):
     # On a degree-two component every face follows the entire cycle. All
     # edges of that cycle therefore have the same number of incident faces.
     if any(0 < count < 3 for count in (boundary, interior, multi)):
         return False
-    if multi:
-        available = triangles + quads + ngons - int(boundary > 0) - 2 * int(interior > 0)
-        # Each such cycle uses at least three copies in one face category.
-        # If there are two or more, the largest side total comes from
-        # concentrating all spare edges and copies on one of two cycles.
-        groups = triangles // 3 + quads // 3 + ngons // 3
-        if multi >= 6 and available >= 6 and groups >= 2 and sides <= 9 + (available - 3) * (multi - 3):
-            if not ngons and (not quads or not triangles):
-                size = 3 if triangles else 4
-                return all(count % size == 0 for count in (boundary, interior, multi, sides))
-            return True
-        # Only a single multi-sided cycle can fit.
-        copies, remainder = divmod(sides, multi)
-        if remainder:
-            return False
-        triangles -= copies * (multi == 3)
-        quads -= copies * (multi == 4)
-        ngons -= copies * (multi >= 5)
-        extra -= copies * max(0, multi - 5)
-        if min(triangles, quads, ngons, extra) < 0 or (not ngons and extra):
-            return False
-    return (_cycle_faces(boundary, interior, triangles + quads + ngons) and
-            _paired_cycles_fit(interior, triangles, quads, ngons, extra))
+    if not multi:
+        return _bi_fits(boundary, interior, triangles, quads, ngons, extra)
+    if not boundary and not interior:
+        return _pure_multi_fits(multi, triangles, quads, ngons, extra)
+    # Single multi-sided cycle.
+    copies, remainder = divmod(sides, multi)
+    if not remainder and _bi_fits(boundary, interior, triangles - copies * (multi == 3),
+                                  quads - copies * (multi == 4), ngons - copies * (multi >= 5),
+                                  extra - copies * max(0, multi - 5)):
+        return True
+    # All n-gons on boundary/interior, or all n-gons on multi-sided cycles.
+    if _fixed_ngons_fit(boundary, interior, multi, sides, triangles, quads, ngons, extra, 0, 0):
+        return True
+    if ngons < 3:
+        return False
+    if _fixed_ngons_fit(boundary, interior, multi, sides, triangles, quads, ngons, extra, ngons, extra):
+        return True
+    if ngons < 4:
+        return False
+    # Split n-gons: at least one on boundary/interior and at least three on multi.
+    bi_corners = boundary + 2 * interior
+    fewest = int(boundary > 0) + 2 * int(interior > 0)
+    most = boundary // 3 + 2 * (interior // 3)
+    for t_on in (0, 1):
+        if t_on and triangles < 3:
+            continue
+        for q_on in (0, 1):
+            if q_on and quads < 3:
+                continue
+            min_nm = 6 if not t_on and not q_on else 3
+            min_multi = 10 if not t_on and not q_on else 3 * t_on + 4 * q_on + 5
+            if multi < min_multi or ngons < 1 + min_nm:
+                continue
+            t_lo, t_hi = (0, triangles - 3) if t_on else (triangles, triangles)
+            q_lo, q_hi = (0, quads - 3) if q_on else (quads, quads)
+            n_lo = max(1, fewest - t_hi - q_hi, (bi_corners - 3 * t_hi - 4 * q_hi - extra + 4) // 5)
+            n_hi = min(ngons - min_nm, most - t_lo - q_lo, (bi_corners - 3 * t_lo - 4 * q_lo) // 5)
+            if not boundary:
+                if (not t_on and triangles % 2) or (not q_on and quads % 2):
+                    continue
+                n_lo += n_lo % 2
+                n_hi -= n_hi % 2
+            if n_lo > n_hi:
+                continue
+            if interior:
+                if 3 * (t_hi // 2) + 4 * (q_hi // 2) + 5 * (n_hi // 2) + extra // 2 < interior:
+                    continue
+                if n_hi < 2 and not _two_sizes_fit(interior, 0, t_hi // 2, 0, q_hi // 2):
+                    continue
+            avail_m = triangles + quads + ngons - max(fewest, t_lo + q_lo + n_lo)
+            if avail_m < 3 * t_on + 3 * q_on + min_nm:
+                continue
+            if t_on and q_on:
+                max_sides = 21 + (avail_m - 6) * (multi - 7)
+            elif t_on:
+                max_sides = 9 + (avail_m - 3) * (multi - 3)
+            elif q_on:
+                max_sides = 12 + (avail_m - 3) * (multi - 4)
+            else:
+                max_sides = 15 + (avail_m - 3) * (multi - 5)
+            if sides <= max_sides:
+                return True
+    return False
 
 
 def _euler_fits(vertices, edges, faces, boundary, interior):
@@ -241,16 +380,16 @@ def _euler_fits(vertices, edges, faces, boundary, interior):
     return 2 * edges <= 6 * (components - 1) + largest * (largest - 1)
 
 
-def _has_cut_vertex(adjacent):
-    # Removing a vertex of a manifold leaves its neighbours connected by
-    # the opposite sides of its incident faces. Look for a cut vertex by
-    # tracking the earliest ancestor each DFS subtree reaches. Use an
-    # explicit stack because a crease chain can exceed the recursion limit.
-    order, low = {}, {}
+def _crease_components(adjacent, check_cut=False):
+    # Return the vertex count of each connected component, or None if check_cut
+    # finds a cut vertex (removing a manifold vertex leaves its neighbours connected).
+    # Use an explicit stack because a crease chain can exceed the recursion limit.
+    order, low, sizes = {}, {}, []
     for root in adjacent:
         if root in order:
             continue
-        order[root] = low[root] = len(order)
+        start = len(order)
+        order[root] = low[root] = start
         stack = [(root, iter(adjacent[root]))]
         children = 0
         while stack:
@@ -259,20 +398,22 @@ def _has_cut_vertex(adjacent):
                 if other not in order:
                     if node == root:
                         children += 1
-                        if children > 1:
-                            return True
+                        if check_cut and children > 1:
+                            return None
                     order[other] = low[other] = len(order)
                     stack.append((other, iter(adjacent[other])))
                     break
-                low[node] = min(low[node], order[other])
+                if check_cut:
+                    low[node] = min(low[node], order[other])
             else:
                 stack.pop()
-                if stack:
+                if stack and check_cut:
                     parent = stack[-1][0]
                     if parent != root and low[node] >= order[parent]:
-                        return True
+                        return None
                     low[parent] = min(low[parent], low[node])
-    return False
+        sizes.append(len(order) - start)
+    return sizes
 
 
 def _creases_fit(cage, pairs, degree):
@@ -292,14 +433,38 @@ def _creases_fit(cage, pairs, degree):
     used_in_needy = sum(degree[first] == 1 and degree[second] == 1 for first, second in pairs)
     if needed > remaining + min(remaining, needy * (needy - 1) // 2 - used_in_needy):
         return False
-    if edges != vertices and remaining:
+    if edges != vertices and not pairs:
         return True
     adjacent = {}
     for first, second in pairs:
         adjacent.setdefault(first, []).append(second)
         adjacent.setdefault(second, []).append(first)
     if edges != vertices:
-        return not _has_cut_vertex(adjacent)
+        sizes = _crease_components(adjacent, check_cut=not remaining)
+        if sizes is None:
+            return False
+        euler = vertices - edges + faces
+        if not remaining:
+            components = len(sizes)
+            if not boundary:
+                return faces >= 2 * components and euler <= 2 * components
+            total = open_min = 0
+            for size in sorted(sizes, reverse=True):
+                total += size
+                open_min += 1
+                if total >= boundary:
+                    break
+            open_count = max(open_min, 2 * components - faces)
+            return open_count <= min(components, boundary // 3) and euler <= 2 * components - open_count
+        # Adding the remaining edges can only merge crease components, and every
+        # final component needs at least three vertices.
+        small = unseen + sum(size for size in sizes if size < 3)
+        max_components = sum(size >= 3 for size in sizes) + small // 3
+        if not boundary:
+            return euler <= 2 * max_components
+        max_closed = min(max_components - 1, (vertices - boundary) // 3, (faces - 1) // 2)
+        max_open = min(boundary // 3, faces)
+        return euler <= min(max_components + max_closed, 2 * max_closed + max_open)
     # When E = V every vertex has degree two, so each closed cycle of creases is a full component.
     seen, cycles, cycle_vertices = set(), 0, 0
     excess = 0
@@ -569,8 +734,10 @@ def _result(value):
         check(outer == open_edges and _cycle_sizes_fit(boundary, interior, nonmanifold, nonmanifold_sides,
                                                        triangles, quads, ngons, ngon_corners - 5 * ngons),
               'Faces on a degree-two component must all follow the same cycle.')
-    check(value['signed_volume_m3'] is None or open_edges == 0, 'Only a closed manifold mesh has a volume.',
-          '/signed_volume_m3')
+    check(value['signed_volume_m3'] is None or
+          (open_edges == 0 and (vertices - edges + faces) % 2 == 0 and
+           _euler_fits(vertices, edges, faces, 0, vertices)),
+          'Only a closed manifold mesh has a volume.', '/signed_volume_m3')
     # Each remaining vertex needs at least two distinct neighbours. Only outer vertices
     # may still have valence four. Each interior vertex has one face per incident edge.
     max_interior = min(vertices - 1, faces)
