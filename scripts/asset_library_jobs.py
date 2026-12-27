@@ -74,6 +74,12 @@ def _number(value, minimum, maximum):
             and (type(value) is int or math.isfinite(value)))
 
 
+def _saved_count(value, maximum):
+    if not _number(value, 0, maximum) or int(value) != value:
+        fail('CORRUPT', 'Job count must be an integer within the configured range.')
+    return int(value)
+
+
 def _identifier(value):
     if not isinstance(value, str) or not _IDENTIFIER.fullmatch(value):
         fail('ID', 'Expected a bounded lowercase job identifier.')
@@ -142,12 +148,14 @@ def _diagnostic(exc):
     return dict(code='ASSET_JOB_ADAPTER', message=clean(message))
 
 
-def _json(value, maximum=1048576, *, max_nodes=65536):
+def _json(value, maximum=1048576, *, max_nodes=65536, persisted=False):
     pending, nodes = [(value, 0)], 0
     while pending:
         node, depth = pending.pop(); nodes += 1
         if depth > 32 or nodes > max_nodes:
             fail('LIMIT', 'Job JSON exceeds its nesting or node budget.')
+        if type(node) in (dict, list) and nodes + len(pending) + len(node) > max_nodes:
+            fail('LIMIT', 'Job JSON exceeds its node budget.')
         if type(node) is dict:
             if len(node) > 4096 or any(type(k) is not str or len(k) > 1024 for k in node):
                 fail('JSON', 'Job JSON object keys must be bounded strings.')
@@ -159,13 +167,18 @@ def _json(value, maximum=1048576, *, max_nodes=65536):
             if len(node) > maximum: fail('LIMIT', 'Job JSON string is too large.')
         elif node is not None and type(node) not in (int, float, bool):
             fail('JSON', 'Job data must contain JSON values only.')
+    # Match atomic_json's indentation and trailing newline for persisted records.
+    encoder = json.JSONEncoder(indent=2 if persisted else None, ensure_ascii=False, allow_nan=False)
+    size = 1 if persisted else 0
     try:
-        payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        for chunk in encoder.iterencode(value):
+            size += len(chunk.encode('utf-8'))
+            if size > maximum:
+                break
     except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
         raise RigError('ASSET_JOB_JSON', 'Job data must be bounded finite JSON.') from exc
-    if len(payload) > maximum:
+    if size > maximum:
         fail('LIMIT', 'Job JSON exceeds its byte budget.')
-    return payload
 
 
 def _safe_tree(path):
@@ -314,9 +327,7 @@ class JobManager:
             or not isinstance(record['parameters'], dict) or object_hash(record['parameters']) != record['parameters_sha256']
             or not isinstance(record['resources'], list) or not record['resources']
             or len(set(record['resources'])) != len(record['resources']) or set(record['resources']) - set(RESOURCES)
-            or not _number(record['attempts'], 0, DEFAULT_LIMITS['attempts'])
             or not isinstance(record['history'], list) or len(record['history']) > 100
-            or not _number(record['sequence'], 0, DEFAULT_LIMITS['jobs'])
             or not _number(record['progress'], 0, 1)
             or not isinstance(record['kind'], str) or not _IDENTIFIER.fullmatch(record['kind'])
             or not isinstance(record['estimates'], dict)
@@ -324,6 +335,10 @@ class JobManager:
             or any(record[k] is not None and not isinstance(record[k], dict) for k in ('staged', 'verified', 'receipt', 'error'))
             or any(record[k] is not None and not isinstance(record[k], str) for k in ('started_at', 'finished_at'))
             or not isinstance(record['created_at'], str)
+            or (record['status'] == 'staged' and record['staged'] is None)
+            or (record['verified'] is not None and record['staged'] is None)
+            or (record['status'] in ('verified', 'publishing', 'published') and record['verified'] is None)
+            or (record['status'] == 'published') != (record['receipt'] is not None)
             or (record['staged'] is not None and (set(record['staged']) != {'data', 'inventory'}
                 or not isinstance(record['staged']['data'], dict) or not isinstance(record['staged']['inventory'], list)))
             )
@@ -331,6 +346,8 @@ class JobManager:
             valid = False
         if not valid:
             fail('CORRUPT', 'Job journal identity, parameters, state or resource contract is invalid.')
+        record['attempts'] = _saved_count(record['attempts'], self.limits['attempts'])
+        record['sequence'] = _saved_count(record['sequence'], self.limits['jobs'] - 1)
         record['limits'] = _saved_limits(record['limits'])
         if record['limits'] != self.limits:
             fail('CORRUPT', 'Job limits differ from the durable store configuration.')
@@ -341,10 +358,7 @@ class JobManager:
         limit = self.limits['journal_bytes']
         # Each extra JSON node requires at least one byte in the indented receipt.
         reserve = min(16384, limit // 4) if reserve_receipt else 0
-        _json(record, limit, max_nodes=65536 - reserve)
-        encoded = (json.dumps(record, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
-        if len(encoded) + reserve > limit:
-            fail('LIMIT', 'Persisted job JSON exceeds its byte budget.')
+        _json(record, limit - reserve, max_nodes=65536 - reserve, persisted=True)
 
     def _write(self, record):
         if record['status'] in ACTIVE | {'queued'}:
@@ -460,10 +474,11 @@ class JobManager:
                 if (record['kind'], record['parameters_sha256'], record['resources'], record['estimates']) != (kind, digest, list(resources), estimates):
                     fail('CONFLICT', 'Idempotency key already names a different request.')
                 return deepcopy(record)
-            if len(records) >= self.limits['jobs']:
+            sequence = records[-1]['sequence'] + 1 if records else 0
+            if len(records) >= self.limits['jobs'] or sequence >= self.limits['jobs']:
                 fail('LIMIT', 'Job record budget is exhausted.')
             record = JobRecord(schema_version=1, id=identifier, kind=kind,
-                sequence=max((r['sequence'] for r in records), default=-1) + 1,
+                sequence=sequence,
                 status='queued', parameters=deepcopy(parameters), parameters_sha256=digest,
                 resources=list(resources), estimates=deepcopy(estimates), limits=deepcopy(self.limits),
                 progress=0., operation='queued', attempts=0, created_at=timestamp(), started_at=None,

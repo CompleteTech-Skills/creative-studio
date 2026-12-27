@@ -651,6 +651,68 @@ root=Path(sys.argv[1]);JobManager(root/'jobs').run('first',Blocking(root/'publis
                     return {}
             self.error('ASSET_JOB_PATH', lambda: self.manager.run('linked', Linked(self.root / 'published')))
 
+    def test_reopen_requires_staging_for_verification_and_receipt_for_publication(self):
+        self.manager.submit('import', {'text': 'original'}, key='proof')
+        published = self.manager.run('proof', self.adapter)
+        path = self.manager.root / 'records/proof.json'
+        failed = dict(published, status='failed', receipt=None)
+        self.adapter.calls.clear()
+        for damaged in (dict(failed, staged=None),
+                        dict(failed, staged={'data': {}, 'inventory': None}),
+                        dict(failed, status='staged', staged=None, verified=None),
+                        dict(failed, status='publishing', verified=None),
+                        dict(published, status='failed'),
+                        dict(published, receipt=None),
+                        dict(published, verified=None)):
+            with self.subTest(status=damaged['status'], staged=damaged['staged']):
+                atomic_json(path, damaged)
+                reopened = JobManager(self.manager.root)
+                self.error('ASSET_JOB_CORRUPT', lambda: reopened.resume('proof'))
+                self.error('ASSET_JOB_CORRUPT', lambda: reopened.run('proof', self.adapter))
+                self.assertEqual(self.adapter.calls, [])
+
+    def test_saved_counts_use_integral_configured_ranges(self):
+        manager = JobManager(self.root / 'small', create=True, limits={'attempts': 2, 'jobs': 3})
+        record = manager.submit('import', {}, key='count')
+        path = manager.root / 'records/count.json'
+        for field, bad in [('attempts', 1.5), ('attempts', 3), ('sequence', .5),
+                           ('sequence', 3), ('attempts', True), ('sequence', -1)]:
+            with self.subTest(field=field, value=bad):
+                atomic_json(path, dict(record, **{field: bad}))
+                reopened = JobManager(manager.root)
+                self.error('ASSET_JOB_CORRUPT', lambda: reopened.status('count'))
+        atomic_json(path, dict(record, attempts=2.0, sequence=1.0))
+        saved = manager.status('count')
+        for field in ('attempts', 'sequence'):
+            self.assertIs(type(saved[field]), int)
+        self.assertEqual(manager.submit('import', {}, key='last')['sequence'], 2)
+
+    def test_sequence_exhaustion_with_space_never_commits_invalid_job(self):
+        manager = JobManager(self.root / 'gap', create=True, limits={'jobs': 2})
+        record = manager.submit('import', {}, key='existing')
+        atomic_json(manager.root / 'records/existing.json', dict(record, sequence=1))
+        self.assertEqual(manager.submit('import', {}, key='existing')['sequence'], 1)
+        self.error('ASSET_JOB_LIMIT', lambda: manager.submit('import', {}, key='overflow'))
+        self.assertFalse((manager.root / 'records/overflow.json').exists())
+        self.assertEqual([r['id'] for r in manager.list()], ['existing'])
+
+    def test_json_stops_encoding_repeated_strings_at_utf8_budget(self):
+        original = json.JSONEncoder.iterencode
+        chunks = []
+
+        def track(encoder, value, **kwargs):
+            for chunk in original(encoder, value, **kwargs):
+                chunks.append(chunk)
+                yield chunk
+
+        repeated = ['é' * 32] * 256
+        with patch.object(json.JSONEncoder, 'iterencode', track):
+            self.error('ASSET_JOB_LIMIT', lambda: jobs._json(repeated, 100))
+        sizes = [len(chunk.encode('utf-8')) for chunk in chunks]
+        self.assertGreater(sum(sizes), 100)
+        self.assertLessEqual(sum(sizes[:-1]), 100)
+        self.assertLess(sum(map(len, chunks)), 100)
+
     def test_persisted_json_budget_preserves_recoverable_record(self):
         self.manager.submit('preview', {'text': 'retained'}, key='oversized')
         path = self.root / 'jobs/records/oversized.json'

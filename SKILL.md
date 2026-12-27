@@ -54,6 +54,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 
 ## Reference map
 
+- See the [standalone asset job journal](references/asset-library-job-journal.md) for the adapter contract and recovery limits.
 - [Workflow](references/workflow.md): preparation, acquisition, validation, review and delivery commands.
 - [Style catalog](references/style-catalog.md): complete IDs, aliases, modifiers, compatibility and extension schema.
 - [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
