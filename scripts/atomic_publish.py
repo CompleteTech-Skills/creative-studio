@@ -11,6 +11,21 @@ _UNSUPPORTED_MESSAGE = ("This drive can't publish without the risk of replacing 
                         "choose a folder on another drive.")
 _AMBIGUOUS_MESSAGE = ("The system or drive may lack support for atomic exclusive rename. "
                       "Try another drive only if the system supports this operation.")
+_DIAGNOSTIC_MESSAGES = frozenset((
+    _UNAVAILABLE_MESSAGE,
+    _UNSUPPORTED_MESSAGE,
+    _AMBIGUOUS_MESSAGE,
+))
+
+
+def _publication_diagnostic(error):
+    """Return atomic_publish's static path-free diagnostic for an OSError, or None."""
+    if (isinstance(error, OSError)
+            and error.errno == errno.ENOTSUP
+            and type(error.strerror) is str
+            and error.strerror in _DIAGNOSTIC_MESSAGES):
+        return error.strerror
+    return None
 
 
 def _windows_rename_error(error, destination):
