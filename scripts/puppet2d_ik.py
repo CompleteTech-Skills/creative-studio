@@ -73,11 +73,15 @@ def _within_limits(points, limits):
     return True
 
 
+def _preserves_lengths(points, lengths):
+    return all(math.isclose(math.dist(a, b), length, rel_tol=1e-8)
+               for a, b, length in zip(points, points[1:], lengths))
+
+
 def _result(points, target, iterations, lengths, limits=None):
     # A pinned tip can still hide a link lost to world-space rounding.
-    for a, b, length in zip(points, points[1:], lengths):
-        if not math.isclose(math.dist(a, b), length, rel_tol=1e-8):
-            raise ValueError("insufficient world-coordinate precision to preserve segment length")
+    if not _preserves_lengths(points, lengths):
+        raise ValueError("insufficient world-coordinate precision to preserve segment length")
     if limits is not None and not _within_limits(points, limits):
         raise ValueError("insufficient world-coordinate precision to preserve joint turn limits")
     return IKResult(tuple(points), math.dist(points[-1], target), iterations)
@@ -175,7 +179,7 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
     # Reconstructing an already valid pin with sin/cos can displace a
     # short link by more than its length near the origin.
     if (math.dist(points[-1], target) <= tolerance and
-            all(math.dist(a, b) == length for a, b, length in zip(points, points[1:], lengths)) and
+            _preserves_lengths(points, lengths) and
             _within_limits(points, checked)):
         return _result(points, target, 0, lengths, checked)
     best = forward(points)

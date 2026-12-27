@@ -103,6 +103,15 @@ class PlanarIKTests(unittest.TestCase):
                 self.assertEqual(result.iterations, 0)
                 self.assertEqual(result.joints, ((4096, y), (0, y), target))
 
+    def test_fabrik_reuses_pin_after_translation_rounds_last_link(self):
+        chain = [(4096, 0), (0, 0), (1e-13, 0), (1e-13, 0.2)]
+        root = (4096, 1)
+        target = (1e-13, 1.2)
+        result = solve_fabrik(chain, target, root=root)
+        self.assertEqual(result.iterations, 0)
+        self.assertEqual(result.joints, (root, (0, 1), (1e-13, 1), target))
+        self.assertEqual(result.residual, 0)
+
     def test_fabrik_unrepresentable_translation(self):
         chain = [(0, 0), (1e308, 0), (1e308, 1)]
         with self.assertRaisesRegex(ValueError, 'precision'):
