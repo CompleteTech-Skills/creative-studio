@@ -6,6 +6,7 @@ frame numbers are integers, and iso_level is a positive density threshold.
 The schemas describe structure; validate_contract also enforces aggregate limits.
 """
 from copy import deepcopy
+import math
 
 from rig_contracts import obj
 from rig_errors import RigError, finite_json, require
@@ -86,6 +87,8 @@ def validate_contract(value):
     except ImportError as exc:
         raise RigError('VFX_VOLUMETRICS_DEPENDENCY', 'Install requirements-rig.txt.', stage=STAGE) from exc
     strict = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: type(item) is int)
+    strict = strict.redefine('number', lambda checker, item: type(item) is int or
+                             (type(item) is float and math.isfinite(item)))
     validator = validators.extend(Draft202012Validator, type_checker=strict)(schemas()[kind + '.schema.json'])
     try:
         error = next(validator.iter_errors(value), None)

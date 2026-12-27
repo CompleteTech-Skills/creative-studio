@@ -4,6 +4,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -47,6 +49,15 @@ class Contracts(unittest.TestCase):
         from unittest.mock import patch
         with patch.dict(DEFAULT_LIMITS, particles=5), self.assertRaises(RigError):
             validate_contract(invalid)
+
+    def test_api_rejects_non_json_numbers(self):
+        for number in (Decimal('Infinity'), Decimal('1.5'), Fraction(3, 2), True):
+            cloud = dict(CLOUD, density_scale=number)
+            splash = copy.deepcopy(SPLASH)
+            splash['frames'][0]['points'][0][0] = number
+            for record in (cloud, splash):
+                with self.subTest(number=number, kind=record['kind']), self.assertRaises(RigError):
+                    validate_contract(record)
 
     def test_cli(self):
         script = Path(__file__).resolve().parents[1] / 'scripts' / 'vfx_volumetrics.py'
