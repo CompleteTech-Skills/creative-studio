@@ -77,6 +77,36 @@ class ReaderTests(unittest.TestCase):
 class EdgeTests(unittest.TestCase):
     read = ReaderTests.read
 
+    def test_sysex_completion_and_escape(self):
+        end = b'\x01\xff\x2f\x00'
+        for events in (b'\x00\xf0\x03\x7d\x01\xf7',
+                       b'\x00\xf0\x02\x7d\x01\x00\xf7\x01\xf7',
+                       b'\x00\xf0\x01\x7d\x00\xf7\x01\x01\x00\xf7\x01\xf7',
+                       b'\x00\xf7\x02\x7d\x01'):
+            with self.subTest(events=events):
+                seq, _ = self.read(smf(events + end, fmt=0))
+                validate_contract(seq)
+        for events in (b'\x00\xf0\x02\x7d\x01',
+                       b'\x00\xf0\x01\x7d\x00\xf7\x01\x01',
+                       b'\x00\xf0\x01\x7d\x00\xf0\x01\xf7'):
+            with self.subTest(events=events), self.assertRaises(ValueError):
+                self.read(smf(events + end, fmt=0))
+
+    def test_discarded_conductor_name_notice(self):
+        conductor = b'\x00\xff\x03\x06Secret\x00\xff\x51\x03\x07\xa1\x20\x01\xff\x2f\x00'
+        music = b'\x00\xc0\x01\x01\xff\x2f\x00'
+        seq, notices = self.read(smf(conductor, music))
+        self.assertEqual(len(seq['tracks']), 1)
+        self.assertEqual([n for n in notices if n['kind'] == 'track-name-omitted'],
+                         [dict(kind='track-name-omitted', track=0)])
+        self.assertNotIn('Secret', str(notices))
+        seq, notices = self.read(smf(conductor))
+        self.assertEqual(seq['tracks'][0]['name'], 'Secret')
+        self.assertFalse(any(n['kind'] == 'track-name-omitted' for n in notices))
+        seq, notices = self.read(smf(conductor[:-4] + b'\x00\xc0\x01' + conductor[-4:], music))
+        self.assertEqual(seq['tracks'][0]['name'], 'Secret')
+        self.assertFalse(any(n['kind'] == 'track-name-omitted' for n in notices))
+
     def test_parent_traversal_after_symlink_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

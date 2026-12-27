@@ -12,7 +12,8 @@ python scripts/midi_seq.py validate --file SPEC.json --root PROJECT_ROOT
 ```
 
 `capabilities` needs only the Python standard library. It lists the names, conventions and limits
-below and what is not built yet.
+below and what the validation CLI does not implement. MIDI file reading is available separately
+through the Python reader described below; it is not a CLI operation.
 
 `validate` needs `requirements-rig.txt`, but not NumPy or Pillow. It checks one record and the
 records it links to, and the size and SHA-256 of every file that any of them declares. Two kinds of

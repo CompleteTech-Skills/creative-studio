@@ -92,7 +92,7 @@ def read_smf(path):
         track = dict(id=f'track-{track_index + 1}', name=None, notes=[], controls=[], programs=[])
         active = {}
         same_tick_hits = {}
-        tick, running, ended = 0, None, False
+        tick, running, ended, sysex_open = 0, None, False, False
 
         def notice(kind):
             notices.append(dict(kind=kind, track=track_index, tick=tick))
@@ -196,12 +196,20 @@ def read_smf(path):
                     notice('map-event-in-later-track')
             elif status in (0xf0, 0xf7):
                 running = None
-                reader.take(reader.vlq())
+                payload = reader.take(reader.vlq())
+                if status == 0xf0:
+                    if sysex_open:
+                        _fail('Unfinished system exclusive message.')
+                    sysex_open = not payload.endswith(b'\xf7')
+                elif sysex_open and payload.endswith(b'\xf7'):
+                    sysex_open = False
                 notice('system-event-omitted')
             else:
                 _fail('Unsupported system event.')
         if not ended:
             _fail('Missing end of track.')
+        if sysex_open:
+            _fail('Unfinished system exclusive message.')
         length = max(length, tick)
         tracks.append((track, active))
     if source.pos != len(source.data):
@@ -239,6 +247,8 @@ def read_smf(path):
     result_tracks = [t for i, (t, _) in enumerate(tracks) if fmt == 0 or i != 0 or t['notes'] or t['controls'] or t['programs']]
     if not result_tracks:
         result_tracks = [tracks[0][0]]
+    elif fmt == 1 and result_tracks[0] is not tracks[0][0] and tracks[0][0]['name'] is not None:
+        notices.append(dict(kind='track-name-omitted', track=0))
     if len(result_tracks) > LIMITS['tracks']:
         _fail('Unsupported MIDI format or track count.')
     if sum(len(maps[k]) for k in maps) + sum(len(t[k]) for t in result_tracks for k in ('notes', 'controls', 'programs')) > MAX_EVENTS:
