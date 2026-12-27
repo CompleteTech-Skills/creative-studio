@@ -22,10 +22,10 @@ def capabilities():
                 not_implemented=list(OPERATIONS), network_calls=False)
 
 
-def _verified(root, name, record, keep):
+def _verified(root, identity, record, keep=False):
     """Compare one file with its declaration and return its bytes when they are to be kept."""
     digest, remaining, kept = hashlib.sha256(), int(record['bytes']), []
-    with open_payload(root, name) as (stream, info):
+    with open_payload(root, record['path'], root_identity=identity) as (stream, info):
         require(info.st_size == record['bytes'], 'SUBD_RETOPO_SIZE', 'File size does not match its declaration.',
                 stage='subd-retopo', expected=record['bytes'], observed=info.st_size)
         # Stop at the declared size; open_payload then rejects a file that grew meanwhile.
@@ -34,7 +34,7 @@ def _verified(root, name, record, keep):
             digest.update(chunk)
             if keep:
                 kept.append(chunk)
-    require(digest.hexdigest() == record['sha256'], 'SUBD_RETOPO_HASH',
+    require(not remaining and digest.hexdigest() == record['sha256'], 'SUBD_RETOPO_HASH',
             'File content does not match its declared SHA-256.', stage='subd-retopo')
     return b''.join(kept)
 
@@ -47,17 +47,24 @@ def validate_file(path, root=None):
     require(root.is_dir(), 'SUBD_RETOPO_ROOT', 'Choose an existing project directory.', stage='subd-retopo')
     require(directory.is_relative_to(root), 'SUBD_RETOPO_PATH', 'Record is outside the selected project root.',
             stage='subd-retopo')
-    with open_payload(root, (directory / path.name).relative_to(root).as_posix()) as (stream, _):
+    info = root.stat()
+    identity = info.st_dev, info.st_ino
+    name = (directory / path.name).relative_to(root).as_posix()
+    with open_payload(root, name, root_identity=identity) as (stream, _):
         # decode_json rejects anything over the shared limit.
         value = validate_contract(decode_json(stream.read(MAX_JSON_BYTES + 1), preserve_decimals=True))
     surface = value['surface'] if value['kind'] == DISPLACEMENT else None
     require(surface is None or surface['bytes'] <= MAX_JSON_BYTES, 'SUBD_RETOPO_LIMIT',
             'The subdivision spec is too large.', asset='/surface/bytes', stage='subd-retopo', expected=MAX_JSON_BYTES)
     files = {item['path']: item for item in file_references(value)}
-    for name, record in files.items():
-        content = _verified(root, name, record, record == surface)
-        if record == surface:
-            check_surface(value, decode_json(content, preserve_decimals=True))
+    if surface is not None:
+        content = _verified(root, identity, surface, keep=True)
+        nested = decode_json(content, preserve_decimals=True)
+        check_surface(value, nested)
+        files.update((item['path'], item) for item in file_references(nested))
+    for record in files.values():
+        if record != surface:
+            _verified(root, identity, record)
     return dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],
                 contract_valid=True, payloads_verified=True, files=len(files),
                 geometry_inspected=False, network_calls=False)
@@ -73,7 +80,8 @@ def _error(exc):
         if report['code'] == 'RIG_PATH':
             return dict(report, message='Expected a portable path within the project.')
     if isinstance(cause, OSError):
-        return dict(report, message='Cannot read the file or folder: ' + (cause.strerror or type(cause).__name__))
+        reason = os.strerror(cause.errno) if isinstance(cause.errno, int) else type(cause).__name__
+        return dict(report, message='Cannot read the file or folder: ' + reason)
     if report['code'] == 'RIG_JSON_DUPLICATE':
         return dict(report, message='A JSON object repeats a key.')
     return report

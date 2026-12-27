@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from functools import lru_cache
 from numbers import Real
 import unicodedata
@@ -29,7 +29,7 @@ BIT_DEPTHS = ('float32_exr', 'uint16_png')
 LIMITS = dict(levels=5, faces=MODEL3D_LIMITS['triangles'] // 2, vertices=MODEL3D_LIMITS['vertices'],
               memory_bytes=MODEL3D_LIMITS['memory_bytes'], creases=65536, image_size=8192, margin_px=256)
 BUDGET = ('faces', 'vertices', 'memory_bytes')
-RATIO_TOLERANCE = 1e-9
+RATIO_TOLERANCE = Decimal('1e-9')
 
 
 def _need(condition, code, message, **details):
@@ -161,6 +161,66 @@ def _cycle_faces(boundary, interior, faces):
     return fewest <= faces <= most and (boundary >= 6 or faces % 2 == int(boundary > 0))
 
 
+def _paired_cycles_fit(interior, triangles, quads, ngons, extra):
+    # Each interior cycle consumes two equal faces. Choose how many pairs of
+    # each type use the interior vertices. Extra n-gon corners go in pairs
+    # there, and any leftover corners must fit at least one boundary n-gon.
+    if not interior:
+        return True
+    for t in range(min(4, triangles // 2 + 1)):
+        for q in range(min(3, quads // 2 + 1)):
+            # Four triangles and three quads each use 12 vertices. For fixed
+            # residues every multiple of 12 up to this limit is attainable.
+            groups = (triangles // 2 - t) // 4 + (quads // 2 - q) // 3
+            left = interior - 3 * t - 4 * q
+            if 0 <= left <= 12 * groups and left % 12 == 0:
+                return True
+            if ngons and ngons % 2 == 0 and extra % 2 == 0:
+                rest = left - (5 * ngons + extra) // 2
+                if 0 <= rest <= 12 * groups and rest % 12 == 0:
+                    return True
+            # If both kinds of cycle have n-gons, twelve more pairs cost
+            # five groups. Test just the residues, skipping large counts.
+            maximum = (ngons - 1) // 2
+            for n in range(1, min(12, maximum) + 1):
+                rest = left - 5 * n
+                more = min((maximum - n) // 12, rest // 60)
+                rest -= 60 * more
+                if more >= 0 and rest - 12 * min(groups, rest // 12) <= extra // 2:
+                    return True
+    return False
+
+
+def _cycle_sizes_fit(boundary, interior, multi, sides, triangles, quads, ngons, extra):
+    # On a degree-two component every face follows the entire cycle. All
+    # edges of that cycle therefore have the same number of incident faces.
+    if any(0 < count < 3 for count in (boundary, interior, multi)):
+        return False
+    if multi:
+        available = triangles + quads + ngons - int(boundary > 0) - 2 * int(interior > 0)
+        # Each such cycle uses at least three copies in one face category.
+        # If there are two or more, the largest side total comes from
+        # concentrating all spare edges and copies on one of two cycles.
+        groups = triangles // 3 + quads // 3 + ngons // 3
+        if multi >= 6 and available >= 6 and groups >= 2 and sides <= 9 + (available - 3) * (multi - 3):
+            if not ngons and (not quads or not triangles):
+                size = 3 if triangles else 4
+                return all(count % size == 0 for count in (boundary, interior, multi, sides))
+            return True
+        # Only a single multi-sided cycle can fit.
+        copies, remainder = divmod(sides, multi)
+        if remainder:
+            return False
+        triangles -= copies * (multi == 3)
+        quads -= copies * (multi == 4)
+        ngons -= copies * (multi >= 5)
+        extra -= copies * max(0, multi - 5)
+        if min(triangles, quads, ngons, extra) < 0 or (not ngons and extra):
+            return False
+    return (_cycle_faces(boundary, interior, triangles + quads + ngons) and
+            _paired_cycles_fit(interior, triangles, quads, ngons, extra))
+
+
 def _euler_fits(vertices, edges, faces, boundary, interior):
     # Each connected manifold component has Euler characteristic at most 2 if closed
     # (>= 3 interior vertices and >= 2 faces) and at most 1 if open (>= 3 boundary edges and >= 1 face).
@@ -181,8 +241,46 @@ def _euler_fits(vertices, edges, faces, boundary, interior):
     return 2 * edges <= 6 * (components - 1) + largest * (largest - 1)
 
 
+def _has_cut_vertex(adjacent):
+    # Removing a vertex of a manifold leaves its neighbours connected by
+    # the opposite sides of its incident faces. Look for a cut vertex by
+    # tracking the earliest ancestor each DFS subtree reaches. Use an
+    # explicit stack because a crease chain can exceed the recursion limit.
+    order, low = {}, {}
+    for root in adjacent:
+        if root in order:
+            continue
+        order[root] = low[root] = len(order)
+        stack = [(root, iter(adjacent[root]))]
+        children = 0
+        while stack:
+            node, neighbours = stack[-1]
+            for other in neighbours:
+                if other not in order:
+                    if node == root:
+                        children += 1
+                        if children > 1:
+                            return True
+                    order[other] = low[other] = len(order)
+                    stack.append((other, iter(adjacent[other])))
+                    break
+                low[node] = min(low[node], order[other])
+            else:
+                stack.pop()
+                if stack:
+                    parent = stack[-1][0]
+                    if parent != root and low[node] >= order[parent]:
+                        return True
+                    low[parent] = min(low[parent], low[node])
+    return False
+
+
 def _creases_fit(cage, pairs, degree):
     vertices, edges, faces, corners = (int(cage[name]) for name in ('vertices', 'edges', 'faces', 'face_corners'))
+    boundary = 2 * edges - corners
+    # A manifold vertex meets one face per edge, less one on the border.
+    if max(degree.values(), default=0) > faces + 1 or sum(d > faces for d in degree.values()) > boundary:
+        return False
     remaining = edges - len(pairs)
     unseen = vertices - len(degree)
     ones = sum(ends == 1 for ends in degree.values())
@@ -194,14 +292,17 @@ def _creases_fit(cage, pairs, degree):
     used_in_needy = sum(degree[first] == 1 and degree[second] == 1 for first, second in pairs)
     if needed > remaining + min(remaining, needy * (needy - 1) // 2 - used_in_needy):
         return False
-    if edges != vertices:
+    if edges != vertices and remaining:
         return True
-    # When E = V every vertex has degree two, so each closed cycle of creases is a full component.
     adjacent = {}
     for first, second in pairs:
         adjacent.setdefault(first, []).append(second)
         adjacent.setdefault(second, []).append(first)
+    if edges != vertices:
+        return not _has_cut_vertex(adjacent)
+    # When E = V every vertex has degree two, so each closed cycle of creases is a full component.
     seen, cycles, cycle_vertices = set(), 0, 0
+    excess = 0
     for start in adjacent:
         if start in seen:
             continue
@@ -216,15 +317,26 @@ def _creases_fit(cage, pairs, degree):
                 if neighbour not in seen:
                     seen.add(neighbour)
                     stack.append(neighbour)
+        # Even an unfinished path must stay in one component. Reserve
+        # its vertices beyond the minimum three before counting cycles.
+        if size > max(boundary, vertices - boundary):
+            return False
+        excess += max(0, size - 3)
         if closed:
+            # A completed loop cannot grow. Removing it from either set
+            # must leave zero vertices or enough for another cycle.
+            if not any(count == size or count >= size + 3 for count in (boundary, vertices - boundary)):
+                return False
             cycles += 1
             cycle_vertices += size
     rest = vertices - cycle_vertices
     if 0 < rest < 3:
         return False
-    boundary = 2 * edges - corners
-    components = cycles + int(rest > 0)
-    return components + max(0, components - boundary // 3) <= faces
+    # Each component uses one face, plus another for each closed surface.
+    interior = vertices - boundary
+    fewest = max(cycles + int(rest > 0), faces - interior // 3, (faces + int(boundary > 0) + 1) // 2)
+    most = min((vertices - excess) // 3, (faces + boundary // 3) // 2, faces - int(interior > 0))
+    return fewest <= most
 
 
 def _is_graphical(runs):
@@ -368,7 +480,7 @@ def _surface(value):
         pairs.add((first, second))
         degree.update((first, second))
     _need(len(pairs) <= edges, 'CREASE', 'There are more creased edges than edges in the cage.', asset='/edge_creases')
-    _need(_creases_fit(cage, pairs, degree), 'CREASE', 'Creases leave too few edges for the other vertices.',
+    _need(_creases_fit(cage, pairs, degree), 'CREASE', 'The creased edges cannot fit the declared manifold cage.',
           asset='/edge_creases')
     for index, crease in enumerate(value['vertex_creases']):
         vertex = crease['vertex']
@@ -381,6 +493,22 @@ def _surface(value):
         limit = value['limits'][name]
         _need(counts[name] <= limit, 'MODEL3D_TOPOLOGY_LIMIT', f'The subdivided surface exceeds its {name} budget.',
               asset='/limits/' + name, expected=limit, observed=counts[name])
+
+
+def _ratio_fits(value, part, total):
+    if not total or value is None:
+        return not total and value is None
+    number = value.decimal if isinstance(value, JsonFloat) else Decimal(str(value))
+    # Compare the original token times the count with exact decimal limits.
+    # Round outwards so even a long token just beyond a limit stays outside.
+    with localcontext() as context:
+        context.prec = 28
+        tolerance = RATIO_TOLERANCE * total
+        context.rounding = ROUND_FLOOR
+        if number * total < part - tolerance:
+            return False
+        context.rounding = ROUND_CEILING
+        return number * total <= part + tolerance
 
 
 def _result(value):
@@ -426,6 +554,8 @@ def _result(value):
         max_odd = min(nonmanifold, max_odd_edges - boundary)
         if faces % 2 == 0:
             max_odd = min(max_odd, faces * nonmanifold - nonmanifold_sides)
+        else:
+            min_odd = max(min_odd, nonmanifold_sides - (faces - 1) * nonmanifold)
         # Odd edges use at most one vertex each in their cycles. Each
         # remaining even edge can account for at most two more outer vertices.
         max_odd = min(max_odd, 2 * open_edges - outer - boundary)
@@ -435,11 +565,10 @@ def _result(value):
             required += 2
         check(boundary + min_odd == 0 or required <= max_odd,
               'Odd-sided edges must form cycles.')
-    elif edges == vertices:
-        odd_corners = 3 * (triangles % 2) + 4 * (quads % 2) + 5 * (ngons % 2)
-        check(outer == boundary and _cycle_faces(boundary, interior, faces) and
-              (odd_corners == boundary if boundary < 6 else odd_corners <= boundary),
-              'Each degree-two component needs one or two faces.')
+    if edges == vertices:
+        check(outer == open_edges and _cycle_sizes_fit(boundary, interior, nonmanifold, nonmanifold_sides,
+                                                       triangles, quads, ngons, ngon_corners - 5 * ngons),
+              'Faces on a degree-two component must all follow the same cycle.')
     check(value['signed_volume_m3'] is None or open_edges == 0, 'Only a closed manifold mesh has a volume.',
           '/signed_volume_m3')
     # Each remaining vertex needs at least two distinct neighbours. Only outer vertices
@@ -451,10 +580,19 @@ def _result(value):
           4 * regular + 2 * poles <= _max_interior_ends(inner, interior) and
           _valences_fit(vertices, edges, inner, outer, regular, poles, max_pole),
           'This many vertices of valence 4 cannot fit the edge count.', '/interior_valence4_vertices')
+    if not open_edges and triangles == faces:
+        # At an interior vertex of degree two, both triangles use the same
+        # three edges. An unpaired triangle needs three neighbours across
+        # its edges, hence at least four vertices of degree three or more.
+        pole_ends = 2 * edges - 4 * regular
+        forced_twos = max(0, 3 * poles - pole_ends)
+        if vertices - forced_twos < 4:
+            # All triangles are paired. Each contributes two edges at each
+            # vertex, so poles have even degree two or at least six.
+            check(pole_ends == 2 * poles or (max_pole >= 6 and pole_ends >= 2 * poles + 4),
+                  'Paired triangles require even valences.', '/interior_valence4_vertices')
     for name, part, total in (('quad_ratio', quads, faces), ('interior_valence4_ratio', regular, interior)):
-        ratio = part / total if total else None
-        check(value[name] is None if ratio is None else
-              value[name] is not None and abs(value[name] - ratio) <= RATIO_TOLERANCE,
+        check(_ratio_fits(value[name], part, total),
               'A ratio must follow from its counts, and is null when there is nothing to count.', '/' + name)
 
 
@@ -503,6 +641,7 @@ def check_surface(displacement, surface):
     base, cage = displacement['base_cage'], surface['cage']['file']
     _need((base['sha256'], base['bytes']) == (cage['sha256'], cage['bytes']), 'SURFACE',
           'The subdivision spec describes another cage.', asset='/surface')
+    _inventory(displacement, surface)
     return displacement
 
 
@@ -564,8 +703,20 @@ def validate_contract(value):
         raise RigError('SUBD_RETOPO_SCHEMA', message, stage='subd-retopo', expected=expected,
                        asset='/' + '/'.join(map(str, error.absolute_path)))
     _SEMANTICS[kind](value)
+    _inventory(value)
+    separate = [value[name]['path'] for name in _SEPARATE.get(kind, ()) if value[name] is not None]
+    _need(len(set(separate)) == len(separate), 'PATH', 'Each of these files needs its own path.',
+          expected=list(_SEPARATE.get(kind, ())))
+    return value
+
+
+def _inventory(value, surface=None):
+    """Check all declarations sharing one project root and byte budget."""
+    fields = list(_file_fields(value))
+    if surface is not None:
+        fields.extend(('/surface' + pointer, item) for pointer, item in _file_fields(surface))
     files, aliases = {}, {}
-    for pointer, item in _file_fields(value):
+    for pointer, item in fields:
         try:
             path = portable_name(item['path'])
         except RigError:
@@ -576,9 +727,5 @@ def validate_contract(value):
               'Paths must use Unicode NFC and must not case-collide.', asset=pointer)
         _need(files.setdefault(path, item) == item, 'HASH_CONFLICT', 'Conflicting records for the same path.',
               asset=pointer)
-    separate = [value[name]['path'] for name in _SEPARATE.get(kind, ()) if value[name] is not None]
-    _need(len(set(separate)) == len(separate), 'PATH', 'Each of these files needs its own path.',
-          expected=list(_SEPARATE.get(kind, ())))
     _need(sum(item['bytes'] for item in files.values()) <= MODEL3D_LIMITS['total_bytes'], 'LIMIT',
           'Declared payloads exceed the total file limit.', expected=MODEL3D_LIMITS['total_bytes'])
-    return value

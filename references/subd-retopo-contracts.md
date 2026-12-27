@@ -18,8 +18,11 @@ python scripts/subd_retopo.py validate --file SPEC.json --root PROJECT_ROOT
 `available: false`, and the limits.
 
 `validate` needs `requirements-rig.txt`. It checks one record, then the size and SHA-256
-of every file the record declares. Paths are relative to `--root`, which defaults to the
-record's directory. It does not decode geometry, so it reports `geometry_inspected: false`.
+of every file the record declares. This includes the cage and extension files named
+in a displacement record's subdivision spec. All paths use the same `--root`, which
+defaults to the top-level record's directory. Repeated paths must agree on size and
+hash and count once toward the 1 GiB total. The command does not decode geometry,
+so it reports `geometry_inspected: false`.
 Failures print a JSON error to stderr and exit with status 2.
 
 Definitions live in `scripts/subd_retopo_contracts.py`. `python scripts/generate_schemas.py`
@@ -31,7 +34,9 @@ in the Model3D records. `validate` checks those files but does not interpret the
 
 - `cage` names the cage file and its `vertices`, `edges`, `faces` and `face_corners`, the
   sum of the corners of all faces. The cage must be manifold, may be open, and uses every
-  vertex. Creases refer to its vertices by index from 0.
+  vertex. Creases refer to its vertices by index from 0. Both cages and reports
+  count one edge per distinct pair of endpoints. Each face is a simple polygon
+  with no repeated vertex.
 - `level` is 1 to 5 and sets the number of refinement steps.
 - `limit_surface` selects positions at that level. With `false`, use the refined vertices.
   With `true`, evaluate their exact Catmull-Clark limit positions. The connectivity stays
@@ -92,7 +97,8 @@ keep sharp edges, and is null for an audit. A `failed` run has no `output` and n
 - `interior_valence4_vertices` are the interior vertices with four edges.
   `singularity_poles` are the other interior vertices.
 - `quad_ratio` is quads divided by all faces. `interior_valence4_ratio` is null when there
-  is no interior vertex. Both run from 0 to 1.
+  is no interior vertex. Both run from 0 to 1 and must match the fractions from
+  the counts to within an absolute tolerance of 1e-9.
 - `signed_volume_m3` is the enclosed volume, or null when not measured. Only a closed,
   manifold, consistently wound mesh has one. To record how much volume a subdivision or a
   retopology loses, audit both meshes and compare.
@@ -119,5 +125,6 @@ The record sets no quality threshold. A caller decides which ratios are good eno
   Multiply width by height, by one channel for height or three for vectors, and by
   four bytes per value for EXR or two for PNG.
 
-A valid record is a consistent claim. It does not prove that an operation ran or that a
-count is correct.
+Validation checks necessary relationships among the counts, such as whether there are
+enough distinct edges to support the reported valences. It cannot prove that a mesh
+with all the stated properties exists, that a count is correct or that an operation ran.

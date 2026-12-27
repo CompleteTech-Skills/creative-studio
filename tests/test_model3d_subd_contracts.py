@@ -18,8 +18,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from generate_schemas import build as generated_schemas
 from rig_errors import JsonFloat, RigError, RoundedJsonInteger, decode_json
 import subd_retopo
-from subd_retopo_contracts import (DISPLACEMENT, KINDS, LIMITS, REPORT, SURFACE, check_surface, crease_sharpness,
-                                   file_references, schemas, subdivided_counts, validate_contract)
+from subd_retopo_contracts import (DISPLACEMENT, KINDS, LIMITS, MODEL3D_LIMITS, REPORT, SURFACE, check_surface,
+                                   crease_sharpness, file_references, schemas, subdivided_counts, validate_contract)
 
 # Joined here because the repository check refuses a literal home path.
 HOME = '/'.join(('', 'home', 'alice', 'secret'))
@@ -318,6 +318,73 @@ class ContractTests(unittest.TestCase):
         mixed['result'].update(triangles=1, quads=0, ngons=2, quad_ratio=0)
         self.rejects(mixed, 'TOPOLOGY', '/result')
 
+    def test_degree_two_cycles_fit_each_face_size(self):
+        # Two boundary quads and a doubled pentagon. Two triangles and
+        # two n-gons cannot cover exactly eight boundary vertices.
+        mixed = report([(0, 1, 2, 3), (4, 5, 6, 7)] + [(8, 9, 10, 11, 12)] * 2)
+        validate_contract(mixed)
+        mixed['result'].update(triangles=2, quads=0, ngons=2, quad_ratio=0)
+        self.rejects(mixed, 'TOPOLOGY', '/result')
+
+    def test_measured_disconnected_cycles(self):
+        for groups in ([(3, 1), (4, 2), (6, 1), (7, 2)], [(6, 3), (7, 4)],
+                       [(5, 1), (5, 3), (6, 2)], [(3, 2)] * 8 + [(4, 1)] * 6 + [(7, 2)] * 14):
+            faces, start = [], 0
+            for size, copies in groups:
+                faces.extend([tuple(range(start, start + size))] * copies)
+                start += size
+            validate_contract(report(faces))
+            if all(copies <= 2 for _, copies in groups):
+                creases = [dict(vertices=list(pair), weight=.5) for pair in sides_of(faces)]
+                validate_contract(surface(faces, edge_creases=creases))
+
+    def test_degree_two_multisided_cycles_have_matching_faces(self):
+        repeated = report([(0, 1, 2, 3)] * 5)
+        validate_contract(repeated)
+        repeated['result'].update(triangles=2, quads=3, quad_ratio=.6, face_corners=18)
+        self.rejects(repeated, 'TOPOLOGY', '/result')
+
+        # There are too few faces for two separate multi-sided cycles.
+        repeated = report([tuple(range(6))] * 4)
+        validate_contract(repeated)
+        repeated['result'].update(triangles=1, ngons=3, face_corners=21)
+        self.rejects(repeated, 'TOPOLOGY', '/result')
+
+        # Six multi-sided edges require one hexagon or two triangles.
+        # The number of quads cannot be hidden in the total side count.
+        repeated = report([(0, 1, 2), (3, 4, 5)] * 3)
+        validate_contract(repeated)
+        repeated['result'].update(triangles=2, quads=2, ngons=2, face_corners=24, quad_ratio=1 / 3)
+        self.rejects(repeated, 'TOPOLOGY', '/result')
+
+    def test_crease_loop_must_fit_a_whole_boundary_or_interior_component(self):
+        faces = [(0, 1, 2, 3)] + [(4, 5, 6, 7)] * 2
+        triangle = [dict(vertices=list(pair), weight=.5) for pair in sides_of([(0, 1, 2)])]
+        self.rejects(surface(faces, edge_creases=triangle), 'CREASE')
+        quad = [dict(vertices=list(pair), weight=.5) for pair in sides_of(faces[:1])]
+        validate_contract(surface(faces, edge_creases=quad))
+
+    def test_full_crease_graph_cannot_pinch_a_manifold(self):
+        # The same counts fit two neighbouring quads, but a bridge
+        # between two triangles cannot belong to a face.
+        def creases(pairs):
+            return [dict(vertices=list(pair), weight=1) for pair in pairs]
+        valid = grid(2, 1)
+        validate_contract(surface(valid, edge_creases=creases(sides_of(valid))))
+        bridge = [*sides_of([(0, 1, 2), (3, 4, 5)]), (2, 3)]
+        self.rejects(surface(valid, edge_creases=creases(bridge)), 'CREASE')
+        # No bridge here, but the two triangles meet only at vertex 2.
+        pinch = sides_of([(0, 1, 2), (2, 3, 4)])
+        self.rejects(surface([(0, 1, 2), (0, 2, 3, 4)], edge_creases=creases(pinch)), 'CREASE')
+
+    def test_crease_paths_must_fit_the_components_and_face_count(self):
+        path = [dict(vertices=[i, i + 1], weight=1) for i in range(3)]
+        self.rejects(surface([(0, 1, 2), (3, 4, 5)], edge_creases=path), 'CREASE')
+        validate_contract(surface([(0, 1, 2, 3), (4, 5, 6)], edge_creases=path))
+        # A boundary vertex can touch at most one more edge than faces.
+        star = [dict(vertices=[0, i], weight=1) for i in range(1, 5)]
+        self.rejects(surface(grid(2, 1), edge_creases=star), 'CREASE')
+
     def test_crease_ends_leave_two_edges_per_vertex(self):
         star = [dict(vertices=[0, i], weight=.5) for i in (1, 2, 3)]
         validate_contract(surface([(0, 1, 2), (0, 2, 3)], edge_creases=star))
@@ -420,6 +487,21 @@ class ContractTests(unittest.TestCase):
         value['result'].update(triangles=3, quads=1, face_corners=13, quad_ratio=.25,
                                non_manifold_edges=1, interior_vertices=2, singularity_poles=2)
         self.rejects(value, 'TOPOLOGY', '/result')
+
+    def test_odd_edges_forced_by_the_face_limit(self):
+        # Both nonmanifold edges have to occur in all five faces.
+        # Two odd edges cannot form a cycle, even with an even side total.
+        value = report(TETRAHEDRON)
+        value['result'].update(edges=5, quads=1, face_corners=16, quad_ratio=.2,
+                               non_manifold_edges=2, interior_vertices=1, singularity_poles=1)
+        self.rejects(value, 'TOPOLOGY', '/result')
+
+    def test_closed_triangle_poles_need_matching_faces(self):
+        # Two doubled triangles meeting at a vertex give it valence four.
+        value = report([(0, 1, 2), (2, 3, 4)] * 2)
+        validate_contract(value)
+        value['result'].update(interior_valence4_vertices=0, singularity_poles=5, interior_valence4_ratio=0)
+        self.rejects(value, 'TOPOLOGY')
 
     def test_odd_edges_share_cycle_vertices(self):
         validate_contract(report(TETRAHEDRON + [TETRAHEDRON[0]]))
@@ -743,6 +825,32 @@ class CommandTests(unittest.TestCase):
             self.write(edit(json.loads(self.manifest.read_text(encoding='utf-8')), 'surface/bytes', 700))
             self.rejects('SUBD_RETOPO_SIZE')
 
+    def test_displacement_verifies_all_surface_payloads(self):
+        payload = record('private-prefix.bin')
+        nested = surface(extensions=[dict(namespace='notes', payload=payload)])
+        self.bind(nested)
+        self.rejects('RIG_MISSING_ASSET')
+        (self.root / payload['path']).write_bytes(b'changed')
+        self.rejects('SUBD_RETOPO_HASH')
+        (self.root / payload['path']).write_bytes(b'fixture')
+        self.assertEqual(self.validate()[1]['files'], 4)
+        self.bind(edit(nested, 'cage/file/path', 'copy.obj'))
+        self.rejects('RIG_MISSING_ASSET')
+        (self.root / 'copy.obj').write_bytes(b'fixture')
+        self.assertEqual(self.validate()[1]['files'], 5)
+
+    def test_displacement_shares_one_file_inventory(self):
+        for item, code in ((record('SCULPT.glb'), 'PATH'), (record('sculpt.glb', b'changed'), 'HASH_CONFLICT')):
+            with self.subTest(code=code):
+                self.bind(surface(extensions=[dict(namespace='notes', payload=item)]))
+                self.rejects('SUBD_RETOPO_' + code)
+        self.bind(surface(extensions=[dict(namespace='notes', payload=record('sculpt.glb'))]))
+        self.assertEqual(self.validate()[1]['files'], 3)
+        self.bind(surface(extensions=[dict(namespace='notes', payload=record('notes.bin'))]))
+        direct_size = (self.root / 'surface.json').stat().st_size + 2 * len(b'fixture')
+        with mock.patch.dict(MODEL3D_LIMITS, total_bytes=direct_size):
+            self.rejects('SUBD_RETOPO_LIMIT')
+
     def test_fractional_levels_cannot_round_to_whole_levels(self):
         exact = json.dumps(surface(level=5.0))
         for referenced in (False, True):
@@ -768,6 +876,13 @@ class CommandTests(unittest.TestCase):
                             self.assertEqual(self.rejects('SUBD_RETOPO_SCHEMA')['asset'], '/' + path)
                         else:
                             self.assertEqual(self.validate()[0], 0)
+
+    def test_ratio_tolerance_uses_the_decimal_token(self):
+        raw = json.dumps(edit(report(TETRAHEDRON), 'result/quad_ratio', 'token'))
+        self.write(raw.replace('"token"', '1e-9'))
+        self.assertEqual(self.validate()[0], 0)
+        self.write(raw.replace('"token"', '1.00000000000000001e-9'))
+        self.assertEqual(self.rejects('SUBD_RETOPO_TOPOLOGY')['asset'], '/result/quad_ratio')
 
     def test_decimal_encoding_bounds(self):
         for field, token, code in (('midlevel', '1e-400', 'ENCODING'),
@@ -872,6 +987,36 @@ class CommandTests(unittest.TestCase):
         except OSError:
             self.skipTest('symbolic links are unavailable')
         self.assertNotIn(link.name, json.dumps(self.rejects('RIG_SYMLINK')))
+
+    def test_untrusted_system_message_hides_the_local_path(self):
+        with mock.patch('os.path.realpath', side_effect=OSError(13, 'private-prefix')):
+            self.rejects('SUBD_RETOPO_IO')
+
+    def test_short_payload_read_cannot_verify_a_prefix(self):
+        original = subd_retopo.open_payload
+
+        @contextlib.contextmanager
+        def shortened(directory, name, **kwargs):
+            with original(directory, name, **kwargs) as (stream, info):
+                yield (io.BytesIO(b'fix') if name == 'cage.obj' else stream), info
+
+        self.write(edit(surface(), 'cage/file/sha256', hashlib.sha256(b'fix').hexdigest()))
+        with mock.patch.object(subd_retopo, 'open_payload', side_effect=shortened):
+            self.rejects('SUBD_RETOPO_HASH')
+
+    def test_all_reads_share_the_original_root(self):
+        original = subd_retopo.open_payload
+        root = self.root
+        nested = root / 'other'
+        nested.mkdir()
+        for name in ('surface.json', 'sculpt.glb', 'cage.obj'):
+            (nested / name).write_bytes((root / name).read_bytes())
+
+        def redirected(directory, name, **kwargs):
+            return original(directory if name == 'records/record.json' else nested, name, **kwargs)
+
+        with mock.patch.object(subd_retopo, 'open_payload', side_effect=redirected):
+            self.rejects('RIG_PAYLOAD_CHANGED')
 
     def test_operating_system_errors_hide_the_local_path(self):
         with mock.patch('os.open', side_effect=PermissionError(13, 'Permission denied', str(self.manifest))):
