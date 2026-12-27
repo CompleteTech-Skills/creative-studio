@@ -191,21 +191,14 @@ def triangulate_rings(sources):
         rings.append(ring)
         areas.append(area)
 
-    # Disjoint simple rings form a containment forest; the smallest enclosing
-    # ring is the immediate parent, independent of order and input winding.
-    parents = []
-    for i, ring in enumerate(rings):
-        containers = [j for j, other in enumerate(rings) if i != j and _contains(other, ring[0])]
-        parents.append(min(containers, key=lambda j: abs(areas[j])) if containers else None)
-    depths = []
-    for i in range(len(rings)):
-        depth, parent = 0, parents[i]
-        while parent is not None:
-            depth += 1
-            if depth > len(rings):
-                raise ValueError('Invalid ring containment.')
-            parent = parents[parent]
-        depths.append(depth)
+    # Disjoint simple rings have a chain of containers. Its deepest member
+    # is the parent even when distinct rings round to the same area.
+    containers = [
+        [j for j, other in enumerate(rings) if i != j and _contains(other, ring[0])]
+        for i, ring in enumerate(rings)
+    ]
+    depths = [len(chain) for chain in containers]
+    parents = [max(chain, key=depths.__getitem__, default=None) for chain in containers]
     vertices, boundaries = [], []
     for ring, area, depth in zip(rings, areas, depths):
         indices = list(range(len(vertices), len(vertices) + len(ring)))

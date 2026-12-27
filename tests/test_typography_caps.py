@@ -56,6 +56,22 @@ class CapsTest(unittest.TestCase):
         self.verify([[(0,0),(10,0),(10,10),(0,10)], [(2,2),(8,2),(8,8),(2,8)],
                      [(4,4),(6,4),(6,6),(4,6)]], 68, [(3,3)])
 
+    def test_nested_rings_with_equal_rounded_areas(self):
+        def square(a, b):
+            return [(a,a), (b,a), (b,b), (a,b)]
+
+        # The middle two squares are strictly nested but round to the same area.
+        rings = [square(-4, 4), square(-0.24999999999999986, 1),
+                 square(-0.24999999999999983, 0.9999999999999999), square(0, 0.5)]
+        for indices in ((0, 1, 2, 3), (3, 2, 1, 0)):
+            with self.subTest(order=indices):
+                sources = [rings[i] for i in indices]
+                vertices, _, boundaries = triangulate_rings(sources)
+                for depth, boundary in zip(indices, boundaries):
+                    turn = cross(*(vertices[i] for i in boundary[:3]))
+                    self.assertEqual(turn > 0, depth % 2 == 0)
+                self.verify(sources, 63.75, [(0.1, 0.2)])
+
     def test_invalid_and_budget(self):
         bad = [[(0,0),(2,2),(0,2),(2,0)],
                [(0,0),(1,0),(1,0),(0,1)],
