@@ -56,17 +56,17 @@ When authorized to delegate, one worker may own one existing generation claim or
 ## Reference map
 
 - [Workflow](references/workflow.md): preparation, acquisition, validation, review and delivery commands.
-- [Style catalog](references/style-catalog.md): complete IDs, aliases, modifiers, compatibility and extension schema.
-- [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
+- [Style catalog](references/style-catalog.md): IDs, aliases, modifiers, compatibility and extension schema.
+- [Sources and identity](references/sources-and-identity.md): schemas and import recipe.
 - [Duplicate an asset](references/asset-library-versions.md#duplicate-as-a-new-asset)
 - [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
-- [Comic bubbles](references/vfx2d-bubbles.md) covers speech, thought and shout bubbles with wrapped lettering and tails.
-- [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
-- [Character decomposition](references/character-decomposition.md): image-to-layers workflow, masks, correction, reconstruction and reuse.
+- [Comic bubbles](references/vfx2d-bubbles.md) for speech, thought and shouts with wrapped text and tails.
+- [2D particle strips](references/vfx2d-particles.md) for seeded dust, sparks and smoke.
+- [Character decomposition](references/character-decomposition.md): layers, masks, correction, reconstruction and reuse.
 - [2D ground shadows, rim light and glow](references/vfx2d-compositor.md)
 - [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie export profiles and 9-slice UI packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
 - [Portability and operations](references/portability-and-operations.md): limits, stale work, schema migration, archives and restore.
-- See the [local artifact cache](references/studio-artifact-cache.md) for storing and restoring finished build outputs from Python.
+- [Local artifact cache](references/studio-artifact-cache.md) for saving and restoring builds in Python.
 - [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
 - [Character states](references/character-states.md): catalog, packs, anatomy rules, compilation and migration.
 - [Character state validation](references/character-state-validation.md): acceptance mapping, tested workflows and capability boundaries.
