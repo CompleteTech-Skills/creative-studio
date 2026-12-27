@@ -178,6 +178,48 @@ class ClipTests(unittest.TestCase):
                            '<rect width="10" height="10" clip-path="url(#c)"/>')
             self.assertEqual([item.feature for item in omitted(doc)], ['clip-path'])
 
+    def test_hidden_conditional_clip_shapes_preserve_visible_siblings(self):
+        for attr in ('systemLanguage', 'requiredFeatures', 'requiredExtensions'):
+            with self.subTest(attr=attr):
+                doc = document('<defs><clipPath id="c"><rect width="5" height="10"/>'
+                               f'<circle visibility="hidden" {attr}="fr" r="10"/>'
+                               '</clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/>')
+                self.assertFalse(omitted(doc))
+                image = rasterize(doc)
+                self.assertEqual([image.getpixel((x, 5))[3] for x in (2, 7)], [255, 0])
+        doc = document('<defs><clipPath id="c"><g visibility="hidden" systemLanguage="fr">'
+                       '<rect visibility="visible" width="5" height="10"/></g></clipPath></defs>'
+                       '<rect width="10" height="10" clip-path="url(#c)"/>')
+        self.assertEqual([item.feature for item in omitted(doc)], ['clip-path'])
+
+    def test_clip_ancestor_shares_layer_declaration_budget(self):
+        from unittest.mock import patch
+        import vector_svg
+        with patch.dict(vector_svg.LIMITS, css_declarations=1):
+            doc = document('<g style="fill:red"><clipPath id="c"><rect width="5" height="10"/>'
+                           '</clipPath><rect width="10" height="10" clip-path="url(#c)"/></g>')
+        self.assertFalse(omitted(doc))
+        self.assertEqual(rasterize(doc).getpixel((2, 5)), (255, 0, 0, 255))
+
+    def test_clip_retries_charge_source_geometry_and_styles_once(self):
+        from unittest.mock import patch
+        import vector_svg
+        prefix = ''.join(f'<clipPath id="c{i}" clip-path="url(#c{i+1})"/>' for i in range(62))
+        definitions = (f'<defs>{prefix}<clipPath id="c62" style="clip-rule:evenodd">'
+                       '<rect width="5" height="10" style="visibility:visible"/>'
+                       '<rect width="10" height="10" clip-path="url(#empty)"/>'
+                       '</clipPath><clipPath id="empty"/></defs>')
+        for order in ((0, 62), (62, 0)):
+            layers = ''.join(f'<rect id="r{i}" width="10" height="10" clip-path="url(#c{i})"/>'
+                             for i in order)
+            for budget in (dict(segments=16), dict(css_declarations=2)):
+                with self.subTest(order=order, budget=budget), patch.dict(vector_svg.LIMITS, **budget):
+                    doc = document(definitions + layers)
+                    self.assertEqual([(item.layer, item.feature) for item in omitted(doc)],
+                                     [('r0', 'clip-path')])
+                    image = rasterize(doc, 'r62')
+                    self.assertEqual([image.getpixel((x, 5))[3] for x in (2, 7)], [255, 0])
+
     def test_clip_depth_is_independent_of_layer_order(self):
         definitions = ''.join(f'<clipPath id="c{i}" clip-path="url(#c{i+1})"/>'
                               for i in range(1, 64))

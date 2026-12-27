@@ -601,7 +601,7 @@ def _rules(root, entries):
     return rules
 
 
-def _style(element, parent, rules, entries, root=False):
+def _style(element, parent, rules, entries, root=False, inline_styles=None):
     """Return the inherited and the own computed properties of one element."""
     attributes = element.attributes
     found = {}
@@ -622,7 +622,13 @@ def _style(element, parent, rules, entries, root=False):
     if 'id' in attributes:
         found.update((name, value) for name, (_, value) in rules.get('#' + attributes['id'], {}).items())
     if 'style' in attributes:
-        found.update(_declarations(_without_comments(attributes['style'], element.line), element.line, entries, root))
+        key = id(element)
+        if inline_styles is None:
+            inline_styles = {}
+        if key not in inline_styles:
+            text = _without_comments(attributes['style'], element.line)
+            inline_styles[key] = _declarations(text, element.line, entries, root)
+        found.update(inline_styles[key])
     inherited, own = dict(parent), dict(OWN)
     if root:
         own.update(ROOT_SIZE)
@@ -911,6 +917,8 @@ class _Builder:
         self.servers = {}
         self.ids, self.clips, self.active_clips = {}, {}, set()
         self.clip_min_depth = {}
+        # Retries and ancestor lookups must charge each source element only once.
+        self.inline_styles, self.clip_geometry = {}, {}
         self.parents, self.ancestor_styles = {}, {}
         self.dash_patterns = {}
         pending = [root]
@@ -1005,7 +1013,7 @@ class _Builder:
             self.charge_report(640 + self.layer_bytes + _escaped_size(name) + _escaped_size(element.label),
                                element.line)
             # A hidden layer is still read, so that it can be drawn by name.
-            style = _style(element, inherited, self.rules, self.entries)
+            style = self.style(element, inherited)
             visible = style[1]['display'] != 'none'
             layers.append(Layer(self.layer, name, element.label, element.tag, shown and visible,
                                 self.node(element, inherited, style)))
@@ -1020,6 +1028,9 @@ class _Builder:
         if any(name in element.attributes for name in ('requiredFeatures', 'requiredExtensions', 'systemLanguage')):
             self.omit('conditional', element)
 
+    def style(self, element, parent):
+        return _style(element, parent, self.rules, self.entries, inline_styles=self.inline_styles)
+
     def clip_parent_style(self, element):
         # Compute each definition ancestor once, including stylesheet declarations.
         chain = []
@@ -1029,7 +1040,7 @@ class _Builder:
             parent = self.parents.get(id(parent))
         inherited = self.ancestor_styles[id(parent)] if parent is not None else INHERITED
         for ancestor in reversed(chain):
-            inherited, _ = _style(ancestor, inherited, self.rules, self.entries)
+            inherited, _ = self.style(ancestor, inherited)
             self.ancestor_styles[id(ancestor)] = inherited
         return inherited
 
@@ -1078,15 +1089,15 @@ class _Builder:
     def clip_node(self, element, parent, remaining, root=False):
         if element.namespace != SVG_NS:
             raise _InvalidClip('unsupported clip child')
-        inherited, own = _style(element, parent, self.rules, self.entries)
+        inherited, own = self.style(element, parent)
         if not root and own['display'] == 'none':
             return None, 0
         if not (root or element.tag in GROUPS or element.tag in SHAPES):
             raise _InvalidClip('unsupported clip child')
-        if any(name in element.attributes for name in ('requiredFeatures', 'requiredExtensions', 'systemLanguage')):
-            raise _InvalidClip('unsupported condition')
         if element.tag in SHAPES and inherited['visibility'] != 'visible':
             return None, 0
+        if any(name in element.attributes for name in ('requiredFeatures', 'requiredExtensions', 'systemLanguage')):
+            raise _InvalidClip('unsupported condition')
         if remaining <= 0:
             raise _ClipDepthExceeded
         matrix, origin = self.matrix(element, own)
@@ -1102,8 +1113,12 @@ class _Builder:
                     height = max(height, child_height)
             group = Group(element.attributes.get('id'), None, matrix, origin, 1, tuple(children), nested)
             return group, height + 1
-        subpaths = _basic_shape(element, self.size, LIMITS['segments'] - self.segments)
-        self.segments += sum(len(path.segments) + 1 for path in subpaths)
+        key = id(element)
+        if key not in self.clip_geometry:
+            paths = _basic_shape(element, self.size, LIMITS['segments'] - self.segments)
+            self.segments += sum(len(path.segments) + 1 for path in paths)
+            self.clip_geometry[key] = paths
+        subpaths = self.clip_geometry[key]
         rule = inherited['clip-rule'].lower()
         if rule not in ('nonzero', 'evenodd'):
             raise _InvalidClip('unsupported clip rule')
@@ -1143,7 +1158,7 @@ class _Builder:
     def node(self, element, parent, layer_style=None):
         if element.namespace != SVG_NS or not (element.tag in GROUPS or element.tag in SHAPES or element.tag in OMITTED_ELEMENTS):
             return None  # Definitions, metadata, titles, animations and unknown elements draw nothing.
-        inherited, own = layer_style if layer_style is not None else _style(element, parent, self.rules, self.entries)
+        inherited, own = layer_style if layer_style is not None else self.style(element, parent)
         if own['display'] == 'none' and layer_style is None:
             return None
         name, line = element.attributes.get('id'), element.line
