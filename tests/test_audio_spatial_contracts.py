@@ -115,29 +115,53 @@ class SpatialTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'spelling'):
                             self.validate(value)
 
-    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'requires named pipes')
-    def test_cli_rejects_idle_scene_pipe(self):
-        pipe = self.root / 'pipe'
-        os.mkfifo(pipe)
-        link = self.root / 'scene.json'
-        link.symlink_to(pipe)
-        for path in (pipe, link):
-            with self.subTest(path=path):
-                result = subprocess.run(
-                    [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py'),
-                     'validate', '--file', str(path)],
-                    capture_output=True, text=True, timeout=5)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn('regular file', result.stderr)
-                self.assertNotIn('Traceback', result.stderr)
+    if hasattr(os, 'mkfifo'):
+        def test_cli_rejects_idle_scene_pipe(self):
+            pipe = self.root / 'pipe'
+            os.mkfifo(pipe)
+            paths = [pipe]
+            link = self.root / 'scene.json'
+            try:
+                link.symlink_to(pipe)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                paths.append(link)
+            for path in paths:
+                with self.subTest(path=path):
+                    result = subprocess.run(
+                        [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py'),
+                         'validate', '--file', str(path)],
+                        capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn('regular file', result.stderr)
+                    self.assertNotIn('Traceback', result.stderr)
 
-    def test_cli_rejects_symlink_loop_cleanly(self):
+    def test_fifo_test_is_absent_without_mkfifo(self):
+        code = ("import os, runpy, unittest; os.__dict__.pop('mkfifo', None); "
+                "m = runpy.run_path(" + repr(str(Path(__file__).resolve())) + "); "
+                "assert 'test_cli_rejects_idle_scene_pipe' not in "
+                "unittest.defaultTestLoader.getTestCaseNames(m['SpatialTests'])")
+        result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def check_symlink_loop(self):
         source = self.root / 'source.wav'
         source.unlink()
         try:
             source.symlink_to('source.wav')
-        except (OSError, NotImplementedError) as exc:
-            self.skipTest(f'symlinks unavailable: {exc}')
+        except (OSError, NotImplementedError):
+            # Exercise the same resolution failure when link creation is denied.
+            original = Path.resolve
+            def resolve(path, *args, **kwargs):
+                if path == source:
+                    raise RuntimeError('symlink loop')
+                return original(path, *args, **kwargs)
+            source.touch()
+            with patch.object(Path, 'resolve', resolve):
+                with self.assertRaisesRegex(ValueError, 'cannot decode WAV'):
+                    self.validate(scene())
+            return
         spec = self.root / 'scene.json'
         spec.write_text(json.dumps(scene()))
         result = subprocess.run(
@@ -146,6 +170,41 @@ class SpatialTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('validation failed:', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
+
+    def test_cli_rejects_symlink_loop_cleanly(self):
+        self.check_symlink_loop()
+
+    def test_symlink_loop_when_link_creation_is_unavailable(self):
+        with patch.object(Path, 'symlink_to', side_effect=OSError('unavailable')):
+            self.check_symlink_loop()
+
+    def check_missing_component_in_symlink_target(self):
+        link = self.root / 'take.wav'
+        try:
+            link.symlink_to('missing/../source.wav')
+        except (OSError, NotImplementedError):
+            # Verify strict resolution is requested even without symlink support.
+            link.write_bytes((self.root / 'source.wav').read_bytes())
+            original = Path.resolve
+            def resolve(path, *args, **kwargs):
+                if path == link and kwargs.get('strict'):
+                    raise FileNotFoundError('missing component')
+                return original(path, *args, **kwargs)
+            context = patch.object(Path, 'resolve', resolve)
+        else:
+            from contextlib import nullcontext
+            context = nullcontext()
+        value = scene()
+        value['emitters'][0]['wav_ref'] = 'take.wav'
+        with context, self.assertRaisesRegex(ValueError, 'cannot decode WAV'):
+            self.validate(value)
+
+    def test_wav_rejects_missing_component_in_symlink_target(self):
+        self.check_missing_component_in_symlink_target()
+
+    def test_missing_target_when_link_creation_is_unavailable(self):
+        with patch.object(Path, 'symlink_to', side_effect=OSError('unavailable')):
+            self.check_missing_component_in_symlink_target()
 
     def test_pcm_data_must_contain_complete_frames(self):
         def make_wav(data, declared):

@@ -129,7 +129,7 @@ def _wav(root, ref, rate):
             with os.scandir(path) as entries:
                 if not any(unicodedata.normalize('NFC', e.name) == part for e in entries):
                     raise ValueError('wav_ref spelling does not match a directory entry')
-            path = (path / part).resolve()
+            path = (path / part).resolve(strict=True)
             if not path.is_relative_to(root):
                 raise ValueError('wav_ref escapes the scene directory')
         with regular_input(path) as (stream, size):
