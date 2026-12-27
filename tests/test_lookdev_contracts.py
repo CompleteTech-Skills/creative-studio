@@ -106,6 +106,16 @@ def fixtures():
 
 
 class LookdevContractTests(unittest.TestCase):
+    def test_surface_contracts_ci_runs_groom_texture_tests(self):
+        workflow = (ROOT / '.github/workflows/lookdev-pbr.yml').read_text(encoding='utf-8')
+        _, heading, jobs = workflow.partition('\n  surface-contracts:\n')
+        self.assertTrue(heading, 'Missing LookDev surface-contracts job')
+        steps = jobs.split('\n  physical-surfaces:', 1)[0].splitlines()
+        self.assertIn(
+            '      - run: python -m unittest discover -s tests -p test_rig_groom_textures.py -v',
+            steps,
+        )
+
     def test_all_kinds_roundtrip_and_schema_runtime_source_parity(self):
         examples = fixtures()
         self.assertEqual(set(KINDS), {x['kind'] for x in examples})
