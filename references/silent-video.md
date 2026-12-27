@@ -208,8 +208,9 @@ and verifies every presentation timestamp against its exact frame index.
 Timestamp tolerance is one stream timebase tick. The media duration permits two
 ticks, capped at half a frame. The receipt records the two ticks as
 `timebase_tolerance`. For MP4 the verifier checks the media header on its own
-clock. With rate-one edits, the stored media may be longer than the
-presentation. It must cover the requested duration and each selected interval.
+clock. With rate-one edits, the stored media must cover each selected interval.
+Trims can leave unused media, and overlapping or repeated selections can make
+the presentation longer than the stored media.
 Edit starts use media ticks relative to the first composition timestamp, so
 H.264 reordering delay does not count as a trim. Without edits, or with gaps,
 dwells or rate changes, the full media duration must match the request.

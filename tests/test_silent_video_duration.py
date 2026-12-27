@@ -393,6 +393,32 @@ class DurationInVerifier(unittest.TestCase):
                     self.assertEqual(self.verify('25', 5, '0.200000', **options,
                                                  previous_receipt=receipt), receipt)
 
+    def test_replayed_media_verifies_and_revalidates(self):
+        # Two 80 ms edits present four frames using only two or three stored
+        # frames. In the overlapping case the first edit reaches furthest.
+        for version in (0, 1):
+            for start in (0, 512):
+                with self.subTest(version=version, start=start):
+                    end = start + 1024
+                    options = dict(media_scale=12800, version=version,
+                                   edit_entries=[(80, start, 1), (80, 0, 1)])
+                    receipt = self.verify('25', 4, '0.160000', media_units=end, **options)
+                    self.assertEqual(receipt['frame_count'], 4)
+                    self.assertEqual(Fraction(**receipt['duration']), Fraction(4, 25))
+                    self.assertEqual(self.verify('25', 4, '0.160000', media_units=end,
+                                                 previous_receipt=receipt, **options), receipt)
+                    with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+                        self.verify('25', 4, '0.160000', media_units=end-3, **options)
+
+    def test_replay_still_requires_the_full_presentation(self):
+        options = dict(media_scale=12800, media_units=1024, edit_entries=[(80, 0, 1), (80, 0, 1)])
+        with self.assertRaisesRegex(ValueError, 'frame count mismatch'):
+            self.verify('25', 4, '0.160000', counted=2, **options)
+        with self.assertRaisesRegex(ValueError, 'presentation timestamp'):
+            self.verify('25', 4, '0.160000', stamps=[0, 512, 0, 512], **options)
+        with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+            self.verify('25', 4, '0.160000', media_units=1024, edit_entries=[(80, 0, 1), (40, 0, 1)])
+
     def test_trim_requires_media_for_the_selected_interval(self):
         for version in (0, 1):
             for units in (2556, 2560, 3069):

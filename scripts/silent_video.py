@@ -848,7 +848,7 @@ def _read_mp4_timing(movie, children, read_at):
         data = read(start + 8, end, count*entry.size)
         segments = [segment for segment in entry.iter_unpack(data) if segment[0]]
         duration = sum(length for length, _, _ in segments)*movie_tick
-        # Only ordinary rate-one selections can explain surplus stored media.
+        # Only ordinary rate-one selections support trims and replay here.
         # Empty edits (-1), dwells and rate changes retain the strict check.
         if not segments or any(start < 0 or rate != (1 << 16) for _, start, rate in segments):
             return duration, ()
@@ -881,8 +881,9 @@ def _mp4_media_matches(timing, exact, half_frame):
 
     # A single edit presents the full request. For multiple edits, undo
     # movie-clock rounding separately so one edit cannot shift another's end.
+    # Edits can reuse samples, so only the latest selected end must fit.
     frame = 2*half_frame
-    required = exact
+    required = Fraction(0)
     for start, length in timing.edit_intervals:
         if len(timing.edit_intervals) == 1:
             length = exact
