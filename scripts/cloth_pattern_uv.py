@@ -82,13 +82,18 @@ def _surface(fabric, u, v, repeat, cosine, sine):
 def sample_weave(fabric, point_m, repeat_m, grain_angle_deg=0):
     """Sample linear albedo, roughness and unit normal at a panel point.
 
-    Returns (RGB, (roughness,), normal XYZ) as floats. Adding the physical
-    warp or weft repeat vector to a point leaves the sample unchanged.
+    Returns (RGB, (roughness,), normal XYZ) as floats. Each panel coordinate
+    must have magnitude at most 1024 times the shorter repeat. When both
+    points are in range, a single physical warp or weft repeat changes
+    each component by at most 5e-11 (absolute error).
     """
     repeat, cosine, sine = _parameters(fabric, repeat_m, grain_angle_deg)
     x, y = (_number(v) for v in _pair(point_m))
-    # Reject positions too large for stable physical periodic sampling.
-    if abs(x) > 1e6 or abs(y) > 1e6:
+    # Either coordinate can project onto the shorter repeat. At 2**10
+    # repeats, binary64 spacing is 2**-42 repeats, leaving headroom for
+    # translation, rotation and the eighth harmonic in the ripstop normal.
+    limit = 1024 * min(repeat)
+    if abs(x) > limit or abs(y) > limit:
         raise ValueError('point outside supported range')
     u = ((x * cosine + y * sine) / repeat[0]) % 1
     v = ((-x * sine + y * cosine) / repeat[1]) % 1

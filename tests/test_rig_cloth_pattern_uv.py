@@ -34,6 +34,31 @@ class WeaveTests(unittest.TestCase):
                         for av, bv in zip(a, b):
                             self.assertAlmostEqual(av, bv, places=10)
 
+    def test_periodicity_at_position_limit(self):
+        for repeat in ((1e-6, 1e-6), (0.012, 0.009), (10., 10.)):
+            limit = 1024 * min(repeat)
+            for angle in (0, 37, 90):
+                c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+                for dx, dy in ((repeat[0] * c, repeat[0] * s),
+                               (-repeat[1] * s, repeat[1] * c)):
+                    with self.subTest(repeat=repeat, angle=angle, step=(dx, dy)):
+                        x, y = math.copysign(limit, dx), math.copysign(limit, dy)
+                        edge = sample_weave('ripstop_nylon', (x, y), repeat, angle)
+                        inner = sample_weave('ripstop_nylon', (x-dx, y-dy), repeat, angle)
+                        for a, b in zip(edge, inner):
+                            for av, bv in zip(a, b):
+                                self.assertAlmostEqual(av, bv, places=10)
+
+    def test_position_limit_uses_shorter_repeat_on_both_axes(self):
+        for repeat in ((1e-6, 1e-6), (1e-6, 10.), (10., 1e-6)):
+            outside = math.nextafter(1024 * min(repeat), math.inf)
+            for point in ((999999.000002, 0), (999999.000003, 0),
+                          (-outside, 0), (0, outside)):
+                for angle in (0, 37):
+                    with self.subTest(repeat=repeat, point=point, angle=angle):
+                        with self.assertRaises(ValueError):
+                            sample_weave('ripstop_nylon', point, repeat, angle)
+
     def test_rotation_and_normal_lengths(self):
         for fabric in ('cotton_twill', 'denim', 'knit_rib', 'ripstop_nylon'):
             a = sample_weave(fabric, (0.0021, 0.0032), (0.012, 0.009), 0)
