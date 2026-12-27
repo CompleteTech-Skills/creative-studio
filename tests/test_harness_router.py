@@ -53,6 +53,22 @@ class WaypointTests(unittest.TestCase):
                                   ((-.5, -.5, -.1), (1, 1, 0))],
                        wire_diameter=0.0)
 
+    def test_corner_contact_on_only_approach_is_blocked(self):
+        start, end = (.01, 1, 0), (-.02, -2, 0)
+        with self.assertRaises(RouteError):
+            route_waypoints(start, end, bounds=(end, start), grid_spacing=4,
+                            wire_diameter=.2,
+                            obstacles=[((-1, .1, -1), (-.1, 2, 1))])
+
+    def test_decimal_grid_positions_stay_within_bounds(self):
+        low, high = (-.2, 0, 0), (.1, .4, 0)
+        path = route_waypoints((.1, 0, 0), (.1, .4, 0), bounds=(low, high),
+                               grid_spacing=.1, wire_diameter=0)
+        for point in path:
+            for x, lo, hi in zip(point, low, high):
+                self.assertLessEqual(lo, x)
+                self.assertLessEqual(x, hi)
+
     def test_exhaustion_and_invalid_inputs(self):
         with self.assertRaises(RouteError):
             self.route((0, 0, 0), (6, 0, 0), max_nodes=1)

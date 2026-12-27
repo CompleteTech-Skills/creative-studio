@@ -8,6 +8,7 @@ This stage does not fit curves or produce harness files or geometry.
 import heapq
 import itertools
 import math
+from fractions import Fraction
 
 
 class RouteError(RuntimeError):
@@ -38,14 +39,19 @@ def _box(value):
 def _intersects(a, b, box):
     """Slab intersection for the complete closed segment, including endpoints."""
     lo, hi = box
-    first, last = 0.0, 1.0
+    first, last = Fraction(0), Fraction(1)
     for i in range(3):
-        delta = b[i] - a[i]
+        # Reject separated projections cheaply, then compare slab times
+        # exactly for the supplied floating-point coordinates. Rounded times
+        # can otherwise turn a closed corner contact into a near miss.
+        if max(a[i], b[i]) < lo[i] or min(a[i], b[i]) > hi[i]:
+            return False
+        origin = Fraction(a[i])
+        delta = Fraction(b[i]) - origin
         if delta == 0:
-            if a[i] < lo[i] or a[i] > hi[i]:
-                return False
+            continue
         else:
-            t1, t2 = (lo[i] - a[i]) / delta, (hi[i] - a[i]) / delta
+            t1, t2 = (Fraction(lo[i]) - origin) / delta, (Fraction(hi[i]) - origin) / delta
             first, last = max(first, min(t1, t2)), min(last, max(t1, t2))
             if first > last:
                 return False
@@ -100,7 +106,8 @@ def route_waypoints(start, end, *, anchors=(), wire_diameter, grid_spacing,
         raise RouteError('search volume exceeds node limit')
 
     def position(node):
-        return tuple(low[i] + node[i] * spacing for i in range(3))
+        return tuple(min(high[i], max(low[i], low[i] + node[i] * spacing))
+                     for i in range(3))
 
     def clear(a, b):
         return not any(_intersects(a, b, box) for box in boxes)
