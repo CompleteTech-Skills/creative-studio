@@ -90,6 +90,15 @@ class DuckingTests(unittest.TestCase):
         self.assertLessEqual(detector, tiny)
         self.assertLess(envelope, 1.0)
 
+    def test_maximum_detector_remains_finite_across_blocks(self):
+        maximum = sys.float_info.max
+        _, state = duck_effects([[maximum]], [[1.0]], 8020,
+                                state=(0.0, maximum))
+        self.assertEqual(state[1], maximum)
+        _, resumed = duck_effects([[0.0]], [[1.0]], 8020, state=state)
+        self.assertTrue(math.isfinite(resumed[1]))
+        self.assertLess(resumed[1], maximum)
+
     def test_invalid_inputs(self):
         args = ([[.5]], [[.5, -.5]], 1000)
         for kwargs in ({'sample_rate': 0}, {'sample_rate': float('nan')},

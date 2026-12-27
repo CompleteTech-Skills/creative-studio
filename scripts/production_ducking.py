@@ -84,7 +84,9 @@ def duck_effects(dialogue, effects, sample_rate, *, attack_ms=20, release_ms=200
         # In silence, rounding can hold a subnormal RMS above a tiny threshold.
         if not peak and decayed == detector:
             decayed = 0.0
-        detector = math.hypot(decayed, detector_new * rms)
+        # The weighted RMS cannot exceed either input's maximum; rounding in
+        # the weights and hypot can otherwise overflow at the largest float.
+        detector = min(max(detector, rms), math.hypot(decayed, detector_new * rms))
         target = 1.0 if detector > threshold else 0.0
         coeff = attack_coeff if target > envelope else release_coeff
         envelope = coeff * envelope + (1.0 - coeff) * target
