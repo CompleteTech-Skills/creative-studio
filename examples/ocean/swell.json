@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "kind": "ocean-wave-spec",
+  "id": "gentle-swell",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-y-up-z-forward",
+    "gravity": "acceleration-along-plus-y-so-down-is-negative",
+    "azimuth": "about-plus-y-from-plus-z-toward-plus-x-where-wind-and-waves-go",
+    "height": "amplitude*cos(k.x-omega*t+phase)",
+    "dispersion": "deep-water-omega^2=g*k-in-whole-cycles-per-loop",
+    "wind": "10-meters-above-the-water",
+    "level": "y=0-is-calm-water",
+    "time_zero": "start-of-the-loop"
+  },
+  "solver": "gerstner_trochoid",
+  "grid_resolution": 64,
+  "domain_extent_m": 24,
+  "loop_period_s": 6,
+  "gravity_m_s2": -9.80665,
+  "wind_speed_m_s": 5,
+  "wind_azimuth_rad": 0.3,
+  "directional_spread_rad": 0.3,
+  "min_wavelength_m": 4,
+  "fetch_m": null,
+  "peak_enhancement": null,
+  "choppiness": null,
+  "wave_count": 5,
+  "steepness": 0.3,
+  "seed": 7
+}

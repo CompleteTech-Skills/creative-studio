@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "kind": "buoyancy-body-spec",
+  "id": "wooden-raft",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-y-up-z-forward",
+    "gravity": "acceleration-along-plus-y-so-down-is-negative",
+    "hull": "bow-plus-z-and-port-plus-x-in-the-coordinates-of-its-file",
+    "buoyancy": "-density*gravity*submerged_volume-along-plus-y-at-the-center-of-buoyancy",
+    "torque": "(center_of_buoyancy-center_of_mass)-cross-force",
+    "inertia": "about-the-center-of-mass",
+    "drag": "against-the-motion-relative-to-the-water"
+  },
+  "hull": {
+    "file": {
+      "path": "raft.obj",
+      "sha256": "da671154266f5fd8975b78ddc6d66a3d886c677b6245b67aabfa86d0ee904874",
+      "bytes": 291
+    },
+    "min_corner_m": [
+      -1,
+      -0.25,
+      -1.5
+    ],
+    "max_corner_m": [
+      1,
+      0.25,
+      1.5
+    ]
+  },
+  "fluid_density_kg_m3": 1025,
+  "gravity_m_s2": -9.80665,
+  "mass_kg": 1537.5,
+  "center_of_mass_m": [
+    0,
+    0,
+    0
+  ],
+  "inertia_kg_m2": null,
+  "linear_drag_area_m2": [
+    1.5,
+    6,
+    1
+  ],
+  "angular_drag_m5": [
+    3,
+    2,
+    1
+  ],
+  "linear_damping_per_s": [
+    0.2,
+    3,
+    0.2
+  ],
+  "angular_damping_per_s": [
+    3,
+    0.2,
+    3
+  ]
+}
