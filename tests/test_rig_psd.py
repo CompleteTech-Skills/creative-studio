@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 from test_rig_skinning import bound_fixture
 from rig_errors import RigError
-from rig_math import axis_angle, qmul
+from rig_math import axis_angle, qmul, quaternion
 from rig_psd import evaluate_correctives
 from rig_skeleton import neutral_pose, rotate_bone
 from rig_skinning import evaluate_deformation
@@ -93,6 +93,26 @@ class CorrectiveTests(unittest.TestCase):
         pose['bones']['b1'] = {'rotation': qmul(rest, axis_angle([0, 1, 0], 1e-12)).tolist()}
         binding['max_rad'] = 2e-12
         self.assertAlmostEqual(evaluate_correctives(self.rig, pose, [binding])['morphs']['strip']['jaw'], .5, delta=1e-4)
+
+    def test_rest_is_not_normalized_twice(self):
+        rest = [0.01, 0.74, 0.65, 0.17262676501632065]
+        self.rig.skeleton['bones'][1]['rest']['rotation'] = rest
+        normalized = quaternion(rest)
+        binding = {**self.binding, 'axis': [0, 1, 0], 'max_rad': 1e-17}
+        for rotation in (None, normalized.tolist(), (-normalized).tolist()):
+            pose = neutral_pose(self.rig.skeleton)
+            if rotation is not None:
+                pose['bones']['b1'] = {'rotation': rotation}
+            with self.subTest(rotation=rotation):
+                result = evaluate_correctives(self.rig, pose, [binding])
+                self.assertEqual(result['morphs']['strip']['jaw'], 0.)
+
+    def test_ramp_with_span_beyond_float_range(self):
+        for limit in (10**308, 1e308):
+            binding = {**self.binding, 'min_rad': -limit, 'max_rad': limit}
+            with self.subTest(endpoint_type=type(limit)):
+                result = evaluate_correctives(self.rig, self.pose, [binding])
+                self.assertEqual(result['morphs']['strip']['jaw'], .5)
 
     def test_local_rest_rotation_and_unsigned_distance(self):
         bone = self.rig.skeleton['bones'][1]

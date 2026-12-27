@@ -13,6 +13,8 @@ from __future__ import annotations
 from copy import deepcopy
 import math
 
+import numpy as np
+
 from rig_errors import RigError, require
 from rig_math import qangle, qinverse, qmul, quaternion, signed_twist, unit
 from rig_skeleton import evaluate_fk
@@ -65,7 +67,13 @@ def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict
             raise RigError('RIG_PSD_AXIS', 'Axis must be a finite nonzero 3-vector.') from exc
         bone = bones[bone_id]
         rest = quaternion(bone['rest']['rotation'], strict=True)
-        posed = quaternion(pose['bones'].get(bone_id, {}).get('rotation', rest), strict=True)
+        override = pose['bones'].get(bone_id, {})
+        posed = rest
+        if 'rotation' in override:
+            rotation = override['rotation']
+            # Normalizing an already normalized rest can change its last bits.
+            if not (np.array_equal(rotation, rest) or np.array_equal(rotation, -rest)):
+                posed = quaternion(rotation, strict=True)
         if (posed == rest).all() or (posed == -rest).all():
             # Exact rest rotations must not acquire twist through roundoff.
             angle = 0.
@@ -82,7 +90,11 @@ def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict
         elif angle >= high:
             weight = 1.
         else:
-            span = high - low
+            try:
+                span = float(high - low)
+            except OverflowError:
+                # Integer subtraction can produce a span too large for a float.
+                span = math.inf
             # Halve only when subtraction overflows, preserving tiny ramps.
             weight = ((angle - low) / span if math.isfinite(span) else
                       (angle / 2 - low / 2) / (high / 2 - low / 2))
