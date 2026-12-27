@@ -92,7 +92,9 @@ triangles are counted separately and omitted from stretch and density statistics
 Area stretch is absolute UV area divided by 3D area in square meters. Texel density
 is the square root of UV area times texture width and height divided by 3D area,
 in pixels per meter; the min, median and max are per-triangle, unweighted
-statistics. Empty statistics are `null`. A bounded spatial grid counts pairs of
+statistics. Empty statistics are `null`. If a positive stretch rounds to zero or
+overflows in floating point, diagnostics fail with `UV_INVALID`.
+A bounded spatial grid counts pairs of
 triangles with positive-area UV intersections once, including coincident faces;
 shared borders do not count. The count is per mesh and does not compare separate
 meshes. Dense overlaps can still require quadratic pair comparisons. The command

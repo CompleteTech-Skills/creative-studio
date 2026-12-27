@@ -9,14 +9,7 @@ from rig_errors import require
 
 
 def _cross(a, b, c):
-    """Determinant with an exact fallback when floating-point cancellation matters."""
-    left = (b[0]-a[0]) * (c[1]-a[1])
-    right = (b[1]-a[1]) * (c[0]-a[0])
-    determinant = left - right
-    # The filter covers rounding in the differences and products. Subnormal
-    # results also take the exact path, where relative error bounds fail.
-    if abs(determinant) > max(1e-300, 3.3306690738754716e-16 * (abs(left) + abs(right))):
-        return determinant
+    """Measure twice the signed area exactly for the input coordinates."""
     ax, ay = map(Fraction, a)
     bx, by = map(Fraction, b)
     cx, cy = map(Fraction, c)
@@ -24,7 +17,15 @@ def _cross(a, b, c):
 
 
 def _orientation(a, b, c):
-    determinant = _cross(a, b, c)
+    # Only overlap predicates can use a sign bound without controlling
+    # the relative error in the magnitude of the determinant.
+    left = (b[0]-a[0]) * (c[1]-a[1])
+    right = (b[1]-a[1]) * (c[0]-a[0])
+    determinant = left - right
+    # The filter covers rounding in the differences and products. Subnormal
+    # results also take the exact path, where relative error bounds fail.
+    if abs(determinant) <= max(1e-300, 3.3306690738754716e-16 * (abs(left) + abs(right))):
+        determinant = _cross(a, b, c)
     return (determinant > 0) - (determinant < 0)
 
 
@@ -40,6 +41,14 @@ def _overlaps(a, b):
                    for p in other):
                 return False
     return True
+
+
+def _sqrt_ratio(ratio):
+    """Keep the mantissa near one even when the ratio is subnormal."""
+    n, d = ratio.as_integer_ratio()
+    exponent = (n.bit_length() - d.bit_length()) // 2
+    scaled = (n << max(0, -2 * exponent)) / (d << max(0, 2 * exponent))
+    return math.ldexp(math.sqrt(scaled), exponent)
 
 
 def _stats(values):
@@ -115,13 +124,15 @@ def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
         if signed and scale:
             # Scale before converting to float so even determinants smaller
             # than the smallest subnormal still contribute to the norm.
-            norm = math.hypot(*(float(Fraction(component) / Fraction(scale)) for component in components))
+            norm = math.hypot(*(float(component / scale) for component in components))
+            stretch = abs(signed) / scale / Fraction(norm)
             try:
-                ratio = float(abs(Fraction(signed)) / Fraction(scale) / Fraction(norm))
+                value = _sqrt_ratio(stretch) * math.sqrt(texture_resolution[0]*texture_resolution[1])
+                ratio = float(stretch)
             except OverflowError:
                 require(False, 'UV_INVALID', 'UV measurements exceed the numeric range.')
-            value = math.sqrt(ratio) * math.sqrt(texture_resolution[0]*texture_resolution[1])
-            require(math.isfinite(ratio) and math.isfinite(value), 'UV_INVALID', 'UV measurements exceed the numeric range.')
+            require(0 < ratio < math.inf and 0 < value < math.inf,
+                    'UV_INVALID', 'UV measurements are outside the numeric range.')
             areas.append(ratio)
             density.append(value)
         uv_triangles.append(t)

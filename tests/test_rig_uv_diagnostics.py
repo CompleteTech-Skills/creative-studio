@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from rig_errors import RigError
 from rig_models import Mesh, Geometry
 from rig_gltf import export_geometry
 from uv_diagnostics import inspect_uvs
@@ -23,7 +24,7 @@ def square():
 class UVTests(unittest.TestCase):
     def test_cancellation_and_tiny_areas_in_cyclic_orders(self):
         unit = np.array([[0., 0.], [1., 0.], [0., 1.]])
-        for small in (1e-17, 1e-200):
+        for small in (7.3e-16, 1e-17, 1e-200):
             thin = np.array([[1., 1.], [0., 0.], [0., small]])
             for axis in range(3):
                 thin_3d = np.zeros((3, 3))
@@ -52,6 +53,24 @@ class UVTests(unittest.TestCase):
         self.assertEqual(report['degenerate_3d_triangles'], 0)
         self.assertEqual(report['area_stretch']['median'], 1.)
         self.assertEqual(report['texel_density_px_per_m']['median'], 1024.)
+
+    def test_unrepresentable_stretch(self):
+        unit = np.array([[0., 0.], [1., 0.], [0., 1.]])
+        tiny = unit * 1e-200
+        for uv, surface in ((tiny, unit), (unit, tiny)):
+            with self.subTest(underflow=uv is tiny):
+                mesh = Mesh('extreme', np.column_stack((surface, np.zeros(3))),
+                            np.array([[0, 1, 2]]), attributes={'TEXCOORD_0': uv})
+                with self.assertRaises(RigError) as error:
+                    inspect_uvs(mesh)
+                self.assertEqual(error.exception.report['code'], 'UV_INVALID')
+
+    def test_density_preserves_subnormal_stretch_precision(self):
+        mesh = square()
+        mesh.attributes['TEXCOORD_0'] *= 2e-162
+        report = inspect_uvs(mesh, (512, 2048))
+        self.assertGreater(report['area_stretch']['median'], 0.)
+        self.assertAlmostEqual(report['texel_density_px_per_m']['median'] / (1024 * 2e-162), 1.)
 
     def test_square_and_non_square(self):
         report = inspect_uvs(square())
