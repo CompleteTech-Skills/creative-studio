@@ -54,6 +54,48 @@ class WardrobeWeightsTests(unittest.TestCase):
         self.assertEqual(i[0, 0], 0)  # equal distance: lowest body vertex index
         self.assertEqual(w[0, 0], 1)
 
+    def test_overlapping_faces_use_first_for_exact_ties(self):
+        body = np.array([[0., 0, 0], [22, 0, 0], [0, 22, 0],
+                         [0, 0, 0], [32, 0, 0], [0, 32, 0]])
+        indices = np.array([[0]]*3 + [[1]]*3)
+        for size in (1, 2):
+            for z in (0., 1.):
+                with self.subTest(size=size, z=z):
+                    i, w = transfer_weights([[15, 1, z]], body, [[0, 1, 2], [3, 4, 5]],
+                                            indices, np.ones((6, 1)), chunk_size=size)
+                    self.assertEqual(i[0, 0], 0)
+                    self.assertEqual(w[0, 0], 1)
+        body[3:, 2] = 1e-8
+        i, _ = transfer_weights([[15, 1, 1]], body, [[0, 1, 2], [3, 4, 5]],
+                                indices, np.ones((6, 1)), chunk_size=1)
+        self.assertEqual(i[0, 0], 1)
+
+    def test_centroid_pruning_ties_for_cyclic_faces(self):
+        body = np.array([[0., 0, 0], [3, 0, 0], [0, 3, 0]])
+        indices = np.array([[3, 4], [0, 1], [2, 2]])
+        weights = np.array([[.5, .5], [.5, .5], [1., 0.]])
+        for face in ([0, 1, 2], [1, 2, 0], [2, 0, 1]):
+            with self.subTest(face=face):
+                i, w = transfer_weights([[1, 1, 0]], body, [face], indices, weights)
+                np.testing.assert_array_equal(i[0], [2, 0, 1, 3])
+                np.testing.assert_allclose(w[0], [0.4, 0.2, 0.2, 0.2])
+
+    def test_narrow_integer_chunk_size_for_both_searches(self):
+        body = np.zeros((129, 3))
+        body[:, 0] = np.arange(129)
+        indices = np.arange(129).reshape(-1, 1)
+        weights = np.ones((129, 1))
+        i, _ = transfer_weights([[128, 0, 0]], body, [], indices, weights,
+                                chunk_size=np.uint8(128))
+        self.assertEqual(i[0, 0], 128)
+        triangle = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]])
+        body = np.vstack((triangle, triangle + [0, 0, 10]))
+        faces = [[3, 4, 5]] * 128 + [[0, 1, 2]]
+        indices = np.array([[0]]*3 + [[1]]*3)
+        i, _ = transfer_weights([[.2, .2, 0]], body, faces, indices, np.ones((6, 1)),
+                                chunk_size=np.uint8(128))
+        self.assertEqual(i[0, 0], 0)
+
     def test_invalid_inputs(self):
         for weights in (np.zeros((3, 2)), np.full((3, 2), np.nan), np.array([[1., -1], [1, 0], [1, 0]]), np.full((3, 2), .2)):
             with self.subTest(weights=weights), self.assertRaises(ValueError):
