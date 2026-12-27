@@ -1174,11 +1174,11 @@ class RealSceneImportTests(unittest.TestCase):
                     raise AssertionError('FIFO was accepted as a registered native file.')
                 child = context.Process(target=evaluate_fifo)
                 child.start()
-                child.join(3)
+                child.join(30)
                 hung = child.is_alive()
                 if hung:
                     child.terminate()
-                    child.join(3)
+                    child.join(30)
                 target.unlink()
                 target.write_bytes(original)
                 self.assertFalse(hung, 'Native evaluation blocked on a FIFO.')

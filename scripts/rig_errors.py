@@ -45,11 +45,18 @@ def timestamp() -> str:
 
 
 def sha256(path: str | Path) -> str:
+    return sha256_and_size(path)[0]
+
+
+def sha256_and_size(path: str | Path) -> tuple[str, int]:
+    """Return the digest and byte count of the same stream."""
     with Path(path).open('rb') as stream:
         digest = hashlib.sha256()
+        size = 0
         for data in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(data)
-        return digest.hexdigest()
+            size += len(data)
+        return digest.hexdigest(), size
 
 
 def object_hash(value: Any) -> str:
