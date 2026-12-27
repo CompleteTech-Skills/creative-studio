@@ -12,7 +12,7 @@ The later [anonymous-public proof](../tests/results/public-delivery-anonymous-fi
 
 ## Verified three-platform delivery
 
-The complete gate passed on Linux, macOS and Windows for implementation commit [`bb79992`](https://github.com/CompleteDotTech/hatch-pet/commit/bb799921eb3ded5eef9eb5d27bb4ff3375b86a78). The PR checkout `c6de0f6` has the identical Git tree, `109884f147b92e7ab9e11b4b4a797c33485d2624`. The [CI evidence index](../tests/results/public-delivery-ci.json) binds actual reports, logs, artifact digests and jobs. Later evidence and checkout-portability commits are covered by the final PR checks; the reports retain their original execution revision.
+The complete gate passed on Linux, macOS and Windows for implementation commit [`bb79992`](https://github.com/CompleteDotTech/hatch-pet/commit/bb799921eb3ded5eef9eb5d27bb4ff3375b86a78). The PR checkout `c6de0f6` has the identical Git tree, `109884f147b92e7ab9e11b4b4a797c33485d2624`. The [CI evidence index](../tests/results/public-delivery-ci.json) links reports and logs to their CI artifacts and jobs. On 2026-12-25 local paths were redacted in the Linux and macOS reports. The index hashes the retained copies. The [scrub receipt](../tests/results/local-path-scrub-20261225/receipt.json) also lists the original report hashes. Later evidence and checkout-portability commits are covered by the final PR checks; the reports retain their original execution revision.
 
 | Platform | Python | Tests | Failures / errors | Recorded exceptions | Regression time |
 | --- | --- | ---: | --- | --- | ---: |
