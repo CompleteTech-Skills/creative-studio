@@ -44,6 +44,20 @@ class ProjectionContracts(unittest.TestCase):
         validate_request(self.request, self.profile, {'rest', 'leap'})
         validate_receipt(self.receipt, self.request, self.profile, {'rest', 'leap'})
 
+    def test_upstream_state_and_clip_identifiers(self):
+        state_id = 'a' * 129
+        clip_id = 'clip:contact_orientation'
+        self.profile['states'][0]['id'] = state_id
+        self.profile['export']['static_state'] = state_id
+        self.request['profile_sha256'] = hash_object(self.profile)
+        del self.request['clips']['idle']
+        self.request['clips'][state_id] = clip_id
+        self.receipt['request_sha256'] = hash_object(self.request)
+        self.receipt['rows'][0]['state'] = state_id
+        self.receipt['rows'][0]['clip'] = clip_id
+        validate_request(self.request, self.profile, {clip_id, 'leap'})
+        validate_receipt(self.receipt, self.request, self.profile, {clip_id, 'leap'})
+
     def test_missing_clip(self):
         with self.assertRaises(ValueError): validate_request(self.request, self.profile, {'rest'})
         del self.request['clips']['jump']
@@ -55,6 +69,9 @@ class ProjectionContracts(unittest.TestCase):
 
     def test_bad_matrix(self):
         self.receipt['view_matrix'][2] = [0, 0, 0, 0]
+        with self.assertRaises(ValueError): validate_receipt(self.receipt, self.request, self.profile, {'rest', 'leap'})
+        self.receipt['view_matrix'] = [[1, 0, 0, 2097152], [0, 1, 0, 0],
+                                       [0, 0, 1, 0], [1 / 2097152, 0, 0, 1]]
         with self.assertRaises(ValueError): validate_receipt(self.receipt, self.request, self.profile, {'rest', 'leap'})
 
     def test_other_source(self):

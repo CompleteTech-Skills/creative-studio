@@ -25,20 +25,20 @@ def _object(properties):
 def schemas():
     """Return independent draft-2020-12 schemas for the two v1 documents."""
     sha = {'type': 'string', 'pattern': r'^[0-9a-f]{64}(?![\s\S])'}
-    name = {'type': 'string', 'minLength': 1, 'maxLength': 128,
-            'pattern': r'^[A-Za-z0-9][A-Za-z0-9_.-]*(?![\s\S])'}
+    state = {'type': 'string', 'pattern': r'^[a-z0-9][a-z0-9-]*(?![\s\S])'}
+    clip = {'type': 'string', 'pattern': r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\s\S])'}
     source = _object({'kind': {'enum': ['RigAsset', 'Model3D']}, 'sha256': sha,
                       'derived_from_3d': {'const': True}})
     num = {'type': 'number'}
     frame = _object({'index': {'type': 'integer', 'minimum': 0},
                      'time_ms': {'type': 'integer', 'minimum': 0}, 'sha256': sha})
-    row = _object({'state': name, 'clip': name,
+    row = _object({'state': state, 'clip': clip,
                    'frames': {'type': 'array', 'minItems': 1, 'items': frame}})
     spec = _object({'schema_version': {'type': 'integer', 'const': 1},
         'kind': {'const': 'bridge-3d-to-2d-spec'}, 'source': source,
         'profile_sha256': sha,
-        'clips': {'type': 'object', 'minProperties': 1, 'propertyNames': name,
-                  'additionalProperties': name},
+        'clips': {'type': 'object', 'minProperties': 1, 'propertyNames': state,
+                  'additionalProperties': clip},
         'camera': _object({'azimuth_degrees': {'type': 'number', 'minimum': -360, 'maximum': 360},
                            'elevation_degrees': {'type': 'number', 'minimum': -90, 'maximum': 90}}),
         'margin': {'type': 'number', 'minimum': 0, 'maximum': 1},
@@ -105,7 +105,7 @@ def validate_receipt(receipt, request, profile, available_clips):
         raise ValueError('viewport differs from output cell')
     matrix = receipt['view_matrix']
     close = lambda a, b: math.isclose(a, b, rel_tol=0, abs_tol=1e-6)
-    if not all(close(a, b) for a, b in zip(matrix[3], [0, 0, 0, 1])):
+    if matrix[3] != [0, 0, 0, 1]:
         raise ValueError('view matrix is not affine')
     axes = [row[:3] for row in matrix[:3]]
     if any(not close(sum(a*b for a, b in zip(axes[i], axes[j])), int(i == j))
