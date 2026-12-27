@@ -71,7 +71,15 @@ def validate_contract(value):
         from jsonschema import Draft202012Validator, ValidationError, validators
     except ImportError as exc:
         raise RigError('BOTANY_DEPENDENCY', 'Install the repository JSON Schema dependency.', stage='botany') from exc
-    types = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: type(item) is int)
+    def integer(checker, item):
+        if type(item) is int:
+            return True
+        if isinstance(item, float):
+            number = _decimal(item)
+            return number == number.to_integral_value()
+        return False
+
+    types = Draft202012Validator.TYPE_CHECKER.redefine('integer', integer)
     def bound(comparison):
         def check(validator, limit, instance, schema):
             if validator.is_type(instance, 'number') and comparison(_decimal(instance), _decimal(limit)):

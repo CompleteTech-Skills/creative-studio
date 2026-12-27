@@ -25,6 +25,35 @@ def wind():
 
 
 class ContractTests(unittest.TestCase):
+    def test_cli_integer_number_tokens(self):
+        from jsonschema import Draft202012Validator
+        cases = [
+            (tree(), '"depth": 12', '"depth": 12.0', True),
+            (tree(), '"seed": 42', '"seed": 4.2e1', True),
+            (tree(), '"schema_version": 1', '"schema_version": 1.0', True),
+            (wind(), '"multiplier": 1', '"multiplier": 1.0', True),
+            (tree(), '"depth": 12', '"depth": 12.0000000000000001', False),
+            (wind(), '"multiplier": 1', '"multiplier": 1.0000000000000001', False),
+            (tree(), '"seed": 42', '"seed": 1e-999999999999999999999', False),
+            (tree(), '"depth": 12', '"depth": true', False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'spec.json'
+            for value, old, new, valid in cases:
+                with self.subTest(number=new):
+                    source = json.dumps(value)
+                    self.assertIn(old, source)
+                    source = source.replace(old, new)
+                    if valid or new.endswith('true'):
+                        schema = contracts.schemas()[value['kind'] + '.schema.json']
+                        self.assertEqual(Draft202012Validator(schema).is_valid(json.loads(source)), valid)
+                    path.write_text(source, encoding='utf-8')
+                    result = subprocess.run([sys.executable, str(ROOT / 'scripts/botany.py'),
+                                             'validate', '--file', str(path)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0 if valid else 2, result.stderr)
+                    self.assertEqual(json.loads(result.stdout if valid else result.stderr)['ok'], valid)
+
     def test_schemas_and_boundaries(self):
         from jsonschema import Draft202012Validator
         for schema in contracts.schemas().values():
