@@ -546,7 +546,8 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
             matrix = np.diag([scale, scale, scale, 1.]) @ world[node_id]
             skin = None
             if 'skin' in node:
-                original = document.json['skins'][_index(node['skin'], len(document.json.get('skins', [])), 'skin')]
+                skins = document.json.get('skins', [])
+                original = skins[_index(node['skin'], len(skins), 'skin')]
                 joints = original['joints']
                 matrices = document.accessor(original['inverseBindMatrices']).reshape(-1, 4, 4).transpose(0, 2, 1) if 'inverseBindMatrices' in original else np.tile(np.eye(4), (len(joints), 1, 1))
                 require(len(matrices) >= len(joints), 'RIG_BIND_MATRIX', 'Imported inverse bind array is incomplete.')
