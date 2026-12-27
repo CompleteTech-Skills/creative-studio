@@ -6,6 +6,11 @@ The saddle rule keeps diagonally touching foreground pixels separate. Coordinate
 refer to pixel edges and the viewBox covers the original canvas. Empty masks
 remain empty layers. Limits apply to the whole call and raise ValueError.
 
+Layer names use simple ASCII identifiers, including digit-leading component
+slugs. SVG IDs retain names except that digit-leading names and names starting
+with ``_trace_`` gain the prefix ``_trace_``. Strip one prefix to recover the
+original name; the prefix is escaped in this way to prevent collisions.
+
 Simplification removes exactly collinear vertices, a conservative zero-error
 RDP case for every epsilon. This keeps narrow holes and islands intact even when
 an arbitrarily large epsilon was requested.
@@ -19,7 +24,25 @@ from PIL import Image
 
 LIMITS = dict(pixels=1_000_000, work=3_000_000, vertices=150_000,
               layers=1024, side=16384)
-_ID = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,127}\Z')
+_ID = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z')
+_PREFIX = '_trace_'
+
+
+def svg_id(name):
+    """Encode a layer name as a reversible, CSS-friendly SVG identifier."""
+    if not isinstance(name, str) or not _ID.fullmatch(name):
+        raise ValueError('layer IDs must be simple identifiers')
+    return _PREFIX + name if name[0].isdigit() or name.startswith(_PREFIX) else name
+
+
+def layer_name(identifier):
+    """Recover a layer name from an identifier produced by svg_id."""
+    if not isinstance(identifier, str):
+        raise ValueError('invalid encoded layer ID')
+    name = identifier[len(_PREFIX):] if identifier.startswith(_PREFIX) else identifier
+    if svg_id(name) != identifier:
+        raise ValueError('invalid encoded layer ID')
+    return name
 
 
 def _loops(image, budget):
@@ -36,7 +59,7 @@ def _loops(image, budget):
              7: ((2, 3),), 8: ((2, 3),), 9: ((0, 2),),
              10: ((0, 1), (2, 3)), 11: ((1, 2),), 12: ((1, 3),),
              13: ((0, 1),), 14: ((0, 3),)}
-    graph = {}
+    graph = dict()
     for y in range(-1, height):
         for x in range(-1, width):
             budget[0] += 1
@@ -55,8 +78,9 @@ def _loops(image, budget):
                 if budget[1] > LIMITS['vertices']:
                     raise ValueError('contour vertex limit exceeded')
     loops = []
-    while graph:
-        start = next(iter(graph))
+    for start in list(graph):
+        if start not in graph:
+            continue
         points = [start]
         previous, current = None, start
         while True:
@@ -86,9 +110,10 @@ def trace_svg(layers, *, epsilon_px=0.0):
         raise ValueError('invalid layer count')
     ids, size, total = set(), None, 0
     for name, image in layers:
-        if not isinstance(name, str) or not _ID.fullmatch(name) or name in ids:
+        encoded = svg_id(name)
+        if encoded in ids:
             raise ValueError('layer IDs must be unique simple identifiers')
-        ids.add(name)
+        ids.add(encoded)
         if not isinstance(image, Image.Image):
             raise ValueError('mask must be a Pillow image')
         w, h = image.size
@@ -107,6 +132,6 @@ def trace_svg(layers, *, epsilon_px=0.0):
         for loop in _loops(image, budget):
             coordinates = [f'{number(x)} {number(y)}' for x, y in loop]
             paths.append('M ' + ' L '.join(coordinates) + ' Z')
-        parts.append(f'<path id={quoteattr(name)} fill-rule="evenodd" d={quoteattr(" ".join(paths))}/>')
+        parts.append(f'<path id={quoteattr(svg_id(name))} fill-rule="evenodd" d={quoteattr(" ".join(paths))}/>')
     parts.append('</svg>')
     return ''.join(parts).encode('utf-8')

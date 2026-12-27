@@ -45,6 +45,44 @@ def boundary(image):
 
 
 class TraceTests(unittest.TestCase):
+    def test_component_ids_round_trip_without_collisions(self):
+        image = mask(['#......', '#......', '###....', '.......',
+                      '.......', '.......', '.......'])
+        names = ['2nd-eye', '_trace_2nd-eye', '_trace__trace_2nd-eye',
+                 'ordinary', '9' * 96]
+        doc = vector_svg.parse_svg(trace.trace_svg([(name, image) for name in names]))
+        ids = [layer.id for layer in doc.layers]
+        self.assertEqual(ids[:2], ['_trace_2nd-eye', '_trace__trace_2nd-eye'])
+        self.assertEqual(len(set(ids)), len(names))
+        self.assertEqual([trace.layer_name(identifier) for identifier in ids], names)
+        self.assertTrue(all(layer.node.subpaths for layer in doc.layers))
+        for identifier in ('2nd-eye', '_trace_ordinary', '_trace_', 'bad id'):
+            with self.subTest(identifier=identifier), self.assertRaises(ValueError):
+                trace.layer_name(identifier)
+
+    def test_fragmented_masks_visit_starts_once(self):
+        class CountingDict(dict):
+            iterations = 0
+            visited = 0
+
+            def __iter__(self):
+                type(self).iterations += 1
+                for key in super().__iter__():
+                    type(self).visited += 1
+                    yield key
+
+        width, height = 100, 80
+        image = Image.new('L', (width, height))
+        image.putdata([255 if (x + y) % 2 == 0 else 0
+                       for y in range(height) for x in range(width)])
+        expected = trace.trace_svg([('checker', image)])
+        with patch.object(trace, 'dict', CountingDict, create=True):
+            actual = trace.trace_svg([('checker', image)])
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual.count(b'M '), width * height // 2)
+        self.assertEqual(CountingDict.iterations, 1)
+        self.assertEqual(CountingDict.visited, width * height * 2)
+
     def test_layers_geometry_and_topology(self):
         fixtures = [
             ('border', ['###....','###....','.......','.......','.......','.......','.......'], 1),
