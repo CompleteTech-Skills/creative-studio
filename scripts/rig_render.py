@@ -204,7 +204,7 @@ def _decode_rgba(data,size):
         raise RigError('RIG_LIMIT_TEXTURE','Texture exceeds Pillow decoding safeguards.') from exc
     except MemoryError as exc:
         raise RigError('RIG_RENDER_BUDGET','Texture working-memory allocation failed.') from exc
-    except (OSError,ValueError,SyntaxError,zlib.error) as exc:
+    except (OSError,ValueError,SyntaxError,IndexError,zlib.error) as exc:
         raise RigError('RIG_TEXTURE_DECODE','Texture pixels or container cannot be decoded.') from exc
 
 

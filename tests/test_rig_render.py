@@ -39,16 +39,18 @@ def png(rows):
 def texture(*rows):return png(np.array(rows,dtype=np.uint8))
 
 
+def png_chunk(kind,data):
+    return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+
+
 def png16(color,rows,interlace=0,key=None):
     """Two pixels on one row. Use Sub filtering or two Adam7 passes."""
-    def chunk(kind,data):
-        return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
     header=struct.pack('>IIBBBBB',2,1,16,color,0,0,interlace)
     a,b=np.asarray(rows,dtype='>u2').view(np.uint8)
     raw=b'\0'+a.tobytes()+b'\0'+b.tobytes() if interlace else b'\1'+a.tobytes()+(b-a).tobytes()
-    transparency=chunk(b'tRNS',struct.pack('>HHH',*key)) if key else b''
-    return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+transparency+
-            chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b''))
+    transparency=png_chunk(b'tRNS',struct.pack('>HHH',*key)) if key else b''
+    return (b'\x89PNG\r\n\x1a\n'+png_chunk(b'IHDR',header)+transparency+
+            png_chunk(b'IDAT',zlib.compress(raw))+png_chunk(b'IEND',b''))
 
 
 def card_rig(*cards,sampler=NEAREST):
@@ -445,8 +447,11 @@ class RigTextureRenderTests(unittest.TestCase):
         damaged[-13]^=1
         jpeg=io.BytesIO()
         Image.new('RGB',(8,8)).save(jpeg,format='JPEG')
-        for data in (bytes(damaged),good[:33],jpeg.getvalue()[:-8]):
-            with self.subTest(size=len(data)):
+        # Valid CRC, but the profile ends before its compression method.
+        profile=png_chunk(b'iCCP',b'n\0')
+        for index,data in enumerate((bytes(damaged),good[:33],jpeg.getvalue()[:-8],
+                     good[:33]+profile+good[33:],good[:-12]+profile+good[-12:])):
+            with self.subTest(case=index):
                 rig=card_rig((0,data,{}))
                 with self.assertRaises(RigError) as caught:self.render(rig)
                 self.assertEqual(caught.exception.report['code'],'RIG_TEXTURE_DECODE')

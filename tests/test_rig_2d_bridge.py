@@ -79,6 +79,21 @@ class Rig2DBridgeTests(unittest.TestCase):
         with Image.open(restored/restored_job['output_path']) as image:
             np.testing.assert_array_equal(np.asarray(image),np.concatenate(frames,axis=1))
 
+    def test_textured_bridge_preserves_materials_in_import_receipt(self):
+        from test_rig_render import card_rig, texture
+        card=card_rig((0,texture([(255,0,0,128)]),dict(alphaMode='BLEND')))
+        with patch('rig_test_helpers.test_geometry',return_value=card.geometry):
+            self.rig=fixture(self.home,name='textured')
+        result=self.render('textured-base',job='base')
+        info=result['manifest']
+        with Image.open(Path(result['path'])/info['frames'][0]['path']) as image:
+            self.assertTrue(np.any(np.asarray(image)[:,:,3]==128))
+        self.assertIn('baseColorTexture',info['renderer']['materials'])
+        bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],
+                             note='Synthetic textured card for lineage testing.')
+        job=hatch.job_for(hatch.manifest(self.run),'base')
+        self.assertEqual(job['import_receipt']['rig_2d_bridge']['manifest']['renderer'],info['renderer'])
+
     def test_state_import_requires_existing_base_review(self):
         result=self.render('unreviewed-state');before=(self.run/'imagegen-jobs.json').read_bytes()
         with self.assertRaisesRegex(ValueError,'base-review'):

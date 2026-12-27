@@ -56,9 +56,12 @@ The job and receipt must agree on the exact bytes of `pet_request.json`.
 The 2D import receipt retains the complete bridge manifest and original frame
 hashes, so the lineage survives the existing archive/export workflow.
 
-The renderer is the existing native CPU triangle z-buffer: it uses material base
-colors, a fixed ambient/diffuse light and an sRGB output transfer. It does not
-claim texture shading, physically based rendering or Blender equivalence.
+The native CPU triangle renderer applies a fixed ambient and diffuse light
+in linear space and writes sRGB colors. When a material has a base-color
+texture, the renderer multiplies it by the base-color factor and supports
+opaque surfaces, MASK cutouts and BLEND transparency. Untextured materials
+remain opaque. The bridge describes these capabilities in `renderer.materials`.
+It makes no claim of physically based rendering or Blender equivalence.
 `verify` checks exact artifact/source bindings and decoded image dimensions; it
 is not a visual verdict or an independent re-render. Subjective identity, motion,
 style and extraction quality still require the normal review workflow.
