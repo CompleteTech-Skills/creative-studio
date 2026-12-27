@@ -369,9 +369,10 @@ class AssetLibraryTests(unittest.TestCase):
 
         with patch('os.open', recorded_open):
             self.assertEqual(read_source_bytes(self.mesh), payload)
-            # POSIX opens a folder and os.fdopen refuses it; Windows can't open it.
+            before_folder = len(opened)
             with self.assertRaises(RigError) as folder:
                 read_source_bytes(self.root)
+            self.assertEqual(len(opened), before_folder)
             with patch('os.fdopen', side_effect=refused) as stream, self.assertRaises(RigError) as failed:
                 read_source_bytes(self.mesh)
         stream.assert_called_once()
