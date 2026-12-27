@@ -72,6 +72,29 @@ class WindTests(unittest.TestCase):
                         direction=(1, 0, 0), center=(0, 0, 1e16), speed=4)
         self.assertEqual(v, (0, 0, 4))
 
+    def test_vortex_diagonal_resolves_large_nearly_equal_coordinates(self):
+        x = 1e12
+        args = dict(direction=(1, 1, 0), speed=4, time=0)
+        self.assertEqual(sample_wind('radial_vortex', position=(x, x + .003, 0),
+                                     **args), (0, 0, 4))
+        # A single step is still within the two half-step rounding bounds.
+        step = math.ulp(x)
+        self.assertEqual(sample_wind('radial_vortex', position=(x, x + step, 0),
+                                     **args), (0, 0, 0))
+        self.assertEqual(sample_wind('radial_vortex', position=(x, x - 2*step, 0),
+                                     **args), (0, 0, -4))
+
+    def test_vortex_cancellation_preserves_tangent_and_falloff(self):
+        # The small center disappears if subtracted in floating point first.
+        x = 1e12
+        delta = math.ulp(x) / 4
+        args = dict(direction=(1, 2, 3), speed=4, time=0, falloff=100)
+        large = sample_wind('radial_vortex', position=(x, 2*x, 3*x + .125),
+                            center=(delta, 0, 0), **args)
+        small = sample_wind('radial_vortex', position=(-delta, 0, .125), **args)
+        for actual, expected in zip(large, small):
+            self.assertAlmostEqual(actual, expected, places=12)
+
     def test_smooth_seeded_variation_and_spatial_change(self):
         for kind in ('gusting_wind', 'turbulence_noise'):
             args = dict(direction=(1, 2, 3), speed=3, amplitude=2, period=4, seed=71)

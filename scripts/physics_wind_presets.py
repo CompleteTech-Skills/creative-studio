@@ -11,6 +11,7 @@ incommensurate harmonics do not repeat after one period. ``amplitude`` is in
 m/s and the spatial harmonic scale is one metre. These are kinematic samples,
 not forces or a solver integration.
 """
+from fractions import Fraction
 import hashlib
 import math
 
@@ -53,6 +54,34 @@ def _harmonic(seed, channel, position, time, period):
                for index, (rate, weight, wave) in enumerate(zip(rates, weights, waves)))
 
 
+def _vortex_velocity(direction, norm, position, center, speed, falloff):
+    # Subtraction and normalization can both lose the small transverse
+    # displacement. Form the determinants exactly from the supplied floats.
+    axis = tuple(map(Fraction, direction))
+    offset = tuple(Fraction(p) - Fraction(c) for p, c in zip(position, center))
+    error = tuple((Fraction(math.ulp(p)) + Fraction(math.ulp(c))) / 2
+                  for p, c in zip(position, center))
+    tangent = []
+    on_axis = True
+    for i, j in ((1, 2), (2, 0), (0, 1)):
+        component = axis[i] * offset[j] - axis[j] * offset[i]
+        tangent.append(component)
+        # Only input rounding in these two coordinates can mask this component.
+        if abs(component) > abs(axis[i]) * error[j] + abs(axis[j]) * error[i]:
+            on_axis = False
+    if on_axis:
+        return (0.0, 0.0, 0.0)
+
+    # Scale before converting back to floats so the raw products need not fit.
+    scale = max(map(abs, tangent))
+    scaled = tuple(float(v / scale) for v in tangent)
+    length = math.hypot(*scaled)
+    if falloff:
+        distance = scale * Fraction(length) / Fraction(norm)
+        speed = float(Fraction(speed) / (1 + Fraction(falloff) * distance))
+    return tuple(speed * (v / length) for v in scaled)
+
+
 def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
                 falloff=0, amplitude=1, period=1, seed=0):
     """Sample one of steady_breeze, gusting_wind, radial_vortex, turbulence_noise.
@@ -65,11 +94,10 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
         raise ValueError('unknown wind preset')
     p = _vector(position, 'position')
     origin = _vector(center, 'center')
-    axis = _vector(direction, 'direction')
-    norm = math.hypot(*axis)
+    direction = _vector(direction, 'direction')
+    norm = math.hypot(*direction)
     if not math.isfinite(norm) or norm == 0:
         raise ValueError('direction must be finite and nonzero')
-    axis = tuple(x / norm for x in axis)
     time = _number(time, 'time')
     speed = _number(speed, 'speed')
     amplitude = _number(amplitude, 'amplitude')
@@ -79,33 +107,18 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
         raise ValueError('speed, amplitude and falloff must be nonnegative and period positive')
     if not isinstance(seed, int) or isinstance(seed, bool):
         raise ValueError('seed must be an integer')
-    offset = tuple(x - y for x, y in zip(p, origin))
     if preset == 'radial_vortex':
-        # The cross product can retain rounding noise even for a collinear offset.
-        x, y, z = axis
-        a, b, c = offset
-        tangent = (y*c-z*b, z*a-x*c, x*b-y*a)
-        distance = math.hypot(*tangent)
-        # Allow for coordinate rounding and relative error in subtraction,
-        # normalization and multiplication. Project each bound only into
-        # the cross-product components that use that coordinate.
-        relative_error = 8 * math.ulp(1.0)
-        ea, eb, ec = (math.ulp(v) / 2 + math.ulp(o) / 2 + relative_error * abs(d)
-                      for v, o, d in zip(p, origin, offset))
-        if (abs(tangent[0]) <= abs(y)*ec + abs(z)*eb and
-                abs(tangent[1]) <= abs(z)*ea + abs(x)*ec and
-                abs(tangent[2]) <= abs(x)*eb + abs(y)*ea):
-            return (0.0, 0.0, 0.0)
-        velocity = tuple(speed * v / distance for v in tangent)
+        return _vortex_velocity(direction, norm, p, origin, speed, falloff)
+
+    axis = tuple(x / norm for x in direction)
+    distance = math.dist(p, origin)
+    if preset == 'gusting_wind':
+        gust = amplitude * _harmonic(seed, 0, p, time, period)
+        velocity = tuple((speed + gust) * v for v in axis)
+    elif preset == 'turbulence_noise':
+        velocity = tuple(speed * v + amplitude * _harmonic(seed, i, p, time, period)
+                         for i, v in enumerate(axis))
     else:
-        distance = math.hypot(*offset)
-        if preset == 'gusting_wind':
-            gust = amplitude * _harmonic(seed, 0, p, time, period)
-            velocity = tuple((speed + gust) * v for v in axis)
-        elif preset == 'turbulence_noise':
-            velocity = tuple(speed * v + amplitude * _harmonic(seed, i, p, time, period)
-                             for i, v in enumerate(axis))
-        else:
-            velocity = tuple(speed * v for v in axis)
+        velocity = tuple(speed * v for v in axis)
     attenuation = 1 / (1 + falloff * distance) if falloff else 1
     return tuple(v * attenuation for v in velocity)
