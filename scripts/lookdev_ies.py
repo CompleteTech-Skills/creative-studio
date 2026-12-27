@@ -83,10 +83,15 @@ class Photometry:
     def luminous_flux(self):
         """Integrate the interpolated distribution over the sphere, in lumens."""
         vertical = self.vertical_angles
+        # Scale by an exact power of two so even a subnormal final flux
+        # retains full precision during integration. MAX_VALUE leaves
+        # ample headroom for the scaled sums and angular widths.
+        scale = 2.0**128
         integrated = []
         for row in self.candela:
             parts = []
             for a, b, va, vb in zip(vertical, vertical[1:], row, row[1:]):
+                va, vb = va * scale, vb * scale
                 half = math.radians(b - a) / 2
                 if a + (b - a) / 2 > 90:
                     pole_distance = math.radians(180 - b) + half
@@ -104,11 +109,12 @@ class Photometry:
                 parts.append((va + vb) * sin_mid * math.sin(half) + slope_term)
             integrated.append(math.fsum(parts))
         if len(integrated) == 1:
-            return 2 * math.pi * integrated[0]
+            return integrated[0] * (2 * math.pi / scale)
         h = self.horizontal_angles
         factor = {90: 4, 180: 2, 360: 1}[h[-1]]
-        return factor * math.fsum(math.radians((b - a) * (x + y)) / 2
-                                  for a, b, x, y in zip(h, h[1:], integrated, integrated[1:]))
+        total = math.fsum((b - a) * (x + y)
+                          for a, b, x, y in zip(h, h[1:], integrated, integrated[1:]))
+        return total * (factor * math.pi / 360 / scale)
 
 
 def parse_ies(text):

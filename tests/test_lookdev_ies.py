@@ -150,6 +150,22 @@ class IESTests(unittest.TestCase):
         expected = 4 * math.radians(1e100 * 5e-324)
         self.assertAlmostEqual(data.luminous_flux() / expected, 1.0, places=14)
 
+    def test_subnormal_horizontal_flux(self):
+        data = parse_ies(fixture(horizontal='0 5e-324 90', counts='3 3',
+                                 samples='40 40 40 0 0 0 0 0 0'))
+        self.assertEqual(data.luminous_flux(), 3 * math.ulp(0.0))
+
+        # A plateau and a ramp together span 1.5 steps at full intensity.
+        data = parse_ies(fixture(horizontal='0 5e-324 1e-323 90', counts='3 4',
+                                 samples='5 5 5 5 5 5 0 0 0 0 0 0'))
+        self.assertEqual(data.luminous_flux(), math.ulp(0.0))
+
+    def test_subnormal_polar_flux(self):
+        # The ramp integrates to pi/3 times the squared width in radians
+        # to leading order, about 0.65 times the smallest positive float.
+        data = parse_ies(fixture(vertical='0 1e-160 90', samples='1 0 0'))
+        self.assertEqual(data.luminous_flux(), math.ulp(0.0))
+
     def test_numeric_underflow(self):
         for value in ('-1e-330', '1e-330'):
             with self.subTest(value=value), self.assertRaises(ValueError):
