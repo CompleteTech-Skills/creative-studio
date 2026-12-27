@@ -1077,14 +1077,14 @@ class _Builder:
             raise _InvalidClip('unsupported condition')
         inherited, own = _style(element, parent, self.rules, self.entries)
         matrix, origin = self.matrix(element, own)
+        if not root and (own['display'] == 'none' or
+                         element.tag in SHAPES and inherited['visibility'] != 'visible'):
+            return Group(None, None, matrix, origin, 1, (), None)
         nested = self.clip_reference(own['clip-path'])
-        if not root and own['display'] == 'none':
-            return Group(None, None, matrix, origin, 1, (), nested)
         if root or element.tag in GROUPS:
-            children = tuple(self.clip_node(child, inherited) for child in element.children)
+            children = tuple(self.clip_node(child, inherited) for child in element.children
+                             if not (child.namespace == SVG_NS and child.tag in ('title', 'desc', 'metadata')))
             return Group(element.attributes.get('id'), None, matrix, origin, 1, children, nested)
-        if inherited['visibility'] != 'visible':
-            return Group(None, None, matrix, origin, 1, (), nested)
         subpaths = _basic_shape(element, self.size, LIMITS['segments'] - self.segments)
         self.segments += sum(len(path.segments) + 1 for path in subpaths)
         rule = inherited['clip-rule'].lower()
@@ -1523,6 +1523,78 @@ class _Canvas:
         ink.putalpha(Image.frombytes('L', size, bytes(mask)))
         image.alpha_composite(ink, (low, top))
 
+    def paint_pair(self, image, fill_edges, fill, rule, stroke_edges, stroke, opacity, clips):
+        """Composite both paints at each scanline before averaging pixel coverage."""
+        sets = (fill_edges, stroke_edges)
+        edges = fill_edges + stroke_edges
+        if not edges:
+            return
+        top = min(edge[0] for edge in edges) // SAMPLES
+        bottom = (max(edge[1] for edge in edges) - 1) // SAMPLES + 1
+        self.spend('rows', bottom - top)
+        self.spend('crossings', sum(edge[1] - edge[0] for edge in edges))
+        right = self.width * 256
+        active = [[], []]
+        following = [0, 0]
+        af, ast = fill.opacity * opacity, stroke.opacity * opacity
+        colors = ((*(c * af for c in fill.color), af),
+                  (*(c * ast for c in stroke.color), ast),
+                  (*(stroke.color[i] * ast + fill.color[i] * af * (1 - ast) for i in range(3)),
+                   ast + af * (1 - ast)))
+        for row in range(top, bottom):
+            begin, stop = row * SAMPLES, (row + 1) * SAMPLES
+            for i in range(2):
+                while following[i] < len(sets[i]) and sets[i][following[i]][0] < stop:
+                    active[i].append(sets[i][following[i]])
+                    following[i] += 1
+            changes = defaultdict(lambda: [0.0] * 4)
+            for sample in range(begin, stop):
+                events = []
+                clip_intervals = [(0, right)]
+                for clip in clips:
+                    clip_intervals = self.intersect(clip_intervals, self.clip_spans(clip, sample, right))
+                    if not clip_intervals:
+                        break
+                if not clip_intervals:
+                    continue
+                for i, edge_set in enumerate(active):
+                    crossings = sorted((int(min(right, max(0, x + (sample - first) * slope)) + .5) << 1) + winding
+                                       for first, last, x, slope, winding in edge_set if first <= sample < last)
+                    spans = [(a >> 1, b >> 1) for a, b in _spans(crossings, rule if i == 0 else 'nonzero')]
+                    for left, end in self.intersect(spans, clip_intervals):
+                        events.extend(((left, i, 1), (end, i, -1)))
+                events.sort()
+                counts = [0, 0]
+                previous = 0
+                for x, i, delta in events:
+                    if previous < x and (counts[0] or counts[1]):
+                        color = colors[2 if counts[0] and counts[1] else 0 if counts[0] else 1]
+                        for pos, weight in ((previous >> 8, 256 - (previous & 255)),
+                                            ((previous >> 8) + 1, previous & 255),
+                                            (x >> 8, -(256 - (x & 255))),
+                                            ((x >> 8) + 1, -(x & 255))):
+                            for channel in range(4):
+                                changes[pos][channel] += weight * color[channel]
+                    counts[i] += delta
+                    previous = x
+            for i in range(2):
+                active[i] = [edge for edge in active[i] if edge[1] > stop]
+            if not changes:
+                continue
+            low, high = min(changes), min(self.width, max(changes))
+            if low >= high:
+                continue
+            self.spend('painted_pixels', high - low)
+            pixels = bytearray()
+            values = [0.0] * 4
+            for x in range(low, high):
+                values = [a + b for a, b in zip(values, changes.get(x, (0, 0, 0, 0)))]
+                alpha = max(0, min(255, int(values[3] * 255 / (256 * SAMPLES) + .5)))
+                rgb = [max(0, min(255, int(v / values[3] + .5))) if alpha and values[3] > 0 else 0
+                       for v in values[:3]]
+                pixels.extend((*rgb, alpha))
+            image.alpha_composite(Image.frombytes('RGBA', (high - low, 1), bytes(pixels)), (low, row))
+
     def fade(self, image, opacity):
         image.putalpha(image.getchannel('A').point([int(value * opacity + .5) for value in range(256)]))
 
@@ -1605,6 +1677,13 @@ class _Canvas:
         if isinstance(node, Group):
             for child in node.children:
                 self.draw(image, child, matrix, opacity, clips)
+            return
+        if clips and node.fill and node.stroke:
+            contours = (flatten(subpath, matrix, _canvas=self)[0] for subpath in node.subpaths)
+            fill_edges = self.edges(contours, matrix)
+            pieces = (piece for subpath in node.subpaths for piece in _stroke_pieces(self, subpath, node.stroke, matrix))
+            self.paint_pair(image, fill_edges, node.fill, node.fill_rule, self.edges(pieces, matrix, True),
+                            node.stroke, opacity, clips)
             return
         if node.fill:
             contours = (flatten(subpath, matrix, _canvas=self)[0] for subpath in node.subpaths)

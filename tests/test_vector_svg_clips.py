@@ -11,6 +11,52 @@ def document(body):
 
 
 class ClipTests(unittest.TestCase):
+    def test_hidden_clip_children_do_not_resolve_references(self):
+        for attr in ('visibility="hidden"', 'display="none"'):
+            with self.subTest(attr=attr):
+                doc = document('<defs><clipPath id="c"><rect width="5" height="10"/>'
+                               f'<circle {attr} clip-path="url(#missing)" r="2"/>'
+                               '</clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/>')
+                self.assertFalse(omitted(doc))
+                self.assertEqual([rasterize(doc).getpixel((x, 5))[3] for x in (2, 7)], [255, 0])
+
+        doc = document('<defs><clipPath id="c"><g visibility="hidden"><rect visibility="visible" '
+                       'width="5" height="10"/></g></clipPath></defs>'
+                       '<rect width="10" height="10" clip-path="url(#c)"/>')
+        self.assertEqual(rasterize(doc).getpixel((2, 5))[3], 255)
+
+    def test_clip_metadata_does_not_change_silhouette(self):
+        def make(extra):
+            return document(f'<defs><clipPath id="c">{extra}<rect width="5" height="10"/>'
+                            '</clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/>')
+        plain = make('')
+        decorated = make('<title>Frame</title><desc>description</desc><metadata>data</metadata>')
+        self.assertEqual(omitted(decorated), omitted(plain))
+        self.assertEqual(rasterize(decorated).tobytes(), rasterize(plain).tobytes())
+        for extra in ('<text>text</text>', '<use href="#x"/>'):
+            self.assertIn('clip-path', [item.feature for item in omitted(make(extra))])
+
+    def test_fill_and_stroke_share_clipped_coverage(self):
+        doc = document('<defs><clipPath id="c"><rect x="0.5" width="9.5" height="10"/>'
+                       '</clipPath></defs><rect width="10" height="10" stroke="black" '
+                       'stroke-width="2" clip-path="url(#c)"/>')
+        self.assertEqual(rasterize(doc).getpixel((0, 5)), (0, 0, 0, 128))
+
+    def test_clipped_paints_mix_in_order_before_averaging(self):
+        doc = document('<defs><clipPath id="c"><rect x="0.5" width="9.5" height="10"/>'
+                       '</clipPath></defs><rect width="10" height="10" fill="red" '
+                       'stroke="blue" stroke-opacity="0.5" stroke-width="2" clip-path="url(#c)"/>')
+        image = rasterize(doc)
+        self.assertEqual(image.getpixel((0, 5)), (128, 0, 128, 128))
+        self.assertEqual(image.getpixel((2, 5)), (255, 0, 0, 255))
+        self.assertEqual(image.getpixel((9, 5)), (128, 0, 128, 255))
+
+    def test_clipped_disjoint_fill_and_stroke_are_averaged(self):
+        doc = document('<defs><clipPath id="c"><rect width="10" height="10"/>'
+                       '</clipPath></defs><rect x="1" y="1" width="5" height="8" fill="red" '
+                       'stroke="blue" stroke-width="1" clip-path="url(#c)"/>')
+        self.assertEqual(rasterize(doc).getpixel((1, 5)), (128, 0, 128, 255))
+
     def test_frame_and_empty(self):
         doc = document('<defs><clipPath id="c"><rect x="2" y="2" width="4" height="4"/></clipPath><clipPath id="e"/></defs><g clip-path="url(#c)"><rect width="10" height="10" fill="red"/><rect width="10" height="10" fill="blue"/></g><rect width="10" height="10" clip-path="url(#e)"/>')
         self.assertFalse(omitted(doc))
