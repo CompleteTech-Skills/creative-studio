@@ -107,4 +107,26 @@ head = rasterize(document, 'head', width=1024)
 ```
 
 `document.layers` holds the parsed groups and shapes: transforms, paints, and paths as absolute lines
-and cubic Beziers. Shapes and groups expose an optional `clip` record. `flatten()` turns one path into points for a given scale.
+and cubic Beziers. Shapes and groups expose an optional `clip` record. `flatten()` turns one
+path into points for a given scale.
+
+## Propose a character decomposition
+
+The Python adapter creates a new pending decomposition from visible top-level layers:
+
+```python
+from vector_svg_decomp import convert_svg
+
+manifest = convert_svg('hero.svg', 'output/hero-decomposition')
+```
+
+Optional `width`, `height` and `dpi` follow the renderer's size rules. Each visible layer
+proposes a binary ownership mask on the full canvas, in paint order. The decomposition
+uses frontmost ownership and the flattened render's pixels, including partial alpha. It
+rejects unsupported visible features, empty layers and proposals with no visible owned
+pixels. Layer names and pivots are suggestions, not semantic or artistic approval. An
+explicit layer transform origin maps to source pixels when it lies on the canvas;
+otherwise the center of the layer's rendered bounds is used. The SVG SHA-256 is stored
+in `extensions.vector_svg.sha256`; the package archives the flattened PNG as its source,
+not the SVG file. Keep the original SVG separately. Review the pending components and
+pivots through the normal decomposition workflow.

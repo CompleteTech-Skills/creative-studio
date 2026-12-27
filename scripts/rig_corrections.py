@@ -3,9 +3,9 @@ from __future__ import annotations
 from copy import deepcopy
 import numpy as np
 from rig_contracts import validate_contract
-from rig_errors import atomic_json, object_hash, require, safe_path, sha256
+from rig_errors import atomic_json, job_lock, object_hash, require, safe_path, sha256
 from rig_jobs import next_version, save_rig
-from rig_models import rig_signature
+from rig_models import load_rig, rig_signature
 from rig_skeleton import skeleton_from_heads, validate_skeleton
 from rig_ik import validate_controllers
 from rig_skinning import edit_weights, copy_weights, smooth_weights, validate_skin
@@ -26,6 +26,21 @@ def validate_correction_binding(rig, correction):
 
 
 def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None):
+    """Apply a bound correction; previews use only the supplied in-memory rig.
+
+    Persisted corrections must also bind the current saved rig under its writer lock.
+    """
+    if not persist:
+        return _apply_rig_corrections(rig, correction, persist=False, resolve_template=resolve_template)
+    require(rig.root is not None, 'RIG_RUN', 'The rig needs a run directory.')
+    with job_lock(rig.root):
+        validate_correction_binding(rig, correction)
+        validate_correction_binding(load_rig(rig.root), correction)
+        return _apply_rig_corrections(rig, correction, resolve_template=resolve_template)
+
+
+def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None):
+    """Shared implementation; persisted callers must already hold the job lock."""
     validate_correction_binding(rig, correction)
     result=deepcopy(rig);skeleton_changed=False;invalidated=[]
     specs=[];evidence={}
