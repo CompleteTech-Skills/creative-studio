@@ -56,7 +56,8 @@ def validate_animation(rig: RigAsset, clip: dict) -> dict:
         for start, end in intervals.setdefault(contact['chain'], []):
             require(max(start, contact['start']) >= min(end, contact['end']), 'RIG_CONTACT_CONFLICT', 'One limb cannot have overlapping contact targets.')
         intervals[contact['chain']].append((contact['start'], contact['end']))
-    require(all(float(e['time']) <= float(clip['duration']) for e in clip['events']), 'RIG_EVENT_TIME', 'Animation event exceeds its clip duration.')
+    require(all(e['time'] <= clip['duration'] and float(e['time']) <= float(clip['duration'])
+                for e in clip['events']), 'RIG_EVENT_TIME', 'Animation event exceeds its clip duration.')
     return dict(tracks=len(seen), keyframes=keys, contacts=len(clip['contacts']))
 
 

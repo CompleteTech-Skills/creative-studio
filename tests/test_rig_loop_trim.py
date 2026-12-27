@@ -103,12 +103,17 @@ class RootMotionTests(unittest.TestCase):
                     self.assertEqual(evaluate_animation(self.rig, clip, time)['events'], expected)
 
     def test_event_beyond_duration_at_json_precision(self):
-        for time, duration in ((np.float32(4.3), 4.3), (4.2, np.float32(4.2))):
+        for time, duration in ((np.float32(4.3), 4.3), (4.2, np.float32(4.2)),
+                               (Decimal('1.00000000000000001'), 1.0),
+                               (1.0, Decimal('0.99999999999999999'))):
             with self.subTest(time=time, duration=duration):
                 marker = dict(schema_version=1, time=time, type='marker', target=self.root)
                 self.clip.update(duration=duration, events=[marker])
                 with self.assertRaises(RigError) as caught:
                     validate_animation(self.rig, self.clip)
+                self.assertEqual(caught.exception.report['code'], 'RIG_EVENT_TIME')
+                with self.assertRaises(RigError) as caught:
+                    extract_root_motion(self.rig, self.clip)
                 self.assertEqual(caught.exception.report['code'], 'RIG_EVENT_TIME')
 
     def test_nonfinite_horizontal_samples_rejected_before_extraction(self):
