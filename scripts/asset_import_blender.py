@@ -20,8 +20,18 @@ MAX_LOG_BYTES = 128 * 1024
 
 def _run(executable, mode, root, limits, byte_limit, deadline, check_cancelled):
     """Run one stage with a shared wall deadline and kernel-measured peak resident usage."""
-    remaining = deadline - time.monotonic()
-    require(remaining > 0, 'ASSET_BLENDER_TIMEOUT', 'Blender fixture deadline expired.')
+    def check_deadline(*, retryable=True):
+        require(time.monotonic() < deadline, 'ASSET_BLENDER_TIMEOUT', 'Blender fixture deadline expired.',
+                retryable=retryable)
+
+    def check_stage():
+        check_deadline()
+        if check_cancelled is not None:
+            check_cancelled()
+            # Caller code may have consumed the rest of the shared budget.
+            check_deadline()
+
+    check_deadline(retryable=False)
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
     env.update(HOME=str(root), TMPDIR=str(root), BLENDER_USER_RESOURCES=str(root),
                OMP_NUM_THREADS='2', OPENBLAS_NUM_THREADS='2')
@@ -37,8 +47,7 @@ def _run(executable, mode, root, limits, byte_limit, deadline, check_cancelled):
     log = root / f'{mode}.log'
     start = time.monotonic()
     with log.open('xb') as output:
-        if check_cancelled is not None:
-            check_cancelled()
+        check_stage()
         process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
                                    stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
         owned = True
@@ -55,10 +64,7 @@ def _run(executable, mode, root, limits, byte_limit, deadline, check_cancelled):
                     owned = False
                     process.returncode = os.waitstatus_to_exitcode(status)
                     break
-                if check_cancelled is not None:
-                    check_cancelled()
-                if time.monotonic() >= deadline:
-                    raise RigError('ASSET_BLENDER_TIMEOUT', 'Blender fixture deadline expired.', retryable=True)
+                check_stage()
                 require(log.stat().st_size <= MAX_LOG_BYTES, 'ASSET_BLENDER_LOG', 'Blender log is too large.')
                 time.sleep(.02)
         finally:
@@ -70,8 +76,7 @@ def _run(executable, mode, root, limits, byte_limit, deadline, check_cancelled):
                         pass
             finally:
                 process.wait()
-    require(time.monotonic() < deadline, 'ASSET_BLENDER_TIMEOUT', 'Blender fixture deadline expired.',
-            retryable=True)
+    check_deadline()
     require(usage is not None and usage.ru_maxrss > 0, 'ASSET_BLENDER_RSS',
             'Blender child did not provide a measured peak resident size.')
     peak = usage.ru_maxrss * 1024  # Linux reports KiB.

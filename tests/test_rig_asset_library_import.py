@@ -17,6 +17,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
+import asset_import_blender
 from asset_library import AssetLibrary
 from asset_library_import import ImportPipeline, resolve_import
 from rig_errors import RigError
@@ -39,6 +40,60 @@ STATIC_OBJ = (b'# exact source with CRLF and tab indentation\r\n'
               b'vt 0 0\r\nvt 1 0\r\nvt 1 1\r\nvt 0 1\r\nvt 0.25 0.5\r\n'
               b'vn 0 0 1\r\ns off\r\n'
               b'f 1/1/1 2/2/1 3/3/1\r\nf -4/5/1 -2/3/1 -1/4/1\r\n')
+
+
+class BlenderDeadlineTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.clock = self.enterContext(patch.object(asset_import_blender, 'time'))
+        self.clock.monotonic.return_value = 9.95
+        self.system = self.enterContext(patch.object(asset_import_blender, 'os'))
+        self.system.wait4.return_value = (0, 0, None)
+        self.launch = self.enterContext(patch.object(asset_import_blender.subprocess, 'Popen'))
+
+    def assert_timeout(self, check_cancelled):
+        limits = dict(memory_bytes=512 * 1024**2, timeout_seconds=10)
+        with self.assertRaises(RigError) as error:
+            asset_import_blender._run('blender', 'reopen', self.root, limits, 4096, 10, check_cancelled)
+        self.assertEqual(error.exception.report['code'], 'ASSET_BLENDER_TIMEOUT')
+
+    def test_slow_prelaunch_check_exhausts_shared_deadline(self):
+        def slow_check():
+            self.clock.monotonic.return_value = 10.05
+            return False
+
+        self.assert_timeout(slow_check)
+        self.launch.assert_not_called()
+
+    def test_expired_live_child_is_reaped_before_another_check(self):
+        def still_running(pid, flags):
+            self.clock.monotonic.return_value = 10
+            return 0, 0, None
+
+        self.system.wait4.side_effect = still_running
+        checks = []
+
+        def check():
+            checks.append(self.clock.monotonic())
+            return False
+
+        self.assert_timeout(check)
+        self.assertEqual(checks, [9.95])
+        self.system.killpg.assert_called_once()
+        self.launch.return_value.wait.assert_called_once_with()
+
+    def test_slow_live_check_times_out_without_sleeping(self):
+        def check():
+            if self.system.wait4.called:
+                self.clock.monotonic.return_value = 10.05
+            return False
+
+        self.assert_timeout(check)
+        self.clock.sleep.assert_not_called()
+        self.system.killpg.assert_called_once()
+        self.launch.return_value.wait.assert_called_once_with()
 
 
 class ObjTriangulationTests(unittest.TestCase):
