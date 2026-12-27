@@ -93,6 +93,16 @@ class DependencyDocumentTests(unittest.TestCase):
         listed = set(re.findall(r'HATCH_\w+', ' '.join(row[1] for row in rows)))
         self.assertEqual(listed, switches)
 
+    def test_lookdev_style_switch_documents_native_setup(self):
+        workflow = ".github/workflows/lookdev-styles.yml"
+        row = next((line for line in self.gates.splitlines()
+                    if line.startswith("| `HATCH_LOOKDEV_STYLE_TEST` |")), "")
+        self.assertIn(f"]({workflow})", row)
+        setup = row.split("|")[3]
+        decoder = re.search(r"OpenEXR==[0-9.]+", read(workflow)).group()
+        for requirement in ("HATCH_BLENDER", "HATCH_LOOKDEV_BLENDER_PYTHONPATH", decoder):
+            self.assertIn(f"`{requirement}`", setup)
+
     def test_gate_environments_and_required_options(self):
         rows = [line.split('|') for line in self.gates.splitlines() if line.startswith('|')]
         for gate in ('compatibility', 'schema-math', 'skinning', 'animation-ik',
@@ -101,11 +111,12 @@ class DependencyDocumentTests(unittest.TestCase):
                        'python scripts/test_rig_gate.py ' + gate in row[3])
             expected = 'requirements-delivery.txt' if gate == 'compatibility' else 'requirements-rig-test.txt'
             self.assertIn(expected, row[2])
-        for scope, requirement in [('2d', 'requirements-delivery.txt'), ('all', 'requirements-rig-test.txt')]:
+        for scope, requirement in [('2d', 'requirements-delivery.txt'), ('all', 'requirements-render3d-test.txt')]:
             row = next(row for row in rows if '--test-scope ' + scope in '|'.join(row))
             self.assertIn(requirement, row[2])
             self.assertIn('--tests', row[3])
             self.assertIn('--destination', row[3])
+        self.assertIn('-r requirements-rig-test.txt', read('requirements-render3d-test.txt'))
         model = next(row for row in rows if 'test_model3d_' in '|'.join(row))
         self.assertIn('requirements-rig-test.txt', model[2])
         self.assertIn('test_model3d_*.py', model[3])
@@ -126,7 +137,7 @@ class DependencyDocumentTests(unittest.TestCase):
         self.assertIn('`tests/optional/`', self.gates)
         for workflow in ('rig-3d.yml', 'lookdev-pbr.yml', 'physics-backends.yml',
                          'scene3d-service.yml', 'silent-video.yml', 'decomposition-analysis.yml',
-                         'atomic-windows.yml'):
+                         'render3d-verification.yml', 'atomic-windows.yml'):
             self.assertIn('.github/workflows/' + workflow, self.gates)
         for command in ('generate_schemas.py', 'generate_rig_templates.py'):
             self.assertIn('python scripts/' + command + ' --check', self.gates)

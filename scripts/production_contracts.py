@@ -6,7 +6,7 @@ Its public data model is versioned independently of legacy hatch-pet manifests.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import copy
 import hashlib
 import json
@@ -16,7 +16,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from asset_contracts import MAX_SOURCE_PIXELS, MAX_WORK_BYTES
+from asset_contracts import LocationError, MAX_SOURCE_PIXELS, MAX_WORK_BYTES
+from production_render import open_regular_file, path_free_errors, resolve_existing
 from rig_errors import open_payload_at, owned_directory_fd
 
 SCHEMA_VERSION = 1
@@ -334,13 +335,13 @@ def safe_path(root, relative, *, must_exist=True):
     if (not isinstance(relative, str) or not 0 < len(relative) <= 1024 or
             '\\' in relative or ':' in relative or relative.startswith('/') or
             any(part in ('', '.', '..') for part in relative.split('/'))):
-        raise ValueError('asset path must be a portable relative path without traversal: ' + repr(relative))
+        raise LocationError('asset path must be a portable relative path without traversal')
     root = Path(root).resolve()
     path = root
     for part in relative.split('/'):
         path = path / part
         if path.is_symlink():
-            raise ValueError('asset path must not traverse a symlink: ' + relative)
+            raise LocationError('asset path must not traverse a symlink: ' + relative)
     if must_exist and not path.is_file():
         raise ValueError('missing dependency: ' + relative + '; restore or import the exact referenced file')
     return path
@@ -812,19 +813,26 @@ def _walk_refs(value, label='source'):
             yield from _walk_refs(item, f'{label}[{index}]')
 
 
-def load_project(path, verify_hashes=True, *, allow_missing_assets=False):
+def load_project(path, verify_hashes=True, *, allow_missing_assets=False, manifest_only=False):
     """Load portable manifests; diagnostic mode records stale/missing leaf assets.
 
     The bundle includes the SHA-256 of the project manifest bytes it parsed.
     Structural errors, unsafe paths and conflicting hash declarations always fail.
     Referenced cast, clip and scene manifests are required even in diagnostic mode.
+    Use manifest_only when the caller explicitly identifies the manifest file.
     """
     if verify_hashes and allow_missing_assets:
         raise ValueError('allow_missing_assets requires diagnostic verify_hashes=False')
-    path = Path(path).resolve()
-    if path.is_dir():
+    path = Path(path)
+    manifest_label = path.name if manifest_only else None
+    if manifest_only:
+        path = path_free_errors(manifest_label + ' cannot be read')(resolve_existing)(path)
+    else:
+        path = path.resolve()
+    if not manifest_only and path.is_dir():
         path /= 'project.json'
-    return _load_project(path.parent, path.name, verify_hashes, allow_missing_assets)
+    return _load_project(path.parent, path.name, verify_hashes, allow_missing_assets,
+                         manifest_label=manifest_label)
 
 
 def load_project_at(root_fd, *, expected_project_sha256=None):
@@ -838,21 +846,24 @@ def load_project_at(root_fd, *, expected_project_sha256=None):
                              open_file=lambda name: open_payload_at(descriptor, name, profile='scene3d'))
 
 
-def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=None, expected_project_sha256=None):
-    def read_manifest(target, expected_sha256=None):
-        if open_file is None:
-            payload = _manifest_bytes(target)
-        else:
-            with open_file(target) as (stream, info):
-                if info.st_size > MAX_MANIFEST_BYTES:
-                    raise ValueError('manifest exceeds 16 MiB: ' + target)
-                payload = stream.read(MAX_MANIFEST_BYTES + 1)
-                if len(payload) != info.st_size:
-                    raise ValueError('manifest size changed while reading: ' + target)
+def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=None,
+                  expected_project_sha256=None, manifest_label=None):
+    def open_source(target, label):
+        return open_regular_file(target, label) if open_file is None else open_file(target)
+
+    def read_manifest(target, expected_sha256=None, *, label=None):
+        if label is None:
+            label = target if root is None else target.relative_to(root).as_posix()
+        with open_source(target, label) as (stream, info):
+            if info.st_size > MAX_MANIFEST_BYTES:
+                raise ValueError('manifest exceeds 16 MiB: ' + label)
+            payload = stream.read(MAX_MANIFEST_BYTES + 1)
+            if len(payload) != info.st_size:
+                raise ValueError('manifest size changed while reading: ' + label)
         digest = hashlib.sha256(payload).hexdigest()
         if expected_sha256 is not None and digest != expected_sha256:
-            _fail(str(target), 'manifest hash differs from the verified snapshot bytes')
-        return _decode_manifest(payload, str(target)), digest
+            _fail(label, 'manifest hash differs from the verified snapshot bytes')
+        return _decode_manifest(payload, label), digest
 
     def bounded_hash(stream, size, label):
         if size > MAX_SOURCE_BYTES:
@@ -870,29 +881,26 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
         return digest.hexdigest()
 
     def inspect_bytes(target, label, relative):
-        if open_file is None:
-            size = target.stat().st_size
-            if size > MAX_SOURCE_BYTES:
+        with open_source(target, relative) as (stream, info):
+            if open_file is None and info.st_size > MAX_SOURCE_BYTES:
                 _fail(label, 'source exceeds 64 MiB encoded-file bound: ' + relative)
-            return size, file_sha(target)
-        with open_file(target) as (stream, info):
             return info.st_size, bounded_hash(stream, info.st_size, relative)
 
-    def image_input(target, relative):
-        if open_file is None:
-            return nullcontext(target)
-        return checked_image_stream(target, relative)
-
     @contextmanager
-    def checked_image_stream(target, relative):
-        with open_file(target) as (stream, info):
-            record = inventory[relative]
-            if info.st_size != record['bytes'] or bounded_hash(stream, info.st_size, relative) != record['sha256']:
-                _fail(relative, 'encoded image bytes changed before validation')
-            stream.seek(0)
+    def image_input(target, relative):
+        with open_source(target, relative) as (stream, info):
+            if open_file is not None:
+                record = inventory[relative]
+                if info.st_size != record['bytes'] or bounded_hash(stream, info.st_size, relative) != record['sha256']:
+                    _fail(relative, 'encoded image bytes changed before validation')
+                stream.seek(0)
             yield stream
 
-    project, project_digest = read_manifest(root / name if open_file is None else name, expected_project_sha256)
+    project_path = root / name if root is not None else name
+    read_project = read_manifest
+    if manifest_label is not None:
+        read_project = path_free_errors(manifest_label + ' cannot be read')(read_manifest)
+    project, project_digest = read_project(project_path, expected_project_sha256, label=manifest_label)
     validate_structure(project, 'project')
     inventory, stale, missing, expected_hashes = {}, [], [], {}
     limits = project['limits']
@@ -904,7 +912,7 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
         if relative in expected_hashes and expected_hashes[relative] != expected:
             _fail(label, 'conflicting hashes for one portable path: ' + relative)
         expected_hashes[relative] = expected
-        if open_file is None and not target.is_file():
+        if open_file is None and not (manifest and manifest_label is not None) and not target.is_file():
             if not allow_missing_assets or manifest:
                 _fail(label, 'missing dependency: ' + relative + '; restore or import this exact asset')
             if relative not in inventory:
@@ -939,13 +947,18 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
                         _fail(label, 'character and prop drawings require straight alpha sources')
                     image.verify()
             except (OSError, Image.DecompressionBombError) as exc:
-                raise ValueError(label + ': invalid or excessive encoded image') from exc
+                raise LocationError(label + ': invalid or excessive encoded image') from exc
         return target
 
     def load_reference(record, label):
-        target = inspect(record, label, True)
-        value, _ = read_manifest(target, record['sha256'] if verify_hashes else None)
-        return value
+        def read_reference():
+            target = inspect(record, label, True)
+            value, _ = read_manifest(target, record['sha256'] if verify_hashes else None)
+            return value
+
+        if manifest_label is not None:
+            return path_free_errors(record['path'] + ' cannot be read')(read_reference)()
+        return read_reference()
 
     cast = validate_cast(load_reference(project['cast'], 'project.cast'), project['fixture'])
     characters = _unique(cast['characters'], 'cast.characters', True)

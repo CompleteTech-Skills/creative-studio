@@ -945,16 +945,19 @@ class RejectionTests(SpineCase):
             self.rejects('SPINE_PROJECT', '--project', project, '--character', CHARACTER)
 
     def test_manifest_read_failures_are_sanitized(self):
-        original = Path.open
         options = ('--project', self.project, '--character', CHARACTER)
-        for path, code in ((self.project / 'project.json', 'SPINE_PROJECT'),
-                           (self.run_dir / 'decomposition.json', 'SPINE_DECOMPOSITION')):
+        for owner, opener, path, code in (
+                (production_contracts, 'open_regular_file', self.project / 'project.json', 'SPINE_PROJECT'),
+                (Path, 'open', self.run_dir / 'decomposition.json', 'SPINE_DECOMPOSITION')):
+            original = getattr(owner, opener)
+
             def unreadable(candidate, *args, **kwargs):
                 if candidate == path:
                     raise PermissionError(f'cannot read {candidate}')
                 return original(candidate, *args, **kwargs)
 
-            with self.subTest(code=code), mock.patch.object(Path, 'open', unreadable):
+            with self.subTest(code=code), mock.patch.object(owner, opener, unreadable):
+                self.out = self.home / code
                 self.rejects(code, *options)
 
     def test_package_labels_must_match_the_manifest_in_folders_and_archives(self):
@@ -1018,15 +1021,17 @@ class RejectionTests(SpineCase):
         project = build_project(self.home / 'project', self.run_dir, clips()[:1])
         target = project / 'clip-0.json'
 
-        def hash_then_change(path):
-            digest = file_sha(path)
-            if path == target:
-                record = json.loads(path.read_bytes())
-                record['id'] = 'revised'
-                write_json(path, record)
-            return digest
+        original = production_contracts.open_regular_file
 
-        with mock.patch.object(production_contracts, 'file_sha', side_effect=hash_then_change):
+        @contextlib.contextmanager
+        def change_after_read(path, label):
+            with original(path, label) as source:
+                yield source
+            if path == target:
+                # Change only whitespace after the inventory read, before parsing.
+                path.write_bytes(path.read_bytes() + b'\n')
+
+        with mock.patch.object(production_contracts, 'open_regular_file', change_after_read):
             self.rejects('SPINE_PROJECT', '--project', project, '--character', CHARACTER)
 
     def test_limits(self):
