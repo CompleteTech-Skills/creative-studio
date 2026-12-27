@@ -28,7 +28,7 @@ from test_rig_gate import GROUPS
 class RigOperationsGateTests(unittest.TestCase):
     def test_operations_gate_includes_bridge_and_director_suites(self):
         operations = GROUPS['operations-archive']
-        for suite in ('test_rig_2d_bridge.py', 'test_rig_director_assets.py',
+        for suite in ('test_rig_restore_errors.py', 'test_rig_2d_bridge.py', 'test_rig_director_assets.py',
                       'test_rig_director_scene.py', 'test_rig_director_scene_binding.py'):
             self.assertEqual(operations.count(suite), 1, suite)
 
