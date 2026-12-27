@@ -13,7 +13,7 @@
     {
       "name": "lifecycle",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "-m",
         "unittest",
@@ -33,7 +33,7 @@
     {
       "name": "physics-contracts",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "-m",
         "unittest",
@@ -53,7 +53,7 @@
     {
       "name": "scene-contracts",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "-m",
         "unittest",
@@ -73,7 +73,7 @@
     {
       "name": "existing-schema-math",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/test_rig_gate.py",
         "schema-math"
@@ -87,7 +87,7 @@
     {
       "name": "existing-isolation",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "-m",
         "unittest",
@@ -107,7 +107,7 @@
     {
       "name": "schema-check",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/generate_schemas.py",
         "--check"
@@ -121,7 +121,7 @@
     {
       "name": "physics-schema-check",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/physics_contracts.py",
         "--check"
@@ -135,7 +135,7 @@
     {
       "name": "template-check",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/generate_rig_templates.py",
         "--check"
@@ -149,7 +149,7 @@
     {
       "name": "source-delivery",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/production_sources.py",
         "verify-delivery"
@@ -163,7 +163,7 @@
     {
       "name": "blender-probe",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "probe",
@@ -172,32 +172,32 @@
       "exit_code": 0,
       "elapsed_seconds": 14.410208840970881,
       "log": "tests/results/physics-backends-20261024/blender-probe.log",
-      "sha256": "65a2b69a4877d245cfc813056056d09d2b12c5b45ec33d905541fa2a90e5e95c",
-      "bytes": 9007
+      "sha256": "340fce031e1753e89bf386e091ab89d94945135d6ba5d911c428af1ce08c082d",
+      "bytes": 8997
     },
     {
       "name": "pybullet-probe",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "probe",
         "--backend",
         "pybullet",
         "--python",
-        "/home/complete/.cache/hatch-fleet/pybullet311/bin/python",
+        "<cache-dir>/hatch-fleet/pybullet311/bin/python",
         "--smoke"
       ],
       "exit_code": 0,
       "elapsed_seconds": 6.394550002994947,
       "log": "tests/results/physics-backends-20261024/pybullet-probe.log",
-      "sha256": "3c8152b9b52ccd3e361fe33e48eab8838358397791af09cad2ad97b0a6da3d90",
-      "bytes": 5881
+      "sha256": "a5c67affaf4807581df0f819524df5193d00e10c163ee7041e2863f5cfe16a94",
+      "bytes": 5861
     },
     {
       "name": "blender-demo",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "demo",
@@ -212,14 +212,14 @@
     {
       "name": "pybullet-demo",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "demo",
         "--backend",
         "pybullet",
         "--python",
-        "/home/complete/.cache/hatch-fleet/pybullet311/bin/python",
+        "<cache-dir>/hatch-fleet/pybullet311/bin/python",
         "/tmp/hatch-physics168/tests/results/physics-backends-20261024/pybullet-demo"
       ],
       "exit_code": 0,
@@ -231,7 +231,7 @@
     {
       "name": "blender-cache",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "verify",
@@ -246,7 +246,7 @@
     {
       "name": "pybullet-cache",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "verify",
@@ -261,7 +261,7 @@
     {
       "name": "blender-frame12",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "inspect",
@@ -278,7 +278,7 @@
     {
       "name": "host-versions",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "<cache-dir>/hatch-fleet/rig-py312/bin/python",
         "-m",
         "pip",
         "freeze"
@@ -292,7 +292,7 @@
     {
       "name": "optional-versions",
       "command": [
-        "/home/complete/.cache/hatch-fleet/pybullet311/bin/python",
+        "<cache-dir>/hatch-fleet/pybullet311/bin/python",
         "-m",
         "pip",
         "freeze"
