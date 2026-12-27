@@ -217,9 +217,15 @@ def _schema_check(value, kind):
 def register_path(paths, item, where):
     """Require one spelling and digest per portable path under a shared root."""
     key = unicodedata.normalize('NFC', item['path']).casefold()
+    # None reserves a directory. A file always stores its original spelling and digest.
+    parent = key.rpartition('/')[0]
+    while parent:
+        _check(paths.setdefault(parent, None) is None, 'STEREO_PATH',
+               'A file cannot also be a directory.', where)
+        parent = parent.rpartition('/')[0]
     entry = (item['path'], item['sha256'])
     _check(paths.setdefault(key, entry) == entry, 'STEREO_PATH',
-           'Two records disagree about one file, or their paths differ only in case.', where)
+           'This path conflicts with a directory or another file declaration.', where)
     return key
 
 

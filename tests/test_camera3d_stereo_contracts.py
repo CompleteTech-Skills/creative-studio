@@ -357,6 +357,14 @@ class ContractTests(unittest.TestCase):
                          extensions=[dict(namespace='notes', payload=dict(payload, **changes))])
             self.rejects(value, 'STEREO_PATH', '/extensions/0/payload')
 
+    def test_file_cannot_also_be_a_directory_in_either_order(self):
+        parent, child = 'shots/Camera.json', 'SHOTS/camera.json/data/notes.txt'
+        for first, second in ((parent, child), (child, parent)):
+            with self.subTest(first=first):
+                payload = dict(path=second, sha256='0' * 64, bytes=1)
+                value = rig(camera=reference(first), extensions=[dict(namespace='notes', payload=payload)])
+                self.rejects(value, 'STEREO_PATH', '/extensions/0/payload')
+
     def test_generated_schemas(self):
         generated = generated_schemas()
         self.assertEqual(set(schemas()), {kind + '.schema.json' for kind in KINDS})
@@ -426,6 +434,17 @@ class FileTests(unittest.TestCase):
                            'STEREO_PATH', '/extensions/0/payload')
         self.fails(edit(value, 'extensions/0/payload/bytes', 1), 'STEREO_SIZE', '/extensions/0/payload')
 
+    def test_file_directory_conflicts_across_input_and_nested_rig(self):
+        inner = self.write('rig.json', rig(camera=reference('RECORD.json/data/camera.json')))
+        link = reference('rig.json', inner, STEREO_RIG, 'sample')
+        self.fails(pano('stereo_sbs', FLAT, camera=link), 'STEREO_PATH', '/camera/camera')
+
+        (self.root / 'shots').mkdir()
+        inner = self.write('rig.json', rig(camera=reference('SHOTS')))
+        link = reference('rig.json', inner, STEREO_RIG, 'sample')
+        self.fails(pano('stereo_sbs', FLAT, camera=link), 'STEREO_PATH', '/camera/camera',
+                   name='shots/record.json', root=self.root)
+
     def test_input_record_is_reserved_in_portable_path_map(self):
         camera = reference('main-camera.json', self.camera)
         self.fails(rig(camera=camera), 'STEREO_PATH', '/camera', name='MAIN-CAMERA.json')
@@ -489,6 +508,30 @@ class FileTests(unittest.TestCase):
                 self.assertIsNone(error['expected'])
                 self.assertEqual(error['observed'], len(notes))
         self.fails(edit(value, 'extensions/0/payload/sha256', '0' * 64), 'STEREO_HASH', '/extensions/0/payload')
+
+    def test_fixed_vr180_eyes_must_be_inside_convergence_sphere(self):
+        for projection in ('half_equirectangular', 'fisheye_equidistant'):
+            for ipd, radius, valid in ((.17320508075688773, .05, False), (.1, .05, False),
+                                       (None, .0315, False), (None, .03151, True), (.1, None, True)):
+                with self.subTest(projection=projection, ipd=ipd, radius=radius):
+                    pair = rig(camera=None, near_clip_m=.01, convergence_distance_m=radius,
+                               projection_mode='parallel' if radius is None else 'off_axis')
+                    if ipd is None:
+                        del pair['ipd_m']
+                    else:
+                        pair['ipd_m'] = ipd
+                    inner = self.write('rig.json', pair)
+                    link = reference('rig.json', inner, STEREO_RIG, 'sample')
+                    spec = pano('vr180_sbs', projection, (9, 9), camera=link, eye_placement='fixed',
+                                horizon=dict(level=True, tilt_rad=None))
+                    if valid:
+                        self.write('record.json', spec)
+                        self.assertTrue(self.run_cli('validate', '--file', self.root / 'record.json')['ok'])
+                    else:
+                        self.fails(spec, 'STEREO_CONVERGENCE', '/camera/convergence_distance_m')
+                    for control in (dict(spec, eye_placement='turning'), pano('stereo_sbs', FLAT, camera=link)):
+                        self.write('record.json', control)
+                        self.assertTrue(self.run_cli('validate', '--file', self.root / 'record.json')['ok'])
 
     def test_leveling_with_caller_camera_directly_or_through_rig(self):
         inner = self.write('rig.json', rig(camera=None))

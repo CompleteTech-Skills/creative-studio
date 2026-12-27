@@ -101,6 +101,11 @@ def _verify(root, value, paths, referenced, prefix=''):
         require(all(document[name] == item[name] for name in ('kind', 'id', 'version')), 'STEREO_REFERENCE',
                 'The referenced record has another kind, id or version.', stage=STAGE, asset=where)
         if item['kind'] != CAMERA:
+            if (value['layout'] == 'vr180_sbs' and value['eye_placement'] == 'fixed'
+                    and document['projection_mode'] == 'off_axis'):
+                require(document['convergence_distance_m'] > document.get('ipd_m', DEFAULT_IPD_M) / 2,
+                        'STEREO_CONVERGENCE', 'For fixed VR180 eyes the convergence distance must exceed half the IPD.',
+                        stage=STAGE, asset=where + '/convergence_distance_m')
             _verify(root, document, paths, referenced, where)
 
 

@@ -19,6 +19,9 @@ then the bytes of every file the record declares. A referenced camera or rig mus
 valid and have the declared kind, id and version. The files that a camera names in turn,
 such as its optics, belong to a [Camera3D registry](camera3d-contracts.md) and are not
 opened. Paths start from `--root`, which defaults to the record's folder.
+Within that root, the input and all references share one set of paths. A file
+cannot also serve as a directory, even under different capitalization. Repeated
+references to a file must agree on its spelling and SHA-256.
 
 Failures print a JSON error to stderr and exit with status 2. An error names the place in
 the record. It never repeats a rejected value, an unknown field name or a local path.
@@ -161,6 +164,11 @@ relative to the camera center.
 - With `off_axis`, aim each ray at `convergence_distance_m * d` relative to the
   camera center. Its direction is `normalize(convergence_distance_m * d - e)`.
   The two rays meet on a sphere whose radius must exceed `near_clip_m`.
+  For both VR180 projections with fixed eyes, the sphere must also contain
+  both eyes strictly inside it. Otherwise distinct pixels can share a ray.
+  Validation checks `convergence_distance_m > ipd_m / 2` when resolving the rig.
+  Consumers must apply the same check to caller-supplied fixed `off_axis` VR180
+  rigs, using 0.063 m when `ipd_m` is omitted.
 
 ### Horizon
 
