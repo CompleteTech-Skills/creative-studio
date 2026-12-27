@@ -1,0 +1,64 @@
+import math
+import unittest
+
+from scripts.cad_cam_mill import plan_holding_tabs
+
+
+SQUARE = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
+
+
+def horizontal_lengths(path):
+    lengths = {}
+    for a, b in zip(path, path[1:]):
+        if a[2] == b[2]:
+            lengths[a[2]] = lengths.get(a[2], 0) + math.dist(a[:2], b[:2])
+        else:
+            assert a[:2] == b[:2]
+        assert a != b
+    return lengths
+
+
+class HoldingTabsTests(unittest.TestCase):
+    def test_widths_corner_and_start_and_shallow_pass(self):
+        shallow, final = plan_holding_tabs(SQUARE, [-1, -3], [0, 10, 25], 4, 1)
+        self.assertEqual(shallow, [(x, y, -1) for x, y in SQUARE])
+        self.assertEqual(final[0], final[-1])
+        self.assertEqual(horizontal_lengths(final), {-2: 12, -3: 28})
+        self.assertIn((10, 0, -2), final)
+        self.assertIn((0, 0, -2), final)
+        self.assertIn((2, 0, -2), final)
+        self.assertIn((0, 2, -2), final)
+
+    def test_reverse_traversal_and_boundaries_at_corners(self):
+        reverse = list(reversed(SQUARE))
+        final, = plan_holding_tabs(reverse, [-3], [8, 30], 4, 1)
+        self.assertEqual(final[0], final[-1])
+        self.assertEqual(horizontal_lengths(final), {-3: 32, -2: 8})
+        self.assertEqual(final[1][:2], (0, 6))
+        self.assertIn((0, 10, -2), final)
+        self.assertIn((10, 10, -3), final)
+
+    def test_reject_invalid_input(self):
+        for contour, depths, centers, width, height in [
+            ([(0, 0), (0, 0)], [-3], [1], 1, 1),
+            (SQUARE[:-1], [-3], [1], 1, 1),
+            (SQUARE, [-3], [1, 2], 4, 1),
+            (SQUARE, [-3], [39, 1], 4, 1),
+            (SQUARE, [-3], [0], 40, 1),
+            (SQUARE, [-3], [0], 0, 1),
+            (SQUARE, [-3], [0], 1, 3),
+            (SQUARE, [-3], [0], 1, 0),
+            (SQUARE, [-1, -3, -2], [0], 1, 1),
+            (SQUARE, [-3], [float('nan')], 1, 1),
+        ]:
+            with self.subTest(contour=contour, depths=depths, centers=centers, width=width, height=height):
+                with self.assertRaises(ValueError):
+                    plan_holding_tabs(contour, depths, centers, width, height)
+
+    def test_touching_intervals_rejected(self):
+        with self.assertRaises(ValueError):
+            plan_holding_tabs(SQUARE, [-3], [4, 8], 4, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
