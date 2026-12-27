@@ -185,7 +185,13 @@ def render_png(sequence, width=1000):
         draw.line((x, y, x, y + h - 1), fill='black')
     for kind, x, y, color, label in layout['legend']:
         draw.rectangle((x, y, x + 11, y + 11), fill=color)
-        draw.text((x + LABEL_OFFSET, y), label, fill='black')
+        position = (x + LABEL_OFFSET, y)
+        try:
+            draw.text(position, label, fill='black')
+        except UnicodeEncodeError:
+            # Only non-ASCII names can fail with Pillow's Latin-1 bitmap font.
+            # _legend prefixes those names with the full, width-checked ASCII ID.
+            draw.text(position, label.partition(' ')[0], fill='black')
     output = BytesIO()
     image.save(output, format='PNG')
     return output.getvalue()

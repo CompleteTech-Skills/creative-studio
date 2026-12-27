@@ -4,8 +4,9 @@ import sys
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import midi_viz
@@ -14,6 +15,14 @@ from test_midi_contracts import meter, note, sequence, track
 
 class PianoRollTest(unittest.TestCase):
     def test_narrow_legend_labels_match_in_svg_and_png(self):
+        self.check_narrow_legend()
+
+    @patch.object(ImageFont, 'core', None)
+    def test_bitmap_legend_uses_ids_for_unencodable_names(self):
+        self.assertIsInstance(ImageFont.load_default(), ImageFont.ImageFont)
+        self.check_narrow_legend()
+
+    def check_narrow_legend(self):
         prefix = 'w' * 63
         cases = [
             ('left', 'W' * 60 + 'L', 'left'),
@@ -29,6 +38,8 @@ class PianoRollTest(unittest.TestCase):
             ('y' + prefix, None, '#11 ...wwwwwwwww'),
             ('extra', '#10 ...wwwwwwwww', 'extra'),
             ('keys', '鍵盤', 'keys 鍵盤'),
+            ('organ', 'Orgue é', 'organ Orgue é'),
+            (prefix + 'c', '琴', '#15 ...wwwwwwwwc'),
         ]
         tracks = [dict(track(key, note(pitch=60 + i)), name=name)
                   for i, (key, name, _) in enumerate(cases)]
@@ -36,13 +47,18 @@ class PianoRollTest(unittest.TestCase):
         root = ET.fromstring(midi_viz.render_svg(score, width=256))
         labels = root.findall('.//{*}text')[-len(cases):]
         image = Image.open(io.BytesIO(midi_viz.render_png(score, width=256)))
-        for (_, _, expected), label in zip(cases, labels):
+        for (key, _, expected), label in zip(cases, labels):
             with self.subTest(expected=expected):
                 self.assertEqual(label.text, expected)
                 x, y = int(label.get('x')), int(label.get('y')) - 11
                 reference = Image.new('RGB', (256 - x, 18), 'white')
                 draw = ImageDraw.Draw(reference)
-                self.assertLess(draw.textbbox((0, 0), expected)[2], reference.width)
+                try:
+                    bounds = draw.textbbox((0, 0), expected)
+                except UnicodeEncodeError:
+                    expected = key
+                    bounds = draw.textbbox((0, 0), expected)
+                self.assertLess(bounds[2], reference.width)
                 draw.text((0, 0), expected, fill='black')
                 self.assertEqual(image.crop((x, y, 256, y + 18)).tobytes(), reference.tobytes())
 
