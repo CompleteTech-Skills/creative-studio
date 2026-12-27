@@ -21,6 +21,7 @@ import warnings
 import secrets
 import sys
 import ctypes
+import errno
 
 from lookdev_contracts import canonical_bytes, portable_path
 from rig_errors import RigError, require
@@ -754,6 +755,54 @@ def atlas_udim(tiles, *, limits=Limits()):
             "columns":columns,"rows":rows}
 
 
+def _destination_failure(number, code, action):
+    """Typed error for an errno; the operating system's own text would show the local path."""
+    if number==errno.EEXIST:return RigError("TEXTURE_EXISTS","Destination already exists.")
+    if number==errno.ENAMETOOLONG:
+        return RigError("TEXTURE_PATH","Destination name or path is too long for this file system.")
+    if number==errno.EILSEQ:
+        return RigError("TEXTURE_PATH","Destination name can't be encoded on this file system.")
+    return RigError(code,f"{action}: {os.strerror(number)}.")
+
+
+def _entry_mode(path, *, dir_fd=None, defer_long=False):
+    """Look up an entry without following links. Leave length errors for an opted-in retry."""
+    try:
+        return os.lstat(path, dir_fd=dir_fd).st_mode
+    except ValueError:
+        return None
+    except OSError as error:
+        number = error.errno
+        # CPython maps Windows ERROR_FILENAME_EXCED_RANGE to ENOENT.
+        if getattr(error, "winerror", None) == 206:
+            number = errno.ENAMETOOLONG
+        elif isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            return None
+        elif defer_long and number == errno.ENAMETOOLONG:
+            raise
+    raise _destination_failure(number, "TEXTURE_PATH", "Destination can't be checked") from None
+
+
+def _check_destination(destination):
+    """Validate path components and check that the ancestors are real directories."""
+    if os.name == 'nt' and any(len(part) > 255 for part in destination.parts):
+        raise RigError("TEXTURE_PATH", "Destination names must be at most 255 characters long.") from None
+    encodable = True
+    try:
+        # Windows' own encoding lets lone surrogates through; UTF-8 gives every platform one answer.
+        for part in destination.parts:
+            os.fsencode(part)
+            part.encode("utf-8")
+    except UnicodeEncodeError:
+        encodable = False
+    if not encodable:
+        raise RigError("TEXTURE_PATH", "Destination names must be encodable as file names.") from None
+    for part in destination.parents:
+        mode = _entry_mode(part)
+        if mode is None or not stat.S_ISDIR(mode):
+            raise RigError("TEXTURE_PATH", "Destination parents must be existing real directories.") from None
+
+
 def publish_texture(source, destination, *, role, encoding, attribution, license_id, operations=(), limits=Limits()):
     """Exclusive immutable source package. Existing/racing paths are never replaced.
 
@@ -768,25 +817,53 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
     texture=decode_texture(source,role=role,encoding=encoding,limits=limits)
     destination=Path(destination).absolute();parent=destination.parent
     # Exclusive rename takes a C string: a null byte would publish a shortened name.
-    require("\0" not in destination.name,"TEXTURE_PATH","Destination name must not contain a null byte.")
+    if "\0" in destination.name:
+        raise RigError("TEXTURE_PATH", "Destination name must not contain a null byte.") from None
     # Reject every parent symlink before creating files. Publication callers own
     # this parent; the returned receipt makes later byte verification explicit.
-    for part in (parent,*parent.parents):
-        require(not part.is_symlink() and part.is_dir(),"TEXTURE_PATH","Destination parents must be existing real directories.")
-    require(not destination.exists() and not destination.is_symlink(),"TEXTURE_EXISTS","Destination already exists.")
+    _check_destination(destination)
+    if not destination.name:
+        raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
+    supported = os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin')
+    # A searchable directory need not be readable. Classify the leaf before
+    # opening its parent. Defer full-path length failures only if publication
+    # can retry the lookup relative to the parent descriptor.
+    length_error = None
+    try:
+        mode = _entry_mode(destination, defer_long=supported)
+    except OSError as error:
+        length_error = _destination_failure(error.errno, "TEXTURE_PATH", "Destination can't be checked")
+    else:
+        if mode is not None:
+            raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
     receipt={"schema_version":1,"generator_version":VERSION,"source":{"sha256":texture.source_sha256,"bytes":len(source),
              "file":"source.bin","format":texture.format,"width":texture.width,"height":texture.height,"role":role,"encoding":encoding},
              "attribution":attribution,"license":license_id,"operations":list(operations),"review_status":"unreviewed"}
-    require(os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin'),
-            'TEXTURE_PLATFORM', 'Safe texture-package publication currently requires Linux/macOS; use the asset-library owner on other systems.')
-    fd = os.open(parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    if not supported:
+        raise RigError('TEXTURE_PLATFORM', 'Safe texture-package publication currently requires Linux/macOS; '
+                       'use the asset-library owner on other systems.') from None
     stage_name = '.texture-stage-' + secrets.token_hex(16)
+    fd = None
     stage_fd = None
     created = False
+    primary = None
     try:
-        for part in parent.parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd);fd = child
+        try:
+            fd = os.open(parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            for part in parent.parts[1:]:
+                previous_fd = fd
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=previous_fd)
+                os.close(previous_fd)
+        except OSError:
+            if length_error is None:
+                raise
+        else:
+            length_error = None
+        if length_error is not None:
+            # Opening the parent failed before the deferred lookup could run.
+            raise length_error from None
+        if _entry_mode(destination.name, dir_fd=fd) is not None:
+            raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
         os.mkdir(stage_name, mode=0o700, dir_fd=fd);created = True
         stage_fd = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
         for name, data in (('source.bin', source), ('receipt.json', canonical_bytes(receipt))):
@@ -806,21 +883,38 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
             operation.restype = ctypes.c_int
             status = operation(fd, os.fsencode(stage_name), fd, os.fsencode(destination.name), 4)
         else:
-            raise RigError('TEXTURE_PLATFORM', 'Atomic relative no-replace publication is unavailable.')
+            raise RigError('TEXTURE_PLATFORM', 'Atomic relative no-replace publication is unavailable.') from None
         if status:
-            error=ctypes.get_errno()
-            raise OSError(error, os.strerror(error), str(destination))
+            raise _destination_failure(ctypes.get_errno(), 'TEXTURE_PUBLISH',
+                                       'Texture package could not be published') from None
         created = False
         os.fsync(fd)
+    except BaseException as error:
+        primary = error
+        raise
     finally:
+        cleanup_failed = False
         if stage_fd is not None:
             if created:
                 for name in ('source.bin','receipt.json'):
                     try:os.unlink(name,dir_fd=stage_fd)
                     except FileNotFoundError:pass
-            os.close(stage_fd)
-        if created:os.rmdir(stage_name,dir_fd=fd)
-        os.close(fd)
+                    except OSError:cleanup_failed = True
+            try:os.close(stage_fd)
+            except OSError:cleanup_failed = True
+        if created:
+            try:os.rmdir(stage_name,dir_fd=fd)
+            except OSError:cleanup_failed = True
+        if fd is not None:
+            try:os.close(fd)
+            except OSError:cleanup_failed = True
+        if cleanup_failed:
+            if isinstance(primary, RigError):
+                message = str(primary) + ' Staging cleanup was incomplete.'
+                primary.args = (message,)
+                primary.report['message'] = message
+            else:
+                raise RigError('TEXTURE_PUBLISH', 'Staging cleanup was incomplete.') from None
 
     return receipt
 
