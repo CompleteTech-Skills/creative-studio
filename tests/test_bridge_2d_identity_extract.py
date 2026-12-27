@@ -1,0 +1,89 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from bridge_2d_identity_extract import extract_reference, srgb_to_linear
+
+
+class ExtractTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'reference.png'
+
+    def save(self, image):
+        image.save(self.path)
+        return self.path
+
+    def test_asymmetric_bounds_visible_histogram_and_identity_priority(self):
+        image = Image.new('RGBA', (8, 9), (4, 5, 6, 0))
+        image.putpixel((2, 1), (255, 0, 0, 255))
+        image.putpixel((4, 5), (0, 0, 255, 1))
+        image.putpixel((3, 4), (255, 0, 0, 128))
+        self.save(image)
+        before = self.path.read_bytes()
+        result = extract_reference(self.path, {'coat': '#808080'})
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual(result['bounds'], [2, 1, 5, 6])
+        self.assertEqual(result['aspect_ratio'], 3 / 5)
+        self.assertEqual(result['bottom_margin_pixels'], 3)
+        self.assertEqual(result['histogram'], [dict(hex='#FF0000', count=2), dict(hex='#0000FF', count=1)])
+        self.assertEqual(result['suggested_colors'][0]['hex'], '#808080')
+        self.assertEqual(result['suggested_colors'][0]['name'], 'coat')
+        self.assertAlmostEqual(result['suggested_colors'][0]['linear_srgb'][0], 0.2158605001)
+        self.assertIn('advisory', result['notice'].lower())
+
+    def test_single_pixel_and_tie_order(self):
+        image = Image.new('RGBA', (4, 3), (0, 0, 0, 0))
+        image.putpixel((3, 2), (0, 255, 0, 255))
+        result = extract_reference(self.save(image))
+        self.assertEqual(result['bounds'], [3, 2, 4, 3])
+        self.assertEqual(result['aspect_ratio'], 1)
+        self.assertEqual(result['bottom_margin_pixels'], 0)
+        image.putpixel((0, 0), (0, 0, 255, 255))
+        result = extract_reference(self.save(image))
+        self.assertEqual([v['hex'] for v in result['histogram']], ['#0000FF', '#00FF00'])
+        self.assertEqual([v['hex'] for v in result['suggested_colors']], ['#0000FF', '#00FF00'])
+
+    def test_empty_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'visible'):
+            extract_reference(self.save(Image.new('RGBA', (2, 2), (1, 2, 3, 0))))
+
+    def test_linear_conversion_and_bad_input(self):
+        self.assertAlmostEqual(srgb_to_linear('#808080')[0], 0.2158605001)
+        self.assertEqual(srgb_to_linear('#00FF00'), [0.0, 1.0, 0.0])
+        for bad in ('#fff', '#GG0000', '123456'):
+            with self.assertRaises(ValueError):
+                srgb_to_linear(bad)
+        with self.assertRaises(ValueError):
+            extract_reference(self.save(Image.new('RGB', (1, 1), 'red')))
+
+    def test_read_limits_and_animated_rejection(self):
+        self.save(Image.new('RGBA', (2, 2), (1, 2, 3, 255)))
+        with patch('bridge_2d_identity_extract.MAX_SOURCE_BYTES', 8):
+            with self.assertRaisesRegex(ValueError, 'byte limit'):
+                extract_reference(self.path)
+        with patch('bridge_2d_identity_extract.MAX_SOURCE_PIXELS', 3):
+            with self.assertRaisesRegex(ValueError, 'pixel limit'):
+                extract_reference(self.path)
+        frames = [Image.new('RGBA', (1, 1), (i, 0, 0, 255)) for i in (1, 2)]
+        frames[0].save(self.path, save_all=True, append_images=frames[1:])
+        with self.assertRaisesRegex(ValueError, 'single-frame'):
+            extract_reference(self.path)
+
+    def test_cli(self):
+        self.save(Image.new('RGBA', (1, 1), (128, 128, 128, 255)))
+        proc = subprocess.run([sys.executable, str(ROOT / 'scripts/bridge_2d_identity_extract.py'), str(self.path)], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(proc.stdout)['bounds'], [0, 0, 1, 1])
+
+
+if __name__ == '__main__':
+    unittest.main()
