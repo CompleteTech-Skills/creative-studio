@@ -122,6 +122,40 @@ class InbetweenTests(unittest.TestCase):
                 self.assertEqual(int(np.asarray(result)[:, :, 3].sum()), value)
                 self.assertEqual(result.tobytes(), vfx2d_inbetween.interpolate(a, b, .5).tobytes())
 
+    def test_separate_translated_marks_keep_their_own_alpha(self):
+        colors = [(255, 0, 0), (0, 0, 255)]
+        # With a gap of one transparent pixel the two resampled footprints
+        # touch, but their source pixels still contribute to separate marks.
+        for dx, dy in ((4, 0), (0, 4), (2, 0), (0, 2)):
+            with self.subTest(dx=dx, dy=dy):
+                a = Image.new('RGBA', (12, 12))
+                b = Image.new('RGBA', a.size)
+                for i, color in enumerate(colors):
+                    x, y = i*dx, i*dy
+                    a.putpixel((x, y), (*color, 1))
+                    b.putpixel((x+3, y+3), (*color, 1))
+                pixels = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))
+                for i, color in enumerate(colors):
+                    x, y = 1+i*dx, 1+i*dy
+                    mark = pixels[y:y+2, x:x+2]
+                    self.assertEqual(int(mark[:, :, 3].sum()), 1)
+                    np.testing.assert_array_equal(mark[mark[:, :, 3] > 0], [[*color, 1]])
+                # Shared lines have exactly one unit each before rounding.
+                totals = pixels[:, :, 3].sum(axis=1 if dx else 0)
+                np.testing.assert_array_equal(totals, [0, 1, 1] + [0]*9)
+
+    def test_translated_grid_balances_shared_rows_and_columns(self):
+        a = Image.new('RGBA', (8, 8))
+        b = Image.new('RGBA', a.size)
+        for y in (0, 4):
+            for x in (0, 4):
+                a.putpixel((x, y), (255, 0, 0, 1))
+                b.putpixel((x+3, y+3), (255, 0, 0, 1))
+        alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[:, :, 3]
+        for axis in (0, 1):
+            np.testing.assert_array_equal(alpha.sum(axis=axis), [0, 1, 1, 0]*2)
+        np.testing.assert_array_equal(alpha.reshape(2, 4, 2, 4).sum(axis=(1, 3)), np.ones((2, 2)))
+
     def test_translated_strokes_and_faint_pixels_preserve_alpha(self):
         for value in (96, 255):
             with self.subTest(alpha=value):
@@ -225,6 +259,57 @@ class InbetweenTests(unittest.TestCase):
         b.putpixel((1, 0), (60, 70, 80, 127))
         result = vfx2d_inbetween.interpolate(a, b, .5, align_centroids=False)
         self.assertEqual(result.getpixel((1, 0)), (50, 60, 70, 127))
+
+    def test_stationary_edges_survive_distant_mask_changes(self):
+        a = Image.new('RGBA', (7, 1))
+        a.putpixel((3, 0), (20, 30, 40, 255))
+        for x in (2, 4):
+            a.putpixel((x, 0), (40, 50, 60, 127))
+        b = a.copy()
+        for x in (0, 6):
+            b.putpixel((x, 0), (100, 110, 120, 255))
+        for align in (True, False):
+            for t in (.001, .5, .999):
+                with self.subTest(align=align, t=t):
+                    result = vfx2d_inbetween.interpolate(a, b, t, align_centroids=align)
+                    for x in (2, 4):
+                        self.assertEqual(result.getpixel((x, 0)), a.getpixel((x, 0)))
+
+    def test_changed_mask_still_uses_distance_over_faint_ink(self):
+        a = Image.new('RGBA', (7, 1), (40, 50, 60, 1))
+        a.putpixel((3, 0), (20, 30, 40, 255))
+        b = a.copy()
+        for x in (0, 6):
+            b.putpixel((x, 0), (100, 110, 120, 255))
+        result = vfx2d_inbetween.interpolate(a, b, .5)
+        # The ends change from distance -3 to +1. Their midpoint is outside.
+        for x in (0, 6):
+            self.assertEqual(result.getpixel((x, 0))[3], 0)
+        self.assertEqual(result.getpixel((2, 0)), a.getpixel((2, 0)))
+
+    def test_aligned_edges_blend_without_extended_foreground_color(self):
+        a = Image.new('RGBA', (12, 1))
+        b = Image.new('RGBA', a.size)
+        for image, x, color in ((a, 3, (255, 0, 0, 96)), (b, 6, (0, 0, 255, 96))):
+            image.putpixel((x, 0), (0, 255, 0, 255))
+            image.putpixel((x+1, 0), color)
+        for x in (2, 10):
+            b.putpixel((x, 0), (0, 255, 0, 255))
+        result = vfx2d_inbetween.interpolate(a, b, .5)
+        self.assertEqual(result.getpixel((6, 0)), (128, 0, 128, 48))
+
+    def test_faint_aligned_marks_survive_distant_mask_changes(self):
+        a = Image.new('RGBA', (16, 12))
+        b = Image.new('RGBA', a.size)
+        for image, d in ((a, 0), (b, 3)):
+            image.putpixel((5+d, 6+d), (255, 255, 255, 255))
+            image.putpixel((d, d), (255, 0, 0, 1))
+            image.putpixel((4+d, d), (0, 0, 255, 1))
+        for x in (3, 13):
+            b.putpixel((x, 9), (255, 255, 255, 255))
+        alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[:, :, 3]
+        for x in (1, 5):
+            self.assertEqual(int(alpha[1:3, x:x+2].sum()), 1)
 
     def test_disabling_alignment_does_not_move_matching_masks(self):
         a = Image.new('RGBA', (8, 8))
