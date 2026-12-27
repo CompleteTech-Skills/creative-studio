@@ -6,7 +6,7 @@ from rig_animation import evaluate_track, evaluate_animation, validate_animation
 from rig_facial import refresh_gaze_eyelids
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError
-from rig_math import axis_angle, qangle, swing_twist
+from rig_math import axis_angle, qangle, quaternion, swing_twist
 from rig_skeleton import neutral_pose, rotate_bone
 from test_rig_specializations import eyelid_fixture
 from rig_facial_idle import facial_idle_clip
@@ -187,6 +187,28 @@ class FacialIdleTests(unittest.TestCase):
         clip = facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=0)
         self.assertEqual({t['target']: len(t['times']) for t in clip['tracks']},
                          {'eye.right': 4, 'lid.left': 4})
+
+    def test_partial_lock_keeps_rotated_eye_neutral_until_first_dart(self):
+        rig = fixture()
+        eye = next(b for b in rig.skeleton['bones'] if b['id'] == 'eye.left')
+        eye['rest']['rotation'] = [.5, .011, .5, .7070212160890224]
+        rest = quaternion(eye['rest']['rotation']).tolist()
+        rig.manifest['facial']['eyelids'][0]['down_radians'] = 1e-17
+        rig.manifest['controllers']['constraints'] = [dict(
+            schema_version=1, id='yaw-only', bone='eye.left', type='locked', axes=[0, 2])]
+        clip = facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=0)
+        tracks = {t['target']: t for t in clip['tracks']}
+        rotations, lid = tracks['eye.left'], tracks['lid.left']
+        self.assertEqual(rotations['times'], lid['times'])
+        self.assertNotEqual(rotations['values'][2], rest)
+        for i in (0, 1):
+            time = lid['times'][i]
+            with self.subTest(time=time):
+                self.assertEqual(lid['values'][i][0], .25)
+                self.assertEqual(rotations['values'][i], rest)
+                pose = evaluate_animation(rig, clip, time)['pose']
+                self.assertEqual(pose['bones']['eye.left']['rotation'], rest)
+                self.assertEqual(refresh_gaze_eyelids(rig, pose)['morphs']['lid.left']['lift'], .25)
 
     def test_moving_eye_playback_matches_baked_lid(self):
         for amplitude, seed, locked in ((3., 0, False), (1e-8, 0, False), (3e-7, 6, True), (1e-8, 6, True)):

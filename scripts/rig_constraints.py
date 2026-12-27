@@ -63,6 +63,18 @@ def clamp_twist(angle: float, minimum: float, maximum: float) -> float:
     return minimum if lower < upper else maximum
 
 
+def _rotation_delta(rest, rotation) -> np.ndarray:
+    # Multiplying inverse(rest) by rest can leave a spurious unlocked
+    # component. Match both stored and normalized rest exactly, in either
+    # sign, so a genuinely small rotation still reaches the constraint.
+    rest = np.asarray(rest, dtype=float)
+    normalized = quaternion(rest)
+    if (np.array_equal(rotation, rest) or np.array_equal(rotation, -rest)
+            or np.array_equal(rotation, normalized) or np.array_equal(rotation, -normalized)):
+        return np.array(IDENTITY_Q)
+    return quaternion(qmul(normalized * [-1., -1., -1., 1.], rotation))
+
+
 def _at_swing_limit(rotation: np.ndarray, maximum: float) -> np.ndarray:
     """Place an over-limit rotation on the boundary along its shortest arc."""
     # Interpolation can overshoot small limits. Normalize even tiny axes
@@ -83,7 +95,7 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
         before = dict(values)
         rest_q = bone['rest']['rotation']
         q = values.get('rotation', rest_q)
-        delta = quaternion(qmul(qinverse(rest_q), q))
+        delta = _rotation_delta(rest_q, q)
         axis = c.get('axis', [0, 1, 0])
         kind = c['type']
         if kind in ('hinge', 'swing-twist'):
