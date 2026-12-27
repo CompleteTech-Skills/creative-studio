@@ -1,0 +1,103 @@
+"""Bounded fixed-step anchored chain simulation using NumPy.
+
+The rest segments are world-space vectors, held fixed as the root translates.
+Each bend limit is a cone about its corresponding world-space rest vector, not
+an authored rig constraint. No root rotation, collision or clip output is implied.
+"""
+import math
+
+import numpy as np
+
+MAX_SEGMENTS = 64
+MAX_FRAMES = 10000
+MAX_WORK = 2_000_000  # segment updates, including substeps
+
+
+def _number(value, name, low, high):
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f'invalid {name}') from exc
+    if not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(f'invalid {name}')
+    return value
+
+
+def _vectors(value, name):
+    try:
+        result = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f'invalid {name}') from exc
+    if not np.isfinite(result).all() or np.any(np.abs(result) > 1e6):
+        raise ValueError(f'invalid {name}')
+    return result
+
+
+def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
+                drag, damping, max_angle_rad, gravity):
+    """Return (frames, segments+1, 3) world positions, including the root.
+
+    Roots are linearly interpolated between equally spaced samples. Initially
+    the chain is at rest with zero velocity. Stiffness is acceleration per unit
+    displacement (s^-2); drag and damping are velocity decay rates (s^-1).
+    Gravity is world acceleration. Projection enforces lengths and each cone at
+    every substep. Inputs are bounded to keep work and arithmetic finite.
+    """
+    roots = _vectors(root_positions, 'root positions')
+    rest = _vectors(rest_segments, 'rest segments')
+    if roots.ndim != 2 or roots.shape[1:] != (3,) or not 1 <= len(roots) <= MAX_FRAMES:
+        raise ValueError('root positions must have shape (1..10000, 3)')
+    if rest.ndim != 2 or rest.shape[1:] != (3,) or not 1 <= len(rest) <= MAX_SEGMENTS:
+        raise ValueError('rest segments must have shape (1..64, 3)')
+    lengths = np.linalg.norm(rest, axis=1)
+    if np.any(lengths < 1e-6) or np.any(lengths > 1e6):
+        raise ValueError('invalid rest segment length')
+    if isinstance(substeps, bool) or not isinstance(substeps, (int, np.integer)) or not 1 <= substeps <= 128:
+        raise ValueError('invalid substeps')
+    if (len(roots) - 1) * len(rest) * substeps > MAX_WORK:
+        raise ValueError('integration work limit exceeded')
+    fps = _number(fps, 'fps', 1, 1000)
+    stiffness = _number(stiffness, 'stiffness', 0, 100000)
+    drag = _number(drag, 'drag', 0, 1000)
+    damping = _number(damping, 'damping', 0, 1000)
+    angle = _number(max_angle_rad, 'max_angle_rad', 0, math.pi)
+    gravity = _vectors(gravity, 'gravity')
+    if gravity.shape != (3,):
+        raise ValueError('gravity must have shape (3,)')
+    dt = 1.0 / (fps * substeps)
+    if stiffness * dt * dt > 1:
+        raise ValueError('stiffness exceeds the fixed-step stability bound')
+    directions = rest / lengths[:, None]
+    positions = np.vstack((roots[0], roots[0] + np.cumsum(rest, axis=0)))
+    previous = positions.copy()
+    output = np.empty((len(roots), len(rest) + 1, 3), dtype=np.float64)
+    output[0] = positions
+    decay = math.exp(-(drag + damping) * dt)
+    cosine, sine = math.cos(angle), math.sin(angle)
+    for frame in range(1, len(roots)):
+        for step in range(1, substeps + 1):
+            root = (roots[frame] if step == substeps else
+                    roots[frame - 1] + (roots[frame] - roots[frame - 1]) * (step / substeps))
+            old = positions.copy()
+            predicted = positions.copy()
+            predicted[0] = root
+            predicted[1:] += (positions[1:] - previous[1:]) * decay + (
+                gravity + stiffness * (positions[:-1] + rest - positions[1:])) * dt * dt
+            for i, direction in enumerate(directions):
+                delta = predicted[i + 1] - predicted[i]
+                norm = np.linalg.norm(delta)
+                unit = delta / norm if norm > 1e-15 else direction.copy()
+                dot = float(np.clip(np.dot(unit, direction), -1., 1.))
+                if dot < cosine:
+                    tangent = unit - dot * direction
+                    tangent_norm = np.linalg.norm(tangent)
+                    if tangent_norm < 1e-12:
+                        axis = np.eye(3)[np.argmin(np.abs(direction))]
+                        tangent = axis - np.dot(axis, direction) * direction
+                        tangent_norm = np.linalg.norm(tangent)
+                    unit = cosine * direction + sine * tangent / tangent_norm
+                predicted[i + 1] = predicted[i] + lengths[i] * unit
+            positions = predicted
+            previous = old
+        output[frame] = positions
+    return output
