@@ -302,7 +302,7 @@ def _publish(destination, files, profile):
         shutil.rmtree(stage, ignore_errors=True)
 
 
-def _unexported_playback(profile):
+def _unexported_playback(profile, *, texturepacker=True):
     state_rules = [state.get('playback', {}) for state in profile['states']]
     omitted = []
     if profile['events']:
@@ -312,13 +312,49 @@ def _unexported_playback(profile):
     for key in ('completion', 'interruptible', 'reduced_motion_frame'):
         if any(key in rule for rule in state_rules):
             omitted.append(key)
-    if any(rule.get('mode') == 'once' for rule in state_rules):
+    if texturepacker and any(rule.get('mode') == 'once' for rule in state_rules):
         omitted.append('texturepacker-once')
     return omitted
 
 
-def export_aseprite(run_dir, destination, image=None):
-    """Export both metadata files beside an exact copy of the source atlas."""
+def _godot_string(value):
+    """Quote a string in Godot's text resource syntax."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def godot_document(profile, image):
+    """Serialize the admitted cells and ordered SpriteFrames animations."""
+    states = profile['states']
+    layout = profile['layout']
+    width, height = layout['cell_width'], layout['cell_height']
+    count = sum(state['frames'] for state in states)
+    lines = [f'[gd_resource type="SpriteFrames" load_steps={count + 2} format=3]', '',
+             f'[ext_resource type="Texture2D" path={_godot_string("res://" + image)} id="atlas"]', '']
+    for row, state in enumerate(states):
+        for column in range(state['frames']):
+            lines.extend([f'[sub_resource type="AtlasTexture" id="cell_{row}_{column}"]',
+                          'atlas = ExtResource("atlas")',
+                          f'region = Rect2({column * width}, {row * height}, {width}, {height})', ''])
+    lines.extend(['[resource]', 'animations = ['])
+    for row, state in enumerate(states):
+        playback = state.get('playback', {})
+        mode = playback.get('mode', 'loop')
+        indices = [playback.get('hold_frame', 0)] if mode == 'hold' else range(state['frames'])
+        lines.extend(['{', '"frames": ['])
+        for column in indices:
+            # At 100 FPS, each multiplier unit is 10 ms; one decimal exactly
+            # represents the integer-millisecond source timing as text.
+            duration = state['durations'][column]
+            lines.extend(['{', f'"duration": {duration // 10}.{duration % 10},',
+                          f'"texture": SubResource("cell_{row}_{column}")', '},'])
+        lines.extend(['],', f'"loop": {str(mode != "once").lower()},',
+                      f'"name": &{_godot_string(state["id"])},', '"speed": 100.0', '},'])
+    lines.extend([']', ''])
+    return '\n'.join(lines)
+
+
+def _export(run_dir, destination, image, *, godot):
+    """Publish metadata beside an exact copy of the source atlas."""
     target = Path(destination).absolute()
     _need(not os.path.lexists(target), 'GAME2D_DESTINATION', 'The destination already exists; choose a new path.')
     target, root = _resolve_path(target), _resolve_path(run_dir)
@@ -326,10 +362,13 @@ def export_aseprite(run_dir, destination, image=None):
           'The destination and the source must be separate directories.')
     source = load_source(root, image)
     profile = source.profile
-    documents = atlas_documents(profile, source.image)
-    names = ('spritesheet.aseprite.json', 'spritesheet.texturepacker.json')
-    files = {name: (json.dumps(value, indent=2, allow_nan=False) + '\n').encode('utf-8')
-             for name, value in zip(names, documents)}
+    if godot:
+        files = {'spritesheet.spriteframes.tres': godot_document(profile, source.image).encode('utf-8')}
+    else:
+        documents = atlas_documents(profile, source.image)
+        names = ('spritesheet.aseprite.json', 'spritesheet.texturepacker.json')
+        files = {name: (json.dumps(value, indent=2, allow_nan=False) + '\n').encode('utf-8')
+                 for name, value in zip(names, documents)}
     files[source.image] = source.payload
     try:
         # Case-insensitive volumes may preserve different spellings after resolve().
@@ -347,7 +386,16 @@ def export_aseprite(run_dir, destination, image=None):
     return {'ok': True, 'profile_id': profile['id'], 'source': source.kind, 'source_verified': source.verified,
             'image': source.image, 'states': len(profile['states']),
             'frames': sum(state['frames'] for state in profile['states']),
-            'files': hashes, 'not_exported': _unexported_playback(profile), 'integration_verified': False}
+            'files': hashes, 'not_exported': _unexported_playback(profile, texturepacker=not godot),
+            'integration_verified': False}
+
+
+def export_aseprite(run_dir, destination, image=None):
+    return _export(run_dir, destination, image, godot=False)
+
+
+def export_godot2d(source, destination, image=None):
+    return _export(source, destination, image, godot=True)
 
 
 def main(argv=None):
@@ -357,9 +405,16 @@ def main(argv=None):
     command.add_argument('--run-dir', required=True, help='Validated run, export or package folder, or pet package.')
     command.add_argument('--destination', required=True, help='New directory for the atlas copy and metadata.')
     command.add_argument('--image', choices=sorted(IMAGES), help='Atlas file to use (default: PNG if present).')
+    command = commands.add_parser('export-godot2d', help='Write Godot 4 SpriteFrames for one atlas.')
+    command.add_argument('--source', required=True, help='Validated run, export or package folder, or pet package.')
+    command.add_argument('--destination', required=True, help='New directory for the atlas copy and resource.')
+    command.add_argument('--image', choices=sorted(IMAGES), help='Atlas file to use (default: PNG if present).')
     args = parser.parse_args(argv)
     try:
-        result = export_aseprite(args.run_dir, args.destination, args.image)
+        if args.command == 'export-godot2d':
+            result = export_godot2d(args.source, args.destination, args.image)
+        else:
+            result = export_aseprite(args.run_dir, args.destination, args.image)
     except RigError as exc:
         error = exc
     except (OSError, ValueError):
