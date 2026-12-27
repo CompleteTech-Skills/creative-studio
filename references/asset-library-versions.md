@@ -215,6 +215,8 @@ fails rather than publishing a second version.
 
 
 Copies retain the rights, source records, author, license and fixture status required
-by the source history through its next patch version. Copy a later version if an
-earlier one lacks those protections. A later minor or major release does not block
-an earlier patch-line copy, and later changes do not update existing copies.
+for the first unused patch after the source on the same major and minor line.
+For example, a restriction in 1.0.2 applies to a copy of 1.0.0 if 1.0.1 already
+exists. If 1.0.1 is free, a backport is possible and that restriction does not
+apply. Copy a later version if the source lacks required protections. Later minor
+or major releases do not block the copy. Later changes do not update existing copies.

@@ -84,6 +84,34 @@ class DuplicateTests(unittest.TestCase):
         copied = self.versions.duplicate(restricted, identity=self.identity())
         self.assertEqual(self.library.resolve(copied)['publication']['distribution'], 'restricted')
 
+    def test_duplicate_checks_consecutive_patches_only_until_first_gap(self):
+        restricted = self.fixture.newer(self.source, '1.0.2')
+        restricted['publication']['distribution'] = 'restricted'
+        self.versions.create(seal(restricted), self.fixture.sources, previous=self.source)
+
+        # A backport to 1.0.1 is still possible.
+        copied = self.versions.duplicate(self.source, identity=self.identity('gap-copy'))
+        self.assertEqual(self.library.resolve(copied)['publication']['distribution'],
+                         self.fixture.manifest['publication']['distribution'])
+
+        self.versions.create(self.fixture.newer(self.source), self.fixture.sources, previous=self.source)
+        with self.assertRaisesRegex(RigError, r'Retain restricted distribution from 1\.0\.2'):
+            self.versions.duplicate(self.source, identity=self.identity())
+
+    def test_duplicate_keeps_validated_identity_during_history_lookup(self):
+        identity = self.identity()
+        expected = deepcopy(identity)
+        history = self.versions.history
+
+        def change_credit(asset_id):
+            if asset_id == self.source['id']:
+                identity['attribution'] = 'Someone else'
+            return history(asset_id)
+
+        with patch.object(self.versions, 'history', side_effect=change_credit):
+            copied = self.versions.duplicate(self.source, identity=identity)
+        self.assertEqual(self.library.resolve(copied)['identity'], expected)
+
     def test_successive_duplicates_keep_exact_parent_chain(self):
         first = self.versions.duplicate(self.source, identity=self.identity('copy-a'))
         second = self.versions.duplicate(first, identity=self.identity('copy-b'))

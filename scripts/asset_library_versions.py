@@ -326,6 +326,7 @@ class AssetVersions:
         """
         reference = exact(reference)
         source = self.library.resolve(reference)
+        identity = deepcopy(identity)
         validate(identity, 'AssetIdentity')
         semver(version)
         if identity['id'] == reference['id']:
@@ -333,23 +334,27 @@ class AssetVersions:
         for field in ('kind', 'subtype', 'attribution'):
             if identity[field] != source['identity'][field]:
                 fail('IDENTITY', 'Duplication must preserve source kind, subtype and attribution.')
-        # Apply the source history rights that a patch successor would retain.
-        major, minor, patch = semver(reference['version'])
+        # History is sorted. Each occupied patch advances the first available backport.
+        source_version = semver(reference['version'])
+        major, minor, patch = source_version
         successor = (major, minor, patch + 1)
         digests = {item['sha256'] for item in source['files']}
         credits = _source_credits(source)
         source_history = self.history(reference['id'])
         for ref in source_history:
-            if semver(ref['version']) > successor:
-                continue
+            release_version = semver(ref['version'])
+            if release_version > successor:
+                break
+            if release_version == successor:
+                successor = (major, minor, successor[2] + 1)
             release = source if ref == reference else self.library.inspect(ref, verify_payloads=False)
-            if (semver(ref['version']) > semver(reference['version'])
+            if (release_version > source_version
                     and (release['metadata']['license'] != source['metadata']['license']
                          or release['metadata']['author'] != source['metadata']['author'])):
                 fail('ATTRIBUTION', 'Retain source author and license from the patch history.')
             _retain_rights(release, source, digests, credits)
         candidate = deepcopy(source)
-        candidate['identity'] = deepcopy(identity)
+        candidate['identity'] = identity
         candidate['version'] = version
         candidate['metadata']['review_status'] = 'unreviewed'
         candidate['previews'] = []
