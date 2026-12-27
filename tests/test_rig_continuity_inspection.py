@@ -991,5 +991,67 @@ class ContinuityInspectionTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)['native_diagnostic'],
                          dict(code='RIG_LIMIT_JPEG_SEGMENTS', expected=4096, observed=4097))
 
+    def test_saved_rig_continuity_enforces_jpeg_marker_limits_before_decode(self):
+        from unittest.mock import patch
+        from rig_errors import RigError
+        from rig_jobs import save_rig
+        from rig_load_limits import JPEG_IMAGE_SEGMENTS, JPEG_LOAD_SEGMENTS
+        from rig_models import TextureImage, load_rig
+        from rig_test_helpers import fixture
+
+        def make_jpeg(color, comments):
+            stream = io.BytesIO()
+            Image.new('RGB', (16, 16), color).save(stream, format='JPEG')
+            raw = stream.getvalue()
+            return raw[:2] + b'\xff\xfe\x00\x02' * comments + raw[2:]
+
+        def build_saved_rig(name, comment_counts):
+            rig = fixture(self.root, name=name, animated=False)
+            images = [make_jpeg((i * 40, 20, 60), count)
+                      for i, count in enumerate(comment_counts)]
+            rig.geometry.images = [TextureImage(f'img-{i}', 'image/jpeg', data)
+                                   for i, data in enumerate(images)]
+            save_rig(rig, operation='fixture-marker-heavy-jpegs')
+            return rig, images
+
+        # Saved rig within both marker caps still passes continuity inspection.
+        ok_rig, ok_images = build_saved_rig('saved-jpeg-ok', [3500] * 4)
+        ok_report = inspect_asset(self.root, **self.native_request(ok_rig.root))['inspection']
+        self.assertEqual(len(ok_report['textures']), len(ok_images))
+
+        cases = (
+            ('aggregate', [3500] * 5, JPEG_LOAD_SEGMENTS, JPEG_LOAD_SEGMENTS + 1),
+            ('single', [25_000], JPEG_IMAGE_SEGMENTS, JPEG_IMAGE_SEGMENTS + 1),
+        )
+        for name, counts, expected, observed in cases:
+            with self.subTest(case=name):
+                rig, images = build_saved_rig('saved-jpeg-' + name, counts)
+                # Ordinary load_rig remains compatible with marker-heavy saved rigs.
+                reopened = load_rig(rig.root)
+                self.assertEqual([image.data for image in reopened.geometry.images], images)
+
+                request = self.native_request(rig.root)
+                with patch('rig_import._decode_texture', side_effect=AssertionError('texture decode invoked')), \
+                        patch('rig_jpeg.verify_jpeg', side_effect=AssertionError('verify_jpeg invoked')), \
+                        patch('simplejpeg.decode_jpeg', side_effect=AssertionError('pixel decode invoked')), \
+                        patch('PIL.Image.open', side_effect=AssertionError('Pillow decode invoked')):
+                    with self.assertRaises(RigError) as caught:
+                        inspect_asset(self.root, **request)
+                self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_JPEG_SEGMENTS')
+                self.assertEqual(caught.exception.report['expected'], expected)
+                self.assertEqual(caught.exception.report['observed'], observed)
+
+                request_file = self.root / f'request-{name}.json'
+                request_file.write_bytes(canonical_bytes(request))
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / 'scripts/continuity_inspection.py'),
+                     '--root', str(self.root), '--request', str(request_file)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertEqual(json.loads(result.stdout)['native_diagnostic'],
+                                 dict(code='RIG_LIMIT_JPEG_SEGMENTS', expected=expected, observed=observed))
+
 
 if __name__=='__main__':unittest.main()
