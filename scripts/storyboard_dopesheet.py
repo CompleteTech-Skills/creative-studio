@@ -105,6 +105,15 @@ def keys(node):
                 yield from keys(child)
 
 
+def placed_intervals(records, base, limit):
+    """Place half-open clip intervals within the current repetition."""
+    for record in records:
+        start = base + record['start_frame']
+        end = min(base + record['end_frame'], limit)
+        if start < end:
+            yield record, start, end
+
+
 def from_production(scenes, clips=()):
     chart = Chart()
     lookup = {str(c['id']) + '@' + str(c['version']): c for c in clips}
@@ -130,7 +139,8 @@ def from_production(scenes, clips=()):
                     raise ValueError('Clip duration must be positive')
                 clip_keys = list(keys(clip.get('tracks', {}))) + list(keys(clip.get('root', {})))
                 contacts, events = clip.get('contacts', []), clip.get('events', [])
-                if not (clip_keys or contacts or events):
+                full_frames = clip.get('full_frames', [])
+                if not (clip_keys or contacts or full_frames or events):
                     continue
                 if clip.get('mode') == 'loop' and (end - start + duration - 1) // duration > MAX_MARKS:
                     raise ValueError('Too many clip repetitions')
@@ -141,12 +151,12 @@ def from_production(scenes, clips=()):
                     for frame in clip_keys:
                         if base + frame <= limit:
                             add(lane, 'key', base + frame, label='clip key')
-                    for contact in contacts:
-                        a, b = base + contact['start_frame'], min(base + contact['end_frame'], limit)
-                        if a < b:
-                            label = ' / '.join(contact[k] for k in ('kind', 'component', 'anchor', 'target')
-                                               if k in contact)
-                            add(lane, 'contact', a, b, label or 'contact')
+                    for contact, a, b in placed_intervals(contacts, base, limit):
+                        label = ' / '.join(contact[k] for k in ('kind', 'component', 'anchor', 'target')
+                                           if k in contact)
+                        add(lane, 'contact', a, b, label or 'contact')
+                    for drawing, a, b in placed_intervals(full_frames, base, limit):
+                        add(lane, 'full_frame', a, b, drawing['image']['path'])
                     for event in events:
                         if base + event['frame'] < limit:
                             add(lane, event['type'], base + event['frame'], label=event.get('id', ''))
@@ -285,8 +295,8 @@ def layout_lane(lane, point_x):
 
     bar_rows, bars = allocate_rows(spans)
     point_rows, points = allocate_rows(footprints)
-    # A diamond can obscure most of a short bar or a thin contact.
-    if any(mark.kind == 'contact' or right - left <= MIN_SPAN_WIDTH
+    # A diamond can obscure most of a short bar or a thin interval.
+    if any(mark.kind != 'clip' or right - left <= MIN_SPAN_WIDTH
            for left, right, mark in spans):
         points = [(mark, row + bar_rows) for mark, row in points]
         point_rows += bar_rows
@@ -325,7 +335,7 @@ def to_svg(chart):
     root = ET.Element('{' + SVG + '}svg', {'width': str(width), 'height': str(height),
                                           'viewBox': f'0 0 {width} {height}', 'role': 'img'})
     ET.SubElement(root, 'title').text = 'Read-only timing chart'
-    ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px monospace;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:%d}.event{fill:#a64c79}' % CUT_WIDTH
+    ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px monospace;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.full_frame{fill:#278477}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:%d}.event{fill:#a64c79}' % CUT_WIDTH
     def fmt(value):
         return f'{value:.6f}'.rstrip('0').rstrip('.')
     for i in range(TICK_INTERVALS + 1):
@@ -358,6 +368,8 @@ def to_svg(chart):
                 half_height = 8 if mark.kind == 'clip' else 3
                 attrs.update({'class': mark.kind, 'x': fmt(left), 'y': str(y - half_height),
                               'width': fmt(right - left), 'height': str(2 * half_height)})
+                if mark.kind == 'full_frame':
+                    attrs['rx'] = '3'  # Keep adjacent drawings visually distinct.
                 element = ET.SubElement(group, 'rect', attrs)
             elif mark.kind == 'cut':
                 px = point_x(mark.start)

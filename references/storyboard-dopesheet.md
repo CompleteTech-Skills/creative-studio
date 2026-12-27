@@ -23,11 +23,13 @@ without the referenced clips; use a project for those. The Python functions
 `from_animation3d_sequence` also accept already loaded records, and `to_svg`
 and `to_html` return strings.
 
-Production shots are concatenated in scene/project order, while placements,
-instance keys, ownership changes and clip-local keys, events and contact
-intervals are offset from their respective shot and placement origins. Looped
-production clips repeat their supplied local marks and intervals within each
-placement. Shot boundaries appear on the Cuts lane. An explicit placement cut
+Production shots are concatenated in scene/project order. Placements, instance
+keys and ownership changes are relative to the shot start. Clip keys, events,
+contacts and full-frame drawings are relative to the placement start.
+Each `full_frames` override has its own bar on the instance lane. Hover over
+the bar to see the image path and frame interval. Looped clips repeat their
+local marks and intervals, trimming the last repeat at the placement end.
+Shot boundaries appear on the Cuts lane. An explicit placement cut
 appears on the instance lane at the placement start, even in a standalone scene.
 Animation3D sequence placement and shot
 positions are already sequence-relative. The chart groups enabled
@@ -57,7 +59,7 @@ Long lane names show their beginning and end. The horizontal axis scales to
 the full timeline and has eleven frame labels. A label starting with ≈ shows
 a rounded frame value. Hover over a lane name or frame label to read it in full.
 SVG elements carry exact `data-frame` and `data-end` values (fractions where
-needed). Clip and contact bars are at least 12 pixels wide for hovering.
+needed). Clip, contact and drawing bars are at least 12 pixels wide for hovering.
 Bars that would overlap at this width use separate rows. For short spans,
 read the exact interval in the tooltip or frame attributes.
 The plot width is fixed, with at most 512 rows (including subrows)

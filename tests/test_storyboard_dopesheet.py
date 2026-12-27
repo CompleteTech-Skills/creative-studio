@@ -470,6 +470,28 @@ class DopesheetTests(unittest.TestCase):
         self.assertEqual(root.find('.//*[@data-kind="clip"]').get('data-frame'), '5000001')
         self.assertLess(len(list(root.iter())), 100)
 
+    def test_full_frame_drawings_repeat_and_clip_on_the_instance_lane(self):
+        clip = {'id': 'reg-full-frame', 'version': '1.0.0', 'duration_frames': 36,
+                'mode': 'loop', 'full_frames': [
+                    {'start_frame': 12, 'end_frame': 18, 'image': {'path': 'art/full-pose-a.png'}},
+                    {'start_frame': 18, 'end_frame': 24, 'image': {'path': 'art/full-pose-b.png'}}]}
+        instance = {'id': 'actor', 'clips': [
+            {'clip': 'reg-full-frame@1.0.0', 'start_frame': 3, 'end_frame': 54},
+            {'clip': 'reg-full-frame@1.0.0', 'start_frame': 60, 'end_frame': 78}]}
+        scene = {'shots': [{'id': 'intro', 'duration_frames': 10},
+                           {'id': 'tumble', 'duration_frames': 80, 'instances': [instance]}]}
+        chart = ds.from_production([scene], [clip])
+        svg = ds.to_svg(chart)
+        self.assertIn(svg, ds.to_html(chart))
+        lane = next(g for g in ET.fromstring(svg).findall('{*}g') if g.findtext('{*}text') == 'actor')
+        bars = lane.findall('{*}rect[@data-kind="full_frame"]')
+        self.assertEqual([(b.get('data-frame'), b.get('data-end'), b.findtext('{*}title'))
+                          for b in bars], [
+            ('25', '31', 'full_frame: art/full-pose-a.png (25–31)'),
+            ('31', '37', 'full_frame: art/full-pose-b.png (31–37)'),
+            ('61', '64', 'full_frame: art/full-pose-a.png (61–64)'),
+            ('82', '88', 'full_frame: art/full-pose-a.png (82–88)')])
+
     def test_loop_clipping_and_budget(self):
         clip = {'id': 'walk', 'version': '1', 'duration_frames': 4, 'mode': 'loop',
                 'tracks': {}, 'root': {'offset': {'keys': [{'frame': 1}]}},
@@ -482,6 +504,31 @@ class DopesheetTests(unittest.TestCase):
         scene['shots'][0]['instances'][0]['clips'][0]['end_frame'] = 10000000
         with self.assertRaises(ValueError):
             ds.from_production([scene], [clip])
+
+    def test_cli_full_frame_drawings_keep_local_frames_alongside_keys(self):
+        clip = {'id': 'reg-full-frame', 'version': '1.0.0', 'duration_frames': 36,
+                'mode': 'once', 'root': {'offset': {'keys': [{'frame': 0}, {'frame': 12}]}},
+                'events': [{'type': 'marker', 'frame': 12, 'id': 'tumble'}],
+                'full_frames': [
+                    {'start_frame': 12, 'end_frame': 18, 'image': {'path': 'a/pose.png'}},
+                    {'start_frame': 18, 'end_frame': 24, 'image': {'path': 'b/pose.png'}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / 'clip.json').write_text(json.dumps(clip), encoding='utf-8')
+            subprocess.run([sys.executable, ds.__file__, base / 'clip.json', '--format', 'production-clip',
+                            '--svg', base / 'out.svg', '--html', base / 'out.html'], check=True)
+            svg = (base / 'out.svg').read_text(encoding='utf-8')
+            self.assertIn(svg, (base / 'out.html').read_text(encoding='utf-8'))
+            root = ET.fromstring(svg)
+            self.assertIsNotNone(root.find('.//*[@data-kind="key"][@data-frame="0"]'))
+            bars = root.findall('.//{*}rect[@data-kind="full_frame"]')
+            self.assertEqual([b.findtext('{*}title') for b in bars],
+                             ['full_frame: a/pose.png (12–18)', 'full_frame: b/pose.png (18–24)'])
+            points = root.findall('.//{*}polygon[@data-frame="12"]')
+            self.assertEqual(len(points), 2)
+            bottom = int(bars[0].get('y')) + int(bars[0].get('height'))
+            for point in points:
+                self.assertGreaterEqual(int(point.get('points').split()[0].split(',')[1]), bottom)
 
     def test_cli_writes_parseable_offline_files(self):
         with tempfile.TemporaryDirectory() as directory:
