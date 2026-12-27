@@ -42,9 +42,12 @@ class SkillManifestTests(unittest.TestCase):
 
     def test_reference_guides_are_linked_directly_from_the_entry_point(self):
         links = local_links(self.skill)
-        for guide in REFERENCE_GUIDES:
+        for guide in (*REFERENCE_GUIDES, 'lookdev-cube-lut.md'):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
+
+    def test_entry_point_has_no_merge_conflicts(self):
+        self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
 
     def test_reference_map_links_both_vfx2d_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
