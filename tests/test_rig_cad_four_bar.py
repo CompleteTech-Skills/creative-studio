@@ -1,0 +1,65 @@
+import math
+import unittest
+
+from scripts.cad_kinematics_couplers import FourBarError, solve_four_bar
+
+
+class FourBarTests(unittest.TestCase):
+    def check_linkage(self, fixed_a, fixed_d, lengths, angle, branch):
+        result = solve_four_bar(fixed_a, fixed_d, *lengths, angle, branch)
+        b, c = result.input_pivot, result.output_pivot
+        for p, q, length in ((fixed_a, b, lengths[0]), (b, c, lengths[1]),
+                             (c, fixed_d, lengths[2])):
+            self.assertAlmostEqual(math.dist(p, q) / length, 1.0, delta=2e-12)
+        for p, q, theta in ((fixed_a, b, result.input_angle),
+                            (b, c, result.coupler_angle),
+                            (fixed_d, c, result.output_angle)):
+            self.assertAlmostEqual(math.cos(theta), (q[0]-p[0])/math.dist(p, q), delta=2e-12)
+            self.assertAlmostEqual(math.sin(theta), (q[1]-p[1])/math.dist(p, q), delta=2e-12)
+        cross = ((fixed_d[0]-b[0])*(c[1]-b[1]) -
+                 (fixed_d[1]-b[1])*(c[0]-b[0]))
+        self.assertGreater(cross if branch == 'elbow_up' else -cross, 0)
+        self.assertEqual(result, solve_four_bar(fixed_a, fixed_d, *lengths, angle, branch))
+        return result
+
+    def test_sweep_both_branches_and_translation(self):
+        for offset, scale in (((0.0, 0.0), 1.0), ((12.0, -7.0), 1.0),
+                              ((0.0, 0.0), 1e-12)):
+            a = offset
+            d = (offset[0] + 2*scale, offset[1])
+            lengths = (scale, 2*scale, 2*scale)
+            for i in range(72):
+                for branch in ('elbow_up', 'elbow_down'):
+                    with self.subTest(offset=offset, scale=scale, i=i, branch=branch):
+                        self.check_linkage(a, d, lengths, i*math.tau/72, branch)
+
+    def test_near_toggle_both_branches(self):
+        for branch in ('elbow_up', 'elbow_down'):
+            self.check_linkage((0, 0), (1-1e-9, 0), (1, 1, 1), math.pi, branch)
+
+    def test_diagnostics(self):
+        cases = [((0, 0), (3, 0), (1, 1, 1), math.pi, 'unreachable'),
+                 ((0, 0), (3, 0), (1, 1, 1), 0, 'singular'),
+                 ((0, 0), (2, 0), (1, 2, 1), 0, 'singular'),
+                 ((0, 0), (1.5, 0), (1, 3, 1), 0, 'unreachable'),
+                 ((0, 0), (1, 0), (1, 1, 1), 0, 'coincident_centers'),
+                 ((0, 0), (1, 0), (1, 3, 1), 0, 'coincident_centers')]
+        for a, d, lengths, angle, code in cases:
+            with self.subTest(code=code):
+                with self.assertRaises(FourBarError) as caught:
+                    solve_four_bar(a, d, *lengths, angle, 'elbow_up')
+                self.assertEqual(caught.exception.code, code)
+                self.assertNotIn('nan', str(caught.exception).lower())
+                self.assertNotIn('inf', str(caught.exception).lower())
+
+    def test_invalid_inputs(self):
+        for args in [((0, 0), (1, 0), 0, 1, 1, 0, 'elbow_up'),
+                     ((0, 0), (1, 0), 1, 1, 1, math.nan, 'elbow_up'),
+                     ((0, math.inf), (1, 0), 1, 1, 1, 0, 'elbow_up'),
+                     ((0, 0), (1, 0), 1, 1, 1, 0, 'left')]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                solve_four_bar(*args)
+
+
+if __name__ == '__main__':
+    unittest.main()
