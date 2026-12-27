@@ -98,9 +98,12 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     basis=np.stack([right,up,forward],axis=1)
     corners=np.array([[x,y,z] for x in (lower[0],upper[0]) for y in (lower[1],upper[1]) for z in (lower[2],upper[2])]);view=(corners-center)@basis
     extent=np.maximum(np.ptp(view[:,:2],axis=0),.1);scale=min(width*.78/extent[0],height*.80/extent[1])
+    # Keep vertices and pixel centers relative to the viewport origin. Adding
+    # it to narrow faces can round the two edges unevenly and shift UV seams.
+    origin_x,origin_y=width*.5,height*.49
     def project(points):
         value=(np.asarray(points)-center)@basis
-        return np.column_stack([width*.5+value[:,0]*scale,height*.49-value[:,1]*scale,value[:,2]])
+        return np.column_stack([value[:,0]*scale,-value[:,1]*scale,value[:,2]])
     rgba=np.zeros((height,width,4),dtype=np.uint8)
     if not transparent:
         top=np.array([17,26,39]);bottom=np.array([32,48,63])
@@ -200,8 +203,8 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         order=np.lexsort((tri[:,1],tri[:,0]))
         triangle=triangle[order]
         tri=tri[order]
-        x0=max(0,int(np.floor(tri[:,0].min())));x1=min(width-1,int(np.ceil(tri[:,0].max())))
-        y0=max(0,int(np.floor(tri[:,1].min())));y1=min(height-1,int(np.ceil(tri[:,1].max())))
+        x0=max(0,int(np.floor(tri[:,0].min()+origin_x)));x1=min(width-1,int(np.ceil(tri[:,0].max()+origin_x)))
+        y0=max(0,int(np.floor(tri[:,1].min()+origin_y)));y1=min(height-1,int(np.ceil(tri[:,1].max()+origin_y)))
         if x1<x0 or y1<y0:return
         a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
         if abs(den)<1e-10:return
@@ -220,7 +223,8 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             for tx0 in range(x0,x1+1,tile_side):
                 check_deadline()
                 ty1=min(y1,ty0+tile_side-1);tx1=min(x1,tx0+tile_side-1)
-                ys,xs=np.mgrid[ty0:ty1+1,tx0:tx1+1];xs=xs+.5;ys=ys+.5
+                ys,xs=np.mgrid[ty0:ty1+1,tx0:tx1+1]
+                xs=xs+.5-origin_x;ys=ys+.5-origin_y
                 wa=((b[1]-c[1])*(xs-c[0])+(c[0]-b[0])*(ys-c[1]))/den
                 wb=((c[1]-a[1])*(xs-c[0])+(a[0]-c[0])*(ys-c[1]))/den;wc=1-wa-wb
                 # Evaluate shared edges from the same endpoint in both triangles.
@@ -238,7 +242,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                 mask=owns(b,c)&owns(c,a)&owns(a,b)
                 if not np.any(mask):continue
                 if has_blend:
-                    z=z0+(zx*(xs-width*.5)+zy*(height*.49-ys))/scale
+                    z=z0+(zx*xs-zy*ys)/scale
                 else:
                     z=a[2]+wb*(b[2]-a[2])+wc*(c[2]-a[2])
                 color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
@@ -310,6 +314,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         for bone in rig.skeleton['bones']:
             if bone['parent']:
                 p=project([world[bone['parent']][:3,3],world[bone['id']][:3,3]])
+                p[:,:2]+=(origin_x,origin_y)
                 draw.line([tuple(p[0,:2]),tuple(p[1,:2])],fill=(255,195,91,230),width=2)
     check_deadline()
     if destination:
@@ -318,6 +323,9 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
 
 
 def render_pose_sheet(rig,destination,*,cell=320):
+    deadline=clock.monotonic()+rig.manifest['limits'].get('timeout_seconds',30)
+    def check_deadline():
+        require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Pose sheet processing exceeded its deadline.')
     clips=list(rig.clips);require(clips,'RIG_RENDER_ANIMATION','Pose sheet needs executable animations.')
     _check_render_size(cell,cell)
     columns=3;rows=math.ceil(len(clips)/columns)
@@ -336,7 +344,7 @@ def render_pose_sheet(rig,destination,*,cell=320):
     for i,name in enumerate(clips):
         t=.75 if 'blink' in name else .32 if 'wing' in name else .5 if name in ('head-turn','gaze') else .65 if name in ('walk','trot','tail-wag') else 1.
         t=min(t,rig.clips[name]['duration']);x=(i%columns)*cell;y=76+(i//columns)*(cell+50)
-        picture=render_rig_preview(rig,clip=name,time=t,width=cell,height=cell,_reserved_bytes=sheet_bytes)
+        picture=render_rig_preview(rig,clip=name,time=t,width=cell,height=cell,deadline=deadline,_reserved_bytes=sheet_bytes)
         try:
             if picture.info.get('texture_shading')=='base-color-texture':texture_shading='base-color-texture'
             sheet.paste(picture,(x,y))
@@ -344,7 +352,8 @@ def render_pose_sheet(rig,destination,*,cell=320):
             picture.close()
         draw.text((x+14,y+cell+10),name.replace('-',' ').title()+f'  ·  {t:.2f}s',font=font,fill='#d8e6ee')
         samples.append(dict(clip=name,time=t))
-    destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True);sheet.save(destination)
+    check_deadline()
+    _save_before_deadline(sheet,destination,check_deadline)
     return dict(path=str(destination),sha256=sha256(destination),rig_sha256=rig_signature(rig.manifest),samples=samples,
                 renderer='CPU z-buffer over native skinned triangles',texture_shading=texture_shading,visual_review='pending')
 

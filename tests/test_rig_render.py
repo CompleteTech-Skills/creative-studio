@@ -70,15 +70,19 @@ class TexturePreviewTests(unittest.TestCase):
     def test_interpolated_mask_edge_is_straight_across_both_triangles(self):
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK'),
                                  dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
-        self.geometry.meshes=[self.card('front',1,0),self.card('back',0,1)]
-        for offset,mode in ((0,33071),(1,10497),(-2,33648)):
-            with self.subTest(offset=offset):
-                self.geometry.samplers=[dict(wrapS=mode)]
-                self.uv[:,0]=np.array([0,1,1,0])+offset
-                image=np.asarray(render_rig_preview(self.rig,width=125,height=125,camera='front',transparent=True))
-                self.assertTrue(np.all(image[:,62,0]==0))
-                self.assertTrue(np.all(image[12:110,62,2]>200))
-                self.assertTrue(np.all(image[12:110,61,0]>200))
+        front=self.card('front',1,0)
+        self.geometry.meshes=[front,self.card('back',0,1)]
+        for size,half_width,rows in ((125,1.,slice(12,110)),(257,float(np.float32(.01)),slice(26,226))):
+            front.positions[:,0]=self.positions[:,0]*half_width
+            middle=size//2
+            for offset,mode in ((0,33071),(1,10497),(-2,33648)):
+                with self.subTest(size=size,offset=offset):
+                    self.geometry.samplers=[dict(wrapS=mode)]
+                    self.uv[:,0]=np.array([0,1,1,0])+offset
+                    image=np.asarray(render_rig_preview(self.rig,width=size,height=size,camera='front',transparent=True))
+                    self.assertTrue(np.all(image[:,middle,0]==0))
+                    self.assertTrue(np.all(image[rows,middle,2]>200))
+                    self.assertTrue(np.all(image[rows,middle-1,0]>200))
 
     def test_constant_uv_repeat_keeps_mask_surface_uniform(self):
         self.geometry.samplers=[{}]
@@ -244,6 +248,13 @@ class TexturePreviewTests(unittest.TestCase):
                     self.assertEqual(pixels[0,0]>pixels[0,2],gap==0)
 
     def test_encoding_timeout(self):
+        self.assert_encoding_timeout(lambda target: render_rig_preview(self.rig,target,width=64,height=64,deadline=1))
+
+    def test_pose_sheet_encoding_timeout_preserves_destination(self):
+        self.rig.manifest['limits']['timeout_seconds']=1
+        self.assert_encoding_timeout(lambda target: render_pose_sheet(self.rig,target,cell=64))
+
+    def assert_encoding_timeout(self,render):
         from PIL import Image
         from unittest.mock import patch
         self.geometry.materials=[{}]
@@ -255,9 +266,10 @@ class TexturePreviewTests(unittest.TestCase):
         with patch('rig_render.clock.monotonic',return_value=0) as now:
             def slow_save(image,path,**kwargs):
                 save(image,path,**kwargs)
-                now.return_value=2
-            with patch.object(Image.Image,'save',slow_save),self.assertRaises(RigError) as error:
-                render_rig_preview(self.rig,target,width=64,height=64,deadline=1)
+                now.return_value=1
+            with patch.object(Image.Image,'save',slow_save), patch('rig_render.rig_signature',return_value='signature'), \
+                    self.assertRaises(RigError) as error:
+                render(target)
         self.assertEqual(error.exception.report['code'],'RIG_RENDER_TIMEOUT')
         self.assertEqual(target.read_bytes(),b'original')
         self.assertEqual(list(root.iterdir()),[target])
@@ -322,6 +334,26 @@ class TexturePreviewTests(unittest.TestCase):
         self.geometry.meshes=[back,front]; second=self.render()
         np.testing.assert_array_equal(first,second)
         pixel=first[45,45];self.assertTrue(155<=pixel[0]<=165);self.assertTrue(75<=pixel[2]<=85);self.assertTrue(190<=pixel[3]<=192)
+
+    def test_pose_sheet_shares_deadline_across_cells(self):
+        from lookdev_textures import texture_rgba8
+        from unittest.mock import patch
+        self.rig.clips['second']={'duration':1}
+        self.rig.manifest['limits']['timeout_seconds']=1
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='BLEND')]
+        self.geometry.meshes=[self.card('front',0,0)]
+        target=Path(self.temp.name)/'sheet.png'
+        with patch('rig_render.clock.monotonic',return_value=0) as now:
+            def animate(*args):
+                now.return_value+=.7
+                return {'pose':{}}
+            with patch('rig_render.evaluate_animation',animate), patch('lookdev_textures.texture_rgba8',wraps=texture_rgba8) as decode, \
+                    patch('rig_render.rig_signature',return_value='signature'), self.assertRaises(RigError) as error:
+                render_pose_sheet(self.rig,target,cell=64)
+        self.assertEqual(error.exception.report['code'],'RIG_RENDER_TIMEOUT')
+        self.assertEqual(decode.call_count,1)
+        self.assertFalse(target.exists())
+
     def test_pose_sheet_checks_memory_before_allocation(self):
         from unittest.mock import patch
         self.geometry.materials=[{}]

@@ -47,6 +47,34 @@ class Rig2DBridgeTests(unittest.TestCase):
         data=hatch.manifest(self.run)
         hatch.record_base_review(self.run,data,'Synthetic gate setup; no production visual approval.',True)
 
+    def test_bridge_deadline_stops_preview_before_encoding(self):
+        from rig_skinning import evaluate_deformation
+        limit=self.rig.manifest['limits']['timeout_seconds']
+        with patch.object(bridge.clock,'monotonic',return_value=0) as now:
+            def bounds(*args,**kwargs):
+                now.return_value=limit*.9
+                return evaluate_deformation(*args,**kwargs)
+            def preview(*args,**kwargs):
+                now.return_value=limit
+                return evaluate_deformation(*args,**kwargs)
+            with patch('rig_render.evaluate_deformation',preview), patch('rig_skinning.evaluate_deformation',bounds), \
+                    patch.object(Image.Image,'save',side_effect=AssertionError('late frame encoded')), \
+                    self.assertRaises(RigError) as error:
+                self.render('expired',job='base')
+        self.assertEqual(error.exception.report['code'],'RIG_BRIDGE_TIMEOUT')
+        self.assertFalse((self.home/'expired').exists())
+
+    def test_bridge_timeout_during_metadata_prevents_publication(self):
+        renderer=bridge._renderer
+        with patch.object(bridge.clock,'monotonic',return_value=0) as now:
+            def slow_renderer_record():
+                now.return_value=self.rig.manifest['limits']['timeout_seconds']
+                return renderer()
+            with patch.object(bridge,'_renderer',slow_renderer_record), self.assertRaises(RigError) as error:
+                self.render('late',job='base')
+        self.assertEqual(error.exception.report['code'],'RIG_BRIDGE_TIMEOUT')
+        self.assertFalse((self.home/'late').exists())
+
     def test_decoder_change_invalidates_bridge(self):
         result=self.render('decoder',job='base')
         def changed_hash(path):

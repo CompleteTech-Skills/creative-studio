@@ -19,7 +19,7 @@ from PIL import Image
 from asset_contracts import MAX_SOURCE_PIXELS, MAX_SOURCE_BYTES, hash_object
 from atomic_publish import _rename_no_replace, _validate_publication_path
 from profile_spec import validate_profile
-from rig_errors import MAX_JSON_BYTES, atomic_json, decode_json, job_lock, normalize_root, open_payload, require, sha256
+from rig_errors import MAX_JSON_BYTES, RigError, atomic_json, decode_json, job_lock, normalize_root, open_payload, require, sha256
 from rig_models import load_rig, rig_signature
 
 MAX_TRIANGLE_SAMPLES=1_000_000
@@ -135,8 +135,13 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
         for index,(time,duration) in enumerate(samples):
             require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT','Bridge rendering exceeded its deadline.')
             name=f'frame-{index:04d}.png';path=stage/name
-            render_rig_preview(rig,path,clip=clip,time=float(time),width=width,height=height,
-                               camera=camera,transparent=True,bounds=bounds)
+            try:
+                render_rig_preview(rig,path,clip=clip,time=float(time),width=width,height=height,
+                                   camera=camera,transparent=True,bounds=bounds,deadline=deadline)
+            except RigError as exc:
+                if exc.report['code']!='RIG_RENDER_TIMEOUT':
+                    raise
+                raise RigError('RIG_BRIDGE_TIMEOUT','Bridge rendering exceeded its deadline.') from exc
             require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT','Bridge rendering exceeded its deadline.')
             frames.append(dict(path=name,sha256=sha256(path),time=[time.numerator,time.denominator],duration_ms=duration))
         atomic_json(stage/'profile.json',definition)
@@ -159,6 +164,7 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
                 _capture(profile.parent,profile.name,MAX_JSON_BYTES)[1]==profile_hash,
                 'RIG_BRIDGE_STALE', 'Rig or profile changed while rendering; staged output was discarded.')
         digest=sha256(stage/'bridge.json')
+        require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT','Bridge rendering exceeded its deadline.')
         _rename_no_replace(stage,destination)
     return dict(path=str(destination),sha256=digest,manifest=result)
 
