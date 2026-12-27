@@ -56,7 +56,12 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
         manifest['animations'].append(dict(id=key, version=clip['version'], path=name, sha256=sha256(target)))
     validate_contract(manifest, 'Rig')
     if old:
-        snapshot = f'rig/revisions/{old["revision"]:06d}-{rig_signature(old)}.json'
+        old_signature = rig_signature(old)
+        # Restored fixture marks can change the signed geometry even without edits.
+        if not bump and (old['review']['status'] == 'approved' or manifest['review']['status'] == 'approved'):
+            require(rig_signature(manifest) == old_signature, 'RIG_STALE_REVIEW',
+                    'Changes to an approved rig require a new revision and review.')
+        snapshot = f'rig/revisions/{old["revision"]:06d}-{old_signature}.json'
         target = safe_path(root, snapshot)
         if target.exists():require(read_json(target) == old, 'RIG_REVISION_COLLISION', 'Immutable revision was modified.')
         else:atomic_json(target, old)

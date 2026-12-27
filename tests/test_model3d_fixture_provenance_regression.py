@@ -456,6 +456,64 @@ class FixtureProvenanceRegression(unittest.TestCase):
         self.assertFalse(load_geometry(rig.root, rig.manifest['geometry']).fixture)
         self.assertTrue(all(mesh.fixture for mesh in load_rig(rig.root).geometry.meshes))
 
+    def approved_fixture(self, *, legacy=False):
+        from rig_errors import sha256, timestamp
+        from rig_models import rig_signature
+        from rig_review import apply_review
+        from rig_test_helpers import fixture
+        from rig_validation import REVIEW_DIMENSIONS
+
+        rig = fixture(self.root)
+        if legacy:
+            # Older runs classified the source but stored no per-mesh marks.
+            for mesh in rig.geometry.meshes:
+                mesh.fixture = False
+            rig.manifest['geometry'] = save_geometry(rig.root, rig.geometry)
+            atomic_json(rig.root / 'rig.json', rig.manifest)
+        rig = load_rig(rig.root)
+        evidence = 'validation/test-evidence.json'
+        atomic_json(rig.root / evidence, {'fixture': True})
+        receipt = dict(schema_version=1, kind='hatch-3d-rig-review', rig_id=rig.manifest['id'],
+                       rig_version=rig.manifest['version'], expected_sha256=rig_signature(rig.manifest),
+                       author='test fixture', reviewer_kind='human', created_at=timestamp(), fixture=True,
+                       evidence=[dict(path=evidence, sha256=sha256(rig.root / evidence))],
+                       dimensions={key: dict(verdict='approved', note='Fixture regression test')
+                                   for key in REVIEW_DIMENSIONS})
+        self.assertEqual(apply_review(rig, receipt)['status'], 'approved')
+        return load_rig(rig.root)
+
+    def test_no_bump_save_preserves_approved_legacy_fixture(self):
+        rig = self.approved_fixture(legacy=True)
+        self.assertFalse(load_geometry(rig.root, rig.manifest['geometry']).fixture)
+        self.assertTrue(all(mesh.fixture for mesh in rig.geometry.meshes))
+        before = (rig.root / 'rig.json').read_bytes()
+        job = (rig.root / 'job.json').read_bytes()
+        with self.assertRaises(RigError) as caught:
+            save_rig(rig, bump=False)
+        self.assertEqual(caught.exception.report['code'], 'RIG_STALE_REVIEW')
+        self.assertEqual((rig.root / 'rig.json').read_bytes(), before)
+        self.assertEqual((rig.root / 'job.json').read_bytes(), job)
+        reopened = load_rig(rig.root)
+        self.assertEqual(reopened.manifest['review']['status'], 'approved')
+        self.assertTrue(reopened.geometry.fixture)
+
+        save_rig(reopened)
+        updated = load_rig(rig.root)
+        self.assertEqual(updated.manifest['revision'], rig.manifest['revision'] + 1)
+        self.assertEqual(updated.manifest['review'], dict(status='pending', receipts=[]))
+        self.assertTrue(load_geometry(rig.root, updated.manifest['geometry']).fixture)
+
+    def test_no_bump_save_checks_approved_animation_after_serialization(self):
+        rig = self.approved_fixture()
+        save_rig(rig, bump=False)
+        reopened = load_rig(rig.root)
+        self.assertEqual(reopened.manifest['review']['status'], 'approved')
+        reopened.clips['bend']['fps'] += 1
+        with self.assertRaises(RigError) as caught:
+            save_rig(reopened, bump=False)
+        self.assertEqual(caught.exception.report['code'], 'RIG_STALE_REVIEW')
+        self.assertEqual(load_rig(rig.root).manifest, rig.manifest)
+
     def test_marked_glb_export_keeps_fixture_mark_and_size_warnings(self):
         from rig_contracts import DEFAULT_LIMITS
         from rig_errors import sha256
