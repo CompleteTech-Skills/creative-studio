@@ -1,6 +1,6 @@
 """Offline discovery and request validation for future interoperability work."""
 import argparse
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import importlib.util
 import json
 import os
@@ -18,7 +18,10 @@ def _unique_object(pairs):
 
 
 def _exact_float(token):
-    value = Decimal(token)
+    try:
+        value = Decimal(token)
+    except InvalidOperation as exc:
+        raise ValueError("JSON number outside the supported decimal range") from exc
     return 1 if value == 1 else value
 
 
@@ -34,7 +37,10 @@ def capabilities():
     tools = {}
     for name in ('usdchecker', 'blender'):
         configured = os.environ.get('HATCH_BLENDER') if name == 'blender' else None
-        path = (configured if Path(configured).is_file() else None) if configured else shutil.which(name)
+        if configured:
+            path = configured if Path(configured).is_file() and os.access(configured, os.X_OK) else None
+        else:
+            path = shutil.which(name)
         tools[name] = {'available': path is not None, 'path': path}
     return {'schema_version': 1, 'modules': modules, 'tools': tools,
             'blender_usd_support': 'unverified', 'network_calls': False,

@@ -29,6 +29,7 @@ class InteropCapabilitiesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             configured = Path(folder) / 'configured-blender'
             configured.touch()
+            configured.chmod(0o755)
             for path_result in (None, 'other-blender'):
                 with self.subTest(path_result=path_result), patch.dict(os.environ, {'HATCH_BLENDER': str(configured)}), patch('interop.shutil.which', return_value=path_result):
                     blender = interop.capabilities()['tools']['blender']
@@ -39,6 +40,17 @@ class InteropCapabilitiesTests(unittest.TestCase):
                 with self.subTest(env=env), patch.dict(os.environ, env, clear=True), patch('interop.shutil.which', return_value='path-blender'):
                     self.assertEqual(interop.capabilities()['tools']['blender'], {'available': True, 'path': 'path-blender'})
 
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX execute permissions')
+    def test_non_executable_blender_override_blocks_path_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            configured = Path(folder) / 'configured-blender'
+            configured.touch()
+            configured.chmod(0o644)
+            with patch.dict(os.environ, {'HATCH_BLENDER': str(configured)}), patch(
+                'interop.shutil.which', return_value='other-blender'
+            ):
+                self.assertEqual(interop.capabilities()['tools']['blender'], {'available': False, 'path': None})
+
     def test_cli_preserves_numeric_precision(self):
         script = Path(__file__).resolve().parents[1] / 'scripts' / 'interop.py'
         template = ('{"schema_version": VERSION, "kind": "usd-export-spec", '
@@ -47,7 +59,11 @@ class InteropCapabilitiesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'request.json'
             for field in ('VERSION', 'METERS'):
-                for literal, valid in [('1', True), ('1.0', True), ('1e0', True), ('1.0000000000000001', False), ('0.99999999999999999', False)]:
+                for literal, valid in [
+                    ('1', True), ('1.0', True), ('1e0', True),
+                    ('1.0000000000000001', False), ('0.99999999999999999', False),
+                    ('1e999999999999999999999', False), ('1e-999999999999999999999', False),
+                ]:
                     with self.subTest(field=field, literal=literal):
                         values = {'VERSION': '1', 'METERS': '1'}
                         values[field] = literal
