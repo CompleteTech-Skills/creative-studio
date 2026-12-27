@@ -1,0 +1,97 @@
+"""Sidecars describe the actual exported GLB without changing the inputs."""
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from rig_test_helpers import fixture
+from rig_gltf import export_gltf, read_gltf, GltfBuilder
+from rig_jobs import save_rig
+from rig_skinning import generate_skin_weights
+from rig_validation import validate_rig
+
+
+class GameSidecarTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.rig = fixture(self.root)
+        for bone, role in zip(self.rig.skeleton['bones'], ('hips', 'spine', 'head')):
+            bone['role'] = role
+        self.rig.geometry.materials.append(deepcopy(self.rig.geometry.materials[0]))
+        self.rig.geometry.materials[1]['name'] = 'Second material'
+        mesh = deepcopy(self.rig.geometry.meshes[0])
+        mesh.id = 'second'; mesh.material = 1
+        self.rig.geometry.meshes.append(mesh)
+        self.rig.weights = generate_skin_weights(self.rig.geometry, self.rig.skeleton)
+        self.rig.clips['neutral']['root_motion'] = 'in-place'
+        save_rig(self.rig, operation='game-sidecar-fixture')
+        self.assertTrue(validate_rig(self.rig)['ok'])
+        self.glb = self.root / 'character.glb'
+        export_gltf(self.rig, self.glb)
+
+    def test_targets_actual_indices_and_read_only(self):
+        from export_game_3d import generate_sidecar
+        before = {p: p.read_bytes() for p in self.rig.root.rglob('*') if p.is_file()}
+        raw = self.glb.read_bytes()
+        doc = read_gltf(self.glb).json
+        for target in ('godot4', 'unity', 'unreal'):
+            result = generate_sidecar(self.rig, self.glb, target)
+            self.assertEqual(result, generate_sidecar(self.rig, self.glb, target))
+            self.assertEqual(result['target'], target)
+            self.assertEqual(result['source']['glb_sha256'], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(result['coordinates']['units'], 'meters')
+            self.assertEqual({x['root_motion'] for x in result['clips']}, {'embedded', 'in-place'})
+            for clip in result['clips']:
+                self.assertEqual(doc['animations'][clip['animation']]['name'], clip['id'])
+            for mapping in result['roles']:
+                self.assertEqual(mapping['status'], 'mapped')
+                for joint in mapping['joints']:
+                    node = doc['nodes'][joint['node']]
+                    self.assertEqual(node['extras']['hatchBone']['role'], mapping['role'])
+                    for ref in joint['skins']:
+                        self.assertEqual(doc['skins'][ref['skin']]['joints'][ref['joint']], joint['node'])
+            self.assertEqual({slot['material'] for slot in result['material_slots']}, {0, 1})
+            for slot in result['material_slots']:
+                self.assertEqual(doc['meshes'][slot['mesh']]['primitives'][slot['primitive']]['material'], slot['material'])
+                self.assertEqual(doc['nodes'][slot['node']]['mesh'], slot['mesh'])
+        self.assertEqual(self.glb.read_bytes(), raw)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.rig.root.rglob('*') if p.is_file()})
+
+    def test_missing_and_ambiguous_metadata_remains_explicit(self):
+        from export_game_3d import generate_sidecar
+        doc = read_gltf(self.glb)
+        builder = GltfBuilder(); builder.json = doc.json; builder.binary = bytearray(doc.buffers[0])
+        # Duplicate a tagged node and remove a different tag; retain provenance.
+        builder.json['nodes'].append(deepcopy(builder.json['nodes'][0]))
+        del builder.json['nodes'][1]['extras']['hatchBone']
+        altered = self.root / 'ambiguous.glb'; builder.write(altered)
+        result = generate_sidecar(self.rig, altered, 'unity')
+        by_role = {r['role']: r for r in result['roles']}
+        self.assertEqual(by_role['hips']['status'], 'ambiguous')
+        self.assertEqual(by_role['spine']['status'], 'unresolved')
+        self.assertEqual(by_role['spine']['joints'], [])
+
+    def test_cli_determinism_and_input_protection(self):
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'export_game_3d.py'
+        output = self.root / 'sidecar.json'
+        args = [sys.executable, str(script), '--run-dir', str(self.rig.root), '--glb', str(self.glb), '--target', 'godot4', '--output']
+        original = self.glb.read_bytes()
+        subprocess.run(args + [str(output)], check=True, capture_output=True)
+        first = output.read_bytes(); json.loads(first)
+        subprocess.run(args + [str(output)], check=True, capture_output=True)
+        self.assertEqual(first, output.read_bytes())
+        self.assertNotEqual(subprocess.run(args + [str(self.glb)], capture_output=True).returncode, 0)
+        self.assertNotEqual(subprocess.run(args + [str(self.rig.root / 'rig.json')], capture_output=True).returncode, 0)
+        self.assertEqual(original, self.glb.read_bytes())
+
+    def test_wrong_rig_provenance_is_rejected(self):
+        from export_game_3d import generate_sidecar
+        other = fixture(self.root, name='other')
+        with self.assertRaises(ValueError):
+            generate_sidecar(other, self.glb, 'unity')
