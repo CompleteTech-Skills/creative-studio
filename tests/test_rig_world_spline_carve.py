@@ -54,6 +54,18 @@ class SplineCarveTests(unittest.TestCase):
                     result, _ = carve(source, points, width=2*offset, falloff=1, elevation=0)
                     self.assertEqual(result.heights[n//2, n//2], 0)
 
+    def test_diagonal_bed_edge_and_near_miss(self):
+        source = Heightfield(width=20, depth=20, resolution=3, heights=np.ones((3, 3)))
+        # The origin projects to (-.75, 1), exactly 1.25 m from the only candidate.
+        points = [[-5, -2.1875], [1, 2.3125]]
+        for falloff in (1, 1e-15):
+            with self.subTest(falloff=falloff):
+                result, _ = carve(source, points, width=2.5, falloff=falloff)
+                self.assertEqual(result.heights[1, 1], 0)
+
+        with self.assertRaisesRegex(RigError, 'bed misses'):
+            carve(source, points, width=2.5 - 1e-10, falloff=1)
+
     def test_reject_bed_between_grid_rows(self):
         source = Heightfield(width=20, depth=20, resolution=3, heights=np.full((3, 3), 2.0))
         # The bank misses the grid, just touches it, or reaches it without the bed.

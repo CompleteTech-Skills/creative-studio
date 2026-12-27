@@ -74,6 +74,10 @@ def carve(terrain, points, *, width, falloff, elevation=0):
     for a, d, length in zip(path[:-1], segments, lengths):
         t = np.clip(((gx-a[0])*d[0] + (gz-a[1])*d[1]) / length**2, 0, 1)
         distance = np.minimum(distance, np.hypot(gx-a[0]-t*d[0], gz-a[1]-t*d[1]))
+    # Spline sampling and projection can shift an exact edge by a few ulps.
+    # Use the same boundary for coverage and the start of the bank blend.
+    edge_tol = 8 * math.ulp(max(half, np.abs(p).max()))
+    distance[np.abs(distance - half) <= edge_tol] = half
     require((distance <= half).any(),
             'Path bed misses all grid vertices. Increase terrain resolution or path width.')
     blend = np.clip((distance-half)/falloff, 0, 1)
