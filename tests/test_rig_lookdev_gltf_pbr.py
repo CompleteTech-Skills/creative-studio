@@ -1,0 +1,83 @@
+"""Offline tests for the resolved LookDev to glTF factor adapter."""
+import copy
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
+from lookdev_contracts import default_surface
+from lookdev_gltf_pbr import translate_material
+from rig_errors import RigError
+
+
+def effective(surface=None):
+    return {'surface': surface or default_surface(), 'texture_slots': {}, 'graph': None}
+
+
+class GltfPbrTests(unittest.TestCase):
+    def test_coated_dielectric(self):
+        s = default_surface()
+        s.update(ior=1.33, clearcoat={'weight': 0.8, 'roughness': 0.2})
+        material, used = translate_material(effective(s))
+        self.assertEqual(material['extensions'], {
+            'KHR_materials_clearcoat': {'clearcoatFactor': 0.8, 'clearcoatRoughnessFactor': 0.2},
+            'KHR_materials_ior': {'ior': 1.33}})
+        self.assertEqual(used, ['KHR_materials_clearcoat', 'KHR_materials_ior'])
+
+    def test_tinted_glass_preserves_meters(self):
+        s = default_surface()
+        s.update(transmission=0.95, volume={'thickness_meters': 0.012,
+                 'attenuation_distance_meters': 2.4, 'attenuation_color': [0.3, 0.7, 1.0]})
+        material, used = translate_material(effective(s))
+        self.assertEqual(material['extensions'], {
+            'KHR_materials_transmission': {'transmissionFactor': 0.95},
+            'KHR_materials_volume': {'thicknessFactor': 0.012, 'attenuationDistance': 2.4,
+                                     'attenuationColor': [0.3, 0.7, 1.0]}})
+        self.assertEqual(used, ['KHR_materials_transmission', 'KHR_materials_volume'])
+
+    def test_core_and_alpha(self):
+        s = default_surface()
+        s.update(alpha_mode='MASK', opacity=0.5, alpha_cutoff=0.3, double_sided=True)
+        s['base_color'][3] = 0.8
+        before = copy.deepcopy(s)
+        material, used = translate_material(effective(s))
+        self.assertEqual(material, {'pbrMetallicRoughness': {'baseColorFactor': [0.8, 0.8, 0.8, 0.4],
+                         'metallicFactor': 0.0, 'roughnessFactor': 0.5},
+                         'alphaMode': 'MASK', 'alphaCutoff': 0.3, 'doubleSided': True})
+        self.assertEqual(used, [])
+        self.assertEqual(s, before)
+
+    def test_refusals(self):
+        cases = []
+        for update in (
+            {'ior': 0.99}, {'roughness': float('nan')}, {'metallic': True},
+            {'transmission': 1, 'volume': {'attenuation_distance_meters': 1, 'attenuation_color': [1, 1, 1]}},
+            {'volume': {'thickness_meters': 0.1, 'attenuation_distance_meters': 1, 'attenuation_color': [1, 1, 1]}},
+            {'transmission': 1, 'volume': {'thickness_meters': 0, 'attenuation_distance_meters': 1, 'attenuation_color': [1, 1, 1]}},
+            {'clearcoat': {'weight': 1.1, 'roughness': 0}},
+            {'sheen': {'weight': 0.5, 'color': [1, 1, 1], 'roughness': 0.5}},
+            {'specular': {'strength': 0.5, 'color': [1, 1, 1]}},
+            {'emission': {'color': [1, 1, 1], 'strength_watts_per_square_meter': 1}},
+            {'normal': {'texture': {}, 'strength': 1, 'orientation': 'opengl-positive-y'}},
+        ):
+            s = default_surface(); s.update(update); cases.append(effective(s))
+        cases.extend([{'kind': 'material-instance3d', 'overrides': {}},
+                      {**effective(), 'texture_slots': {'roughness': {}}},
+                      {**effective(), 'graph': {'id': 'graph'}}])
+        for item in cases:
+            with self.subTest(item=item), self.assertRaises(RigError):
+                translate_material(item)
+
+    def test_thin_transmission_and_disabled_extensions(self):
+        s = default_surface(); s['transmission'] = 1
+        mat, used = translate_material(effective(s))
+        self.assertEqual(used, ['KHR_materials_transmission'])
+        self.assertEqual(mat['extensions']['KHR_materials_transmission']['transmissionFactor'], 1)
+        s['transmission'] = 0
+        mat, used = translate_material(effective(s))
+        self.assertEqual(used, [])
+        self.assertNotIn('extensions', mat)
+
+
+if __name__ == '__main__':
+    unittest.main()
