@@ -59,8 +59,49 @@ class HoldingTabsTests(unittest.TestCase):
                     plan_holding_tabs(contour, depths, centers, width, height)
 
     def test_touching_intervals_rejected(self):
+        for centers, width in [([4, 8], 4), ([3.4, 5.4], 2), ([0.4, 38.4], 2)]:
+            with self.subTest(centers=centers), self.assertRaises(ValueError):
+                plan_holding_tabs(SQUARE, [-3], centers, width, 1)
+
+    def test_separate_raised_runs_including_seam(self):
+        final, = plan_holding_tabs(SQUARE, [-3], [0, 3.4, 6.1], 2, 1)
+        runs = []
+        length = 0
+        for a, b in zip(final, final[1:]):
+            if a[2] == b[2] == -2:
+                length += math.dist(a[:2], b[:2])
+            elif length:
+                runs.append(length)
+                length = 0
+        if length:
+            runs.append(length)
+        # The first and last pieces are one run across the closed seam.
+        runs[0] += runs.pop()
+        self.assertEqual(len(runs), 3)
+        for length in runs:
+            self.assertAlmostEqual(length, 2)
+
+    def test_previous_pass_must_preserve_tab_height(self):
         with self.assertRaises(ValueError):
-            plan_holding_tabs(SQUARE, [-3], [4, 8], 4, 1)
+            plan_holding_tabs(SQUARE, [-2.5, -3], [5], 2, 1)
+        shallow, final = plan_holding_tabs(SQUARE, [-2, -3], [5], 2, 1)
+        self.assertEqual(shallow, [(x, y, -2) for x, y in SQUARE])
+        self.assertEqual(horizontal_lengths(final), {-3: 38, -2: 2})
+        self.assertEqual(len(plan_holding_tabs(SQUARE, [-2.5, -3], [], 2, 1)), 2)
+
+    def test_tabs_require_simple_contour(self):
+        for contour in [
+            [(0, 0), (10, 0), (0, 0)],
+            [(0, 0), (10, 0), (5, 0), (5, 5), (0, 0)],
+            [(0, 0), (10, 10), (0, 10), (10, 0), (0, 0)],
+            [(0, 0), (10, 0), (10, 10), (5, 0), (0, 0)],
+        ]:
+            with self.subTest(contour=contour), self.assertRaises(ValueError):
+                plan_holding_tabs(contour, [-3], [2], 1, 1)
+        # Consecutive collinear edges continuing in the same direction are valid.
+        contour = [(0, 0), (5, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
+        self.assertEqual(horizontal_lengths(plan_holding_tabs(contour, [-3], [5], 2, 1)[0]),
+                         {-3: 38, -2: 2})
 
 
 if __name__ == '__main__':
