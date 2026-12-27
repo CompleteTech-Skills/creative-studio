@@ -156,6 +156,21 @@ class EditorNativeStateTests(unittest.TestCase):
                             blocked = not native['selectable'] or mode in ('pivot','constraint','attachment')
                             self.assertEqual(page.get_by_label('translation X',exact=True).is_disabled(),blocked)
                             self.assertEqual(page.evaluate("window.hatchEditor.gizmo.object === window.hatchEditor.objects.get('mesh')"),not blocked)
+                            if mode in ('plain', 'pivot'):
+                                field = page.get_by_label('translation X', exact=True)
+                                for first, second in (('mesh', 'root'), ('root', 'mesh')):
+                                    page.locator(f'[data-id="{first}"]').click()
+                                    page.locator(f'[data-id="{second}"]').click(modifiers=['Shift'])
+                                    self.assertEqual(field.input_value(), '0')
+                                    self.assertEqual(field.is_disabled(), blocked)
+                                    self.assertEqual(page.evaluate('!window.hatchEditor.gizmo.object'), blocked)
+                                if not blocked:
+                                    field.fill('3')
+                                    field.press('Tab')
+                                    page.wait_for_function('() => window.hatchEditor.snapshot.revision === 1')
+                                    translations = {n['id']: n['transform']['translation'][0]
+                                                    for n in repository.snapshot()['scene']['nodes']}
+                                    self.assertEqual((translations['root'], translations['mesh']), (3, 2))
                             if mode == 'pivot':
                                 page.evaluate("window.hatchEditor.select('free'); window.hatchEditor.select('mesh',true)")
                                 self.assertTrue(page.get_by_label('translation X',exact=True).is_disabled())
@@ -182,6 +197,67 @@ class EditorNativeStateTests(unittest.TestCase):
                             page.close()
                         finally:server.shutdown();server.server_close();thread.join(timeout=5)
             finally:browser.close()
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_reload_blocks_edits_until_latest_asset_finishes(self):
+        from playwright.sync_api import sync_playwright
+        from browser_runtime import launch_chromium
+
+        with sync_playwright() as runtime, closing(launch_chromium(runtime)) as browser:
+            repository, _ = self.fixture('plain')
+            with EditorServer(repository) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    page = browser.new_page(viewport={'width': 1400, 'height': 900})
+                    page.goto(server.url)
+                    page.wait_for_function('() => window.editorReady')
+                    page.locator('[data-id="mesh"]').click()
+                    repository.apply(0, dict(schema_version=1, commands=[
+                        dict(operation='transform', parameters=dict(identifier='mesh', transform=dict(
+                            translation=[8, 0, 0], rotation=[0, 0, 0, 1], scale=[1, 1, 1])))
+                    ]), 'other-window')
+
+                    def glb(route):
+                        response = route.fetch()
+                        data = response.json()
+                        for asset in data['viewport_assets'].values():
+                            asset.update(format='glb', data='')
+                        route.fulfill(response=response, json=data)
+
+                    page.route('**/api/snapshot', glb)
+                    page.evaluate("""async () => {
+                        const {GLTFLoader} = await import('/vendor/examples/jsm/loaders/GLTFLoader.js');
+                        const {Group} = await import('/vendor/build/three.module.min.js');
+                        window.release = [];
+                        GLTFLoader.prototype.parseAsync = () => new Promise(resolve => {
+                            release.push(() => resolve({scene:new Group(), animations:[]}));
+                        });
+                    }""")
+                    posts = []
+                    page.on('request', lambda request: posts.append(request.url) if request.method == 'POST' else None)
+                    page.click('#refresh')
+                    page.wait_for_function('() => release.length === 1')
+                    self.assertFalse(page.evaluate('window.editorReady'))
+                    self.assertTrue(page.locator('#delete').is_disabled())
+                    self.assertEqual(page.evaluate('hatchEditor.snapshot.revision'), 0)
+                    page.evaluate('() => { window.latest = hatchEditor.reload(); }')
+                    page.wait_for_function('() => release.length === 2')
+                    page.evaluate('release[0]()')
+                    page.evaluate('() => new Promise(requestAnimationFrame)')
+                    self.assertFalse(page.evaluate('window.editorReady'))
+                    page.evaluate("document.getElementById('delete').click()")
+                    page.keyboard.press('Control+z')
+                    page.evaluate('() => { release[1](); return latest; }')
+                    self.assertTrue(page.evaluate('window.editorReady'))
+                    self.assertTrue(page.locator('#delete').is_enabled())
+                    self.assertEqual(page.evaluate('hatchEditor.snapshot.revision'), 1)
+                    self.assertEqual(page.get_by_label('translation X', exact=True).input_value(), '8')
+                    self.assertEqual(posts, [])
+                    self.assertEqual(repository.snapshot()['revision'], 1)
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=5)
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual native-state browser proof explicitly.')
     def test_browser_edits_debounce_one_exact_checkpoint_and_reopen(self):

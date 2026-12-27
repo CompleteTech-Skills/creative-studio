@@ -23,6 +23,8 @@ let renderer,
   outlinerFlagTarget = null,
   nodes = new Map(),
   boneObjects = new Map(),
+  saving = false,
+  loading = false,
   busy = false,
   drag = null,
   pointer = null,
@@ -129,7 +131,7 @@ function transformReason(id) {
   if (!nodeSelectable(id)) return "Object is not selectable in native scene state.";
   return Object.hasOwn(nativeTransformReadonly, id) ? nativeTransformReadonly[id] : null;
 }
-function transformSelectionAllowed() { return roots().length > 0 && roots().every(id => !transformReason(id)); }
+function transformSelectionAllowed() { return selection.size > 0 && [...selection].every(id => !transformReason(id)); }
 function applyNativeState(value) {
   const state = Array.isArray(value) ? new Map(value.map(node => [node.id, node])) : new Map(Object.entries(value));
   if (state.size !== nodes.size || [...nodes.keys()].some(id => !state.has(id)))
@@ -299,8 +301,8 @@ function nativeCommands(commands) {
     throw Error("Unsupported editor command.");
   });
 }
-function setBusy(value) {
-  busy = value;
+function updateBusy() {
+  busy = saving || loading;
   inspect();
   attach();
   $("undo").disabled = busy || !currentSnapshot?.undo_available;
@@ -312,21 +314,26 @@ function setBusy(value) {
 }
 function rejectPendingEdit() {
   if (!busy) return false;
-  $("status").textContent = "Save in progress; retry this edit when saving finishes.";
+  $("status").textContent = loading ? "Loading saved state. Retry when loading finishes." :
+    "Save in progress; retry this edit when saving finishes.";
   return true;
 }
 async function commit(commands) {
   if (!sceneAvailable || rejectPendingEdit() || !commands.length) return;
   cancelDrag();
   const acknowledged = currentSnapshot;
-  setBusy(true);
+  saving = true;
+  updateBusy();
   gizmo?.detach();
   $("status").textContent = "Saving command…";
   try {
     const batch = nativeCommands(commands);
     for (const command of batch) {
-      if (command.operation === "transform" && transformReason(command.parameters.identifier))
-        throw Error(transformReason(command.parameters.identifier));
+      if (command.operation !== "transform") continue;
+      const id = command.parameters.identifier;
+      if (transformReason(id)) throw Error(transformReason(id));
+      if (selection.has(id) && !transformSelectionAllowed())
+        throw Error("Selected transforms are read-only in the native viewport.");
     }
     const result = await api("commands", {
       expected_revision: revision,
@@ -342,7 +349,8 @@ async function commit(commands) {
     if (currentSnapshot === acknowledged) clearPreview();
     await refreshAfterRejection(error);
   } finally {
-    setBusy(false);
+    saving = false;
+    updateBusy();
   }
 }
 function select(id, add = false, toggle = false) {
@@ -409,7 +417,7 @@ function attach() {
     gizmo?.detach();
     return;
   }
-  const id = roots().find((id) => !transformReason(id)),
+  const id = roots()[0],
     object = objects.get(id);
   if (object) {
     for (const identifier of roots()) objects.get(identifier).matrixAutoUpdate = true;
@@ -434,6 +442,11 @@ function disposeContent() {
   }
   helpers.length = 0;
   selectionHelpers.length = 0;
+  disposeResources(content, nativeMaterials.values());
+  nativeMaterials.clear();
+  content.clear();
+}
+function disposeResources(group, originals = []) {
   const geometries = new Set(),
     materials = new Set(),
     textures = new Set();
@@ -445,13 +458,11 @@ function disposeContent() {
         if (property?.isTexture) textures.add(property);
     }
   }
-  for (const material of nativeMaterials.values()) collectMaterials(material);
-  nativeMaterials.clear();
-  content.traverse((object) => {
+  for (const material of originals) collectMaterials(material);
+  group.traverse((object) => {
     if (object.geometry) geometries.add(object.geometry);
     collectMaterials(object.material);
   });
-  content.clear();
   geometries.forEach((x) => x.dispose());
   materials.forEach((x) => x.dispose());
   textures.forEach((x) => x.dispose());
@@ -478,7 +489,7 @@ function materialFromNative(value, images) {
   }
   return m;
 }
-async function assetObject(asset) {
+async function assetObject(asset, targetMixers = mixers) {
   if (asset.format === "glb") {
     const bytes = Uint8Array.from(atob(asset.data), (c) => c.charCodeAt(0));
     const manager = new THREE.LoadingManager();
@@ -490,7 +501,7 @@ async function assetObject(asset) {
     const gltf = await new GLTFLoader(manager).parseAsync(bytes.buffer, "");
     if (gltf.animations.length) {
       const mixer = new THREE.AnimationMixer(gltf.scene);
-      mixers.push({ mixer, clips: gltf.animations, root: gltf.scene });
+      targetMixers.push({ mixer, clips: gltf.animations, root: gltf.scene });
     }
     return gltf.scene;
   }
@@ -535,22 +546,77 @@ function setSceneAvailable(available) {
   orbit.enabled = available && $("view").value !== "camera";
   inspect();
 }
-async function install(snapshot) {
-  if (snapshot.revision < revision) return false;
-  cancelDrag(false);
-  const recoveringViewport = currentSnapshot?.viewport_state?.available === false;
-  previewActive = false;
+async function install(source) {
+  cancelDrag();
+  const epoch = ++loadEpoch;
+  loading = true;
+  window.editorReady = false;
+  updateBusy();
+  // Decode into private objects. A superseded load must never change the
+  // displayed scene, its animation mixers or the revision used for commands.
+  const decoded = new Map(), animations = [], warnings = [];
+  try {
+    const snapshot = await source;
+    if (epoch !== loadEpoch || snapshot.revision < revision) return false;
+    const state = snapshot.viewport_state;
+    if (!state || state.revision !== snapshot.revision || state.sha256 !== snapshot.sha256)
+      throw Error("The repository supplied no exact native viewport evaluation.");
+    if (state.available !== false && !snapshot.scene?.nodes)
+      throw Error("The repository supplied no native Scene3D scene.");
+    const assets = snapshot.viewport_assets || {};
+    for (const node of state.available === false ? [] : snapshot.scene.nodes) {
+      if (!node.asset) continue;
+      const reference = node.asset;
+      const component = node.metadata?.source_component;
+      let asset = component !== undefined ? snapshot.viewport_nodes?.[node.id] :
+        assets[JSON.stringify([reference.id, reference.version, reference.path, reference.sha256])];
+      if (component !== undefined && asset?.format !== "unavailable" &&
+          (asset?.source_component !== component || !asset.asset_reference ||
+           JSON.stringify([asset.asset_reference.id, asset.asset_reference.version, asset.asset_reference.path, asset.asset_reference.sha256]) !==
+           JSON.stringify([reference.id, reference.version, reference.path, reference.sha256])))
+        asset = {format: "unavailable", message: "No exact native component projection."};
+      try {
+        if (!asset) throw Error("No verified viewport adapter.");
+        decoded.set(node.id, await assetObject(asset, animations));
+      } catch (error) {
+        warnings.push("Asset " + reference.id + ": " + error.message);
+      }
+      if (epoch !== loadEpoch) return false;
+    }
+    try {
+      return displaySnapshot(snapshot, decoded, animations, warnings);
+    } catch (error) {
+      // A partial scene must never accept commands.
+      selection.clear();
+      outlinerFlagTarget = selectedBone = null;
+      setSceneAvailable(false);
+      throw error;
+    }
+  } catch (error) {
+    if (epoch !== loadEpoch) return false;
+    throw error;
+  } finally {
+    if (epoch === loadEpoch) {
+      loading = false;
+      updateBusy();
+      window.editorReady = sceneAvailable;
+    } else {
+      for (const object of decoded.values()) disposeResources(object);
+    }
+  }
+}
+function publishRevision(snapshot) {
   currentSnapshot = snapshot;
-  $("undo").disabled = busy || !snapshot.undo_available;
-  $("redo").disabled = busy || !snapshot.redo_available;
-  const epoch = ++loadEpoch,
-    assets = snapshot.viewport_assets || {};
-  doc = snapshot.scene;
   revision = snapshot.revision;
   sha256 = snapshot.sha256;
+  $("revision").textContent = "Revision " + revision + " · " + String(sha256).slice(0, 10);
+}
+function displaySnapshot(snapshot, decoded, animations, warnings) {
+  const recoveringViewport = currentSnapshot?.viewport_state?.available === false;
+  previewActive = false;
+  selectedBone = null;
+  doc = snapshot.scene;
   savedNativeState = snapshot.viewport_state;
-  if (!savedNativeState || savedNativeState.revision !== revision || savedNativeState.sha256 !== sha256)
-    throw Error("The repository supplied no exact native viewport evaluation.");
   nativeTransformReadonly = savedNativeState.transform_readonly || {};
   if (savedNativeState.available === false) {
     disposeContent();
@@ -570,18 +636,16 @@ async function install(snapshot) {
     $("view-label").textContent = "Viewport unavailable";
     resize();
     setSceneAvailable(false);
-    $("revision").textContent = "Revision " + revision + " · " + String(sha256).slice(0, 10);
+    publishRevision(snapshot);
     diagnostic(savedNativeState.error?.message || "Native viewport evaluation is unavailable.");
     $("status").textContent = "Saved revision " + revision + "; viewport unavailable.";
     window.editorReady = false;
     return false;
   }
-  if (!doc?.nodes)
-    throw Error("The repository supplied no native Scene3D scene.");
   if (recoveringViewport) clearDiagnostic();
+  for (const warning of warnings) diagnostic(warning);
   disposeContent();
-  $("revision").textContent =
-    "Revision " + revision + " · " + String(sha256).slice(0, 10);
+  mixers = animations;
   world.background = new THREE.Color(
     ...(doc.world?.background || [0.05, 0.08, 0.12]),
   );
@@ -595,38 +659,7 @@ async function install(snapshot) {
     setTransform(object, node.transform);
     object.visible = node.visible;
     content.add(object);
-    if (node.asset) {
-      const reference = node.asset;
-      const component = node.metadata?.source_component;
-      let asset = component !== undefined ? snapshot.viewport_nodes?.[node.id] :
-        assets[JSON.stringify([reference.id, reference.version, reference.path, reference.sha256])];
-      if (component !== undefined && asset?.format !== "unavailable" &&
-          (asset?.source_component !== component || !asset.asset_reference ||
-           JSON.stringify([asset.asset_reference.id, asset.asset_reference.version, asset.asset_reference.path, asset.asset_reference.sha256]) !==
-           JSON.stringify([reference.id, reference.version, reference.path, reference.sha256])))
-        asset = {format: "unavailable", message: "No exact native component projection."};
-      if (asset && asset.format !== "unavailable") {
-        try {
-          const actual = await assetObject(asset);
-          if (epoch !== loadEpoch) {
-            actual.traverse((o) => {
-              o.geometry?.dispose();
-            });
-            return false;
-          }
-          object.add(actual);
-        } catch (error) {
-          if (epoch !== loadEpoch) return false;
-          diagnostic("Asset " + node.asset.id + ": " + error.message);
-        }
-      } else
-        diagnostic(
-          "Asset " +
-            node.asset.id +
-            ": " +
-            (asset?.message || "No verified viewport adapter."),
-        );
-    }
+    if (decoded.has(node.id)) object.add(decoded.get(node.id));
     if (node.type === "camera") {
       const c = node.camera,
         actual =
@@ -707,13 +740,13 @@ async function install(snapshot) {
       helpers.push(helper);
     }
   }
-  selectedBone = null;
   selection = new Set([...selection].filter((id) => objects.has(id) && nodeSelectable(id)));
   buildOutliner();
   buildCollections();
   buildClips();
   shading();
   applyOverlays();
+  publishRevision(snapshot);
   refreshSelection();
   $("stats").textContent =
     doc.nodes.length +
@@ -725,13 +758,11 @@ async function install(snapshot) {
       0,
     ) +
     " triangles";
-  window.editorReady = true;
   if ($("diagnostic").hidden)
     $("status").textContent = "Loaded saved revision " + revision;
 }
 async function reload(frame = false) {
-  const snapshot = await api("snapshot");
-  const displayed = await install(snapshot);
+  const displayed = await install(api("snapshot"));
   if (frame && displayed !== false) frameScene();
   return displayed;
 }
@@ -840,7 +871,7 @@ for (const kind of ["translation", "rotation", "scale"]) {
   $("transform-fields").append(row);
 }
 function inspect() {
-  const id = outlinerFlagTarget || [...selection][0],
+  const id = outlinerFlagTarget || roots()[0],
     node = nodes.get(id),
     object = objects.get(id);
   $("base-inspector")
@@ -1072,7 +1103,7 @@ $("reset").onclick = () =>
     })),
   );
 $("copy").onclick = () => {
-  const id = [...selection][0];
+  const id = roots()[0];
   if (id) copied = structuredClone(nodes.get(id).transform);
 };
 $("paste").onclick = () => {
@@ -1350,7 +1381,8 @@ async function refreshAfterRejection(error) {
 async function historyCommand(name) {
   if (rejectPendingEdit()) return;
   cancelDrag();
-  setBusy(true);
+  saving = true;
+  updateBusy();
   try {
     const displayed = await install(
       await api(name, {
@@ -1363,7 +1395,8 @@ async function historyCommand(name) {
   } catch (e) {
     await refreshAfterRejection(e);
   } finally {
-    setBusy(false);
+    saving = false;
+    updateBusy();
   }
 }
 $("undo").onclick = () => historyCommand("undo");

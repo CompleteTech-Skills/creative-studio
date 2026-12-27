@@ -34,8 +34,12 @@ The root contains `repository.json`, atomic `HEAD.json`, `revisions/NNNNNNNN/`
 with native files and a hash-bound record, and `journal/` for interrupted attempts.
 The revision record binds the complete native file inventory, the active scene,
 parent revision, transaction identity, operation label and request digest.
-`sha256` in the API is the canonical hash of this inventory, not a screenshot or
-an unverified caller-supplied asset list.
+HEAD stores the canonical hash of the entire latest record in `record_sha256`.
+Each record stores the preceding record’s hash in `parent_record_sha256`, with
+`null` for the initial import. Reopening and export verify these links even
+after journal cleanup. Repositories and archives from development builds that
+lack these fields cannot be verified and are refused. The API still uses the
+canonical inventory hash for `sha256` and exact file reads.
 
 An OS lock serializes writers. Each writer checks the opened directory identity
 and repository metadata under the lock. Reopen the project after replacement.
@@ -136,8 +140,9 @@ trusted code, never deserialized from an HTTP request or loaded from a project.
 The defaults cap storage at 256 revisions including import, 128 interactive
 history entries, 1 GiB total, 64 MiB per file and 10,000 files. Traversal is
 also bounded. Creation can lower these limits. Each transaction needs room for
-a journal, which discard retains as a failure receipt. Undo and redo also write
-revisions and can fail at capacity.
+a journal, which discard retains as a failure receipt. Admission reserves
+directory entries for the receipt and any missing `journal/` and `failed/`
+directories. Undo and redo also write revisions and can fail at capacity.
 
 Each revision copies its full native project. On the supplied example, eight
 native files grow by three per scene edit (previous project, new scene and new
@@ -227,9 +232,11 @@ or layer visibility changes never overwrite the node's authored `visible` field.
 The same application path is available to native sampled-frame adapters.
 
 Authored transform channels remain distinct from evaluated matrices. Numeric
-fields and copied channels describe the authored values. Nodes controlled by
-constraints, socket attachments or a nonzero pivot are transform-read-only in
-this viewport; mixed selections containing such nodes cannot use numeric edits,
+fields and copied channels describe the first selected root’s authored values.
+When a parent and child are both selected, transform edits target the parent
+and preserve the child’s local channels regardless of selection order.
+Nodes controlled by constraints, socket attachments or a nonzero pivot are transform-read-only
+in this viewport. Mixed selections containing such nodes cannot use numeric edits,
 gizmos or arrow nudges. The central command boundary also rejects those edits.
 Ordinary transform gestures retain live matrices and commit through the native
 repository, then reload the canonical evaluated result.

@@ -172,6 +172,8 @@ def _replay_history(records, maximum):
                  all(isinstance(record.get(key), str) and re.fullmatch('[0-9a-f]{64}', record[key])
                      for key in ('request_sha256', 'snapshot_sha256')),
                  'HISTORY', 'History requires a scene path and exact request and snapshot digests.')
+        _require(record['parent_record_sha256'] == (head['record_sha256'] if head else None),
+                 'HASH', 'Revision differs from its recorded parent digest.')
         action = record['action']
         snapshot = (record['snapshot_sha256'], record['scene_path'])
         if revision == 0:
@@ -193,7 +195,8 @@ def _replay_history(records, maximum):
             if target is not None:
                 _require(snapshot == snapshots[target], 'HISTORY', 'History action differs from its selected snapshot.')
         snapshots.append(snapshot)
-        head = dict(schema_version=FORMAT, revision=revision, sha256=snapshot[0], undo=undo, redo=redo)
+        head = dict(schema_version=FORMAT, revision=revision, sha256=snapshot[0], record_sha256=_digest(record),
+                    undo=undo, redo=redo)
     return head
 
 
@@ -364,10 +367,11 @@ def _portable_alias(name):
     return unicodedata.normalize('NFC', name).casefold()
 
 
-def _scan(root, limits, *, replacement=None, bound_content=True):
+def _scan(root, limits, *, replacement=None, bound_content=True, reserve_journal=False):
     """Bound traversal itself, rejecting links before descending."""
     import stat
     pending=[(Path(root),'')]; files={}; aliases=set(); entries=0; total=0
+    missing_dirs = {'journal', 'failed'}
     while pending:
         directory,prefix=pending.pop()
         with os.scandir(directory) as iterator:
@@ -383,6 +387,7 @@ def _scan(root, limits, *, replacement=None, bound_content=True):
                 info=entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
                     _require(len(Path(name).parts) <= 128, 'LIMIT', 'Repository directory depth exceeded.')
+                    missing_dirs.discard(name)
                     pending.append((Path(entry.path),name+'/'))
                 else:
                     _require(stat.S_ISREG(info.st_mode), 'FILE', 'Repository contains a nonregular file.')
@@ -391,12 +396,19 @@ def _scan(root, limits, *, replacement=None, bound_content=True):
                         _require(len(files)<limits['max_files'] and info.st_size<=limits['max_file_bytes'] and
                                  total<=limits['max_bytes'], 'LIMIT', 'Repository exceeds file or byte limits.')
                     files[name]=info.st_size
+    if reserve_journal:
+        # Discard moves the journal into failed/ and leaves journal/ in place.
+        _require(not missing_dirs.intersection(aliases), 'PATH', 'Conflicting transaction directory.')
+        _require(entries + 1 + len(missing_dirs) <= limits['max_files'] * 4 and len(files) < limits['max_files'],
+                 'LIMIT', 'No room for a transaction journal and failure receipt.')
     if replacement is not None:
         name, size = replacement
         exists = name in files
         _require(exists or _portable_alias(name) not in aliases, 'PATH',
                  'Checkpoint destination conflicts with an existing entry.')
-        _require(entries + int(not exists) <= limits['max_files'] * 4 and
+        # A checkpoint must leave room to discard a pending build.
+        reserve = 'failed' in missing_dirs and any(path.startswith('journal/') for path in files)
+        _require(entries + int(not exists) + int(reserve) <= limits['max_files'] * 4 and
                  len(files) + int(not exists) <= limits['max_files'] and
                  size <= limits['max_file_bytes'] and
                  total - files.get(name, 0) + size <= limits['max_bytes'],
@@ -566,7 +578,7 @@ def _validated_limits(values):
 
 
 def _validate_revision_record(value, revision, limits):
-    required = {'schema_version','revision','parent','snapshot_sha256','project_sha256','scene_path',
+    required = {'schema_version','revision','parent','parent_record_sha256','snapshot_sha256','project_sha256','scene_path',
                 'transaction_id','request_sha256','action','label','created_at','inventory'}
     _require(isinstance(value, dict) and set(value) == required and type(value['schema_version']) is int and value['schema_version'] == FORMAT and
              type(value['revision']) is int and value['revision'] == revision,
@@ -606,7 +618,11 @@ class EditorRepository:
         self._autosave_lock = threading.Lock()
         self._pending_autosave = None
         self._last_autosave = 0.0
-        self._head()
+        # Check the record chain on open. Keep recovery inspection available
+        # even when HEAD's undo/redo stacks disagree with the replay.
+        head = self._head()
+        if head['revision']:
+            self._history_at(head['revision'])
 
     @classmethod
     @_repository_io
@@ -627,14 +643,16 @@ class EditorRepository:
                 scene_path = scenes[0]
             _require(scene_path in scenes, 'SCENE', 'Specify scene_path for a scene in the native project.')
             closure = _digest(bundle['inventory'])
-            record = dict(schema_version=FORMAT, revision=0, parent=None, snapshot_sha256=closure,
+            record = dict(schema_version=FORMAT, revision=0, parent=None, parent_record_sha256=None,
+                          snapshot_sha256=closure,
                           project_sha256=bundle['inventory']['project.json']['sha256'], scene_path=scene_path,
                           transaction_id='initial', request_sha256=_digest({'action':'create'}), action='create',
                           label='Import native project', created_at=timestamp(), inventory=bundle['inventory'])
             _write_metadata(revision / 'record.json', record)
             _write_metadata(stage / 'repository.json', dict(schema_version=FORMAT, kind='editor3d-repository',
                                                        id=identifier, created_at=timestamp(), limits=limits))
-            _write_metadata(stage / 'HEAD.json', dict(schema_version=FORMAT, revision=0, sha256=closure, undo=[], redo=[]))
+            _write_metadata(stage / 'HEAD.json', dict(schema_version=FORMAT, revision=0, sha256=closure,
+                                                     record_sha256=_digest(record), undo=[], redo=[]))
             (stage / 'journal').mkdir()
             _scan(stage, limits)
             cls(stage)
@@ -645,7 +663,7 @@ class EditorRepository:
 
     def _head(self, *, verify_history=False):
         value = _read_json(safe_path(self.root, 'HEAD.json', exists=True))
-        _require(set(value) == {'schema_version', 'revision', 'sha256', 'undo', 'redo'} and
+        _require(set(value) == {'schema_version', 'revision', 'sha256', 'record_sha256', 'undo', 'redo'} and
                  type(value['schema_version']) is int and value['schema_version'] == FORMAT and
                  type(value['revision']) is int and 0 <= value['revision'] < self.limits['max_revisions'] and
                  isinstance(value['sha256'], str) and re.fullmatch('[0-9a-f]{64}', value['sha256']) and
@@ -653,7 +671,8 @@ class EditorRepository:
                      all(type(v) is int and 0 <= v < value['revision'] for v in value[k]) for k in ('undo', 'redo')),
                  'HEAD', 'Invalid repository HEAD or undo/redo history.')
         record = self._record(value['revision'])
-        _require(record['snapshot_sha256'] == value['sha256'], 'HASH', 'HEAD differs from its immutable revision.')
+        _require(record['snapshot_sha256'] == value['sha256'] and _digest(record) == value['record_sha256'],
+                 'HASH', 'HEAD differs from its immutable revision.')
         if verify_history:
             _require(self._history_at(value['revision']) == value, 'HISTORY',
                      'HEAD history differs from its revision actions.')
@@ -713,7 +732,7 @@ class EditorRepository:
         Consumers must copy/recheck input bytes at their admission boundary.
         This returns a native filesystem location to trusted Python callers only.
         """
-        record = self._committed_record(revision, self._head())
+        record = self._committed_record(revision, self._head(verify_history=True))
         _require(record['snapshot_sha256'] == expected_sha256, 'HASH', 'Requested native revision hash differs.')
         self._bundle(record)
         return dict(root=self._native_root(revision), revision=revision, sha256=expected_sha256,
@@ -723,8 +742,11 @@ class EditorRepository:
     def read_file(self, path, snapshot_sha256):
         _require(isinstance(snapshot_sha256, str) and re.fullmatch('[0-9a-f]{64}', snapshot_sha256), 'HASH', 'Use an exact snapshot digest.')
         head = self._head()
+        expected = head['record_sha256']
         for revision in range(head['revision'], -1, -1):
             record = self._record(revision)
+            _require(_digest(record) == expected, 'HASH', 'File source differs from its committed record.')
+            expected = record['parent_record_sha256']
             if record['snapshot_sha256'] == snapshot_sha256:
                 _require(path in record['inventory'], 'PATH', 'File is outside the verified native closure.')
                 return _regular_bytes(self._native_root(revision), path, record['inventory'][path], self.limits['max_file_bytes'])
@@ -748,8 +770,7 @@ class EditorRepository:
 
     def _space(self, next_revision, estimate):
         _require(next_revision < self.limits['max_revisions'], 'LIMIT', 'Revision budget reached; export and start a new repository.')
-        files = _scan(self.root, self.limits)
-        _require(len(files) < self.limits['max_files'], 'LIMIT', 'No room for a transaction journal.')
+        files = _scan(self.root, self.limits, reserve_journal=True)
         used = sum(files.values())
         _require(used + estimate <= self.limits['max_bytes'], 'LIMIT', 'Retained repository byte budget exceeded.')
 
@@ -787,6 +808,7 @@ class EditorRepository:
             _require(bundle['bytes'] <= self.limits['max_bytes'] and len(bundle['inventory']) <= self.limits['max_files'],
                      'LIMIT', 'New snapshot exceeds resource budget.')
             record = dict(schema_version=FORMAT, revision=revision, parent=head['revision'],
+                          parent_record_sha256=head['record_sha256'],
                           snapshot_sha256=_digest(bundle['inventory']), project_sha256=bundle['inventory']['project.json']['sha256'],
                           scene_path=scene_path, transaction_id=transaction_id, request_sha256=transaction_hash,
                           action=action, label=label, created_at=timestamp(), inventory=bundle['inventory'])
@@ -798,10 +820,10 @@ class EditorRepository:
             current_bytes = sum(_scan(self.root, self.limits).values())
             _require(current_bytes <= self.limits['max_bytes'], 'LIMIT', 'New revision exceeds total repository byte budget.')
             next_head = dict(schema_version=FORMAT, revision=revision, sha256=record['snapshot_sha256'],
-                             undo=undo, redo=redo)
+                             record_sha256=_digest(record), undo=undo, redo=redo)
             _sync_directory_tree(stage)
             _sync_directory(stage.parent)
-            pending.update(status='verified', new_head=next_head, record_sha256=_digest(record))
+            pending.update(status='verified', new_head=next_head, record_sha256=next_head['record_sha256'])
             _write_metadata(journal, pending)
             marker.rmdir()
             _sync_directory(stage)
@@ -907,7 +929,7 @@ class EditorRepository:
 
     @_repository_io
     def history(self):
-        head = self._head()
+        head = self._head(verify_history=True)
         return [{key: value for key, value in self._record(n).items() if key != 'inventory'}
                 for n in range(head['revision'] + 1)]
 
@@ -942,7 +964,8 @@ class EditorRepository:
             _require(isinstance(record_digest, str) and re.fullmatch('[0-9a-f]{64}', record_digest) is not None,
                      'RECOVERY', 'Verified journal requires an exact revision record digest.')
             value=item['new_head']
-            _require(isinstance(value,dict) and set(value)=={'schema_version','revision','sha256','undo','redo'} and
+            _require(isinstance(value,dict) and set(value)=={'schema_version','revision','sha256','record_sha256','undo','redo'} and
+                     value['record_sha256'] == record_digest and
                      type(value['schema_version']) is int and value['schema_version']==FORMAT and
                      type(value['revision']) is int and value['revision']==item['revision'] and
                      isinstance(value['sha256'],str) and re.fullmatch('[0-9a-f]{64}',value['sha256']) and

@@ -44,6 +44,93 @@ class EditorRepositoryTests(unittest.TestCase):
         self.assertEqual(self.mesh_x(self.repo.snapshot(0)),2)
         self.assertEqual(result['revision'],1)
 
+    def test_discard_reserves_directory_entries_before_building(self):
+        from scene3d_contracts import canonical_bytes
+
+        def stop(*args):
+            raise SystemExit
+
+        project_path = self.source / 'project.json'
+        project = json.loads(project_path.read_bytes())
+        for depth in (36, 35, 34):
+            name = 'd/' * depth + 'audit.txt'
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'audit')
+            data = deepcopy(project)
+            data['provenance']['inputs'].append(dict(path=name, sha256=hashlib.sha256(b'audit').hexdigest()))
+            project_path.write_bytes(canonical_bytes(data))
+            repo = EditorRepository.create(self.source, self.root / str(depth), limits={'max_files': 13})
+            if depth == 35:
+                (repo.root / 'journal').rmdir()  # Empty directories disappear on Save As.
+            if depth > 34:
+                with self.assertRaises(RigError) as refused:
+                    repo.transact_native(0, 'stop', {}, stop)
+                self.assertEqual(refused.exception.report['code'], 'EDITOR3D_LIMIT')
+            else:
+                with self.assertRaises(SystemExit):
+                    repo.transact_native(0, 'stop', {}, stop)
+                repo.discard_incomplete('stop', 0)
+                self.assertEqual(len(list(repo.root.rglob('*'))), 52)
+            self.assertFalse(repo.recovery())
+            repo.archive(self.root / f'{depth}.zip')
+            repo.save_as(self.root / f'copy-{depth}')
+            path.unlink()
+
+    def test_checkpoint_preserves_pending_discard_entry(self):
+        import editor3d_repository as module
+
+        repo = EditorRepository.create(self.source, self.root / 'pending', limits={'max_files': 14})
+        for i in range(39):
+            (repo.root / f'empty-{i}').mkdir()
+        with patch.object(module, '_sync_directory', side_effect=lambda path: (
+                sys.exit() if path == repo.root else None)), self.assertRaises(SystemExit):
+            repo.transact_native(0, 'stop', {}, self.fail)
+        with self.assertRaisesRegex(RigError, 'Checkpoint'):
+            repo.checkpoint(0)
+        repo.discard_incomplete('stop', 0)
+        repo.archive(self.root / 'pending.zip')
+
+    def test_committed_record_chain_rejects_scene_substitution(self):
+        first = self.repo.apply(0, self.move(8), 'move')
+        path = self.repo.root / 'revisions/00000001/record.json'
+        original = path.read_bytes()
+        for latest in (1, 2):
+            if latest == 2:
+                self.repo.apply(1, self.move(9), 'later')
+            self.assertFalse(self.repo.recovery())
+            path.write_text(json.dumps(dict(json.loads(original), scene_path='example-scene.json')))
+            for operation in (lambda: EditorRepository(self.repo.root), self.repo.snapshot, self.repo.history,
+                              lambda: self.repo.native_snapshot(1, first['sha256']),
+                              lambda: self.repo.read_file('triangle.obj', first['sha256']),
+                              lambda: self.repo.apply(0, self.move(8), 'move'),
+                              lambda: self.repo.archive(self.root / 'changed.zip')):
+                with self.subTest(latest=latest, operation=operation):
+                    with self.assertRaises(RigError) as refused:
+                        operation()
+                    self.assertEqual(refused.exception.report['code'], 'EDITOR3D_HASH')
+            path.write_bytes(original)
+            self.assertEqual(self.mesh_x(self.repo.snapshot(1)), 8)
+
+    def test_archive_rejects_changed_prior_record_with_matching_member_receipt(self):
+        self.repo.apply(0, self.move(), 'edit')
+        archive = self.root / 'project.zip'
+        self.repo.archive(archive)
+        with zipfile.ZipFile(archive) as source:
+            members = {name: source.read(name) for name in source.namelist()}
+        name = 'revisions/00000000/record.json'
+        payload = json.dumps(dict(json.loads(members[name]), label='Changed import')).encode()
+        members[name] = payload
+        receipt = json.loads(members['archive-receipt.json'])
+        receipt['files'][name] = dict(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+        members['archive-receipt.json'] = json.dumps(receipt).encode()
+        changed = io.BytesIO()
+        with zipfile.ZipFile(changed, 'w') as output:
+            for name, data in members.items():
+                output.writestr(name, data)
+        with self.assertRaisesRegex(RigError, 'parent digest'):
+            self.repo.verify_archive(changed)
+
     def test_create_accounts_for_repository_metadata_before_publication(self):
         from scene3d_contracts import load_project
 
@@ -1660,6 +1747,7 @@ r.transact_native(0,'crashed',{},crash)
         members[record_name] = module._metadata_bytes(record)
         head = json.loads(members['HEAD.json'])
         head['sha256'] = record['snapshot_sha256']
+        head['record_sha256'] = module._digest(record)
         members['HEAD.json'] = module._metadata_bytes(head)
         receipt['head'] = head
         for meta in (record_name, 'HEAD.json'):
