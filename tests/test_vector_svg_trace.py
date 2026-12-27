@@ -45,6 +45,29 @@ def boundary(image):
 
 
 class TraceTests(unittest.TestCase):
+    def test_generator_can_reuse_mask_between_layers(self):
+        def layers():
+            image = mask(['#.'])
+            yield 'left', image
+            image.putdata([0, 255])
+            yield 'right', image
+
+        doc = vector_svg.parse_svg(trace.trace_svg(layers()))
+        self.assertEqual([layer.id for layer in doc.layers], ['left', 'right'])
+        for x, layer in enumerate(doc.layers):
+            path, = layer.node.subpaths
+            xs = [path.start[0]] + [seg[-1][0] for seg in path.segments]
+            self.assertEqual((min(xs), max(xs)), (x, x + 1))
+
+    def test_generator_can_close_mask_after_yield(self):
+        def layers():
+            image = Image.new('RGBA', (1, 1), (0, 0, 0, 255))
+            yield 'opaque', image
+            image.close()
+
+        doc = vector_svg.parse_svg(trace.trace_svg(layers()))
+        self.assertEqual(len(doc.layers[0].node.subpaths), 1)
+
     def test_generator_stops_when_pixel_budget_is_exceeded(self):
         image = Image.new('L', (3, 3))
 

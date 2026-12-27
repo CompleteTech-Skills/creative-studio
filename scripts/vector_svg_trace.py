@@ -44,10 +44,17 @@ def layer_name(identifier):
     return name
 
 
-def _loops(image, budget):
-    width, height = image.size
+def _mask_channel(image):
+    """Snapshot the mask before the iterator can reuse or close the image."""
     bands = image.getbands()
-    alpha = image.getchannel('A' if 'A' in bands else 'a') if 'A' in bands or 'a' in bands else image.convert('L')
+    for channel in ('A', 'a'):
+        if channel in bands:
+            return image.getchannel(channel)
+    return image.convert('L')
+
+
+def _loops(alpha, budget):
+    width, height = alpha.size
     pixels = alpha.load()
     def inside(x, y):
         return 0 <= x < width and 0 <= y < height and pixels[x, y] >= 128
@@ -124,18 +131,18 @@ def trace_svg(layers, *, epsilon_px=0.0):
         total += w*h
         if total > LIMITS['pixels']:
             raise ValueError('input pixel limit exceeded')
-        validated.append((name, image))
+        validated.append((encoded, _mask_channel(image)))
     if not validated:
         raise ValueError('invalid layer count')
     budget = [0, 0]
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">']
     def number(n):
         return str(n//2) if n % 2 == 0 else f'{n//2}.5'
-    for name, image in validated:
+    for encoded, alpha in validated:
         paths = []
-        for loop in _loops(image, budget):
+        for loop in _loops(alpha, budget):
             coordinates = [f'{number(x)} {number(y)}' for x, y in loop]
             paths.append('M ' + ' L '.join(coordinates) + ' Z')
-        parts.append(f'<path id={quoteattr(svg_id(name))} fill-rule="evenodd" d={quoteattr(" ".join(paths))}/>')
+        parts.append(f'<path id={quoteattr(encoded)} fill-rule="evenodd" d={quoteattr(" ".join(paths))}/>')
     parts.append('</svg>')
     return ''.join(parts).encode('utf-8')
