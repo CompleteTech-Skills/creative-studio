@@ -17,6 +17,7 @@ from test_production_render import fixture_project
 from production_render import atomic_json, file_hash, render_shot
 from production_adapter import (exercise_krita, export_editor_handoff, export_openraster,
                                 read_openraster, validate_handoff)
+from symlink_fixtures import symlink_or_skip
 
 
 class ProductionAdapterTests(unittest.TestCase):
@@ -103,8 +104,8 @@ class ProductionAdapterTests(unittest.TestCase):
                                  ("consumer-integration.json", sentinel)):
             path = destination/relative
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.symlink_to(target, target_is_directory=target.is_dir())
             with self.subTest(path=relative):
+                symlink_or_skip(self, path, target, target_is_directory=target.is_dir())
                 with self.assertRaisesRegex(ValueError, "symlink"):
                     validate_handoff(destination)
                 with patch("production_adapter.subprocess.run") as run:
@@ -113,7 +114,8 @@ class ProductionAdapterTests(unittest.TestCase):
                     run.assert_not_called()
                 self.assertEqual((sentinel.read_bytes(), sentinel.stat().st_mtime_ns), expected)
                 self.assertEqual(list(external.iterdir()), [sentinel])
-            path.unlink()
+                self.assertTrue(path.is_symlink())
+            path.unlink(missing_ok=True)  # Absent when the fixture was skipped.
         self.assertTrue(validate_handoff(destination)["ok"])
 
     def test_handoff_metadata_is_bound_to_retained_render_and_audio(self):
@@ -232,6 +234,21 @@ class ProductionAdapterTests(unittest.TestCase):
             read_openraster(target)
         self.assertFalse((self.home/"escape.png").exists())
 
+    def test_openraster_rejects_encoded_dtd_and_entities(self):
+        source = self.home/"good.ora"
+        export_openraster(self.render, 0, source)
+        with zipfile.ZipFile(source) as archive:
+            members = [(info, archive.read(info.filename)) for info in archive.infolist()]
+        for declaration in ('<!DOCTYPE image>', '<!DOCTYPE image [<!ENTITY x "value">]>'):
+            target = self.home/"encoded.ora"
+            xml = ('<?xml version="1.0" encoding="utf-16"?>' + declaration +
+                   '<image version="0.0.6" w="1" h="1"><stack/></image>').encode('utf-16')
+            with self.subTest(declaration=declaration), zipfile.ZipFile(target, 'w') as archive:
+                for info, data in members:
+                    archive.writestr(info, xml if info.filename == 'stack.xml' else data)
+            with self.subTest(declaration=declaration), self.assertRaises(ValueError):
+                read_openraster(target)
+
     def test_layered_edit_roundtrip_preserves_edit_and_requires_new_approval(self):
         source = self.home/"drawing.ora"
         export_openraster(self.render, 0, source)
@@ -270,6 +287,39 @@ class ProductionAdapterTests(unittest.TestCase):
         self.assertEqual(report["application_integration"], "verified", report)
         self.assertTrue(report["layers_preserved"])
         self.assertEqual(report["timeline_integration"], "not-performed")
+
+    def _with_stack_xml(self, source, name, data):
+        target = self.home/name
+        with zipfile.ZipFile(source) as archive, zipfile.ZipFile(target, "w") as edited:
+            for info in archive.infolist():
+                edited.writestr(info, data if info.filename == "stack.xml" else archive.read(info.filename))
+        return target
+
+    def test_xml_doctypes_entities_and_malformed_stack_are_rejected(self):
+        source = self.home/"drawing.ora"
+        export_openraster(self.render, 0, source)
+        with zipfile.ZipFile(source) as archive:
+            stack = archive.read("stack.xml").decode("utf-8").split("?>", 1)[1]
+
+        def document(encoding, doctype=""):
+            return (f"<?xml version='1.0' encoding='{encoding}'?>{doctype}{stack}").encode(encoding)
+
+        # The same documents without a DOCTYPE are accepted, so only the DOCTYPE is refused below.
+        for encoding in ("utf-8", "utf-16"):
+            with self.subTest(encoding=encoding, doctype=None):
+                image, _ = read_openraster(self._with_stack_xml(source, "plain.ora", document(encoding)))
+                image.close()
+        # UTF-16 hides the markup from the raw byte check, leaving it to the parser.
+        for encoding in ("utf-8", "utf-16"):
+            for doctype in ("<!DOCTYPE image>", "<!DOCTYPE image [<!ENTITY x 'expanded'>]>"):
+                with self.subTest(encoding=encoding, doctype=doctype):
+                    target = self._with_stack_xml(source, "doctype.ora", document(encoding, doctype))
+                    with self.assertRaisesRegex(ValueError, "entities are unsupported|XML or dimensions are invalid"):
+                        read_openraster(target)
+        with self.subTest("malformed"):
+            target = self._with_stack_xml(source, "malformed.ora", document("utf-8")[:-1])
+            with self.assertRaisesRegex(ValueError, "XML or dimensions are invalid"):
+                read_openraster(target)
 
 
 if __name__ == "__main__":

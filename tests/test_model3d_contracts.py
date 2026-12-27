@@ -11,6 +11,7 @@ from unittest import mock
 import sys
 import tempfile
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -22,6 +23,12 @@ from rig_errors import RigError, decode_json
 def payload(root, name, media='application/json'):
     data = (root / name).read_bytes()
     return dict(path=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), media_type=media)
+
+
+def png_with_chunk(png, kind, data, *, after_pixels):
+    chunk = struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    # IHDR ends at byte 33 and IEND is the last 12 bytes.
+    return png[:-12] + chunk + png[-12:] if after_pixels else png[:33] + chunk + png[33:]
 
 
 def provenance():
@@ -684,6 +691,61 @@ class Model3DContracts(unittest.TestCase):
         (self.root / 'texture.png').write_bytes(b'not an image')
         source['file'] = payload(self.root, 'texture.png', 'image/png')
         self.assertInvalid(source, 'MODEL3D_IMAGE', payloads=True)
+
+    def texture_source(self, data):
+        (self.root / 'texture.png').write_bytes(data)
+        source = deepcopy(self.asset['sources'][0])
+        source.update(role='texture', file=payload(self.root, 'texture.png', 'image/png'),
+                      original_filename='texture.png', dimensions_px=[8, 8])
+        return source
+
+    def test_damaged_optional_png_chunks_are_structured_image_errors(self):
+        from PIL import Image
+        Image.new('RGBA', (8, 8), (1, 2, 3, 255)).save(self.root / 'texture.png')
+        good = (self.root / 'texture.png').read_bytes()
+        for kind, data in [(b'iCCP', b''), (b'iCCP', b'n\0'), (b'iCCP', b'n\0\1'), (b'gAMA', b'')]:
+            for after_pixels in (False, True):
+                damaged = png_with_chunk(good, kind, data, after_pixels=after_pixels)
+                with self.subTest(kind=kind, data=data, after_pixels=after_pixels):
+                    self.assertInvalid(self.texture_source(damaged), 'MODEL3D_IMAGE', payloads=True)
+        # A complete profile, or a gamma value, is still accepted in either place.
+        for kind, data in [(b'iCCP', b'n\0\0' + zlib.compress(b'profile' * 20)), (b'gAMA', struct.pack('>I', 45455))]:
+            for after_pixels in (False, True):
+                valid = png_with_chunk(good, kind, data, after_pixels=after_pixels)
+                with self.subTest(valid=kind, after_pixels=after_pixels):
+                    self.assertTrue(validate_document(self.texture_source(valid), self.root)['payloads_verified'])
+
+    def test_damaged_optional_png_chunk_has_structured_cli_failure(self):
+        from PIL import Image
+        Image.new('RGBA', (8, 8), (1, 2, 3, 255)).save(self.root / 'texture.png')
+        good = (self.root / 'texture.png').read_bytes()
+        for kind, after_pixels in [(b'iCCP', True), (b'gAMA', False)]:
+            with self.subTest(kind=kind):
+                source = self.texture_source(png_with_chunk(good, kind, b'', after_pixels=after_pixels))
+                write_document(self.root, 'source.json', source)
+                result = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/model3d.py'), 'validate',
+                                         '--file', str(self.root / 'source.json')], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(json.loads(result.stderr)['error']['code'], 'MODEL3D_IMAGE')
+
+    def test_image_decoding_keeps_specific_codes_and_process_errors(self):
+        from PIL import Image
+        frames = [Image.new('RGB', (8, 8), color) for color in ('red', 'blue')]
+        frames[0].save(self.root / 'texture.png', save_all=True, append_images=frames[1:])
+        self.assertInvalid(self.texture_source((self.root / 'texture.png').read_bytes()), 'MODEL3D_TEXTURE', payloads=True)
+        frames[0].save(self.root / 'texture.png')
+        source = self.texture_source((self.root / 'texture.png').read_bytes())
+        wrong = deepcopy(source)
+        wrong['file']['media_type'] = 'image/jpeg'
+        self.assertInvalid(wrong, 'MODEL3D_FORMAT', payloads=True)
+        asset = deepcopy(self.asset)
+        asset['sources'].append(dict(source, id='texture'))
+        asset['limits']['memory_bytes'] = 1
+        self.assertInvalid(asset, 'MODEL3D_BUDGET', payloads=True)
+        for error in (MemoryError, KeyboardInterrupt):
+            with self.subTest(error=error), mock.patch.object(Image, 'open', side_effect=error), self.assertRaises(error):
+                validate_document(source, self.root)
 
     def test_job_request_must_be_a_matching_request_contract(self):
         reference = write_document(self.root, 'request.json', {'invented': 'success'})
