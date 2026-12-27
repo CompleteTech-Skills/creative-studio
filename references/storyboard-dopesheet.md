@@ -51,7 +51,9 @@ Rig clips use seconds multiplied by their frame rate exactly, using decimal inpu
 `from_rig_clip` can accept a rational output rate override. Terminal boundaries
 are displayed as boundaries, not additional rendered frames.
 
-The horizontal axis scales to the full timeline and has eleven frame labels;
+Long lane names show their beginning and end. The horizontal axis scales to
+the full timeline and has eleven frame labels. A label starting with ≈ shows
+a rounded frame value. Hover over a lane name or frame label to read it in full.
 SVG elements carry exact `data-frame` and `data-end` values (fractions where
 needed). Clip and contact bars are at least 12 pixels wide for hovering.
 Bars that would overlap at this width use separate rows. For short spans,

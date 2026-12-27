@@ -17,6 +17,8 @@ from xml.etree import ElementTree as ET
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 PLOT_WIDTH = 1200
 LEFT = 220
+TICK_INTERVALS = 10
+CHAR_WIDTH = 8
 ROW = 34
 DIAMOND_RADIUS = 6
 MIN_SPAN_WIDTH = 2 * DIAMOND_RADIUS
@@ -289,6 +291,15 @@ def layout_lane(lane, point_x):
     return max(1, bar_rows, point_rows), bars + points
 
 
+def fitted_text(parent, attrs, visible, full):
+    """Fix the advance even when the viewer substitutes a different font."""
+    label = ET.SubElement(parent, 'text', attrs)
+    label.set('textLength', str(len(visible) * CHAR_WIDTH))
+    label.set('lengthAdjust', 'spacingAndGlyphs')
+    label.text = visible
+    ET.SubElement(label, 'title').text = full
+
+
 def to_svg(chart):
     if len(chart.lanes) > MAX_LANES or sum(len(l.marks) for l in chart.lanes) > MAX_MARKS:
         raise ValueError('Chart exceeds lane or mark limit')
@@ -307,20 +318,30 @@ def to_svg(chart):
     if rows > MAX_LANES:
         raise ValueError('Too many chart rows')
     height = 64 + ROW * rows
-    root = ET.Element('{' + SVG + '}svg', {'width': str(LEFT + PLOT_WIDTH + 20), 'height': str(height), 'viewBox': f'0 0 {LEFT + PLOT_WIDTH + 20} {height}', 'role': 'img'})
+    tick_spacing = PLOT_WIDTH // TICK_INTERVALS
+    width = LEFT + PLOT_WIDTH + tick_spacing // 2
+    root = ET.Element('{' + SVG + '}svg', {'width': str(width), 'height': str(height),
+                                          'viewBox': f'0 0 {width} {height}', 'role': 'img'})
     ET.SubElement(root, 'title').text = 'Read-only timing chart'
-    ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px sans-serif;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:%d}.event{fill:#a64c79}' % CUT_WIDTH
+    ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px monospace;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:%d}.event{fill:#a64c79}' % CUT_WIDTH
     def fmt(value):
         return f'{value:.6f}'.rstrip('0').rstrip('.')
-    for i in range(11):
-        frame = end * i / 10
-        tick = ET.SubElement(root, 'text', {'class': 'tick', 'x': fmt(x(frame)), 'y': '20', 'text-anchor': 'middle'})
-        tick.text = show(frame)
+    for i in range(TICK_INTERVALS + 1):
+        frame = end * i / TICK_INTERVALS
+        exact = show(frame)
+        visible = exact if len(exact) * CHAR_WIDTH < tick_spacing else f'≈{frame:.7g}'
+        fitted_text(root, {'class': 'tick', 'x': fmt(x(frame)), 'y': '20', 'text-anchor': 'middle'},
+                    visible, exact)
+    # Leave room for point markers centered on frame zero.
+    capacity = (LEFT - DIAMOND_RADIUS - 10) // CHAR_WIDTH
+    side = (capacity - 1) // 2
     top = 48
     for index, lane in enumerate(chart.lanes):
         count, marks = layouts[index]
         group = ET.SubElement(root, 'g', {'class': 'lane', 'data-lane': str(index)})
-        ET.SubElement(group, 'text', {'class': 'lane-label', 'x': '5', 'y': str(top + 5)}).text = xml_text(lane.label)
+        name = xml_text(lane.label)
+        visible = name if len(name) <= capacity else name[:side] + '…' + name[-side:]
+        fitted_text(group, {'class': 'lane-label', 'x': '5', 'y': str(top + 5)}, visible, name)
         for row in range(count):
             y = top + row * ROW
             ET.SubElement(group, 'line', {'x1': str(LEFT), 'x2': str(LEFT + PLOT_WIDTH),

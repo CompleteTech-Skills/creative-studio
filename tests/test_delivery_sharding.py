@@ -87,6 +87,29 @@ class ShardedRegressionTests(unittest.TestCase):
             self.assertTrue(report['ok'], report)
             self.assertEqual(len(report['skipped']), 1)
 
+    def test_windows_dopesheet_skips_require_specific_platform_limits(self):
+        cases = gate._cases(gate.load_module('test_storyboard_dopesheet.py'))
+        ids = {case.id().split('.')[-1]: case.id() for case in cases}
+        fifo = {'test': ids['test_project_rejects_fifo_without_waiting_for_writer'],
+                'reason': 'Requires named pipes'}
+        links = {'test': ids['test_project_rejects_internal_file_and_directory_symlinks'],
+                 'reason': 'Creating symlinks requires Windows privileges'}
+        other = dict(links, test=ids['test_production_manifest_size_limit'])
+        wrong = [dict(fifo, reason='unrelated'), dict(links, reason='unrelated'), other]
+        for system, skipped, unexpected in (
+                (SimpleNamespace(name='nt'), [fifo, links], []),
+                (SimpleNamespace(name='nt', mkfifo=object()), [fifo, links], [fifo]),
+                (SimpleNamespace(name='nt'), [fifo, links] + wrong, wrong),
+                (SimpleNamespace(name='posix'), [fifo, links], [fifo, links])):
+            system.environ = {}
+            summary = gate._merge_results([], {}, {}, {})
+            summary['skipped'] = skipped
+            with self.subTest(system=system, skipped=skipped), patch.object(gate, 'os', system), \
+                    patch.object(gate, '_merge_results', return_value=summary):
+                report, _ = self.run_gate({}, workers=1)
+                self.assertEqual(report['unexpected_skips'], unexpected)
+                self.assertEqual(report['ok'], not unexpected)
+
     def test_only_windows_allows_the_two_posix_particle_skips(self):
         cases = list(gate._cases(gate.load_module('test_vfx2d_particles.py')))
         names = {'test_a_missing_parent_that_becomes_a_symlink_is_refused',

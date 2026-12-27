@@ -79,6 +79,48 @@ class DopesheetTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b'regular file', result.stderr)
 
+    def test_long_lane_labels_fit_before_marks_and_keep_suffixes(self):
+        names = ['W' * 60 + suffix for suffix in 'AB']
+        chart = ds.from_animation3d_clip({'duration_frames': 24,
+                                          'tracks': [{'id': name} for name in names]})
+        svg = ds.to_svg(chart)
+        self.assertIn(svg, ds.to_html(chart))
+        groups = ET.fromstring(svg).findall('{*}g')
+        self.assertEqual(len(groups), 2)
+        for group, name in zip(groups, names):
+            label = group.find('{*}text')
+            self.assertTrue(label.text.endswith(name[-1]))
+            self.assertEqual(label.findtext('{*}title'), name)
+            self.assertEqual(label.get('lengthAdjust'), 'spacingAndGlyphs')
+            width = float(label.get('textLength'))
+            self.assertGreaterEqual(width, 6 * len(label.text))
+            self.assertLess(float(label.get('x')) + width,
+                            float(group.find('{*}rect').get('x')) - ds.DIAMOND_RADIUS)
+
+    def test_tick_bounds_and_exact_hover_values(self):
+        sparse = ds.from_animation3d_sequence({'shots': [], 'total_frames': 5000005})
+        rig = ds.from_rig_clip({'duration': 0.3333333333333333, 'fps': 24})
+        for chart in (sparse, rig):
+            with self.subTest(end=chart.end):
+                svg = ds.to_svg(chart)
+                self.assertIn(svg, ds.to_html(chart))
+                root = ET.fromstring(svg)
+                ticks = root.findall('{*}text')
+                self.assertEqual(len(ticks), 11)
+                previous = 0
+                for i, tick in enumerate(ticks):
+                    self.assertEqual(tick.get('text-anchor'), 'middle')
+                    self.assertEqual(tick.get('lengthAdjust'), 'spacingAndGlyphs')
+                    width = float(tick.get('textLength'))
+                    self.assertGreaterEqual(width, 6 * len(tick.text))
+                    center = float(tick.get('x'))
+                    self.assertGreater(center - width / 2, previous)
+                    previous = center + width / 2
+                    self.assertLess(previous, float(root.get('width')))
+                    self.assertEqual(tick.findtext('{*}title'), str(chart.end * i / 10))
+                if chart is sparse:
+                    self.assertEqual(ticks[-1].text, '5000005')
+
     def test_subframe_rig_duration_sets_last_tick_and_terminal_key(self):
         rig = {'duration': 0.02, 'fps': 24,
                'tracks': [{'target': 'joint', 'path': 'rotation', 'times': [0, 0.02]}]}
