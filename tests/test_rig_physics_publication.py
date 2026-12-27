@@ -1,5 +1,6 @@
 """Descriptor publication tests using a retained solver cache."""
 import errno
+import builtins
 import hashlib
 import json
 import os
@@ -78,6 +79,28 @@ class PublicationTests(unittest.TestCase):
         self.assertIn('cleanup failed', report['cleanup_diagnostic'])
         self.assertTrue((self.dest / 'transforms.json').is_file())
         self.assertTrue((self.dest / 'export.json').is_file())
+
+    def test_cleanup_interrupt_after_commit_propagates(self):
+        for exception in (KeyboardInterrupt, SystemExit):
+            with self.subTest(exception=exception):
+                self.dest = self.root / exception.__name__
+                with patch.object(atomic_publish, '_clear_private_directory_fd',
+                                  side_effect=exception):
+                    with self.assertRaises(exception):
+                        self.export()
+                self.assertTrue((self.dest / 'transforms.json').is_file())
+
+    def test_missing_publication_dependency_reports_backend_error(self):
+        original_import = builtins.__import__
+        def missing_primitive(name, *args, **kwargs):
+            if name == 'physics_publication':
+                raise ImportError('missing pinned_directory_fd')
+            return original_import(name, *args, **kwargs)
+        with patch('builtins.__import__', side_effect=missing_primitive):
+            with self.assertRaises(physics.BackendError) as error:
+                self.export()
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_DEPENDENCY')
+        self.assertFalse(self.dest.exists())
 
     def test_changed_inventory_is_rejected(self):
         verify = publication._verify_payload

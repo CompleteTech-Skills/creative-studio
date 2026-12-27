@@ -113,7 +113,7 @@ def publish_checked_directory(destination, files):
                 finally:
                     os.close(payload)
 
-    except BaseException as exc:
+    except Exception as exc:
         if committed:
             raise DirectoryCleanupError(receipt) from exc
         raise

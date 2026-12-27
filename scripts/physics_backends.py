@@ -2190,6 +2190,9 @@ def export_animation(root, destination, *, format='native-transform-json'):
                               world_sha256=manifest['world_sha256'], fixture=manifest['fixture'], review_status='unreviewed'))
     try:
         from physics_publication import DirectoryCleanupError, publish_checked_directory
+    except ImportError as exc:
+        raise BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
+    try:
         receipt = publish_checked_directory(destination, {'transforms.json': data, 'export.json': metadata})
     except DirectoryCleanupError as exc:
         receipt = exc.receipt
