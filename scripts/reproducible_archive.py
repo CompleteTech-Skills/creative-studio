@@ -15,7 +15,7 @@ import gzip
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
@@ -184,9 +184,15 @@ def _new_destination(path, *, directory=False, portable=False):
     if _is_windows():
         from atomic_windows import validate_destination as validate_windows_destination
         try:
-            # Win32 collapses ".." before following junctions. Check the spelling
-            # before any lookup, then check where a junction actually leads.
-            original = validate_windows_destination(os.path.normpath(path))
+            # Win32 collapses ".." before following junctions. Reject drive-relative
+            # paths before anchoring to cwd so leading ".." collapses without
+            # GetFullPathNameW stripping trailing dots or spaces, then recheck where
+            # a junction actually leads.
+            parsed = PureWindowsPath(os.fspath(path))
+            require(not (parsed.drive and not parsed.root), 'ARCHIVE_DESTINATION',
+                    'Windows publication paths cannot use drive-relative paths.',
+                    asset=path.name, stage=STAGE)
+            original = validate_windows_destination(os.path.normpath(os.path.join(os.getcwd(), path)))
             path = _resolve_parent(path, destination=True)
             if path != original:
                 validate_windows_destination(path)

@@ -699,6 +699,131 @@ class ReproducibleArchiveTests(unittest.TestCase):
                                      (2, '', 'ARCHIVE_DESTINATION'))
                     self.assertFalse(missing.exists())
 
+    def test_windows_relative_parent_destinations(self):
+        import atomic_publish as atomic
+        import atomic_windows as windows
+
+        workspace = self.root / 'win-rel'
+        work = workspace / 'work'
+        src = work / 'src'
+        deep = work / 'sub'
+        src.mkdir(parents=True)
+        deep.mkdir(parents=True)
+        (work / 'root.txt').write_bytes(b'root-data')
+        (src / 'file.txt').write_bytes(b'src-data')
+
+        class _DrivePath:
+            def __init__(self, raw):
+                self._raw = os.fspath(raw)
+
+            def absolute(self):
+                if self._raw.startswith('//') or self._raw.startswith('\\\\'):
+                    return PureWindowsPath(self._raw)
+                if self._raw.startswith('/'):
+                    return PureWindowsPath('C:\\' + self._raw.lstrip('/').replace('/', '\\'))
+                return PureWindowsPath(self._raw)
+
+        @contextlib.contextmanager
+        def fake_pin(parent):
+            yield mock.Mock(path=Path(parent))
+
+        @contextlib.contextmanager
+        def fake_private_file(parent):
+            stage_file = Path(parent) / '.win-rel-stage-file'
+            fd = os.open(stage_file, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                def publish_to(dest):
+                    os.rename(stage_file, dest)
+                yield mock.Mock(fd=fd, publish_to=publish_to)
+            finally:
+                os.close(fd)
+                stage_file.unlink(missing_ok=True)
+
+        @contextlib.contextmanager
+        def fake_private_stage(parent, **policies):
+            stage_dir = Path(parent) / '.win-rel-stage-dir'
+            stage_dir.mkdir()
+            def publish_to(dest):
+                os.rename(stage_dir, dest)
+            yield mock.Mock(path=stage_dir, publish_to=publish_to)
+
+        with contextlib.ExitStack() as stack:
+            if os.name != 'nt':
+                stack.enter_context(mock.patch.object(archives, '_is_windows', return_value=True))
+                stack.enter_context(mock.patch.object(atomic, 'windows_private_stage_supported', return_value=True))
+                stack.enter_context(mock.patch.object(windows, 'Path', _DrivePath))
+                stack.enter_context(mock.patch.object(windows, 'pinned_directory', fake_pin))
+                stack.enter_context(mock.patch.object(windows, 'private_file', fake_private_file))
+                stack.enter_context(mock.patch.object(archives, 'windows_private_stage', fake_private_stage))
+
+            with _chdir(work):
+                packed_dot = archives.pack('.', '../deliverables.zip')
+                self.assertTrue((workspace / 'deliverables.zip').is_file())
+                packed_src = archives.pack('src', '../out.zip')
+                self.assertTrue((workspace / 'out.zip').is_file())
+                packed_nested = archives.pack('src', '../nested/out.tar.gz')
+                self.assertTrue((workspace / 'nested' / 'out.tar.gz').is_file())
+
+                extracted = archives.extract('../deliverables.zip', '../out', expected_sha256=packed_dot['sha256'])
+                self.assertEqual(extracted['sha256'], packed_dot['sha256'])
+                self.assertEqual((workspace / 'out' / 'root.txt').read_bytes(), b'root-data')
+                self.assertEqual((workspace / 'out' / 'src' / 'file.txt').read_bytes(), b'src-data')
+
+                extracted_nested = archives.extract('../out.zip', '../missing/out',
+                                                    expected_sha256=packed_src['sha256'])
+                self.assertEqual(extracted_nested['sha256'], packed_src['sha256'])
+                self.assertEqual((workspace / 'missing' / 'out' / 'file.txt').read_bytes(), b'src-data')
+
+                extracted_sep = archives.extract('../nested/out.tar.gz', f'../out-sep{os.sep}',
+                                                 expected_sha256=packed_nested['sha256'])
+                self.assertEqual(extracted_sep['sha256'], packed_nested['sha256'])
+                self.assertEqual((workspace / 'out-sep' / 'file.txt').read_bytes(), b'src-data')
+
+                if os.name == 'nt':
+                    packed_bs = archives.pack('.', '..\\deliverables-bs.zip')
+                    extracted_bs = archives.extract('..\\deliverables-bs.zip', '..\\out-bs',
+                                                    expected_sha256=packed_bs['sha256'])
+                    self.assertEqual(extracted_bs['sha256'], packed_bs['sha256'])
+                    self.assertEqual((workspace / 'out-bs' / 'root.txt').read_bytes(), b'root-data')
+
+                code, output, errors = self.run_cli('pack', '.', '../cli-deliverables.zip')
+                self.assertEqual((code, errors), (0, ''))
+                cli_packed = json.loads(output)
+                code, output, errors = self.run_cli('extract', '../cli-deliverables.zip', '../cli-out',
+                                                    '--sha256', cli_packed['sha256'])
+                self.assertEqual((code, errors), (0, ''))
+                self.assertEqual((workspace / 'cli-out' / 'root.txt').read_bytes(), b'root-data')
+
+                # Invalid relative '..' destinations and drive-relative paths stay refused before creating parents.
+                missing_bad = workspace / 'missing-bad'
+                drive = work.drive or 'C:'
+                invalid_extract = ('../missing-bad/out.', '../missing-bad/out ', '../missing-bad/bad./out',
+                                   '../missing-bad/CON', f'{drive}../out', f'{drive}relative',
+                                   'C:../out', 'C:relative')
+                for target in dict.fromkeys(invalid_extract):
+                    with self.subTest(operation='extract-invalid', target=target):
+                        self.refuses('ARCHIVE_DESTINATION', archives.extract, '../out.zip', target,
+                                     allow_empty_stage=False)
+                        self.assertFalse(missing_bad.exists())
+                invalid_pack = ('../missing-bad/COM\u00b9/out.zip', '../missing-bad/bad./out.zip',
+                                f'{drive}../out.zip', f'{drive}relative/out.zip',
+                                'C:../out.zip', 'C:relative/out.zip')
+                if os.name == 'nt':
+                    invalid_pack += (f'{drive}out.zip', 'C:out.zip')
+                for target in dict.fromkeys(invalid_pack):
+                    with self.subTest(operation='pack-invalid', target=target):
+                        self.refuses('ARCHIVE_DESTINATION', archives.pack, 'src', target,
+                                     allow_empty_stage=False)
+                        self.assertFalse(missing_bad.exists())
+
+            with _chdir(deep):
+                packed_deep = archives.pack('../src', '../../deep-out.zip')
+                self.assertTrue((workspace / 'deep-out.zip').is_file())
+                extracted_deep = archives.extract('../../deep-out.zip', '../../deep-out',
+                                                  expected_sha256=packed_deep['sha256'])
+                self.assertEqual(extracted_deep['sha256'], packed_deep['sha256'])
+                self.assertEqual((workspace / 'deep-out' / 'file.txt').read_bytes(), b'src-data')
+
     def test_staging_fails_closed_when_protected_staging_is_unavailable(self):
         import atomic_publish as atomic
         source = self.tree('source', {'a.txt': b'hello'})
