@@ -5,6 +5,7 @@ See references/storyboard-dopesheet.md for supported inputs and clock domains.
 """
 import argparse
 import hashlib
+import heapq
 import html
 import json
 import re
@@ -129,7 +130,9 @@ def from_production(scenes, clips=()):
                     for contact in contacts:
                         a, b = base + contact['start_frame'], min(base + contact['end_frame'], limit)
                         if a < b:
-                            add(lane, 'contact', a, b, contact.get('kind', 'contact'))
+                            label = ' / '.join(contact[k] for k in ('kind', 'component', 'anchor', 'target')
+                                               if k in contact)
+                            add(lane, 'contact', a, b, label or 'contact')
                     for event in events:
                         if base + event['frame'] < limit:
                             add(lane, event['type'], base + event['frame'], label=event.get('id', ''))
@@ -154,7 +157,8 @@ def from_rig_clip(clip, fps=None):
         for time in track.get('times', []):
             add(lane, 'key', number(time) * fps, label='key')
     for event in clip.get('events', []):
-        add(chart.lane('Events'), event['type'], number(event['time']) * fps, label=event.get('value', event['type']))
+        details = ' / '.join(event[k] for k in ('target', 'value') if k in event)
+        add(chart.lane('Events'), event['type'], number(event['time']) * fps, label=details)
     for contact in clip.get('contacts', []):
         add(chart.lane('Contacts'), 'contact', number(contact['start']) * fps, number(contact['end']) * fps, contact.get('id', 'contact'))
     return chart
@@ -169,9 +173,13 @@ def add_track_keys(lane, track, origin, label):
 
 def from_animation3d_clip(clip):
     chart = Chart(end=number(clip['duration_frames']))
-    for track in clip.get('tracks', []):
+    name = clip.get('name', clip.get('id', 'clip'))
+    tracks = clip.get('tracks', [])
+    if not tracks:
+        add(chart.lane('Clip'), 'clip', 0, chart.end, name)
+    for track in tracks:
         lane = chart.lane(track['id'])
-        add(lane, 'clip', 0, chart.end, clip.get('name', clip.get('id', 'clip')))
+        add(lane, 'clip', 0, chart.end, name)
         add_track_keys(lane, track, 0, 'key')
     for event in clip.get('events', []):
         add(chart.lane('Events'), event['type'], event['frame'], label=event.get('name', event['type']))
@@ -229,11 +237,47 @@ def xml_text(value):
     return re.sub(r'[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]', '\ufffd', value)
 
 
+def layout_lane(lane):
+    """Keep subrows in one toggle group. Points can overlay their clip bar."""
+    points = []
+    counts = {}
+    spans = []
+    for mark in lane.marks:
+        if mark.end is None:
+            row = counts.get(mark.start, 0)
+            points.append((mark, row))
+            counts[mark.start] = row + 1
+        else:
+            spans.append(mark)
+
+    # Allocate the earliest free row in start order, even for unordered contacts.
+    bars = []
+    ends = []
+    for mark in sorted(spans, key=lambda m: m.start):
+        if ends and ends[0][0] <= mark.start:
+            _, row = heapq.heappop(ends)
+        else:
+            row = len(ends)
+        heapq.heappush(ends, (mark.end, row))
+        bars.append((mark, row))
+
+    # Keep contacts clear of diamonds, including short contacts under a key.
+    point_rows = max(counts.values(), default=0)
+    if any(mark.kind == 'contact' for mark, _ in bars):
+        points = [(mark, row + len(ends)) for mark, row in points]
+        point_rows += len(ends)
+    return max(1, len(ends), point_rows), bars + points
+
+
 def to_svg(chart):
     if len(chart.lanes) > MAX_LANES or sum(len(l.marks) for l in chart.lanes) > MAX_MARKS:
         raise ValueError('Chart exceeds lane or mark limit')
     end = max(chart.end, Fraction(1), *(m.end if m.end is not None else m.start for lane in chart.lanes for m in lane.marks))
-    height = 64 + ROW * len(chart.lanes)
+    layouts = [layout_lane(lane) for lane in chart.lanes]
+    rows = sum(count for count, _ in layouts)
+    if rows > MAX_LANES:
+        raise ValueError('Too many chart rows')
+    height = 64 + ROW * rows
     root = ET.Element('{' + SVG + '}svg', {'width': str(LEFT + PLOT_WIDTH + 20), 'height': str(height), 'viewBox': f'0 0 {LEFT + PLOT_WIDTH + 20} {height}', 'role': 'img'})
     ET.SubElement(root, 'title').text = 'Read-only timing chart'
     ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px sans-serif;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:2}.event{fill:#a64c79}'
@@ -245,13 +289,17 @@ def to_svg(chart):
         frame = end * i / 10
         tick = ET.SubElement(root, 'text', {'class': 'tick', 'x': fmt(x(frame)), 'y': '20', 'text-anchor': 'middle'})
         tick.text = show(frame)
+    top = 48
     for index, lane in enumerate(chart.lanes):
-        y = 48 + index * ROW
+        count, marks = layouts[index]
         group = ET.SubElement(root, 'g', {'class': 'lane', 'data-lane': str(index)})
-        ET.SubElement(group, 'text', {'class': 'lane-label', 'x': '5', 'y': str(y + 5)}).text = xml_text(lane.label)
-        ET.SubElement(group, 'line', {'x1': str(LEFT), 'x2': str(LEFT + PLOT_WIDTH), 'y1': str(y), 'y2': str(y), 'stroke': '#ddd'})
-        # SVG paints later elements on top and gives them pointer priority.
-        for mark in sorted(lane.marks, key=lambda m: (m.end is None, m.kind != 'clip')):
+        ET.SubElement(group, 'text', {'class': 'lane-label', 'x': '5', 'y': str(top + 5)}).text = xml_text(lane.label)
+        for row in range(count):
+            y = top + row * ROW
+            ET.SubElement(group, 'line', {'x1': str(LEFT), 'x2': str(LEFT + PLOT_WIDTH),
+                                          'y1': str(y), 'y2': str(y), 'stroke': '#ddd'})
+        for mark, row in marks:
+            y = top + row * ROW
             attrs = {'data-kind': xml_text(mark.kind), 'data-frame': show(mark.start)}
             if mark.end is not None:
                 attrs['data-end'] = show(mark.end)
@@ -269,6 +317,7 @@ def to_svg(chart):
             if mark.end is not None:
                 interval += f'–{show(mark.end)}'
             ET.SubElement(element, 'title').text = xml_text(f'{mark.kind}: {mark.label} ({interval})')
+        top += count * ROW
     return ET.tostring(root, encoding='unicode')
 
 

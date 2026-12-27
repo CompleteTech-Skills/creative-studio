@@ -37,14 +37,19 @@ frames. All three track types preserve subframe ticks at one million ticks per
 frame. Sequence references appear as spans without loading external clips or
 scenes.
 
-Rig clips use
-seconds multiplied by their frame rate exactly, using decimal input values;
+Animation3D clips without tracks have a dedicated bar showing the clip name
+and full duration. Overlapping contacts and points at the same frame occupy
+separate rows within their lane. The lane toggle controls all its rows.
+Rig event tooltips include the target and any supplied value.
+
+Rig clips use seconds multiplied by their frame rate exactly, using decimal input values;
 `from_rig_clip` can accept a rational output rate override. Terminal boundaries
 are displayed as boundaries, not additional rendered frames.
 
 The horizontal axis scales to the full timeline and has eleven frame labels;
 SVG elements carry exact `data-frame` and `data-end` values (fractions where
-needed). The plot width is fixed, with at most 512 lanes and 50,000 marks;
+needed). The plot width is fixed, with at most 512 rows (including subrows)
+and 50,000 marks;
 exceeding the limits raises an error rather than silently dropping content.
 The HTML and SVG escape labels. Existing contract validation remains the caller's
 responsibility; these views do not validate assets or prove animation behavior.

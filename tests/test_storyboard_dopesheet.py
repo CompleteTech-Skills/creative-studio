@@ -12,6 +12,80 @@ import storyboard_dopesheet as ds
 
 
 class DopesheetTests(unittest.TestCase):
+    def test_overlapping_contacts_have_separate_hover_targets(self):
+        animations = Path(ds.__file__).resolve().parents[1] / 'examples' / 'rig-3d'
+        crouch = ds.read_json(next((animations / 'humanoid/animations').glob('crouch-*.json')))
+        plants = ['leg.left-plant', 'leg.right-plant']
+        clip = {'duration_frames': 24, 'tracks': [], 'contacts': [
+            {'id': plant, 'start_frame': 0, 'end_frame': 24} for plant in plants]}
+        for chart in (ds.from_rig_clip(crouch), ds.from_animation3d_clip(clip)):
+            with self.subTest(lane=chart.lanes[0].label):
+                svg = ds.to_svg(chart)
+                root = ET.fromstring(svg)
+                bars = root.findall('.//{*}rect[@data-kind="contact"]')
+                self.assertCountEqual([bar.find('{*}title').text for bar in bars],
+                                      [f'contact: {plant} (0–24)' for plant in plants])
+                first, second = sorted(int(bar.get('y')) for bar in bars)
+                self.assertGreaterEqual(second - first, int(bars[0].get('height')))
+                self.assertLessEqual(second + int(bars[0].get('height')), int(root.get('height')))
+                self.assertIn(svg, ds.to_html(chart))
+
+    def test_production_contacts_reuse_rows_after_partial_overlap(self):
+        clip = {'id': 'walk', 'version': '1', 'duration_frames': 12, 'contacts': [
+            {'kind': 'foot', 'component': foot, 'anchor': 'toe', 'target': 'ground',
+             'start_frame': start, 'end_frame': end}
+            for foot, start, end in [('right', 4, 10), ('left', 0, 6), ('left', 6, 12)]]}
+        instance = {'id': 'actor', 'clips': [{'clip': 'walk@1', 'start_frame': 0, 'end_frame': 12}]}
+        scene = {'shots': [{'duration_frames': 12, 'instances': [instance]}]}
+        root = ET.fromstring(ds.to_svg(ds.from_production([scene], [clip])))
+        bars = {bar.get('data-frame'): bar for bar in root.findall('.//*[@data-kind="contact"]')}
+        self.assertNotEqual(bars['0'].get('y'), bars['4'].get('y'))
+        self.assertEqual(bars['0'].get('y'), bars['6'].get('y'))
+        self.assertIn('right', bars['4'].find('{*}title').text)
+
+    def test_simultaneous_rig_events_identify_each_paw_and_value(self):
+        animations = Path(ds.__file__).resolve().parents[1] / 'examples/rig-3d/quadruped/animations'
+        walk = ds.read_json(next(animations.glob('walk-*.json')))
+        walk['events'][0]['value'] = 'soft & slow'
+        chart = ds.from_rig_clip(walk)
+        svg = ds.to_svg(chart)
+        marks = ET.fromstring(svg).findall('.//*[@data-kind="foot_contact"][@data-frame="0"]')
+        self.assertEqual(len({m.get('points') for m in marks}), 4)
+        titles = [m.find('{*}title').text for m in marks]
+        for paw in ('front.left', 'front.right', 'rear.left', 'rear.right'):
+            self.assertTrue(any('paw.' + paw in title for title in titles))
+        self.assertTrue(any('soft & slow' in title and 'paw.front.left' in title for title in titles))
+        self.assertIn(svg, ds.to_html(chart))
+
+    def test_coincident_markers_in_clips_and_sequences(self):
+        events = [{'type': 'marker', 'frame': 1, 'name': name} for name in ('a', 'b')]
+        for chart in (ds.from_animation3d_clip({'duration_frames': 2, 'events': events}),
+                      ds.from_animation3d_sequence({'total_frames': 2, 'shots': [], 'markers': events})):
+            root = ET.fromstring(ds.to_svg(chart))
+            marks = root.findall('.//*[@data-kind="marker"]')
+            self.assertEqual(len({m.get('points') for m in marks}), 2)
+
+    def test_subrows_count_toward_chart_limit(self):
+        marker = {'type': 'marker', 'frame': 1, 'name': 'beat'}
+        chart = ds.from_animation3d_clip({'duration_frames': 2, 'tracks': [],
+                                          'events': [marker] * ds.MAX_LANES})
+        with self.assertRaisesRegex(ValueError, 'Too many chart rows'):
+            ds.to_svg(chart)
+
+    def test_event_only_clip_keeps_named_duration(self):
+        clip = {'id': 'cue', 'name': 'Opening cue', 'duration_frames': 24, 'tracks': [],
+                'events': [{'id': 'beat', 'type': 'marker', 'frame': 12, 'name': 'Beat'}]}
+        chart = ds.from_animation3d_clip(clip)
+        svg = ds.to_svg(chart)
+        root = ET.fromstring(svg)
+        bar, = root.findall('.//{*}rect[@data-kind="clip"]')
+        self.assertEqual((bar.get('data-frame'), bar.get('data-end')), ('0', '24'))
+        self.assertIn('Opening cue', bar.find('{*}title').text)
+        marker = root.find('.//*[@data-kind="marker"]')
+        self.assertEqual(marker.get('data-frame'), '12')
+        self.assertIn('Beat', marker.find('{*}title').text)
+        self.assertIn(svg, ds.to_html(chart))
+
     def test_sequence_uses_separate_layer_lane_without_actor(self):
         placement = {
             'id': 'p', 'clip': {'kind': 'clip', 'id': 'walk', 'version': '1.0.0',
