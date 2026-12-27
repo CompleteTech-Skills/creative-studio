@@ -17,6 +17,15 @@ def canonical(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
 
 
+def write_samples_and_report(root,job,samples,report):
+    replay=job['mode']=='reopen'
+    payload=canonical(dict(samples=samples))
+    (root/('replay-mesh-samples.json' if replay else 'mesh-samples.json')).write_bytes(payload)
+    report.update(job_sha256=hashlib.sha256(canonical(job)).hexdigest(),
+                  samples_sha256=hashlib.sha256(payload).hexdigest())
+    (root/('replay-report.json' if replay else 'liquid-report.json')).write_bytes(canonical(report))
+
+
 def sample(scene,domain,frames,max_vertices,max_triangles):
     result=[]
     for frame in frames:
@@ -87,6 +96,20 @@ def observe_scene(scene):
         fps=scene.render.fps,fps_base=scene.render.fps_base)
 
 
+def observe_initial_sources(scene,objects,bodies):
+    # The saved scene can be on any review frame. Frame 1 is the admitted
+    # initial pose even for a translating obstacle.
+    scene.frame_set(1)
+    graph=bpy.context.evaluated_depsgraph_get()
+    result={}
+    for body in bodies:
+        obj=objects[body['id']].evaluated_get(graph)
+        # Source vertices are already in canonical local coordinates.
+        matrix=BASIS.transposed()@obj.matrix_world
+        result[obj.name]=[list(row) for row in matrix]
+    return result
+
+
 def main():
     root=Path(__file__).resolve().parent
     arg=Path(sys.argv[sys.argv.index('--')+1]).resolve()
@@ -111,12 +134,11 @@ def main():
         scene=bpy.context.scene;domain=bpy.data.objects[d['id']]
         obstacle_motion=observe_obstacle_motion(bpy.data.objects,d['colliders'])
         samples=sample(scene,domain,reversed(range(frames)),world['budgets']['vertices'],world['budgets']['triangles'])
+        transforms=observe_initial_sources(scene,bpy.data.objects,world['bodies'])
         render(scene,root,settings,'replay-')
-        (root/'replay-mesh-samples.json').write_bytes(canonical(dict(samples=samples)))
-        (root/'replay-report.json').write_bytes(canonical(dict(mode='reopen',blend_sha256=job['expected_blend_sha256'],
-            job_sha256=hashlib.sha256(canonical(job)).hexdigest(),domain_name=domain.name,
-            obstacle_motion=obstacle_motion,
-            frames=list(range(frames)),version=bpy.app.version_string,build=bpy.app.build_hash.decode())))
+        write_samples_and_report(root,job,samples,dict(mode='reopen',blend_sha256=job['expected_blend_sha256'],
+            domain_name=domain.name,initial_source_transforms=transforms,obstacle_motion=obstacle_motion,
+            frames=list(range(frames)),version=bpy.app.version_string,build=bpy.app.build_hash.decode()))
         return
     if job['mode']!='simulate' or job['expected_blend_sha256'] is not None:raise ValueError('Invalid liquid operation.')
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -130,7 +152,8 @@ def main():
         mesh=bpy.data.meshes.new(body['id']);mesh.from_pydata(source['vertices'],[],source['triangles']);mesh.update()
         obj=bpy.data.objects.new(body['id'],mesh);scene.collection.objects.link(obj)
         t=body['transform'];q=t['rotation']
-        obj.matrix_world=BASIS@(Matrix.Translation(Vector(t['translation']))@Quaternion((q[3],q[0],q[1],q[2])).to_matrix().to_4x4())
+        rotation=Quaternion((q[3],q[0],q[1],q[2])).normalized()
+        obj.matrix_world=BASIS@(Matrix.Translation(Vector(t['translation']))@rotation.to_matrix().to_4x4())
         if body['mode']=='kinematic':
             motion=source['motion']
             for key in motion['keys']:
@@ -173,6 +196,7 @@ def main():
         minimum_substeps=ds.timesteps_min,maximum_substeps=ds.timesteps_max,
         boundaries={name:getattr(ds,'use_collision_border_'+name) for name in settings['boundaries']})
     bpy.context.view_layer.objects.active=domain;bpy.ops.object.select_all(action='DESELECT');domain.select_set(True)
+    transforms=observe_initial_sources(scene,objects,world['bodies'])
     bpy.ops.wm.save_as_mainfile(filepath=str(root/'scene.blend'))
     if bpy.ops.fluid.bake_all()!={'FINISHED'} or not ds.has_cache_baked_data or not ds.has_cache_baked_mesh:
         raise ValueError('Native liquid data and mesh baking did not complete.')
@@ -194,11 +218,12 @@ def main():
     render(scene,root,settings,'')
     bpy.ops.wm.save_as_mainfile(filepath=str(root/'scene.blend'))
     report=dict(protocol=1,backend='Blender Mantaflow',version=bpy.app.version_string,build=bpy.app.build_hash.decode(),
+        initial_source_transforms=transforms,
         native_bake=True,frame_count=frames,cache_format='OPENVDB+BOBJECT',observed=observed,
         world_sha256=job['world_sha256'],settings_sha256=job['settings_sha256'],render_frames=settings['render_frames'],
         numerical_clock='native adaptive CFL; no rigid fixed-step equivalence claimed',
         coupling='authored kinematic obstacle to liquid only; no liquid-to-rigid feedback',mass_conservation='not guaranteed or certified')
-    (root/'liquid-report.json').write_bytes(canonical(report));(root/'mesh-samples.json').write_bytes(canonical(dict(samples=samples)))
+    write_samples_and_report(root,job,samples,report)
 
 
 if __name__=='__main__':main()

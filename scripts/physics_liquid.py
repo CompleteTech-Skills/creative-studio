@@ -51,6 +51,26 @@ def _expected_location_curves(motion,fps):
     return curves
 
 
+def _verify_initial_sources(transforms,bodies,phase):
+    from rig_math import compose
+    core.require(type(transforms) is dict and set(transforms)=={body['id'] for body in bodies},
+        'PHYSICS_CACHE_CORRUPT',phase+' source transform inventory differs.')
+    for body in bodies:
+        name=body['id']
+        matrix=transforms[name]
+        pose=body['transform']
+        # Motion admission requires the first key to equal this pose. Blender
+        # stores location as float32, but decomposes and recomposes rotation.
+        expected=compose(pose['translation'],pose['rotation']).tolist()
+        core.require(type(matrix) is list and len(matrix)==4 and
+            all(type(row) is list and len(row)==4 and all(type(x) is float for x in row) for row in matrix) and
+            matrix[3]==expected[3] and
+            all(row[3]==_native_float(target[3]) and
+                all(abs(row[i]-target[i])<=2e-6 for i in range(3))
+                for row,target in zip(matrix[:3],expected[:3])),
+            'PHYSICS_CACHE_CORRUPT',phase+' source transform differs: '+name)
+
+
 def _storage_limit(budgets):
     return min(256*1024**2,budgets['cache_bytes'],budgets['temporary_bytes'])
 
@@ -148,11 +168,17 @@ def verify_cache(root, *, expected_world_sha256=None):
             core.canonical(replay.get('frames'))==core.canonical(list(range(world['frame_range']['end']))),
             'PHYSICS_CACHE_CORRUPT','Liquid replay binding differs.')
         report=core.parse(reader.read('liquid-report.json',1024*1024))
+        bake_job=dict(expected,mode='simulate',expected_blend_sha256=None)
         core.require(type(report) is dict and type(report.get('protocol')) is int and report['protocol']==1 and
+            report.get('job_sha256')==core.digest(core.canonical(bake_job)) and
             report.get('backend')=='Blender Mantaflow' and report.get('world_sha256')==manifest['world_sha256'] and
             report.get('settings_sha256')==manifest['settings_sha256'] and report.get('native_bake') is True and
             type(report.get('version')) is str and 'Blender '+report['version']==backend_info['application_version'],
             'PHYSICS_CACHE_CORRUPT','Liquid worker report identity differs.')
+        for record,filename,phase in ((report,'mesh-samples.json','Bake'),(replay,'replay-mesh-samples.json','Reopened')):
+            core.require(record.get('samples_sha256')==core.digest(reader.read(filename,64*1024**2)),
+                'PHYSICS_CACHE_CORRUPT','Liquid worker sample digest differs: '+filename)
+            _verify_initial_sources(record.get('initial_source_transforms'),world['bodies'],phase)
         observed=dict(gravity=[_native_float(v) for v in world['gravity']],
             fps=world['fps']['numerator'],fps_base=_native_float(world['fps']['denominator']),
             render_samples=settings['render_samples'],
