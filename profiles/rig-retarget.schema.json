@@ -1888,7 +1888,8 @@
               },
               "rotation_signs": {
                 "enum": [
-                  "authored"
+                  "authored",
+                  "aligned"
                 ]
               }
             },
@@ -2185,7 +2186,8 @@
         },
         "rotation_signs": {
           "enum": [
-            "authored"
+            "authored",
+            "aligned"
           ]
         }
       },

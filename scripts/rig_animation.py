@@ -92,7 +92,7 @@ def _split_rotation(points, u=.5, v=.5):
     return np.array([points[0], p, s, mid]), np.array([mid, t, r, points[3]])
 
 
-def _rotation_safe(points, rounded=None):
+def _rotation_safe(points, rounded=None, viewer_error=0.):
     """Certify nonzero norm and, for export, at most 1e-4 radians of drift."""
     pending = [(points, rounded, 0)]
     for _ in range(2048):
@@ -115,7 +115,10 @@ def _rotation_safe(points, rounded=None):
             # around q subtends at most asin(e/|q|) in quaternion space.
             error = np.linalg.norm(xyz - other[:, :4], axis=1).max()
             error += margin*(curve[:, 4] + other[:, 4]).max()
-            if lower - error > EPS and error <= math.sin(5e-5)*lower:
+            # GLTFLoader writes the result through a float32 buffer before
+            # normalization. Reserve room for this and the final unit vector.
+            error += viewer_error
+            if lower - error > EPS and error <= math.sin(5e-5 - 2*float(np.finfo(np.float32).eps))*lower:
                 continue
         if depth >= 64 or np.any(np.linalg.norm(xyz[::3], axis=1) <= EPS):
             return False
@@ -131,7 +134,7 @@ def _rotation_intervals(times, keys, incoming, outgoing, boundaries):
     for start, end in zip(boundaries, boundaries[1:]):
         if end <= times[0] or start >= times[-1]:
             key = keys[0 if end <= times[0] else -1]
-            yield np.tile(np.append(key, np.linalg.norm(key)), (4, 1))
+            yield np.tile(np.append(key, np.linalg.norm(key)), (4, 1)), 0.
             continue
         while start >= times[i+1]:
             i += 1
@@ -142,7 +145,16 @@ def _rotation_intervals(times, keys, incoming, outgoing, boundaries):
             _, points = _split_rotation(points, (start-lo)/dt, (hi-start)/dt)
         if end < hi:
             points, _ = _split_rotation(points, (end-start)/(hi-start), (hi-end)/(hi-start))
-        yield points
+        # GLTFLoader forms p³-p² and (p³-p²)-p²+p. The absolute error
+        # survives even when the exact basis vanishes. For p in [0,1],
+        # computing p costs <= 2 eps, each tangent basis has slope <= 1,
+        # and rounded powers and sums cost < 6 further eps. Bound the
+        # key bases separately and retain the ORIGINAL segment scale
+        # through subdivision, including across shifted key times.
+        viewer_error = np.finfo(float).eps * (
+            32*(np.linalg.norm(keys[i]) + np.linalg.norm(keys[i+1]))
+            + 8*dt*(np.linalg.norm(outgoing[i]) + np.linalg.norm(incoming[i+1])))
+        yield points, viewer_error
 
 
 def cubic_rotation_export_safe(track, times32, keys32, ins32, outs32):
@@ -151,7 +163,7 @@ def cubic_rotation_export_safe(track, times32, keys32, ins32, outs32):
     boundaries = np.union1d(times, times32)
     native = _rotation_intervals(times, keys, incoming, outgoing, boundaries)
     rounded = _rotation_intervals(times32, keys32, ins32, outs32, boundaries)
-    return all(_rotation_safe(a, b) for a, b in zip(native, rounded))
+    return all(_rotation_safe(a, b, error) for (a, _), (b, error) in zip(native, rounded))
 
 
 def signed_cubic_rotation(track: dict) -> dict:

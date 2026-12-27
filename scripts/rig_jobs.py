@@ -43,6 +43,11 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
     for key, clip in sorted(rig.clips.items()):
         require(key == clip['id'], 'RIG_ANIMATION_ID', 'Clip dictionary key differs from its identifier.')
         validate_contract(clip, 'AnimationClip')
+        # Bind the interpolation policy to the clip digest without editing caller data.
+        tracks = [dict(t, rotation_signs='aligned')
+                  if t['path'] == 'rotation' and t['interpolation'] == 'CUBICSPLINE'
+                  and 'rotation_signs' not in t else t for t in clip['tracks']]
+        clip = dict(clip, tracks=tracks)
         digest = object_hash(clip);name = f'animations/{slug(key)}-{digest}.json'
         target = safe_path(root, name)
         if not target.exists():atomic_json(target, clip)

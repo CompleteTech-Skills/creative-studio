@@ -80,7 +80,13 @@ class RigInterchangeTests(unittest.TestCase):
     def test_saved_scene3d_import_preserves_authored_playback_and_export(self):
         self._check_legacy_import('Native scene import; original clip walk')
 
+    def test_approved_legacy_native_cubic_keeps_reviewed_motion(self):
+        self._check_legacy_import('native edit')
+
     def _check_legacy_import(self, operation):
+        from rig_errors import timestamp
+        from rig_models import rig_signature
+        from rig_validation import REVIEW_DIMENSIONS
         from rig_animation import evaluate_track
         from rig_models import load_rig
         clip = next(iter(self.rig.clips.values()))
@@ -92,7 +98,24 @@ class RigInterchangeTests(unittest.TestCase):
         clip['provenance']['operation'] = operation
         save_rig(self.rig)
         descriptor = next(d for d in self.rig.manifest['animations'] if d['id'] == clip['id'])
-        stored = (self.rig.root / descriptor['path']).read_bytes()
+        # Reconstruct the pre-policy snapshot independently of today's writer.
+        root, manifest = self.rig.root, self.rig.manifest
+        legacy = deepcopy(clip)
+        legacy['tracks'][0].pop('rotation_signs', None)
+        path = 'animations/legacy.json'
+        atomic_json(root / path, legacy)
+        descriptor.update(path=path, sha256=sha256(root / path))
+        signature = rig_signature(manifest)
+        receipt = dict(schema_version=1, kind='hatch-3d-rig-review', rig_id=manifest['id'],
+            rig_version=manifest['version'], expected_sha256=signature, author='test fixture',
+            reviewer_kind='human', created_at=timestamp(), fixture=True,
+            evidence=[dict(path=path, sha256=descriptor['sha256'])],
+            dimensions={k:dict(verdict='approved', note='Synthetic test only') for k in REVIEW_DIMENSIONS})
+        atomic_json(root / 'review/legacy.json', receipt)
+        manifest['review'] = dict(status='approved', receipts=[
+            dict(path='review/legacy.json', sha256=sha256(root / 'review/legacy.json'))])
+        atomic_json(root / 'rig.json', manifest)
+        stored = (root / path).read_bytes()
         reopened = load_rig(self.rig.root)
         track = reopened.clips[clip['id']]['tracks'][0]
         self.assertEqual(track['rotation_signs'], 'authored')
@@ -100,14 +123,16 @@ class RigInterchangeTests(unittest.TestCase):
         expected = np.array([0., 0., -3., 1.]) / np.sqrt(10.)
         np.testing.assert_allclose(evaluate_track(track, .5), expected)
         output = Path(self.temp.name) / 'legacy.glb'
-        export_gltf(reopened, output, bake=False)
+        export_gltf(reopened, output)
+        metadata = read_gltf(output).json['asset']['extras']['hatchRig']
+        self.assertEqual((metadata['sha256'], metadata['review_status']), (signature, 'approved'))
         imported = load_character_model(output).clips[clip['id']]['tracks'][0]
         np.testing.assert_allclose(evaluate_track(imported, .5), expected, atol=1e-6)
         # Native clips with no import provenance still align.
         clip['provenance']['operation'] = 'native edit'
         save_rig(self.rig)
         native = load_rig(self.rig.root).clips[clip['id']]['tracks'][0]
-        self.assertNotIn('rotation_signs', native)
+        self.assertEqual(native['rotation_signs'], 'aligned')
         self.assertGreater(evaluate_track(native, .5)[2], 0)
 
     def _antipodal_track(self, times, tangent):
@@ -128,6 +153,24 @@ class RigInterchangeTests(unittest.TestCase):
         export_gltf(self.rig, output, bake=False)
         imported = next(iter(load_character_model(output).clips.values()))['tracks'][0]
         np.testing.assert_allclose(evaluate_track(imported, 5.), expected)
+
+    def test_export_refuses_cubic_viewer_endpoint_cancellation(self):
+        from rig_animation import evaluate_track, signed_cubic_rotation
+        track = self._antipodal_track([0., 100.], [-1000., 0., 0., -1e9])
+        track['out_tangents'][0] = [0.]*4
+        signed = signed_cubic_rotation(track)
+        time = 99.999999999
+        # GLTFLoader uses the difference of rounded powers for the incoming basis.
+        p = time / 100.
+        viewer = np.array([0., 0., 0., 1.]) + (p*p*p - p*p)*(
+            100.*np.array(signed['in_tangents'][1]))
+        viewer /= np.linalg.norm(viewer)
+        self.assertLess(abs(np.dot(viewer, evaluate_track(track, time))), .4)
+        output = Path(self.temp.name) / 'cancellation.glb'
+        with self.assertRaises(RigError) as error:
+            export_gltf(self.rig, output)
+        self.assertEqual(error.exception.report['code'], 'RIG_GLTF_CUBIC_ROTATION')
+        self.assertFalse(output.exists())
 
     def test_export_refuses_float32_rotation_drift(self):
         from rig_animation import evaluate_track

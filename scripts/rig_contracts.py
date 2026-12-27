@@ -99,7 +99,7 @@ def definitions() -> dict:
                     times=arr(dict(type='number', minimum=0, maximum=120), 1),
                     values=arr(arr(num, 1, 128), 1),
                     in_tangents=arr(arr(num, 1, 128), 2), out_tangents=arr(arr(num, 1, 128), 2),
-                    rotation_signs={'enum': ['authored']}),
+                    rotation_signs={'enum': ['authored', 'aligned']}),
                 ['schema_version', 'target', 'path', 'interpolation', 'times', 'values'])
     event = obj(dict(schema_version={'const': 1}, time=dict(type='number', minimum=0, maximum=120),
                     type={'enum': ['foot_contact', 'foot_release', 'hand_contact', 'grasp', 'release',
