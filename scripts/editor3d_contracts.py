@@ -577,19 +577,17 @@ def _load_document(path, diagnostic_path, path_style):
             _error('FILE', 'Editor document input must not be a symbolic link.')
         fd = os.open(path, flags)
         try:
-            stream = os.fdopen(fd, 'rb')
-        except BaseException:
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                observed = os.fstat(stream.fileno())
+                if not stat.S_ISREG(observed.st_mode):
+                    _error('FILE', 'Editor documents must be regular files.')
+                if not 0 < observed.st_size <= MAX_DOCUMENT_BYTES:
+                    _error('LIMIT', 'Editor document must contain 1 byte to 4 MiB.')
+                payload = stream.read(MAX_DOCUMENT_BYTES + 1)
+                if len(payload) > MAX_DOCUMENT_BYTES or len(payload) != observed.st_size:
+                    _error('LIMIT', 'Editor document size changed during bounded admission.')
+        finally:
             os.close(fd)
-            raise
-        with stream:
-            observed = os.fstat(stream.fileno())
-            if not stat.S_ISREG(observed.st_mode):
-                _error('FILE', 'Editor documents must be regular files.')
-            if not 0 < observed.st_size <= MAX_DOCUMENT_BYTES:
-                _error('LIMIT', 'Editor document must contain 1 byte to 4 MiB.')
-            payload = stream.read(MAX_DOCUMENT_BYTES + 1)
-            if len(payload) > MAX_DOCUMENT_BYTES or len(payload) != observed.st_size:
-                _error('LIMIT', 'Editor document size changed during bounded admission.')
     except RigError:
         raise
     except OSError as exc:

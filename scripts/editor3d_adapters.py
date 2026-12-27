@@ -98,15 +98,13 @@ An unmerged owner is unavailable, never silently parsed as a different format.
         path = safe_path(root, name, exists=True)
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
         try:
-            stream = os.fdopen(fd, 'rb')
-        except BaseException:
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                observed = os.fstat(stream.fileno())
+                if not stat.S_ISREG(observed.st_mode) or observed.st_size != declared['bytes']:
+                    _error('BYTES', 'Native manifest byte count differs.')
+                payload = stream.read(MAX_DOCUMENT_BYTES + 1)
+        finally:
             os.close(fd)
-            raise
-        with stream:
-            observed = os.fstat(stream.fileno())
-            if not stat.S_ISREG(observed.st_mode) or observed.st_size != declared['bytes']:
-                _error('BYTES', 'Native manifest byte count differs.')
-            payload = stream.read(MAX_DOCUMENT_BYTES + 1)
     except OSError as exc:
         reason = os.strerror(exc.errno) if type(exc.errno) is int else type(exc).__name__
     else:

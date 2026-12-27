@@ -1,5 +1,6 @@
 """File diagnostics and descriptor ownership at Editor3D admission boundaries."""
 import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -83,6 +84,27 @@ class Editor3DFileErrors(unittest.TestCase):
             for fd in descriptors:
                 with self.assertRaises(OSError):
                     os.fstat(fd)
+
+    def test_fdopen_failure_after_raw_stream_creation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'manifest.json'
+            path.write_text('{}')
+            for reader in ('document', 'native'):
+                descriptors = []
+                def fail_after_raw(fd, mode, **kwargs):
+                    descriptors.append(fd)
+                    with io.FileIO(fd, mode, closefd=kwargs.get('closefd', True)):
+                        raise MemoryError('buffer allocation failed')
+                with self.subTest(reader=reader), patch.object(os, 'fdopen', side_effect=fail_after_raw), \
+                     patch.object(editor3d_adapters, 'safe_path', return_value=path):
+                    with self.assertRaisesRegex(MemoryError, 'buffer allocation failed'):
+                        if reader == 'document':
+                            editor3d_contracts.load_document(path)
+                        else:
+                            editor3d_adapters.verify_native_reference(REFERENCE, folder)
+                    self.assertEqual(len(descriptors), 1)
+                    with self.assertRaises(OSError):
+                        os.fstat(descriptors[0])
 
 
 if __name__ == '__main__':
