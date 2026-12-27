@@ -187,6 +187,31 @@ class AssetLibraryUriTests(unittest.TestCase):
             self.assertEqual(failure.exception.report['code'], 'LIBRARY_STORAGE')
             self.assertFalse(root.exists())
 
+    def test_database_operation_and_close_failures_are_redacted(self):
+        connect = sqlite3.connect
+
+        class RefuseOperation(sqlite3.Connection):
+            def execute(self, *args, **kwargs):
+                raise sqlite3.InterfaceError('private share')
+
+        class RefuseClose(sqlite3.Connection):
+            def close(self):
+                super().close()
+                raise sqlite3.OperationalError('private share')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            for factory in (RefuseOperation, RefuseClose):
+                with self.subTest(factory=factory.__name__), patch(
+                        'asset_library.sqlite3.connect',
+                        side_effect=lambda *a, **kw: connect(*a, factory=factory, **kw)):
+                    with self.assertRaises(RigError) as failure:
+                        AssetLibrary(parent / 'library', create=True)
+                    self.assertEqual(failure.exception.report['code'], 'LIBRARY_STORAGE')
+                    self.assertNotIn('private', str(failure.exception.report))
+                    self.assertTrue(failure.exception.__suppress_context__)
+                    self.assertEqual(list(parent.iterdir()), [])
+
     def test_device_path_keeps_path_error_before_creation(self):
         with patch.object(Path, 'absolute') as absolute:
             absolute.return_value = PureWindowsPath(r'\\.\C:\library')
@@ -309,6 +334,45 @@ class AssetLibraryUriTests(unittest.TestCase):
                     AssetLibrary(root)
                     shutil.rmtree(root)
 
+    def test_opener_cannot_pair_an_absent_marker_with_a_later_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / 'b'
+            stage.mkdir(mode=0o700)
+            database = stage / 'library.sqlite3'
+            database.touch(mode=0o600)
+            reject = AssetLibrary._reject_unpublished_stage
+
+            def advance_creator(library, db, durable_required):
+                reject(library, db, durable_required)
+                # The opener saw the empty file. Try to commit the marker and
+                # schema before that opener checks the settings table.
+                with closing(sqlite3.connect(database, timeout=0)) as creator:
+                    try:
+                        creator.executescript("""
+                            BEGIN IMMEDIATE;
+                            CREATE TABLE creation_stage(name TEXT NOT NULL);
+                            INSERT INTO creation_stage VALUES('b');
+                            COMMIT;
+                        """ + INDEX_SCHEMA)
+                    except sqlite3.OperationalError as exc:
+                        self.assertEqual(exc.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+
+            with patch.object(AssetLibrary, '_reject_unpublished_stage', advance_creator):
+                with self.assertRaises(RigError):
+                    AssetLibrary(stage)
+
+    def test_invalid_stage_marker_cannot_select_a_host_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'library'
+            library = AssetLibrary(root, create=True)
+            with closing(sqlite3.connect(library.database)) as db, db:
+                db.execute('CREATE TABLE creation_stage(name TEXT NOT NULL)')
+                db.execute("INSERT INTO creation_stage VALUES('C:private')")
+            with self.assertRaises(RigError) as failure:
+                AssetLibrary(root)
+            self.assertEqual(failure.exception.report['code'], 'LIBRARY_ROOT')
+            self.assertNotIn('private', str(failure.exception.report))
+
     def test_unpublished_stage_rejects_ordinary_open_through_rename(self):
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp).resolve()
@@ -419,6 +483,28 @@ class AssetLibraryUriTests(unittest.TestCase):
             with closing(sqlite3.connect(database)) as db, db:
                 db.executescript(INDEX_SCHEMA)
             self.assertFalse(AssetLibrary(legacy).storage_status()['durable'])
+
+    def test_two_character_stage_space_is_used_before_growing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            for char in 'abcdefghijklmnopqrstuvwxyz0123456789_-':
+                if char != 'x':
+                    (parent / char).mkdir()
+            (parent / 'bb').mkdir()
+            original = AssetLibrary._initialize
+
+            def check_length(library, create):
+                self.assertEqual(len(library.root.name), 2)
+                original(library, create)
+
+            # Sampling with replacement can hit the same occupied name
+            # repeatedly, wasting the last byte of SQLite pathname space.
+            for name in ('xx', 'x'):
+                with self.subTest(name=name):
+                    with patch('random.SystemRandom.choices', side_effect=lambda alphabet, k: ['b'] * k), \
+                         patch.object(AssetLibrary, '_initialize', check_length):
+                        AssetLibrary(parent / name, create=True)
+                    AssetLibrary(parent / name)
 
     def test_crowded_short_parent_uses_longer_unique_stage(self):
         with tempfile.TemporaryDirectory() as tmp:

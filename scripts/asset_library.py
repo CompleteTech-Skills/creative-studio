@@ -7,7 +7,6 @@ registration verifies bytes and evidence, never geometry or production approval.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import errno
 import hashlib
 import json
 import math
@@ -20,7 +19,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
-from typing import BinaryIO, Iterable, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
+from typing import BinaryIO, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
 
 from asset_library_types import (AssetAnnotations, AssetFile, AssetFormat, AssetRef, AssetVersion,
                                  SceneAssetReference)
@@ -246,43 +245,36 @@ def sqlite_file_uri(path: PurePath) -> str:
     return uri
 
 
+# Omit vowels and 'l' in multi-character names to avoid Windows devices
+# such as CON, NUL, COM1 and LPT1. PRN is excluded separately.
+_STAGE_ALPHABET = 'bcdfghjkmnpqrstvwxyz0123456789_-'
+_SINGLE_STAGE_ALPHABET = _STAGE_ALPHABET + 'aeioul'
+
+
+def _stage_names(length: int) -> Iterator[str]:
+    """Exhaust small name spaces without repeating occupied candidates."""
+    rng = random.SystemRandom()
+    if length == 1:
+        yield from rng.sample(_SINGLE_STAGE_ALPHABET, len(_SINGLE_STAGE_ALPHABET))
+    elif length == 2:
+        for first in rng.sample(_STAGE_ALPHABET, len(_STAGE_ALPHABET)):
+            for second in rng.sample(_STAGE_ALPHABET, len(_STAGE_ALPHABET)):
+                yield first + second
+    else:
+        for _ in range(256):
+            yield ''.join(rng.choices(_STAGE_ALPHABET, k=length))
+
+
 def _create_stage(destination: Path) -> Path:
-    """Give SQLite the same pathname budget before and after publication."""
+    """Try the destination's SQLite pathname budget before longer names."""
     name = destination.name
     size = len(name.encode('utf-16-le')) // 2 if os.name == 'nt' else len(os.fsencode(name))
-    rng = random.SystemRandom()
-    # ASCII occupies one byte or UTF-16 unit. Omit vowels and 'l' to avoid Windows
-    # device names such as CON, NUL, COM1 and LPT1; skip PRN explicitly below.
-    safe_alphabet = 'bcdfghjkmnpqrstvwxyz0123456789_-'
     excluded = {name.rstrip(' .').casefold(), name.casefold(), 'prn'}
 
-    candidates: Iterable[str]
-    if size == 1:
-        # Try every single character once, even in a crowded parent.
-        single_alphabet = safe_alphabet + 'aeioul'
-        candidates = rng.sample(single_alphabet, len(single_alphabet))
-    else:
-        candidates = (''.join(rng.choices(safe_alphabet, k=size)) for _ in range(256))
-
-    for candidate in candidates:
-        if candidate in excluded:
-            continue
-        stage = destination.with_name(candidate)
-        try:
-            stage.mkdir(mode=0o700)
-        except FileExistsError:
-            continue
-        return stage
-
-    # If equal-length candidates are exhausted, fall back to the shortest longer
-    # unique sibling that fits the parent and SQLite's pathname budget.
-    for extra in (1, 2, 4, 8, 16):
-        length = size + extra
-        if length > 255:
-            break
-        too_long = False
-        for _ in range(64):
-            candidate = ''.join(rng.choices(safe_alphabet, k=length))
+    # Each ASCII character occupies one byte or UTF-16 unit. A shorter stage
+    # could let SQLite initialize a database it cannot reopen after rename.
+    for length in range(size, size + 17):
+        for candidate in _stage_names(length):
             if candidate in excluded:
                 continue
             stage = destination.with_name(candidate)
@@ -290,14 +282,7 @@ def _create_stage(destination: Path) -> Path:
                 stage.mkdir(mode=0o700)
             except FileExistsError:
                 continue
-            except OSError as exc:
-                if exc.errno == errno.ENAMETOOLONG or getattr(exc, 'winerror', None) in (3, 206):
-                    too_long = True
-                    break
-                raise
             return stage
-        if too_long:
-            break
     _fail('ROOT', 'No free staging directory name.')
 
 
@@ -398,11 +383,14 @@ class AssetLibrary:
     def _reject_unpublished_stage(self, db: sqlite3.Connection, durable_required: bool) -> None:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='creation_stage'").fetchone():
             return
-        rows = db.execute('SELECT name FROM creation_stage').fetchall()
+        rows = db.execute('SELECT name FROM creation_stage LIMIT 2').fetchall()
         if len(rows) != 1 or not isinstance(rows[0][0], str):
             _fail('ROOT', 'Library directory is an incomplete stage.')
         stage_name = rows[0][0]
-        if not stage_name or '/' in stage_name or '\\' in stage_name or stage_name in ('.', '..'):
+        # Only probe sibling names the creator can generate. In particular a
+        # drive-relative name on Windows can escape the parent without a slash.
+        alphabet = _SINGLE_STAGE_ALPHABET if len(stage_name) == 1 else _STAGE_ALPHABET
+        if not stage_name or stage_name == 'prn' or any(c not in alphabet for c in stage_name):
             _fail('ROOT', 'Library directory is an incomplete stage.')
         if not durable_required or self._is_stage_path(stage_name):
             _fail('ROOT', 'Library directory is not yet published.')
@@ -422,11 +410,16 @@ class AssetLibrary:
                 db.commit()
                 db.executescript(INDEX_SCHEMA)
         with self._connect() as db:
+            # An opener can reach the empty file before the creator's first
+            # commit. Read the marker and schema in one shared snapshot so it
+            # cannot mistake a later staged schema for a legacy library.
+            db.execute('BEGIN')
             durable_required = self._durable_flag(db)
             if not create:
                 self._reject_unpublished_stage(db, durable_required)
             if db.execute('SELECT version FROM settings').fetchall() != [(1,)]:
                 _fail('VERSION', 'Unsupported library storage schema.')
+            db.commit()
             db.execute('CREATE TABLE IF NOT EXISTS asset_events(stream TEXT NOT NULL, revision INTEGER NOT NULL, document BLOB NOT NULL, PRIMARY KEY(stream,revision))')
         from asset_library_storage import Storage
         self.storage: Storage | None
@@ -466,6 +459,7 @@ class AssetLibrary:
             db = sqlite3.connect(uri, uri=True, timeout=5)
         except sqlite3.Error as exc:
             raise RigError('LIBRARY_DATABASE', 'Library database could not be opened: ' + _sqlite_reason(exc)) from None
+        completed = False
         try:
             db.execute('PRAGMA trusted_schema=OFF')
             db.execute('PRAGMA foreign_keys=ON')
@@ -473,10 +467,15 @@ class AssetLibrary:
             db.execute('PRAGMA journal_mode=DELETE')
             db.execute('PRAGMA synchronous=FULL')
             with db: yield db
-        except sqlite3.DatabaseError:
+            completed = True
+        except sqlite3.Error:
             raise RigError('LIBRARY_STORAGE', 'Library database operation failed.') from None
         finally:
-            db.close()
+            try:
+                db.close()
+            except sqlite3.Error:
+                if completed:
+                    raise RigError('LIBRARY_STORAGE', 'Library database could not be closed.') from None
 
     def _begin_writer(self, db: sqlite3.Connection) -> None:
         """Acquire the writer lock before observing another handle's migration."""
