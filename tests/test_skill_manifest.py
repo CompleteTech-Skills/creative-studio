@@ -28,9 +28,13 @@ class SkillManifestTests(unittest.TestCase):
 
     def test_entry_point_fits_the_smallest_read_budget(self):
         # Count UTF-16 units, as the harness does; these documents contain no CJK text.
-        size = len(self.skill.encode('utf-16-le')) // 2
-        self.assertLessEqual(size, MAX_ENTRY_POINT_CHARS,
-                             'move detail from SKILL.md into references/')
+        # read_text normalizes newlines, but a Windows checkout can contain CRLF.
+        for newline in ('\n', '\r\n'):
+            with self.subTest(newline=newline):
+                text = self.skill.replace('\n', newline)
+                size = len(text.encode('utf-16-le')) // 2
+                self.assertLessEqual(size, MAX_ENTRY_POINT_CHARS,
+                                     'move detail from SKILL.md into references/')
 
     def test_name_matches_the_documented_installation_and_invocation(self):
         readme = read('README.md')
@@ -45,11 +49,6 @@ class SkillManifestTests(unittest.TestCase):
         for guide in (*REFERENCE_GUIDES, 'lookdev-cube-lut.md'):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
-
-    def test_stereo_and_cloth_guides_are_linked_from_3d_foundations(self):
-        foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("references/camera3d-stereo-contracts.md", local_links(foundations))
-        self.assertIn("references/cloth-pattern-contracts.md", local_links(foundations))
 
     def test_readme_links_stereo_and_midi_contracts(self):
         links = local_links(read("README.md"))
@@ -85,6 +84,14 @@ class SkillManifestTests(unittest.TestCase):
             for target in links:
                 with self.subTest(document=document, target=target):
                     self.assertTrue((ROOT / document).parent.joinpath(target).is_file())
+
+    def test_foundations_link_stereo_cloth_and_render3d_guides_once(self):
+        foundations = self.skill.partition('\n## 3D document foundations\n')[2].partition('\n## ')[0]
+        links = local_links(foundations)
+        for guide in ('references/camera3d-stereo-contracts.md', 'references/cloth-pattern-contracts.md',
+                      'references/render3d-archives.md', 'references/render3d-verification.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count(guide), 1)
 
 
 if __name__ == '__main__':
