@@ -80,16 +80,20 @@ def analyze_impulse_response(samples, sample_rate):
         if finite_edc[0][1] < upper or finite_edc[-1][1] > lower:
             continue
 
-        def crossing(limit):
+        def crossing_index(limit):
             if finite_edc[0][1] == limit:
-                return finite_edc[0][0] / rate
+                return finite_edc[0][0]
             for (i, level), (j, next_level) in zip(finite_edc, finite_edc[1:]):
                 if level >= limit >= next_level and level != next_level:
-                    return (i + (level - limit) / (level - next_level) * (j - i)) / rate
+                    return i + (level - limit) / (level - next_level) * (j - i)
 
-        points = [(crossing(upper), upper)]
-        points.extend((i / rate, level) for i, level in finite_edc if lower < level < upper)
-        points.append((crossing(lower), lower))
+        # Keep plateau samples between the first crossings, counting each
+        # endpoint once whether measured or interpolated.
+        start = crossing_index(upper)
+        end = crossing_index(lower)
+        points = [(start / rate, upper)]
+        points.extend((i / rate, level) for i, level in finite_edc if start < i < end)
+        points.append((end / rate, lower))
         mean_t = sum(t for t, _ in points) / len(points)
         mean_db = sum(level for _, level in points) / len(points)
         variance = sum((t - mean_t) ** 2 for t, _ in points)

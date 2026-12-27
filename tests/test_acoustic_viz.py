@@ -1,5 +1,6 @@
 import math
 from pathlib import Path
+from statistics import linear_regression
 import sys
 import unittest
 
@@ -55,12 +56,14 @@ class AcousticAnalysisTests(unittest.TestCase):
         self.assertIsNone(short['edt'])
 
     def test_fit_uses_first_crossing_of_boundary_plateaus(self):
-        # Remaining energy at samples 1 and 2 is -5 dB, then falls to
-        # the lower limit at sample 3. Only the two endpoints enter the fit.
+        # The first crossings are at 1 and 101 ms. Include the entire
+        # -5 dB plateau, but only the first point of the lower plateau.
         upper = 10 ** -0.5
-        for metric, bottom, expected in (('t20', -25, 0.006), ('t30', -35, 0.004)):
+        for metric, bottom in (('t20', -25), ('t30', -35)):
             lower = 10 ** (bottom / 10)
-            energies = [1 - upper, 0, upper - lower, lower]
+            energies = [1 - upper] + [0] * 99 + [upper - lower, 0, 0, lower]
+            fit = linear_regression(range(1, 102), [-5] * 100 + [bottom])
+            expected = -60 / fit.slope / 1000  # milliseconds to seconds
             for scale in (1, 1e200, 1e-200):
                 with self.subTest(metric=metric, scale=scale):
                     samples = [scale * math.sqrt(e) for e in energies]
