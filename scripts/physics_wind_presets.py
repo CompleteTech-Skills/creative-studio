@@ -4,7 +4,8 @@
 flow direction, or the right-hand-rule axis for a vortex. ``center`` is the
 falloff origin and vortex axis origin; ``falloff`` is inverse metres and gives
 an attenuation of 1/(1 + falloff * distance). Vortex distance is measured
-from its axis, with zero velocity on the axis. Other fields use distance from
+from its axis, with zero velocity on the axis (and within floating-point
+roundoff of it). Other fields use distance from
 center. ``period`` controls the characteristic time in seconds; the seeded
 incommensurate harmonics do not repeat after one period. ``amplitude`` is in
 m/s and the spatial harmonic scale is one metre. These are kinematic samples,
@@ -80,12 +81,12 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
         raise ValueError('seed must be an integer')
     offset = tuple(x - y for x, y in zip(p, origin))
     if preset == 'radial_vortex':
-        # axis cross offset is already perpendicular to both and vanishes on axis.
+        # The cross product can retain rounding noise even for a collinear offset.
         x, y, z = axis
         a, b, c = offset
         tangent = (y*c-z*b, z*a-x*c, x*b-y*a)
         distance = math.hypot(*tangent)
-        if distance == 0:
+        if distance <= 8 * math.ulp(1.0) * max(map(abs, offset)):
             return (0.0, 0.0, 0.0)
         velocity = tuple(speed * v / distance for v in tangent)
     else:

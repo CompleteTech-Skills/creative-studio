@@ -29,6 +29,21 @@ class WindTests(unittest.TestCase):
         self.assertAlmostEqual(v[1], 0)
         self.assertAlmostEqual(v[2], -4)
 
+    def test_vortex_skewed_axis_and_nearby_points(self):
+        axis = (1, 3, 7)
+        for center, position in (((0, 0, 0), (1, 3, 7)),
+                                 ((10, -5, 2), (12, 1, 16)),
+                                 ((0, 0, 0), (-1e-12, -3e-12, -7e-12))):
+            with self.subTest(center=center, position=position):
+                self.assertEqual(sample_wind('radial_vortex', position=position, time=0,
+                                             direction=axis, center=center, speed=1), (0, 0, 0))
+        for scale in (1e-12, 1, 1e12):
+            v = sample_wind('radial_vortex', position=(scale, 0, 0), time=0,
+                            direction=axis, speed=2, falloff=0)
+            self.assertAlmostEqual(math.hypot(*v), 2)
+            self.assertAlmostEqual(v[0], 0)
+            self.assertLess(v[2], 0)
+
     def test_smooth_seeded_variation_and_spatial_change(self):
         for kind in ('gusting_wind', 'turbulence_noise'):
             args = dict(direction=(1, 2, 3), speed=3, amplitude=2, period=4, seed=71)
