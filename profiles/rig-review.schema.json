@@ -2980,6 +2980,43 @@
         },
         "independently_verified": {
           "const": false
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              "expected": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295
+              },
+              "observed": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "expected",
+              "observed"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 16
         }
       },
       "required": [
