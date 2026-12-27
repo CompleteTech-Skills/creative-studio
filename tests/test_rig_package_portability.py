@@ -59,6 +59,37 @@ class PackagePortabilityTests(unittest.TestCase):
                 self.assertIn(second.split('/')[0], report)
                 shutil.rmtree(source)
 
+    def test_pack_rejects_direct_casefold_collision(self):
+        source = self.root / 'fold-probe'
+        source.mkdir()
+        first, second = '\u1fb3\u0301', '\u03b1\u03b9\u0301'
+        (source / first).write_bytes(b'a')
+        (source / second).write_bytes(b'b')
+        if (source / first).samefile(source / second):
+            self.skipTest('Destination cannot hold distinct spellings')
+        with self.assertRaises(RigError) as caught:
+            rig_package._package_entries(source, self.rig.manifest['limits'])
+        self.assertEqual(caught.exception.report['code'], 'RIG_ARCHIVE_COLLISION')
+        self.assertEqual({caught.exception.report['expected'], caught.exception.report['observed']},
+                         {first, second})
+
+    def test_deep_single_branch_rejected_before_extraction(self):
+        archive = self.archive_with({'x/' * 1100 + 'file': b'bad'})
+        with patch.object(rig_package, '_restore_parent', side_effect=AssertionError('extraction started')) as extract:
+            with self.assertRaises(RigError) as caught:
+                rig_package.restore_rig(archive, self.root / 'out')
+        self.assertEqual(caught.exception.report['code'], 'RIG_ARCHIVE_LIMIT')
+        extract.assert_not_called()
+        self.assertFalse((self.root / 'out').exists())
+        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_pack_rejects_over_depth_path(self):
+        path = self.root.joinpath(*(['x'] * 128), 'file')
+        with patch.object(rig_package, '_package_paths', return_value=iter([path])):
+            with self.assertRaises(RigError) as caught:
+                rig_package._package_entries(self.root, self.rig.manifest['limits'])
+        self.assertEqual(caught.exception.report['code'], 'RIG_ARCHIVE_LIMIT')
+
     def test_reference_spelling_must_match_inventory(self):
         original = rig_package.load_rig
         def load(root, *args, **kwargs):
@@ -221,7 +252,7 @@ class PackagePortabilityTests(unittest.TestCase):
         self.assertFalse(list(self.root.glob('.rig-restore-*')))
 
     def test_deep_branches_are_bounded_before_extraction(self):
-        files = {('branch%d/' % i) + 'x/' * 400 + 'file': b'' for i in range(55)}
+        files = {('branch%d/' % i) + 'x/' * 100 + 'file': b'' for i in range(200)}
         archive = self.archive_with(files)
         with patch.object(rig_package, '_restore_parent', side_effect=AssertionError('extraction started')) as extract:
             with self.assertRaises(RigError) as caught:

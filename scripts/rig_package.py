@@ -17,6 +17,10 @@ from rig_errors import RigError, MAX_JSON_BYTES, atomic_bytes, decode_json, job_
 from rig_models import load_rig, rig_signature
 
 
+# Bound cleanup recursion on Python versions where shutil.rmtree is recursive.
+_MAX_ARCHIVE_DEPTH = 128
+
+
 def _name_key(name):
     # Normalize after folding too: folding can itself introduce combining marks.
     return unicodedata.normalize('NFD', unicodedata.normalize('NFD', name).casefold())
@@ -33,7 +37,7 @@ class _Names:
         for index, part in enumerate(parts):
             directory = index < len(parts) - 1 or is_dir
             key = _name_key(part)
-            previous = node.folded.get(key, [])
+            previous = node.folded.get(key, []) + node.casefolded.get(part.casefold(), [])
             if strict:
                 for other in previous:
                     if other.name != part or other.directory != directory:
@@ -51,6 +55,7 @@ class _NameNode:
         self.directory = directory
         self.children = {}
         self.folded = {}
+        self.casefolded = {}
         self.created = False
         self.created_directory = False
         self.counted_directory = False
@@ -60,6 +65,7 @@ class _NameNode:
             child = _NameNode(name, directory)
             self.children[name] = child
             self.folded.setdefault(_name_key(name), []).append(child)
+            self.casefolded.setdefault(name.casefold(), []).append(child)
         return self.children[name]
 
 
@@ -154,6 +160,8 @@ def _package_entries(root, limits):
         require(not path.is_symlink(), 'RIG_ARCHIVE_SYMLINK',
                 'Symlinks cannot enter a rig package.', asset=path.relative_to(root).as_posix())
         relative = portable_name(path.relative_to(root).as_posix())
+        require(len(relative.split('/')) <= _MAX_ARCHIVE_DEPTH, 'RIG_ARCHIVE_LIMIT',
+                'Archive path exceeds its depth budget.', asset=relative)
         directory = path.is_dir()
         names.add(relative, is_dir=directory, strict=True)
         if directory:
@@ -304,6 +312,8 @@ def restore_rig(archive_path,destination,*,limits=None):
             for name in expected:
                 node = restored_names.root
                 parts = name.split('/')
+                require(len(parts) <= _MAX_ARCHIVE_DEPTH, 'RIG_ARCHIVE_LIMIT',
+                        'Archive path exceeds its depth budget.', asset=name)
                 for part in parts[:-1]:
                     node = node.child(part)
                     if not node.counted_directory:
