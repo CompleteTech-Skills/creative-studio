@@ -1,0 +1,104 @@
+"""Standalone studio-project v1 declarations and in-memory graph validation.
+
+Validation does not read paths, calculate closure hashes, or execute targets.
+The returned order is a list of target IDs, with lexical tie-breaking among
+currently ready targets. The supplied project and its records are untouched.
+"""
+from heapq import heappop, heappush
+
+from portable_paths import existing_relative
+
+STAGES = ('opencad', 'geonodes', 'rig', 'lookdev', 'scene3d', 'bridge_2d3d',
+          'production2d', 'export_bundle')
+MAX_TARGETS = 4096
+MAX_PATHS = 4096
+MAX_MEMORY_BYTES = 2 * 1024**3
+MAX_SECONDS = 86400
+_END = r'(?![\s\S])'
+_ID = dict(type='string', pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}' + _END)
+_PATH = dict(type='string', minLength=1, maxLength=1024,
+             pattern=r'^(?!/)(?!.*(?:^|/)\.{1,2}(?:/|$))(?!.*//)[^\\:<>"|?*\x00-\x1f]+(?<!/)' + _END)
+
+
+def _object(properties):
+    return dict(type='object', properties=properties, required=list(properties),
+                additionalProperties=False)
+
+
+def _array(items, maximum, minimum=0):
+    return dict(type='array', items=items, minItems=minimum, maxItems=maximum,
+                uniqueItems=True)
+
+
+def schemas():
+    """Return the draft 2020-12 schema without importing validation backends."""
+    resources = _object(dict(max_memory_bytes=dict(type='integer', minimum=1, maximum=MAX_MEMORY_BYTES),
+                             max_seconds=dict(type='integer', minimum=1, maximum=MAX_SECONDS)))
+    target = _object(dict(id=_ID, stage=dict(enum=list(STAGES)),
+                          depends_on=_array(_ID, MAX_TARGETS),
+                          inputs=_array(_PATH, MAX_PATHS),
+                          outputs=_array(_PATH, MAX_PATHS, minimum=1), resources=resources))
+    schema = _object(dict(schema_version=dict(type='integer', const=1),
+                          kind=dict(const='studio-project'), project_id=_ID,
+                          targets=_array(target, MAX_TARGETS, minimum=1)))
+    schema.update({'$schema': 'https://json-schema.org/draft/2020-12/schema',
+                   '$id': 'studio-project.schema.json', 'title': 'Studio project v1'})
+    return {'studio-project.schema.json': schema}
+
+
+def validate_project(project):
+    """Validate structure and graph, returning a deterministic dependency order.
+
+    Output ownership is exclusive, including case-insensitive aliases and
+    ancestor/descendant paths, to be portable across supported filesystems.
+    """
+    from jsonschema import Draft202012Validator
+
+    error = next(Draft202012Validator(schemas()['studio-project.schema.json']).iter_errors(project), None)
+    if error is not None:
+        raise ValueError('STUDIO_PROJECT_SCHEMA: ' + error.message)
+    targets = project['targets']
+    by_id = {}
+    outputs = []
+    for target in targets:
+        identifier = target['id']
+        if any(type(value) is not int for value in target['resources'].values()):
+            raise ValueError('STUDIO_PROJECT_SCHEMA: resource limits must be integers')
+        if identifier in by_id:
+            raise ValueError('STUDIO_PROJECT_GRAPH: duplicate target ID: ' + identifier)
+        by_id[identifier] = target
+        for field in ('inputs', 'outputs'):
+            for path in target[field]:
+                existing_relative(path, profile='scene3d')
+                if field == 'outputs':
+                    outputs.append((path.casefold(), identifier))
+    seen = set()
+    for path, _ in sorted(outputs):
+        parts = path.split('/')
+        if path in seen or any('/'.join(parts[:index]) in seen for index in range(1, len(parts))):
+            raise ValueError('STUDIO_PROJECT_GRAPH: conflicting output ownership: ' + path)
+        seen.add(path)
+
+    indegree = {identifier: 0 for identifier in by_id}
+    successors = {identifier: [] for identifier in by_id}
+    for identifier, target in by_id.items():
+        for prerequisite in target['depends_on']:
+            if prerequisite not in by_id:
+                raise ValueError('STUDIO_PROJECT_GRAPH: missing prerequisite: ' + prerequisite)
+            indegree[identifier] += 1
+            successors[prerequisite].append(identifier)
+    ready = []
+    for identifier, degree in indegree.items():
+        if not degree:
+            heappush(ready, identifier)
+    order = []
+    while ready:
+        identifier = heappop(ready)
+        order.append(identifier)
+        for successor in successors[identifier]:
+            indegree[successor] -= 1
+            if not indegree[successor]:
+                heappush(ready, successor)
+    if len(order) != len(by_id):
+        raise ValueError('STUDIO_PROJECT_GRAPH: cyclic dependencies')
+    return order
