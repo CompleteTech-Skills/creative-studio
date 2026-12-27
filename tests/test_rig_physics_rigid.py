@@ -287,6 +287,25 @@ class TrajectoryCheckTests(unittest.TestCase):
                         moving=self.body('moving','dynamic',shape,(f32(x+size+.05-depth),0,0))
                         self.assertEqual(self.overlaps([fixed,moving]),expected)
 
+    def test_sideways_offset_preserves_shallow_initial_overlap(self):
+        for x in (0,10000):
+            for shape in (.5,(1,1,1)):
+                with self.subTest(x=x,shape=shape):
+                    path=[(x,f32(y),0) for y in (.499,.5009)]
+                    moving=self.body('moving','dynamic',shape,path[0])
+                    floor=self.body('floor','static',(10,.2,10),(x,-.1,0))
+                    sphere=self.body('fixed','static',.5,(x,-.5,0))
+                    for fixed in (floor,sphere):
+                        self.assertEqual(self.overlaps([fixed,moving]),{'moving'})
+                    self.assertIsNone(self.check([moving,floor],dict(moving=path),gravity=(0,-.01,0)))
+
+    def test_long_tangential_extent_does_not_hide_overlap(self):
+        # A thin box rotated so its long local Y axis lies along world X.
+        floor=self.body('floor','static',(.2,200,4),(0,-.1,0),rotation=(0,0,1,1))
+        for shape in (.5,(1,1,1)):
+            moving=self.body('moving','dynamic',shape,(0,f32(.49999),0))
+            self.assertEqual(self.overlaps([moving,floor]),{'moving'})
+
     def test_samples_on_slab_faces_keep_the_crossing(self):
         for heights,last,gravity in [([.875,.375,0,-.125,-.3],3,0),
                                      ([.875,.75,.375,-.25,-1.125],2,-1),
@@ -593,15 +612,16 @@ class TrajectoryCheckTests(unittest.TestCase):
                 self.assertIsNone(self.check([ball],dict(ball=path),fps=fps,step=fps,gravity=gravity))
 
     def test_stationary_offset_cannot_hide_a_bounce(self):
-        for x in (-10000,10000):
-            with self.subTest(x=x):
-                path=[(x,f32(y),0) for y in self.BOUNCE_1]
-                ball=self.body('ball','dynamic',.25,path[0])
-                floor=self.body('floor','static',(4,.2,4),(x,-.1,0))
-                failure=self.trajectory_failure([ball,floor],dict(ball=path))
-                self.assertIsNotNone(failure)
-                self.assertEqual(failure.body_ids,['ball'])
-                self.assertEqual(self.worker['LAST_VALID_FRAME'],15)
+        for x in (0,-10000,10000):
+            for rate in (1,4):
+                with self.subTest(x=x,rate=rate):
+                    path=[(x,f32(y/rate**2),0) for y in self.BOUNCE_1]
+                    ball=self.body('ball','dynamic',.25/rate**2,path[0])
+                    floor=self.body('floor','static',(4,.2,4),(x,-.1,0))
+                    failure=self.trajectory_failure([ball,floor],dict(ball=path),fps=24*rate,step=240*rate)
+                    self.assertIsNotNone(failure)
+                    self.assertEqual(failure.body_ids,['ball'])
+                    self.assertEqual(self.worker['LAST_VALID_FRAME'],15)
 
     def test_later_fall_cannot_increase_rounding_allowance_for_a_bounce(self):
         heights=self.elastic(4.9543,.25,24,60,1.04)

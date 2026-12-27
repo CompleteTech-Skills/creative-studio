@@ -448,12 +448,7 @@ def initial_overlaps(bodies):
         dynamic = [body['id'] for body in (left, right) if body['mode'] == 'dynamic']
         if not dynamic:
             continue
-        # Native centers and half extents round independently to float32.
-        # Use the same penetration depth as admission, but ignore contact
-        # within rounding error when deciding whether to exempt a group.
-        scale = max(1., *map(abs, left['transform']['translation']), *map(abs, right['transform']['translation']),
-                    max(_dimensions(left))/2, max(_dimensions(right))/2)
-        if overlap(left, right) > 2.**-22*scale:
+        if overlap(left, right, float32_contact=True) > 0:
             overlapping.update(dynamic)
     return overlapping
 
@@ -487,19 +482,22 @@ def energy_gain(world, tracks, dt, periods, overlapping):
         potential = [-sum(share*sum(g*(a-b) for g, a, b in zip(gravity, track[k], track[0]))
                           for track, share in weights) for k in range(stop+1)]
         sampled_release = -min(potential[:start+1])
-        magnitude = max(1., max(abs(v) for track, _ in weights for point in track[:start+1] for v in point))
+        # Bound the potential error of both endpoints using the largest
+        # mass-weighted projection seen so far. Only coordinates along
+        # gravity can affect the work done by gravity.
+        def potential_error(k):
+            return 2.**-22*sum(share*sum(abs(g)*max(1., abs(v)) for g,v in zip(gravity, track[k]))
+                               for track, share in weights)
+
+        rounding = max(map(potential_error, range(start+1)))
         for k in range(start, stop):
-            # An unchanged coordinate contributes zero to the measured
-            # chord. Its float32 spacing cannot inflate kinetic energy on
-            # another axis. Potential still includes the full pose error.
-            magnitude = max(magnitude, max(abs(v) for track, _ in weights for v in track[k+1]))
-            rounding = 2.**-22*magnitude
+            rounding = max(rounding, potential_error(k+1))
             moving = max((max(abs(a), abs(b)) for track, _ in weights
                           for a, b in zip(track[k], track[k+1]) if a != b), default=0.)
             # Squaring a speed with error dv adds speed*dv and dv**2/2.
             speed_rounding = 2.**-22*max(1., moving)/dt
             step_allowance = pull*step+speed_rounding
-            rounding_energy = pull*rounding+speed_rounding**2/2
+            rounding_energy = rounding+speed_rounding**2/2
             speed_padding = step_allowance/speed_scale+math.sqrt(2*rounding_energy)
             kinetic = sum(share*math.dist(track[k], track[k+1])**2 for track, share in weights)/(2*dt*dt)
             energy = max(potential[k+1], kinetic+(potential[k]+potential[k+1])/2-(pull*dt)**2/24)

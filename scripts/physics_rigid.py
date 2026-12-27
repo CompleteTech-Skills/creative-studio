@@ -44,18 +44,32 @@ def density_mass(body, density):
     return result
 
 
-def overlap(first, second):
+def overlap(first, second, *, float32_contact=False):
     """Return how deep two bodies' colliders are inside each other, in meters.
 
     Zero is exact contact; a negative value means they are apart. The depth is
     the shortest push that separates them. It is exact for spheres and boxes at
     any rotation: every direction that can give the shortest push is measured.
     """
+    def measured_depth(depth, normal):
+        if not float32_contact or depth <= 0:
+            return depth
+        # Each center component and half extent can round by half a
+        # float32 ulp. The sum of projected half extents is exactly the
+        # depth plus the projected center distance, even for rotated boxes.
+        reach = depth + abs(_dot(normal, offset))
+        centers = sum(abs(v*n) for body in (first, second)
+                      for v,n in zip(body['transform']['translation'], normal))
+        tolerance = max(2.**-22, 2.**-24*(centers+reach))
+        return 0. if depth <= tolerance else depth
+
     offset = [b-a for a,b in zip(first['transform']['translation'], second['transform']['translation'])]
     shapes = [body['colliders'][0]['shape'] for body in (first,second)]
     axes = [[] if shape['type'] == 'sphere' else _axes(body['transform']['rotation']) for body,shape in zip((first,second),shapes)]
     if not any(axes):
-        return sum(shape['radius'] for shape in shapes) - math.hypot(*offset)
+        distance = math.hypot(*offset)
+        normal = [v/distance for v in offset] if distance else [1.,0.,0.]
+        return measured_depth(sum(shape['radius'] for shape in shapes) - distance, normal)
     directions = [*axes[0], *axes[1]]
     if not all(axes):
         # The sphere may touch an edge or corner: add the way to the box's nearest point.
@@ -67,14 +81,19 @@ def overlap(first, second):
         directions.append([sum(axis[i]*x for axis,x in zip(axes[box], excess)) for i in range(3)])
     half_sizes = [[size/2 for size in shape['size']] if own else [shape['radius']]
                   for own, shape in zip(axes, shapes)]
-    depth = math.inf
+    depth, normal = math.inf, None
     for direction in directions:
         length = math.hypot(*direction)
         if length:
-            depth = min(depth, _projected_depth([v/length for v in direction], axes, half_sizes, offset))
+            unit = [v/length for v in direction]
+            candidate = _projected_depth(unit, axes, half_sizes, offset)
+            if candidate < depth:
+                depth, normal = candidate, unit
     if all(axes):
-        depth = min(depth, _edge_depth(first, second, axes, half_sizes, offset))
-    return depth
+        edge, unit = _edge_depth(first, second, axes, half_sizes, offset)
+        if edge < depth:
+            depth, normal = edge, unit
+    return measured_depth(depth, normal)
 
 
 def _dot(left, right):
@@ -94,8 +113,8 @@ def _projected_depth(direction, axes, half_sizes, offset):
 def _edge_depth(first, second, axes, half_sizes, offset):
     rotations = [body['transform']['rotation'] for body in (first, second)]
     if rotations[0] == rotations[1] or all(a == -b for a,b in zip(*rotations)):
-        return math.inf  # For identical box bases the face axes suffice.
-    depth = math.inf
+        return math.inf, None  # For identical box bases the face axes suffice.
+    depth, normal = math.inf, None
     exact_axes = None
     for i, a in enumerate(axes[0]):
         for j, b in enumerate(axes[1]):
@@ -118,9 +137,11 @@ def _edge_depth(first, second, axes, half_sizes, offset):
                 if not scale:
                     continue  # The edges are exactly parallel.
                 direction = [v/scale for v in edge]
-                candidate = _projected_depth(direction, exact_axes, exact_sizes, exact_offset)/math.hypot(*direction)
-            depth = min(depth, candidate)
-    return depth
+                length = math.hypot(*direction)
+                candidate = _projected_depth(direction, exact_axes, exact_sizes, exact_offset)/length
+            if candidate < depth:
+                depth, normal = candidate, [v/length for v in direction]
+    return depth, normal
 
 
 def _axes(rotation):
