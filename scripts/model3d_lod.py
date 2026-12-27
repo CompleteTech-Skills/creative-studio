@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 
-from rig_errors import RigError, require, slug
+from rig_errors import RigError, object_hash, require, slug
 
 try:
     import numpy as np
@@ -103,7 +103,7 @@ def _pairs(faces):
 
 
 def _fans(faces, one, other):
-    """Join corners across the given consistently wound edges; one label per smooth fan."""
+    """Join matching endpoints across each selected edge, independent of winding."""
     parent = list(range(3 * len(faces)))
 
     def find(item):
@@ -115,8 +115,11 @@ def _fans(faces, one, other):
     def after(half):
         return half - half % 3 + (half + 1) % 3
 
-    for a, b in zip(one.tolist(), other.tolist()):
-        for x, y in ((a, after(b)), (after(a), b)):
+    vertices = faces.reshape(-1)
+    same = vertices[one] == vertices[other]
+    for a, b, aligned in zip(one.tolist(), other.tolist(), same.tolist()):
+        start, end = (b, after(b)) if aligned else (after(b), b)
+        for x, y in ((a, start), (after(a), end)):
             x, y = find(x), find(y)
             if x != y:
                 parent[max(x, y)] = min(x, y)
@@ -126,14 +129,14 @@ def _fans(faces, one, other):
 def _topology(faces):
     """Measure welded faces: counts, and the vertices whose surroundings form no closed fan."""
     edges, counts, one, other, consistent = _pairs(faces)
-    labels = _fans(faces, one[consistent], other[consistent])
+    labels = _fans(faces, one, other)
     fans = np.unique(np.stack([faces.reshape(-1), labels], axis=1), axis=0)[:, 0]
     vertices, fan_counts = np.unique(fans, return_counts=True)
     boundary, nonmanifold = edges[counts == 1], edges[counts > 2]
     crossing = edges[counts == 2][~consistent]
     pinched = vertices[fan_counts > 1]
-    # Winding conflicts and shared nonmanifold edges also split fans; do not count those twice.
-    pinched = np.setdiff1d(pinched, np.concatenate([nonmanifold.reshape(-1), crossing.reshape(-1)]))
+    # Edges with more than two uses have no unique pairing and already count as defects.
+    pinched = np.setdiff1d(pinched, nonmanifold)
     locked = np.unique(np.concatenate([boundary.reshape(-1), nonmanifold.reshape(-1),
                                        crossing.reshape(-1), pinched]))
     report = dict(boundary_edges=len(boundary), nonmanifold_edges=len(nonmanifold),
@@ -316,10 +319,14 @@ def _join_facets(points, tolerance, exact, faces, boundary, locked):
     return exact, locked
 
 
-def _prepare(mesh, weld_tolerance):
+def _check_attributes(mesh):
     require(not mesh.morphs and not mesh.morph_defaults and 'TANGENT' not in mesh.attributes, 'MODEL3D_LOD_ATTRIBUTE',
-            'Morph targets and tangents cannot be carried through simplification.', asset=mesh.id, stage='lod',
+            'Morph targets and tangents cannot be carried through normal rebuilding.', asset=mesh.id, stage='lod',
             correction='Remove them, or rebuild tangents from the normals and UVs of the finished levels.')
+
+
+def _prepare(mesh, weld_tolerance):
+    _check_attributes(mesh)
     points = np.asarray(mesh.positions, dtype=np.float64)
     low = points.min(axis=0)
     with np.errstate(over='ignore', invalid='ignore'):
@@ -445,6 +452,14 @@ def _collapse(data, target, limit, seam_weight):
         moves = {}
         for f in shared:
             face, wedge = faces[f], wedges[f]
+            # Each opposite vertex loses one corner. Its UV/color group must
+            # still occur on a surviving face, even at zero seam weight.
+            if attributes:
+                opposite = a if a in face else b
+                group = wedge[face.index(opposite)]
+                if not any(g != f and wedges[g][faces[g].index(opposite)] == group
+                           for g in incident[opposite]):
+                    return None
             here, there = wedge[face.index(u)], wedge[face.index(v)]
             if moves.setdefault(here, there) != there:
                 return None
@@ -479,6 +494,13 @@ def _collapse(data, target, limit, seam_weight):
                 if first and first * second <= 0:
                     return None  # The texture would fold over or vanish.
             result.append((f, moved, corner))
+        if len(moves) == 2:
+            # A destination group can also lose its last face unless a
+            # replacement corner takes its place.
+            surviving = {wedges[f][faces[f].index(v)] for f in around_v if f not in shared}
+            surviving.update(corner[face.index(v)] for _, face, corner in result)
+            if not surviving.issuperset(moves.values()):
+                return None
         return shared, result
 
     for a, b in _pairs(data.faces)[0].tolist():
@@ -518,8 +540,9 @@ def _collapse(data, target, limit, seam_weight):
 def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
     """Return a copy with corner-angle weighted normals, split where faces meet more sharply.
 
-    Vertices at the same position share a normal across UV seams. Other attributes stay as they are.
+    Vertices at the same position share a normal across UV seams. Morphs and tangents are refused.
     """
+    _check_attributes(mesh)
     require(type(angle_rad) in (int, float) and 0 <= angle_rad <= math.pi, 'MODEL3D_LOD_POLICY',
             'The crease angle must be between 0 and pi radians.', stage='lod')
     points = np.asarray(mesh.positions, dtype=np.float64)
@@ -674,6 +697,23 @@ class LodChain:
     """Geometry per level, LOD0 first, and the matching measurements without file records."""
     levels: tuple[Geometry, ...]
     record: dict
+    _digest: str
+
+
+def _chain_digest(levels, record):
+    """Bind the measurements to the exact ordered mesh buffers without rounding."""
+    digest = hashlib.sha256(object_hash(record).encode('ascii'))
+    for geometry in levels:
+        digest.update(object_hash(len(geometry.meshes)).encode('ascii'))
+        for mesh in geometry.meshes:
+            _check_attributes(mesh)
+            names = sorted(mesh.attributes)
+            digest.update(object_hash([mesh.id, int(mesh.material), names]).encode('ascii'))
+            for values in (mesh.positions, mesh.triangles, *(mesh.attributes[key] for key in names)):
+                array = np.ascontiguousarray(values)
+                digest.update(object_hash([array.shape, array.dtype.str]).encode('ascii'))
+                digest.update(array)
+    return digest.hexdigest()
 
 
 def _number(value, low, high, message):
@@ -744,7 +784,8 @@ def generate_lods(geometry, *, ratios=RATIOS, crease_angle_rad=CREASE_ANGLE, sea
         level.meshes = [mesh for mesh, _ in parts]
         validate_geometry(level, limits)
         levels.append(level)
-    return LodChain(tuple(levels), dict(backend=backend, tool=tool, settings=settings, levels=records))
+    result = dict(backend=backend, tool=tool, settings=settings, levels=records)
+    return LodChain(tuple(levels), result, _chain_digest(levels, result))
 
 
 def _new_directory(destination, name):
@@ -765,6 +806,8 @@ def export_lods(chain, destination, *, name, version='1.0.0', format='glb', sour
     """
     from atomic_publish import _rename_no_replace
     require(isinstance(chain, LodChain), 'MODEL3D_LOD_INPUT', 'Expected a generated LOD chain.', stage='lod')
+    require(_chain_digest(chain.levels, chain.record) == chain._digest, 'MODEL3D_LOD_INPUT',
+            'The geometry or measurements changed. Generate the levels again before export.', stage='lod')
     destination = _new_directory(destination, name)
     stage = Path(tempfile.mkdtemp(prefix='.model3d-lod-', dir=destination.parent))
     try:
@@ -791,8 +834,14 @@ def export_lods(chain, destination, *, name, version='1.0.0', format='glb', sour
             shutil.rmtree(stage)
 
 
+class _LodParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse includes raw argument values and option names in its messages.
+        raise RigError('MODEL3D_LOD_POLICY', 'Invalid command arguments. See --help for usage.', stage='lod')
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Write measured LOD tiers of one unrigged model.')
+    parser = _LodParser(description='Write measured LOD tiers of one unrigged model.', allow_abbrev=False)
     parser.add_argument('--file', required=True, help='GLB, glTF or OBJ model, or a packed .blend file.')
     parser.add_argument('--destination', required=True, help='New directory for the levels; never replaced.')
     parser.add_argument('--id', help='Identifier of the LOD record (default: from the file name).')
@@ -809,9 +858,9 @@ def main(argv=None):
                         help='Error limit as a share of each mesh diagonal.')
     parser.add_argument('--backend', choices=['qem', 'blender'], default='qem')
     parser.add_argument('--blender', help='Blender file; default HATCH_BLENDER, then PATH.')
-    args = parser.parse_args(argv)
     operation = 'prepare'
     try:
+        args = parser.parse_args(argv)
         from rig_source_snapshot import import_snapshot
         name = slug(Path(args.file).stem) if args.id is None else args.id
         _new_directory(args.destination, name)  # Fail before the slow part.

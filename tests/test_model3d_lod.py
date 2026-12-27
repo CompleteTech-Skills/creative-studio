@@ -197,6 +197,25 @@ class SimplifyTests(LodCase):
         self.assertEqual(len(reduced.triangles), 4)
         self.assertEqual(sum(reduced.attributes['COLOR_0'][reduced.triangles, 1].ravel()), 2)
 
+    def test_collapse_preserves_split_at_opposite_rim_corner(self):
+        points = np.array([[0., 0, 0], [0, 0, 1], [1, 0, 1], [1, 0, 0], [.1, 0, .1], [0, 0, 1]])
+        faces = np.array([[0, 5, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
+        for name, values in [('COLOR_0', [[1., 0, 0, 1]] * 5 + [[0., 1, 0, 1]]),
+                             ('TEXCOORD_0', [[0., 0]] * 5 + [[0., 1]])]:
+            with self.subTest(name=name):
+                mesh = Mesh('rim', points, faces, attributes={name: np.array(values)})
+                reduced = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), seam_weight=0.).levels[1].meshes[0]
+                rim = (reduced.positions == points[1]).all(axis=1)
+                self.assertEqual(set(reduced.attributes[name][rim, 1]), {0., 1.})
+
+    def test_collapse_keeps_split_confined_to_one_shared_face(self):
+        points = np.array([[0., 0, 0], [0, 0, 1], [1, 0, 1], [1, 0, 0], [.1, 0, .1]])
+        faces = np.array([[5, 1, 6], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
+        color = np.array([[1., 0, 0, 1]] * 5 + [[0., 1, 0, 1]] * 2)
+        mesh = Mesh('split', np.vstack([points, points[[0, 4]]]), faces, attributes={'COLOR_0': color})
+        reduced = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), seam_weight=0.).levels[1].meshes[0]
+        self.assertEqual(reduced.attributes['COLOR_0'][reduced.triangles, 1].sum(), 2)
+
     def test_retry_uses_the_bound_even_when_sampled_error_fits(self):
         data = lod._prepare(grid(3), 0.)
         high = dict(max_error_m=.01, error_bound_m=.2)
@@ -294,6 +313,20 @@ class SimplifyTests(LodCase):
         self.assertEqual([part['two_manifold'] for part in after], [False, False, True])
         self.assertTrue(all(part['open_boundary_preserved'] for part in after))
         self.assertTrue(all(a['triangles'] < b['triangles'] for a, b in zip(after, before)))
+
+    def test_flipped_face_does_not_hide_or_create_a_pinch(self):
+        points = np.vstack([np.zeros(3), np.eye(3), -np.eye(3)])
+        tetra = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+        flipped = tetra.copy()
+        flipped[0] = flipped[0, ::-1]
+        single = Mesh('single', points[:4], flipped)
+        touching = Mesh('touching', points, np.vstack([flipped, np.where(tetra, tetra + 3, 0)]))
+        chain = generate_lods(Geometry([single, touching], [MATERIAL]), ratios=(.5,))
+        for level in chain.record['levels']:
+            for mesh, pinches in zip(level['meshes'], (0, 1)):
+                self.assertEqual(mesh['inconsistent_winding_edges'], 3)
+                self.assertEqual(mesh['pinch_vertices'], pinches)
+                self.assertEqual(mesh['two_manifold'], pinches == 0)
 
     def test_extreme_reduction_never_breaks_the_surface(self):
         # Rings of three or four vertices around a tube are not faces; collapsing along one would pinch it.
@@ -440,6 +473,16 @@ class RefusalTests(LodCase):
         mesh.attributes = {**mesh.attributes, 'TANGENT': np.tile([1., 0, 0, 1], (len(mesh.positions), 1))}
         self.refuses('MODEL3D_LOD_ATTRIBUTE', lambda: generate_lods(geometry))
 
+    def test_normal_helper_refuses_dependent_attributes(self):
+        for kind in ('morph', 'tangent'):
+            with self.subTest(kind=kind):
+                mesh = primitive('box').geometry().meshes[0]
+                if kind == 'morph':
+                    mesh.morphs = {'offset': {'POSITION': np.zeros_like(mesh.positions)}}
+                else:
+                    mesh.attributes['TANGENT'] = np.tile([1., 0, 0, 1], (len(mesh.positions), 1))
+                self.refuses('MODEL3D_LOD_ATTRIBUTE', lambda: split_normals_by_angle(mesh))
+
     def test_bad_settings_are_refused(self):
         geometry = primitive('box').geometry()
         for options in (dict(ratios=()), dict(ratios=(.2, .5)), dict(ratios=(.5, .5)), dict(ratios=(1.,)),
@@ -508,6 +551,33 @@ class PublishTests(LodCase):
             uses = edge_uses(decoded.meshes[0])
             self.assertTrue(all(uses[edge[::-1]] == 1 for edge in uses))
         self.assertEqual([level['target_ratio'] for level in record['levels']], [1., .6, .3])
+
+    def test_export_refuses_edits_since_measurement(self):
+        for edit in ('source', 'level', 'record'):
+            with self.subTest(edit=edit):
+                geometry = primitive('box').geometry()
+                chain = generate_lods(geometry, ratios=(.5,))
+                if edit == 'source':
+                    geometry.meshes[0].positions = geometry.meshes[0].positions + 10.
+                elif edit == 'level':
+                    chain.levels[1].meshes[0].triangles[:] = chain.levels[1].meshes[0].triangles[:, ::-1]
+                else:
+                    chain.record['levels'][1]['meshes'][0]['open_boundary_preserved'] = False
+                destination = self.root / edit
+                self.refuses('MODEL3D_LOD_INPUT', lambda: export_lods(chain, destination, name='box'))
+                self.assertFalse(destination.exists())
+
+    def test_parser_errors_are_private_json_and_help_still_works(self):
+        source = self.root / 'part.glb'
+        for option in ('--ratios', '--unknown'):
+            with self.subTest(option=option):
+                self.fails('MODEL3D_LOD_POLICY', '--file', source, '--destination', self.root / 'out',
+                           option, source)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as caught:
+            lod.main(['--help'])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertIn('--ratios', out.getvalue())
 
     def test_command_fails_early_and_without_local_paths(self):
         export_lods(self.chain, self.root / 'first', name='ball')
