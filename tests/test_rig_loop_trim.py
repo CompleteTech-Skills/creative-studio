@@ -51,6 +51,11 @@ class RootMotionTests(unittest.TestCase):
                         np.testing.assert_allclose(evaluate_track(a, time), evaluate_track(b, time))
 
     def test_vertical_loop_rejected_and_level_loop_playback(self):
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        stationary['loop'] = True
+        with self.assertRaises(RigError) as caught:
+            restore_root_motion(self.rig, stationary, motion)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_VERTICAL_LOOP')
         self.clip['loop'] = True
         with self.assertRaises(RigError) as caught:
             extract_root_motion(self.rig, self.clip)
