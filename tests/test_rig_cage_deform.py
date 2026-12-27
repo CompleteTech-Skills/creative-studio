@@ -1,0 +1,104 @@
+import unittest
+from copy import deepcopy
+import numpy as np
+import rig_test_helpers  # Adds the scripts directory to the module path.
+from rig_models import Mesh
+from cage_deform import bind_cage, deform_with_cage
+
+
+def mesh(p, t):
+    return Mesh('mesh', np.array(p, dtype=float), np.array(t, dtype=int))
+
+
+def tetra():
+    return mesh([[0,0,0],[1,0,0],[0,1,0],[0,0,1]],
+                [[0,2,1],[0,1,3],[0,3,2],[1,2,3]])
+
+
+def box():
+    return mesh([[0,0,0],[1,0,0],[1,1,0],[0,1,0],
+                 [0,0,1],[1,0,1],[1,1,1],[0,1,1]],
+                [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                 [1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]])
+
+
+class CageTests(unittest.TestCase):
+    def test_identity_affine_and_surface(self):
+        for cage in (tetra(), box()):
+            points = np.vstack((cage.positions, cage.positions[cage.triangles[0]].mean(axis=0),
+                                (cage.positions[0]+cage.positions[1])/2,
+                                [[.1,.2,.15],[.2,.1,.3]]))
+            target = mesh(points, [[0,1,2]])
+            weights = bind_cage(target, cage)
+            np.testing.assert_allclose(weights.weights.sum(axis=1), 1, atol=1e-12)
+            result = deform_with_cage(target, weights, cage.positions)
+            np.testing.assert_allclose(result.positions, points, atol=1e-6)
+            matrix = np.array([[0,-2,0],[1.5,0,.2],[0,0,.7]])
+            moved = cage.positions @ matrix.T + [3,-2,1]
+            result = deform_with_cage(target, weights, moved)
+            np.testing.assert_allclose(result.positions, points @ matrix.T + [3,-2,1], atol=1e-5)
+            self.assertIn('NORMAL', result.attributes)
+            np.testing.assert_array_equal(target.positions, points)
+
+    def test_invalid_cages_and_inputs(self):
+        cage = tetra(); target = mesh([[.2,.2,.2]], [])
+        for bad in (cage.triangles[:-1], cage.triangles * 0,
+                    np.vstack((cage.triangles[:1, ::-1], cage.triangles[1:]))):
+            broken = deepcopy(cage); broken.triangles = bad
+            with self.assertRaises(ValueError): bind_cage(target, broken)
+        broken = deepcopy(cage); broken.positions[:,2] = 0
+        with self.assertRaises(ValueError): bind_cage(target, broken)
+        broken = deepcopy(cage); broken.positions[0,0] = np.nan
+        with self.assertRaises(ValueError): bind_cage(target, broken)
+        weights = bind_cage(target, cage)
+        with self.assertRaises(ValueError): deform_with_cage(target, weights, cage.positions[:-1])
+        bad = deepcopy(target); bad.positions[0,0] = np.inf
+        with self.assertRaises(ValueError): bind_cage(bad, cage)
+        bad = deepcopy(target); bad.triangles = np.array([[0,0,0]])
+        with self.assertRaises(ValueError): deform_with_cage(bad, weights, cage.positions)
+
+    def test_dense_prop_bends_without_flipped_triangles(self):
+        # Subdivide each face of a box into a 2 by 2 lattice: 26 vertices.
+        base = box()
+        vertices = [tuple(p) for p in base.positions]
+        lookup = {p: i for i, p in enumerate(vertices)}
+        faces = []
+        def index(p):
+            p = tuple(p)
+            if p not in lookup:
+                lookup[p] = len(vertices); vertices.append(p)
+            return lookup[p]
+        for quad in ([0,3,2,1], [4,5,6,7], [0,1,5,4],
+                     [1,2,6,5], [2,3,7,6], [3,0,4,7]):
+            a,b,c,d = base.positions[quad]
+            grid = [[index((1-u)*(1-v)*a+u*(1-v)*b+u*v*c+(1-u)*v*d)
+                     for u in (0,.5,1)] for v in (0,.5,1)]
+            for y in range(2):
+                for x in range(2):
+                    i,j,k,l = grid[y][x],grid[y][x+1],grid[y+1][x+1],grid[y+1][x]
+                    faces.extend([[i,j,k],[i,k,l]])
+        cage = mesh(vertices, faces)
+        self.assertEqual(len(vertices), 26)
+        x,y = np.meshgrid(np.linspace(.1,.9,100), np.linspace(.1,.9,100))
+        points = np.column_stack((x.ravel(), y.ravel(), np.full(x.size,.5)))
+        faces = []
+        for row in range(99):
+            for col in range(99):
+                i = row*100+col
+                faces.extend([[i,i+1,i+101],[i,i+101,i+100]])
+        target = mesh(points, faces)
+        binding = bind_cage(target, cage)
+        moved = cage.positions.copy()
+        moved[:, 2] += .25*(moved[:, 0]-.5)**2
+        result = deform_with_cage(target, binding, moved)
+        tri = result.positions[target.triangles]
+        normals = np.cross(tri[:,1]-tri[:,0], tri[:,2]-tri[:,0])
+        self.assertTrue(np.all(normals[:,2] > 0))
+        self.assertGreater(np.ptp(result.positions[:,2]), .01)
+
+    def test_storage_limit(self):
+        from unittest.mock import patch
+        with patch('cage_deform.MAX_WEIGHT_BYTES', 1):
+            with self.assertRaises(ValueError): bind_cage(mesh([[.2,.2,.2]], []), tetra())
+
+if __name__ == '__main__': unittest.main()
