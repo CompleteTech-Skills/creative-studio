@@ -9,6 +9,7 @@ site selection only, not a collision-certified support mesh or slicer.
 """
 import math
 from collections import defaultdict
+from fractions import Fraction
 from numbers import Integral, Real
 
 
@@ -43,14 +44,15 @@ def _near_projection(point, triangle, radius):
 
 def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=None,
                          tip_gap=0.0, pillar_radius=0.0, max_triangles=10000,
-                         max_samples=1000, max_checks=1000000):
+                         max_samples=1000, max_checks=1000000, max_vertices=30000):
     """Return connected overhang clusters, plate contacts, and candidate sites.
 
     Faces must be consistently wound; downward means dot(normal, -Y) strictly
     exceeds cos(overhang_deg). Connectivity uses shared indexed edges. The plate
     defaults to the minimum vertex Y. Faces touching it are reported separately
     and never sampled. Each remaining face contributes one centroid candidate;
-    exceeding a work limit raises ValueError instead of silently truncating.
+    exceeding a work limit, including max_vertices, raises ValueError instead
+    of silently truncating.
     Clearance is the distance from the tip down to the highest potentially
     intersecting surface (or the buildplate), conservatively bounded by triangle
     vertex heights. ``blocking_faces`` identifies all possible intersections.
@@ -58,6 +60,7 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
     max_triangles = _limit(max_triangles, 'max_triangles')
     max_samples = _limit(max_samples, 'max_samples')
     max_checks = _limit(max_checks, 'max_checks')
+    max_vertices = _limit(max_vertices, 'max_vertices')
     angle = _number(overhang_deg, 'overhang_deg')
     gap = _number(tip_gap, 'tip_gap')
     radius = _number(pillar_radius, 'pillar_radius')
@@ -65,6 +68,8 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
         raise ValueError('angle must be in [0, 90], gap and radius nonnegative')
     points = []
     for v in vertices:
+        if len(points) >= max_vertices:
+            raise ValueError('vertex limit exceeded')
         if len(v) != 3:
             raise ValueError('vertices must have three coordinates')
         points.append(tuple(_number(x, 'coordinate') for x in v))
@@ -124,15 +129,26 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
     sites = []
     for idx in candidates:
         tri = [points[i] for i in faces[idx]]
-        center = tuple(sum(p[k] for p in tri) / 3 for k in range(3))
-        tip = center[1] - gap
+        # Exact height arithmetic preserves flat faces and lets the comparison
+        # round upward, so a touching surface cannot be skipped by rounding.
+        height = sum((Fraction.from_float(p[1]) for p in tri), Fraction()) / 3
+        center = (sum(p[0] for p in tri) / 3, float(height),
+                  sum(p[2] for p in tri) / 3)
+        exact_tip = height - Fraction.from_float(gap)
+        try:
+            tip = float(exact_tip)
+        except OverflowError:
+            tip = -math.inf  # A finite height minus a nonnegative gap.
+        tip_upper = tip
+        if math.isfinite(tip) and Fraction.from_float(tip) < exact_tip:
+            tip_upper = math.nextafter(tip, math.inf)
         blockers = []
         highest = plate
         if tip > plate:
             for other, face in enumerate(faces):
                 triangle = [points[i] for i in face]
                 low, high = min(p[1] for p in triangle), max(p[1] for p in triangle)
-                if high > plate and low <= tip and _near_projection(center, triangle, radius):
+                if high > plate and low <= tip_upper and _near_projection(center, triangle, radius):
                     blockers.append(other)
                     highest = max(highest, min(high, tip))
         status = 'insufficient_clearance' if tip <= plate else ('obstructed' if blockers else 'clear')

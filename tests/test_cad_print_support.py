@@ -9,6 +9,48 @@ from cad_print_support import select_support_sites
 
 
 class SupportSiteTests(unittest.TestCase):
+    def test_touching_and_separated_ledges(self):
+        for height, expected in ((1.15, 'obstructed'), (1.150001, 'clear')):
+            with self.subTest(height=height):
+                vertices = [(0, 1.4, 0), (3, 1.4, 0), (0, 1.4, 3),
+                            (0, height, 0), (0, height, 3), (3, height, 0)]
+                site = select_support_sites(vertices, [(0, 1, 2), (3, 4, 5)],
+                                            buildplate_y=0, tip_gap=.25)['sites'][0]
+                self.assertEqual(site['position'][1], 1.4)
+                self.assertEqual(site['status'], expected)
+                if expected == 'obstructed':
+                    self.assertEqual(site['blocking_faces'], [1])
+                    self.assertEqual(site['clearance'], 0)
+
+    def test_vertex_limit_stops_at_first_excess(self):
+        consumed = []
+        def vertices():
+            for i in range(100):
+                consumed.append(i)
+                yield (i, 1, 0)
+        with self.assertRaisesRegex(ValueError, 'vertex limit'):
+            select_support_sites(vertices(), [(0, 1, 2)], buildplate_y=0,
+                                 max_vertices=3, max_triangles=1,
+                                 max_samples=1, max_checks=1)
+        self.assertEqual(consumed, [0, 1, 2, 3])
+        for limit in (0, -1, True, 1.5):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                select_support_sites([(0, 1, 0)], [], max_vertices=limit)
+
+    def test_sloped_centroid_height_rounds_obstruction_bound_up(self):
+        # The exact tip lies between these two floats; keep the upper one
+        # conservatively in the obstruction range.
+        lower = 0.9166666666666666
+        upper = math.nextafter(lower, math.inf)
+        for height, expected in ((upper, 'obstructed'),
+                                 (math.nextafter(upper, math.inf), 'clear')):
+            with self.subTest(height=height):
+                vertices = [(0, 1.2, 0), (3, 1.2, 0), (0, 1.1, 3),
+                            (0, height, 0), (0, height, 3), (3, height, 0)]
+                site = select_support_sites(vertices, [(0, 1, 2), (3, 4, 5)],
+                                            buildplate_y=0, tip_gap=.25)['sites'][0]
+                self.assertEqual(site['status'], expected)
+
     def test_cantilever_cluster_and_buildplate_contact(self):
         vertices = [(0, 2, 0), (2, 2, 0), (2, 2, 2), (0, 2, 2),
                     (0, 0, 0), (1, 0, 0), (0, 0, 1)]
