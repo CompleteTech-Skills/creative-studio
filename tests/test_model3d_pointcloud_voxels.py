@@ -156,6 +156,44 @@ class VoxelTests(unittest.TestCase):
             np.testing.assert_allclose(result.positions, [[low + 1/2048, 0, 0]],
                                        rtol=0, atol=0)
 
+    def test_normal_cutoff_in_both_orders(self):
+        for a in (1.99999e-12, 2e-12, 2.00001e-12):
+            tilted = [(a, 1, 0), (a, -1, 0)]
+            axial = [(-1, 0, 0), (1, 0, 0)]
+            for normals in ([tilted[0], *axial, tilted[1]], axial + tilted):
+                with self.subTest(normals=normals):
+                    source = cloud([[0, 0, 0]] * 4, NORMAL=normals)
+                    if a / 2 <= 1e-12:
+                        with self.assertRaisesRegex(ValueError, 'cancel'):
+                            voxel_downsample(source, 1)
+                    else:
+                        out = voxel_downsample(source, 1)
+                        np.testing.assert_array_equal(out.attributes['NORMAL'], [[1, 0, 0]])
+
+    @unittest.skipUnless(np.finfo(np.longdouble).minexp < -1075, 'needs wider exponent range')
+    def test_extended_opposite_normals_cancel(self):
+        source = cloud([[0, 0, 0]] * 2)
+        u = np.ldexp(np.longdouble(1), -1075)
+        for scale in (u, 1 / u):
+            normals = [[3 * scale, 4 * scale, 0], [-3, -4, 0]]
+            for rows in (normals, np.array(normals, dtype=np.longdouble)):
+                source.attributes['NORMAL'] = rows
+                with self.subTest(scale=scale, container=type(rows)), self.assertRaisesRegex(ValueError, 'cancel'):
+                    voxel_downsample(source, 1)
+
+    def test_color_mean_in_both_orders(self):
+        colors = [[1] * 4, [0] * 4, [0] * 4]
+        for rows in (colors, colors[::-1]):
+            out = voxel_downsample(cloud([[0, 0, 0]] * 3, COLOR_0=rows), 1)
+            np.testing.assert_array_equal(out.attributes['COLOR_0'], [[1 / 3] * 4])
+
+    @unittest.skipUnless(np.finfo(np.longdouble).nmant > 52, 'needs wider mantissa')
+    def test_color_range_before_rounding(self):
+        source = cloud([[0, 0, 0]])
+        source.attributes['COLOR_0'] = [[np.nextafter(np.longdouble(1), np.longdouble(2)), 0, 0, 1]]
+        with self.assertRaisesRegex(ValueError, 'linear colors'):
+            voxel_downsample(source, 1)
+
     def test_subnormal_opposite_normals_cancel(self):
         source = cloud([[0, 0, 0], [0, 0, 0]],
                        NORMAL=[[5e-324, 5e-324, 0], [-1, -1, 0]])

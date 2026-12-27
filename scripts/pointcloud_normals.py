@@ -21,7 +21,7 @@ from rig_models import Mesh
 
 MAX_SCRATCH_BYTES = 256 * 1024 * 1024
 # Includes dictionary over-allocation, keys and integer objects, row indices,
-# attribute means, sorted key references, and fully attributed output arrays.
+# per-cell attribute rows, sorted key references, and fully attributed output arrays.
 # The fixed allowance covers array headers and temporary ratio arithmetic.
 _BYTES_PER_POINT = 1536
 _SCRATCH_OVERHEAD = 65536
@@ -74,6 +74,32 @@ def _centroid(positions, rows):
             num, den = _ratio(x)
             totals[axis] += num if den == 1 else Fraction(num, den)
     return [float(total / len(rows)) for total in totals]
+
+
+def _unit_normal(row):
+    # Scale before narrowing so even components outside the float64 range
+    # retain their relative magnitudes. Promote integers before taking abs.
+    normal = tuple(np.longdouble(x) for x in row)
+    scale = max(abs(x) for x in normal)
+    if scale == 0 or not all(np.isfinite(x) for x in normal):
+        raise ValueError('normals must be finite and nonzero')
+    scaled = tuple(float(x / scale) for x in normal)
+    length = math.hypot(*scaled)
+    return tuple(x / length for x in scaled)
+
+
+def _linear_color(row):
+    if not all(0 <= x <= 1 for x in row):
+        raise ValueError('linear colors must be finite and in [0, 1]')
+    return tuple(float(x) for x in row)
+
+
+def _attribute_mean(attribute, rows, convert):
+    # Keep converted values for only one voxel. A running mean can lose
+    # small components when larger opposing normals later cancel.
+    values = [convert(attribute[row]) for row in rows]
+    return [math.fsum(value[j] for value in values) / len(rows)
+            for j in range(len(values[0]))]
 
 
 def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int = MAX_SCRATCH_BYTES) -> Mesh:
@@ -129,27 +155,7 @@ def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int 
         key = tuple(key)
         if not all(math.isfinite(float(x)) for x in original):
             raise ValueError('positions cannot be represented in output')
-        values = []
-        if 'NORMAL' in attrs:
-            normal = tuple(float(x) for x in attrs['NORMAL'][i])
-            scale = max(abs(x) for x in normal)
-            if not all(math.isfinite(x) for x in normal) or scale == 0:
-                raise ValueError('normals must be finite and nonzero')
-            scaled = tuple(x / scale for x in normal)
-            length = math.hypot(*scaled)
-            values.extend(x / length for x in scaled)
-        if 'COLOR_0' in attrs:
-            color = tuple(float(x) for x in attrs['COLOR_0'][i])
-            if not all(math.isfinite(x) and 0 <= x <= 1 for x in color):
-                raise ValueError('linear colors must be finite and in [0, 1]')
-            values.extend(color)
-        if key not in cells:
-            cells[key] = ([i], values)
-        else:
-            rows, mean = cells[key]
-            rows.append(i)
-            for j, value in enumerate(values):
-                mean[j] += (value - mean[j]) / len(rows)
+        cells.setdefault(key, []).append(i)
 
     points = np.empty((len(cells), 3), dtype=np.float64)
     result = {}
@@ -158,20 +164,18 @@ def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int 
     if 'COLOR_0' in attrs:
         result['COLOR_0'] = np.empty((len(cells), 4), dtype=np.float64)
     for i, key in enumerate(sorted(cells)):
-        rows, mean = cells[key]
+        rows = cells[key]
         centroid = _centroid(positions, rows)
         if any(_cell_index(x, size_num, size_den) != index for x, index in zip(centroid, key)):
             raise ValueError('voxel centroid cannot be represented in output')
         points[i] = centroid
-        offset = 0
         if 'NORMAL' in attrs:
-            normal = mean[:3]
+            normal = _attribute_mean(attrs['NORMAL'], rows, _unit_normal)
             length = math.hypot(*normal)
             if length <= 1e-12:
                 raise ValueError('averaged normals cancel in a voxel')
             result['NORMAL'][i] = [x / length for x in normal]
-            offset += 3
         if 'COLOR_0' in attrs:
-            result['COLOR_0'][i] = mean[offset:]
+            result['COLOR_0'][i] = _attribute_mean(attrs['COLOR_0'], rows, _linear_color)
     return replace(mesh, positions=points,
                    triangles=np.empty((0, 3), dtype=np.int64), attributes=result)
