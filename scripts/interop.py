@@ -5,6 +5,15 @@ import json
 import shutil
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'duplicate object key: {key}')
+        result[key] = value
+    return result
+
+
 def capabilities():
     """Discover local modules and executables without importing or running them."""
     modules = {}
@@ -36,7 +45,7 @@ def main(argv=None):
     from interop_contracts import validate_usd_export_spec
     try:
         with open(args.file, encoding='utf-8') as stream:
-            value = json.load(stream)
+            value = json.load(stream, object_pairs_hook=_unique_object)
         validate_usd_export_spec(value)
     except (OSError, UnicodeError, ValueError) as exc:
         print(json.dumps({'valid': False, 'error': str(exc)}))

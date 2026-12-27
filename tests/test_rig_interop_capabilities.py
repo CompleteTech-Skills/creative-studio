@@ -46,6 +46,22 @@ class InteropCapabilitiesTests(unittest.TestCase):
                 self.assertEqual(result.returncode, code)
                 self.assertEqual(json.loads(result.stdout)['valid'], code == 0)
 
+    def test_cli_rejects_duplicate_keys(self):
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'interop.py'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'request.json'
+            path.write_text(
+                '{"schema_version": 1, "kind": "usd-export-spec", '
+                '"format": "usda", "upAxis": "Z", "upAxis": "Y", '
+                '"metersPerUnit": 1, "material_mode": "UsdPreviewSurface"}',
+                encoding='utf-8',
+            )
+            result = subprocess.run([sys.executable, str(script), 'validate', '--file', str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            response = json.loads(result.stdout)
+            self.assertFalse(response['valid'])
+            self.assertIn('upAxis', response['error'])
+
 
 if __name__ == '__main__':
     unittest.main()
