@@ -1,0 +1,63 @@
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from scene3d_terrain import Heightfield
+from rig_errors import RigError
+from world_spline_carve import carve
+
+
+class SplineCarveTests(unittest.TestCase):
+    def assert_ribbon(self, terrain, ribbon):
+        ribbon.validate()
+        vertices = np.asarray(ribbon.vertices)
+        self.assertEqual(len(ribbon.texcoords), len(vertices))
+        for x, y, z in vertices:
+            self.assertAlmostEqual(y, terrain.sample(float(x), float(z))['height'], delta=.001)
+        for face in ribbon.triangles:
+            a, b, c = vertices[face]
+            self.assertGreater(np.cross(b-a, c-a)[1], 0)
+
+    def test_straight_rectangular_road_and_falloff(self):
+        source = Heightfield(width=20, depth=10, resolution=81, elevation=3,
+                             heights=np.full((81, 81), 2.0))
+        result, ribbon = carve(source, [[-6, 0], [6, 0]], width=2, falloff=2, elevation=0)
+        self.assert_ribbon(result, ribbon)
+        self.assertEqual(source.sample(0, 0)['height'], 2)
+        self.assertAlmostEqual(result.sample(0, 0)['height'], 0)
+        self.assertAlmostEqual(result.sample(0, 2)['height'], 1)
+        self.assertEqual(result.sample(0, 4)['height'], 2)
+        # Smoothstep has vanishing derivative at both bank boundaries.
+        for z in (1.125, 2.875):
+            self.assertLess(abs(result.sample(0, z)['height'] - (0 if z < 2 else 2)), .03)
+
+    def test_curved_hillside_and_distant_ground(self):
+        n = 65
+        x, z = np.meshgrid(np.linspace(-10, 10, n), np.linspace(-6, 6, n))
+        heights = .2*x + .1*z
+        source = Heightfield(width=20, depth=12, resolution=n, elevation=5, heights=heights)
+        result, ribbon = carve(source, [[-7, -2], [-3, -1], [2, 1], [6, 2]],
+                               width=1.5, falloff=1.5, elevation=.3)
+        self.assert_ribbon(result, ribbon)
+        self.assertEqual(result.sample(0, -5)['height'], source.sample(0, -5)['height'])
+        self.assertTrue(np.array_equal(source.heights, heights))
+        self.assertTrue(np.any(result.heights != heights))
+
+    def test_reject_invalid_paths_and_limits(self):
+        source = Heightfield(width=10, depth=10, resolution=33, elevation=2,
+                             heights=np.zeros((33, 33)), max_slope=5)
+        original = source.heights.copy()
+        for points, kwargs in [([[0, 0], [0, 0]], {}),
+                               ([[-4.8, 0], [4.8, 0]], {'width': 2}),
+                               ([[-2, 0], [2, 0]], {'elevation': 3}),
+                               ([[-2, 0], [2, 0]], {'elevation': 2})]:
+            with self.subTest(points=points, kwargs=kwargs), self.assertRaises(RigError):
+                carve(source, points, width=kwargs.pop('width', 1), falloff=1, **kwargs)
+        np.testing.assert_array_equal(source.heights, original)
+
+
+if __name__ == '__main__':
+    unittest.main()
