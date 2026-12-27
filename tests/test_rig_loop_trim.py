@@ -53,6 +53,39 @@ class RootMotionTests(unittest.TestCase):
         self.clip['root_motion'] = 'embedded'
         self.clip['loop'] = False
 
+    def test_event_dispatch_matches_json_precision(self):
+        marker = dict(schema_version=1, time=np.float32(4.2), type='marker', target=self.root)
+        self.clip.update(duration=5., events=[marker])
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        restored = restore_root_motion(self.rig, *json.loads(json.dumps([stationary, motion])))
+        for clip in (self.clip, stationary, restored):
+            for time, expected in ((4.2, []), (float(marker['time']), [marker])):
+                with self.subTest(mode=clip['root_motion'], time=time):
+                    self.assertEqual(evaluate_animation(self.rig, clip, time)['events'], expected)
+
+    def test_event_beyond_duration_at_json_precision(self):
+        for time, duration in ((np.float32(4.3), 4.3), (4.2, np.float32(4.2))):
+            with self.subTest(time=time, duration=duration):
+                marker = dict(schema_version=1, time=time, type='marker', target=self.root)
+                self.clip.update(duration=duration, events=[marker])
+                with self.assertRaises(RigError) as caught:
+                    validate_animation(self.rig, self.clip)
+                self.assertEqual(caught.exception.report['code'], 'RIG_EVENT_TIME')
+
+    def test_nonfinite_horizontal_samples_rejected_before_extraction(self):
+        for field, axis in (('values', 0), ('in_tangents', 2), ('out_tangents', 0)):
+            with self.subTest(field=field):
+                track = deepcopy(self.track)
+                if field != 'values':
+                    track.update(interpolation='CUBICSPLINE',
+                                 in_tangents=deepcopy(track['values']),
+                                 out_tangents=deepcopy(track['values']))
+                track[field][1][axis] = np.float32('nan')
+                self.clip['tracks'][-1] = track
+                with self.assertRaises(RigError) as caught:
+                    extract_root_motion(self.rig, self.clip)
+                self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+
     def test_round_trip_interpolations(self):
         for mode in ('LINEAR', 'STEP', 'CUBICSPLINE'):
             with self.subTest(mode=mode):

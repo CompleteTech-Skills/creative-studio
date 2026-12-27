@@ -56,7 +56,7 @@ def validate_animation(rig: RigAsset, clip: dict) -> dict:
         for start, end in intervals.setdefault(contact['chain'], []):
             require(max(start, contact['start']) >= min(end, contact['end']), 'RIG_CONTACT_CONFLICT', 'One limb cannot have overlapping contact targets.')
         intervals[contact['chain']].append((contact['start'], contact['end']))
-    require(all(e['time'] <= clip['duration'] for e in clip['events']), 'RIG_EVENT_TIME', 'Animation event exceeds its clip duration.')
+    require(all(float(e['time']) <= float(clip['duration']) for e in clip['events']), 'RIG_EVENT_TIME', 'Animation event exceeds its clip duration.')
     return dict(tracks=len(seen), keyframes=keys, contacts=len(clip['contacts']))
 
 
@@ -124,7 +124,7 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
                                 reachable=result.reachable, converged=result.converged))
     root_delta = np.array(pose['bones'].get(root_id, {}).get('translation', root_rest))-root_rest
     return dict(pose=pose, time=local_time, cycle=cycles, root_motion=root_delta.tolist(), contacts=reports,
-                constraints_applied=changes, events=[deepcopy(e) for e in clip['events'] if abs(e['time']-local_time) < 1e-7])
+                constraints_applied=changes, events=[deepcopy(e) for e in clip['events'] if abs(float(e['time'])-local_time) < 1e-7])
 
 
 def blend_poses(rig: RigAsset, base: dict, overlay: dict, weight: float, *, mask=None,

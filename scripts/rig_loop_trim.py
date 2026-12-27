@@ -14,7 +14,7 @@ import math
 import numpy as np
 
 from rig_animation import evaluate_track, validate_animation
-from rig_errors import object_hash, require
+from rig_errors import finite_json, object_hash, require
 
 
 def _copy_clip_value(value):
@@ -55,6 +55,7 @@ def extract_root_motion(rig, clip):
     """Return (in-place clip, companion), preserving the initial XZ position."""
     _check_input(rig, clip, 'embedded')
     result = _copy_clip_value(clip)
+    finite_json(result)  # Check normalized NumPy scalars before moving XZ into the companion.
     track = _root_track(rig, result)
     _check_vertical_loop(result, track)
     companion = dict(version=1, rig_id=clip['rig_id'], clip_id=clip['id'],
