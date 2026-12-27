@@ -214,6 +214,38 @@ class StoryboardTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'sRGB'):
                     self.parse()
 
+    def test_only_real_srgb_overrides_linear_gamma(self):
+        from test_silent_video_frame_color import numbers, plain, tagged
+
+        path = self.root / 'frame.png'
+        linear = tagged(plain(Image.new('RGB', (2, 2), (128,) * 3)), (b'gAMA', numbers(100000)))
+        for kind, value, late in ((b'tEXt', b'srgb\0no', False),
+                                  (b'tEXt', b'srgb\0no', True),
+                                  (b'sRGB', b'\x04', False),
+                                  (b'sRGB', b'\0\0', False),
+                                  (b'sRGB', b'\0', True)):
+            with self.subTest(kind=kind, value=value, late=late):
+                path.write_bytes(tagged(linear, (kind, value), after_pixels=late))
+                with self.assertRaisesRegex(ValueError, 'sRGB|srgb'):
+                    self.parse()
+
+        path.write_bytes(tagged(linear, (b'sRGB', b'\0'), (b'tEXt', b'Comment\0srgb=no')))
+        self.parse()
+
+    def test_png_text_cannot_replace_image_settings(self):
+        from test_silent_video_frame_color import plain, tagged
+
+        png = tagged(plain(Image.new('RGB', (2, 2))), (b'sRGB', b'\0'), (b'tRNS', bytes(6)))
+        for keyword in (b'gamma', b'chromaticity', b'icc_profile', b'transparency',
+                        b'exif', b'xmp', b'interlace', b'bbox'):
+            for kind, suffix in ((b'zTXt', b'\0\0' + zlib.compress(b'no')),
+                                 (b'iTXt', b'\0\0\0\0\0no')):
+                with self.subTest(keyword=keyword, kind=kind):
+                    (self.root / 'frame.png').write_bytes(tagged(
+                        png, (kind, keyword + suffix), after_pixels=kind == b'iTXt'))
+                    with self.assertRaisesRegex(ValueError, 'PNG text'):
+                        self.parse()
+
     def test_exif_orientation_matches_sheet_and_deck(self):
         self.shots = self.shots[:1]
         self.write()

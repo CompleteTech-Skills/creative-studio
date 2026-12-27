@@ -18,6 +18,7 @@ Grayscale PNGs without an alpha channel must use at most 8 bits per sample.
 For 16-bit RGB PNGs, use an alpha channel instead of a tRNS transparency key.
 Use sRGB or untagged PNGs, or RGB and palette PNGs with a valid RGB ICC
 profile. Sheets convert profiled colors to sRGB before compositing.
+PNG text keywords that conflict with image settings are rejected.
 The deck re-encodes oriented pixels and retains only the RGB ICC profile
 when present. Remove private information from profiles before sharing.
 Captions must use characters supported by Pillow's built-in default font.
@@ -113,26 +114,46 @@ def _icc_transform(image):
         raise ValueError('unsupported keyframe ICC profile, convert to sRGB first') from exc
 
 
-def _validate_color(image, data):
-    # Pillow does not expose cICP. It takes precedence over ICC in PNG.
+def _validate_png_chunks(data):
+    # Pillow mixes text keywords with decoder settings in image.info. Check
+    # before opening the image, including text stored after the pixel data.
+    reserved = {b'srgb', b'gamma', b'chromaticity', b'icc_profile', b'transparency',
+                b'exif', b'xmp', b'interlace', b'bbox'}
+    color_chunks = set()
+    before_palette_and_pixels = True
     offset = 8
     while offset + 8 <= len(data):
         size, kind = struct.unpack_from('>I4s', data, offset)
-        if kind in (b'IDAT', b'IEND'):
+        start = offset + 8
+        if kind == b'IEND':
             break
-        if kind == b'IHDR':
-            # Pillow reduces RGB to 8 bits before matching the transparency key.
-            depth, color_type = data[offset + 16:offset + 18]
-            if depth == 16 and color_type == 2 and 'transparency' in image.info:
-                raise ValueError('16-bit RGB keyframes with tRNS require conversion to RGBA')
-        if kind == b'cICP':
-            if size != 4 or data[offset + 8:offset + 12] != bytes((1, 13, 0, 1)) or 'icc_profile' in image.info:
+        if kind in (b'tEXt', b'zTXt', b'iTXt'):
+            # All three formats start with a NUL-terminated keyword (max 79 bytes).
+            keyword = data[start:start + min(size, 80)].split(b'\0', 1)[0]
+            if keyword in reserved:
+                raise ValueError(f'PNG text keyword {keyword.decode()} conflicts with image settings')
+        elif kind in (b'PLTE', b'IDAT'):
+            before_palette_and_pixels = False
+        elif kind in (b'sRGB', b'iCCP', b'cICP'):
+            if kind == b'sRGB' and (not before_palette_and_pixels or size != 1 or data[start] > 3):
+                raise ValueError('invalid keyframe sRGB chunk')
+            if kind == b'cICP' and (size != 4 or data[start:start + 4] != bytes((1, 13, 0, 1))):
                 raise ValueError('unsupported keyframe cICP metadata, convert to sRGB first')
+            color_chunks.add(kind)
+        elif kind == b'tRNS' and data[24:26] == bytes((16, 2)):
+            # IHDR specifies 16-bit RGB. Pillow reduces it to 8 bits before matching the key.
+            raise ValueError('16-bit RGB keyframes with tRNS require conversion to RGBA')
         offset += size + 12
+    # Pillow does not expose cICP. It takes precedence over ICC in PNG.
+    if b'cICP' in color_chunks and b'iCCP' in color_chunks:
+        raise ValueError('unsupported keyframe cICP metadata, convert to sRGB first')
+    return b'sRGB' in color_chunks
 
+
+def _validate_color(image, has_srgb):
     # Check transform support before creating any output. ICC and sRGB
     # override the fallback gamma and chromaticity values.
-    if _icc_transform(image) is not None or 'srgb' in image.info:
+    if _icc_transform(image) is not None or has_srgb:
         return
     primaries = (.3127, .3290, .6400, .3300, .3000, .6000, .1500, .0600)
     chromaticity = image.info.get('chromaticity', primaries)
@@ -156,6 +177,7 @@ def _keyframe(root_fd, value):
     if len(data) > MAX_IMAGE_BYTES:
         raise ValueError('keyframe exceeds the byte limit')
     try:
+        has_srgb = _validate_png_chunks(data)
         with Image.open(io.BytesIO(data)) as image:
             if image.format != 'PNG' or getattr(image, 'is_animated', False):
                 raise ValueError('keyframe must be a static PNG')
@@ -166,7 +188,7 @@ def _keyframe(root_fd, value):
             if not 0 < pixels <= MAX_IMAGE_PIXELS:
                 raise ValueError('keyframe exceeds the pixel limit')
             image.load()
-            _validate_color(image, data)
+            _validate_color(image, has_srgb)
     except (UnidentifiedImageError, OSError, SyntaxError, IndexError, Image.DecompressionBombError) as exc:
         raise ValueError(f'invalid keyframe PNG: {exc}') from exc
     return data, pixels
