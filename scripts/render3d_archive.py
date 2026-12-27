@@ -79,6 +79,12 @@ def _diagnostic_path(path):
     return path if _image_identity(path) == path else ''
 
 
+def _archive_io_error(cause, fallback):
+    if isinstance(cause, OSError) and cause.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', errno.ENOSPC)):
+        return Render3DError('storage-exhaustion', 'Archive storage is exhausted.')
+    return Render3DError('invalid-input', fallback)
+
+
 def _translate(function):
     @wraps(function)
     def call(*args, **kwargs):
@@ -92,14 +98,14 @@ def _translate(function):
         except FileNotFoundError:
             error = Render3DError('missing-asset', 'Archive input or directory is missing.')
         except OSError as exc:
-            if exc.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', errno.ENOSPC)):
-                error = Render3DError('storage-exhaustion', 'Archive storage is exhausted.')
-            else:
-                error = Render3DError('invalid-input', 'Archive file operation failed.')
+            error = _archive_io_error(exc, 'Archive file operation failed.')
         except RigError as exc:
-            message = ('Archive path is unsafe or nonportable.' if exc.report['code'] == 'RIG_PATH'
+            code = exc.report['code']
+            # open_payload also wraps destination writes, preserving errno on its sanitized cause.
+            cause = exc.__cause__ if code == 'RIG_PAYLOAD_IO' else None
+            message = ('Archive path is unsafe or nonportable.' if code == 'RIG_PATH'
                        else 'Archive document or payload is invalid.')
-            error = Render3DError('invalid-input', message)
+            error = _archive_io_error(cause, message)
         except (zipfile.BadZipFile, NotImplementedError, struct.error):
             error = Render3DError('invalid-input', 'Invalid or unsupported ZIP archive.')
         except (ValueError, TypeError, OverflowError):

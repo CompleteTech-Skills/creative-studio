@@ -62,6 +62,7 @@ class ArchiveProvenance(DeliveryFixture):
         self.assertIsNone(error.__context__)
         self.assertTrue(error.__suppress_context__)
         self.assertEqual(error.report['category'], category)
+        return error.report
 
     def test_private_missing_archive_and_source_paths(self):
         missing = self.root / 'private-folder' / 'private-file.zip'
@@ -81,6 +82,33 @@ class ArchiveProvenance(DeliveryFixture):
                 self.assert_private_error(marker, lambda: restore_render(self.archive, destination),
                                           category=category)
                 self.assertFalse(destination.exists())
+
+    def assert_payload_write_errors(self, operation, destination):
+        marker = 'private-write-detail'
+        copy_payload = module._copy_payload
+        cases = [(errno.ENOSPC, 'storage-exhaustion', 'Archive storage is exhausted.'),
+                 (errno.EIO, 'invalid-input', 'Archive document or payload is invalid.')]
+        if hasattr(errno, 'EDQUOT'):
+            cases.append((errno.EDQUOT, 'storage-exhaustion', 'Archive storage is exhausted.'))
+
+        def fail_write(root, output, *args, **kwargs):
+            with patch.object(output, 'write', side_effect=OSError(number, marker)):
+                copy_payload(root, output, *args, **kwargs)
+
+        for number, category, message in cases:
+            with self.subTest(errno=number), patch.object(module, '_copy_payload', fail_write):
+                report = self.assert_private_error(marker, operation, category=category)
+                self.assertEqual(report['message'], message)
+                self.assertFalse(destination.exists())
+
+    def test_private_archive_payload_write_errors(self):
+        self.assert_payload_write_errors(self.archive_delivery, self.archive)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX copies verified files into the destination stage')
+    def test_private_restore_payload_write_errors(self):
+        self.archive_delivery()
+        destination = self.root / 'restored'
+        self.assert_payload_write_errors(lambda: restore_render(self.archive, destination), destination)
 
     def test_private_supplied_request(self):
         marker = 'private-request!'
