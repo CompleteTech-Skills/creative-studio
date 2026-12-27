@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "kind": "pbr-material-preset",
+  "id": "reference_neutral_gray_5",
+  "version": "1.0.0",
+  "name": "Matte neutral gray, ColorChecker Neutral 5 (reference)",
+  "category": "polymers",
+  "base_color_space": "linear-srgb",
+  "base_color_linear": [
+    0.1901,
+    0.1908,
+    0.1898
+  ],
+  "metallic": 0,
+  "roughness": 0.9,
+  "ior": 1.5,
+  "specular_ior_level": 0.5,
+  "subsurface": null,
+  "transmission": null,
+  "clearcoat": null,
+  "sheen": null,
+  "anisotropy": null,
+  "density_kg_m3": null,
+  "texture_recipe": null,
+  "agx_luminance_range": [
+    0.19,
+    0.191
+  ],
+  "evidence": {
+    "base_color_linear": {
+      "basis": "derived",
+      "references": [
+        "x-rite-2016"
+      ],
+      "note": "L*a*b* 50.76, -0.13, 0.14 (D50, 2 degree observer, charts made after November 2014), adapted to D65 with the Bradford transform and converted to linear sRGB."
+    },
+    "metallic": {
+      "basis": "convention",
+      "references": [],
+      "note": "A dielectric."
+    },
+    "roughness": {
+      "basis": "estimated",
+      "references": [],
+      "note": "Chosen for a matte painted patch. No measurement was used."
+    },
+    "ior": {
+      "basis": "estimated",
+      "references": [],
+      "note": "A typical value for a paint binder. No measurement was used."
+    },
+    "specular_ior_level": {
+      "basis": "convention",
+      "references": [],
+      "note": "0.5 leaves the reflectance to the index of refraction."
+    }
+  },
+  "references": [
+    {
+      "id": "x-rite-2016",
+      "citation": "X-Rite, New color specifications for ColorChecker SG and Classic Charts (2016)",
+      "url": "https://www.xrite.com/service-support/new_color_specifications_for_colorchecker_sg_and_classic_charts"
+    }
+  ]
+}
