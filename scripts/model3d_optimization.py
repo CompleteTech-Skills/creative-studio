@@ -2,7 +2,7 @@
 
 Uses the preserved component-local remesher. Rich vertex attributes require an
 appropriate backend and are rejected, never silently discarded. Measurements are
-bounded spatially indexed surface-to-surface distance bounds over all vertices
+bounded spatially indexed surface-to-surface distance bounds over referenced vertices
 and triangle interiors in both directions, closed-mesh before/after volumes, and
 three-axis pixel silhouettes (not artistic approval).
 """
@@ -34,7 +34,15 @@ def mesh_hash(mesh):
     require(triangles.dtype.kind in 'iu' and (not triangles.size or
             (triangles.min()>=0 and triangles.max()<=np.iinfo(np.uint32).max)),
             'MODEL3D_LOD_INPUT','Triangle indices must fit native uint32 storage.')
-    arrays=[('positions',np.asarray(mesh.positions,dtype='<f8')),
+    positions=_portable_vertex_data(np.asarray(mesh.positions),mesh.id+':positions')
+    stored=positions.astype('<f8',copy=False)
+    if positions.dtype.kind in 'iu' and positions.dtype.itemsize==8:
+        # Mixed integer/float comparisons can round both sides identically.
+        with np.errstate(invalid='ignore'):
+            require(np.array_equal(positions,stored.astype(positions.dtype)),
+                    'RIG_GEOMETRY_PRECISION','Native float64 storage cannot preserve integer positions exactly.',
+                    asset=mesh.id)
+    arrays=[('positions',stored),
             ('triangles',triangles.astype('<u4',copy=False))]
     arrays += [('attribute:'+k,v) for k,v in sorted(mesh.attributes.items())]
     arrays += [('morph:'+n+':'+k,v) for n,t in sorted(mesh.morphs.items()) for k,v in sorted(t.items())]
@@ -864,9 +872,6 @@ def _distance_storage(src_pos, src_tri, tgt_pos, tgt_tri):
 def _surface_distance(source, target, distance_budget, *,
                       memory_bytes=DEFAULT_LIMITS['memory_bytes'], stop_above=None):
     """Symmetric spatially indexed surface-to-surface distance bound in both directions."""
-    est_bytes = _distance_storage(source.positions, source.triangles, target.positions, target.triangles)
-    require(est_bytes <= memory_bytes, 'RIG_LIMIT_MEMORY',
-            'Surface distance working estimate exceeds memory budget before allocation.')
     # A shared corner keeps nearby coordinates small, but subtracting it
     # can erase features on a distant component. Bound both displacements.
     origin = np.minimum(source.positions.min(axis=0), target.positions.min(axis=0))
@@ -974,6 +979,27 @@ def _silhouette(mesh,axes,bounds,resolution,pixel_budget,memory_bytes):
     return mask
 
 
+def _metric_surface(mesh):
+    """Keep only triangle vertices, preserving face order and distinct coincident indices."""
+    surface = copy.copy(mesh)
+    positions, triangles = np.asarray(mesh.positions), np.asarray(mesh.triangles)
+    require(triangles.ndim == 2 and triangles.shape[1] == 3 and len(triangles)
+            and triangles.dtype.kind in 'iu' and triangles.min() >= 0 and triangles.max() < len(positions),
+            'MODEL3D_LOD_METRIC', 'Surface metrics require valid indexed triangles.', asset=mesh.id)
+    used = np.zeros(len(positions), dtype=bool)
+    used[triangles] = True
+    if not used.all():
+        positions = positions[used]
+        triangles = np.cumsum(used, dtype=np.int64)[triangles] - 1
+    positions = _portable_vertex_data(positions, mesh.id+':positions')
+    surface.positions = np.asarray(positions, dtype=np.float64)
+    surface.triangles = triangles
+    require(np.isfinite(surface.positions).all() and np.max(np.abs(surface.positions)) <= 1e10
+            and np.min(np.ptp(surface.positions, axis=0)) >= 1e-10,
+            'MODEL3D_LOD_NUMERIC', 'Metrics support finite nonflat geometry in bounded canonical coordinates.')
+    return surface
+
+
 def compare_meshes(source,target,*,resolution=64,distance_budget=DEFAULT_DISTANCE_BUDGET,
                    pixel_budget=DEFAULT_PIXEL_BUDGET,limits=None,_stop_above=None):
     """Symmetric bounded surface-to-surface distance, closed-mesh volume, and three orthographic pixel IoUs."""
@@ -984,14 +1010,11 @@ def compare_meshes(source,target,*,resolution=64,distance_budget=DEFAULT_DISTANC
             'MODEL3D_LOD_METRIC_BUDGET','Invalid metric work budget.')
     require(type(pixel_budget) is int and 1<=pixel_budget<=20_000_000,
             'MODEL3D_LOD_METRIC_BUDGET','Invalid metric work budget.')
-    # Canonical geometry bounds ensure numerically stable metric units and raster indices.
-    source,target=copy.copy(source),copy.copy(target)
-    for m in (source,target):
-        positions = _portable_vertex_data(np.asarray(m.positions), m.id+':positions')
-        m.positions=np.asarray(positions,dtype=np.float64)
-        require(np.isfinite(m.positions).all() and np.max(np.abs(m.positions))<=1e10
-                and np.min(np.ptp(m.positions,axis=0))>=1e-10,
-                'MODEL3D_LOD_NUMERIC','Metrics support finite nonflat geometry in bounded canonical coordinates.')
+    # Check the input estimate before allocating vertex masks or compact copies.
+    est_bytes = _distance_storage(source.positions, source.triangles, target.positions, target.triangles)
+    require(est_bytes <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
+            'Surface distance working estimate exceeds memory budget before allocation.')
+    source,target=_metric_surface(source),_metric_surface(target)
     dist=_surface_distance(source,target,distance_budget,memory_bytes=limits['memory_bytes'],stop_above=_stop_above)
     minimum = np.minimum(source.positions.min(axis=0), target.positions.min(axis=0))
     maximum = np.maximum(source.positions.max(axis=0), target.positions.max(axis=0))
@@ -1018,7 +1041,7 @@ def compare_meshes(source,target,*,resolution=64,distance_budget=DEFAULT_DISTANC
         resolution=resolution,
         volume=volume,
         limitations=[
-            'Surface distance is a bounded spatial-index upper bound over all vertices and triangle interiors in both directions within search tolerance, not visual or artistic approval.',
+            'Surface distance is a bounded spatial-index upper bound over referenced vertices and triangle interiors in both directions within search tolerance, not visual or artistic approval.',
             'Three orthographic pixel views do not establish all-view silhouette or visual approval.',
             'Enclosed volume is reported only for closed manifold consistently wound meshes; open meshes record volume as unavailable.',
         ],
@@ -1057,10 +1080,6 @@ def _metadata_hashes(geometry):
 def _verify_geometry(geometry,expected_meshes,report):
     require(_untextured(geometry),'MODEL3D_LOD_CHANGED','Images or textures added after measurement.')
     try:
-        # A new wide coordinate can round to the old float64 fingerprint.
-        # Recheck the remesher's exact storage requirement before hashing.
-        for mesh in geometry.meshes:
-            _portable_vertex_data(mesh.positions,mesh.id+':positions')
         matches=([(m.id,mesh_hash(m)) for m in geometry.meshes]==expected_meshes and
                  all(report[key]==digest for key,digest in _metadata_hashes(geometry).items()))
     except (TypeError,ValueError,OverflowError,RecursionError,AttributeError):
@@ -1087,12 +1106,22 @@ def _aggregate_volume(parts):
                 reason='one or more parts do not have an enclosed volume')
 
 
+def _measure_part(source, target, policy):
+    comparison = compare_meshes(source, target, distance_budget=policy['distance_budget'],
+                                pixel_budget=policy['pixel_budget'], limits=policy['native_limits'],
+                                _stop_above=policy['max_distance_m'])
+    require(comparison['surface_distance_max'] <= policy['max_distance_m']
+            and all(view['iou'] >= policy['min_silhouette_iou'] for view in comparison['silhouettes'].values()),
+            'MODEL3D_LOD_QUALITY', 'LOD exceeds explicit measured quality thresholds.', asset=source.id)
+    return comparison
+
+
 def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,max_distance=.1,min_silhouette_iou=.85,
                   distance_budget=DEFAULT_DISTANCE_BUDGET,pixel_budget=DEFAULT_PIXEL_BUDGET,
                   budgets=None,per_part=None,protected_vertices=None,limits=None):
     """Generate LOD0 plus explicit increasing grid sizes. Reject unmet budgets/quality.
 
-    Each distance direction per mesh covers all vertices and triangle interiors
+    Each distance direction per mesh covers referenced vertices and triangle interiors
     with a spatially indexed upper bound within distance_budget point-triangle
     tests. Each mesh view allows pixel_budget raster tests. Closed meshes also
     record before/after enclosed volume; open meshes mark volume unavailable.
@@ -1120,6 +1149,9 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
     estimated=sum(m.positions.nbytes+m.triangles.nbytes+sum(a.nbytes for a in m.attributes.values())
                   for m in geometry.meshes)*(len(cell_sizes)+2)*4
     require(estimated<=limits['memory_bytes'],'MODEL3D_LOD_BUDGET','Retained LOD working memory exceeds budget before copies.')
+    policy=dict(distance_budget=distance_budget,pixel_budget=pixel_budget,
+                max_distance_m=float(max_distance),min_silhouette_iou=float(min_silhouette_iou),
+                native_limits=dict(limits))
     source=copy.deepcopy(geometry);levels=[source];reports=[]
     for size in cell_sizes:
         result=copy.deepcopy(geometry);parts=[]
@@ -1127,8 +1159,7 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
             candidate=copy.deepcopy(m)
             if regenerate_normals and set(candidate.attributes)<={'NORMAL'}:candidate.attributes={}
             reduced=vertex_cluster_remesh(candidate,cell_size=size,source_version=source_version,limits=limits,protected_vertices=protected_vertices.get(m.id,()))
-            comparison=compare_meshes(m,reduced.mesh,distance_budget=distance_budget,pixel_budget=pixel_budget,limits=limits,_stop_above=max_distance)
-            require(comparison['surface_distance_max']<=max_distance and all(v['iou']>=min_silhouette_iou for v in comparison['silhouettes'].values()),'MODEL3D_LOD_QUALITY','LOD exceeds explicit measured quality thresholds.',asset=m.id)
+            comparison=_measure_part(m,reduced.mesh,policy)
             part_budget=per_part.get(m.id,{})
             require(len(reduced.mesh.positions)<=part_budget.get('vertices',limits['vertices']) and len(reduced.mesh.triangles)<=part_budget.get('triangles',limits['triangles']),'MODEL3D_LOD_BUDGET','Part exceeds its budget.',asset=m.id)
             result.meshes[i]=reduced.mesh;parts.append(dict(mesh=m.id,source_sha256=mesh_hash(m),sha256=mesh_hash(reduced.mesh),remesh=reduced.report,comparison=comparison))
@@ -1136,10 +1167,8 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
         require(result.vertex_count<=budgets.get('vertices',limits['vertices']) and result.triangle_count<=budgets.get('triangles',limits['triangles']),'MODEL3D_LOD_BUDGET','LOD exceeds hard asset budget.')
         require(result.triangle_count<levels[-1].triangle_count,'MODEL3D_LOD_REDUCTION','Each requested LOD must actually reduce triangle count; choose different explicit cells.')
         levels.append(result);reports.append(dict(level=len(levels)-1,cell_size=size,vertices=result.vertex_count,triangles=result.triangle_count,volume=_aggregate_volume(parts),parts=parts))
-    policy=dict(distance_budget=distance_budget,pixel_budget=pixel_budget,
-                max_distance_m=float(max_distance),min_silhouette_iou=float(min_silhouette_iou),
-                regenerate_normals=regenerate_normals,budgets=dict(budgets),per_part=copy.deepcopy(per_part),
-                protected_vertices={k:list(v) for k,v in protected_vertices.items()},native_limits=dict(limits))
+    policy.update(regenerate_normals=regenerate_normals,budgets=dict(budgets),per_part=copy.deepcopy(per_part),
+                  protected_vertices={k:list(v) for k,v in protected_vertices.items()})
     report=dict(schema_version=1,kind='hatch-model3d-lods',source_version=source_version,
                 source_meshes={m.id:mesh_hash(m) for m in geometry.meshes},policy=policy,
                 **_metadata_hashes(geometry),levels=reports,source_preserved=True,
@@ -1150,8 +1179,28 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
     return LODResult(tuple(levels),report,_receipt(report))
 
 
+def _measure_encoded_level(directory, level, format, source, policy):
+    from rig_import import load_character_model
+    from rig_errors import sha256
+    encoded = load_character_model(directory/f'model.{format}', limits=policy['native_limits']).geometry
+    # Interchange checks each part's face corners in native order. Imported
+    # IDs can differ, particularly for OBJ, so retain the source IDs here.
+    require(len(encoded.meshes) == len(source.meshes), 'MODEL3D_EXPORT_ROUNDTRIP',
+            'Encoded LOD changed mesh partitioning.')
+    parts = [dict(mesh=m.id, comparison=_measure_part(m, decoded, policy))
+             for m, decoded in zip(source.meshes, encoded.meshes)]
+    return dict(level=level, manifest_sha256=sha256(directory/'manifest.json'),
+                vertices=encoded.vertex_count, triangles=encoded.triangle_count,
+                parts=parts, volume=_aggregate_volume(parts))
+
+
 def export_lods(result,destination,*,format='glb',source_snapshot=None):
     """Exclusively publish all actual LOD exports, sourceLOD0 and reports together."""
+    destination, _ = _publish_lods(result, destination, format=format, source_snapshot=source_snapshot)
+    return destination
+
+
+def _publish_lods(result, destination, *, format, source_snapshot):
     from model3d_interchange import export_mesh
     require(isinstance(result,LODResult),'MODEL3D_LOD_INPUT','Expected generated LOD result.')
     try:
@@ -1173,20 +1222,24 @@ def export_lods(result,destination,*,format='glb',source_snapshot=None):
     destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix='.model3d-lod-',dir=destination.parent))
     try:
+        report['encoded']=dict(format=format,levels=[])
         for i,g in enumerate(result.levels):
             original=source_snapshot if i==0 else None
-            export_mesh(original.model.geometry if original else g,stage/f'lod{i}',format=format,source_snapshot=original,limits=limits)
+            directory=stage/f'lod{i}'
+            export_mesh(original.model.geometry if original else g,directory,format=format,source_snapshot=original,limits=limits)
+            report['encoded']['levels'].append(
+                _measure_encoded_level(directory,i,format,result.levels[0],report['policy']))
         descriptor=save_geometry(stage,result.levels[0],limits=limits)
         # save_geometry only validates the in-memory geometry. Reload the staged bundle with the
         # recorded limits, as a later reader would, so archive_bytes/archive_files are enforced too.
         stored=load_geometry(stage,descriptor,limits)
         _verify_geometry(stored,source_meshes,report)
         (stage/'source.json').write_text(json.dumps(descriptor,sort_keys=True,indent=2)+'\n')
-        (stage/'lods.json').write_bytes(result.receipt)
+        (stage/'lods.json').write_bytes(_receipt(report))
         _rename_no_replace(stage,destination)
     finally:
         if stage.exists():shutil.rmtree(stage)
-    return destination
+    return destination,report
 
 
 def main():
@@ -1211,8 +1264,8 @@ def main():
             result=generate_lods(model.geometry,cell_sizes=a.cells,source_version=a.source_version,
                 distance_budget=a.distance_budget,pixel_budget=a.pixel_budget,
                 regenerate_normals=a.regenerate_normals,max_distance=a.max_distance,min_silhouette_iou=a.min_silhouette_iou)
-            export_lods(result,a.destination,format=a.format,source_snapshot=snapshot)
-        print(json.dumps(result.report,sort_keys=True));return 0
+            _,report=_publish_lods(result,a.destination,format=a.format,source_snapshot=snapshot)
+        print(json.dumps(report,sort_keys=True));return 0
     except RigError as error:
         print(json.dumps(error.report,sort_keys=True));return 1
     except OSError as error:

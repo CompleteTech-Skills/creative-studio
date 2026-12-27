@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -778,6 +779,8 @@ class OptimizationTests(unittest.TestCase):
                 status=main()
             self.assertEqual(status,0,output.getvalue())
             report=json.loads((destination/'lods.json').read_text())
+            self.assertEqual(json.loads(output.getvalue()),report)
+            self.assertEqual(report['encoded']['format'],'glb')
             self.assertEqual(report['policy']['pixel_budget'],100000)
             self.assertEqual(report['policy']['distance_budget'],1000000)
             self.assertTrue(report['levels'][0]['parts'][0]['comparison']['volume']['available'])
@@ -809,6 +812,17 @@ class OptimizationTests(unittest.TestCase):
         reference.positions=mesh.positions.astype(float)
         self.assertEqual(compare_meshes(mesh,mesh),compare_meshes(reference,reference))
 
+    def test_unused_positions_do_not_affect_surface_metrics(self):
+        cube=box()
+        expected=compare_meshes(cube,cube)
+        for x in (10.,-1e11):
+            loose=Mesh('cube',np.vstack([[x,0,0],cube.positions]),cube.triangles+1)
+            for a,b in ((loose,loose),(cube,loose),(loose,cube)):
+                with self.subTest(x=x,source=a is loose,target=b is loose):
+                    self.assertEqual(compare_meshes(a,b),expected)
+            np.testing.assert_array_equal(loose.triangles,cube.triangles+1)
+            np.testing.assert_array_equal(loose.positions[0],[x,0,0])
+
     def test_metrics_compare_identity_and_known_displacement(self):
         same=compare_meshes(self.mesh,self.mesh)
         self.assertLess(same['surface_distance_max'],1e-12)
@@ -838,12 +852,78 @@ class OptimizationTests(unittest.TestCase):
         m=copy.deepcopy(self.mesh);m.triangles=np.concatenate([m.triangles,m.triangles[:1]])
         fixed,report=repair_mesh(m,policy={'remove_duplicate_faces':True})
         self.assertEqual(len(fixed.triangles)+1,len(m.triangles));self.assertEqual(report['after']['duplicate_faces'],0)
+    def _tilted_fans(self):
+        faces=np.array([[0,1,5],[1,2,5],[2,4,5],[2,3,4],[3,0,4],[0,5,4]])
+        meshes=[]
+        for name,dx in [('fine',2**-13),('coarse',1/8)]:
+            xy=np.array([[-1.,-1],[1,-1],[1,1],[-1,1],[0,0],[dx,0]])
+            meshes.append(Mesh(name,np.column_stack([xy,1024+xy.sum(axis=1)]),faces,name=name))
+        return Geometry(meshes,self.geometry.materials)
+
+    def test_encoded_distance_rejects_rounded_interior_of_planar_fan(self):
+        result=generate_lods(self._tilted_fans(),cell_sizes=[1/16,1/4],source_version='v',
+                             max_distance=1e-6)
+        # All original coordinates fit float32. Only the first reduced fan
+        # rounds its merged z coordinate down by half a float32 step.
+        for fmt in ('glb','gltf'):
+            with self.subTest(fmt=fmt),tempfile.TemporaryDirectory() as temp:
+                with self.assertRaises(RigError) as caught:
+                    export_lods(result,Path(temp)/'lods',format=fmt)
+                self.assertEqual(caught.exception.report['code'],'MODEL3D_LOD_QUALITY')
+                self.assertEqual(caught.exception.report['asset'],'fine')
+                self.assertEqual(list(Path(temp).iterdir()),[])
+
+    def test_encoded_silhouette_rejects_rounded_lod0(self):
+        geometry=self._tilted_fans()
+        cube=box()
+        cube.positions[:,0]+=1024+2**-15
+        cube.attributes={}
+        geometry.meshes.insert(0,cube)
+        result=generate_lods(geometry,cell_sizes=[1/16,1/4],source_version='v',
+                             max_distance=.01,min_silhouette_iou=.999)
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(RigError) as caught:
+                export_lods(result,Path(temp)/'lods')
+            self.assertEqual(caught.exception.report['code'],'MODEL3D_LOD_QUALITY')
+            self.assertEqual(caught.exception.report['asset'],cube.id)
+            self.assertEqual(list(Path(temp).iterdir()),[])
+
+    def test_encoded_receipt_matches_each_reimport_against_native_source(self):
+        geometry=self._tilted_fans()
+        result=generate_lods(geometry,cell_sizes=[1/16,1/4],source_version='v',max_distance=.001)
+        for fmt in ('glb','gltf','obj'):
+            with self.subTest(fmt=fmt),tempfile.TemporaryDirectory() as temp:
+                root=export_lods(result,Path(temp)/'lods',format=fmt)
+                report=json.loads((root/'lods.json').read_bytes())
+                encoded=report.pop('encoded')
+                self.assertEqual(report,json.loads(result.receipt))
+                self.assertEqual(encoded['format'],fmt)
+                self.assertEqual([l['level'] for l in encoded['levels']],[0,1,2])
+                for i,level in enumerate(encoded['levels']):
+                    directory=root/f'lod{i}'
+                    actual=load_character_model(directory/f'model.{fmt}').geometry
+                    self.assertEqual(level['manifest_sha256'],hashlib.sha256((directory/'manifest.json').read_bytes()).hexdigest())
+                    self.assertEqual(level['triangles'],actual.triangle_count)
+                    self.assertEqual(level['vertices'],actual.vertex_count)
+                    self.assertFalse(level['volume']['available'])
+                    self.assertEqual([p['mesh'] for p in level['parts']],['fine','coarse'])
+                    for source,target,part in zip(geometry.meshes,actual.meshes,level['parts']):
+                        self.assertEqual(part['comparison'],compare_meshes(source,target,_stop_above=.001))
+                distance=encoded['levels'][1]['parts'][0]['comparison']['surface_distance_max']
+                if fmt=='obj':
+                    self.assertLess(distance,1e-6)
+                else:
+                    self.assertGreater(distance,3.5e-5)
+
     def test_all_real_export_levels_independently_reimport_and_exclusive_publication(self):
         result=self.generate()
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)/'lods';export_lods(result,root)
+            encoded=json.loads((root/'lods.json').read_bytes())['encoded']
             for i,level in enumerate(result.levels):
                 geometry=load_character_model(root/f'lod{i}'/'model.glb').geometry
+                measured=compare_meshes(self.mesh,geometry.meshes[0],_stop_above=.15)
+                self.assertEqual(encoded['levels'][i]['volume'],measured['volume'])
                 self.assertEqual(geometry.triangle_count,level.triangle_count)
                 self.assertEqual(len(geometry.meshes),1)
                 np.testing.assert_allclose(geometry.meshes[0].positions.min(axis=0),level.meshes[0].positions.min(axis=0),atol=1e-6)
@@ -859,7 +939,9 @@ class OptimizationTests(unittest.TestCase):
             with patch('model3d_optimization.save_geometry',wraps=save_geometry) as save:
                 root=export_lods(result,Path(temp)/'lods')
             self.assertEqual(save.call_args.kwargs['limits'],result.report['policy']['native_limits'])
-            self.assertEqual((root/'lods.json').read_bytes(),result.receipt)
+            published=json.loads((root/'lods.json').read_bytes())
+            self.assertEqual(published.pop('encoded')['format'],'glb')
+            self.assertEqual(published,json.loads(result.receipt))
             source=load_geometry(root,json.loads((root/'source.json').read_text()))
             deps={'preview':json.loads((root/'lods.json').read_text())['source_meshes']}
             self.assertEqual(invalidated_derivatives(self.geometry,source,deps),[])
@@ -977,6 +1059,24 @@ class OptimizationTests(unittest.TestCase):
                         export_lods(result,destination)
                     self.assertEqual(caught.exception.report['code'],'MODEL3D_LOD_CHANGED')
                     self.assertFalse(destination.parent.exists())
+        deps={'preview':result.report['source_meshes']}
+        with patch.object(mesh,'positions',positions):
+            if np.finfo(np.longdouble).eps < np.finfo(float).eps:
+                with self.assertRaises(RigError) as caught:
+                    invalidated_derivatives(self.geometry,result.levels[0],deps)
+                self.assertEqual(caught.exception.report['code'],'RIG_GEOMETRY_PRECISION')
+            else:
+                self.assertEqual(invalidated_derivatives(self.geometry,result.levels[0],deps),['preview'])
+
+    def test_mesh_hash_rejects_lossy_integer_positions(self):
+        cube=box()
+        cube.positions=(cube.positions*2).astype(np.int64)
+        cube.positions[0,0]=2**53
+        mesh_hash(cube)
+        cube.positions[0,0]+=1
+        with self.assertRaises(RigError) as caught:
+            mesh_hash(cube)
+        self.assertEqual(caught.exception.report['code'],'RIG_GEOMETRY_PRECISION')
 
     def test_native_source_preserves_portable_metadata_and_attributes(self):
         from rig_models import load_geometry

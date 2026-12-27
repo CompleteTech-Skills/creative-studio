@@ -18,7 +18,7 @@ reduced level must meet its selected runtime budget. No target-device label
 silently replaces a numeric budget.
 
 For each mesh and level, surface distance is bounded in both directions
-(source to target and target to source) across all vertices and triangle
+(source to target and target to source) across referenced vertices and triangle
 interiors using a deterministic Morton-ordered 4-ary AABB BVH with convexity,
 orthogonal projection-patch, and iterative 1-to-4 subdivision bounds. Pruned
 regions retain their certified upper bounds and any region exceeding
@@ -73,8 +73,11 @@ Hole filling remains the explicitly selected native
 Quality reports retain the selected distance/silhouette thresholds, normal
 replacement policy, runtime/per-part budgets, protected indices and native limits.
 They include symmetric spatially indexed surface-to-surface distance bounds over
-all vertices and triangle interiors, before/after enclosed volumes for closed
+referenced vertices and triangle interiors, before/after enclosed volumes for closed
 meshes, and front/side/top pixel silhouette IoUs in one common per-pair viewport.
+Only positions referenced by triangles contribute to the surface bounds,
+distance queries and silhouette viewport. Isolated positions remain in the
+native meshes and their dependency hashes.
 Opposite orthographic views have the same silhouette.
 
 For closed, manifold, consistently wound meshes (including manifold vertex
@@ -116,7 +119,17 @@ extension declarations on every level, the optional source snapshot and the
 reloaded native source. Images and textures are rejected even if no material
 references them. The snapshot must also be free of skinning, skeletons and
 animation, as required by the CLI. The exporter applies the
-recorded native limits to every GLB/glTF/OBJ export. The staged native source
+recorded native limits to every GLB/glTF/OBJ export. It reimports each staged
+level, including LOD0, and compares each part to the original native LOD0
+under the same distance, silhouette and work limits. GLB and glTF use float32
+positions, so even a pinned or boundary vertex can round during export.
+If an encoded comparison fails, the entire export is discarded.
+
+The published `lods.json` and CLI output retain the native measurements in
+`levels` and add `encoded.format` and `encoded.levels`. Each encoded level
+records the SHA-256 of its `manifest.json`, vertex and triangle counts, a
+volume summary and a `comparison` for each part under its original mesh ID.
+The in-memory generation receipt stays unchanged. The staged native source
 is reloaded with the same limits (including `archive_bytes` and `archive_files`)
 and its mesh hashes are compared before anything is published, so a source
 bundle that the receipt's own limits cannot load is rejected. It then publishes
@@ -126,7 +139,9 @@ Existing destinations are preserved.
 `invalidated_derivatives` checks each dependency against the current mesh hash.
 It returns IDs with missing or mismatched meshes and keeps rebuilt previews
 valid across native reloads by hashing positions as little-endian float64 and
-indices as little-endian uint32. Attributes and morphs use their portable
+indices as little-endian uint32. If a position cannot round-trip through
+float64, hashing raises `RIG_GEOMETRY_PRECISION` so a lost edit cannot leave
+a preview marked current. Attributes and morphs use their portable
 native storage types. The caller handles material and source
 dependency invalidation, revisions, registry publication, archives and review
 decisions.
