@@ -232,6 +232,23 @@ class TrueTypeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'U\\+0042'):
             self.read(font([b'', simple()]), 'B')
 
+    def test_conflicting_transform_sizes(self):
+        for flags in (0x004B, 0x008B, 0x00C3, 0x00CB):
+            with self.subTest(flags=hex(flags)):
+                glyph = compound()[:10] + pack('HHhh', flags, 1, 20, 10)
+                glyph += pack('h', 8192) if flags & 8 else pack('hh', 8192, 8192)
+                with self.assertRaisesRegex(ValueError, 'conflicting transform'):
+                    self.read(font([b'', simple(), glyph]))
+
+    def test_component_offset_flags(self):
+        for flags, start in ((0, (20, 10)), (0x0800, (10, 5)),
+                             (0x1000, (20, 10)), (0x1800, (20, 10))):
+            with self.subTest(flags=hex(flags)):
+                glyph = compound()[:10] + pack('HHhhh', flags | 0x0B, 1, 20, 10, 8192)
+                ring, = self.read(font([b'', simple(), glyph])).outlines['A']
+                self.assertEqual(ring.start, start)
+                self.assertEqual(ring.steps[0], (start[0] + 50, start[1]))
+
     def test_transforms_and_point_attachment(self):
         scaled = (pack('hhhhh', -1, 0, 0, 200, 100) +
                   pack('HHhh', 0x2b, 1, 20, 10) + pack('h', 8192) +

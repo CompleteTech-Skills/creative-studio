@@ -284,19 +284,23 @@ class _Reader:
             fmt = ('h' if xy else 'H') if words else ('b' if xy else 'B')
             args = struct.unpack_from('>'+fmt*2, data, at); at += size*2
             a, b, c, d = 1, 0, 0, 1
-            if flags & 8:
+            transform = flags & (0x08 | 0x40 | 0x80)
+            if transform == 0x08:
                 a = d = _s16(data, at)/16384; at += 2
-            elif flags & 64:
+            elif transform == 0x40:
                 a, d = _s16(data, at)/16384, _s16(data, at+2)/16384; at += 4
-            elif flags & 128:
+            elif transform == 0x80:
                 a, b, c, d = [v/16384 for v in struct.unpack_from('>hhhh', data, at)]; at += 8
+            elif transform:
+                raise ValueError('damaged font: conflicting transform flags')
             parts, child_phantoms = self.outline(child, active+(glyph,))
             if len(all_points) + sum(map(len, parts)) > MAX_POINTS:
                 raise ValueError('font point limit exceeded')
             transformed = [[(a*x+c*y, b*x+d*y, on) for x,y,on in contour] for contour in parts]
             if xy:
                 dx, dy = args
-                if flags & 0x800:
+                # Both offset flags together use the default unscaled offset.
+                if (flags & 0x1800) == 0x0800:
                     dx, dy = a*dx+c*dy, b*dx+d*dy
             else:
                 px, py = _attachment(all_points, phantoms, args[0])
