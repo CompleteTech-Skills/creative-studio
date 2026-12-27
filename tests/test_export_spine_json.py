@@ -32,6 +32,8 @@ class SpineExportTests(unittest.TestCase):
         annotation['extensions']['layer_effects'] = {'eye': ['blur']}
         annotation['extensions']['fixture'] = {'layer_effects': {'torso': ['glow']}}
         annotation['extensions']['fixture_name'] = {'layer_effects': {'eye': ['shadow']}}
+        annotation['extensions']['palette'] = {'eye': {'effect': 'blur'}}
+        annotation['extensions']['segmentation_diagnostics'] = {'torso': {'effect': 'glow'}}
         fixture.annotation.write_text(json.dumps(annotation))
         self.run = self.root / 'run'
         self.manifest = create_decomposition(fixture.source, self.run, annotations=fixture.annotation,
@@ -41,9 +43,19 @@ class SpineExportTests(unittest.TestCase):
         output = self.root / 'spine'
         export_spine_json(self.run, output)
         losses = json.loads((output / 'loss_report.json').read_text())['losses']
-        extensions = {loss['name']: loss['value'] for loss in losses
-                      if loss['kind'] == 'unsupported-extension'}
-        self.assertEqual(extensions, self.manifest['extensions'])
+        extensions = [loss for loss in losses if loss['kind'] == 'unsupported-extension']
+        annotation = json.loads((self.run / self.manifest['annotation']['path']).read_text())
+        for name, value in self.manifest['extensions'].items():
+            expected_sources = ['manifest']
+            if annotation['extensions'].get(name) == value and name in annotation['extensions']:
+                expected_sources.append('annotation')
+            self.assertIn((name, value, expected_sources),
+                          [(e['name'], e['value'], e['sources']) for e in extensions])
+        for name in ('palette', 'segmentation_diagnostics'):
+            self.assertNotEqual(annotation['extensions'][name], self.manifest['extensions'][name])
+            self.assertIn((name, annotation['extensions'][name], ['annotation']),
+                          [(e['name'], e['value'], e['sources']) for e in extensions])
+        self.assertEqual(len(extensions), len(self.manifest['extensions']) + 2)
 
     def test_nested_corners_order_and_images(self):
         output = self.root / 'spine'

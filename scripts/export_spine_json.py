@@ -8,6 +8,7 @@ Only observed component images are exported, without animation or effects.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ from decomposition_package import _validated
 from decomposition_spec import safe_path
 
 
-def _pose(manifest):
+def _pose(manifest, annotation):
     components = manifest['components']
     by_id = {part['id']: part for part in components}
     if len(by_id) != len(components):
@@ -73,9 +74,20 @@ def _pose(manifest):
         if part['provenance'].get('reconstruction'):
             losses.append({'component': ident, 'kind': 'inferred-artwork',
                            'detail': 'Only the observed component image was exported.'})
-    for key, value in manifest.get('extensions', {}).items():
-        losses.append({'kind': 'unsupported-extension', 'name': key, 'value': value,
-                       'detail': 'Extension metadata, including any layer effects, is not applied.'})
+    extensions = {}
+    for source, values in (('manifest', manifest.get('extensions', {})),
+                           ('annotation', annotation.get('extensions', {}))):
+        for key, value in values.items():
+            # JSON identity preserves distinctions such as true versus 1.
+            identity = (key, json.dumps(value, sort_keys=True, ensure_ascii=False))
+            if identity in extensions:
+                extensions[identity]['sources'].append(source)
+            else:
+                loss = {'kind': 'unsupported-extension', 'name': key, 'value': value,
+                        'sources': [source],
+                        'detail': 'Extension metadata, including any layer effects, is not applied.'}
+                extensions[identity] = loss
+                losses.append(loss)
     return ({'skeleton': {'spine': '4.1', 'width': manifest['canvas']['width'], 'height': height},
              'bones': bones, 'slots': slots,
              'skins': [{'name': 'default', 'attachments': attachments}], 'animations': {}},
@@ -92,7 +104,11 @@ def export_spine_json(source, destination):
     if destination == source or destination.is_relative_to(source) or source.is_relative_to(destination):
         raise ValueError('export requires a new destination outside the source tree')
     manifest, _, _ = _validated(source)
-    skeleton, losses = _pose(manifest)
+    annotation_bytes = safe_path(source, manifest['annotation']['path']).read_bytes()
+    if hashlib.sha256(annotation_bytes).hexdigest() != manifest['annotation']['sha256']:
+        raise ValueError('source annotation changed during export')
+    annotation = json.loads(annotation_bytes)
+    skeleton, losses = _pose(manifest, annotation)
     destination.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix='.spine-export-', dir=destination.parent))
     try:
