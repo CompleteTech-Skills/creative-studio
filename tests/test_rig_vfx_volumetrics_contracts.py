@@ -59,6 +59,47 @@ class Contracts(unittest.TestCase):
                 with self.subTest(number=number, kind=record['kind']), self.assertRaises(RigError):
                     validate_contract(record)
 
+    def test_integral_float_integers_and_voxel_preflight(self):
+        from jsonschema import Draft202012Validator
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'vfx_volumetrics.py'
+        splash = copy.deepcopy(SPLASH)
+        splash['schema_version'] = 1.0
+        splash['frames'][0]['frame'] = 1.0
+        splash['frames'][1]['frame'] = 2.0
+        records = [
+            (dict(CLOUD, schema_version=1.0, seed=4.0, dimensions=[2.0, 2, 2]), True),
+            (dict(CLOUD, dimensions=[256.0, 256, 256]), True),
+            (dict(CLOUD, dimensions=[256.0, 256, 257]), False),
+            (splash, True),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'spec.json'
+            for record, accepted in records:
+                with self.subTest(record=record):
+                    schema = schemas()[record['kind'] + '.schema.json']
+                    self.assertTrue(Draft202012Validator(schema).is_valid(record))
+                    if accepted:
+                        validate_contract(record)
+                    else:
+                        with self.assertRaises(RigError):
+                            validate_contract(record)
+                    path.write_text(json.dumps(record), encoding='utf-8')
+                    result = subprocess.run([sys.executable, str(script), 'validate', '--file', str(path)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
+        for number in (True, Decimal('2'), Fraction(2, 1), 2.5, float('inf'), float('nan')):
+            for field in ('dimensions', 'schema_version', 'seed', 'frame'):
+                record = copy.deepcopy(SPLASH if field == 'frame' else CLOUD)
+                if field == 'dimensions':
+                    record[field] = [number, 2, 2]
+                elif field == 'frame':
+                    record['frames'][0][field] = number
+                else:
+                    record[field] = number
+                with self.subTest(field=field, number=number), self.assertRaises(RigError):
+                    validate_contract(record)
+
     def test_cli(self):
         script = Path(__file__).resolve().parents[1] / 'scripts' / 'vfx_volumetrics.py'
         result = subprocess.run([sys.executable, str(script), 'capabilities'], capture_output=True, text=True)

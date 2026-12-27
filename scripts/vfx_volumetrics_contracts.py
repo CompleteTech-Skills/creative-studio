@@ -49,17 +49,21 @@ def _check(condition, message, asset='/'):
     require(condition, 'VFX_VOLUMETRICS_CONTRACT', message, stage=STAGE, asset=asset)
 
 
+def _json_integer(value):
+    return type(value) is int or (type(value) is float and math.isfinite(value) and value.is_integer())
+
+
 def _preflight(value):
     """Reject aggregate work before walking or validating individual payload elements."""
     if not isinstance(value, dict):
         return
     if value.get('kind') == CLOUD:
         dimensions = value.get('dimensions')
-        if isinstance(dimensions, list) and len(dimensions) == 3 and all(type(x) is int and x > 0 for x in dimensions):
+        if isinstance(dimensions, list) and len(dimensions) == 3 and all(_json_integer(x) and x > 0 for x in dimensions):
             product = 1
             for dimension in dimensions:
                 _check(dimension <= DEFAULT_LIMITS['voxels'] // product, 'Voxel count exceeds the limit.', '/dimensions')
-                product *= dimension
+                product *= int(dimension)
     if value.get('kind') == SPLASH:
         frames = value.get('frames')
         if isinstance(frames, list):
@@ -86,7 +90,7 @@ def validate_contract(value):
         from jsonschema import Draft202012Validator, validators
     except ImportError as exc:
         raise RigError('VFX_VOLUMETRICS_DEPENDENCY', 'Install requirements-rig.txt.', stage=STAGE) from exc
-    strict = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: type(item) is int)
+    strict = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: _json_integer(item))
     strict = strict.redefine('number', lambda checker, item: type(item) is int or
                              (type(item) is float and math.isfinite(item)))
     validator = validators.extend(Draft202012Validator, type_checker=strict)(schemas()[kind + '.schema.json'])
