@@ -63,8 +63,10 @@ python scripts/hatch.py decompose-review-ui --run-dir output/character \
 `propose` requires a new output directory and explicit analysis opt-in. It runs a
 child process with one CPU thread, at most 1.5 million source pixels, 32 candidate
 masks and a configurable wall-clock limit (default 120 seconds, maximum 300).
-Current receipts retain actual Torch/interop counts. Historical v1 receipts
-with two threads remain readable; current execution uses one.
+Receipts marked `mask-box-label-v2` require the requested thread count and
+both measured Torch thread counts to be one. Unmarked historical receipts
+can omit runtime counts or record two Torch threads. Candidate labels must
+name one of the 80 object categories in the pinned COCO model.
 The generated schema is `profiles/decomposition-foreground.schema.json`.
 Supply a regular source file directly. A symbolic link in place of the file
 is rejected. The proposal step uses one bounded snapshot for image decoding,
@@ -101,7 +103,10 @@ miss may be foreground, not background; no detection proves complete coverage.
 
 The selected run retains the original source, proposal receipt, all candidate
 masks and overlay in `foreground-analysis/`. Its annotation records the digest
-of the validated receipt bytes and the selected IDs. The
+of the validated receipt bytes and the selected IDs. Current native selections
+carry `identity_method: source-mask-selected-ids-v1` in `extensions.foreground_analysis`.
+Readers also check historical receipt references and retained proposal files.
+Unrelated application data under the same key remains editable. The
 `ambiguous_overlap` record gives the unresolved pixel count, source-space runs
 and retained overlap-mask digest for selected pixels shared with another
 candidate. Ownership of those pixels remains unresolved. Run loading and package

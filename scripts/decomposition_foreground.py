@@ -52,7 +52,24 @@ LEGACY_AILERON = 'legacy-aileron'
 SELECTION_IDENTITY = 'source-mask-selected-ids-v1'
 OVERLAP_NOTE = 'Selected pixels shared with another candidate; not owned by this selection.'
 
-CANDIDATE = obj({'id': TEXT, 'category': TEXT, 'confidence': CONFIDENCE,
+# Torchvision MaskRCNN_ResNet50_FPN_Weights.COCO_V1 in class index order.
+# Keep the reader independent of Torchvision and check parity in the native job.
+COCO_CATEGORIES = [
+    '__background__', 'person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train',
+    'truck', 'boat', 'traffic light', 'fire hydrant', 'N/A', 'stop sign', 'parking meter',
+    'bench', 'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra',
+    'giraffe', 'N/A', 'backpack', 'umbrella', 'N/A', 'N/A', 'handbag', 'tie', 'suitcase',
+    'frisbee', 'skis', 'snowboard', 'sports ball', 'kite', 'baseball bat', 'baseball glove',
+    'skateboard', 'surfboard', 'tennis racket', 'bottle', 'N/A', 'wine glass', 'cup', 'fork',
+    'knife', 'spoon', 'bowl', 'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot',
+    'hot dog', 'pizza', 'donut', 'cake', 'chair', 'couch', 'potted plant', 'bed', 'N/A',
+    'dining table', 'N/A', 'N/A', 'toilet', 'N/A', 'tv', 'laptop', 'mouse', 'remote',
+    'keyboard', 'cell phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator',
+    'N/A', 'book', 'clock', 'vase', 'scissors', 'teddy bear', 'hair drier', 'toothbrush',
+]
+INSTANCE_CATEGORIES = [name for name in COCO_CATEGORIES[1:] if name != 'N/A']
+
+CANDIDATE = obj({'id': TEXT, 'category': {'type': 'string', 'enum': INSTANCE_CATEGORIES}, 'confidence': CONFIDENCE,
                  'mask': ASSET, 'bbox': array({'type': 'integer', 'minimum': 0}, 4, 4),
                  'pixels': {'type': 'integer', 'minimum': 1}})
 RECEIPT = obj({'schema_version': {'type': 'integer', 'const': 1}, 'kind': {'const': 'foreground-proposals'},
@@ -72,6 +89,14 @@ RECEIPT = obj({'schema_version': {'type': 'integer', 'const': 1}, 'kind': {'cons
 RECEIPT['properties']['runtime'] = obj({'torch_threads': {'type': 'integer', 'enum': [1, 2]},
     'torch_interop_threads': {'type': 'integer', 'const': 1}})
 RECEIPT['properties']['overlay_renderer'] = {'const': OVERLAY_RENDERER}
+RECEIPT['if'] = {'required': ['overlay_renderer']}
+RECEIPT['then'] = {
+    'type': 'object', 'required': ['runtime'],
+    'properties': {
+        'parameters': {'type': 'object', 'properties': {'threads': {'const': 1}}},
+        'runtime': {'type': 'object', 'properties': {'torch_threads': {'const': 1}}},
+    },
+}
 
 
 def _safe_sha(path, maximum=MAX_SOURCE_BYTES):
@@ -189,6 +214,9 @@ def _mask(root, descriptor, size):
 def _receipt_assets(receipt):
     # Fixed role names also keep every path distinct under transport case folding.
     validate_structure(receipt, RECEIPT, 'foreground proposal receipt')
+    # The dependency-free structural validator handles the two schemas separately.
+    if 'overlay_renderer' in receipt:
+        validate_structure(receipt, RECEIPT['then'], 'current foreground proposal receipt')
     source = receipt['source']['asset']
     if source['path'] not in {'source/original' + suffix for suffix in IMAGE_SUFFIXES}:
         raise ValueError('foreground receipt has a noncanonical source path')
@@ -254,8 +282,7 @@ def _draw_candidate(overlay, mask, candidate, renderer):
     """Composite one admitted instance in receipt order over the source pixels."""
     box = mask.getbbox()
     category = candidate['category']
-    # The fixed COCO model emits short printable ASCII labels.
-    if len(category) > 64 or not category.isascii() or not category.isprintable():
+    if category not in INSTANCE_CATEGORIES:
         raise ValueError('unsupported foreground preview category label')
     label = f"{candidate['id']}: {category}"
     ink = (255, 0, 255, 255)
@@ -550,6 +577,16 @@ SELECTION = obj({'receipt': {'const': RETAINED_RECEIPT}, 'receipt_sha256': HASH,
 SELECTION['properties']['identity_method'] = {'const': SELECTION_IDENTITY}
 
 
+def is_native_selection(record):
+    # Applications also use foreground_analysis. Older selections predate
+    # identity_method but reference the canonical receipt and its digest.
+    return isinstance(record, dict) and (
+        record.get('identity_method') == SELECTION_IDENTITY or
+        record.get('receipt') == RETAINED_RECEIPT or
+        ('receipt_sha256' in record and 'selected_ids' in record)
+    )
+
+
 def _has_retained_proposal(retained):
     # Manual runs may store unrelated files here, including a standalone
     # overlay. Require receipt evidence or at least two canonical proposal
@@ -584,7 +621,8 @@ def verify_selection(root, manifest, annotation):
     record = annotation.get('extensions', {}).get('foreground_analysis', missing)
     manifest_record = manifest.get('extensions', {}).get('foreground_analysis', missing)
     retained = root / RETAINED_DIRECTORY
-    if record is missing and manifest_record is missing and not _has_retained_proposal(retained):
+    if not (is_native_selection(record) or is_native_selection(manifest_record)
+            or _has_retained_proposal(retained)):
         return
     validate_structure(record, SELECTION, 'foreground selection')
     validate_structure(manifest_record, SELECTION, 'manifest foreground selection')

@@ -633,7 +633,8 @@ def _build(root, source, source_info, annotation, foreground_mask, foreground_in
         MAX_TOTAL_RUNS - sum(len(c['mask']['runs']) for c in annotation['components']))}
     annotation_path = root / 'annotations/current.json'
     atomic_json(annotation_path, annotation)
-    if 'foreground_analysis' in annotation['extensions']:
+    from decomposition_foreground import is_native_selection
+    if is_native_selection(annotation['extensions'].get('foreground_analysis')):
         from decomposition_review import check_foreground_review_size
         check_foreground_review_size(annotation_path, annotation)
     foreground_asset = _save_image(root, 'foreground.png', foreground)
@@ -834,7 +835,9 @@ def rebuild_from_annotation(root, annotation, reason='Component correction', aut
     base = Path(annotation).resolve().parent if isinstance(annotation, (str, Path)) else root
     normalized = _annotation(annotation, previous['source']['sha256'], original, base)
     normalized['author'], normalized['note'] = author, reason
-    if 'foreground_analysis' in previous['extensions']:
+    from decomposition_foreground import is_native_selection
+    native_selection = is_native_selection(previous['extensions'].get('foreground_analysis'))
+    if native_selection:
         normalized['extensions']['foreground_analysis'] = copy.deepcopy(previous['extensions']['foreground_analysis'])
     validate_structure(normalized, ANNOTATION_SCHEMA, 'corrected annotation')
     supplied = normalized.get('foreground_mask')
@@ -842,7 +845,7 @@ def rebuild_from_annotation(root, annotation, reason='Component correction', aut
     mask = intersect(decode_mask(supplied, original.size, base, original), binary(original.getchannel('A'))) if supplied else old_mask
     if not count(mask):
         raise ValueError('corrected foreground is empty')
-    if 'foreground_analysis' in previous['extensions']:
+    if native_selection:
         # A supplied mask contributes membership only. Pillow can copy its
         # transparency and color profile into the derived ownership masks.
         mask.info.clear()

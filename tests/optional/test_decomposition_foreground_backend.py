@@ -26,6 +26,10 @@ def workspace(name):
 
 @unittest.skipUnless(os.environ.get('HATCH_FOREGROUND_BACKEND_TEST')=='1', 'optional real CPU instance model')
 class RealForegroundBackend(unittest.TestCase):
+    def test_reader_categories_match_pinned_weights(self):
+        from torchvision.models.detection import MaskRCNN_ResNet50_FPN_Weights
+        self.assertEqual(fg.COCO_CATEGORIES, MaskRCNN_ResNet50_FPN_Weights.COCO_V1.meta['categories'])
+
     def test_real_astronaut_foreground_and_source_fidelity(self):
         source = ROOT / 'examples/decomposition/analysis/astronaut.png'
         before = sha(source)

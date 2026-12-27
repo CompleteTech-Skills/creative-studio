@@ -20,7 +20,7 @@ from decomposition_fixtures import analysis_response
 import decomposition_foreground as fg
 import decomposition_review as review
 from asset_contracts import sha
-from character_decomposition import load_decomposition, rebuild_from_annotation, save_manifest
+from character_decomposition import create_decomposition, load_decomposition, rebuild_from_annotation, save_manifest
 from decomposition_package import export_decomposition, import_decomposition
 
 
@@ -86,7 +86,8 @@ class ForegroundContracts(unittest.TestCase):
                        'origin': 'Synthetic fixture, no actual model execution', 'fixture': True},
             'backend': {'name': 'torchvision-maskrcnn-coco-v1', 'weights_sha256': fg.MODEL_SHA256,
                         'torch': '2.10.0+cpu', 'torchvision': '0.25.0+cpu', 'execution': 'local'},
-            'parameters': {'score_threshold': .7, 'mask_threshold': .5, 'threads': 2, 'max_seconds': 120, 'max_pixels': fg.MAX_PIXELS},
+            'parameters': {'score_threshold': .7, 'mask_threshold': .5, 'threads': 1, 'max_seconds': 120, 'max_pixels': fg.MAX_PIXELS},
+            'runtime': {'torch_threads': 1, 'torch_interop_threads': 1},
             'elapsed_seconds': 1, 'candidates': candidates,
             'overlap': fg._asset(self.root, 'masks/overlap.png'), 'overlay_renderer': fg.OVERLAY_RENDERER,
             'uncertainty': ['Test fixture only; this receipt exercises validation, not inference.'],
@@ -501,6 +502,40 @@ class ForegroundContracts(unittest.TestCase):
         self.assertEqual(load_decomposition(run)['extensions']['foreground_analysis']['ambiguous_overlap'],
                          overlap)
 
+    def test_native_evidence_in_either_copy_requires_selection_without_files(self):
+        for evidence in ({'identity_method': fg.SELECTION_IDENTITY},
+                         {'receipt': fg.RETAINED_RECEIPT},
+                         {'receipt_sha256': '0' * 64, 'selected_ids': ['candidate-1']}):
+            native = {'extensions': {'foreground_analysis': evidence}}
+            manual = {'extensions': {'foreground_analysis': {'method': 'hand-painted'}}}
+            for manifest, annotation in ((native, manual), (manual, native)):
+                with self.subTest(manifest=manifest, annotation=annotation):
+                    with self.assertRaisesRegex(ValueError, 'foreground selection'):
+                        fg.verify_selection(self.root, manifest, annotation)
+
+    def test_manual_foreground_extension_survives_edit_and_zip(self):
+        home = Path(self.temp.name)
+        run = home / 'manual'
+        source = self.root / 'source/original.png'
+        annotation = {'schema_version': 1, 'source_sha256': sha(source), 'author': 'Fixture',
+                      'note': 'Manual alpha', 'components': [],
+                      'extensions': {'foreground_analysis': {'method': 'hand-painted'}}}
+        with patch.object(review, 'check_foreground_review_size') as check_size:
+            create_decomposition(source, run, annotations=annotation, background='alpha')
+            self.assertEqual(load_decomposition(run)['extensions']['foreground_analysis'],
+                             {'method': 'hand-painted'})
+            edited = {'method': 'retouched'}
+            annotation['extensions']['foreground_analysis'] = edited
+            rebuild_from_annotation(run, annotation)
+            check_size.assert_not_called()
+        export_decomposition(run, home / 'manual.zip')
+        restored = home / 'restored'
+        import_decomposition(home / 'manual.zip', restored)
+        manifest = load_decomposition(restored)
+        canonical = json.loads((restored / manifest['annotation']['path']).read_bytes())
+        for item in (manifest, canonical):
+            self.assertEqual(item['extensions']['foreground_analysis'], edited)
+
     @requires_foreground_publication
     def test_stripped_selection_records_rejected(self):
         run = Path(self.temp.name) / 'selected'
@@ -846,17 +881,42 @@ class ForegroundContracts(unittest.TestCase):
                     descriptor['sha256'] = sha(path)
                     self.save()
 
-    def test_current_runtime_counts_are_bound_and_historical_threads_remain_readable(self):
-        self.assertEqual(fg.load(self.root)['parameters']['threads'],2)
-        self.receipt['parameters']['threads']=1
-        self.receipt['runtime']={'torch_threads':1,'torch_interop_threads':1};self.save()
-        fg.load(self.root)
-        self.receipt['runtime']['torch_threads']=2;self.save()
-        with self.assertRaises(ValueError):fg.load(self.root)
+    def test_current_renderer_requires_one_recorded_and_actual_thread(self):
+        for requested, actual, interop in [(1, None, None), (2, None, None), (2, 2, 1),
+                                            (2, 1, 1), (1, 2, 1), (1, 1, 2)]:
+            with self.subTest(requested=requested, actual=actual, interop=interop):
+                self.receipt['parameters']['threads'] = requested
+                if actual is None:
+                    self.receipt.pop('runtime', None)
+                else:
+                    self.receipt['runtime'] = {'torch_threads': actual, 'torch_interop_threads': interop}
+                self.save()
+                with self.assertRaisesRegex(ValueError, 'runtime|thread'):
+                    fg.load(self.root)
+
+    def test_historical_threads_remain_readable_and_bound_when_present(self):
+        del self.receipt['overlay_renderer'], self.receipt['runtime']
+        self.receipt['parameters']['threads'] = 2
+        self.refresh_overlay()
+        self.save()
+        self.assertEqual(fg.load(self.root), self.receipt)
+        self.receipt['runtime'] = {'torch_threads': 2, 'torch_interop_threads': 1}
+        self.save()
+        self.assertEqual(fg.load(self.root), self.receipt)
+        self.receipt['runtime']['torch_threads'] = 1
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'thread count'):
+            fg.load(self.root)
+
+    def test_clipped_preview_cannot_admit_unknown_coco_category(self):
+        # The five-pixel box clips the label before the category starts.
+        for category in ('dragon', '__background__', 'N/A'):
+            self.receipt['candidates'][0]['category'] = category
+            self.save()
+            with self.subTest(category=category), self.assertRaisesRegex(ValueError, 'category'):
+                fg.load(self.root)
 
     def test_receipt_thread_counts_require_integers(self):
-        self.receipt['parameters']['threads'] = 1
-        self.receipt['runtime'] = {'torch_threads': 1, 'torch_interop_threads': 1}
         for section, field in [('parameters', 'threads'), ('runtime', 'torch_threads'),
                                ('runtime', 'torch_interop_threads')]:
             for invalid in (True, False, 1.0):
