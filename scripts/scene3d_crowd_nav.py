@@ -27,11 +27,11 @@ def _numbers(value, count, label):
         if len(value) != count or any(type(x) not in (int, float) for x in value):
             raise ValueError
         values = tuple(float(x) for x in value)
-        if not all(math.isfinite(x) for x in values):
+        if any(not math.isfinite(x) or x != original for x, original in zip(values, value)):
             raise ValueError
         return values
     except (TypeError, ValueError, OverflowError):
-        raise ValueError(f'{label} must contain {count} finite numbers') from None
+        raise ValueError(f'{label} must contain {count} finite numbers exactly representable as floats') from None
 
 
 def _clear(a, b, walls):
@@ -61,8 +61,9 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
     """Plan a route; return status 'ok' or 'no-route' and a smoothed path.
 
     grid_cost measures the unsmoothed lattice path including endpoint connectors.
-    Invalid input or a grid exceeding MAX_CELLS raises ValueError. Exact endpoints
-    connect to visible corners of their enclosing grid square. Diagonal moves
+    Invalid input, integers that would round during float conversion, grids
+    exceeding MAX_CELLS and overflowing route costs raise ValueError.
+    Exact endpoints connect to visible corners of their enclosing grid square. Diagonal moves
     require both adjacent axial nodes and all traversed segments to be clear.
     """
     start = _numbers(start, 2, 'start')
@@ -112,8 +113,13 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
         return RouteResult('ok', (start,), 0.0)
 
     def point(node):
-        return (min(x1, x0 + node[0]*cell_size),
-                min(z1, z0 + node[1]*cell_size))
+        x, z = x0 + node[0]*cell_size, z0 + node[1]*cell_size
+        # A large offset can overflow before adding a negative origin.
+        if not math.isfinite(x):
+            x = float(origin[0] + node[0]*step)
+        if not math.isfinite(z):
+            z = float(origin[1] + node[1]*step)
+        return min(x1, x), min(z1, z)
 
     def shortcut_clear(a, b):
         pa, na = a
@@ -186,7 +192,7 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
             continue
         if estimate > best_cost:
             break
-        if node in goals and cost + goals[node] < best_cost:
+        if node in goals and (best_node is None or cost + goals[node] < best_cost):
             best_cost, best_node = cost + goals[node], node
         p = point(node)
         for dx, dz in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
@@ -200,11 +206,14 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
                               or not _clear(point((node[0], node[1]+dz)), point((node[0], node[1]+dz)), walls)):
                 continue
             candidate = cost + math.dist(p, q)
-            if candidate < distances.get(nxt, math.inf):
+            # Infinity still means reachable. A cheaper path may arrive later.
+            if nxt not in distances or candidate < distances[nxt]:
                 distances[nxt], parent[nxt] = candidate, node
                 heapq.heappush(queue, (candidate + math.dist(q, goal), candidate, nxt))
     if best_node is None:
         return no_route
+    if not math.isfinite(best_cost):
+        raise ValueError('Route cost overflow')
     nodes = []
     while best_node is not None:
         nodes.append((point(best_node), best_node))

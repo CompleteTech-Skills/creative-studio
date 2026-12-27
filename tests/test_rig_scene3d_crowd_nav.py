@@ -224,6 +224,32 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(route((0, 0), (1, 1), (0, 0, 1, 1),
                                [box(0, 0, .1, .1)]).status, 'no-route')
 
+    def test_integer_wall_face_cannot_round_away_from_tangent(self):
+        n = 2**53
+        walls = [box(n-2, 1, n+1, 1.25)]
+        with self.assertRaisesRegex(ValueError, 'obstacle maximum'):
+            route((n, 0), (n+2, 2), (n, 0, n+2, 2), walls, cell_size=2)
+
+    def test_inexact_integer_endpoints_are_rejected(self):
+        n = 2**53
+        for a, b in ((n+1, n), (n, n+1)):
+            with self.subTest(a=a), self.assertRaises(ValueError):
+                route((a, 0), (b, 0), (n, 0, n+2, 0), [], cell_size=2)
+
+    def test_overflowing_route_cost_is_not_no_route(self):
+        # Diagonal, axial sum, and final off-grid connector respectively.
+        for goal, step in (((1.3e308, 1.3e308), 1.3e308),
+                           ((1e308, 0), 1e308), ((9e307, 0), 1e308)):
+            start = (0, 0) if goal[1] else (-1e308, 0)
+            with self.subTest(goal=goal), self.assertRaisesRegex(ValueError, 'cost'):
+                route(start, goal, start + goal, [], cell_size=step)
+
+    def test_overflowing_grid_offset_preserves_finite_node(self):
+        # The second step has offset 2e308 but world coordinate 1e308.
+        result = route((0, 0), (1e308, 0), (-1e308, 0, 1.5e308, 0),
+                       [box(1.2e308, 0, 1.3e308, 0)], cell_size=1e308)
+        self.assertEqual(result.grid_cost, 1e308)
+
     def test_validation_and_budget(self):
         with self.assertRaisesRegex(ValueError, "Inflated obstacle overflow"):
             route((0, 0), (1, 1), (0, 0, 1, 1), [box(0, 0, 1e308, 1)], clearance=1e308)
