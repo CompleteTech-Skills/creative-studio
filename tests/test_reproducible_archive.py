@@ -1568,6 +1568,7 @@ class ReproducibleArchiveTests(unittest.TestCase):
                 data = bytearray(original)
                 data[offset] ^= 1
                 self.refuses_archive('ARCHIVE_INVALID', data, destination=label)
+
     def test_zip_deferred_and_extended_sizes_match_the_directory(self):
         class NonSeekable(io.BytesIO):
             def seek(self, *args):
@@ -1579,11 +1580,24 @@ class ReproducibleArchiveTests(unittest.TestCase):
                 with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as writer:
                     with writer.open('entry', 'w', force_zip64=extended) as member:
                         member.write(b'content')
+                    info = writer.getinfo('entry')
                 data = bytearray(stream.getvalue())
                 label = f'{deferred}-{extended}'
                 destination = self.root / label
                 archives.extract(self.write(data), destination)
                 self.assertEqual((destination / 'entry').read_bytes(), b'content')
+                if extended:
+                    # Leave one ZIP64 marker and both extra-field sizes intact.
+                    for field, offset, actual in (('compressed', 18, info.compress_size),
+                                                  ('uncompressed', 22, info.file_size)):
+                        with self.subTest(field=field):
+                            mixed = data.copy()
+                            struct.pack_into('<L', mixed, offset, actual)
+                            target = self.root / f'{label}-{field}'
+                            archives.extract(self.write(mixed), target)
+                            self.assertEqual((target / 'entry').read_bytes(), b'content')
+                            struct.pack_into('<L', mixed, offset, actual + 1)
+                            self.refuses_archive('ARCHIVE_INVALID', mixed, destination=f'bad-{label}-{field}')
                 # Corrupt the descriptor CRC or the size in the ZIP64 extra field.
                 offset = data.index(b'PK\x07\x08') + 4 if deferred else 30 + len('entry') + 4
                 data[offset] ^= 1

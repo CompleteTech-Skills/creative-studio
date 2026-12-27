@@ -472,10 +472,18 @@ def _check_zip_header(stream, info):
     flags, method, crc, compressed, size, name_len, extra_len = struct.unpack('<6xHH4xLLLHH', stream.read(30))
     valid(flags == info.flag_bits and method == info.compress_type)
     data_start = stream.tell() + name_len + extra_len
+    deferred = bool(flags & 8)
+
+    def matches(value, expected):
+        # Streaming writers may leave a zero until the data descriptor.
+        return value == expected or (deferred and value == 0)
+
     # A small ZIP can still use a ZIP64 local header. Its extra field holds
-    # both sizes, in the reverse order from the fixed header.
+    # both sizes, so check any explicit fixed size before replacing the pair.
     extended = 0xffffffff in (size, compressed)
     if extended:
+        valid(size == 0xffffffff or matches(size, info.file_size))
+        valid(compressed == 0xffffffff or matches(compressed, info.compress_size))
         stream.seek(name_len, os.SEEK_CUR)
         extra = stream.read(extra_len)
         offset = 0
@@ -490,16 +498,14 @@ def _check_zip_header(stream, info):
             offset += length
         else:
             valid(False)
-    if flags & 8:
+    valid(matches(crc, info.CRC) and matches(size, info.file_size) and matches(compressed, info.compress_size))
+    if deferred:
         # Streaming writers defer the final values to a descriptor. Its
         # signature is optional, and can also occur as a legitimate CRC.
-        valid(crc in (0, info.CRC) and size in (0, info.file_size) and compressed in (0, info.compress_size))
         stream.seek(data_start + info.compress_size)
         expected = struct.pack('<LQQ' if extended else '<LLL', info.CRC, info.compress_size, info.file_size)
         descriptor = stream.read(len(expected) + 4)
         valid(descriptor.startswith(expected) or descriptor == b'PK\x07\x08' + expected)
-    else:
-        valid((crc, compressed, size) == (info.CRC, info.compress_size, info.file_size))
 
 
 def _zip_members(stream, max_files, _):
