@@ -69,6 +69,16 @@ class StudioProjectTests(unittest.TestCase):
             value = project(); del value['targets'][0][field]
             self.reject(value, structural=True)
 
+    def test_path_component_utf8_byte_limit(self):
+        for field in ('inputs', 'outputs'):
+            for pattern in ('dir/{}', '{}/file'):
+                with self.subTest(field=field, pattern=pattern):
+                    value = project()
+                    value['targets'][0][field] = [pattern.format('é' * 127 + 'a')]
+                    validate_project(value)
+                    value['targets'][0][field] = [pattern.format('é' * 128)]
+                    self.reject(value)
+
     def test_graph_errors(self):
         value = project(); value['targets'].append(deepcopy(value['targets'][0])); self.reject(value)
         value = project(); value['targets'][0]['depends_on'].append('missing'); self.reject(value)

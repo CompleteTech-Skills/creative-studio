@@ -70,6 +70,8 @@ def validate_project(project):
         for field in ('inputs', 'outputs'):
             for path in target[field]:
                 existing_relative(path, profile='scene3d')
+                if any(len(part.encode('utf-8')) > 255 for part in path.split('/')):
+                    raise ValueError('STUDIO_PROJECT_SCHEMA: path component exceeds 255 UTF-8 bytes')
                 if field == 'outputs':
                     outputs.append((path.casefold(), identifier))
     seen = set()
