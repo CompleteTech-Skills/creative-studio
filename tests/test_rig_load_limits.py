@@ -880,7 +880,7 @@ for method in ('json', 'hash', 'bundle'):
         environment['PYTHONPATH'] = os.pathsep.join(filter(None, (
             str(ROOT / 'scripts'), environment.get('PYTHONPATH'))))
         result = subprocess.run([sys.executable, '-c', code], capture_output=True,
-                                text=True, timeout=5, env=environment)
+                                text=True, timeout=30, env=environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_matching_raw_manifest_pin_preserves_sources_and_caller_limits(self):

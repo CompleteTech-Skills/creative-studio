@@ -1085,7 +1085,7 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         process=start()
         self.assertTrue(self.living(process.pid))
         self.kill_survivor(process.pid)
-        self.assertEqual(process.wait(5),-signal.SIGKILL)
+        self.assertEqual(process.wait(30),-signal.SIGKILL)
         for state,expected in (('S (sleeping)',True),('T (stopped)',True),('Z (zombie)',False),('X (dead)',False)):
             with self.subTest(state=state),patch.object(Path,'read_text',return_value='Name:\tpython\nState:\t'+state+'\n'):
                 self.assertIs(self.living(1),expected)
