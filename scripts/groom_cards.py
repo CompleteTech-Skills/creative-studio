@@ -125,22 +125,31 @@ def generate_geometry(guide):
         portable = positions.astype(np.float32).astype(float)
     if not np.isfinite(portable).all():
         raise ValueError('Geometry cannot be represented in glTF')
+    rows = portable.reshape(segments + 1, stride, 3)
+    # Exclude the duplicate tube seam, but keep both ends of each ribbon row.
+    rings = rows[:, :sides] if sides > 1 else rows
+    tangents = np.asarray(tangents)
+    # Twist or taper can leave nonzero faces even if the guide loses its length.
+    centers = rings.mean(axis=1)
+    direction = tangents[:-1] + tangents[1:]
+    if np.any(np.sum(np.diff(centers, axis=0) * direction, axis=1) <= 0):
+        raise ValueError('Guide loses length in float32')
     if sides > 1:
-        rings = portable.reshape(segments + 1, stride, 3)[:, :sides]
         for a in range(sides):
             for b in range(a + 1, sides):
+                end = rings[1:, a] - rings[1:, b]
                 if np.any(np.all(rings[:, a] == rings[:, b], axis=1)):
                     raise ValueError('Guide produces collapsed float32 tube ring')
+                # Each quad diagonal runs from column j+1 to j on the next ring.
+                # Two diagonals meet at the same fraction along them exactly when
+                # their separation vectors are antiparallel, even with taper.
+                start = rows[:-1, a+1] - rows[:-1, b+1]
+                parallel = np.all(np.cross(start, end) == 0, axis=1)
+                if np.any(parallel & (np.sum(start * end, axis=1) < 0)):
+                    raise ValueError('Guide produces pinched float32 tube diagonals')
         # Translate before taking cross products to avoid cancellation at large coordinates.
         relative = rings - rings[:, :1]
         area = np.cross(relative, np.roll(relative, -1, axis=1)).sum(axis=1)
-        tangents = np.asarray(tangents)
-        # Compare ring centers along the local guide direction after float32
-        # conversion. A taper can leave nonzero faces even if its length vanishes.
-        centers = rings.mean(axis=1)
-        direction = tangents[:-1] + tangents[1:]
-        if np.any(np.sum(np.diff(centers, axis=0) * direction, axis=1) <= 0):
-            raise ValueError('Guide produces collapsed float32 tube length')
         edges = np.roll(rings, -1, axis=1) - rings
         turns = np.cross(edges, np.roll(edges, -1, axis=1))
         if (np.any(np.sum(area * tangents, axis=1) <= 0)

@@ -26,6 +26,25 @@ def guide(**changes):
 
 
 class GroomCardsTests(unittest.TestCase):
+    def test_float32_twisted_ribbon_length(self):
+        case = guide(segments=1, twist_rad=math.pi / 2, width_profile=[.25, .25],
+                     control_points=[[0, 4096 + i * .00005, 0] for i in range(4)])
+        with self.assertRaises(ValueError):
+            groom_cards.generate_geometry(case)
+        case['control_points'] = [[0, i * .00005, 0] for i in range(4)]
+        groom_cards.generate_geometry(case)
+
+    def test_float32_tube_diagonal_pinch(self):
+        for tip in (.25, .125):
+            with self.subTest(tip=tip):
+                case = guide(cross_section='tube4', segments=1,
+                             twist_rad=-math.pi / 2 + 1e-9, width_profile=[.25, tip],
+                             control_points=[[1, i, 1] for i in range(4)])
+                with self.assertRaisesRegex(ValueError, "pinched"):
+                    groom_cards.generate_geometry(case)
+                case['segments'] = 4
+                groom_cards.generate_geometry(case)
+
     def test_float32_tube_length_collapse(self):
         for section in ('tube4', 'tube6'):
             for y in (0, 4096):
