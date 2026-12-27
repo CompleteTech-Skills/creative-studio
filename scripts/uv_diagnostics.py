@@ -2,10 +2,20 @@
 from __future__ import annotations
 
 import math
-from fractions import Fraction
 from collections import defaultdict
+from fractions import Fraction
+from numbers import Integral
 
 from rig_errors import require
+
+
+def _coordinate(x):
+    # Promote fixed-width integers before subtraction to avoid wraparound.
+    if isinstance(x, Integral):
+        return int(x)
+    value = float(x)
+    require(value == x, 'UV_INVALID', 'Coordinate loses precision as a float.')
+    return value
 
 
 def _cross(a, b, c):
@@ -56,10 +66,16 @@ def _stats(values):
         return None
     ordered = sorted(values)
     mid = len(ordered) // 2
-    median = ordered[mid] if len(ordered) % 2 else ordered[mid-1] + (ordered[mid] - ordered[mid-1]) / 2
-    result = dict(min=ordered[0], median=median, max=ordered[-1])
-    require(all(math.isfinite(value) for value in result.values()),
-            'UV_INVALID', 'UV statistics exceed the numeric range.')
+    median = ordered[mid]
+    if len(ordered) % 2 == 0:
+        median = (Fraction(ordered[mid-1]) + Fraction(ordered[mid])) / 2
+    # The extrema also catch any positive stretch that rounds to zero or overflows.
+    try:
+        result = dict(min=float(ordered[0]), median=float(median), max=float(ordered[-1]))
+    except OverflowError:
+        require(False, 'UV_INVALID', 'UV statistics exceed the numeric range.')
+    require(0 < result['min'] and result['max'] < math.inf,
+            'UV_INVALID', 'UV statistics are outside the numeric range.')
     return result
 
 
@@ -79,8 +95,8 @@ def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
             'UV_INVALID', 'TEXCOORD_0 must have finite, bounded 2D coordinates for every vertex.')
     require(all(len(p) == 3 and all(math.isfinite(float(x)) and abs(float(x)) <= 1e50 for x in p) for p in mesh.positions),
             'UV_INVALID', 'Positions must be finite, bounded 3D coordinates.')
-    uvs = [tuple(map(float, p)) for p in uv]
-    positions = [tuple(map(float, p)) for p in mesh.positions]
+    uvs = [tuple(map(_coordinate, p)) for p in uv]
+    positions = [tuple(map(_coordinate, p)) for p in mesh.positions]
     triangles = [tuple(int(i) for i in tri) for tri in mesh.triangles]
     require(all(len(t) == 3 and all(0 <= i < len(uvs) for i in t) for t in triangles),
             'UV_INVALID', 'Triangles must reference existing vertices.')
@@ -128,12 +144,11 @@ def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
             stretch = abs(signed) / scale / Fraction(norm)
             try:
                 value = _sqrt_ratio(stretch) * math.sqrt(texture_resolution[0]*texture_resolution[1])
-                ratio = float(stretch)
             except OverflowError:
                 require(False, 'UV_INVALID', 'UV measurements exceed the numeric range.')
-            require(0 < ratio < math.inf and 0 < value < math.inf,
+            require(0 < value < math.inf,
                     'UV_INVALID', 'UV measurements are outside the numeric range.')
-            areas.append(ratio)
+            areas.append(stretch)
             density.append(value)
         uv_triangles.append(t)
         boxes.append((min(p[0] for p in t), min(p[1] for p in t), max(p[0] for p in t), max(p[1] for p in t)))

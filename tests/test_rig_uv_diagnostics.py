@@ -127,6 +127,48 @@ class UVTests(unittest.TestCase):
                         mesh.triangles = np.array(faces)
                         self.assertEqual(inspect_uvs(mesh)['overlapping_triangle_pairs'], int(overlaps))
 
+    def test_translated_integer_triangles(self):
+        for dtype, offset in ((np.int64, 2**53), (np.uint64, 2**63)):
+            for translate_uv in (False, True):
+                with self.subTest(dtype=dtype, translate_uv=translate_uv):
+                    x, u = (0, offset) if translate_uv else (offset, 0)
+                    positions = np.array([[x, 0, 0], [x+1, 0, 0], [x, 1, 0]], dtype=dtype)
+                    uv = np.array([[u, 0], [u+1, 0], [u, 1]], dtype=dtype)
+                    mesh = Mesh('translated', positions, np.array([[0, 1, 2], [0, 2, 1]]),
+                                attributes={'TEXCOORD_0': uv})
+                    report = inspect_uvs(mesh)
+                    self.assertEqual(report['degenerate_3d_triangles'], 0)
+                    self.assertEqual(report['degenerate_uv_triangles'], 0)
+                    self.assertEqual(report['flipped_triangles'], 1)
+                    self.assertEqual(report['overlapping_triangle_pairs'], 1)
+                    self.assertEqual(report['islands'][0]['bounds'], [[u, 0], [u+1, 1]])
+                    self.assertEqual(report['area_stretch']['median'], 1.)
+                    self.assertEqual(report['texel_density_px_per_m']['median'], 1024.)
+                    json.dumps(report, allow_nan=False)
+
+    @unittest.skipUnless(np.finfo(np.longdouble).nmant > 52, 'No extended precision')
+    def test_lossy_extended_coordinates(self):
+        for translate_uv in (False, True):
+            with self.subTest(translate_uv=translate_uv):
+                mesh = square()
+                mesh.positions = mesh.positions.astype(np.longdouble)
+                mesh.attributes['TEXCOORD_0'] = mesh.attributes['TEXCOORD_0'].astype(np.longdouble)
+                points = mesh.attributes['TEXCOORD_0'] if translate_uv else mesh.positions
+                points[:, 0] += 2**53
+                with self.assertRaises(RigError) as error:
+                    inspect_uvs(mesh)
+                self.assertEqual(error.exception.report['code'], 'UV_INVALID')
+
+    def test_subnormal_stretch_median(self):
+        s = 2.**-1074
+        mesh = square()
+        mesh.attributes['TEXCOORD_0'] = np.array([[0., 0.], [1.25, 0.], [0., s], [2.25, 0.]])
+        self.assertEqual(inspect_uvs(mesh)['area_stretch'],
+                         {'min': s, 'median': 2*s, 'max': 2*s})
+        # The same rounded endpoints can also have a median that rounds down.
+        mesh.attributes['TEXCOORD_0'][[1, 3], 0] = [1.125, 1.625]
+        self.assertEqual(inspect_uvs(mesh)['area_stretch']['median'], s)
+
     def test_large_finite_stretch_serializes(self):
         mesh = square()
         mesh.positions *= 1e-154

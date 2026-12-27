@@ -82,7 +82,9 @@ returning a structured resource diagnostic before Python recursion limits.
 `rig_import.load_character_model` and emits a JSON report for each mesh. The
 Python API `uv_diagnostics.inspect_uvs(mesh, texture_resolution=(1024, 1024))`
 accepts the native indexed mesh and a positive integer width and height. It is
-read-only and reports missing `TEXCOORD_0` explicitly. Each island comprises
+read-only and reports missing `TEXCOORD_0` explicitly. Integer positions and UVs
+retain their full precision. Extended-precision floating coordinates that cannot
+be represented exactly as Python floats produce `UV_INVALID`. Each island comprises
 triangles connected by shared indexed edges; its bounds include their referenced
 vertices. The out-of-range ratio is the fraction of referenced vertices with a
 coordinate outside the inclusive unit square.
