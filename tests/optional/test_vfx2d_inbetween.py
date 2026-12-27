@@ -170,6 +170,29 @@ class InbetweenTests(unittest.TestCase):
         np.testing.assert_array_equal(alpha.sum(axis=0), np.ones(8))
         np.testing.assert_array_equal(alpha.sum(axis=1), [0, 0, 0, 4, 4, 0, 0, 0])
 
+    def test_fractional_minor_axis_preserves_each_stroke_position(self):
+        for transpose in (False, True):
+            with self.subTest(transpose=transpose):
+                a = Image.new('RGBA', (16, 2))
+                b = Image.new('RGBA', (16, 2))
+                ImageDraw.Draw(a).line((0, 0, 7, 0), fill=(40, 30, 20, 1))
+                ImageDraw.Draw(b).line((8, 1, 15, 1), fill=(40, 30, 20, 1))
+                if transpose:
+                    a, b = a.transpose(Image.Transpose.TRANSPOSE), b.transpose(Image.Transpose.TRANSPOSE)
+                alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[:, :, 3]
+                coverage = alpha.sum(axis=1 if transpose else 0)
+                np.testing.assert_array_equal(coverage, [0]*4 + [1]*8 + [0]*4)
+                self.assertEqual(int(alpha.sum()), 8)
+
+    def test_stationary_antialiased_edge_without_alignment(self):
+        a = Image.new('RGBA', (2, 1))
+        a.putpixel((0, 0), (20, 30, 40, 255))
+        a.putpixel((1, 0), (40, 50, 60, 127))
+        b = a.copy()
+        b.putpixel((1, 0), (60, 70, 80, 127))
+        result = vfx2d_inbetween.interpolate(a, b, .5, align_centroids=False)
+        self.assertEqual(result.getpixel((1, 0)), (50, 60, 70, 127))
+
     def test_disabling_alignment_does_not_move_matching_masks(self):
         a = Image.new('RGBA', (8, 8))
         b = Image.new('RGBA', (8, 8))

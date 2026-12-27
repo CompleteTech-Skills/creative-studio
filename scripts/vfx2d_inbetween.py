@@ -113,8 +113,9 @@ def interpolate(a, b, t, align_centroids=True):
         bounds.append((ys.min(), ys.max() + 1, xs.min(), xs.max() + 1))
     y0, y1, x0, x1 = bounds[0]
     v0, v1, u0, u1 = bounds[1]
-    translated = (align_centroids and (y1-y0, x1-x0) == (v1-v0, u1-u0)
-                  and np.array_equal(masks[0][y0:y1, x0:x1], masks[1][v0:v1, u0:u1]))
+    translated = (np.array_equal(masks[0], masks[1]) or
+                  (align_centroids and (y1-y0, x1-x0) == (v1-v0, u1-u0)
+                   and np.array_equal(masks[0][y0:y1, x0:x1], masks[1][v0:v1, u0:u1])))
 
     centers = [(np.nonzero(mask)[1].mean(), np.nonzero(mask)[0].mean()) for mask in masks]
     target = tuple((1-t)*centers[0][i] + t*centers[1][i] for i in (0, 1))
@@ -153,10 +154,17 @@ def interpolate(a, b, t, align_centroids=True):
     output = np.empty((h, w, 4), dtype=np.uint8)
     output[:, :, :3] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
     if translated:
-        # Traverse along the motion so each stationary row or column keeps
-        # its coverage. Round only the remainders: ties to even on full
+        # Traverse along the fractional shift when only one axis has one;
+        # otherwise follow the larger displacement. Round only remainders:
+        # ties to even on full
         # sums could turn an exact 255 into a difference of 256.
-        order = 'F' if abs(v0 - y0) > abs(u0 - x0) else 'C'
+        shift_x, shift_y = t * (u0 - x0), t * (v0 - y0)
+        fractional_x = not math.isclose(shift_x, round(shift_x), rel_tol=0, abs_tol=1e-9)
+        fractional_y = not math.isclose(shift_y, round(shift_y), rel_tol=0, abs_tol=1e-9)
+        if fractional_x != fractional_y:
+            order = 'F' if fractional_y else 'C'
+        else:
+            order = 'F' if abs(v0 - y0) > abs(u0 - x0) else 'C'
         values = np.clip(alpha, 0, 255).ravel(order=order)
         whole = np.floor(values)
         # Include the whole total parity so half-unit totals round to even.
