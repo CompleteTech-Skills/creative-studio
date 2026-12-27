@@ -65,6 +65,20 @@ class PointCloudICPTests(unittest.TestCase):
         np.testing.assert_array_equal(indices, [0])
         np.testing.assert_array_equal(distances, [1])
 
+    def test_near_homogeneous_start_does_not_distort_transform(self):
+        source = np.array([[x, y, 0.] for x in (-10000., 10000.)
+                           for y in (-10000., 10000.)])
+        target = source + [0, 0, 1000000.]
+        initial = np.eye(4)
+        initial[3, 0] = 5e-11
+        result = pointcloud_icp.register(source, target, initial_transform=initial,
+                                         max_iterations=1)
+        error = source @ result.transform[:3, :3].T + result.transform[:3, 3] - target
+        actual_rmse = np.sqrt(np.mean(np.sum(error * error, axis=1)))
+        self.assertAlmostEqual(actual_rmse, result.rmse_history[0], places=9)
+        np.testing.assert_array_equal(result.transform[3], [0, 0, 0, 1])
+        self.assertEqual(initial[3, 0], 5e-11)
+
 
 if __name__ == '__main__':
     unittest.main()

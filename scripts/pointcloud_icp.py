@@ -91,6 +91,8 @@ def register(source, target, *, initial_transform=None, trim_quantile=1.0,
                 or not np.isclose(np.linalg.det(transform[:3, :3]), 1, rtol=0, atol=1e-10)
                 or np.any(np.abs(transform[:3, 3]) > 1e6)):
             raise ValueError('initial_transform must be a bounded proper rigid 4x4 matrix')
+        # Accepted roundoff in the homogeneous row must not affect composition.
+        transform[3] = [0, 0, 0, 1]
 
     history = []
     converged = False
