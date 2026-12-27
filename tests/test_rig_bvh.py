@@ -107,6 +107,21 @@ class BvhTests(unittest.TestCase):
                 self.assertEqual(error.exception.report['code'], 'BVH_MOTION')
                 self.assertLess(peak, len(data) * 3 + 500_000)
 
+    def test_end_site_limit_is_shared_across_hierarchy(self):
+        site = b'End Site { OFFSET 0 0 0 } '
+        root = b'HIERARCHY ROOT R { OFFSET 0 0 0 CHANNELS 1 Xposition '
+        child = b'JOINT C { OFFSET 0 0 0 CHANNELS 0 ' + site + b'} '
+        motion = b'}\nMOTION\nFrames: 1\nFrame Time: 1\n0\n'
+        with patch('rig_bvh.MAX_END_SITES', 2):
+            for hierarchy in (site * 2, site + child):
+                with self.subTest(hierarchy=hierarchy):
+                    clip = self.read(root + hierarchy + motion)
+                    self.assertEqual(sum(len(j.end_sites) for j in clip.joints), 2)
+                    # An invalid offset proves the limit is checked before parsing it.
+                    with self.assertRaises(RigError) as error:
+                        self.read(root + hierarchy + b'End Site { OFFSET bad 0 0 } ' + motion)
+                    self.assertEqual(error.exception.report['code'], 'BVH_LIMIT')
+
     def test_motion_line_endings_and_trailing_whitespace(self):
         clip = self.read(BVH.replace(b'\n', b'\r\n') + b' \t\r\n\n')
         self.assertEqual(len(clip.times), 2)

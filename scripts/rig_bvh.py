@@ -19,6 +19,7 @@ from rig_math import axis_angle, matrix_quaternion, qinverse, qmul, quaternion
 MAX_BYTES = 32 * 1024 * 1024
 MAX_DEPTH = 32
 MAX_JOINTS = 256
+MAX_END_SITES = 256
 MAX_FRAMES = 250_000
 # Bounds both incoming channel samples and decoded per-joint motion storage.
 MAX_SAMPLES = 2_000_000
@@ -96,8 +97,10 @@ def read_bvh(data: bytes, *, source_unit: str, source_basis) -> BvhMotion:
 
     joints = []
     names = set()
+    end_site_count = 0
 
     def joint(parent, depth):
+        nonlocal end_site_count
         require(depth <= MAX_DEPTH and len(joints) < MAX_JOINTS, 'BVH_LIMIT', 'Hierarchy exceeds its depth or joint limit.')
         name = token()
         require(name not in names and name not in ('{', '}'), 'BVH_HEADER', 'Joint names must be unique.')
@@ -121,6 +124,8 @@ def read_bvh(data: bytes, *, source_unit: str, source_basis) -> BvhMotion:
                 joint(index, depth + 1)
             elif next_token == 'End':
                 require(depth + 1 <= MAX_DEPTH, 'BVH_LIMIT', 'Hierarchy exceeds its depth limit.')
+                require(end_site_count < MAX_END_SITES, 'BVH_LIMIT', 'Hierarchy exceeds its End Site limit.')
+                end_site_count += 1
                 expect('Site')
                 expect('{')
                 ends.append(offset())
