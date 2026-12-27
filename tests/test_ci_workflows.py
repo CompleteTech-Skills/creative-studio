@@ -11,6 +11,13 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_compositor_cancels_superseded_runs_and_limits_job_time(self):
+        text = WORKFLOWS['vfx-compositor.yml']
+        self.assertIn('concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n'
+                      '  cancel-in-progress: true\n', text)
+        job = text.split('\n  compositor:\n', 1)[1]
+        self.assertRegex(job, r'(?m)^    timeout-minutes: [1-9]\d*$')
+
     def test_no_workflow_repeats_a_merge(self):
         for name, text in WORKFLOWS.items():
             with self.subTest(name=name):
