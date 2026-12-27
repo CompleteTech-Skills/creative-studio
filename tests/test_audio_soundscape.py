@@ -68,10 +68,13 @@ class SoundscapeTests(unittest.TestCase):
         base = dict(kind='wind', duration=1, sample_rate=8000, channels=1,
                     seed=1, overlap=0.1)
         for changes in (dict(kind='surf'), dict(duration=0), dict(duration=61),
+                        dict(duration=10**400),
                         dict(duration=float('nan')), dict(sample_rate=0),
                         dict(sample_rate=8000.5), dict(channels=3), dict(seed=1.5),
                         dict(overlap=0), dict(overlap=0.5), dict(overlap=1),
                         dict(overlap=0.00025), dict(overlap=0.009),
+                        dict(overlap=1e308), dict(overlap=10**400),
+                        dict(overlap=float('nan')), dict(overlap=0.49999),
                         dict(overlap=float('inf'))):
             with self.subTest(changes=changes):
                 with self.assertRaises(ValueError):

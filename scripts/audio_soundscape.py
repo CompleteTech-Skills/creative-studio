@@ -20,7 +20,7 @@ def synthesize_wav(kind, *, duration, sample_rate, channels, seed, overlap=0.1):
     if kind not in ('wind', 'rain'):
         raise ValueError('kind must be wind or rain')
     if (isinstance(duration, bool) or not isinstance(duration, (int, float))
-            or not math.isfinite(duration) or not 0 < duration <= 60):
+            or not 0 < duration <= 60):
         raise ValueError('duration must be finite and between 0 and 60 seconds')
     if type(sample_rate) is not int or not 8000 <= sample_rate <= 96000:
         raise ValueError('sample_rate must be an integer from 8000 to 96000')
@@ -32,8 +32,8 @@ def synthesize_wav(kind, *, duration, sample_rate, channels, seed, overlap=0.1):
     if not 4 <= frames <= 2880000:
         raise ValueError('requested frame count is outside the supported range')
     if (isinstance(overlap, bool) or not isinstance(overlap, (int, float))
-            or not math.isfinite(overlap) or overlap <= 0):
-        raise ValueError('overlap must be positive and finite')
+            or not 0 < overlap < duration):
+        raise ValueError('overlap must be positive and shorter than the loop')
     fade = round(overlap * sample_rate)
     if fade < (sample_rate + 99) // 100 or 2 * fade >= frames:
         raise ValueError('overlap must cover at least 10 ms and be less than half the loop')
