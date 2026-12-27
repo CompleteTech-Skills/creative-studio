@@ -84,14 +84,20 @@ def transfer_weights(garment_positions, body_positions, triangles, joint_indices
         best_bary = None
         best_exact = None
         for start in range(0, len(faces), chunk_size):
-            face = faces[start:start + chunk_size]
+            # Canonical corner order also makes floating-point classification
+            # and projection independent of the input winding.
+            face = np.sort(faces[start:start + chunk_size], axis=1)
             a, b, c = (body[face[:, k]] for k in range(3))
             ab, ac = b-a, c-a
             aa = np.einsum('ij,ij->i', ab, ab)
             bb = np.einsum('ij,ij->i', ac, ac)
             abac = np.einsum('ij,ij->i', ab, ac)
-            det = aa*bb-abac*abac
-            usable = det > 1e-14 * aa * bb
+            normal = np.cross(ab, ac)
+            det = np.einsum('ij,ij->i', normal, normal)
+            bc = c-b
+            longest = np.maximum(np.maximum(aa, bb), np.einsum('ij,ij->i', bc, bc))
+            cutoff = 1e-14 * longest * longest
+            usable = det > cutoff
             if not usable.any():
                 continue
             # Minimize over each edge and, when inside, the projected plane.
@@ -115,9 +121,8 @@ def transfer_weights(garment_positions, body_positions, triangles, joint_indices
             projected = np.einsum('nki,nij->nkj', bary, body[face])
             distance = np.sum((projected-point)**2, axis=2)
             # The plane distance avoids reconstruction error for interior points.
-            normal = np.cross(ab, ac)
             height = np.einsum('ij,ij->i', ap, normal)
-            normal_sq = np.einsum('ij,ij->i', normal, normal)
+            normal_sq = det
             distance[:, 3] = np.divide(height*height, normal_sq,
                                        out=np.full(len(face), np.inf), where=normal_sq > 0)
             distance[~usable, :] = np.inf
@@ -137,13 +142,15 @@ def transfer_weights(garment_positions, body_positions, triangles, joint_indices
                     best_vertices, best_bary = face[f], exact_bary
         if best_vertices is None:
             # No usable triangles: scan all body vertices, ties favoring the first.
+            exact_point = tuple(Fraction.from_float(float(x)) for x in point)
             for start in range(0, len(body), chunk_size):
-                distance = np.sum((body[start:start+chunk_size]-point)**2, axis=1)
-                nearest = int(np.argmin(distance))
-                if distance[nearest] < best_distance:
-                    best_distance = distance[nearest]
-                    best_vertices = np.array([start+nearest])
-                    best_bary = np.array([1.])
+                for offset, vertex in enumerate(body[start:start+chunk_size]):
+                    distance = sum((Fraction.from_float(float(x)) - p)**2
+                                   for x, p in zip(vertex, exact_point))
+                    if best_exact is None or distance < best_exact:
+                        best_exact = distance
+                        best_vertices = np.array([start+offset])
+                        best_bary = np.array([1.])
         combined = {}
         for vertex, factor in zip(best_vertices, best_bary):
             for joint, weight in zip(indices[vertex], weights[vertex]):

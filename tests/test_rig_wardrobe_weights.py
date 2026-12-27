@@ -50,9 +50,32 @@ class WardrobeWeightsTests(unittest.TestCase):
         large_i, large_w = transfer_weights([[.2, .2, 1]], body, faces, indices, weights, chunk_size=100)
         np.testing.assert_array_equal(large_i, i)
         np.testing.assert_allclose(large_w, w)
-        i, w = transfer_weights([[.5, 0, 0]], body, [[0, 1, 1]], indices, weights, chunk_size=1)
+        distinct = np.arange(len(body)).reshape(-1, 1)
+        i, w = transfer_weights([[.5, 0, 0]], body, [[0, 1, 1]], distinct, weights, chunk_size=1)
         self.assertEqual(i[0, 0], 0)  # equal distance: lowest body vertex index
         self.assertEqual(w[0, 0], 1)
+
+    def test_thin_triangle_is_consistent_for_all_corner_orders(self):
+        body = np.array([[0., 0, 0], [1, 0, 0], [1, 1e-8, 0]])
+        for face in ([0, 1, 2], [1, 2, 0], [2, 0, 1],
+                     [0, 2, 1], [2, 1, 0], [1, 0, 2]):
+            with self.subTest(face=face):
+                i, w = transfer_weights([[.25, 0, 0]], body, [face],
+                                        np.arange(3).reshape(-1, 1), np.ones((3, 1)))
+                self.assertEqual(i[0, 0], 0)
+                self.assertEqual(w[0, 0], 1)
+
+    def test_fallback_exact_distances_and_ties_across_chunks(self):
+        t = 3 * 2**-28
+        cases = [([[1, 2**-28, 0], [1, 0, 0]], 1),
+                 ([[1, t, t], [t, t, 1]], 0)]
+        for body, expected in cases:
+            for size in (1, 2):
+                with self.subTest(body=body, size=size):
+                    i, w = transfer_weights([[0, 0, 0]], body, [], [[0], [1]],
+                                            [[1], [1]], chunk_size=size)
+                    self.assertEqual(i[0, 0], expected)
+                    self.assertEqual(w[0, 0], 1)
 
     def test_overlapping_faces_use_first_for_exact_ties(self):
         body = np.array([[0., 0, 0], [22, 0, 0], [0, 22, 0],
