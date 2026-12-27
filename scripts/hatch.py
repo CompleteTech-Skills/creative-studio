@@ -317,14 +317,16 @@ def job_for(data, name):
     raise ValueError('unknown job ' + str(name))
 
 
-def inputs(root, job, *, profile=None):
+def inputs(root, job, *, profile=None, request=None):
     root = Path(root).resolve()
     if profile is None:
         profile = load_profile(root / 'profile.json')
     paths = ['pet_request.json']
     if not job.get('import_receipt'):
         paths.append(job['prompt_file'])
-    discovery = input_json(root / 'pet_request.json').get('brand_discovery_path')
+    if request is None:
+        request = input_json(root / 'pet_request.json')
+    discovery = request.get('brand_discovery_path')
     if discovery:
         paths.append(discovery)
     if job.get('retry_prompt_file') and not job.get('import_receipt'):
@@ -651,13 +653,14 @@ def claim(root, data, name):
             'attachment_rules': 'View local inputs before editing. Attach every input using referenced_image_paths when all are local; otherwise num_last_images_to_include (max 5). Never use both. A brand-new text-only base omits both.',
             'output_rules': 'Follow installed imagegen skill, including image output; return selected source and QA note. Do not mutate manifests.'}
 
-def select_base(root, data, source_origin=None, *, profile=None):
+def select_base(root, data, source_origin=None, *, profile=None, request=None):
     """Calibrate from the actual selected image, never a text-only fallback guess."""
     root = Path(root).resolve()
     from prepare_pet_run import CHROMA_KEY_CANDIDATES, parse_hex_color, regenerate_prompts
     from extract_strip_frames import mask_background, pixels
     path = root / 'references/canonical-base.png'
-    request = input_json(root / 'pet_request.json')
+    if request is None:
+        request = input_json(root / 'pet_request.json')
     if profile is None:
         profile = load_profile(root / 'profile.json')
     with Image.open(path) as opened:
@@ -1683,7 +1686,7 @@ def main():
     for flag in ('job', 'token', 'source', 'receipt', 'destination', 'package-path', 'out'):
         p.add_argument('--' + flag)
     p.add_argument('--note', default='')
-    for flag in ('test-destination', 'fixture-mode', 'fixture', 'replace-inputs', 'apply', 'approve-mirror', 'accept-color-warning'):
+    for flag in ('test-destination', 'fixture-mode', 'fixture', 'replace-inputs', 'apply', 'approve-mirror', 'accept-color-warning', 'onion-skin'):
         p.add_argument('--' + flag, action='store_true')
     p.add_argument('--mode', choices=['repair', 'minimal-delivery'], default='repair')
     p.add_argument('--pet-name', default='')
@@ -1774,7 +1777,7 @@ def main():
                 elif args.command == 'review-template': result = review_template(root, data)
                 elif args.command == 'review-ui':
                     from review_ui import build_review
-                    result = build_review(root, data, args.destination)
+                    result = build_review(root, data, args.destination, onion_skin=args.onion_skin)
                 elif args.command == 'archive':
                     from portable_runs import archive_run
                     result = archive_run(root, data, args.destination)
