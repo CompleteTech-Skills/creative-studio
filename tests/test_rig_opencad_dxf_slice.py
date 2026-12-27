@@ -34,6 +34,23 @@ def records(text):
 
 
 class SliceTests(unittest.TestCase):
+    def test_near_apex_nonzero_coordinates_and_extreme_endpoints(self):
+        faces = np.array([(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
+        cases = [
+            ([(1, 1, -1), (-1, 1, -1), (1, -1, -1), (1, 1, 0)],
+             -(2**-54), {(1., 1.), (1. - 2**-53, 1.), (1., 1. - 2**-53)}),
+            ([(1e308, 1e308, -1e308), (-1e308, 1e308, -1e308),
+              (1e308, -1e308, -1e308), (1e308, 1e308, 1e308)],
+             0., {(1e308, 1e308), (0., 1e308), (1e308, 0.)}),
+        ]
+        for vertices, z, expected in cases:
+            vertices = np.array(vertices, float)
+            for order in ([0, 1, 2, 3], [3, 0, 1, 2]):
+                with self.subTest(z=z, order=order):
+                    geometry = Geometry([Mesh('tetra', vertices[order], np.argsort(order)[faces])])
+                    loop, = slice_geometry(geometry, z)
+                    self.assertEqual(set(loop), expected)
+
     def test_slice_near_apex_with_either_index_order(self):
         vertices = np.array([(0, 0, -1), (1, 0, -1), (0, 1, -1), (0, 0, 0)], float)
         faces = np.array([(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])

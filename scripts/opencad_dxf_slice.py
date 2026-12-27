@@ -45,11 +45,25 @@ def slice_geometry(geometry, z):
             key = ('e', a, b)
             if key not in nodes:
                 p, q = positions[a], positions[b]
-                # Compute the small weight directly, before it can round away.
-                if abs(z - q[2]) < abs(z - p[2]):
+                pz, qz = float(p[2]), float(q[2])
+                # Scale only when the Z span would overflow.
+                if not math.isfinite(qz - pz):
+                    pz, qz, cut = pz / 2, qz / 2, z / 2
+                else:
+                    cut = z
+                if abs(cut - qz) < abs(cut - pz):
                     p, q = q, p
-                t = (z - p[2]) / (q[2] - p[2])
-                nodes[key] = tuple(map(float, p[:2] * (1 - t) + q[:2] * t))
+                    pz, qz = qz, pz
+                t = (cut - pz) / (qz - pz)
+                coords = []
+                for pv, qv in zip(p[:2], q[:2]):
+                    pv, qv = float(pv), float(qv)
+                    delta = qv - pv
+                    # The difference form retains small changes near p; use
+                    # a weighted sum when opposite extremes overflow delta.
+                    coords.append(pv + t * delta if math.isfinite(delta)
+                                  else pv * (1 - t) + qv * t)
+                nodes[key] = tuple(coords)
             return key
 
         def add(a, b):
