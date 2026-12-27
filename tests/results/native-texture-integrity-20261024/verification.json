@@ -164,8 +164,8 @@
       "sha256": "31e205290a798dacc36529b0b0c4391079bfd816ce54fae982984affd57d7be0"
     },
     "tests/results/native-texture-integrity-20261024/png-corrected-frozen-inputs.json": {
-      "bytes": 71469,
-      "sha256": "c92e146e4bee9b7c204d2c28d7139adf40f978eefa35cabef094ef907da7d70d"
+      "bytes": 71459,
+      "sha256": "1d2cdfaac0144557b63bd4c9a428acb44ee3c96d159cc2ff3aef24adb9f7eff6"
     },
     "tests/results/native-texture-integrity-20261024/png-corrected-regression.log": {
       "bytes": 7619,
@@ -173,7 +173,7 @@
     },
     "tests/results/native-texture-integrity-20261024/png-corrected-verification.json": {
       "bytes": 7279,
-      "sha256": "04eb1e796f7b8d69be6147d34f5d7e628b1c424f81c6c9664e856899706234b5"
+      "sha256": "f9fb7c92c65e28c59fc5ce9dca9029323056e306334ea74595d49ca7b052a534"
     },
     "tests/results/native-texture-integrity-20261024/regression.log": {
       "bytes": 7073,

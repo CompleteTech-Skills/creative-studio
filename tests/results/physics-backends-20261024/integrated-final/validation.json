@@ -32,7 +32,7 @@
     "tests/results/physics-backends-20261024/integrated-final/pybullet-cache.json": "088a946f14895b4b93d5a02a52a21d43505767b0c245483dd333bc5dda1901c7",
     "tests/results/physics-backends-20261024/integrated-final/blender-cache.json": "56f0d01bb801219a448f42c6e6334b71c1016c7eb303efd4af39b68c835440bb",
     "tests/results/physics-backends-20261024/integrated-final/scene.log": "eb3943696f7f984d20ab03e31001308b5e254ae84ec386612168ea775a49a49d",
-    "tests/results/physics-backends-20261024/integrated-final/lifecycle-contention.log": "0ae965049ec7e25423dfa1f70df7cee0a85f3aa7ea5ec5cff9415f58702a156f",
+    "tests/results/physics-backends-20261024/integrated-final/lifecycle-contention.log": "e2e62d459559352670abcfdeb64f9d8336d8aab4192a6e693fdb48466f10634d",
     "tests/results/physics-backends-20261024/integrated-final/lifecycle.log": "f9984fe504c97840b36d4d583ea9e30283be99e19d5a733f9843c690e42b768f"
   }
 }

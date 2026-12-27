@@ -11,7 +11,7 @@
     "scripts/generate_schemas.py": "6912fa15e6f5a812152684d21ce136a5a5c86299bce64b62831ee4546dff9f5a"
   },
   "tests": {
-    "command": "PYTHONPATH=scripts:tests /home/complete/.cache/hatch-fleet/rig-py312/bin/python -m unittest test_director_graph test_director_capabilities test_rig_director_capabilities test_rig_compatibility -v",
+    "command": "PYTHONPATH=scripts:tests <cache-dir>/hatch-fleet/rig-py312/bin/python -m unittest test_director_graph test_director_capabilities test_rig_director_capabilities test_rig_compatibility -v",
     "count": 41,
     "seconds": 10.142,
     "status": "passed",
@@ -20,11 +20,11 @@
     "log_sha256": "ade72bed60588a9878752f2e6bc4e1e07b7bef442a01e86f4580d3182fe59b06"
   },
   "generated_schema_check": {
-    "command": "/home/complete/.cache/hatch-fleet/rig-py312/bin/python scripts/generate_schemas.py --check",
+    "command": "<cache-dir>/hatch-fleet/rig-py312/bin/python scripts/generate_schemas.py --check",
     "exit_code": 0
   },
   "demonstration": {
-    "command": "/home/complete/.cache/hatch-fleet/rig-py312/bin/python scripts/demonstrate_director_graph.py --destination /home/complete/.cache/hatch-coordination-20261112/director26-release-proof",
+    "command": "<cache-dir>/hatch-fleet/rig-py312/bin/python scripts/demonstrate_director_graph.py --destination <cache-dir>/hatch-coordination-20261112/director26-release-proof",
     "exit_code": 0,
     "native_obj_probe_executed": true,
     "production_jobs_executed": false,

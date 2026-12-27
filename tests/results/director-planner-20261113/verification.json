@@ -3,7 +3,7 @@
   "scope": "restricted-intent-planner",
   "source_sha256": "a7115826c768bcc7539abf626a5e1ef2e3f79f4ee23a407cb82a18f64c11708f",
   "tests": {
-    "command": "PYTHONPATH=scripts:tests /home/complete/.cache/hatch-fleet/rig-py312/bin/python -m unittest test_director_planner test_director_capabilities test_rig_director_capabilities test_rig_compatibility -v",
+    "command": "PYTHONPATH=scripts:tests <cache-dir>/hatch-fleet/rig-py312/bin/python -m unittest test_director_planner test_director_capabilities test_rig_director_capabilities test_rig_compatibility -v",
     "count": 29,
     "seconds": 6.88,
     "result": "PASS",
