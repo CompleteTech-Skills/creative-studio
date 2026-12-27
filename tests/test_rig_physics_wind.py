@@ -44,6 +44,17 @@ class WindTests(unittest.TestCase):
             self.assertAlmostEqual(v[0], 0)
             self.assertLess(v[2], 0)
 
+    def test_vortex_translated_fractional_axis_and_resolvable_offsets(self):
+        args = dict(direction=(1, 3, 7), center=(100, 100, 100), speed=4, time=0)
+        self.assertEqual(sample_wind('radial_vortex', position=(100.1, 100.3, 100.7),
+                                     **args), (0, 0, 0))
+        v = sample_wind('radial_vortex', position=(100.100001, 100.3, 100.7), **args)
+        self.assertAlmostEqual(math.hypot(*v), 4)
+        # Rounding along the axis must not hide a transverse displacement.
+        v = sample_wind('radial_vortex', position=(1e16, 1e-6, 0), time=0,
+                        direction=(1, 0, 0), center=(1e16, 0, 0), speed=4)
+        self.assertAlmostEqual(math.hypot(*v), 4)
+
     def test_smooth_seeded_variation_and_spatial_change(self):
         for kind in ('gusting_wind', 'turbulence_noise'):
             args = dict(direction=(1, 2, 3), speed=3, amplitude=2, period=4, seed=71)
