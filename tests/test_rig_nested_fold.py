@@ -222,6 +222,27 @@ class NestedFoldTests(unittest.TestCase):
         self.assertLessEqual(result.iterations, declaration['iterations'])
         self.assertLessEqual(result.residual_m, declaration['tolerance'])
 
+    def test_travelled_match_uses_world_residual_and_active_pole_cutoff(self):
+        skeleton = chain_skeleton(4)
+        pose = neutral_pose(skeleton)
+        pose['bones']['b0'] = dict(translation=[8, 0, 0])
+        pose['bones']['b1'] = dict(translation=[0, -1.000001, 0])
+        pose['bones']['b2'] = dict(translation=[.001, 1.000001, 0])
+        pose['bones']['b3'] = dict(translation=[.999, 0, 0])
+        declaration = chain(4)
+        declaration['pole'] = [0, -1, 0]
+        controls = match_fk_to_ik(skeleton, pose, declaration)
+        result = solve_ik(skeleton, pose, declaration, controls['target'], contact_pose=pose)
+        self.assertTrue(result.converged, result.report())
+        self.assertEqual(result.iterations, 0)
+        self.assertEqual(result.residual_m, 0.)
+        # The second pole projection is resolved at the ordinary cutoff
+        # but must use FABRIK's fallback at the larger cutoff.
+        result = solve_ik(skeleton, pose, declaration, **controls, pole_cutoff=1e-5)
+        self.assertGreater(result.iterations, 0)
+        self.assertGreater(np.linalg.norm(evaluate_fk(skeleton, result.pose)['b2'][:3, 3]
+                                          - evaluate_fk(skeleton, pose)['b2'][:3, 3]), 1.)
+
     def test_sub_cutoff_pole_projection_uses_fabrik_fallback(self):
         skeleton = chain_skeleton(4)
         pose = neutral_pose(skeleton)
