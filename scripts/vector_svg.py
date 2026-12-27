@@ -1103,7 +1103,7 @@ class _Builder:
             raise _InvalidClip('unsupported condition')
         if remaining <= 0:
             raise _ClipDepthExceeded
-        matrix, origin = self.matrix(element, own)
+        matrix, origin = self.matrix(element, own, in_clip=True)
         nested, height = self.clip_reference(own['clip-path'], remaining - 1)
         if root or element.tag in GROUPS:
             children = []
@@ -1136,14 +1136,25 @@ class _Builder:
             self.omit('clip-path', element)
             return None
 
-    def matrix(self, element, own):
+    def matrix(self, element, own, *, in_clip=False):
         """Return the element's transform and its explicit transform-origin in the parent's space."""
         line, matrix = element.line, _transform(element.attributes.get('transform', ''), element.line)
-        if own['transform-box'].lower() != 'view-box':
+        # Validate the transform and origin before omitting a clip for its reference box.
+        origin = self.transform_origin(own['transform-origin'], line)
+        box = own['transform-box'].lower()
+        if in_clip and box in ('fill-box', 'stroke-box', 'content-box', 'border-box'):
+            raise _InvalidClip('unsupported transform box')
+        if box != 'view-box':
             _fail('SVG_TRANSFORM', 'Only transform-box: view-box is supported.', line)
-        if own['transform-origin'] is None:
-            return matrix, None
-        words = re.findall(r'[^\s,]+', own['transform-origin'].lower(), re.ASCII)
+        if origin is not None:
+            x, y = origin
+            matrix = _multiply(_multiply((1.0, 0.0, 0.0, 1.0, x, y), matrix), (1.0, 0.0, 0.0, 1.0, -x, -y))
+        return matrix, origin
+
+    def transform_origin(self, text, line):
+        if text is None:
+            return None
+        words = re.findall(r'[^\s,]+', text.lower(), re.ASCII)
         if not words:
             _fail('SVG_TRANSFORM', 'transform-origin is not valid.', line)
         if len(words) == 1:
@@ -1155,8 +1166,7 @@ class _Builder:
         if len(words) != 2 or words[0] in ('top', 'bottom') or words[1] in ('left', 'right'):
             _fail('SVG_TRANSFORM', 'transform-origin is not valid.', line)
         keywords = dict(left='0%', top='0%', center='50%', right='100%', bottom='100%')
-        x, y = (_to_pixels(keywords.get(word, word), line, size) for word, size in zip(words, self.size))
-        return _multiply(_multiply((1.0, 0.0, 0.0, 1.0, x, y), matrix), (1.0, 0.0, 0.0, 1.0, -x, -y)), (x, y)
+        return tuple(_to_pixels(keywords.get(word, word), line, size) for word, size in zip(words, self.size))
 
     def node(self, element, parent, layer_style=None):
         if element.namespace != SVG_NS or not (element.tag in GROUPS or element.tag in SHAPES or element.tag in OMITTED_ELEMENTS):

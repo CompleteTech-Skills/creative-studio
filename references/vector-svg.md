@@ -86,7 +86,9 @@ Local `clip-path="url(#id)"` references on shapes and groups draw clip paths in 
 Clip silhouettes are combined, and nested clips intersect at the same sampling resolution as fills.
 Transforms and `clip-rule` apply. Empty clips hide their contents. Missing, cyclic and non-clip
 references, object-bounding-box units, text, `use` and CSS shapes in clips are reported as
-unsupported. Root clips are also unsupported.
+unsupported. If a clip uses `fill-box`, `stroke-box`, `content-box` or `border-box` for
+`transform-box`, each layer that references it reports `clip-path`. Malformed transforms
+still stop inspection. Root clips are also unsupported.
 
 Gradients, patterns, masks, filters, blend modes, dashes, markers, text, images, `use`,
 `switch`, nested `svg`, `paint-order`, `vector-effect`, conditional attributes and a transform on the

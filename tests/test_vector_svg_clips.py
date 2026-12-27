@@ -156,6 +156,30 @@ class ClipTests(unittest.TestCase):
         self.assertEqual(image.getpixel((3, 3))[3], 0)
         self.assertEqual(image.getpixel((7, 1))[3], 0)
 
+    def test_clip_transform_boxes_in_nested_definitions(self):
+        for definition in ('<clipPath id="c" transform-box="stroke-box"/>',
+                           '<clipPath id="c"><g style="transform-box:content-box"/></clipPath>',
+                           '<clipPath id="c"><circle class="box" r="4"/></clipPath>'):
+            with self.subTest(definition=definition):
+                doc = document('<style>.box {transform-box:BORDER-BOX}</style>'
+                               f'<defs>{definition}<clipPath id="outer" clip-path="url(#c)"/></defs>'
+                               '<g id="a" clip-path="url(#outer)"/><rect id="b" clip-path="url(#c)"/>')
+                self.assertEqual([(item.feature, item.layer) for item in omitted(doc)],
+                                 [('clip-path', 'a'), ('clip-path', 'b')])
+
+    def test_clip_transform_errors_remain_fatal(self):
+        from rig_errors import RigError
+        for attr, code in (('transform-box="invalid"', 'SVG_TRANSFORM'),
+                           ('transform-box="fill-box" transform="rotate()"', 'SVG_TRANSFORM'),
+                           ('transform-box="fill-box" transform-origin="left left"', 'SVG_TRANSFORM'),
+                           ('transform="scale(1000000) scale(1000000) scale(10)"', 'SVG_TRANSFORM'),
+                           ('transform="translate(1000001)"', 'SVG_NUMBER'),
+                           ('transform-box="' + 'x' * 2049 + '"', 'SVG_LIMIT')):
+            with self.subTest(attr=attr), self.assertRaises(RigError) as caught:
+                document(f'<defs><clipPath id="c"><rect {attr}/></clipPath></defs>'
+                         '<rect clip-path="url(#c)"/>')
+            self.assertEqual(caught.exception.report['code'], code)
+
     def test_bad_references_are_reported(self):
         for defs, ref in [('', 'missing'), ('<rect id="x"/>', 'x'), ('<clipPath id="a" clip-path="url(#b)"/><clipPath id="b" clip-path="url(#a)"/>', 'a'), ('<clipPath id="x"><text>hi</text></clipPath>', 'x'), ('<clipPath id="x" clipPathUnits="objectBoundingBox"/>', 'x')]:
             with self.subTest(ref=ref, defs=defs):
