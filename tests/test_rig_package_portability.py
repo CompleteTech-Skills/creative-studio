@@ -10,7 +10,11 @@ import zipfile
 
 from rig_test_helpers import fixture
 import rig_package
-from rig_errors import RigError
+import rig_api
+from rig_errors import RigError, atomic_json, sha256, timestamp
+from rig_models import rig_signature, save_geometry
+from rig_review import apply_review
+from rig_validation import REVIEW_DIMENSIONS
 
 
 class PackagePortabilityTests(unittest.TestCase):
@@ -34,6 +38,45 @@ class PackagePortabilityTests(unittest.TestCase):
                 inventory['files'].append(dict(path=name, sha256=hashlib.sha256(data).hexdigest(), bytes=len(data)))
             dst.writestr('inventory.json', json.dumps(inventory))
         return result
+
+    def test_pack_reports_invalid_sampler(self):
+        rig = self.rig
+        rig.geometry.samplers.append(None)
+        # Write a hash-matched bundle with invalid metadata.
+        with patch('rig_models.validate_geometry'):
+            rig.manifest['geometry'] = save_geometry(rig.root, rig.geometry)
+        atomic_json(rig.root / 'rig.json', rig.manifest)
+        dest = self.root / 'invalid.zip'
+        with self.assertRaises(RigError) as caught:
+            rig_api.package_rig(rig.root, dest)
+        self.assertEqual(caught.exception.report['code'], 'RIG_TEXTURE_SAMPLER')
+        self.assertFalse(dest.exists())
+
+    def test_pack_reports_receipt_replaced_after_inventory(self):
+        rig = self.rig
+        evidence = 'validation/evidence.json'
+        atomic_json(rig.root / evidence, {'rendered': False})
+        apply_review(rig, dict(
+            schema_version=1, kind='hatch-3d-rig-review', rig_id=rig.manifest['id'],
+            rig_version=rig.manifest['version'], expected_sha256=rig_signature(rig.manifest),
+            author='synthetic fixture', reviewer_kind='synthetic-test', created_at=timestamp(),
+            fixture=True, evidence=[dict(path=evidence, sha256=sha256(rig.root / evidence))],
+            dimensions={key: dict(verdict='unreviewed', note='Pending human inspection.')
+                        for key in REVIEW_DIMENSIONS}))
+        receipt = rig.manifest['review']['receipts'][0]['path']
+        inventory = rig_package._package_entries
+
+        def replace_receipt(root, limits):
+            result = inventory(root, limits)
+            atomic_json(root / receipt, {})
+            return result
+
+        dest = self.root / 'changed.zip'
+        with patch.object(rig_package, '_package_entries', side_effect=replace_receipt):
+            with self.assertRaises(RigError) as caught:
+                rig_api.package_rig(rig.root, dest)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ARCHIVE_CHANGED')
+        self.assertFalse(dest.exists())
 
     def test_pack_rejects_component_aliases(self):
         probe = self.root / 'probe'
@@ -93,12 +136,12 @@ class PackagePortabilityTests(unittest.TestCase):
     def test_reference_spelling_must_match_inventory(self):
         original = rig_package.load_rig
         def load(root, *args, **kwargs):
-            callback = kwargs.get('inspect_admission')
+            callback = kwargs.get('inspect_paths')
             if callback:
-                def altered(paths, *rest):
+                def altered(paths):
                     name = next(p for p in paths if p.startswith('source/'))
-                    callback((paths - {name}) | {'SOURCE/' + name.split('/', 1)[1]}, *rest)
-                kwargs['inspect_admission'] = altered
+                    callback((paths - {name}) | {'SOURCE/' + name.split('/', 1)[1]})
+                kwargs['inspect_paths'] = altered
             return original(root, *args, **kwargs)
         dest = self.root / 'bad.zip'
         with patch.object(rig_package, 'load_rig', side_effect=load):

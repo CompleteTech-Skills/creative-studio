@@ -100,7 +100,7 @@ def _check_references(paths, entries):
 
 
 
-def _manifest_references(root, manifest):
+def _manifest_references(manifest):
     # Do not rely only on Path-keyed load accounting: on Windows Path equality
     # folds case, so two differently spelled references can collapse there.
     paths = {'rig.json', 'identity.json', manifest['source']['path'],
@@ -109,13 +109,7 @@ def _manifest_references(root, manifest):
     paths.update(item['data']['path'] for item in manifest['skins'])
     paths.update(item['path'] for item in manifest['animations'])
     paths.update(item['path'] for item in manifest['validation'])
-    for receipt in manifest['review']['receipts']:
-        paths.add(receipt['path'])
-        with open_payload(root, receipt['path']) as (source, info):
-            require(info.st_size <= MAX_JSON_BYTES, 'RIG_LIMIT_JSON',
-                    'Review receipt exceeds the JSON byte budget.')
-            value = decode_json(source.read(MAX_JSON_BYTES + 1))
-        paths.update(item['path'] for item in value['evidence'])
+    paths.update(item['path'] for item in manifest['review']['receipts'])
     return paths
 
 
@@ -220,11 +214,9 @@ def package_rig(root, destination):
             'Archive into a new destination; existing files are preserved.')
     with job_lock(root):
         references = set()
-        def record_references(paths, *_):
-            references.update(paths)
-        rig = load_rig(root, inspect_admission=record_references)
+        rig = load_rig(root, inspect_paths=references.update)
         entries, total = _package_entries(root, rig.manifest['limits'])
-        _check_references(references | _manifest_references(root, rig.manifest), entries)
+        _check_references(references | _manifest_references(rig.manifest), entries)
         inventory = dict(schema_version=1, kind='hatch-3d-rig-package',
                          rig_sha256=rig_signature(rig.manifest), files=entries)
         inventory_bytes = json.dumps(inventory, sort_keys=True, allow_nan=False).encode()
@@ -253,8 +245,8 @@ def package_rig(root, destination):
                 verified_root = Path(verification) / 'run'
                 restore_rig(temporary, verified_root, limits=rig.manifest['limits'])
                 verified_references = set()
-                verified = load_rig(verified_root, inspect_admission=lambda paths, *_: verified_references.update(paths))
-                _check_references(verified_references | _manifest_references(verified_root, verified.manifest), entries)
+                verified = load_rig(verified_root, inspect_paths=verified_references.update)
+                _check_references(verified_references | _manifest_references(verified.manifest), entries)
             _rename_no_replace(temporary, destination)
         finally:
             Path(temporary).unlink(missing_ok=True)

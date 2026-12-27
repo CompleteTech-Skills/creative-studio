@@ -604,7 +604,8 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
 
 def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | None = None,
              expected_manifest_sha256: str | None = None,
-             max_total_morph_targets: int | None = None, inspect_admission=None) -> RigAsset:
+             max_total_morph_targets: int | None = None, inspect_admission=None,
+             inspect_paths=None) -> RigAsset:
     """Load using restrictive caller caps without modifying source/review identity.
 
     Aggregate admission precedes every NumPy allocation. Limits cover native input
@@ -613,6 +614,8 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
     A trusted inspection adapter may supply an admission callback to check the
     consumed relative paths and reserve its own work from header counts before
     materialization. The callback runs on the caller's immutable snapshot.
+    inspect_paths receives consumed paths after validation without requesting
+    admission statistics.
     """
     from rig_load_limits import LoadBudget, effective_limits
     if max_total_morph_targets is not None:
@@ -696,4 +699,9 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
         require(any(r.get('expected_sha256')==rig_signature(manifest) and r.get('reviewer_kind') in ('human','agent')
                     and set(r.get('dimensions',{}))==set(REVIEW_DIMENSIONS) and all(v['verdict']=='approved' for v in r['dimensions'].values()) for r in receipts),
                 'RIG_REVIEW_MISSING','Approved status requires a matching real visual review receipt.')
+    if inspect_paths is not None:
+        paths = {path.relative_to(root).as_posix() for path in budget.files}
+        # Path keys can fold case on Windows. Preserve every receipt spelling.
+        paths.update(item['path'] for receipt in receipts for item in receipt['evidence'])
+        inspect_paths(frozenset(paths))
     return RigAsset(manifest, geometry, weights, clips, root, budget.report())
