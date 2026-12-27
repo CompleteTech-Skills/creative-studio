@@ -45,6 +45,9 @@ def slice_geometry(geometry, z):
             key = ('e', a, b)
             if key not in nodes:
                 p, q = positions[a], positions[b]
+                # Compute the small weight directly, before it can round away.
+                if abs(z - q[2]) < abs(z - p[2]):
+                    p, q = q, p
                 t = (z - p[2]) / (q[2] - p[2])
                 nodes[key] = tuple(map(float, p[:2] * (1 - t) + q[:2] * t))
             return key

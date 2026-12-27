@@ -34,6 +34,17 @@ def records(text):
 
 
 class SliceTests(unittest.TestCase):
+    def test_slice_near_apex_with_either_index_order(self):
+        vertices = np.array([(0, 0, -1), (1, 0, -1), (0, 1, -1), (0, 0, 0)], float)
+        faces = np.array([(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
+        for order in ([0, 1, 2, 3], [3, 0, 1, 2]):
+            with self.subTest(order=order):
+                inverse = np.argsort(order)
+                geometry = Geometry([Mesh('tetra', vertices[order], inverse[faces])])
+                loop, = slice_geometry(geometry, -1e-17)
+                self.assertEqual(len(loop), 3)
+                self.assertEqual(set(loop), {(0., 0.), (1e-17, 0.), (0., 1e-17)})
+
     def test_tube_and_dxf(self):
         loops = slice_geometry(tube(), 0.)
         self.assertEqual(len(loops), 2)
