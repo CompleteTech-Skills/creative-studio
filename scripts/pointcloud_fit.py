@@ -37,7 +37,10 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     returned mask and absolute-distance statistics describe the refined plane.
     Normals orient the result by their inlier sum; if absent or inconclusive,
     the largest-magnitude component of the normal is made positive.
-    Raises ValueError if inputs are invalid or no non-collinear fit is found.
+    Raises ValueError for invalid inputs, a degenerate fit, or loss of
+    precision in the global equation. Its mask must match exactly and its
+    distances must agree within 1e-12 relative plus the smaller of 1e-10 m
+    and 1e-7 times the threshold.
     """
     points = _real_array(positions, 'positions must be a finite N x 3 array with N >= 3')
     if points.ndim != 2 or points.shape[1:] != (3,) or len(points) < 3 or not np.isfinite(points).all():
@@ -91,8 +94,7 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     normal = vh[-1]
     distances = np.abs((centered - centroid) @ normal)
     mask = distances <= threshold_m
-    values = distances[mask]
-    if len(values) < 3:
+    if np.count_nonzero(mask) < 3:
         raise ValueError('refined plane has fewer than three inliers')
     if not np.array_equal(mask, best_mask):
         final_inliers = points[mask] - points[np.argmax(mask)]
@@ -103,6 +105,15 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     if alignment < 0 or (alignment == 0 and normal[np.argmax(np.abs(normal))] < 0):
         normal = -normal
     offset = -float(np.dot(normal, anchor + centroid))
+    # Restoring the anchor or evaluating the equation at large coordinates
+    # can lose a displacement that was significant in the local frame.
+    equation_distances = np.abs(points @ normal + offset)
+    if (not np.isfinite(equation_distances).all()
+            or not np.array_equal(equation_distances <= threshold_m, mask)
+            or not np.allclose(equation_distances, distances, rtol=1e-12,
+                               atol=min(1e-10, threshold_m * 1e-7))):
+        raise ValueError('insufficient precision to represent the refined plane in global coordinates')
+    values = equation_distances[mask]
     residuals = {'mean': float(values.mean()), 'rms': float(np.sqrt(np.mean(values ** 2))),
                  'p95': float(np.percentile(values, 95)), 'max': float(values.max())}
     return PlaneFit(normal, offset, mask, residuals)

@@ -83,6 +83,19 @@ class PlaneTests(unittest.TestCase):
         self.assertGreater(np.dot(result.normal, normals[result.inlier_mask].sum(axis=0)), 0)
         self.assertAlmostEqual(result.offset, -.00225)
 
+    def test_unrepresentable_refined_plane(self):
+        # At the larger translation the rounded height changes membership
+        # at .009 and only distances at .011. At the smaller translation
+        # the error is within distance tolerance but crosses the cutoff.
+        step = 1/128 + 2**-36
+        cases = [(2**45 + 1, 1/128, .009), (2**45 + 1, 1/128, .011),
+                 (2**16 + 1, step, 1.25 * step - 2**-39)]
+        for base, dz, threshold in cases:
+            points = np.array([[x, y, base + z] for z in (0, dz, dz, -dz)
+                               for x in (-.5, .5) for y in (-.5, .5)])
+            with self.subTest(threshold=threshold), self.assertRaisesRegex(ValueError, 'precision'):
+                fit_plane(points, threshold_m=threshold)
+
     def test_refinement_rejects_collinear_inliers(self):
         line = np.repeat([[1., 0., .009], [-1., 0., -.009]], 48, axis=0)
         corners = np.repeat([[x, y, 0.] for x in (-2., 2.) for y in (-1., 1.)], 3, axis=0)
