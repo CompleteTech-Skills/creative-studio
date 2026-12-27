@@ -7,6 +7,7 @@ produces bytes only and does not admit files or implement a 3MF reader.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from decimal import Decimal
 import io
 import math
 import zipfile
@@ -138,6 +139,8 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     require(not geometry.images and not geometry.textures and not geometry.samplers and not geometry.extensions_used,
             'MODEL3D_3MF_APPEARANCE', 'Texture resources and extensions are unsupported.')
     for mesh in geometry.meshes:
+        require(type(mesh.source_node) is int, 'MODEL3D_3MF_GEOMETRY',
+                'Mesh source_node must be an integer.')
         require(not mesh.morphs and not mesh.morph_defaults,
                 'MODEL3D_3MF_APPEARANCE', 'Morphs are unsupported.')
         attributes = mesh.attributes
@@ -192,8 +195,11 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
             indices = {value: index for index, value in enumerate(used)}
             for index, mesh in enumerate(converted.meshes, 2):
                 emit(f'<object id="{index}" type="model" name={_name(mesh.name or mesh.id)} pid="1" pindex="{indices[mesh.material]}"><mesh><vertices>')
-                for x, y, z in mesh.positions:
-                    emit(f'<vertex x="{float(x):.17g}" y="{float(y):.17g}" z="{float(z):.17g}"/>')
+                # Round-tripping through float64 can hide a collapsed face or
+                # volume in XML. Keep the exact coordinates checked by _solid.
+                for point in mesh.positions:
+                    x, y, z = (Decimal.from_float(float(v)) for v in point)
+                    emit(f'<vertex x="{x:f}" y="{y:f}" z="{z:f}"/>')
                 emit('</vertices><triangles>')
                 for a, b, c in mesh.triangles:
                     emit(f'<triangle v1="{int(a)}" v2="{int(b)}" v3="{int(c)}"/>')

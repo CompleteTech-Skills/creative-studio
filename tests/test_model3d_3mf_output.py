@@ -1,4 +1,5 @@
 import copy
+from decimal import Decimal, localcontext
 import io
 import sys
 import unittest
@@ -97,6 +98,34 @@ class Output(unittest.TestCase):
             g.meshes[0].positions = np.array(points)
             with self.subTest(points=points), self.assertRaises(RigError):
                 write_3mf(g)
+
+    def test_decimal_volume_survives_serialization(self):
+        g = fixture()
+        g.meshes[0].positions = np.array([[0., 0., 0.], [1., 0., 0.00001],
+                                          [0., 1., 0.00033], [1., 1., 0.00034]])
+        with zipfile.ZipFile(io.BytesIO(write_3mf(g))) as z:
+            model = ET.fromstring(z.read('3D/3dmodel.model'))
+        vertices = model.find('.//' + CORE + 'vertices')
+        with localcontext() as context:
+            context.prec = 100
+            origin, *points = [[Decimal(v.get(axis)) for axis in 'xyz'] for v in vertices]
+            a, b, c = [[x - y for x, y in zip(point, origin)] for point in points]
+            determinant = (a[0] * (b[1]*c[2] - b[2]*c[1])
+                           - a[1] * (b[0]*c[2] - b[2]*c[0])
+                           + a[2] * (b[0]*c[1] - b[1]*c[0]))
+            self.assertGreater(determinant, 0)
+
+    def test_source_node_checked_before_copy(self):
+        g = fixture()
+        g.meshes[1].source_node = 7
+        write_3mf(g, limits={'memory_bytes': 65536})
+        for value in ([0] * 100000, True, 1.5):
+            g.meshes[1].source_node = value
+            with self.subTest(kind=type(value)), patch('model3d_coordinates.copy.deepcopy',
+                                                       side_effect=AssertionError('unexpected copy')):
+                with self.assertRaises(RigError) as error:
+                    write_3mf(g, limits={'memory_bytes': 65536})
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_GEOMETRY')
 
     def test_morphs_rejected_before_validation(self):
         for field in ('morphs', 'morph_defaults'):
