@@ -87,6 +87,21 @@ class PlanarIKTests(unittest.TestCase):
         turn = math.atan2(c[1]-b[1], c[0]-b[0]) - math.atan2(b[1]-a[1], b[0]-a[0])
         self.assertAlmostEqual(turn, math.pi / 2)
 
+    def test_fabrik_coincident_joints_in_backward_pass(self):
+        for sign in (1, -1):
+            chain = [(0, 0), (1, 0), (2, 0), (3, 0), (3, sign)]
+            with self.subTest(sign=sign):
+                result = solve_fabrik(chain, (3, 0))
+                self.assert_pose(result, [1]*4, (3, 0), 1e-5)
+                self.assertLess(sign * result.joints[-2][1], 0)
+
+        # Moving the last link puts its parent on the preceding joint.
+        chain = [(0, 0), (1, 0), (2, 0), (2, 1), (3, 1)]
+        first = solve_fabrik(chain, (2, -1), max_iterations=1)
+        self.assertLess(first.joints[2][1], 0)
+        result = solve_fabrik(chain, (2, -1))
+        self.assert_pose(result, [1]*4, (2, -1), 1e-5)
+
     def test_fabrik_collinear_and_root(self):
         chain = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
         for target in ((2, 1), (2, 0), (0, 0)):

@@ -156,9 +156,14 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
     if error < best_error:
         best, best_error = candidate, error
     for iteration in range(1, max_iterations+1):
+        previous_child = points[-1]
         points[-1] = target
         for i in range(len(lengths)-1, -1, -1):
-            ux, uy = _unit(points[i][0]-points[i+1][0], points[i][1]-points[i+1][1])
+            parent, child = points[i], points[i+1]
+            # If the moved child lands on its parent, keep the old bend.
+            reference = previous_child if parent == child else child
+            ux, uy = _unit(parent[0]-reference[0], parent[1]-reference[1])
+            previous_child = parent
             points[i] = (points[i+1][0]+lengths[i]*ux, points[i+1][1]+lengths[i]*uy)
         points = forward(points)
         error = math.dist(points[-1], target)
