@@ -405,6 +405,56 @@ class FixtureProvenanceRegression(unittest.TestCase):
         export_geometry(saved, self.root / 'declared.glb')
         self.assertTrue(marked(self.root / 'declared.glb'))
 
+    def test_marked_glb_export_keeps_fixture_mark_and_size_warnings(self):
+        from rig_contracts import DEFAULT_LIMITS
+        from rig_errors import sha256
+        geometry = primitive('box').geometry()
+        geometry.mark_fixture()
+        baseline = self.root / 'baseline.glb'
+        given = {'fixture': False, 'operation': 'edit'}
+        export_geometry(geometry, baseline, provenance=given)
+        size = baseline.stat().st_size
+        target = self.root / 'warned.glb'
+        with patch.dict(DEFAULT_LIMITS, source_bytes=size - 1):
+            receipt = export_geometry(geometry, target, provenance=given)
+        warning, = receipt['warnings']
+        self.assertEqual((warning['code'], warning['expected'], warning['observed']),
+                         ('RIG_LIMIT_SOURCE', size - 1, size))
+        self.assertEqual(receipt['sha256'], sha256(target))
+        self.assertEqual(given['fixture'], False)
+        reloaded = load_character_model(target, limits={**DEFAULT_LIMITS, 'source_bytes': size})
+        self.assertIs(reloaded.report['fixture'], True)
+        self.assertIs(reloaded.geometry.fixture, True)
+
+    def test_native_geometry_load_combines_fixture_marks_partial_limits_and_budget_rollback(self):
+        import hashlib
+        from rig_contracts import DEFAULT_LIMITS
+        from rig_load_limits import LoadBudget
+        real = load_character_model(self.source('budget-real.glb', fixture=False, kind='torus')).geometry
+        test = load_character_model(self.source('budget-test.glb', fixture=True)).geometry
+        descriptor = save_geometry(self.root, combine(real, test))
+        budget = LoadBudget(DEFAULT_LIMITS)
+        restored = load_geometry(self.root, descriptor, {'fps': 24}, budget=budget)
+        self.assertEqual([mesh.fixture for mesh in restored.meshes], [False, True])
+        usage, files = budget.report(), dict(budget.files)
+        bad_path = self.root / 'geometry' / 'bad-fixture.npz'
+        with zipfile.ZipFile(self.root / descriptor['data']['path']) as src, zipfile.ZipFile(bad_path, 'w') as dst:
+            for item in src.infolist():
+                payload = src.read(item.filename)
+                if item.filename == 'metadata.json':
+                    meta = json.loads(payload)
+                    meta['meshes'][0]['fixture'] = 'yes'
+                    payload = json.dumps(meta).encode('utf-8')
+                dst.writestr(item, payload)
+        bad_descriptor = deepcopy(descriptor)
+        bad_descriptor['data'] = dict(path='geometry/bad-fixture.npz',
+                                      sha256=hashlib.sha256(bad_path.read_bytes()).hexdigest())
+        with self.assertRaises(RigError) as caught:
+            load_geometry(self.root, bad_descriptor, {'fps': 24}, budget=budget)
+        self.assertEqual(caught.exception.report['code'], 'RIG_FIXTURE')
+        self.assertEqual(budget.report(), usage)
+        self.assertEqual(budget.files, files)
+
     def test_command_line_import_keeps_the_mark(self):
         path = self.source('original.glb', fixture=True)
         for name in FORMATS:

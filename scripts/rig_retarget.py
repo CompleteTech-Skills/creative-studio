@@ -57,6 +57,7 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
     src_bones = {b['id']: b for b in source.skeleton['bones']};dst_bones = {b['id']: b for b in target.skeleton['bones']}
     require(set(mapping) <= set(src_bones) and set(reverse) <= set(dst_bones), 'RIG_RETARGET_MAPPING', 'Retarget mapping references missing joints.')
     source_world = evaluate_fk(source.skeleton, pose);result = neutral_pose(target.skeleton, pose['id']+'-retargeted')
+    source_rest = evaluate_fk(source.skeleton);target_rest = evaluate_fk(target.skeleton)
     for name in hierarchy_order(target.skeleton):
         if name not in reverse:continue
         original = reverse[name];bone = dst_bones[name]
@@ -68,6 +69,12 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
         if 'translation' in incoming:
             scale = profile['root_scale'] if name == target.skeleton['root'] else bone['length']/src_bones[original]['length']
             delta = np.asarray(incoming['translation'])-src_bones[original]['rest']['translation']
+            if parent:
+                source_parent = src_bones[original]['parent']
+                # FK applies each parent's full linear transform to local offsets.
+                source_linear = source_rest[source_parent][:3, :3] if source_parent else np.eye(3)
+                target_linear = target_rest[parent][:3, :3]
+                delta = np.linalg.solve(target_linear, source_linear @ delta)
             values['translation'] = (np.asarray(bone['rest']['translation'])+delta*scale).tolist()
         if 'scale' in incoming:
             values['scale'] = (np.asarray(bone['rest']['scale'])*np.asarray(incoming['scale'])/src_bones[original]['rest']['scale']).tolist()

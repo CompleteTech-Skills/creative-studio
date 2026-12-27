@@ -169,16 +169,18 @@ class IdentityRegistry:
         self.db.execute('INSERT INTO history(action,subject,details) VALUES (?,?,?)',
                         (action, subject, canonical_bytes(details)))
 
+    _LIMIT_QUERIES = {
+        'identities': 'SELECT count(*) FROM identities',
+        'drafts': 'SELECT count(*) FROM drafts',
+        'contents': 'SELECT count(*) FROM contents',
+        'revisions': 'SELECT count(*) FROM revisions',
+        'projects': 'SELECT count(*) FROM projects',
+    }
+
     def _limit(self, table):
-        queries = {
-            'identities': 'SELECT count(*) FROM identities',
-            'drafts': 'SELECT count(*) FROM drafts',
-            'revisions': 'SELECT count(*) FROM revisions',
-            'projects': 'SELECT count(*) FROM projects',
-        }
-        if not isinstance(table, str) or table not in queries:
-            raise ValueError('CONTINUITY_ID: invalid registry table')
-        if self.db.execute(queries[table]).fetchone()[0] >= MAX_RECORDS:
+        if not isinstance(table, str) or table not in self._LIMIT_QUERIES:
+            raise ValueError(f'CONTINUITY_LIMIT: unknown registry table {table!r}')
+        if self.db.execute(self._LIMIT_QUERIES[table]).fetchone()[0] >= MAX_RECORDS:
             raise ValueError('CONTINUITY_LIMIT: too many registry records')
 
     def create_identity(self, document):
