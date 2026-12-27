@@ -127,6 +127,21 @@ class RigIkScaleTests(unittest.TestCase):
         endpoint = evaluate_fk(skeleton, result.pose)['b3'][:3, 3]
         self.assertLessEqual(math.dist(endpoint, target), chain['tolerance'])
 
+    def test_scaled_contact_retry_keeps_travel_and_bend_direction(self):
+        # Only the world swings cancel the two segment errors. On retry the
+        # rest pole is behind the translated root unless it travels too.
+        skeleton = chain_skeleton(4)
+        pose = scaled_pose(skeleton, dict(b0=[2, 1, 1]))
+        pose['bones']['b0']['translation'] = [10, 0, 0]
+        pose['bones'].update(b1=dict(translation=[0, 0, 0]), b2=dict(translation=[0, -.6, 0]))
+        chain = dict(ik_chain(), bones=['b1', 'b2', 'b3'], pole=[1, 0, 0])
+        target = [10, -.8, 0]
+        result = solve_ik(skeleton, pose, chain, target, contact_pose=pose)
+        world = evaluate_fk(skeleton, result.pose)
+        self.assertTrue(result.converged, result.report())
+        self.assertGreater(world['b2'][0, 3], 10)
+        self.assertLessEqual(math.dist(world['b3'][:3, 3], target), chain['tolerance'])
+
     def test_world_swing_recovers_coincident_aim(self):
         specs = [dict(id=f'b{i}', role=f'b{i}', parent=f'b{i-1}' if i else None,
                       head=[0, i, 0], tail=[0, i+1, 0]) for i in range(4)]
