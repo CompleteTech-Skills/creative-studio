@@ -20,6 +20,7 @@ import time
 from typing import Any, Protocol, TypedDict
 import uuid
 
+from portable_paths import existing_relative
 from rig_errors import RigError, RoundedJsonInteger, atomic_json, decode_json, job_lock, object_hash, timestamp
 
 RESOURCES = ('cpu', 'blender', 'preview', 'archive', 'io', 'hash', 'index')
@@ -80,9 +81,24 @@ def _saved_count(value, maximum):
     return int(value)
 
 
+def _valid_label(value):
+    return isinstance(value, str) and _IDENTIFIER.fullmatch(value) is not None
+
+
+def _valid_job_id(value):
+    if not _valid_label(value):
+        return False
+    try:
+        # The stricter device rule also excludes COM0 and LPT0.
+        existing_relative(value, profile='scene3d')
+    except ValueError:
+        return False
+    return True
+
+
 def _identifier(value):
-    if not isinstance(value, str) or not _IDENTIFIER.fullmatch(value):
-        fail('ID', 'Expected a bounded lowercase job identifier.')
+    if not _valid_job_id(value):
+        fail('ID', 'Expected a bounded lowercase job identifier safe for portable filenames.')
     return value
 
 
@@ -368,7 +384,7 @@ class JobManager:
             or len(set(record['resources'])) != len(record['resources']) or set(record['resources']) - set(RESOURCES)
             or not isinstance(record['history'], list) or len(record['history']) > 100
             or not _number(record['progress'], 0, 1)
-            or not isinstance(record['kind'], str) or not _IDENTIFIER.fullmatch(record['kind'])
+            or not _valid_label(record['kind'])
             or not isinstance(record['estimates'], dict)
             or not isinstance(record['operation'], str) or len(record['operation']) > 256
             or any(record[k] is not None and not isinstance(record[k], dict) for k in ('staged', 'verified', 'receipt', 'error'))
@@ -454,7 +470,7 @@ class JobManager:
                         or index >= self.limits['jobs'] + MAX_ATOMIC_TEMPORARIES):
                     break
                 path = Path(entry.path)
-                if path.suffix == '.json' and _IDENTIFIER.fullmatch(path.stem):
+                if path.suffix == '.json' and _valid_job_id(path.stem):
                     try:
                         stamp = self._stamp(path.lstat())
                         if stamp[1]:
@@ -474,7 +490,8 @@ class JobManager:
                 if entries > self.limits['jobs'] + MAX_ATOMIC_TEMPORARIES:
                     fail('LIMIT', 'Job store exceeds its directory entry ceiling.')
                 path = Path(entry.path)
-                if _ATOMIC_TEMP.fullmatch(path.name):
+                temporary = _ATOMIC_TEMP.fullmatch(path.name)
+                if temporary and _valid_job_id(temporary.group(1)):
                     info = _safe_tree(path).lstat()
                     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                         or info.st_size > self.limits['journal_bytes']
@@ -485,7 +502,7 @@ class JobManager:
                         fail('LIMIT', 'Too many retained atomic journal temporaries.')
                     # Leave exact bytes for diagnosis; never infer publication.
                     continue
-                if path.suffix != '.json' or not _IDENTIFIER.fullmatch(path.stem):
+                if path.suffix != '.json' or not _valid_job_id(path.stem):
                     fail('CORRUPT', 'Unexpected file in the job record inventory.')
                 if len(result) >= self.limits['jobs']:
                     fail('LIMIT', 'Job store exceeds its record ceiling.')
@@ -498,7 +515,8 @@ class JobManager:
 
     def submit(self, kind: str, parameters: dict, *, resources=('io',), estimates=None,
                key: str | None = None) -> JobRecord:
-        _identifier(kind)
+        if not _valid_label(kind):
+            fail('ID', 'Expected a bounded lowercase job kind.')
         if not isinstance(parameters, dict):
             fail('PARAMETERS', 'Job parameters must be an explicit JSON object.')
         if (not isinstance(resources, (tuple, list)) or not resources or any(type(r) is not str for r in resources)
@@ -538,6 +556,10 @@ class JobManager:
         positions = {r['id']: i for i, r in enumerate(queued, 1)}
         return [dict(r, queue_position=positions.get(r['id'])) for r in records]
 
+    def _save_cancelled(self, record):
+        record.update(status='cancelled', operation='cancelled', finished_at=timestamp())
+        self._write(record)
+
     def status(self, identifier: str) -> JobRecord:
         _identifier(identifier)
         record = self._read(identifier)
@@ -546,14 +568,10 @@ class JobManager:
                 with _lock(self.root / 'leases' / identifier):
                     with _lock(self.root / 'journal'):
                         record = self._read(identifier)
-                        if record['status'] in ACTIVE:
-                            if self._cancel_path(identifier).exists():
-                                record.update(status='cancelled', operation='cancelled', finished_at=timestamp())
-                            else:
-                                record.update(status='interrupted', operation='worker-exited')
-                            self._write(record)
-                        elif record['status'] == 'queued' and self._cancel_path(identifier).exists():
-                            record.update(status='cancelled', operation='cancelled', finished_at=timestamp())
+                        if record['status'] in ACTIVE | {'queued'} and self._cancel_path(identifier).exists():
+                            self._save_cancelled(record)
+                        elif record['status'] in ACTIVE:
+                            record.update(status='interrupted', operation='worker-exited')
                             self._write(record)
             except RigError as exc:
                 if exc.report['code'] != 'ASSET_JOB_BUSY':
@@ -571,8 +589,7 @@ class JobManager:
             if record['status'] in ACTIVE:
                 atomic_json(self._cancel_path(identifier), {'id': identifier, 'at': timestamp()})
             else:
-                record.update(status='cancelled', operation='cancelled', finished_at=timestamp())
-                self._write(record)
+                self._save_cancelled(record)
             return deepcopy(record)
 
     def resume(self, identifier: str) -> JobRecord:
@@ -584,7 +601,11 @@ class JobManager:
                     return deepcopy(record)
                 if record['attempts'] >= record['limits']['attempts'] and (record['staged'] is None or record['verified'] is None):
                     fail('ATTEMPTS', 'Job retry ceiling exhausted; submit a corrected request with a new key.')
-                self._cancel_path(identifier).unlink(missing_ok=True)
+                marker = self._cancel_path(identifier)
+                if record['status'] in ACTIVE | {'queued'} and marker.exists():
+                    # An exit after unlink must still leave the accepted cancellation durable.
+                    self._save_cancelled(record)
+                marker.unlink(missing_ok=True)
                 record['status'] = 'queued'
                 record['operation'] = 'resume-requested'
                 record['error'] = None
@@ -662,8 +683,7 @@ class JobManager:
                 record = self._read(identifier)
                 if record['status'] == 'published': return deepcopy(record)
                 if record['status'] == 'queued' and self._cancel_path(identifier).exists():
-                    record.update(status='cancelled', operation='cancelled', finished_at=timestamp())
-                    self._write(record)
+                    self._save_cancelled(record)
                 if record['status'] == 'cancelled': fail('CANCELLED', 'Explicitly resume this cancelled job before running.')
                 if record['status'] != 'queued':
                     fail('RESUME', 'Explicitly resume a failed or interrupted job before retrying.')

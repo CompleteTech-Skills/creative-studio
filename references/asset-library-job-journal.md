@@ -41,6 +41,8 @@ Before replacement, admission measures the exact indented UTF-8 JSON plus newlin
 written by the existing atomic writer. An oversized stage result leaves the prior
 record readable for failure recording and explicit resume. Public identifiers are
 validated before constructing paths or taking locks, including JobContext IDs.
+Job IDs exclude Windows device names such as `nul`, `con`, `com1` and `lpt1` on
+every platform. Job kinds are labels and never form part of a journal path.
 Under the journal lock, inventory scans recognize only the atomic writer's exact
 record-temporary spelling, bounded size and single-link regular-file shape (plus
 private ownership/mode on POSIX). They retain those bytes without interpreting
@@ -73,6 +75,9 @@ release slots and leases after the terminal write, before unlocking the journal.
 An unlocked status read can see the write just before release. Progress belongs
 to one run, including when probing again at the attempt ceiling. Cancellation
 accepted before verification takes precedence over failure or worker exit.
+When a cancellation marker is still pending, resume saves the cancellation
+before removing the marker. If the process exits before it commits the queued
+record, the job stays cancelled until another explicit resume.
 
 History is expendable. The writer drops older entries to fit the byte and node
 limits and can omit oversized diagnostics. Before committing verification and

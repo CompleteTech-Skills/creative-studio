@@ -203,8 +203,7 @@ class JobTests(unittest.TestCase):
             self.assertIsNone(result['verified'])
             self.assertEqual(result['error']['code'], 'ASSET_JOB_CANCELLED')
 
-    def test_cancel_survives_worker_exit(self):
-        self.manager.submit('import', {}, key='exit')
+    def _exit_after_cancel(self, identifier):
         code = """
 import os, sys
 from asset_library_jobs import JobManager
@@ -212,12 +211,55 @@ class Exit:
     def stage(self, context):
         context.manager.cancel(context.id)
         os._exit(75)
-JobManager(sys.argv[1]).run('exit', Exit())
+JobManager(sys.argv[1]).run(sys.argv[2], Exit())
 """
-        child = subprocess.run([sys.executable, '-c', code, str(self.manager.root)],
+        child = subprocess.run([sys.executable, '-c', code, str(self.manager.root), identifier],
                                env=child_environment(), timeout=15)
         self.assertEqual(child.returncode, 75)
+
+    def test_cancel_survives_worker_exit(self):
+        self.manager.submit('import', {}, key='exit')
+        self._exit_after_cancel('exit')
         self.assertEqual(self.manager.status('exit')['status'], 'cancelled')
+
+    def test_cancel_survives_exit_during_direct_resume(self):
+        code = """
+import json, os, sys
+from pathlib import Path
+from asset_library_jobs import JobManager
+manager = JobManager(sys.argv[1])
+identifier = sys.argv[2]
+replace = os.replace
+def exit_before_requeue(source, destination):
+    if json.loads(Path(source).read_bytes())['status'] == 'queued':
+        os._exit(78)
+    replace(source, destination)
+os.replace = exit_before_requeue
+manager.resume(identifier)
+"""
+        for state, attempts in (('running', 1), ('queued', 0)):
+            with self.subTest(state=state):
+                self.manager.submit('import', {'text': state}, key=state)
+                marker = self.manager.root / 'cancel' / (state + '.json')
+                if state == 'running':
+                    self._exit_after_cancel(state)
+                else:
+                    # Older stores could commit the marker before cancelling a queued job.
+                    atomic_json(marker, {'id': state, 'at': jobs.timestamp()})
+                self.assertTrue(marker.exists())
+                child = subprocess.run([sys.executable, '-c', code, str(self.manager.root), state],
+                                       env=child_environment(), timeout=15)
+                self.assertEqual(child.returncode, 78)
+                self.assertFalse(marker.exists())
+                reopened = JobManager(self.manager.root)
+                saved = reopened.status(state)
+                self.assertEqual(saved['status'], 'cancelled')
+                self.assertEqual(saved['attempts'], attempts)
+                self.error('ASSET_JOB_CANCELLED', lambda: reopened.run(state, self.adapter))
+                reopened.resume(state)
+                result = reopened.run(state, self.adapter)
+                self.assertEqual(result['status'], 'published')
+                self.assertEqual(result['attempts'], attempts + 1)
 
     def test_diagnostic_paths_keys_bounds_and_encoding(self):
         for key, exc in [
@@ -920,22 +962,42 @@ JobManager(root/'jobs').run('crash-write',FileAdapter(root/'published'))
     def test_invalid_identifiers_have_no_filesystem_side_effects(self):
         from asset_library_jobs import JobContext
         invalid = (str(self.root / 'outside' / 'absolute'), '../../outside/traversal',
-                   '../outside', '', 'UPPER', 'bad.name', None, 1)
+                   '../outside', '', 'UPPER', 'bad.name', None, 1,
+                   'nul', 'con', 'prn', 'aux', 'com0', 'com1', 'com9', 'lpt0', 'lpt1', 'lpt9')
         operations = (
             self.manager.status, self.manager.cancel, self.manager.resume,
             lambda identifier: self.manager.run(identifier, self.adapter),
             lambda identifier: JobContext(self.manager, identifier, time.monotonic() + 10),
         )
         before = {p.relative_to(self.root) for p in self.root.rglob('*')}
-        for identifier in invalid:
-            for operation in operations:
-                with self.subTest(identifier=identifier, operation=operation):
-                    self.error('ASSET_JOB_ID', lambda: operation(identifier))
-                    self.assertEqual({p.relative_to(self.root) for p in self.root.rglob('*')}, before)
-        for identifier in invalid[:6]:
-            self.error('ASSET_JOB_ID', lambda: self.manager.submit('preview', {}, key=identifier))
-            self.assertEqual({p.relative_to(self.root) for p in self.root.rglob('*')}, before)
+        with patch.object(jobs, '_safe_tree', side_effect=AssertionError('path accessed')), \
+                patch.object(jobs, '_lock', side_effect=AssertionError('lock requested')):
+            for identifier in invalid:
+                for operation in operations:
+                    with self.subTest(identifier=identifier, operation=operation):
+                        self.error('ASSET_JOB_ID', lambda: operation(identifier))
+                        self.assertEqual({p.relative_to(self.root) for p in self.root.rglob('*')}, before)
+                if identifier is not None:  # None requests an automatically generated key.
+                    with self.subTest(identifier=identifier, operation='submit'):
+                        self.error('ASSET_JOB_ID', lambda: self.manager.submit('preview', {}, key=identifier))
+                        self.assertEqual({p.relative_to(self.root) for p in self.root.rglob('*')}, before)
         self.assertEqual(self.adapter.calls, [])
+
+    def test_record_inventory_rejects_device_ids_before_inspection(self):
+        from types import SimpleNamespace
+        # Simulate a store copied from another OS without touching a device on Windows.
+        lstat = Path.lstat
+
+        def check_entry(path):
+            self.assertNotEqual(path, entry.path)
+            return lstat(path)
+
+        for name in ('nul.json', '.com1.json-abcdefgh.tmp'):
+            with self.subTest(name=name), patch.object(os, 'scandir') as scan, \
+                    patch.object(Path, 'lstat', check_entry):
+                entry = SimpleNamespace(path=self.manager.root / 'records' / name)
+                scan.return_value.__enter__.return_value = [entry]
+                self.error('ASSET_JOB_CORRUPT', self.manager.list)
 
     def test_private_store_permissions_and_ownership(self):
         parent = self.root / 'shared-parent'
