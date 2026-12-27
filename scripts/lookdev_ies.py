@@ -42,12 +42,20 @@ class Photometry:
         horizontal = self.horizontal_angles
         if len(horizontal) == 1:
             return row_value(self.candela[0])
-        phi = phi_deg % 360
-        if horizontal[-1] == 90:
-            phi = phi % 180
-            phi = min(phi, 180 - phi)
-        elif horizontal[-1] == 180:
-            phi = min(phi, 360 - phi)
+        if horizontal[-1] in (90, 180):
+            period = 2 * horizontal[-1]
+            phi = abs(phi_deg) % period
+            phi = min(phi, period - phi)
+        else:
+            # Interpolate backwards from the seam before adding 360 can
+            # round a small negative angle to the endpoint.
+            if phi_deg < 0:
+                offset = abs(phi_deg) % 360
+                width = 360 - horizontal[-2]
+                if offset <= width:
+                    u = offset / width
+                    return row_value(self.candela[-1]) * (1 - u) + row_value(self.candela[-2]) * u
+            phi = phi_deg % 360
         j, u = _bracket(horizontal, phi)
         return row_value(self.candela[j]) * (1 - u) + row_value(self.candela[j + 1]) * u
 
@@ -65,18 +73,20 @@ class Photometry:
                 else:
                     mid = math.radians(a) + half
                     sin_mid, cos_mid = math.sin(mid), math.cos(mid)
-                # Avoid cancellation for closely spaced angles.
-                difference_over_half = (half**2 / 3 - half**4 / 30 + half**6 / 840
-                                        if half < 0.001 else
-                                        (math.sin(half) - half * math.cos(half)) / half)
-                parts.append((va + vb) * sin_mid * math.sin(half)
-                             + (vb - va) * cos_mid * difference_over_half)
+                slope_term = (vb - va) * cos_mid
+                if half < 0.001:
+                    # Keep intensity in the product when half squared underflows.
+                    series = 1 / 3 - half**2 / 30 + half**4 / 840
+                    slope_term = slope_term * half * half * series
+                else:
+                    slope_term *= (math.sin(half) - half * math.cos(half)) / half
+                parts.append((va + vb) * sin_mid * math.sin(half) + slope_term)
             integrated.append(math.fsum(parts))
         if len(integrated) == 1:
             return 2 * math.pi * integrated[0]
         h = self.horizontal_angles
         factor = {90: 4, 180: 2, 360: 1}[h[-1]]
-        return factor * math.fsum(math.radians(b - a) * (x + y) / 2
+        return factor * math.fsum(math.radians((b - a) * (x + y)) / 2
                                   for a, b, x, y in zip(h, h[1:], integrated, integrated[1:]))
 
 
@@ -92,8 +102,13 @@ def parse_ies(text):
         raise ValueError('only TILT=NONE is supported')
     tokens = ' '.join(lines[tilt + 1:]).replace(',', ' ').split()
     try:
-        values = [float(token) for token in tokens]
-    except ValueError as exc:
+        values = []
+        for token in tokens:
+            value = float(token)
+            if value == 0 and not Decimal(token).is_zero():
+                raise ValueError('numeric field underflow')
+            values.append(value)
+    except (ValueError, InvalidOperation) as exc:
         raise ValueError('invalid numeric field') from exc
     if len(values) < 13 or any(not math.isfinite(v) or abs(v) > MAX_VALUE for v in values):
         raise ValueError('invalid or missing numeric fields')
@@ -128,9 +143,12 @@ def parse_ies(text):
             or any(a >= b for a, b in zip(horizontal, horizontal[1:]))):
         raise ValueError('unsupported or nonmonotonic horizontal angles')
     raw = values[13 + nv + nh:]
-    if any(v < 0 or v * multiplier > MAX_VALUE for v in raw):
-        raise ValueError('invalid candela sample')
-    rows = tuple(tuple(v * multiplier for v in raw[i:i + nv]) for i in range(0, len(raw), nv))
+    def scale(value):
+        scaled = value * multiplier
+        if value < 0 or scaled > MAX_VALUE or (value != 0 and scaled == 0):
+            raise ValueError('invalid candela sample')
+        return scaled
+    rows = tuple(tuple(scale(v) for v in raw[i:i + nv]) for i in range(0, len(raw), nv))
     if nh > 1 and horizontal[-1] == 360 and rows[0] != rows[-1]:
         raise ValueError('full distribution must be continuous at 360 degrees')
     return Photometry(lines[0].strip(), vertical, horizontal, rows, lamps, lumens)

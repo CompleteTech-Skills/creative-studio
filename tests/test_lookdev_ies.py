@@ -82,6 +82,41 @@ class IESTests(unittest.TestCase):
             self.assertAlmostEqual(data.sample_candela(45, -45), data.sample_candela(45, 45))
             self.assertAlmostEqual(data.sample_candela(45, 360 - endpoint), 30)
 
+    def test_narrow_reflected_interval(self):
+        for endpoint in (90, 180):
+            data = parse_ies(fixture(vertical='0 90', horizontal=f'0 1e-14 {endpoint}',
+                                     counts='2 3', samples='10 10 10 30 10 10'))
+            for phi in (-1e-14, 1e-14):
+                with self.subTest(endpoint=endpoint, phi=phi):
+                    self.assertEqual(data.sample_candela(90, phi), 30)
+
+    def test_negative_azimuth_near_full_wrap(self):
+        data = parse_ies(fixture(vertical='0 90', horizontal='0 270 360',
+                                 counts='2 3', samples='0 0 0 9e16 0 0'))
+        self.assertAlmostEqual(data.sample_candela(90, -1e-14), 10)
+
+    def test_narrow_ramp_at_north_pole(self):
+        data = parse_ies(fixture(vertical='0 1e-170 90', samples='1e100 0 0'))
+        width = math.radians(1e-170)
+        expected = 2 * math.pi * 1e100 * width * width / 6
+        self.assertAlmostEqual(data.luminous_flux() / expected, 1.0, places=14)
+
+    def test_narrow_horizontal_ramp(self):
+        data = parse_ies(fixture(horizontal='0 5e-324 90', counts='3 3',
+                                 samples='1e100 1e100 1e100 0 0 0 0 0 0'))
+        expected = 4 * math.radians(1e100 * 5e-324)
+        self.assertAlmostEqual(data.luminous_flux() / expected, 1.0, places=14)
+
+    def test_numeric_underflow(self):
+        for value in ('-1e-330', '1e-330'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_ies(fixture(samples=f'{value} 0 0', multiplier='1e100'))
+        with self.assertRaises(ValueError):
+            parse_ies(fixture(samples='1e-230 0 0', multiplier='1e-100'))
+        with self.assertRaises(ValueError):
+            parse_ies(fixture(vertical='-1e-330 90 180'))
+        self.assertEqual(parse_ies(fixture(samples='-0 0e-330 0')).luminous_flux(), 0)
+
     def test_reject_malformed(self):
         cases = [fixture(counts='999999999 1'), fixture(counts='3 0'),
                  fixture(samples='1 2'), fixture(samples='1 2 -1'),
