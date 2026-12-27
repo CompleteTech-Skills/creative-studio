@@ -23,6 +23,48 @@ def box():
 
 
 class CageTests(unittest.TestCase):
+    def test_thin_face_barycentric_reconstruction(self):
+        cage = tetra()
+        cage.positions[2] = [1, 1e-9, 0]
+        point = np.array([[.5, 2.5e-10, 0]])
+        target = mesh(point, [])
+        binding = bind_cage(target, cage)
+        np.testing.assert_allclose(binding.weights[0], [.5, .25, .25, 0], atol=1e-12)
+        np.testing.assert_allclose(deform_with_cage(target, binding, cage.positions).positions,
+                                   point, atol=1e-15)
+
+    def test_near_edge_identity_and_affine(self):
+        cage = tetra()
+        points = np.array([[.5, a, b] for a, b in ((1e-10, 1e-10),
+                            (1e-9, 2e-10), (1e-7, 3e-8))])
+        target = mesh(points, [])
+        binding = bind_cage(target, cage)
+        expected = np.column_stack((1-points.sum(axis=1), points))
+        np.testing.assert_allclose(binding.weights, expected, atol=1e-10)
+        matrix = np.array([[0, -2, .5], [1.5, 0, .2], [0, 0, .7]])
+        moved = cage.positions @ matrix.T + [3, -2, 1]
+        np.testing.assert_allclose(deform_with_cage(target, binding, cage.positions).positions,
+                                   points, atol=1e-10)
+        np.testing.assert_allclose(deform_with_cage(target, binding, moved).positions,
+                                   points @ matrix.T + [3, -2, 1], atol=1e-10)
+
+    def test_deformation_invalidates_tangents_and_morph_tangents(self):
+        cage = tetra()
+        target = mesh([[.1,.1,.1], [.3,.1,.1], [.1,.3,.1]], [[0,1,2]])
+        target.attributes['NORMAL'] = np.tile([0., 0., 1.], (3, 1))
+        target.attributes['TANGENT'] = np.tile([1., 0., 0., 1.], (3, 1))
+        target.attributes['TEXCOORD_0'] = np.array([[0.,0.], [1.,0.], [0.,1.]])
+        target.morphs['shape'] = {'POSITION': np.zeros((3, 3)), 'TANGENT': np.ones((3, 3))}
+        matrix = np.array([[0,0,1], [0,1,0], [-1,0,0]])
+        result = deform_with_cage(target, bind_cage(target, cage), cage.positions @ matrix.T)
+        np.testing.assert_allclose(result.attributes['NORMAL'], np.tile([1,0,0], (3,1)), atol=1e-12)
+        self.assertNotIn('TANGENT', result.attributes)
+        self.assertNotIn('TANGENT', result.morphs['shape'])
+        self.assertIn('POSITION', result.morphs['shape'])
+        self.assertIn('TEXCOORD_0', result.attributes)
+        self.assertIn('TANGENT', target.attributes)
+        self.assertIn('TANGENT', target.morphs['shape'])
+
     def test_identity_affine_and_surface(self):
         for cage in (tetra(), box()):
             points = np.vstack((cage.positions, cage.positions[cage.triangles[0]].mean(axis=0),

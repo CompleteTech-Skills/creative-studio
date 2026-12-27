@@ -79,32 +79,35 @@ def _coordinates(x, q, t):
     normal = np.cross(e0, e1)
     n2 = np.einsum('ij,ij->i', normal, normal)
     plane = np.abs(np.einsum('ij,ij->i', v, normal)) / np.sqrt(n2)
-    dot00 = np.einsum('ij,ij->i', e0, e0)
-    dot01 = np.einsum('ij,ij->i', e0, e1)
-    dot11 = np.einsum('ij,ij->i', e1, e1)
-    dot20 = np.einsum('ij,ij->i', v, e0)
-    dot21 = np.einsum('ij,ij->i', v, e1)
-    beta = (dot11*dot20-dot01*dot21)/n2
-    gamma = (dot00*dot21-dot01*dot20)/n2
+    beta = np.einsum('ij,ij->i', np.cross(v, e1), normal) / n2
+    gamma = np.einsum('ij,ij->i', np.cross(e0, v), normal) / n2
     bary = np.column_stack((1-beta-gamma, beta, gamma))
-    on = np.flatnonzero((plane < 1e-12) & np.all(bary >= -1e-12, axis=1))
+    reconstructed = np.einsum('ij,ijk->ik', bary, q[t])
+    error = np.linalg.norm(reconstructed - x, axis=1)
+    on = np.flatnonzero((plane < 1e-12) & (error < 1e-12) &
+                        np.all(bary >= -1e-12, axis=1))
     if len(on):
         w = np.zeros(len(q)); w[t[on[0]]] = bary[on[0]]
         return w / w.sum()
     u = delta / d[:, None]
     u0, u1, u2 = u[t[:, 0]], u[t[:, 1]], u[t[:, 2]]
-    theta = 2*np.arcsin(np.clip(np.column_stack((np.linalg.norm(u1-u2, axis=1),
-                    np.linalg.norm(u2-u0, axis=1), np.linalg.norm(u0-u1, axis=1)))/2, 0, 1))
-    h = theta.sum(axis=1)/2
-    sin = np.sin(theta)
+    cross = (np.cross(u1, u2), np.cross(u2, u0), np.cross(u0, u1))
+    sin = np.column_stack([np.linalg.norm(v, axis=1) for v in cross])
+    dots = np.column_stack((np.einsum('ij,ij->i', u1, u2),
+                            np.einsum('ij,ij->i', u2, u0),
+                            np.einsum('ij,ij->i', u0, u1)))
+    theta = np.arctan2(sin, dots)
     denom = np.column_stack((sin[:, 1]*sin[:, 2], sin[:, 2]*sin[:, 0], sin[:, 0]*sin[:, 1]))
     # Coplanar extensions subtend no solid angle and have a zero contribution.
-    valid = np.all(np.abs(denom) > 1e-14, axis=1)
+    valid = np.all(denom > 0, axis=1)
     cos = np.zeros_like(theta)
-    cos[valid] = 2*np.sin(h[valid, None])*np.sin(h[valid, None]-theta[valid])/denom[valid]-1
+    for i in range(3):
+        j, k = (i+1)%3, (i+2)%3
+        cos[valid, i] = -np.einsum('ij,ij->i', cross[j][valid], cross[k][valid]) / denom[valid, i]
     cos = np.clip(cos, -1, 1)
-    sign = np.sign(np.einsum('ij,ij->i', u0, np.cross(u1, u2)))
-    s = sign[:, None]*np.sqrt(np.maximum(0, 1-cos*cos))
+    determinant = np.einsum('ij,ij->i', u0, cross[0])
+    s = np.zeros_like(theta)
+    s[valid] = determinant[valid, None] / denom[valid]
     valid &= np.all(np.abs(s) > 1e-12, axis=1)
     w = np.zeros(len(q))
     for i in range(3):
@@ -147,4 +150,7 @@ def deform_with_cage(target_mesh, weights, deformed_cage_positions):
     result = deepcopy(target_mesh)
     result.positions = positions
     result.attributes['NORMAL'] = vertex_normals(positions, t)
+    result.attributes.pop('TANGENT', None)
+    for morph in result.morphs.values():
+        morph.pop('TANGENT', None)
     return result
