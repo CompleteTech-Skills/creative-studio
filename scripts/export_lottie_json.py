@@ -27,7 +27,8 @@ def _multiply(left, right):
 def _similar(matrix):
     a, b, c, d = matrix
     x, y = math.hypot(a, b), math.hypot(c, d)
-    return math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-12) and abs(a*c+b*d) <= 1e-9*x*y
+    return (x > 0 and y > 0 and math.isclose(x, y, rel_tol=1e-9, abs_tol=0.0)
+            and abs((a/x)*(c/y)+(b/x)*(d/y)) <= 1e-9)
 
 
 def _color(value):
@@ -43,15 +44,15 @@ def _shape(path):
             return [[v[handle][i] - v['point'][i] for i in range(2)] for v in vertices]
         items.append({'ty': 'sh', 'ks': _property({'v': points, 'i': offsets('handle_in'),
                                                     'o': offsets('handle_out'), 'c': contour['closed']})})
-    fill = path['fill']
-    if fill is not None:
-        items.append({'ty': 'fl', 'c': _property(_color(fill['color'])), 'o': _property(fill['opacity']*100),
-                      'r': {'nonzero': 1, 'evenodd': 2}[fill['rule']]})
     stroke = path['stroke']
     if stroke is not None:
         items.append({'ty': 'st', 'c': _property(_color(stroke['color'])), 'o': _property(stroke['opacity']*100),
                       'w': _property(stroke['width']), 'lc': {'butt': 1, 'round': 2, 'square': 3}[stroke['cap']],
                       'lj': {'miter': 1, 'round': 2, 'bevel': 3}[stroke['join']], 'ml': stroke['miter_limit']})
+    fill = path['fill']
+    if fill is not None:
+        items.append({'ty': 'fl', 'c': _property(_color(fill['color'])), 'o': _property(fill['opacity']*100),
+                      'r': {'nonzero': 1, 'evenodd': 2}[fill['rule']]})
     items.append({'ty': 'tr', **_transform([0, 0], [0, 0], [100, 100], 0)})
     return {'ty': 'gr', 'nm': path['id'], 'it': items}
 
@@ -66,6 +67,9 @@ def export_lottie(rig, profile):
     names = {item['rig_id']: item['layer_name'] for item in profile['layer_mapping']['names']}
     if not set(names) <= set(bones):
         raise ValueError('Layer mapping references an unknown bone')
+    names = {bone_id: names.get(bone_id, bone_id) for bone_id in bones}
+    if len(set(names.values())) != len(names):
+        raise ValueError('Duplicate resolved layer name')
     indices = {bone['id']: i + 1 for i, bone in enumerate(rig['bones'])}
     # A layer is indivisible: paths on one bone must form one contiguous run.
     seen, previous = set(), None
@@ -105,7 +109,7 @@ def export_lottie(rig, profile):
             matrix = world(path['bone'])
             if stroke['width_mode'] == 'uniform' and not _similar(matrix):
                 raise ValueError('Uniform stroke under nonuniform transform is unsupported')
-            if stroke['width_mode'] == 'fixed' and (not _similar(matrix) or not math.isclose(math.hypot(*matrix[:2]), fit, rel_tol=1e-9, abs_tol=1e-12)):
+            if stroke['width_mode'] == 'fixed' and (not _similar(matrix) or not math.isclose(math.hypot(*matrix[:2]), fit, rel_tol=1e-9, abs_tol=0.0)):
                 raise ValueError('Fixed stroke under scaling is unsupported')
     layers = []
     for bone in rig['bones']:
@@ -153,6 +157,8 @@ def validate_lottie(composition):
             raise ValueError('Invalid composition number')
     if composition['fr'] <= 0 or composition['w'] <= 0 or composition['h'] <= 0 or composition['op'] <= composition['ip']:
         raise ValueError('Invalid composition dimensions, rate or interval')
+    if any(isinstance(composition[key], float) and not composition[key].is_integer() for key in ('w', 'h')):
+        raise ValueError('Composition dimensions must be whole pixels')
     if not isinstance(composition['layers'], list):
         raise ValueError('Invalid layers')
     parents = {}

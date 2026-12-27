@@ -54,6 +54,7 @@ class LottieTests(unittest.TestCase):
         fill = next(item for item in group if item['ty'] == 'fl')
         self.assertEqual((fill['r'], fill['o']['k']), (2, 100))
         groups = {shape['nm']: shape['it'] for shape in head['shapes']}
+        self.assertEqual([item['ty'] for item in groups['face']], ['sh', 'st', 'fl', 'tr'])
         mouth = groups['mouth']
         self.assertFalse(next(item for item in mouth if item['ty'] == 'sh')['ks']['k']['c'])
         stroke = next(item for item in mouth if item['ty'] == 'st')
@@ -97,6 +98,42 @@ class LottieTests(unittest.TestCase):
         for bad in cases:
             with self.assertRaises(ValueError):
                 validate_lottie(bad)
+
+    def test_duplicate_resolved_layer_names(self):
+        rig, profile = fixtures()
+        profile['layer_mapping']['names'][0]['layer_name'] = 'body'
+        with self.assertRaisesRegex(ValueError, 'layer name'):
+            export_lottie(rig, profile)
+
+    def test_whole_pixel_dimensions_and_fractional_frame_rate(self):
+        rig, profile = fixtures()
+        doc = export_lottie(rig, profile)
+        doc['fr'] = 29.97
+        validate_lottie(doc)
+        for key in ('w', 'h'):
+            with self.subTest(key=key):
+                bad = copy.deepcopy(doc)
+                bad[key] = 200.5
+                with self.assertRaises(ValueError):
+                    validate_lottie(bad)
+        doc['w'] = 200.0
+        validate_lottie(doc)
+
+    def test_tiny_nonuniform_stroke_transform(self):
+        rig, profile = fixtures()
+        rig['bones'][0]['matrix'] = [1e-13, 0, 0, 9e-13, 0, 0]
+        for path in rig['paths']:
+            if path['stroke']:
+                path['stroke']['width_mode'] = 'uniform'
+        with self.assertRaisesRegex(ValueError, 'Uniform stroke'):
+            export_lottie(rig, profile)
+
+    def test_tiny_fixed_stroke_scale(self):
+        rig, profile = fixtures()
+        rig['bones'][0]['matrix'] = [1e-13, 0, 0, 1e-13, 0, 0]
+        profile['width'], profile['height'] = 200, 240
+        with self.assertRaisesRegex(ValueError, 'Fixed stroke'):
+            export_lottie(rig, profile)
 
 
 if __name__ == '__main__':
