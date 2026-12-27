@@ -46,10 +46,10 @@ See [Wrangler configuration](https://developers.cloudflare.com/workers/wrangler/
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { cloudflare } from "@cloudflare/vite-plugin";
-import { agents } from "agents/vite";
+import agents from "agents/vite";
 
 export default defineConfig({
-  plugins: [react(), cloudflare(), agents()]
+  plugins: [agents(), react(), cloudflare()]
 });
 ```
 

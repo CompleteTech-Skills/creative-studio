@@ -745,6 +745,123 @@ class StudioGraphTests(unittest.TestCase):
             with self.subTest(limit=name), patch.dict(viz.LIMITS, {name: value}):
                 self.assertEqual(self.code('ceramic-look.json'), 'STUDIO_GRAPH_LIMIT')
 
+    def test_owner_manifest_source_byte_limits(self):
+        def pad(raw, size):
+            return raw + b' ' * (size - len(raw))
+
+        # Lookdev: 2 MiB source limit (named and hash-matched followed).
+        key_raw = (LOOKDEV / 'key.json').read_bytes()
+        lookdev_limit = viz.lookdev_contracts.MAX_RESOURCE_BYTES
+        for size, ok in ((lookdev_limit, True), (lookdev_limit + 1, False)):
+            with self.subTest(family='lookdev', size=size):
+                digest = self.write('key.json', pad(key_raw, size))
+                self.rig('studio.json', digest)
+                if ok:
+                    statuses, edges = self.summary(self.graph('key.json'))
+                    self.assertEqual(statuses, {'key.json': 'verified'})
+                    statuses, edges = self.summary(self.graph('studio.json'))
+                    self.assertEqual(statuses, {'key.json': 'verified', 'studio.json': 'verified'})
+                    self.assertFalse(edges['key.json', 'studio.json'])
+                else:
+                    with self.subTest(mode='named'):
+                        self.assertEqual(self.code('key.json'), 'LOOKDEV_LIMIT')
+                        status, output, errors = self.cli('--file', self.root / 'key.json')
+                        self.assertEqual((status, output, json.loads(errors)['error']['code']),
+                                         (2, '', 'LOOKDEV_LIMIT'))
+                        self.assertNotIn(self.root.name, errors)
+                    with self.subTest(mode='followed'):
+                        statuses, edges = self.summary(self.graph('studio.json'))
+                        self.assertEqual(statuses, {'key.json': 'invalid', 'studio.json': 'affected'})
+                        self.assertFalse(edges['key.json', 'studio.json'])
+
+        # Asset-library: 1 MiB source limit (named and hash-matched followed).
+        self.library('base')
+        lib_raw = (self.root / 'base/manifest.json').read_bytes()
+        lib_limit = viz.asset_library_contracts.MAX_MANIFEST_BYTES
+        texture = lookdev('albedo.json')
+        for size, ok in ((lib_limit, True), (lib_limit + 1, False)):
+            with self.subTest(family='asset-library', size=size):
+                padded = pad(lib_raw, size)
+                digest = self.write('base/manifest.json', padded)
+                texture['file'] = dict(path='base/manifest.json', sha256=digest, bytes=len(padded))
+                self.write('texture.json', texture)
+                if ok:
+                    statuses, _ = self.summary(self.graph('base/manifest.json'))
+                    self.assertEqual(statuses['base/manifest.json'], 'verified')
+                    statuses, edges = self.summary(self.graph('texture.json'))
+                    self.assertEqual((statuses['base/manifest.json'], statuses['texture.json']),
+                                     ('verified', 'verified'))
+                    self.assertFalse(edges['base/manifest.json', 'texture.json'])
+                else:
+                    with self.subTest(mode='named'):
+                        self.assertEqual(self.code('base/manifest.json'), 'LIBRARY_LIMIT')
+                    with self.subTest(mode='followed'):
+                        statuses, edges = self.summary(self.graph('texture.json'))
+                        self.assertEqual(statuses['base/manifest.json'], 'invalid')
+                        self.assertEqual(statuses['texture.json'], 'affected')
+                        self.assertFalse(edges['base/manifest.json', 'texture.json'])
+
+        # Scene3D: 16 MiB source limit (named and hash-matched followed).
+        source = ROOT / 'examples/scene3d-contracts'
+        for path in source.iterdir():
+            if path.name != 'README.md':
+                self.write(path.name, path.read_bytes().replace(b'\r\n', b'\n'))
+        shot_raw = (self.root / 'example-shot.json').read_bytes()
+        scene_limit = viz.scene3d_contracts.MAX_DOCUMENT_BYTES
+        for size, ok in ((scene_limit, True), (scene_limit + 1, False)):
+            with self.subTest(family='scene3d', size=size):
+                digest = self.write('example-shot.json', pad(shot_raw, size))
+                render = json.loads((source / 'example-render.json').read_text(encoding='utf-8'))
+                render['shot']['sha256'] = digest
+                render_digest = self.write('example-render.json', render)
+                project = json.loads((source / 'project.json').read_text(encoding='utf-8'))
+                for item in (*project['shots'], *project['dependency_lock']):
+                    if item['path'] == 'example-shot.json':
+                        item['sha256'] = digest
+                    elif item['path'] == 'example-render.json':
+                        item['sha256'] = render_digest
+                self.write('project.json', project)
+                if ok:
+                    self.assertEqual(self.summary(self.graph('example-shot.json'))[0]['example-shot.json'], 'verified')
+                    statuses, edges = self.summary(self.graph('project.json'))
+                    self.assertEqual(statuses['example-shot.json'], 'verified')
+                    self.assertEqual(statuses['example-render.json'], 'verified')
+                    self.assertEqual(statuses['project.json'], 'verified')
+                    self.assertFalse(edges['example-shot.json', 'project.json'])
+                else:
+                    with self.subTest(mode='named'):
+                        self.assertEqual(self.code('example-shot.json'), 'SCENE3D_CONTRACT')
+                    with self.subTest(mode='followed'):
+                        statuses, edges = self.summary(self.graph('project.json'))
+                        self.assertEqual(statuses['example-shot.json'], 'invalid')
+                        self.assertEqual(statuses['example-render.json'], 'affected')
+                        self.assertEqual(statuses['project.json'], 'affected')
+                        self.assertFalse(edges['example-shot.json', 'project.json'])
+                        self.assertFalse(edges['example-shot.json', 'example-render.json'])
+
+        # Director: respects director_contracts.MAX_BYTES.
+        self.write('result.json', self.compiled_result())
+        result_size = (self.root / 'result.json').stat().st_size
+        with self.subTest(family='director'), patch.object(viz.director_contracts, 'MAX_BYTES', result_size - 1):
+            with self.subTest(mode='named'):
+                self.assertEqual(self.code('result.json'), 'DIRECTOR_LIMIT')
+            with self.subTest(mode='followed'):
+                digest = hashlib.sha256((self.root / 'result.json').read_bytes()).hexdigest()
+                texture['file'] = dict(path='result.json', sha256=digest, bytes=result_size)
+                self.write('texture.json', texture)
+                statuses, edges = self.summary(self.graph('texture.json'))
+                self.assertEqual(statuses, {'result.json': 'invalid', 'texture.json': 'affected'})
+                self.assertFalse(edges['result.json', 'texture.json'])
+
+        # Plain non-manifest JSON files larger than owner manifest limits remain verified.
+        with self.subTest(family='plain-json'):
+            plain = pad(b'{"kind":"unknown"}', lookdev_limit + 1)
+            texture['file'] = dict(path='plain.json', sha256=self.write('plain.json', plain), bytes=len(plain))
+            self.write('texture.json', texture)
+            statuses, edges = self.summary(self.graph('texture.json'))
+            self.assertEqual(statuses, {'plain.json': 'verified', 'texture.json': 'verified'})
+            self.assertFalse(edges['plain.json', 'texture.json'])
+
     # Command line
 
     def test_io_errors_omit_local_paths(self):

@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import unittest
+from urllib.parse import quote
 
 
 SKILL = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "agents-sdk"
@@ -133,18 +134,51 @@ class AgentsSdkExampleTests(unittest.TestCase):
                 return
         raise unittest.SkipTest("The examples need Node.js 22.18 or later with node:sqlite")
 
-    def run_example(self, name, marker, setup, assertions):
+    def run_example(self, name, marker, setup, assertions, *, modules=None, replace=()):
         # Fixture bindings stand in for Workers services. Node strips types and
         # the test calls callable methods directly, without their decorators.
-        source = re.sub(r"^import .*\n|^ *@callable\(.*\)\n", "", example(name, marker), flags=re.M)
+        imports = []
+        body = []
+        for line in example(name, marker).splitlines(keepends=True):
+            if re.match(r"^ *@callable\(.*\)\n?$", line):
+                continue
+            if line.startswith("import "):
+                if modules:
+                    match = re.search(r"""from\s+(['"])([^'"]+)\1""", line)
+                    if match and match.group(2) in modules:
+                        quote_char, spec = match.group(1), match.group(2)
+                        url = "data:text/javascript," + quote(modules[spec], safe="")
+                        imports.append(line.replace(f"{quote_char}{spec}{quote_char}", f'"{url}"', 1))
+                continue
+            body.append(line)
+        source = "".join(body)
         source = source.replace('export { CodemodeRuntime } from "agents/browser";', "")
         source = source.replace("export default {", "const worker = {")
-        script = 'import assert from "node:assert/strict";\n' + setup + source + assertions
+        for old, new in replace:
+            source = source.replace(old, new)
+        script = 'import assert from "node:assert/strict";\n' + "".join(imports) + setup + source + assertions
         result = subprocess.run(
             [self.node, "--disable-warning=ExperimentalWarning", "--input-type=module-typescript"],
             input=script, encoding="utf-8", capture_output=True, timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_vite_setup_uses_default_agents_import_and_plugin_order(self):
+        self.run_example(
+            "configuration.md",
+            "agents/vite",
+            "",
+            r"""
+assert.deepEqual(config.plugins, ["agents", "react", "cloudflare"]);
+""",
+            modules={
+                "vite": "export const defineConfig = (config) => config;",
+                "@vitejs/plugin-react": 'export default () => "react";',
+                "@cloudflare/vite-plugin": 'export const cloudflare = () => "cloudflare";',
+                "agents/vite": 'export default () => "agents";',
+            },
+            replace=(("export default defineConfig(", "const config = defineConfig("),),
+        )
 
     def test_signed_webhook_waits_for_one_durable_enqueue(self):
         self.run_example("webhooks-push.md", "getAgentByName", WEBHOOK_FIXTURE, r"""
@@ -350,7 +384,7 @@ assert.deepEqual(sent.sort(), [
 ]);
 const rows = database.prepare("SELECT endpoint FROM push_subscriptions ORDER BY endpoint").all();
 assert.deepEqual(rows.map((row) => row.endpoint), [subscription("a").endpoint, subscription("b").endpoint]);
-""")
+""", modules=PUSH_MODULES)
 
     def test_push_account_switch_replaces_owner_even_without_logout(self):
         self.run_example("webhooks-push.md", "class NotifyAgent", PUSH_FIXTURE, PUSH_START + r"""
@@ -360,7 +394,7 @@ await agent.registerSubscription("b", shared);
 await agent.sendReminder({ userId: "a", message: "Private A" });
 await agent.sendReminder({ userId: "b", message: "Private B" });
 assert.deepEqual(sent, [[shared.endpoint, "Private B"]]);
-""")
+""", modules=PUSH_MODULES)
 
     def test_push_logout_revokes_only_the_current_owners_device(self):
         self.run_example("webhooks-push.md", "class NotifyAgent", PUSH_FIXTURE, PUSH_START + r"""
@@ -376,21 +410,69 @@ assert.deepEqual(sent, [
   [subscription("other").endpoint, "Private A"],
   [shared.endpoint, "Private B"],
 ]);
-""")
+""", modules=PUSH_MODULES)
 
     def test_push_rechecks_ownership_after_awaiting_delivery(self):
         self.run_example("webhooks-push.md", "class NotifyAgent", PUSH_FIXTURE, PUSH_START + r"""
 const devices = [subscription("first"), subscription("second")];
 for (const device of devices) await agent.registerSubscription("a", device);
-const send = webpush.sendNotification;
-webpush.sendNotification = async (device, body) => {
-  await send(device, body);
+globalThis.__afterSend = async (device) => {
   const other = devices.find(item => item.endpoint !== device.endpoint);
   await agent.registerSubscription("b", other);
 };
 await agent.sendReminder({ userId: "a", message: "Private A" });
 assert.equal(sent.length, 1);
-""")
+""", modules=PUSH_MODULES)
+
+    def test_email_auto_reply_utility_parses_raw_headers(self):
+        self.run_example(
+            "email.md",
+            "isAutoReplyEmail",
+            r"""
+const processed = [];
+const seenHeaders = [];
+globalThis.__seenHeaders = seenHeaders;
+const agent = {
+""",
+            r"""
+};
+const autoReply = {
+  headers: new Headers({ "auto-submitted": "auto-replied" }),
+  getRaw: async () => "raw-auto",
+};
+const normal = {
+  headers: new Headers({ subject: "Hello" }),
+  getRaw: async () => "raw-normal",
+};
+await agent.onEmail(autoReply);
+await agent.onEmail(normal);
+assert.deepEqual(processed, [normal]);
+assert.deepEqual(seenHeaders, [
+  [{ key: "auto-submitted", value: "auto-replied" }],
+  [{ key: "subject", value: "Hello" }],
+]);
+""",
+            modules={
+                "agents/email": r"""
+export function isAutoReplyEmail(headers) {
+  globalThis.__seenHeaders.push(headers);
+  return headers.some(
+    (h) => h.key.toLowerCase() === "auto-submitted" && h.value.toLowerCase() !== "no"
+  );
+}
+""",
+                "postal-mime": r"""
+export default {
+  async parse(raw) {
+    return raw === "raw-auto"
+      ? { subject: "Out of office", headers: [{ key: "auto-submitted", value: "auto-replied" }] }
+      : { subject: "Hello", headers: [{ key: "subject", value: "Hello" }] };
+  },
+};
+""",
+            },
+            replace=(("// Process email...", "processed.push(email);"),),
+        )
 
     def test_email_logs_events_without_sender_subject_or_rejection_details(self):
         self.run_example("email.md", "onEmail(email: AgentEmail)", r"""
@@ -563,6 +645,22 @@ assert.match(await getWeather.execute({ city: "Sample City" }), /Sample City/);
 """)
 
 
+PUSH_MODULES = {
+    "web-push": r"""
+export class WebPushError extends Error {
+  constructor(statusCode) {
+    super("Push service error");
+    this.statusCode = statusCode;
+  }
+}
+export async function sendNotification(subscription, body) {
+  globalThis.__sent.push([subscription.endpoint, JSON.parse(body).body]);
+  if (subscription.endpoint.endsWith("/expired")) throw new WebPushError(410);
+  await globalThis.__afterSend?.(subscription, body);
+}
+""",
+}
+
 PUSH_FIXTURE = r"""
 import { DatabaseSync } from "node:sqlite";
 const database = new DatabaseSync(":memory:");
@@ -576,19 +674,7 @@ class Agent {
   }
 }
 const sent = [];
-class WebPushError extends Error {
-  constructor(statusCode) {
-    super("Push service error");
-    this.statusCode = statusCode;
-  }
-}
-const webpush = {
-  WebPushError,
-  async sendNotification(subscription, body) {
-    sent.push([subscription.endpoint, JSON.parse(body).body]);
-    if (subscription.endpoint.endsWith("/expired")) throw new WebPushError(410);
-  },
-};
+globalThis.__sent = sent;
 """
 
 PUSH_START = r"""
