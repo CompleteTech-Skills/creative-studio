@@ -110,6 +110,22 @@ class Output(unittest.TestCase):
                     write_3mf(g, limits={'memory_bytes': 65536})
                 validate.assert_not_called()
 
+    def test_attributes_checked_before_validation(self):
+        g = fixture()
+        normals = np.tile([0., 0., 1.], (4, 1))
+        g.meshes[0].attributes['NORMAL'] = normals
+        write_3mf(g, limits={'memory_bytes': 65536})
+        for with_normals in (False, True):
+            attributes = {'NORMAL': normals} if with_normals else {}
+            attributes['x' * 1_000_000] = normals
+            g.meshes[1].attributes = attributes
+            with self.subTest(with_normals=with_normals), patch('opencad_3mf.validate_geometry') as validate:
+                with self.assertRaises(RigError) as error:
+                    write_3mf(g, limits={'memory_bytes': 65536})
+                self.assertEqual(validate.call_count, 0)
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_APPEARANCE')
+                self.assertEqual(str(error.exception), 'Non-normal vertex attributes are unsupported.')
+
     def test_material_memory_before_validation(self):
         g = fixture()
         g.materials.extend({} for _ in range(10000))

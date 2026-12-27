@@ -6,6 +6,7 @@ produces bytes only and does not admit files or implement a 3MF reader.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import io
 import math
 import zipfile
@@ -139,6 +140,10 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     for mesh in geometry.meshes:
         require(not mesh.morphs and not mesh.morph_defaults,
                 'MODEL3D_3MF_APPEARANCE', 'Morphs are unsupported.')
+        attributes = mesh.attributes
+        require(isinstance(attributes, Mapping) and
+                (not attributes or (len(attributes) == 1 and 'NORMAL' in attributes)),
+                'MODEL3D_3MF_APPEARANCE', 'Non-normal vertex attributes are unsupported.')
     material_cost = _material_cost(geometry.materials, budget['memory_bytes'])
     metadata_cost = sum(_material_cost([mesh.id, mesh.name, mesh.region], budget['memory_bytes'])
                         for mesh in geometry.meshes)
@@ -148,8 +153,6 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     native_limits = {k: budget[k] for k in ('vertices', 'triangles', 'memory_bytes')}
     validate_geometry(geometry, native_limits)
     for mesh in geometry.meshes:
-        require(not set(mesh.attributes) - {'NORMAL'},
-                'MODEL3D_3MF_APPEARANCE', 'Non-normal vertex attributes are unsupported.')
         _name(mesh.name or mesh.id)
         _solid(mesh)
     used = sorted({mesh.material for mesh in geometry.meshes})
