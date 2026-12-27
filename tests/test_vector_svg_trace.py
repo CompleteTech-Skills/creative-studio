@@ -45,6 +45,27 @@ def boundary(image):
 
 
 class TraceTests(unittest.TestCase):
+    def test_generator_stops_when_pixel_budget_is_exceeded(self):
+        image = Image.new('L', (3, 3))
+
+        def layers():
+            yield 'first', image
+            yield 'second', image
+            self.fail('requested a layer after the pixel budget was exceeded')
+
+        with patch.dict(trace.LIMITS, {'pixels': 9}):
+            with self.assertRaisesRegex(ValueError, 'input pixel limit'):
+                trace.trace_svg(layers())
+
+    def test_alpha_threshold_for_straight_and_premultiplied_modes(self):
+        for mode in ('RGBA', 'LA', 'RGBa', 'La'):
+            for alpha in (127, 128, 255):
+                with self.subTest(mode=mode, alpha=alpha):
+                    pixel = (0, 0, 0, alpha) if mode in ('RGBA', 'RGBa') else (0, alpha)
+                    image = Image.new(mode, (1, 1), pixel)
+                    doc = vector_svg.parse_svg(trace.trace_svg([('mask', image)]))
+                    self.assertEqual(len(doc.layers[0].node.subpaths), int(alpha >= 128))
+
     def test_component_ids_round_trip_without_collisions(self):
         image = mask(['#......', '#......', '###....', '.......',
                       '.......', '.......', '.......'])

@@ -16,7 +16,6 @@ RDP case for every epsilon. This keeps narrow holes and islands intact even when
 an arbitrarily large epsilon was requested.
 """
 import math
-from itertools import islice
 import re
 from xml.sax.saxutils import quoteattr
 
@@ -47,7 +46,8 @@ def layer_name(identifier):
 
 def _loops(image, budget):
     width, height = image.size
-    alpha = image.getchannel('A') if 'A' in image.getbands() else image.convert('L')
+    bands = image.getbands()
+    alpha = image.getchannel('A' if 'A' in bands else 'a') if 'A' in bands or 'a' in bands else image.convert('L')
     pixels = alpha.load()
     def inside(x, y):
         return 0 <= x < width and 0 <= y < height and pixels[x, y] >= 128
@@ -105,11 +105,12 @@ def trace_svg(layers, *, epsilon_px=0.0):
     """Return UTF-8 SVG bytes for ordered, equally sized component masks."""
     if isinstance(epsilon_px, bool) or not isinstance(epsilon_px, (int, float)) or not math.isfinite(epsilon_px) or epsilon_px < 0:
         raise ValueError('epsilon_px must be finite and nonnegative')
-    layers = list(islice(layers, LIMITS['layers'] + 1))
-    if not layers or len(layers) > LIMITS['layers']:
-        raise ValueError('invalid layer count')
+    validated = []
     ids, size, total = set(), None, 0
-    for name, image in layers:
+    for pair in layers:
+        if len(validated) >= LIMITS['layers']:
+            raise ValueError('invalid layer count')
+        name, image = pair
         encoded = svg_id(name)
         if encoded in ids:
             raise ValueError('layer IDs must be unique simple identifiers')
@@ -123,11 +124,14 @@ def trace_svg(layers, *, epsilon_px=0.0):
         total += w*h
         if total > LIMITS['pixels']:
             raise ValueError('input pixel limit exceeded')
+        validated.append((name, image))
+    if not validated:
+        raise ValueError('invalid layer count')
     budget = [0, 0]
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">']
     def number(n):
         return str(n//2) if n % 2 == 0 else f'{n//2}.5'
-    for name, image in layers:
+    for name, image in validated:
         paths = []
         for loop in _loops(image, budget):
             coordinates = [f'{number(x)} {number(y)}' for x, y in loop]
