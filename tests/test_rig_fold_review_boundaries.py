@@ -75,6 +75,30 @@ class FoldReview(unittest.TestCase):
                     if extra_branch:
                         self.assertAlmostEqual(math.hypot(*(world['free'][:3, 3] / 1e308)), 1.6 * math.sqrt(2))
 
+    def test_carried_fold_limits_repair_overflowing_ancestors(self):
+        for solver in ('two-bone', 'fabrik'):
+            with self.subTest(solver=solver):
+                skeleton = chain_skeleton(5)
+                pose = neutral_pose(skeleton)
+                for index, translation in enumerate(([1e308, 0, 0], [1e308, 1, 0],
+                                                     [-1e308, 1, 0], [0, 1, 0], [0, -1, 0])):
+                    pose['bones'][f'b{index}'] = dict(translation=translation)
+                original = deepcopy(pose)
+                declaration = chain(3)
+                declaration.update(bones=['b2', 'b3', 'b4'], solver=solver, pole=[0, 2, 1])
+                limits = [dict(schema_version=1, id=f'pin{i}', bone=f'b{i}', type='translation',
+                               minimum=0, maximum=0) for i in (1, 2)]
+                result = solve_ik(skeleton, pose, declaration, [1e308, 2, 0],
+                                  contact_pose=pose, constraints=limits)
+                self.assertEqual(pose, original)
+                self.assertTrue(result.converged, result.report())
+                self.assertEqual([item['constraint'] for item in result.constraints_applied], ['pin1', 'pin2'])
+                for i in (1, 2):
+                    self.assertEqual(result.pose['bones'][f'b{i}']['translation'], [0, 1, 0])
+                world = evaluate_fk(skeleton, result.pose)
+                np.testing.assert_allclose(world['b3'][:3, 3], [1e308, 2, 1], atol=1e-12, rtol=0)
+                np.testing.assert_allclose(world['b4'][:3, 3], [1e308, 2, 0], atol=1e-12, rtol=0)
+
     def test_carried_pole_turn_recovers_overflowing_seed_branch(self):
         travel = [1e308, 0., 0.]
         skeleton, pose, declaration = closed(

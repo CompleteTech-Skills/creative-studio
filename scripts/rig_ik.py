@@ -259,6 +259,12 @@ def _fold_root_transform(parent, frames, pivot, descendants, seed, source, targe
                 return False
         return upper > 0
 
+    # An overflowing ancestor prevents absolute pivot evaluation. In that
+    # case the relative pivot is useful for candidate generation only; every
+    # candidate must pass the ordered constraints and full absolute FK.
+    unknown_pivot = pivot is None
+    if unknown_pivot:
+        pivot = frames[0][:3, 3]
     fk_parent = np.eye(4)
     fk_parent[:3, :3] = parent
 
@@ -286,6 +292,9 @@ def _fold_root_transform(parent, frames, pivot, descendants, seed, source, targe
         if np.linalg.det(turn) > 0 and np.max(np.abs(turn.T @ turn - identity)) <= roundoff:
             axis = turn @ source
             if pole_matches(axis):
+                if unknown_pivot:
+                    return (np.max(np.abs(axis - direction))
+                            if fits_after_constraints(oriented) else math.inf)
                 # A finite root can still overflow a descendant, including
                 # branches outside the chain. Replay FK in hierarchy order.
                 products = [candidate]
@@ -1030,9 +1039,15 @@ def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
                 path.append(bones[name])
                 name = bones[name]['parent']
             absolute = None
-            for ancestor in reversed(path):
-                absolute = bone_world(ancestor, result['bones'].get(ancestor['id'], {}), absolute)
-            pivot = absolute[:3, 3]
+            try:
+                with np.errstate(over='ignore', invalid='ignore'):
+                    for ancestor in reversed(path):
+                        absolute = bone_world(ancestor, result['bones'].get(ancestor['id'], {}), absolute)
+                pivot = absolute[:3, 3]
+            except RigError as exc:
+                if exc.report['code'] != 'RIG_NONFINITE' or not constrained:
+                    raise
+                pivot = None
         # Cache descendants in FK order for absolute trial products.
         indices = {root: 0}
         descendants = []
