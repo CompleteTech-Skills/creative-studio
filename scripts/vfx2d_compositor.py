@@ -182,12 +182,10 @@ def drop_shadow(image, kind='ellipse', *, color='#000000', opacity=.35, blur_px=
                             'lean': lean, 'ground_y': float(ground)}
 
 
-def _pixel_facing(alpha, step, thickness):
-    """Visit every cell crossed by a ray from each pixel center, nearest first."""
+def _ray_cells(step, thickness):
+    """Yield (distance, x, y) for every cell crossed by a ray from a pixel center within thickness."""
     dx, dy = step
     x = y = 0
-    remaining = alpha
-    lit = Image.new('L', alpha.size)
     while True:
         # At a corner both coordinates change together. Cells touched only
         # at that point do not interrupt the ray.
@@ -195,19 +193,28 @@ def _pixel_facing(alpha, step, thickness):
         ty = (abs(y) + .5) / abs(dy) if dy else math.inf
         distance = min(tx, ty)
         if distance > thickness and not math.isclose(distance, thickness, rel_tol=1e-13):
-            return lit
+            return
         # Allow for roundoff when converting the azimuth to a direction.
         corner = math.isclose(tx, ty, rel_tol=1e-13)
         if tx < ty or corner:
             x += 1 if dx > 0 else -1
         if ty < tx or corner:
             y += 1 if dy > 0 else -1
+        yield distance, x, y
+
+
+def _pixel_facing(alpha, step, thickness):
+    """Visit every cell crossed by a ray from each pixel center, nearest first."""
+    remaining = alpha
+    lit = Image.new('L', alpha.size)
+    for _, x, y in _ray_cells(step, thickness):
         ahead = alpha.crop((x, y, alpha.width + x, alpha.height + y))
         behind = alpha.crop((-x, -y, alpha.width - x, alpha.height - y))
         # Exclude back exits first so simultaneous exits stay dark.
         remaining = ImageChops.darker(remaining, behind)
         lit = ImageChops.lighter(lit, ImageChops.subtract(remaining, ahead))
         remaining = ImageChops.darker(remaining, ahead)
+    return lit
 
 
 def _facing(alpha, azimuth, thickness):
@@ -217,18 +224,52 @@ def _facing(alpha, azimuth, thickness):
     if the drawing ends on the light's side first.
     """
     angle = math.radians(azimuth)
+    direction = math.cos(angle), -math.sin(angle)
     if not any(alpha.histogram()[1:255]):
-        return _pixel_facing(alpha, (math.cos(angle), -math.sin(angle)), thickness)
-    step = round(math.cos(angle), 12), -round(math.sin(angle), 12)
-    away = alpha
+        return _pixel_facing(alpha, direction, thickness)
+    step = round(direction[0], 12), round(direction[1], 12)
+    width, height = alpha.size
+    solid = alpha.point([0] + [255] * 255)
+    # A grazing back-edge fringe has higher alpha on a side neighbor in the light's quadrant.
+    forward_sides = []
+    if step[0]:
+        sx = 1 if step[0] > 0 else -1
+        forward_sides.append(alpha.crop((sx, 0, width + sx, height)))
+    if step[1]:
+        sy = 1 if step[1] > 0 else -1
+        forward_sides.append(alpha.crop((0, sy, width, height + sy)))
+    inward = forward_sides[0] if len(forward_sides) == 1 else ImageChops.lighter(*forward_sides)
+    direct = ImageChops.subtract(inward, alpha).point([255] + [0] * 255)
+    cells = list(_ray_cells(direction, thickness))
+    cell_index = 0
+    away = away_bilinear = alpha
     lit = Image.new('L', alpha.size)
     for index in range(1, math.ceil(thickness) + 1):
         far = min(index, thickness)
+        pending = None
+        while cell_index < len(cells) and (cells[cell_index][0] <= far
+                                           or math.isclose(cells[cell_index][0], far, rel_tol=1e-13)):
+            distance, x, y = cells[cell_index]
+            cell_index += 1
+            ahead_cell = solid.crop((x, y, width + x, height + y))
+            behind_cell = solid.crop((-x, -y, width - x, height - y))
+            # Exclude clear back exits first so simultaneous exits stay dark.
+            away = ImageChops.darker(away, behind_cell)
+            add = ImageChops.subtract(away, ahead_cell)
+            weight = min(1., thickness - distance + .5)
+            if weight < 1.:
+                add = _scaled(add, weight)
+            pending = add if pending is None else ImageChops.lighter(pending, add)
         ahead, behind = (alpha.transform(alpha.size, Image.Transform.AFFINE,
                                          (1, 0, way * far * step[0], 0, 1, way * far * step[1]),
                                          Image.Resampling.BILINEAR) for way in (1, -1))
         away = ImageChops.darker(away, behind)
+        away_bilinear = ImageChops.darker(away_bilinear, behind)
         lit = ImageChops.lighter(lit, ImageChops.subtract(away, ahead))
+        if pending is not None:
+            # On grazing fringes, keep a clear-cell hit only when bilinear sampling also drops.
+            dropped = ImageChops.subtract(away_bilinear, ahead).point([0] + [255] * 255)
+            lit = ImageChops.lighter(lit, ImageChops.darker(pending, ImageChops.lighter(direct, dropped)))
     return lit
 
 

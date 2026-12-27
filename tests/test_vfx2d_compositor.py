@@ -158,6 +158,49 @@ class RimTests(unittest.TestCase):
                 result, _ = rim_light(image, angle, thickness_px=4, **FULL)
                 self.assertEqual([result.getpixel((x, 30))[0] for x in range(31, 35)], expected)
 
+    def test_mixed_alpha_rays_stop_at_a_diagonal_gap(self):
+        # One distant translucent pixel switches off the binary fast path, yet clear diagonal gaps must still stop light.
+        distant = Image.new('RGBA', (64, 64))
+        for y in range(64):
+            for x in range(64):
+                if x + y <= 59 or 61 <= x + y <= 64:
+                    distant.putpixel((x, y), (*BLACK, 255))
+        distant.putpixel((0, 0), (*BLACK, 254))
+        for angle, expected in ((320, [0, 0, 255, 255]), (140, [255, 255, 0, 0])):
+            with self.subTest(case='distant translucent pixel', angle=angle):
+                result, _ = rim_light(distant, angle, thickness_px=4, **FULL)
+                self.assertEqual([result.getpixel((x, 30))[0] for x in range(31, 35)], expected)
+
+        # A two-pixel strip whose forward and backward clear exits both fall within one pixel still lights only its facing half.
+        narrow = Image.new('RGBA', (64, 64))
+        for y in range(64):
+            for x in range(64):
+                if x + y <= 59 or 61 <= x + y <= 62:
+                    narrow.putpixel((x, y), (*BLACK, 255))
+        narrow.putpixel((0, 0), (*BLACK, 254))
+        for angle, expected in ((320, [0, 255]), (140, [255, 0])):
+            with self.subTest(case='two-pixel strip with distant translucent pixel', angle=angle):
+                result, _ = rim_light(narrow, angle, thickness_px=4, **FULL)
+                self.assertEqual([result.getpixel((x, 30))[0] for x in range(31, 33)], expected)
+
+        # Translucent and soft-edged limbs across a clear diagonal gap also light only the facing half.
+        translucent = Image.new('RGBA', (64, 64))
+        soft = Image.new('RGBA', (64, 64))
+        for y in range(64):
+            for x in range(64):
+                total = x + y
+                if total <= 59:
+                    translucent.putpixel((x, y), (*BLACK, 255))
+                    soft.putpixel((x, y), (*BLACK, 180 if total == 59 else 255))
+                elif 61 <= total <= 64:
+                    translucent.putpixel((x, y), (*BLACK, 128))
+                    soft.putpixel((x, y), (*BLACK, 180 if total in (61, 64) else 255))
+        for name, image in (('translucent limb', translucent), ('soft-edged limb', soft)):
+            for angle, expected in ((320, [0, 0, 255, 255]), (140, [255, 255, 0, 0])):
+                with self.subTest(case=name, angle=angle):
+                    result, _ = rim_light(image, angle, thickness_px=4, **FULL)
+                    self.assertEqual([result.getpixel((x, 30))[0] for x in range(31, 35)], expected)
+
     def test_pixel_art_rays_cross_corners_at_the_exact_band_distance(self):
         image = Image.new('RGBA', (5, 5))
         for i in range(1, 4):
