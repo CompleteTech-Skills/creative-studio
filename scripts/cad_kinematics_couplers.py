@@ -60,8 +60,9 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
     if not math.isfinite(dx) or not math.isfinite(dy):
         raise ValueError("linkage coordinates exceed the finite numeric range")
     scale = max(abs(dx), abs(dy), crank, coupler, rocker)
-    bx = crank / scale * math.cos(theta)
-    by = crank / scale * math.sin(theta)
+    cos_theta, sin_theta = math.cos(theta), math.sin(theta)
+    bx = crank / scale * cos_theta
+    by = crank / scale * sin_theta
     vx, vy = dx / scale - bx, dy / scale - by
     distance = math.hypot(vx, vy)
     r, s = coupler / scale, rocker / scale
@@ -89,12 +90,13 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
     # Check the world-space vectors against both the local solution and the
     # requested lengths: either construction or coordinate rounding can lose
     # precision, and lengths alone cannot detect a change in direction.
-    actual = tuple(((q[0] - p[0]) / scale, (q[1] - p[1]) / scale)
-                   for p, q in ((a, b), (b, c), (d, c)))
-    expected = ((bx, by), (cx - bx, cy - by),
+    # Normalize the crank by its own length. A subnormal crank / scale
+    # can erase a component in both the local and rescaled world vectors.
+    actual = tuple(((q[0] - p[0]) / unit, (q[1] - p[1]) / unit)
+                   for p, q, unit in ((a, b, crank), (b, c, scale), (d, c, scale)))
+    expected = ((cos_theta, sin_theta), (cx - bx, cy - by),
                 (cx - dx / scale, cy - dy / scale))
-    for (x, y), (ex, ey), target in zip(actual, expected,
-                                         (crank / scale, r, s)):
+    for (x, y), (ex, ey), target in zip(actual, expected, (1.0, r, s)):
         length = math.hypot(ex, ey)
         if (not all(math.isfinite(v) for v in (x, y)) or length == 0 or target == 0 or
                 math.hypot(x - ex, y - ey) / length > 2e-12 or

@@ -63,6 +63,15 @@ class FourBarTests(unittest.TestCase):
                 solve_four_bar((offset, offset), (offset + 2, offset),
                                1, 1, 1, 0, branch)
 
+    def test_subnormal_crank_ratio_precision_loss(self):
+        scale = 1e308
+        # The second crank retains its length but loses its small Y component.
+        for crank, angle in ((5e-16, 0.4), (math.ulp(0.0) * scale, 1e-7)):
+            for branch in ('elbow_up', 'elbow_down'):
+                with self.subTest(crank=crank, angle=angle, branch=branch):
+                    with self.assertRaisesRegex(ValueError, 'precision'):
+                        solve_four_bar((0, 0), (scale, 0), crank, scale, scale, angle, branch)
+
     def test_unequal_radius_precision_loss(self):
         for branch in ('elbow_up', 'elbow_down'):
             with self.subTest(branch=branch), self.assertRaisesRegex(ValueError, 'precision'):
