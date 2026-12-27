@@ -51,6 +51,17 @@ class UdimTests(unittest.TestCase):
         self.assertEqual(list(tiles), [1002, 1011])
         self.assertEqual(t.atlas_udim(tiles)['missing_tiles'], [1001, 1012])
 
+    def test_upper_boundary_tile_feeds_atlas(self):
+        self.add(1100)
+        self.add(1001)
+        tiles = self.verify()
+        self.assertEqual(list(tiles), [1001, 1100])
+        atlas = t.atlas_udim(tiles)
+        self.assertEqual(atlas['tiles'], [1001, 1100])
+        self.assertEqual((atlas['columns'], atlas['rows']), (10, 10))
+        self.assertEqual(atlas['uv_scale'], [0.1, 0.1])
+        self.assertNotIn(1100, atlas['missing_tiles'])
+
     def test_duplicate_id(self):
         self.add(1001)
         self.manifest['tiles'].append(dict(self.manifest['tiles'][0]))
@@ -86,7 +97,7 @@ class UdimTests(unittest.TestCase):
             with self.subTest(pattern=pattern):
                 with self.assertRaises(RigError): self.verify()
         self.manifest['pattern'] = 'maps/tile.<UDIM>.png'
-        self.manifest['tiles'][0]['id'] = 1100
+        self.manifest['tiles'][0]['id'] = 1101
         self.error('UDIM_MANIFEST')
 
     def test_role_encoding_and_memory_limit(self):

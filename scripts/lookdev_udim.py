@@ -44,8 +44,8 @@ def verify_udim_set(root, manifest, *, limits=Limits(), total_bytes=64 * 1024 * 
         require(isinstance(entry, dict) and set(entry) == {'id', 'bytes', 'sha256'},
                 'UDIM_MANIFEST', 'Each tile requires id, bytes and sha256.')
         number, size, digest = entry['id'], entry['bytes'], entry['sha256']
-        require(type(number) is int and 1001 <= number <= 1099 and number not in ids,
-                'UDIM_MANIFEST', 'Tile IDs must be distinct integers in 1001..1099.')
+        require(type(number) is int and 1001 <= number <= 1100 and number not in ids,
+                'UDIM_MANIFEST', 'Tile IDs must be distinct integers in 1001..1100.')
         require(type(size) is int and 0 < size <= limits.encoded_bytes and
                 isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) is not None,
                 'UDIM_MANIFEST', 'Each tile needs a bounded byte count and lowercase SHA-256.')
