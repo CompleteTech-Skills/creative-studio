@@ -58,16 +58,22 @@ def _vortex_velocity(direction, norm, position, center, speed, falloff):
     # Subtraction and normalization can both lose the small transverse
     # displacement. Form the determinants exactly from the supplied floats.
     axis = tuple(map(Fraction, direction))
+    axis_error = tuple(Fraction(math.ulp(d)) / 2 if d else 0 for d in direction)
     offset = tuple(Fraction(p) - Fraction(c) for p, c in zip(position, center))
-    error = tuple((Fraction(math.ulp(p)) + Fraction(math.ulp(c))) / 2
-                  for p, c in zip(position, center))
+    offset_error = tuple((Fraction(math.ulp(p)) + Fraction(math.ulp(c))) / 2
+                         for p, c in zip(position, center))
     tangent = []
     on_axis = True
     for i, j in ((1, 2), (2, 0), (0, 1)):
         component = axis[i] * offset[j] - axis[j] * offset[i]
         tangent.append(component)
-        # Only input rounding in these two coordinates can mask this component.
-        if abs(component) > abs(axis[i]) * error[j] + abs(axis[j]) * error[i]:
+        bound = abs(axis[i]) * offset_error[j] + abs(axis[j]) * offset_error[i]
+        # Rescaling preserves equal magnitudes (including opposite signs).
+        # Otherwise each direction error projects onto the other coordinate.
+        if abs(axis[i]) != abs(axis[j]):
+            bound += axis_error[i] * (abs(offset[j]) + offset_error[j])
+            bound += axis_error[j] * (abs(offset[i]) + offset_error[i])
+        if abs(component) > bound:
             on_axis = False
     if on_axis:
         return (0.0, 0.0, 0.0)

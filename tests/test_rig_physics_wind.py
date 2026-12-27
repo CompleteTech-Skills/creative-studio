@@ -72,6 +72,20 @@ class WindTests(unittest.TestCase):
                         direction=(1, 0, 0), center=(0, 0, 1e16), speed=4)
         self.assertEqual(v, (0, 0, 4))
 
+    def test_vortex_rescaled_axis_rounding_and_nearby_offset(self):
+        nearby = 2.1 + 2 * math.ulp(2.1)
+        for a, b in ((1, 3), (0.1, 0.3)):
+            for direction, position, offset, expected in (
+                ((a, b, 0), (.7, 2.1, 0), (.7, nearby, 0), (0, 0, 4)),
+                ((0, -b, a), (0, -2.1, .7), (0, -nearby, .7), (4, 0, 0)),
+            ):
+                with self.subTest(direction=direction):
+                    args = dict(direction=direction, speed=4, time=0)
+                    self.assertEqual(sample_wind('radial_vortex', position=position, **args),
+                                     (0, 0, 0))
+                    self.assertEqual(sample_wind('radial_vortex', position=offset, **args),
+                                     expected)
+
     def test_vortex_diagonal_resolves_large_nearly_equal_coordinates(self):
         x = 1e12
         args = dict(direction=(1, 1, 0), speed=4, time=0)
