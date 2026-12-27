@@ -1,0 +1,88 @@
+from copy import deepcopy
+import tempfile
+import unittest
+
+import numpy as np
+from rig_test_helpers import fixture
+from rig_animation import evaluate_track, validate_animation
+from rig_errors import RigError
+from rig_loop_trim import extract_root_motion, restore_root_motion
+
+
+class RootMotionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.rig = fixture(self.temp.name)
+        self.clip = deepcopy(self.rig.clips['bend'])
+        self.root = self.rig.skeleton['root']
+        self.track = dict(schema_version=1, target=self.root, path='translation',
+                          interpolation='LINEAR', times=[.2, .6, 1.],
+                          values=[[2., 1., -3.], [3., 2., -1.], [5., .5, 4.]])
+        self.clip['tracks'].append(self.track)
+        self.clip['root_motion'] = 'embedded'
+
+    def test_round_trip_interpolations(self):
+        for mode in ('LINEAR', 'STEP', 'CUBICSPLINE'):
+            with self.subTest(mode=mode):
+                self.track['interpolation'] = mode
+                if mode == 'CUBICSPLINE':
+                    self.track['in_tangents'] = [[2., 1., -1.], [-3., 2., 4.], [1., -1., 3.]]
+                    self.track['out_tangents'] = [[3., 2., 4.], [-2., 1., 3.], [1., 0., -2.]]
+                before = deepcopy(self.clip)
+                stationary, motion = extract_root_motion(self.rig, self.clip)
+                self.assertEqual(self.clip, before)
+                self.assertEqual(stationary['root_motion'], 'in-place')
+                self.assertEqual(stationary['tracks'][:-1], before['tracks'][:-1])
+                validate_animation(self.rig, stationary)
+                restored = restore_root_motion(self.rig, stationary, motion)
+                validate_animation(self.rig, restored)
+                self.assertEqual(restored['root_motion'], 'embedded')
+                self.assertEqual(restored, before)
+                for time in np.linspace(0, 1, 101):
+                    original = evaluate_track(before['tracks'][-1], time)
+                    fixed = evaluate_track(stationary['tracks'][-1], time)
+                    again = evaluate_track(restored['tracks'][-1], time)
+                    np.testing.assert_allclose(fixed[[0, 2]], [2., -3.], atol=1e-4, rtol=0)
+                    self.assertAlmostEqual(fixed[1], original[1])
+                    np.testing.assert_allclose(again, original, atol=1e-10, rtol=0)
+                    for a, b in zip(before['tracks'][:-1], stationary['tracks'][:-1]):
+                        np.testing.assert_allclose(evaluate_track(a, time), evaluate_track(b, time))
+
+    def test_absent_root_track(self):
+        self.clip['tracks'].pop()
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        self.assertEqual(restore_root_motion(self.rig, stationary, motion), self.clip)
+
+    def test_wrong_mode_and_mismatched_companion_rejected(self):
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        with self.assertRaises(RigError): extract_root_motion(self.rig, stationary)
+        with self.assertRaises(RigError): restore_root_motion(self.rig, self.clip, motion)
+        changed = deepcopy(stationary)
+        changed['tracks'][-1]['times'][1] = .7
+        with self.assertRaises(RigError): restore_root_motion(self.rig, changed, motion)
+        changed = deepcopy(stationary)
+        changed['tracks'][-1]['values'][1][0] += 1
+        with self.assertRaises(RigError): restore_root_motion(self.rig, changed, motion)
+
+    def test_contacts_refused(self):
+        # A live contact target requires time-varying rebasing.
+        self.clip['contacts'] = [dict(schema_version=1, id='hold', chain='arm', start=0., end=1., kind='foot', target=[0, 0, 0])]
+        validate_animation(self.rig, self.clip)
+        with self.assertRaises(RigError) as caught:
+            extract_root_motion(self.rig, self.clip)
+        self.assertIn('CONTACT', caught.exception.report['code'])
+
+    def test_restore_refuses_contacts_and_bad_samples(self):
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        contacted = deepcopy(stationary)
+        contacted['contacts'] = [dict(schema_version=1, id='hold', chain='arm', start=0., end=1., kind='foot', target=[0, 0, 0])]
+        validate_animation(self.rig, contacted)
+        with self.assertRaises(RigError) as caught:
+            restore_root_motion(self.rig, contacted, motion)
+        self.assertIn('CONTACT', caught.exception.report['code'])
+        for values in ([], [[0, 0]] * 2, [[float('nan'), 0]] * 3):
+            bad = deepcopy(motion)
+            bad['track']['values'] = values
+            with self.subTest(values=values), self.assertRaises(RigError):
+                restore_root_motion(self.rig, stationary, bad)
