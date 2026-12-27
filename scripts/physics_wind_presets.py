@@ -43,15 +43,26 @@ def _phase(seed, channel, harmonic):
     return math.tau * (bits / (1 << 53))
 
 
-def _harmonic(seed, channel, position, time, period):
+def _angles(position, time, period):
     rates = (1.0, math.sqrt(2), math.sqrt(3))
-    weights = (0.5, 0.3, 0.2)
     # Distinct spatial wave vectors give smooth, coherent variation in 3D.
     waves = ((0.7, 0.2, -0.3), (-0.4, 0.8, 0.1), (0.2, -0.5, 0.6))
-    return sum(weight * math.sin(math.tau * (rate * (time / period) +
-                   sum(x * k for x, k in zip(position, wave))) +
-                   _phase(seed, channel, index))
-               for index, (rate, weight, wave) in enumerate(zip(rates, weights, waves)))
+    # Reduce exact products before rounding so large whole cycles cannot
+    # swallow fractional cycles, other coordinates or the seeded phase.
+    elapsed = Fraction(time) / Fraction(period)
+    coordinates = tuple(map(Fraction, position))
+    angles = []
+    for rate, wave in zip(rates, waves):
+        cycles = (elapsed * Fraction(rate)) % 1
+        cycles += sum((x * Fraction(k)) % 1 for x, k in zip(coordinates, wave))
+        angles.append(math.tau * float(cycles % 1))
+    return angles
+
+
+def _harmonic(seed, channel, angles):
+    weights = (0.5, 0.3, 0.2)
+    return sum(weight * math.sin(angle + _phase(seed, channel, index))
+               for index, (weight, angle) in enumerate(zip(weights, angles)))
 
 
 def _vortex_velocity(direction, norm, position, center, speed, falloff):
@@ -83,7 +94,7 @@ def _vortex_velocity(direction, norm, position, center, speed, falloff):
     scaled = tuple(float(v / scale) for v in tangent)
     length = math.hypot(*scaled)
     if falloff:
-        distance = scale * Fraction(length) / Fraction(norm)
+        distance = scale * Fraction(length) / norm
         speed = float(Fraction(speed) / (1 + Fraction(falloff) * distance))
     return tuple(speed * (v / length) for v in scaled)
 
@@ -101,9 +112,11 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
     p = _vector(position, 'position')
     origin = _vector(center, 'center')
     direction = _vector(direction, 'direction')
-    norm = math.hypot(*direction)
-    if not math.isfinite(norm) or norm == 0:
+    scale = max(map(abs, direction))
+    if scale == 0:
         raise ValueError('direction must be finite and nonzero')
+    scaled = tuple(x / scale for x in direction)
+    scaled_norm = math.hypot(*scaled)
     time = _number(time, 'time')
     speed = _number(speed, 'speed')
     amplitude = _number(amplitude, 'amplitude')
@@ -114,15 +127,17 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
     if not isinstance(seed, int) or isinstance(seed, bool):
         raise ValueError('seed must be an integer')
     if preset == 'radial_vortex':
+        norm = Fraction(scale) * Fraction(scaled_norm)
         return _vortex_velocity(direction, norm, p, origin, speed, falloff)
 
-    axis = tuple(x / norm for x in direction)
+    axis = tuple(x / scaled_norm for x in scaled)
     distance = math.dist(p, origin)
     if preset == 'gusting_wind':
-        gust = amplitude * _harmonic(seed, 0, p, time, period)
+        gust = amplitude * _harmonic(seed, 0, _angles(p, time, period))
         velocity = tuple((speed + gust) * v for v in axis)
     elif preset == 'turbulence_noise':
-        velocity = tuple(speed * v + amplitude * _harmonic(seed, i, p, time, period)
+        angles = _angles(p, time, period)
+        velocity = tuple(speed * v + amplitude * _harmonic(seed, i, angles)
                          for i, v in enumerate(axis))
     else:
         velocity = tuple(speed * v for v in axis)

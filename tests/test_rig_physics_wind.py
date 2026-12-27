@@ -21,6 +21,15 @@ class WindTests(unittest.TestCase):
                             direction=(3, 0, 0), speed=6, falloff=0.2)
         self.assertAlmostEqual(value[0], 3)
 
+    def test_direction_scale_preserves_speed_and_vortex_distance(self):
+        for scale in (math.ulp(0.0), 1, sys.float_info.max):
+            args = dict(position=(0, 0, 1), time=0, direction=(scale, scale, 0), speed=1)
+            for kind in ('steady_breeze', 'radial_vortex'):
+                for falloff in (0, 1):
+                    with self.subTest(scale=scale, kind=kind, falloff=falloff):
+                        velocity = sample_wind(kind, falloff=falloff, **args)
+                        self.assertAlmostEqual(math.hypot(*velocity), 1 / (1 + falloff))
+
     def test_vortex_axis_center_and_tangent(self):
         args = dict(direction=(0, 2, 0), speed=4, center=(1, 0, 0))
         self.assertEqual(sample_wind('radial_vortex', position=(1, 5, 0), time=0, **args), (0, 0, 0))
@@ -119,6 +128,30 @@ class WindTests(unittest.TestCase):
             self.assertNotEqual(a, at((2, 2, 3), 1))
             self.assertNotEqual(a, sample_wind(kind, position=(1, 2, 3), time=1, **{**args, 'seed': 72}))
         self.assertNotEqual(at((1, 2, 3), 1), at((1, 2, 3), 5))
+
+    def test_large_position_preserves_time_seed_and_channel_variation(self):
+        for kind in ('gusting_wind', 'turbulence_noise'):
+            with self.subTest(kind=kind):
+                args = dict(position=(1e18, 0, 0), direction=(1, 0, 0), speed=0)
+                initial = sample_wind(kind, time=0, seed=71, **args)
+                later = sample_wind(kind, time=1, seed=71, **args)
+                other = sample_wind(kind, time=0, seed=72, **args)
+                self.assertGreater(math.dist(initial, later), .001)
+                self.assertGreater(math.dist(initial, other), .001)
+                if kind == 'turbulence_noise':
+                    self.assertEqual(len(set(initial)), 3)
+
+    def test_large_products_keep_fractional_cycles(self):
+        # Each binary64 wave coefficient and rate times 2**56 is integral.
+        # The additional 16 is representable even at that scale.
+        args = dict(direction=(1, 0, 0), speed=0, seed=71)
+        large = 2**56 + 16
+        for x, t in ((large, 16), (16, -large)):
+            with self.subTest(x=x, t=t):
+                actual = sample_wind('turbulence_noise', position=(x, 0, 0), time=t, **args)
+                expected = sample_wind('turbulence_noise', position=(16, 0, 0),
+                                       time=math.copysign(16, t), **args)
+                self.assertLess(math.dist(actual, expected), 1e-12)
 
     def test_fresh_process_reproducibility_and_no_global_random(self):
         code = """import json, sys
