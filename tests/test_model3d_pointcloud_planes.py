@@ -47,6 +47,20 @@ class PlaneTests(unittest.TestCase):
                 self.assertAlmostEqual(result.residuals['max'], residuals.max(), places=9)
                 self.assertAlmostEqual(result.residuals['p95'], np.percentile(residuals, 95), places=9)
 
+    def test_distant_first_outlier_preserves_patch(self):
+        corners = [[x, y, 1/64] for x in (0, 1) for y in (0, 1)]
+        for outlier in ([0, 0, 2**48], [2**56] * 3):
+            with self.subTest(outlier=outlier):
+                points = np.array([outlier, *corners])
+                result = fit_plane(points)
+                np.testing.assert_array_equal(result.inlier_mask, [False] + [True] * 4)
+                distances = np.abs(points @ result.normal + result.offset)
+                np.testing.assert_array_equal(result.inlier_mask, distances <= .01)
+                self.assertAlmostEqual(result.offset, -1/64)
+                np.testing.assert_allclose(distances[1:], 0, atol=1e-12)
+                for name in ('mean', 'rms', 'p95', 'max'):
+                    self.assertAlmostEqual(result.residuals[name], 0, places=12)
+
     def test_ply_repeated_samples_and_canonical_sign(self):
         rows = ['0 0 2', '1 0 2', '0 1 2', '1 1 2'] * 5
         data = ('ply\nformat ascii 1.0\nelement vertex 20\nproperty float x\n'

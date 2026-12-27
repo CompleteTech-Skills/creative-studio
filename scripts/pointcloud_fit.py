@@ -59,14 +59,11 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
         if normals.shape != points.shape or not np.isfinite(normals).all():
             raise ValueError('normals must be a finite N x 3 array')
 
-    # Center before all distance computations to avoid translation cancellation.
-    anchor = points[0].copy()
-    centered = points - anchor
     rng = np.random.default_rng(seed)
     best_mask = None
     best_score = (0, -math.inf)
     for _ in range(iterations):
-        a, b, c = centered[rng.choice(len(points), 3, replace=False)]
+        a, b, c = points[rng.choice(len(points), 3, replace=False)]
         u, v = b - a, c - a
         cross = np.cross(u, v)
         length = np.linalg.norm(cross)
@@ -74,7 +71,7 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
         if scale == 0 or length <= scale * 1e-12:
             continue
         normal = cross / length
-        distances = np.abs((centered - a) @ normal)
+        distances = np.abs((points - a) @ normal)
         mask = distances <= threshold_m
         count = int(mask.sum())
         score = (count, -float(np.dot(distances[mask], distances[mask])))
@@ -83,6 +80,9 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     if best_mask is None or best_score[0] < 3:
         raise ValueError('no non-collinear plane found')
 
+    # A distant outlier used as the origin can round away the patch geometry.
+    anchor = points[np.argmax(best_mask)]
+    centered = points - anchor
     inliers = centered[best_mask]
     centroid = inliers.mean(axis=0)
     _, singular, vh = np.linalg.svd(inliers - centroid, full_matrices=False)
@@ -95,7 +95,7 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     if len(values) < 3:
         raise ValueError('refined plane has fewer than three inliers')
     if not np.array_equal(mask, best_mask):
-        final_inliers = centered[mask]
+        final_inliers = points[mask] - points[np.argmax(mask)]
         singular = np.linalg.svd(final_inliers - final_inliers.mean(axis=0), compute_uv=False)
         if singular[0] == 0 or singular[1] <= singular[0] * 1e-12:
             raise ValueError('plane inliers are collinear')
