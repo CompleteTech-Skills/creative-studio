@@ -1,8 +1,11 @@
 """Offline kinematic checks for explicit sheet geometry."""
 import math
+from pathlib import Path
+import sys
 import unittest
 
-from scripts.packaging_fold3d import evaluate_panels
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from packaging_fold3d import evaluate_panels
 
 
 def panel(vertices, parent=None, hinge=None):
