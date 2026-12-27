@@ -304,7 +304,7 @@ class TrajectoryCheckTests(unittest.TestCase):
                 self.assertAlmostEqual(self.worker['_dot'](row,(1,2,3)),expected)
         # A force does not excuse a crossing, here sideways through a wall.
         bodies=[self.body('ball','dynamic',.1,(-1,0,0)),self.body('wall','static',(.1,4,4),(0,0,0))]
-        push=dict(vector=[1,0,0],strength=5)
+        push=force(vector=[5,0,0])
         self.assertIn('passed through',self.check(bodies,dict(ball=[(x,0,0) for x in (-1,-.6,-.2,.2,.6)]),forces=[push])[0])
 
     def test_hidden_pusher_and_wall_rebound_can_clear_the_slab(self):
@@ -358,11 +358,22 @@ class TrajectoryCheckTests(unittest.TestCase):
             with self.subTest(x=x):
                 heavy=self.body('heavy','dynamic',.1,(x,.6125,0),mass=100)
                 result=self.check([ball,heavy,slab],dict(ball=path),fps=1,gravity=(0,-1,0),
-                                  forces=[dict(vector=[0,0,0],strength=0)])
+                                  forces=[force(vector=[0,0,0])])
                 if x == .12:
                     self.assertIsNone(result)
                 else:
                     self.assertIn('passed through',result[0])
+
+    def test_travel_accumulates_only_active_force_intervals(self):
+        ball=self.body('ball','dynamic',.1,(0,0,0),mass=2)
+        forces=[force(vector=[4,0,0],start=1,end=3),force(vector=[0,8,0],start=2,end=4)]
+        world=dict(bodies=[ball],gravity=[0,0,0],forces=forces,fps=dict(numerator=2,denominator=1),
+                   solver=dict(fixed_step=dict(numerator=1,denominator=240),substeps=1))
+        # Zero chords isolate the travel budget. Each active newton adds
+        # dt squared / mass = 1/8 metre, retained after the force ends.
+        _,travel,_=self.worker['trajectory_motion'](world,{'ball':[(0,0,0)]*7},{'ball':(.1,)},False)
+        for actual,expected in zip(travel['ball'],[0,.5,2,3,3,3],strict=True):
+            self.assertAlmostEqual(actual,expected)
 
     def test_force_can_make_travel_around_the_edge_possible(self):
         path=[(0,y,0) for y in (.5,.3,-.3,-.5)]
@@ -370,13 +381,13 @@ class TrajectoryCheckTests(unittest.TestCase):
         slab=self.body('slab','static',(1,.2,1),(0,0,0))
         options=dict(fps=2,gravity=(0,0,0))
         self.assertIn('passed through',self.check([ball,slab],dict(ball=path),**options)[0])
-        self.assertIsNone(self.check([ball,slab],dict(ball=path),forces=[dict(vector=[1,0,0],strength=5)],**options))
+        self.assertIsNone(self.check([ball,slab],dict(ball=path),forces=[force(vector=[5,0,0])],**options))
 
     def test_detour_uses_the_effective_dynamic_radius(self):
         path=[(0,y,0) for y in (.5,.3,-.3,-.5)]
         ball=self.body('ball','dynamic',.1,path[0])
         slab=self.body('slab','static',(1,.2,1),(0,0,0))
-        options=dict(fps=2,gravity=(0,0,0),forces=[dict(vector=[1,0,0],strength=2.6)])
+        options=dict(fps=2,gravity=(0,0,0),forces=[force(vector=[2.6,0,0])])
         self.assertIn('passed through',self.check([ball,slab],dict(ball=path),**options)[0])
         self.assertIsNone(self.check([ball,slab],dict(ball=path),half_extents={'ball':(.01,)},**options))
 
@@ -397,7 +408,7 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertIsNone(self.check(bodies,dict(ball=[(0,y,0) for y in fall])))
         # Rolls off the edge. At 2 fps the straight line between two samples
         # cuts through the slab although the pushed ball went around its corner.
-        push=dict(vector=[1,0,0],strength=.1)
+        push=force(vector=[.1,0,0])
         for fps in (2,4,24):
             path=[]
             for k in range(3*fps):
@@ -572,7 +583,7 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertEqual(frame,3)
 
     def test_energy_check_leaves_driven_and_overlapping_worlds_alone(self):
-        push=dict(vector=[0,1,0],strength=1)
+        push=force(vector=[0,1,0])
         self.assertIsNone(self.drop(self.BOUNCE_1,forces=[push]))
         self.assertIsNone(self.drop(self.BOUNCE_1,joints=[dict(type='hinge',motor_velocity=1)]))
         self.assertIsNone(self.drop(self.BOUNCE_1,gravity=(0,0,0)))
@@ -899,7 +910,7 @@ class NativeRigidTests(unittest.TestCase):
                     self.assertLess(abs(pose['translation'][0]),.03)
                     self.assertLess(abs(pose['translation'][2]),.03)
 
-    def run_worker(self,shape,height,slab,*,restitution=0,substeps=1):
+    def run_worker(self,shape,height,slab,*,restitution=0,substeps=1,forces=()):
         """Run the packaged worker on one drop, without the parent's admission.
 
         The worker must find a tunneled body itself, whatever worlds admission
@@ -912,6 +923,7 @@ class NativeRigidTests(unittest.TestCase):
         ball['mass']['kilograms']=.001 if shape<.01 else 1
         floor['colliders'][0]['shape']=dict(type='box',size=slab);floor['transform']['translation']=[0,-slab[1]/2,0]
         world['materials'][0]['restitution']=restitution;world['solver']['substeps']=substeps
+        world['forces']=list(forces)
         meshes={name:dict(vertices=mesh[0],triangles=mesh[1]) for name,mesh in [('ball',_sphere(shape)),('floor',_box(slab))]}
         with tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-') as name:
             root=Path(name);worker=physics._worker_bytes('blender');(root/'worker.py').write_bytes(worker)
@@ -923,6 +935,14 @@ class NativeRigidTests(unittest.TestCase):
                 self.assertFalse((root/'states.json').exists(),'A refused bake must not leave samples to publish.')
                 raise
             return [self.pose(physics.parse((root/'states.json').read_bytes()),k)['translation'][1] for k in range(49)]
+
+    def test_real_delayed_force_cannot_hide_earlier_tunneling(self):
+        delayed=force(vector=[.2,0,0],start=30,end=31)
+        with self.assertRaises(physics.BackendError) as raised:
+            self.run_worker(.001,2,[4,.002,4],forces=[delayed])
+        self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
+        self.assertEqual(raised.exception.report['last_valid_frame'],15)
+        self.assertEqual(raised.exception.report['body_ids'],['ball','floor'])
 
     def test_real_tunneling_and_bounce_gain_are_refused(self):
         for options,text,last,ids in [(dict(shape=.001,height=2,slab=[4,.002,4]),'passed through static box floor',15,['ball','floor']),

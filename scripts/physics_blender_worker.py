@@ -235,15 +235,22 @@ def trajectory_motion(world, tracks, half_extents, overlapping):
     mass = {b['id']: b['mass']['kilograms'] for b in world['bodies'] if b['mode'] == 'dynamic'}
     radius = {name: math.hypot(*half) for name, half in half_extents.items()}
     gravity = math.hypot(*world['gravity'])
-    force = sum(math.hypot(*f['vector'])*abs(f['strength']) for f in world['forces'])
-    acceleration = {name: gravity+force/kg for name, kg in mass.items()}
+    intervals = len(next(iter(tracks.values())))-1
+    # Blender applies each wind field to all dynamic bodies on [start, end).
+    force = [0.0]*intervals
+    for field in world['forces']:
+        frames = field['frame_range']
+        magnitude = math.hypot(*field['vector'])*abs(field['strength'])
+        for k in range(int(frames['start']), min(intervals, int(frames['end']))):
+            force[k] += magnitude
+    acceleration = {name: [gravity+value/kg for value in force] for name, kg in mass.items()}
     travel = {}
     chords = {}
     for name in mass:
         track = tracks[name]
         chords[name] = [math.dist(a, b) for a, b in zip(track, track[1:])]
         # Contact groups must depend only on motion up to this interval.
-        travel[name] = [max(distance, chords[name][max(0, k-1)]) + acceleration[name]*dt*dt
+        travel[name] = [max(distance, chords[name][max(0, k-1)]) + acceleration[name][k]*dt*dt
                         for k, distance in enumerate(chords[name])]
 
     # From rest, sqrt(2 * total kinetic energy) grows at most at the
@@ -259,18 +266,25 @@ def trajectory_motion(world, tracks, half_extents, overlapping):
         if start < stop:
             periods.append((start, stop, [name for name in mass if group[name] == root]))
 
-    rate = {name: math.sqrt(kg)*acceleration[name] for name, kg in mass.items()}
+    speed = {name: 0.0 for name in mass}
     names = list(mass)
     pairs = [(a, b) for i, a in enumerate(names) for b in names[i+1:]]
-    intervals = len(next(iter(tracks.values())))-1
     for k in range(intervals):
+        # Add this interval's acceleration once, even if several contacts
+        # merge groups below. Speed acquired from earlier forces persists.
+        rate = {}
+        for name, kg in mass.items():
+            root = group[name]
+            rate[root] = math.hypot(rate.get(root, 0), math.sqrt(kg)*acceleration[name][k])
+
         # A newly reachable contact can extend the reach of another body
         # in this same interval. Recheck until no more groups can join.
         changed = True
         while changed:
             changed = False
             for name, kg in mass.items():
-                bound = rate[group[name]]*(k+1)*dt*dt/math.sqrt(kg)
+                root = group[name]
+                bound = (speed[root]+rate[root]*dt)*dt/math.sqrt(kg)
                 travel[name][k] = max(travel[name][k], bound)
             for a, b in pairs:
                 left, right = group[a], group[b]
@@ -281,9 +295,14 @@ def trajectory_motion(world, tracks, half_extents, overlapping):
                     close_group(left, k)
                     close_group(right, k)
                     started[left] = k
-                    rate[left] = math.hypot(rate[left], rate[right])
+                    # Allow energy transfer at the start of the interval,
+                    # before the current forces act on the merged group.
+                    speed[left] = math.hypot(speed[left], speed.pop(right))
+                    rate[left] = math.hypot(rate[left], rate.pop(right))
                     group = {name: left if value == right else value for name, value in group.items()}
                     changed = True
+        for root, value in rate.items():
+            speed[root] += value*dt
 
     for root in sorted(set(group.values())):
         close_group(root, intervals)
@@ -292,7 +311,7 @@ def trajectory_motion(world, tracks, half_extents, overlapping):
     # evidence only for crossings, after fixing the energy groups.
     for name, distances in chords.items():
         for k, following in enumerate(distances[1:]):
-            travel[name][k] = max(travel[name][k], following + acceleration[name]*dt*dt)
+            travel[name][k] = max(travel[name][k], following + acceleration[name][k]*dt*dt)
 
     # With a single Bullet step the center travels along the observed
     # segment. Otherwise an impulse can hide a detour and be relayed to
