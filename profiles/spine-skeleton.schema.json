@@ -1,0 +1,370 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Spine-compatible skeleton subset written by export_spine_json.py",
+  "description": "Structural only; the exporter also checks references and key order.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "skeleton": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "spine": {
+          "const": "4.2.0"
+        },
+        "x": {
+          "type": "number",
+          "minimum": -1000000000.0,
+          "maximum": 1000000000.0
+        },
+        "y": {
+          "type": "number",
+          "minimum": -1000000000.0,
+          "maximum": 1000000000.0
+        },
+        "width": {
+          "type": "number",
+          "minimum": -1000000000.0,
+          "maximum": 1000000000.0
+        },
+        "height": {
+          "type": "number",
+          "minimum": -1000000000.0,
+          "maximum": 1000000000.0
+        },
+        "fps": {
+          "type": "number",
+          "minimum": -1000000000.0,
+          "maximum": 1000000000.0
+        },
+        "images": {
+          "const": "./images/"
+        }
+      },
+      "required": [
+        "hash",
+        "spine",
+        "x",
+        "y",
+        "width",
+        "height",
+        "images"
+      ]
+    },
+    "bones": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+          },
+          "parent": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+          },
+          "x": {
+            "type": "number",
+            "minimum": -1000000000.0,
+            "maximum": 1000000000.0
+          },
+          "y": {
+            "type": "number",
+            "minimum": -1000000000.0,
+            "maximum": 1000000000.0
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "minItems": 2,
+      "maxItems": 257
+    },
+    "slots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+          },
+          "bone": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+          },
+          "attachment": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+          }
+        },
+        "required": [
+          "name",
+          "bone",
+          "attachment"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 256
+    },
+    "skins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "const": "default"
+          },
+          "attachments": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "x": {
+                    "type": "number",
+                    "minimum": -1000000000.0,
+                    "maximum": 1000000000.0
+                  },
+                  "y": {
+                    "type": "number",
+                    "minimum": -1000000000.0,
+                    "maximum": 1000000000.0
+                  },
+                  "width": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000000
+                  },
+                  "height": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000000
+                  }
+                },
+                "required": [
+                  "x",
+                  "y",
+                  "width",
+                  "height"
+                ]
+              },
+              "maxProperties": 4096
+            },
+            "maxProperties": 256
+          }
+        },
+        "required": [
+          "name",
+          "attachments"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 1
+    },
+    "events": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {},
+        "required": []
+      },
+      "maxProperties": 4096
+    },
+    "animations": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "slots": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "attachment": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "time": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1000000.0
+                      },
+                      "name": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 256,
+                            "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "time",
+                      "name"
+                    ]
+                  },
+                  "minItems": 1,
+                  "maxItems": 18001
+                }
+              },
+              "required": [
+                "attachment"
+              ]
+            },
+            "maxProperties": 256
+          },
+          "bones": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "rotate": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "time": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1000000.0
+                      },
+                      "value": {
+                        "type": "number",
+                        "minimum": -1000000000.0,
+                        "maximum": 1000000000.0
+                      },
+                      "curve": {
+                        "const": "stepped"
+                      }
+                    },
+                    "required": [
+                      "time",
+                      "value"
+                    ]
+                  },
+                  "minItems": 1,
+                  "maxItems": 18001
+                },
+                "translate": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "time": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1000000.0
+                      },
+                      "x": {
+                        "type": "number",
+                        "minimum": -1000000000.0,
+                        "maximum": 1000000000.0
+                      },
+                      "y": {
+                        "type": "number",
+                        "minimum": -1000000000.0,
+                        "maximum": 1000000000.0
+                      },
+                      "curve": {
+                        "const": "stepped"
+                      }
+                    },
+                    "required": [
+                      "time",
+                      "x",
+                      "y"
+                    ]
+                  },
+                  "minItems": 1,
+                  "maxItems": 18001
+                }
+              },
+              "required": []
+            },
+            "maxProperties": 257
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "time": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1000000.0
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+                },
+                "string": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[A-Za-z0-9_@./-]+(?![\\s\\S])"
+                }
+              },
+              "required": [
+                "time",
+                "name",
+                "string"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 4096
+          }
+        },
+        "required": [
+          "bones"
+        ]
+      },
+      "maxProperties": 4096
+    }
+  },
+  "required": [
+    "skeleton",
+    "bones",
+    "slots",
+    "skins",
+    "events",
+    "animations"
+  ]
+}

@@ -424,6 +424,7 @@ flowchart LR
 | `scripts/vfx2d_compositor.py` | Adds a ground shadow, a rim light and a glow to a [transparent drawing](references/vfx2d-compositor.md) |
 | `scripts/decomposition_masks.py` / `scripts/decomposition_spec.py` | Bounded source-space masks and strict extensible character contracts |
 | `scripts/decomposition_review.py` | Source-bound component corrections, review evidence and revision restoration |
+| `scripts/export_spine_json.py` | Spine-compatible 2D skeleton JSON from a decomposition and its production clips, with a [loss report](references/character-decomposition.md#export-to-spine-compatible-json) |
 | `scripts/decomposition_package.py` / `scripts/decomposition_reuse.py` | Validated portable layer packages and provenance-tracked forward generation inputs |
 | `scripts/sprite2d_isotiles.py` | [16/47-tile auto-tile atlases and 2:1 isometric tile packs](references/sprite2d-isotiles.md) with exact seam checks and Tiled/Godot metadata |
 
