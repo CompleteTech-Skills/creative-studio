@@ -61,6 +61,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [Comic bubbles](references/vfx2d-bubbles.md) covers speech, thought and shout bubbles with wrapped lettering and tails.
 - [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
 - [Character decomposition](references/character-decomposition.md): image-to-layers workflow, masks, correction, reconstruction and reuse.
+- [2D ground shadows, rim light and glow](references/vfx2d-compositor.md)
 - [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie export profiles and 9-slice UI packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
 - [Portability and operations](references/portability-and-operations.md): limits, stale work, schema migration, archives and restore.
 - See the [local artifact cache](references/studio-artifact-cache.md) for storing and restoring finished build outputs from Python.
