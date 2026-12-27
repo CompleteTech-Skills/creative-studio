@@ -19,7 +19,8 @@ PALETTE = ('#2855a6', '#c54040', '#26805e', '#a35c13',
 MAX_BARS = 10000
 MAX_DRAW_AREA = 32000000
 LEFT, RIGHT, TOP, ROW = 48, 16, 24, 14
-LABEL_X = LEFT + 18
+LEGEND_ROW = 18
+LABEL_OFFSET = 18
 
 
 def _text(value):
@@ -28,8 +29,12 @@ def _text(value):
 
 
 def _legend(tracks, width, top):
+    # Use the first track color to illustrate the shading applied to every track.
+    for x, velocity in ((LEFT, 1), (LEFT + 92, 127)):
+        yield 'velocity', x, top, _shade(PALETTE[0], velocity), f'Velocity {velocity}'
+
     # Reserve one em per character and a margin without requiring Pillow for SVG.
-    capacity = (width - LABEL_X - 8) // 11
+    capacity = (width - LEFT - LABEL_OFFSET - 8) // 11
     names = [' '.join(_text(track['name'] or '').split()) for track in tracks]
     counts = Counter(names)
     ids = {track['id'] for track in tracks}
@@ -43,7 +48,7 @@ def _legend(tracks, width, top):
             # A one-based track number stays unique even for identical ID suffixes.
             prefix = f'#{number} ...'
             label = prefix + key[-(capacity - len(prefix)):]
-        yield top + (number - 1) * 18, PALETTE[(number - 1) % len(PALETTE)], label
+        yield 'legend', LEFT, top + number * LEGEND_ROW, PALETTE[(number - 1) % len(PALETTE)], label
 
 
 def _shade(color, velocity):
@@ -101,7 +106,7 @@ def _layout(sequence, width):
         lane_counts[pitch] = max(1, len(lane_ends))
     grid_height = sum(count * ROW for count in lane_counts.values())
     legend_top = TOP + grid_height + 14
-    height = legend_top + len(tracks) * 18 + 8
+    height = legend_top + (1 + len(tracks)) * LEGEND_ROW + 8
     if height > 4096 or width * height > 12000000:
         raise ValueError('image dimensions exceed the drawing limit')
     offsets = {}
@@ -153,10 +158,10 @@ def render_svg(sequence, width=1000):
                    f'x="{x}" y="{y}" width="{w}" height="{h}" fill="{color}"/>')
     for x, y, h in layout['onsets']:
         out.append(f'<rect class="onset" x="{x}" y="{y}" width="1" height="{h}" fill="#000000"/>')
-    for y, color, label in layout['legend']:
-        out.append(f'<rect class="legend" x="{LEFT}" y="{y}" width="12" height="12" '
+    for kind, x, y, color, label in layout['legend']:
+        out.append(f'<rect class="{kind}" x="{x}" y="{y}" width="12" height="12" '
                    f'fill="{color}"/>')
-        out.append(f'<text x="{LABEL_X}" y="{y + 11}" font-family="monospace" font-size="11">{escape(label)}</text>')
+        out.append(f'<text x="{x + LABEL_OFFSET}" y="{y + 11}" font-family="monospace" font-size="11">{escape(label)}</text>')
     out.append('</svg>')
     return '\n'.join(out)
 
@@ -178,9 +183,9 @@ def render_png(sequence, width=1000):
         draw.rectangle((x, y, x + w - 1, y + h - 1), fill=color)
     for x, y, h in layout['onsets']:
         draw.line((x, y, x, y + h - 1), fill='black')
-    for y, color, label in layout['legend']:
-        draw.rectangle((LEFT, y, LEFT + 11, y + 11), fill=color)
-        draw.text((LABEL_X, y), label, fill='black')
+    for kind, x, y, color, label in layout['legend']:
+        draw.rectangle((x, y, x + 11, y + 11), fill=color)
+        draw.text((x + LABEL_OFFSET, y), label, fill='black')
     output = BytesIO()
     image.save(output, format='PNG')
     return output.getvalue()
