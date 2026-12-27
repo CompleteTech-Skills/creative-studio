@@ -554,6 +554,29 @@ class BrowserBoneSelectionTests(unittest.TestCase):
         self.assertFalse(report['ok'])
         self.assertGreater(report['max_vertex_error_m'], .01)
 
+    def test_clipless_persistent_displacement_reports_both_errors(self):
+        rig = fixture(self.root, animated=False)
+        native = evaluate_deformation(rig, neutral_pose(rig.skeleton))
+        displaced = {mesh.id: (native[mesh.id]['positions'] + [0.02, 0, 0]).tolist()
+                     for mesh in rig.geometry.meshes}
+        report, _ = self.verify_with_scripted_page(
+            rig, rest_reply=displaced, reduced_reply=displaced)
+        self.assertFalse(report['ok'])
+        self.assertFalse(report['ui_reduced_motion'])
+        self.assertAlmostEqual(report['max_vertex_error_m'], .02)
+        self.assertAlmostEqual(report['reduced_motion_max_vertex_error_m'], .02)
+
+    def test_clipless_reduced_displacement_fails_report(self):
+        rig = fixture(self.root, animated=False)
+        native = evaluate_deformation(rig, neutral_pose(rig.skeleton))
+        displaced = {mesh.id: (native[mesh.id]['positions'] + [0.02, 0, 0]).tolist()
+                     for mesh in rig.geometry.meshes}
+        report, _ = self.verify_with_scripted_page(rig, reduced_reply=displaced)
+        self.assertFalse(report['ok'])
+        self.assertFalse(report['ui_reduced_motion'])
+        self.assertEqual(report['max_vertex_error_m'], 0.)
+        self.assertAlmostEqual(report['reduced_motion_max_vertex_error_m'], .02)
+
     def test_clipless_missing_or_invalid_rest_samples_fail_closed(self):
         rig = fixture(self.root, animated=False)
         mesh = rig.geometry.meshes[0]

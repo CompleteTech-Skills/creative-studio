@@ -139,7 +139,9 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
                 require(points is not None,
                         'RIG_BROWSER_REDUCED','Reduced-motion vertex samples are missing or invalid.',asset=mesh.id)
                 if len(expected):reduced_error=max(reduced_error,float(np.linalg.norm(expected-points,axis=1).max()))
-            require(reduced_error<=.01,'RIG_BROWSER_REDUCED','Reduced motion did not display the evaluated neutral/rest pose.',observed=reduced_error)
+            reduced_geometry_ok=reduced_error<=.01
+            if rig.clips:
+                require(reduced_geometry_ok,'RIG_BROWSER_REDUCED','Reduced motion did not display the evaluated neutral/rest pose.',observed=reduced_error)
             stopped=page.evaluate('window.hatchReview.time');page.wait_for_timeout(120)
             after_stop=page.evaluate('window.hatchReview.time')
             require(isinstance(stopped,(int,float)) and not isinstance(stopped,bool)
@@ -154,9 +156,9 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
                 Path(screenshot).parent.mkdir(parents=True,exist_ok=True);page.screenshot(path=str(screenshot),full_page=True)
             version=browser.version
             require(not errors,'RIG_BROWSER_ERRORS','Browser execution errors occurred.',observed=errors)
-            report=dict(reader='Three.js',version='0.180.0',browser=version,independent=True,ok=maximum<=.01,rig_sha256=rig_signature(rig.manifest),
+            report=dict(reader='Three.js',version='0.180.0',browser=version,independent=True,ok=maximum<=.01 and reduced_geometry_ok,rig_sha256=rig_signature(rig.manifest),
                         max_vertex_error_m=maximum,tolerance_m=.01,compared_vertices=compared,clips=clip_reports,
-                        ui_playback=selected is not None,ui_frame_step=selected is not None,ui_skeleton=True,ui_weights=True,ui_ik=ik_edit,ui_expressions=expression_edit,ui_reduced_motion=True,
+                        ui_playback=selected is not None,ui_frame_step=selected is not None,ui_skeleton=True,ui_weights=True,ui_ik=ik_edit,ui_expressions=expression_edit,ui_reduced_motion=reduced_geometry_ok,
                         reduced_motion_mode=reduced_mode,reduced_motion_max_vertex_error_m=reduced_error,
                         errors=errors,asset_sha256=sha256(Path(viewer)/'character.glb'))
             if screenshot:report['screenshot_sha256']=sha256(screenshot)
