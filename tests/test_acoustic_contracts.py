@@ -872,6 +872,83 @@ class CommandTests(unittest.TestCase):
         self.write('table.json', b'x' * (self.root / 'table.json').stat().st_size)
         self.fails(value, 'ACOUSTIC_HASH', '/room#/material_table')
 
+    def test_decimal_clearances(self):
+        place = room(geometry=box(corner=(899999, 0, 0)),
+                     source=dict(position_m=[900000.25, 1, 1]),
+                     listener=dict(position_m=[900000, 1, 1], forward=[0, 0, 1], up=[0, 1, 0]))
+        value = self.project(place=place, mode='binaural_hrtf')
+        payload = (self.root / 'room.json').read_bytes()
+        for boundary, outside, code, asset in (
+                (b'899999.01', b'899999.009999999999', 'ACOUSTIC_OUTSIDE', '/source/position_m/0'),
+                (b'900002.99', b'900002.990000000001', 'ACOUSTIC_OUTSIDE', '/source/position_m/0'),
+                (b'900000.01', b'900000.009999999999', 'ACOUSTIC_POSITION', '/source/position_m')):
+            with self.subTest(boundary=boundary):
+                self.passes(payload.replace(b'900000.25', boundary))
+                self.fails(payload.replace(b'900000.25', outside), code, asset)
+        value['room'] = self.write('room.json', payload.replace(b'900000.25', b'900000.0975'))
+        self.passes(value)
+        value['room'] = self.write('room.json', payload.replace(b'900000.25', b'900000.097499999999'))
+        self.fails(value, 'ACOUSTIC_POSITION', '/room#/source/position_m')
+
+    def test_decimal_direction_limits(self):
+        place = room(material_table=self.write('table.json', table()))
+        payload = json.dumps(place).encode()
+        for valid, outside, field in (
+                (b'[0, 0, 0.999999]', b'[0, 0, 0.999998999999999999]', 'forward'),
+                (b'[0.6, 0, 0.8]', b'[0.6000006, 0, 0.800000800000000001]', 'forward'),
+                (b'[0, 1, 0.000001]', b'[0, 1, 0.00000100000000000000001]', 'up')):
+            original = json.dumps(place['listener'][field]).encode()
+            with self.subTest(outside=outside):
+                self.passes(payload.replace(original, valid))
+                self.fails(payload.replace(original, outside), 'ACOUSTIC_DIRECTION', '/listener/' + field)
+
+    def test_decimal_prediction_limits(self):
+        # At full absorption Eyring is zero and the inclusive tolerance is exactly 1 ms.
+        value = self.project(materials=table(material(absorption=1)))
+        value['predicted_rt60'] = predicted_rt60(room(), table(material(absorption=1)))
+        value['predicted_rt60']['eyring_s'][0] = .001
+        self.passes(value)
+        self.fails(json.dumps(value).encode().replace(b'0.001', b'0.00100000000000000001'),
+                   'ACOUSTIC_RT60', '/predicted_rt60/eyring_s/0')
+
+    def test_decimal_order_of_tiny_times(self):
+        # Even exponents too long for int() must keep their order when both times round to zero.
+        payload = json.dumps(impulse()).encode()
+        exponent = b'1' + b'0' * 5000
+        payload = payload.replace(b'"sabine_s": [0.5', b'"sabine_s": [1e-' + exponent)
+        payload = payload.replace(b'"eyring_s": [0.4', b'"eyring_s": [1e-' + b'9' * 5000)
+        self.fails(payload, 'ACOUSTIC_RT60', '/predicted_rt60/eyring_s/0')
+
+    def test_binaural_near_ear_axis(self):
+        # On axis the far ear is just past index 120.5. Moving 4 nm off axis
+        # shortens the arc enough to round down, even though cos(theta) rounds to -1.
+        for y, fits in ((1, False), (1.000000004, True)):
+            place = room(source=dict(position_m=[1.7182921364141082, y, 1]),
+                         listener=dict(position_m=[1, 1, 1], forward=[0, 0, 1], up=[0, 1, 0]))
+            value = self.project(place=place, mode='binaural_hrtf', duration_s=121 / 48000)
+            if fits:
+                self.passes(value)
+            else:
+                self.fails(value, 'ACOUSTIC_DURATION', '/duration_s')
+
+    def test_portable_file_and_directory_names(self):
+        for first, second in (('takes', 'TAKES/voice.wav'), ('takes/voice.wav', 'TAKES')):
+            with self.subTest(first=first):
+                value = self.project(table(extensions=notes(file(first))), extensions=notes(file(second)))
+                self.fails(value, 'ACOUSTIC_PATH', '/extensions/0/payload')
+        for name in ('CON .txt', 'audio/lpt1 .wav'):
+            with self.subTest(name=name):
+                self.fails(table(extensions=notes(file(name))), 'ACOUSTIC_PATH', '/extensions/0/payload')
+
+    def test_short_read_cannot_verify_a_prefix(self):
+        declared = file(content=b'notes', bytes=6)
+        stream = io.BytesIO(b'notes')
+        with mock.patch.object(acoustic, 'open_payload',
+                               return_value=contextlib.nullcontext((stream, mock.Mock(st_size=6)))):
+            with self.assertRaises(RigError) as caught:
+                acoustic._verify_file(self.root, declared, '/wav_ref')
+        self.assertEqual(caught.exception.report['code'], 'ACOUSTIC_SIZE')
+
     def test_center_arrival_uses_coordinates_as_written_in_json(self):
         # A 3-4-5 triangle at the same 23.5-frame cutoff, translated away from the origin.
         place = room(source=dict(position_m=[1.30226875, 1.403025, 1]))

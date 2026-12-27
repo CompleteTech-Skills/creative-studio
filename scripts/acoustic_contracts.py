@@ -207,13 +207,10 @@ def _decimal_order(token):
     digits = stripped.rstrip('0')
     shift = len(whole) - (len(raw) - len(stripped)) - 1
     if exponent:
-        exp_negative = exponent.startswith('-')
-        exp_digits = exponent.lstrip('+-').lstrip('0')
-        if len(exp_digits) > 100:
-            scale = -math.inf if exp_negative else math.inf
-        else:
-            exp_value = int(exp_digits or '0')
-            scale = (-exp_value if exp_negative else exp_value) + shift
+        # Add the shift to the exponent itself. This costs only as many digits
+        # as were written, even when two distinct tiny values both round to zero.
+        context = Context(prec=len(exponent) + 10, Emax=LIMITS['record_bytes'] + 10)
+        scale = context.add(Decimal(exponent), shift)
     else:
         scale = shift
     return (-1 if negative else 1), scale, digits
@@ -344,12 +341,54 @@ def _unique(items, message, where):
         seen.add(item)
 
 
-def _dot(left, right):
-    return math.fsum(a * b for a, b in zip(left, right))
+def _cross(left, right):
+    x, y, z = left
+    a, b, c = right
+    return y * c - z * b, z * a - x * c, x * b - y * a
 
 
 def _table(value):
     _unique([item['id'] for item in value['materials']], 'Two materials have the same id.', '/materials/{}/id')
+
+
+def _decimal_vector(vector, where):
+    # Bound the work even if a tiny JSON token has an enormous negative exponent.
+    tokens = map(_decimal_token, vector)
+    try:
+        values = tuple(Context(prec=len(t), Emin=-LIMITS['record_bytes'], traps=[Inexact]).create_decimal(t)
+                       for t in tokens)
+    except Inexact:
+        raise RigError('ACOUSTIC_LIMIT', 'Coordinate precision exceeds the record budget.',
+                       stage=STAGE, asset=where) from None
+    return tuple(v if v else Decimal(0) for v in values)
+
+
+def _geometry_context(*vectors):
+    # Products need twice the fractional places. Coordinates and twice the
+    # sample rate are at most 10^6, so 30 integer digits cover scaled squares.
+    places = max(0, *(-v.as_tuple().exponent for vector in vectors for v in vector))
+    return localcontext(Context(prec=30 + 2 * places, Emin=-30 - 2 * places))
+
+
+def _decimal_offset(room, prefix=''):
+    source, listener = (_decimal_vector(room[name]['position_m'], f'{prefix}/{name}/position_m')
+                        for name in ('source', 'listener'))
+    with _geometry_context(source, listener):
+        return tuple(a - b for a, b in zip(source, listener))
+
+
+def _check_distance(delta, minimum, message, where):
+    with _geometry_context(delta):
+        _check(sum(d * d for d in delta) >= Decimal(str(minimum)) ** 2, 'POSITION', message, where,
+               expected=dict(minimum_distance_m=minimum), observed=math.hypot(*delta))
+
+
+def _center_arrival_fits(delta, frames, rate):
+    with _geometry_context(delta):
+        # A tie at frames - 1/2 rounds to the first missing frame. Compare
+        # squares to avoid rounding the square root or the propagation time.
+        squared = sum(d * d for d in delta)
+        return squared * (2 * rate) ** 2 < ((2 * frames - 1) * int(SPEED_OF_SOUND_M_S)) ** 2
 
 
 def _room(value):
@@ -362,24 +401,29 @@ def _room(value):
     _check(any(_compare_number(side, LIMITS['shortest_side_m']) <= 0 for side in size), 'GEOMETRY',
            f'At least one side of the room must be at most {LIMITS["shortest_side_m"]} m.', '/geometry/size_m',
            expected=dict(maximum_shortest_side_m=LIMITS['shortest_side_m']), observed=min(size))
+    corner = _decimal_vector(geometry['min_corner_m'], '/geometry/min_corner_m')
+    sides = _decimal_vector(size, '/geometry/size_m')
+    clearance = Decimal(str(CLEARANCE_M))
     for name in ('source', 'listener'):
         place = f'/{name}/position_m'
-        for axis, (start, size, here) in enumerate(zip(geometry['min_corner_m'], geometry['size_m'],
-                                                      value[name]['position_m'])):
-            # The tiny slack forgives the rounding of start + size.
-            _check(CLEARANCE_M - 1e-9 <= here - start <= size - CLEARANCE_M + 1e-9, 'OUTSIDE',
-                   'This position is outside the room or too close to a wall.', f'{place}/{axis}',
-                   expected=dict(minimum=start + CLEARANCE_M, maximum=start + size - CLEARANCE_M), observed=here)
-    distance = math.dist(value['source']['position_m'], value['listener']['position_m'])
-    _check(distance >= CLEARANCE_M - 1e-9, 'POSITION', 'The source is too close to the listener.',
-           '/source/position_m', expected=dict(minimum_distance_m=CLEARANCE_M), observed=distance)
-    forward, up = value['listener']['forward'], value['listener']['up']
-    for name, vector in (('forward', forward), ('up', up)):
-        length = math.hypot(*vector)
-        _check(1 - UNIT_TOLERANCE <= length <= 1 + UNIT_TOLERANCE, 'DIRECTION', 'A direction must have length 1.',
-               '/listener/' + name, expected=1, observed=length)
-    _check(abs(_dot(forward, up)) <= UNIT_TOLERANCE, 'DIRECTION', 'up must be at a right angle to forward.',
-           '/listener/up')
+        position = _decimal_vector(value[name]['position_m'], place)
+        with _geometry_context(corner, sides, position):
+            for axis, (start, side, here) in enumerate(zip(corner, sides, position)):
+                low, high = start + clearance, start + side - clearance
+                _check(low <= here <= high, 'OUTSIDE',
+                       'This position is outside the room or too close to a wall.', f'{place}/{axis}',
+                       expected=dict(minimum=float(low), maximum=float(high)), observed=float(here))
+    _check_distance(_decimal_offset(value), CLEARANCE_M, 'The source is too close to the listener.',
+                    '/source/position_m')
+    forward, up = (_decimal_vector(value['listener'][name], '/listener/' + name) for name in ('forward', 'up'))
+    tolerance = Decimal(str(UNIT_TOLERANCE))
+    with _geometry_context(forward, up):
+        for name, vector in (('forward', forward), ('up', up)):
+            squared = sum(d * d for d in vector)
+            _check((1 - tolerance) ** 2 <= squared <= (1 + tolerance) ** 2, 'DIRECTION',
+                   'A direction must have length 1.', '/listener/' + name, expected=1, observed=math.hypot(*vector))
+        _check(abs(sum(a * b for a, b in zip(forward, up))) <= tolerance, 'DIRECTION',
+               'up must be at a right angle to forward.', '/listener/up')
 
 
 def _impulse(value):
@@ -428,10 +472,11 @@ def check_impulse(impulse, room, table):
     for name, times in check_room(room, table).items():
         for band, (stated, found) in enumerate(zip(impulse['predicted_rt60'][name], times)):
             tolerance = max(RT60_TOLERANCE * found, RT60_TOLERANCE_S)
-            _check(found - tolerance <= stated <= found + tolerance, 'RT60',
+            _check(_compare_number(stated, found - tolerance) >= 0 and
+                   _compare_number(stated, found + tolerance) <= 0, 'RT60',
                    'This is not the time that follows from the room.', f'/predicted_rt60/{name}/{band}',
                    expected=found, observed=stated)
-    delta = _decimal_offset(room)
+    delta = _decimal_offset(room, '/room#')
     delay = _last_direct_distance(delta, room['listener'], impulse['output_mode']) / SPEED_OF_SOUND_M_S
     rate = impulse['sample_rate']
     frames = sample_count(impulse['duration_s'], rate)
@@ -444,53 +489,20 @@ def check_impulse(impulse, room, table):
            expected=dict(above=delay), observed=impulse['duration_s'])
 
 
-def _position_decimals(room, name):
-    # Bound the work even if a tiny JSON token has an enormous negative exponent.
-    tokens = map(_decimal_token, room[name]['position_m'])
-    try:
-        values = tuple(Context(prec=len(t), Emin=-LIMITS['record_bytes'], traps=[Inexact]).create_decimal(t)
-                       for t in tokens)
-    except Inexact:
-        raise RigError('ACOUSTIC_LIMIT', 'Coordinate precision exceeds the record budget.',
-                       stage=STAGE, asset=f'/room#/{name}/position_m') from None
-    return tuple(v if v else Decimal(0) for v in values)
-
-
-def _decimal_offset(room):
-    source, listener = _position_decimals(room, 'source'), _position_decimals(room, 'listener')
-    nonzero = [v for v in source + listener if v]
-    top = max((v.adjusted() for v in nonzero), default=0)
-    bottom = min((v.as_tuple().exponent for v in nonzero), default=0)
-    # Keep every digit from the largest integer place to the finest fractional place exact.
-    with localcontext(Context(prec=max(10, top - bottom + 10), Emin=-LIMITS['record_bytes'])):
-        return tuple(a - b for a, b in zip(source, listener))
-
-
-def _center_arrival_fits(delta, frames, rate):
-    places = max((max(0, -v.as_tuple().exponent) for v in delta if v), default=0)
-    # Coordinates are bounded by 10^6 and twice the rate by 10^6. Allow 30
-    # integer digits for the scaled sum of squares plus all fractional digits.
-    with localcontext(Context(prec=30 + 2 * places, Emin=-2 * LIMITS['record_bytes'] - 30)):
-        # A tie at frames - 1/2 rounds to the first missing frame. Compare
-        # squares to avoid rounding the square root or the propagation time.
-        squared = sum(d * d for d in delta)
-        return squared * (2 * rate) ** 2 < ((2 * frames - 1) * int(SPEED_OF_SOUND_M_S)) ** 2
-
-
 def _last_direct_distance(delta, listener, mode):
     offset = tuple(float(value) for value in delta)
     distance = math.hypot(*offset)
     if mode != 'binaural_hrtf':
         return distance
-    _check(distance >= BINAURAL_CLEARANCE_M - 1e-9, 'POSITION', 'The source is too close to the binaural head.',
-           '/room#/source/position_m', expected=dict(minimum_distance_m=BINAURAL_CLEARANCE_M), observed=distance)
-    fx, fy, fz = listener['forward']
-    ux, uy, uz = listener['up']
-    right = (fy * uz - fz * uy, fz * ux - fx * uz, fx * uy - fy * ux)
-    cosine = min(1., abs(_dot(offset, right)) / (distance * math.hypot(*right)))
-    # The farther ear has a nonpositive projection on the source direction. Its path always wraps around the head.
+    _check_distance(delta, BINAURAL_CLEARANCE_M, 'The source is too close to the binaural head.',
+                    '/room#/source/position_m')
+    right = _cross(listener['forward'], listener['up'])
+    # The farther ear always lies in shadow. atan2 retains a small off-axis
+    # angle even when the normalized dot product rounds to exactly -1.
+    projection = math.fsum(a * b for a, b in zip(offset, right))
+    angle = math.atan2(math.hypot(*_cross(offset, right)), -abs(projection))
     tangent_angle = math.acos(HEAD_RADIUS_M / distance)
-    return math.sqrt(distance ** 2 - HEAD_RADIUS_M ** 2) + HEAD_RADIUS_M * (math.acos(-cosine) - tangent_angle)
+    return math.sqrt(distance ** 2 - HEAD_RADIUS_M ** 2) + HEAD_RADIUS_M * (angle - tangent_angle)
 
 
 def _schema_check(value, kind):
@@ -550,6 +562,9 @@ def _schema_check(value, kind):
 def declare_file(files, item, where):
     """Register one portable declaration, retaining the first location of each distinct file."""
     key = item['path'].casefold()
+    # A file on one system cannot also be a directory on another.
+    _check(not any(key.startswith(other + '/') or other.startswith(key + '/') for other in files),
+           'PATH', 'A name is used for both a file and a directory.', where)
     _, first = files.setdefault(key, (where, item))
     _check(first == item, 'PATH', 'Two records disagree about one file, or their paths differ only in case.', where)
     return key
@@ -565,7 +580,12 @@ def _files(value):
     files = {}
     for where, item in file_references(value):
         try:
-            portable_path(item['path'])
+            path = portable_path(item['path'])
+            # Windows ignores spaces before the extension when matching device names.
+            for part in path.parts:
+                stem, dot, extension = part.partition('.')
+                if stem.endswith(' '):
+                    portable_path(stem.rstrip(' ') + dot + extension)
             portable_name(item['path'])  # Also refuses names that are not valid UTF-8.
         except ValueError:
             raise RigError('ACOUSTIC_PATH', 'Use a relative path that is portable to every system.', stage=STAGE,

@@ -19,8 +19,9 @@ limits below and what is not built yet.
 size and SHA-256 of every file it declares, and the records it links to. Paths, also those in a
 linked record, start from `--root`, which defaults to the folder of `--file`. Across the whole
 chain, identical file declarations count once toward the 1 GiB limit. Declarations with paths
-that differ only in case, or different sizes or digests for one path, are refused. The bounded
-record links are read first so the total can be checked before hashing the other payloads. Failures print a
+that differ only in case, or different sizes or digests for one path, are refused. A file name
+cannot also name a directory, even with different capitalization. The validator reads the
+bounded record links and checks the total before hashing the other payloads. Failures print a
 JSON error to stderr and exit with status 2. An error names the place in the record, and
 `/room#/surfaces/x_min` is a place in the linked room. It never repeats a rejected text, an
 unknown field name or a local path.
@@ -41,7 +42,8 @@ writes the matching files in `profiles/`, and CI runs it with `--check`.
 - Every field is required except `extensions`, a list of namespaced payload files as in the
   Model3D records. A part that does not apply is null.
 - `conventions` is a fixed block that repeats the units and axes below.
-- Whole numbers must be written without a decimal point.
+- Write integer fields such as `sample_rate` without a decimal point or exponent.
+  Equivalent decimal spellings are allowed for the fixed band frequencies and speed of sound.
 - Field names end in their unit: `_m` meters, `_s` seconds, `_hz` hertz, `_deg` degrees, `_db` decibels,
   `_dbfs` decibels relative to full scale. `sample_rate` is in hertz.
 - Lists with six numbers belong to the octave bands 125, 250, 500, 1000, 2000 and 4000 Hz, in
@@ -131,7 +133,9 @@ for their reflection planes. Other shapes, furniture, openings and two materials
 have no field. For a wall of two materials, add a material that averages them by area.
 
 The source and the listener must be at least 0.01 m from every wall and from each other.
-`forward` and `up` have length 1 and are at a right angle, both within 0.000001. To follow a
+The length of each of `forward` and `up` must be within 0.000001 of 1, and the absolute value
+of their dot product must be at most 0.000001. These limits and all clearances use the decimal
+values written in the record, including both endpoints. To follow a
 Camera3D camera, use its local -Z axis as `forward` and its local +Y axis as `up`, in the
 coordinates of the room.
 

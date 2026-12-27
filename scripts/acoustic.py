@@ -83,6 +83,8 @@ def _verify_file(root, item, where, keep=False):
             digest.update(chunk)
             if keep:
                 kept.append(chunk)
+    require(remaining == 0, 'ACOUSTIC_SIZE', 'File ended before its declared size.', stage=STAGE, asset=where,
+            expected=item['bytes'], observed=item['bytes'] - remaining)
     require(digest.hexdigest() == item['sha256'], 'ACOUSTIC_HASH', 'File content does not match its declared SHA-256.',
             stage=STAGE, asset=where)
     return b''.join(kept)
