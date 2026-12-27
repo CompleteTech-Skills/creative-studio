@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "kind": "spatial-audio-scene",
+  "id": "drone-pass",
+  "version": "1.0.0",
+  "sample_rate": 16000,
+  "duration_s": 4,
+  "output_mode": "binaural_hrtf",
+  "listener": {
+    "trajectory": [
+      {
+        "time_s": 0,
+        "position_m": [
+          0,
+          1.6,
+          0
+        ],
+        "forward": [
+          0,
+          0,
+          -1
+        ],
+        "up": [
+          0,
+          1,
+          0
+        ]
+      }
+    ]
+  },
+  "emitters": [
+    {
+      "id": "drone",
+      "wav_ref": {
+        "path": "drone.wav",
+        "sha256": "01c8ad2788520b3b9d552c42a8cf29ffb6b36e7986bde049dfa902e65276df4c",
+        "bytes": 3244
+      },
+      "start_s": 1.9,
+      "gain_db": 0,
+      "ref_distance_m": 1,
+      "rolloff": 1,
+      "air_absorption": 1,
+      "doppler_scale": 1,
+      "trajectory": [
+        {
+          "time_s": 0,
+          "position_m": [
+            -40,
+            3,
+            -4
+          ]
+        },
+        {
+          "time_s": 4,
+          "position_m": [
+            40,
+            3,
+            -4
+          ]
+        }
+      ]
+    }
+  ]
+}

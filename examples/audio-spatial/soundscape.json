@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "kind": "ambient-soundscape-spec",
+  "id": "rainy-shore",
+  "version": "1.0.0",
+  "sample_rate": 48000,
+  "channels": 2,
+  "sample_format": "int16",
+  "seed": 7,
+  "duration_s": 20,
+  "loop_crossfade_s": 2,
+  "layers": [
+    {
+      "id": "rain",
+      "bed": "rain",
+      "level_dbfs": -30,
+      "noise_color": "pink",
+      "low_cut_hz": 400,
+      "high_cut_hz": 9000,
+      "swell": null,
+      "droplets_per_s": 60,
+      "tone": null
+    },
+    {
+      "id": "gusts",
+      "bed": "wind",
+      "level_dbfs": -34,
+      "noise_color": "brown",
+      "low_cut_hz": null,
+      "high_cut_hz": 900,
+      "swell": {
+        "rate_hz": 0.2,
+        "depth": 0.6
+      },
+      "droplets_per_s": null,
+      "tone": null
+    },
+    {
+      "id": "shore",
+      "bed": "ocean_surf",
+      "level_dbfs": -32,
+      "noise_color": "pink",
+      "low_cut_hz": null,
+      "high_cut_hz": 5000,
+      "swell": {
+        "rate_hz": 0.1,
+        "depth": 0.9
+      },
+      "droplets_per_s": null,
+      "tone": null
+    },
+    {
+      "id": "hum",
+      "bed": "room_tone",
+      "level_dbfs": -60,
+      "noise_color": "brown",
+      "low_cut_hz": null,
+      "high_cut_hz": 300,
+      "swell": null,
+      "droplets_per_s": null,
+      "tone": {
+        "frequency_hz": 60,
+        "level_dbfs": -60
+      }
+    }
+  ]
+}
