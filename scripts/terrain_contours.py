@@ -7,8 +7,10 @@ an asymptotic decider, with a fixed tie break. Isolated points are omitted.
 The output is a list of dictionaries containing level, major and X/Y/Z points;
 closed paths repeat their first point. SVG projects +X right and +Z down.
 """
+from fractions import Fraction
 from itertools import groupby
 import math
+import sys
 from xml.etree import ElementTree as ET
 
 from scene3d_terrain import Heightfield
@@ -25,6 +27,14 @@ def _saddle_determinant(values, level):
     scale = max(d for _, d in ratios)
     a, b, c, d, h = (num * (scale // den) for num, den in ratios)
     return (a - h) * (c - h) - (b - h) * (d - h)
+
+
+def _exact_crossing(u, v, a, b, level):
+    """Round in meters when the edge fraction would lose bits or vanish."""
+    start = Fraction(a)
+    ratio = (Fraction(level) - start) / (Fraction(b) - start)
+    origin = Fraction(u)
+    return float(origin + ratio * (Fraction(v) - origin))
 
 
 def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=MAX_LEVELS,
@@ -122,10 +132,15 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
                         bx, bz = xs[vb[0]], zs[vb[1]]
                         delta = values[b] - values[a]
                         t = (level - values[a]) / delta
+                        if t < sys.float_info.min:
+                            if ax != bx:
+                                point = (_exact_crossing(ax, bx, values[a], values[b], level), az)
+                            else:
+                                point = (ax, _exact_crossing(az, bz, values[a], values[b], level))
                         # On edges bisected by the origin, interpolate from
                         # the midpoint only when it is closer than endpoint a.
                         # Near a, the midpoint residual can round to ±delta.
-                        if t > 0.25 and ((ax != bx and ax == -bx) or (az != bz and az == -bz)):
+                        elif t > 0.25 and ((ax != bx and ax == -bx) or (az != bz and az == -bz)):
                             t = math.fsum((level, level, -values[a], -values[b])) / delta
                             point = (bx * t if ax != bx else ax,
                                      bz * t if az != bz else az)

@@ -146,26 +146,35 @@ class TerrainContoursTest(unittest.TestCase):
 
     def test_tiny_centered_rings_survive_extraction_and_svg(self):
         epsilon = 2**-52
-        radius = epsilon / 5
-        expected = {(-radius, 0), (radius, 0), (0, -radius), (0, radius)}
-        for sign in (1, -1):
-            heights = [[-4 * sign] * 3 for _ in range(3)]
-            heights[1][1] = sign * (1 + epsilon)
-            terrain = Heightfield(width=2, depth=2, resolution=3, elevation=4,
-                                  heights=heights)
-            contours = extract_contours(terrain, 1)
-            ring, = [c for c in contours if c['level'] == sign]
-            points = ring['points']
-            with self.subTest(level=sign, output='meters'):
-                self.assertEqual(len(points), 5)
-                self.assertEqual(points[0], points[-1])
-                self.assertEqual({(x, z) for x, _, z in points}, expected)
-            with self.subTest(level=sign, output='svg'):
-                root = ET.fromstring(render_svg(terrain, [ring]))
-                tokens = root.find('.//{*}path').get('d').split()
-                self.assertEqual(tokens[::3], ['M', 'L', 'L', 'L', 'Z'])
-                self.assertEqual({(float(x), float(z))
-                                  for x, z in zip(tokens[1::3], tokens[2::3])}, expected)
+        for peak, size, interval, level, radius in (
+            (1 + epsilon, 2, 1, 1, epsilon / 5),
+            # Dividing by the height span first rounds the fraction to
+            # zero or to a single subnormal unit, respectively.
+            (2**-1073, 8, 5, 0, 2**-1073),
+            (3 * 2**-1074, 8, 5, 0, 3 * 2**-1074),
+        ):
+            expected = {(-radius, 0), (radius, 0), (0, -radius), (0, radius)}
+            for sign in (1, -1):
+                heights = [[-4 * sign] * 3 for _ in range(3)]
+                heights[1][1] = sign * peak
+                terrain = Heightfield(width=size, depth=size, resolution=3, elevation=4,
+                                      heights=heights)
+                contours = extract_contours(terrain, interval)
+                rings = [c for c in contours if c['level'] == sign * level]
+                with self.subTest(peak=sign * peak, output='meters'):
+                    self.assertEqual(len(rings), 1)
+                    points = rings[0]['points']
+                    self.assertEqual(len(points), 5)
+                    self.assertEqual(points[0], points[-1])
+                    self.assertEqual({(x, z) for x, _, z in points}, expected)
+                with self.subTest(peak=sign * peak, output='svg'):
+                    root = ET.fromstring(render_svg(terrain, rings))
+                    paths = root.findall('.//{*}path')
+                    self.assertEqual(len(paths), 1)
+                    tokens = paths[0].get('d').split()
+                    self.assertEqual(tokens[::3], ['M', 'L', 'L', 'L', 'Z'])
+                    self.assertEqual({(float(x), float(z))
+                                      for x, z in zip(tokens[1::3], tokens[2::3])}, expected)
 
     def test_svg_preserves_narrow_ridge_and_bounds(self):
         peak = 1 + 2**-42
