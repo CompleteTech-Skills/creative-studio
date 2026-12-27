@@ -6,8 +6,9 @@ assignment has integer ``mesh`` and ``primitive`` indices and ``mappings``
 containing a material index and root-table variant indices. When reordering the
 table, callers must update these indices. ``attach_variants`` replaces the data
 on a deep copy; other extensions, primitive defaults, and the input remain
-untouched. Mapping metadata follows unchanged root entries and materials;
-identical entries are matched in occurrence order. This module neither loads
+untouched. Mapping metadata follows retained variants on the same primitive
+when the material and set of variants are unchanged. Use ``original_indices``
+to retain variants across edits. This module neither loads
 nor validates complete glTF files.
 """
 from copy import deepcopy
@@ -121,11 +122,49 @@ def read_variants(document):
     return deepcopy(entries), assignments
 
 
-def attach_variants(document, entries, assignments):
-    """Replace variant data after validating every reference, returning a copy."""
+def _match_entries(old_entries, entries, original_indices):
+    if original_indices is not None:
+        _array(original_indices, 'original_indices')
+        if len(original_indices) != len(entries):
+            raise ValueError('original_indices must have one item per variant')
+        old_indices = {}
+        seen = set()
+        for new_index, value in enumerate(original_indices):
+            if value is None:
+                continue
+            old_index = _index(value, len(old_entries), 'original variant')
+            if old_index in seen:
+                raise ValueError('original variant retained more than once')
+            seen.add(old_index)
+            old_indices[new_index] = old_index
+        return old_indices
+
+    # Match unchanged entries one-to-one, so mapping metadata follows them
+    # when the table is reordered, including entries with the same name.
+    remaining = list(range(len(old_entries)))
+    old_indices = {}
+    for new_index, entry in enumerate(entries):
+        for old_index in remaining:
+            if _json_equal(entry, old_entries[old_index]):
+                old_indices[new_index] = old_index
+                remaining.remove(old_index)
+                break
+    return old_indices
+
+
+def attach_variants(document, entries, assignments, *, original_indices=None):
+    """Replace variant data after validating every reference, returning a copy.
+
+    For each entry in the new table, supply its index in the original document
+    or None for a new variant. For example, original_indices=[1, None, 0]
+    retains the second and first variants around a new one, even after edits.
+    Each original index may occur once. Assignments use the new table indices.
+    If omitted, only unchanged entries match, in occurrence order.
+    """
     materials, meshes = _inventory(document)
     old_entries, _ = read_variants(document)
     _entries(entries)
+    old_indices = _match_entries(old_entries, entries, original_indices)
     _array(assignments, 'assignments')
     resolved = []
     seen_primitives = set()
@@ -160,16 +199,6 @@ def attach_variants(document, entries, assignments):
         resolved.append((mesh, primitive, output))
 
     result = deepcopy(document)
-    # Match unchanged entries one-to-one, so mapping metadata follows them
-    # when the table is reordered, including entries with the same name.
-    remaining = list(range(len(old_entries)))
-    old_indices = {}
-    for new_index, entry in enumerate(entries):
-        for old_index in remaining:
-            if _json_equal(entry, old_entries[old_index]):
-                old_indices[new_index] = old_index
-                remaining.remove(old_index)
-                break
     old_payloads = {}
     for mesh_index, mesh in enumerate(result.get('meshes', [])):
         for primitive_index, primitive in enumerate(mesh.get('primitives', [])):

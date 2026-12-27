@@ -235,6 +235,52 @@ class VariantsTests(unittest.TestCase):
                     else:
                         self.assertNotIn(field, removed)
 
+    def test_rename_preserves_mapping_extensions(self):
+        ext = 'KHR_materials_variants'
+        doc = self.document
+        doc['extensions'][ext] = {'variants': [{'name': 'red'}]}
+        mapping = {'material': 1, 'variants': [0], 'extras': {'id': 7},
+                   'extensions': {'EXT_other': {'values': [1]}}}
+        doc['meshes'][0]['primitives'][0]['extensions'][ext] = {'mappings': [mapping]}
+        original = copy.deepcopy(doc)
+        entries, assignments = read_variants(doc)
+        entries[0]['name'] = 'green'
+        result = attach_variants(doc, entries, assignments, original_indices=[0])
+        self.assertEqual(read_variants(result), (entries, assignments))
+        payload = result['meshes'][0]['primitives'][0]['extensions'][ext]
+        self.assertEqual(payload['mappings'], [mapping])
+        payload['mappings'][0]['extensions']['EXT_other']['values'].append(2)
+        self.assertEqual(doc, original)
+
+    def test_original_indices_distinguish_edits_from_replacements(self):
+        ext = 'KHR_materials_variants'
+        doc = attach_variants(self.document, self.variants, self.assignments)
+        for mesh in doc['meshes']:
+            payload = mesh['primitives'][0]['extensions'][ext]
+            for mapping in payload['mappings']:
+                mapping['extras'] = list(mapping['variants'])
+        entries, assignments = read_variants(doc)
+        entries[1]['extras'] = {'updated': True}
+        entries[0]['name'] = entries[1]['name']
+        entries[0], entries[1] = entries[1], entries[0]
+        for mapping in assignments[1]['mappings']:
+            mapping['variants'] = [1 - mapping['variants'][0]]
+        # The third entry is new even though it equals the old one.
+        result = attach_variants(doc, entries, assignments, original_indices=[1.0, 0, None])
+        self.assertEqual(read_variants(result), (entries, assignments))
+        for mesh, expected in zip(result['meshes'], ([[0, 1], None], [[0], [1]])):
+            payload = mesh['primitives'][0]['extensions'][ext]
+            self.assertEqual([m.get('extras') for m in payload['mappings']], expected)
+
+    def test_invalid_original_indices(self):
+        doc = attach_variants(self.document, self.variants, self.assignments)
+        original = copy.deepcopy(doc)
+        for indices in ({}, [0], [0, 1, 2, None], [0, 0.0, 2], [True, 1, 2],
+                        [-1, 1, 2], [0, 1.5, 2], [0, 1, 3]):
+            with self.subTest(indices=indices), self.assertRaises(ValueError):
+                attach_variants(doc, self.variants, self.assignments, original_indices=indices)
+        self.assertEqual(doc, original)
+
     def test_metadata_follows_semantic_identity(self):
         ext = 'KHR_materials_variants'
         doc = attach_variants(self.document, self.variants, self.assignments)
