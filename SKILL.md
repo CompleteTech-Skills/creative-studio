@@ -59,6 +59,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
 - [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
 - [Character decomposition](references/character-decomposition.md): image-to-layers workflow, masks, correction, reconstruction and reuse.
+- [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie export profiles and 9-slice UI packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
 - [Portability and operations](references/portability-and-operations.md): limits, stale work, schema migration, archives and restore.
 - [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
 - [Character states](references/character-states.md): catalog, packs, anatomy rules, compilation and migration.

@@ -46,6 +46,10 @@ Deterministic scripts preserve motion, validate provenance, compose the atlas, a
 
 Validate separately versioned animation documents with `python scripts/animation3d.py validate --file FILE`; inspect supported operations with `python scripts/animation3d.py capabilities`. The [foundation guide](references/3d-animation-contracts.md) covers exact rational time, strict contracts and native rig channel sampling. Full timeline, scene evaluation and cinematic rendering remain downstream work.
 
+## 2D vector rig contracts
+
+The [2D vector rig contracts](references/vector-rig2d-contracts.md) describe a puppet of cubic Bezier paths on SVG group bones, a Lottie export profile and a 9-slice UI pack. `python scripts/vector_rig2d.py validate --file FILE` checks one document. Nothing is bound, morphed, exported or drawn yet.
+
 ## Model3D contract and payload verification
 
 The additive [Model3D foundation](references/model3d-contracts.md) validates strict

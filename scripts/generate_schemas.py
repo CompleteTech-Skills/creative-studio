@@ -66,6 +66,7 @@ def build():
     from typography_contracts import schemas as typography_schemas
     from render3d_contracts import schemas as render3d_schemas
     from animation3d_contracts import schemas as animation3d_schemas
+    from vector_rig2d_contracts import schemas as vector_rig2d_schemas
     from continuity_capabilities import schemas as continuity_capability_schemas
     return {ROOT/'profiles/profile.schema.json':profile,ROOT/'profiles/asset-inputs.schema.json':inputs,
             ROOT/'profiles/style-catalog.schema.json':catalog_schema(),
@@ -83,6 +84,7 @@ def build():
             **{ROOT / 'profiles' / name: value for name, value in typography_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in render3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in animation3d_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in vector_rig2d_schemas().items()},
             **{ROOT / 'profiles' / f'continuity-capability-{name}.schema.json': value
                for name, value in continuity_capability_schemas().items()}}
 
