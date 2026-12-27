@@ -14,7 +14,8 @@ import math
 NODE_TYPES = {
     'GeometryNodeMeshCube': {'inputs': ('vector', 'integer', 'integer', 'integer'),
                              'outputs': ('geometry',)},
-    'GeometryNodeTransform': {'inputs': ('geometry', 'vector', 'vector', 'vector'),
+    # Rotation is distinct from vector and cannot yet be exposed by this contract.
+    'GeometryNodeTransform': {'inputs': ('geometry', 'vector', 'rotation', 'vector'),
                               'outputs': ('geometry',)},
     'GeometryNodeJoinGeometry': {'inputs': ('geometry',), 'outputs': ('geometry',)},
 }
@@ -112,7 +113,7 @@ def validate_graph(value):
     def socket(node, direction, index):
         if node not in nodes or index >= len(nodes[node][direction]):
             raise ValueError('Unknown node or ' + direction + ' socket')
-        return nodes[node][direction][index]
+        return nodes[node][direction][int(index)]
 
     edges = {node: [] for node in nodes}
     indegree = dict.fromkeys(nodes, 0)

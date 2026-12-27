@@ -30,6 +30,21 @@ class GraphTests(unittest.TestCase):
         Draft202012Validator(GRAPH_SCHEMA).validate(graph())
         self.assertEqual(validate_graph(graph()), graph())
 
+    def test_integral_float_socket_indices(self):
+        for collection, field in (('links', 'from_socket'), ('links', 'to_socket'),
+                                  ('group_inputs', 'socket'), ('group_outputs', 'socket')):
+            with self.subTest(collection=collection, field=field):
+                g = graph()
+                g[collection][0][field] = float(g[collection][0][field])
+                self.assertEqual(validate_graph(g), g)
+
+    def test_transform_rotation_is_not_a_vector(self):
+        g = graph()
+        g['group_inputs'][0]['socket'] = 2
+        self.rejected(g)
+        g['group_inputs'][0]['socket'] = 3
+        self.assertEqual(validate_graph(g), g)
+
     def test_duplicate_unknown_and_links(self):
         for mutate in (
             lambda g: g['nodes'].append(deepcopy(g['nodes'][0])),
