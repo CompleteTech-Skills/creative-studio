@@ -1,10 +1,12 @@
 """Bounded, deterministic Y-up mesh construction for editable Scene3D assets."""
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 import numpy as np
 from scene3d_graph import require
 
 MAX_TRIANGLES = 200000
+MAX_VERTEX_COORDINATE = 1_000_000
 MIN_TRIANGLE_CROSS = 1e-12
 
 
@@ -28,6 +30,12 @@ def count(value, name, low=3, high=256):
     return value
 
 
+def _nondegenerate_triangles(corners):
+    a, b, c = corners[:, 0], corners[:, 1], corners[:, 2]
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    return np.isfinite(area).all() and (area > MIN_TRIANGLE_CROSS).all()
+
+
 @dataclass
 class Mesh:
     vertices: list
@@ -41,15 +49,14 @@ class Mesh:
             f = np.asarray(self.triangles)
         except (TypeError,ValueError,OverflowError):
             require(False,'Triangles must be integer triples.','SCENE3D_GEOMETRY')
-        require(v.ndim == 2 and v.shape[1] == 3 and 3 <= len(v) <= 200000 and np.isfinite(v).all() and (np.abs(v)<=1000000).all(),
+        require(v.ndim == 2 and v.shape[1] == 3 and 3 <= len(v) <= 200000 and np.isfinite(v).all() and (np.abs(v)<=MAX_VERTEX_COORDINATE).all(),
                 'Invalid or excessive mesh vertices.', 'SCENE3D_GEOMETRY')
         require(f.ndim == 2 and f.shape[1] == 3 and 1 <= len(f) <= budget and f.dtype.kind in 'iu'
                 and f.min() >= 0 and f.max() < len(v), 'Invalid or excessive triangle indices.', 'SCENE3D_GEOMETRY')
         if self.texcoords is not None:
             uv = numeric_array(self.texcoords, 'texture coordinates')
             require(uv.shape == (len(v), 2),'Expected one UV pair per vertex.', 'SCENE3D_GEOMETRY')
-        area = np.linalg.norm(np.cross(v[f[:, 1]]-v[f[:, 0]], v[f[:, 2]]-v[f[:, 0]]), axis=1)
-        require(np.isfinite(area).all() and (area > MIN_TRIANGLE_CROSS).all(), 'Degenerate geometry.', 'SCENE3D_GEOMETRY')
+        require(_nondegenerate_triangles(v[f]), 'Degenerate geometry.', 'SCENE3D_GEOMETRY')
         return self
 
     @property
@@ -112,24 +119,109 @@ def plane(width=1, depth=1):
     return Mesh([[-w,0,-d],[-w,0,d],[w,0,d],[w,0,-d]], [[0,1,2],[0,2,3]])
 
 
-def revolve(profile, segments=24):
+def _closing_segment_intersects(points):
+    """Check the proposed closing segment against the existing profile edges."""
+    start, end = points[-1], points[0]
+    radii = sorted((start[0], end[0]))
+    heights = sorted((start[1], end[1]))
+    last_edge = len(points) - 2
+
+    def cross(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    # Use exact signs for the mesh coordinates, including nearly collinear edges.
+    start = tuple(map(Fraction, start))
+    end = tuple(map(Fraction, end))
+    for i, (a, b) in enumerate(zip(points, points[1:])):
+        low_r = max(radii[0], min(a[0], b[0]))
+        high_r = min(radii[1], max(a[0], b[0]))
+        low_y = max(heights[0], min(a[1], b[1]))
+        high_y = min(heights[1], max(a[1], b[1]))
+        if low_r > high_r or low_y > high_y:
+            continue
+        a, b = tuple(map(Fraction, a)), tuple(map(Fraction, b))
+        side_a, side_b = cross(start, end, a), cross(start, end, b)
+        if i == 0 or i == last_edge:
+            # Adjacent edges may share the seam endpoint. Check for backtracking.
+            if side_a == side_b == 0 and (low_r < high_r or low_y < high_y):
+                return True
+        elif side_a * side_b <= 0 and cross(a, b, start) * cross(a, b, end) <= 0:
+            return True
+    return False
+
+
+def _should_weld_profile(profile):
+    # Compare and count points at mesh precision. Native NumPy arithmetic can
+    # overflow or round a mixed-precision comparison to the narrower type.
+    points = [(float(r), float(y)) for r, y in profile]
+    if len(points) < 4 or len(set(points[:-1])) < 3:
+        return False
+    first, previous, last = points[0], points[-2], points[-1]
+    if first == last:
+        return True
+    if first[0] == 0 or last[0] == 0:
+        return False
+    # Keep an invalid endpoint visible to Mesh.validate.
+    if max(last[0], abs(last[1])) > MAX_VERTEX_COORDINATE:
+        return False
+
+    # A long profile must not hide a real gap across its thin dimension.
+    for coordinates in zip(*points):
+        if abs(coordinates[0] - coordinates[-1]) > 1e-12 * (max(coordinates) - min(coordinates)):
+            return False
+    # Snapping past the previous point can flip a band even when its
+    # triangles have nonzero area and it misses every other edge.
+    if sum((a - b) * (c - b) for a, b, c in zip(first, previous, last)) <= 0:
+        return False
+    return not _closing_segment_intersects(points[:-1])
+
+
+def revolve(profile, segments=24, *, closed=None):
+    """Weld repeated endpoints on profiles with at least three distinct points.
+
+    Off the axis, allow roundoff up to 1e-12 of each coordinate's span
+    if the closing band stays valid. Pass closed=False to retain any gap.
+    """
     count(segments,'segments')
+    profile = [(r, y) for r, y in profile]
     require(len(profile) >= 2 and all(math.isfinite(r) and math.isfinite(y) and r >= 0 for r,y in profile), 'Invalid revolution profile.')
-    vertices, rings, faces = [], [], []
-    for radius,y in profile:
+    require(closed is None or closed is False, 'Closure must be automatic or explicitly open.')
+    weld_seam = closed is None and _should_weld_profile(profile)
+    vertices = []
+
+    def add_ring(radius, y):
+        start = len(vertices)
         if radius == 0:
-            rings.append([len(vertices)]); vertices.append([0,y,0])
-        else:
-            rings.append(list(range(len(vertices),len(vertices)+segments)))
-            vertices += [[radius*math.cos(2*math.pi*i/segments), y, radius*math.sin(2*math.pi*i/segments)] for i in range(segments)]
-    for a,b in zip(rings,rings[1:]):
-        require(len(a)>1 or len(b)>1, 'Adjacent axis points make no surface.')
+            vertices.append([0, y, 0])
+            return [start]
+        vertices.extend([radius*math.cos(2*math.pi*i/segments), y, radius*math.sin(2*math.pi*i/segments)] for i in range(segments))
+        return list(range(start, start + segments))
+
+    def band_faces(a, b):
+        require(len(a) > 1 or len(b) > 1, 'Adjacent axis points make no surface.')
+        faces = []
         for i in range(segments):
-            j=(i+1)%segments
-            if len(a)==1: faces.append([a[0],b[i],b[j]])
-            elif len(b)==1: faces.append([a[i],b[0],a[j]])
-            else: faces.extend([[a[i],b[i],b[j]],[a[i],b[j],a[j]]])
-    return Mesh(vertices,faces).validate()
+            j = (i + 1) % segments
+            if len(a) == 1:
+                faces.append([a[0], b[i], b[j]])
+            elif len(b) == 1:
+                faces.append([a[i], b[0], a[j]])
+            else:
+                faces.extend([[a[i], b[i], b[j]], [a[i], b[j], a[j]]])
+        return faces
+
+    rings = [add_ring(radius, y) for radius, y in profile[:-1]]
+    faces = []
+    for a, b in zip(rings, rings[1:]):
+        faces.extend(band_faces(a, b))
+    if weld_seam:
+        final_band = band_faces(rings[-1], rings[0])
+        corners = np.asarray([[vertices[index] for index in face] for face in final_band], dtype=float)
+        weld_seam = _nondegenerate_triangles(corners)
+    if not weld_seam:
+        final_band = band_faces(rings[-1], add_ring(*profile[-1]))
+    faces.extend(final_band)
+    return Mesh(vertices, faces).validate()
 
 
 def primitive(kind, **p):
@@ -157,7 +249,7 @@ def primitive(kind, **p):
     segments=count(p.get('segments',24),'segments')
     r=positive(p.get('radius',1),'radius'); h=positive(p.get('height',2),'height')
     if kind in ('cylinder','cone'):
-        return revolve([(0,-h/2),(r,-h/2),(r if kind=='cylinder' else 0,h/2)]+([(0,h/2)] if kind=='cylinder' else []),segments)
+        return revolve([(0,-h/2),(r,-h/2),(r if kind=='cylinder' else 0,h/2)]+([(0,h/2)] if kind=='cylinder' else []),segments,closed=False)
     if kind in ('sphere','capsule'):
         rings=count(p.get('rings',12),'rings',4,128)
         require(kind!='capsule' or h>=2*r, 'Capsule height must include its hemispheres.')
@@ -179,7 +271,7 @@ def primitive(kind, **p):
         if half and not shared_equator: profile.append((r,half))
         profile += [(r*math.sin(math.pi*i/rings),half-r*math.cos(math.pi*i/rings)) for i in range(rings//2+1,rings)]
         profile += [(0,half+r)]
-        return revolve(profile,segments)
+        return revolve(profile,segments,closed=False)
     if kind in ('ramp','stairs'):
         w,h,d=[positive(p.get(k,1),k) for k in ('width','height','depth')]
         if kind=='stairs':

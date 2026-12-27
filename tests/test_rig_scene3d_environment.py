@@ -1,5 +1,5 @@
 """Real generated geometry, spatial limits and immutable save/reopen regressions."""
-from collections import Counter
+from collections import Counter, deque
 from copy import deepcopy
 import json
 import hashlib
@@ -9,10 +9,10 @@ from pathlib import Path
 import tempfile
 import unittest
 import numpy as np
-from model3d_topology import orient_mesh
+from model3d_topology import orient_mesh, topology_report
 from rig_errors import RigError
 from rig_models import Mesh as TopologyMesh
-from scene3d_geometry import Mesh, primitive, wall, extrude, curve, polygon
+from scene3d_geometry import Mesh, primitive, revolve, wall, extrude, curve, polygon
 from scene3d_terrain import Heightfield, scatter
 from scene3d_environment import plan, create_environment, create_environments, apply_recipe, apply_recipes, load_meshes, fingerprint
 from scene3d_contracts import load_project, canonical_bytes
@@ -166,9 +166,9 @@ class GeometryTests(unittest.TestCase):
             self.assertTrue((np.einsum('ij,ij->i',normals,corners.mean(axis=1)-v.mean(axis=0))>0).all())
 
     def test_closed_shapes_need_no_outward_reorientation(self):
-        # The plane and polygon are open surfaces; the pipe keeps an unwelded profile seam.
+        # The plane and polygon are open surfaces.
         square=[[0,0],[1,0],[1,1],[0,1]]
-        shapes={kind:primitive(kind) for kind in ('box','cylinder','cone','sphere','capsule','torus','ramp','stairs','beam','platform','door','window')}
+        shapes={kind:primitive(kind) for kind in ('box','cylinder','cone','sphere','capsule','torus','ramp','stairs','pipe','beam','platform','door','window')}
         shapes.update(extrude=extrude(square),reversed_extrude=extrude(square[::-1]),curve=curve([[0,0,0],[1,1,0],[2,1,1]]),
                       wall=wall(2,2,.2,[dict(x=.5,y=.5,width=.5,height=.5)]))
         for kind,shape in shapes.items():
@@ -232,6 +232,169 @@ class GeometryTests(unittest.TestCase):
         y=np.array(mesh.vertices)[1:-1].reshape(-1,16,3)[:,0,1]
         self.assertEqual(len(y),6)
         self.assertEqual(sum(abs(y)<1e-9),2)
+
+    def assert_watertight(self,mesh,volume):
+        native=TopologyMesh('mesh',np.array(mesh.vertices,float),np.array(mesh.triangles))
+        report=topology_report(native)
+        self.assertEqual(report['duplicate_positions'],0)
+        for defect in ('boundary_edges','nonmanifold_edges','inconsistent_edges','degenerate_faces','isolated_vertices'):
+            self.assertEqual(report[defect],[],defect)
+        self.assertEqual(len(report['face_components']),1)
+        oriented=orient_mesh(native,outward=True)
+        a,b,c=(oriented.positions[oriented.triangles[:,i]] for i in range(3))
+        self.assertAlmostEqual(np.einsum('ij,ij->i',a,np.cross(b,c)).sum()/6,volume)
+        return native,oriented
+
+    def test_pipe_is_watertight_and_already_outward(self):
+        for options in ({},dict(segments=3),dict(radius=.15,inner_radius=.1,height=4.5,segments=17)):
+            with self.subTest(options=options):
+                segments=options.get('segments',24);outer=options.get('radius',1)
+                inner=options.get('inner_radius',outer*.75);height=options.get('height',2)
+                area=segments/2*math.sin(2*math.pi/segments)*(outer**2-inner**2)
+                mesh=primitive('pipe',**options)
+                self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(4*segments,8*segments))
+                native,oriented=self.assert_watertight(mesh,area*height)
+                np.testing.assert_array_equal(oriented.triangles,native.triangles)
+
+    def test_closed_custom_profiles_weld_the_seam(self):
+        # Pappus: a regular n-gon sweep has area*centroid_radius*n*sin(2*pi/n) volume.
+        sweep=24*math.sin(2*math.pi/24)
+        triangle=[(1,0),(2,0),(1,1),(1,0)]
+        circle=[(2+.5*math.cos(2*math.pi*i/8),.5*math.sin(2*math.pi*i/8)) for i in range(9)]
+        straight_join=[(2,0),(3,0),(3,1),(1,1),(1,0),(2,1e-12)]
+        self.assertNotEqual(circle[0],circle[-1])  # Only rounding separates the seam.
+        cases=dict(triangle=(triangle,.5*4/3*sweep),reversed=(triangle[::-1],.5*4/3*sweep),
+                   rounded=(circle,.5*8*.25*math.sin(math.pi/4)*2*sweep),
+                   straight_join=(straight_join,4*sweep),
+                   axis=([(0,0),(1,-1),(1,1),(0,0)],2/3*sweep))
+        for name,(profile,volume) in cases.items():
+            with self.subTest(name=name):
+                self.assert_watertight(revolve(profile),volume)
+
+    def test_open_profiles_keep_every_ring(self):
+        for profile in ([(1,0),(1,1)],[(1,0),(2,1),(1,2)],[(1,0),(2,0),(2,1),(1,1e-6)],[(1,0),(1,1),(1,0)],[(1,0),(1,1),(1,0),(1,1),(1,0)]):
+            with self.subTest(profile=profile):
+                mesh=revolve(profile,8)
+                self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(8*len(profile),16*(len(profile)-1)))
+
+    def test_thin_cylinder_keeps_both_cap_centers_and_volume(self):
+        radius=1000; height=1e-9; segments=24
+        profile=[(0,-height/2),(radius,-height/2),(radius,height/2),(0,height/2)]
+        expected=segments/2*math.sin(2*math.pi/segments)*radius**2*height
+        for source, mesh in (('primitive',primitive('cylinder',radius=radius,height=height,segments=segments)),
+                             ('profile',revolve(profile,segments))):
+            with self.subTest(source=source):
+                centers=[v for v in mesh.vertices if v[0]==0 and v[2]==0]
+                self.assertEqual(centers,[[0,-height/2,0],[0,height/2,0]])
+                v=np.array(mesh.vertices); f=np.array(mesh.triangles)
+                volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
+                self.assertTrue(math.isclose(volume,expected,rel_tol=1e-12))
+
+    def test_numpy_integer_profile_gap_keeps_every_ring(self):
+        profile=[[1,-64],[2,-64],[2,64],[1,64]]
+        mesh=revolve(np.array(profile,dtype=np.int8),8)
+        self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(32,48))
+        self.assertEqual(mesh,revolve(profile,8))
+
+    def test_mixed_precision_axis_heights_keep_distinct_centers(self):
+        # NumPy compares these heights at float32 precision, but the mesh stores both.
+        profile = [(0,np.float32(1)),(2,1),(2,1+1e-8),(0,1+1e-8)]
+        for points in (profile, profile[::-1]):
+            with self.subTest(points=points):
+                self.assertEqual(revolve(points, 8), revolve(points, 8, closed=False))
+
+    def test_thin_open_profiles_keep_the_gap_in_the_short_dimension(self):
+        profiles = [
+            [(1,0),(1000,0),(1000,1e-10),(1,1e-10)],
+            [(1,0),(1,1000),(1+1e-10,1000),(1+1e-10,0)],
+        ]
+        for profile in profiles:
+            with self.subTest(profile=profile):
+                self.assertEqual(revolve(profile, 8), revolve(profile, 8, closed=False))
+
+    def test_profile_gap_is_translation_invariant_and_can_be_forced_open(self):
+        elevated=[(1,500000),(2,500000),(2,500000.000001),(1,500000.00000025)]
+        for profile in (elevated,[(r,y-500000) for r,y in elevated]):
+            with self.subTest(profile=profile):
+                self.assertEqual(len(revolve(profile,8).vertices),32)
+        nearly_closed=[(10000,0),(20000,0),(20000,10000),(10000,1e-9)]
+        self.assertEqual(len(revolve(nearly_closed,8).vertices),24)
+        self.assertEqual(len(revolve(nearly_closed,8,closed=False).vertices),32)
+
+    def test_near_axis_gap_stays_open_in_both_directions(self):
+        profile=[(0,0),(10000,1),(0,2),(1e-9,0)]
+        for points in (profile,profile[::-1]):
+            with self.subTest(points=points):
+                mesh=revolve(points,24)
+                self.assertEqual(mesh,revolve(points,24,closed=False))
+                self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(50,72))
+
+    def test_approximate_seam_keeps_open_band_when_welding_would_degenerate(self):
+        cases = {
+            'height gap': ([(1,0),(2,0),(2,100),(1,5e-13),(1,5e-11)], (40,64)),
+            # The closing edge keeps its direction but becomes too short.
+            'shortened band': ([(1,0),(2,0),(2,100),(1,5e-13),(1,-5e-11)], (40,64)),
+            'radius gap': ([(1,0),(2,0),(2,100),(1+5e-13,0),(1+5e-11,0)], (40,64)),
+            'axis fan': ([(5e-7,-900000),(2,-900000),(2,900000),(0,-900000),(2e-6,-900000)], (33,48)),
+        }
+        for name, (profile, counts) in cases.items():
+            with self.subTest(name=name):
+                open_mesh = revolve(profile, 8, closed=False)
+                mesh = revolve(profile, 8)
+                self.assertEqual((len(mesh.vertices), len(mesh.triangles)), counts)
+                self.assertEqual(mesh, open_mesh)
+
+    def test_approximate_seam_stays_open_when_closing_band_intersects_profile(self):
+        profiles = {
+            'first band overlap': [(1,0),(2,0),(3,0),(1,1e-12)],
+            'first band overlap within tolerance': [(1,0),(2,0),(2,2),(3,2),(3,0),(1,-1e-12)],
+            'last band overlap': [(1,0),(1,2),(.5,0),(2,0),(1,-1e-12)],
+            'crossing': [(1,0),(1,-1),(1+4e-13,1),(3,1),(3,0),(1+1e-12,0)],
+            'nonadjacent touch': [(1,0),(1,2),(2,1),(2,0),(3,1),(3,0),(1,-1e-12)],
+        }
+        for contact, profile in profiles.items():
+            with self.subTest(contact=contact):
+                open_mesh = revolve(profile, 8, closed=False)
+                self.assertEqual(revolve(profile, 8), open_mesh)
+
+    def test_approximate_seam_cannot_reverse_the_last_band(self):
+        profile = [(1,0),(101,0),(101,100),(1,2e-11),(1,5e-11)]
+        self.assertEqual(revolve(profile, 8), revolve(profile, 8, closed=False))
+
+    def test_approximate_seam_cannot_hide_out_of_bounds_coordinates(self):
+        limit = 1_000_000
+        outside = math.nextafter(limit, math.inf)
+        profiles = [
+            [(limit,0),(1,0),(1,1),(outside,0)],
+            [(1,limit),(1,0),(2,0),(1,outside)],
+            [(1,-limit),(1,0),(2,0),(1,-outside)],
+        ]
+        for profile in profiles:
+            for closed in (None, False):
+                with self.subTest(profile=profile, closed=closed), self.assertRaises(RigError):
+                    revolve(profile, 8, closed=closed)
+
+    def test_closed_deque_profile(self):
+        profile=[(1,0),(2,0),(1,1),(1,0)]
+        self.assertEqual(revolve(deque(profile),8),revolve(profile,8))
+
+    def test_profile_coordinates_need_not_be_hashable(self):
+        for height in (0, 1):
+            with self.subTest(height=height):
+                points = [(1,0),(2,0),(2,1),(1,height)]
+                arrays = [(np.array(r), np.array(y)) for r,y in points]
+                self.assertEqual(revolve(arrays, 8), revolve(points, 8))
+
+    def test_profile_iterator_can_reuse_a_point_buffer(self):
+        profile = [(1,0),(2,0),(1,1),(1,0)]
+
+        def points():
+            point = []
+            for pair in profile:
+                point[:] = pair
+                yield point
+
+        self.assertEqual(revolve(points(), 8), revolve(profile, 8))
 
     def test_invalid_dimensions_and_profiles_rejected(self):
         for kwargs in (dict(width=0),dict(width=float('nan')),dict(no_such_parameter=1)):
