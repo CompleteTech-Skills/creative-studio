@@ -253,7 +253,7 @@ class ContinuityInspectionTests(unittest.TestCase):
             self.assertEqual(insufficient.exception.report['observed'], memory)
 
     def test_native_comparison_rechecks_with_the_admitted_closure_limits(self):
-        from rig_errors import RigError
+        from rig_errors import RigError, atomic_json
         from rig_jobs import save_rig
         from rig_test_helpers import fixture
 
@@ -290,7 +290,11 @@ class ContinuityInspectionTests(unittest.TestCase):
         save_rig(rig, operation='fixture-source-limit')
         assert_admitted(self.native_request(rig.root))
         rig.manifest['limits']['source_bytes'] = original_limit - 1
-        save_rig(rig, operation='fixture-source-limit-one-byte-below')
+        with self.assertRaises(RigError) as below:
+            save_rig(rig, operation='fixture-source-limit-one-byte-below')
+        self.assertEqual(below.exception.report['code'], 'RIG_LIMIT_BINARY')
+        # Simulate an existing over-limit manifest for the independent reader check.
+        atomic_json(rig.root / 'rig.json', rig.manifest)
         assert_rejected(self.native_request(rig.root))
 
     def test_saved_rig_capture_retains_aggregate_closure_limits(self):

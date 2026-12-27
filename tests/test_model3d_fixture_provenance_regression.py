@@ -447,14 +447,67 @@ class FixtureProvenanceRegression(unittest.TestCase):
             load_rig(rig.root)
         self.assertEqual(caught.exception.report['code'], 'RIG_FIXTURE')
 
-    def test_legacy_fixture_run_restores_marks_on_unmarked_bundle(self):
+    def legacy_fixture_at_archive_limit(self):
+        from rig_models import rig_signature
+
+        def expanded_bytes(descriptor):
+            with zipfile.ZipFile(rig.root / descriptor['data']['path']) as archive:
+                return sum(member.file_size for member in archive.infolist())
+
         rig = create_run(self.source('plain.glb', fixture=False), self.root / 'legacy', fixture=True)
+        marked_bytes = expanded_bytes(rig.manifest['geometry'])
         for mesh in rig.geometry.meshes:
             mesh.fixture = False
         rig.manifest['geometry'] = save_geometry(rig.root, rig.geometry)
+        rig.manifest['limits']['archive_bytes'] = expanded_bytes(rig.manifest['geometry'])
         atomic_json(rig.root / 'rig.json', rig.manifest)
+        job = json.loads((rig.root / 'job.json').read_bytes())
+        job.update(limits=rig.manifest['limits'], rig_sha256=rig_signature(rig.manifest))
+        job['history'][-1]['signature'] = job['rig_sha256']
+        atomic_json(rig.root / 'job.json', job)
+        return load_rig(rig.root), marked_bytes
+
+    def test_legacy_fixture_run_restores_marks_on_unmarked_bundle(self):
+        rig, _ = self.legacy_fixture_at_archive_limit()
         self.assertFalse(load_geometry(rig.root, rig.manifest['geometry']).fixture)
-        self.assertTrue(all(mesh.fixture for mesh in load_rig(rig.root).geometry.meshes))
+        self.assertTrue(all(mesh.fixture for mesh in rig.geometry.meshes))
+
+    def test_save_legacy_fixture_at_expanded_archive_limit(self):
+        rig, marked_bytes = self.legacy_fixture_at_archive_limit()
+        before = (rig.root / 'rig.json').read_bytes()
+        job = (rig.root / 'job.json').read_bytes()
+        for bump in (True, False):
+            with self.subTest(bump=bump):
+                with self.assertRaises(RigError) as caught:
+                    save_rig(rig, bump=bump)
+                report = caught.exception.report
+                self.assertEqual(report['code'], 'RIG_LIMIT_BINARY')
+                self.assertEqual(report['expected'], rig.manifest['limits']['archive_bytes'])
+                self.assertEqual(report['observed'], marked_bytes)
+                self.assertEqual((rig.root / 'rig.json').read_bytes(), before)
+                self.assertEqual((rig.root / 'job.json').read_bytes(), job)
+                reopened = load_rig(rig.root)
+                self.assertEqual(reopened.manifest, rig.manifest)
+                self.assertTrue(reopened.geometry.fixture)
+
+        rig.manifest['limits']['archive_bytes'] = marked_bytes
+        save_rig(rig)
+        updated = load_rig(rig.root)
+        self.assertTrue(load_geometry(rig.root, updated.manifest['geometry']).fixture)
+
+    def test_save_counts_new_manifest_in_aggregate_input_limit(self):
+        rig = create_run(self.source('plain.glb', fixture=False), self.root / 'plain')
+        before = (rig.root / 'rig.json').read_bytes()
+        rig.manifest['limits']['dependency_bytes'] = rig.resource_usage['input_bytes']
+        # Only the new revision's manifest grows. The active one would still fit.
+        with self.assertRaises(RigError) as caught:
+            save_rig(rig)
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_BINARY')
+        self.assertEqual((rig.root / 'rig.json').read_bytes(), before)
+        rig.manifest['limits']['dependency_bytes'] = caught.exception.report['observed']
+        save_rig(rig)
+        updated = load_rig(rig.root)
+        self.assertEqual(updated.resource_usage['input_bytes'], rig.manifest['limits']['dependency_bytes'])
 
     def approved_fixture(self, *, legacy=False):
         from rig_errors import sha256, timestamp

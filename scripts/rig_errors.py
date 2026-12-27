@@ -144,9 +144,13 @@ def atomic_bytes(path: str | Path, payload: bytes) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def atomic_json(path: str | Path, value: Any) -> None:
+def encode_json(value: Any) -> bytes:
     finite_json(value)
-    atomic_bytes(path, (json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8'))
+    return (json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+
+
+def atomic_json(path: str | Path, value: Any) -> None:
+    atomic_bytes(path, encode_json(value))
 
 
 def portable_name(name: str, *, profile: str = 'default') -> str:

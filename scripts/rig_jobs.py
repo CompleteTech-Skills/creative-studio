@@ -10,10 +10,10 @@ import uuid
 from atomic_publish import _rename_no_replace
 
 from rig_contracts import COORDINATES, DEFAULT_LIMITS, valid_import_scale, validate_contract
-from rig_errors import (VERSION, RigError, atomic_bytes, atomic_json, job_lock,
+from rig_errors import (VERSION, RigError, atomic_bytes, atomic_json, encode_json, job_lock,
                         object_hash, read_json, require, safe_path, sha256, slug, timestamp, normalize_root)
-from rig_load_limits import LoadBudget
-from rig_models import (RigAsset, load_rig, rig_signature, save_geometry, save_weights,
+from rig_load_limits import LoadBudget, effective_limits
+from rig_models import (RigAsset, _preflight_load, load_rig, rig_signature, save_geometry, save_weights,
                         validate_rig_fixture, validate_rig_identity)
 
 
@@ -55,17 +55,21 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
         if not target.exists():atomic_json(target, clip)
         manifest['animations'].append(dict(id=key, version=clip['version'], path=name, sha256=sha256(target)))
     validate_contract(manifest, 'Rig')
+    payload = encode_json(manifest)
     if old:
         old_signature = rig_signature(old)
         # Restored fixture marks can change the signed geometry even without edits.
         if not bump and (old['review']['status'] == 'approved' or manifest['review']['status'] == 'approved'):
             require(rig_signature(manifest) == old_signature, 'RIG_STALE_REVIEW',
                     'Changes to an approved rig require a new revision and review.')
+        # Charge the proposed bytes, including restored mesh marks, before replacing the active run.
+        _preflight_load(root, manifest, effective_limits(manifest['limits'], None), verify_source=True,
+                        captured_manifest_bytes=len(payload))
         snapshot = f'rig/revisions/{old["revision"]:06d}-{old_signature}.json'
         target = safe_path(root, snapshot)
         if target.exists():require(read_json(target) == old, 'RIG_REVISION_COLLISION', 'Immutable revision was modified.')
         else:atomic_json(target, old)
-    atomic_json(root/'rig.json', manifest)
+    atomic_bytes(root/'rig.json', payload)
     rig.manifest = manifest
     if (root/'job.json').exists():
         job=read_json(root/'job.json')
