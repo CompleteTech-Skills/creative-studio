@@ -105,7 +105,8 @@ over all directions of arrival. For pressure, take the square root.
 
 Room coordinates are right-handed, in meters, with +Y up and +Z forward. `min_corner_m` is
 the inner corner with the smallest room x, y and z. `size_m` is the distance between opposite
-inner faces along room x, y and z, each 0.1 to 200 m. So `y_min` is the floor, `y_max` the
+inner faces along room x, y and z, each 0.1 to 200 m, with at least one side at most 60 m
+(so centimeter typos such as 120 × 150 × 200 are refused). So `y_min` is the floor, `y_max` the
 ceiling, and `x_min` the wall at the smallest room x.
 
 Walls are named by coordinate because left and right depend on who looks. For a listener who faces

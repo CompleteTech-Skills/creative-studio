@@ -32,9 +32,9 @@ WAV_HEADER_MIN_BYTES = 44
 # The channels of each output, in file order.
 OUTPUT_MODES = {'pressure_mono': ('pressure',), 'stereo_vbap': ('left', 'right'), 'binaural_hrtf': ('left', 'right'),
                 'ambisonics_foa': ('W', 'Y', 'Z', 'X')}
-LIMITS = dict(materials=256, side_m=200, reflection_order=5, ray_count=50_000, duration_s=60, rt60_s=1000,
-              enclosure_nodes=256, extensions=32, record_bytes=1024 ** 2, file_bytes=512 * 1024 ** 2,
-              total_bytes=1024 ** 3)
+LIMITS = dict(materials=256, side_m=200, shortest_side_m=60, reflection_order=5, ray_count=50_000, duration_s=60,
+              rt60_s=1000, enclosure_nodes=256, extensions=32, record_bytes=1024 ** 2,
+              file_bytes=512 * 1024 ** 2, total_bytes=1024 ** 3)
 SMALLEST_SIDE_M = .1
 # A source on a wall is its own mirror image, and at the listener its pressure would be infinite.
 CLEARANCE_M = .01
@@ -109,7 +109,9 @@ def _definitions():
         type=described(enum(*GEOMETRIES), 'shoebox is entered by hand. scene3d_enclosure uses the inner faces of '
                        'the Scene3D room.'),
         min_corner_m=vector(-1e6, 1e6, 'Inner corner with the smallest room x, y and z; also the Scene3D yaw pivot.'),
-        size_m=vector(SMALLEST_SIDE_M, LIMITS['side_m'], 'Distances between opposite inner faces along room x, y and z.'),
+        size_m=vector(SMALLEST_SIDE_M, LIMITS['side_m'],
+                      'Distances between opposite inner faces along room x, y and z. At least one side must be at '
+                      f'most {LIMITS["shortest_side_m"]} m.'),
         scene=described(nullable(obj(dict(
             file=file, node_ids=arr(ID, 1, LIMITS['enclosure_nodes']),
             turn_deg=number(-180, 180, 'Room-to-Scene3D yaw about +Y at min_corner_m, turning +Z toward +X.')))),
@@ -235,18 +237,16 @@ def _compare_number(left, right):
 
 
 def _log_reflection(absorption):
-    """Keep the exponent of 1 - absorption even when the reflection would underflow."""
-    if absorption < 1:
-        return math.log1p(-absorption)
-    if not isinstance(absorption, AcousticJsonFloat):
-        return -math.inf
-    _, scale, digits = _decimal_order(absorption.decimal_token)
-    if scale != -1:
-        return -math.inf
-    # Each leading nine divides the remaining reflection by ten. The tail starts below .9.
-    nines = len(digits) - len(digits.lstrip('9'))
-    tail = float('0.' + digits[nines:nines + 20])
-    return math.log1p(-tail) - nines * math.log(10)
+    """Keep the exact decimal complement near 1 even when binary rounding or underflow would distort it."""
+    if isinstance(absorption, AcousticJsonFloat) and absorption >= .5:
+        _, scale, digits = _decimal_order(absorption.decimal_token)
+        if scale != -1:
+            return -math.inf
+        # Each leading nine divides the remaining reflection by ten. The tail starts below .9.
+        nines = len(digits) - len(digits.lstrip('9'))
+        tail = float('0.' + digits[nines:nines + 20])
+        return math.log1p(-tail) - nines * math.log(10)
+    return math.log1p(-absorption) if absorption < 1 else -math.inf
 
 
 def sample_count(duration_s, sample_rate):
@@ -346,6 +346,10 @@ def _room(value):
            'A scene3d_enclosure needs its scene; a shoebox has none, so it must be null.', '/geometry/scene')
     if geometry['scene'] is not None:
         _unique(geometry['scene']['node_ids'], 'A node encloses the room only once.', '/geometry/scene/node_ids/{}')
+    size = geometry['size_m']
+    _check(any(_compare_number(side, LIMITS['shortest_side_m']) <= 0 for side in size), 'GEOMETRY',
+           f'At least one side of the room must be at most {LIMITS["shortest_side_m"]} m.', '/geometry/size_m',
+           expected=dict(maximum_shortest_side_m=LIMITS['shortest_side_m']), observed=min(size))
     for name in ('source', 'listener'):
         place = f'/{name}/position_m'
         for axis, (start, size, here) in enumerate(zip(geometry['min_corner_m'], geometry['size_m'],

@@ -61,7 +61,7 @@
           },
           "minItems": 3,
           "maxItems": 3,
-          "description": "Distances between opposite inner faces along room x, y and z."
+          "description": "Distances between opposite inner faces along room x, y and z. At least one side must be at most 60 m."
         },
         "scene": {
           "anyOf": [

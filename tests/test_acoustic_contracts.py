@@ -288,6 +288,26 @@ class ContractTests(unittest.TestCase):
                       room(geometry=dict(box(scene=enclosure()), type='shoebox'))):
             self.rejects(value, 'ACOUSTIC_GEOMETRY', '/geometry/scene')
 
+    def test_room_shortest_side_is_bounded(self):
+        for size in ((200, 60, 200), (60, 200, 200), (200, 200, 60), (60, 60, 60), (67, 56, 41)):
+            for scene in (None, enclosure()):
+                with self.subTest(valid_size=size, enclosed=scene is not None):
+                    validate_contract(room(geometry=box(size, scene=scene)))
+        for size, shortest in (((200, 61, 200), 61), ((61, 200, 200), 61), ((200, 200, 61), 61),
+                               ((60.0001, 200, 200), 60.0001), ((120, 150, 200), 120)):
+            for scene in (None, enclosure()):
+                with self.subTest(invalid_size=size, enclosed=scene is not None):
+                    value = room(geometry=box(size, scene=scene),
+                                 source=dict(position_m=[size[0] / 4, size[1] / 2, size[2] / 4]),
+                                 listener=dict(position_m=[3 * size[0] / 4, size[1] / 2, 3 * size[2] / 4],
+                                               forward=[0, 0, 1], up=[0, 1, 0]))
+                    report = self.rejects(value, 'ACOUSTIC_GEOMETRY', '/geometry/size_m')
+                    self.assertEqual(report['expected'], dict(maximum_shortest_side_m=60))
+                    self.assertEqual(report['observed'], shortest)
+        description = schemas()['acoustic-room-spec.schema.json']['properties']['geometry']['properties']
+        self.assertIn('60 m', description['size_m']['description'])
+        self.assertIn('60 m', GUIDE.read_text(encoding='utf-8'))
+
     def test_turned_enclosure_uses_inner_wall_faces(self):
         # A 5 x 5 x 3 m scene has 0.2 m side walls centered on the edges, and slabs outside the room.
         # Use the centers of both faces of each opposite wall, measured in the turned Scene3D coordinates.
@@ -934,6 +954,16 @@ class CommandTests(unittest.TestCase):
                 (b'"turn_deg": 45', b'"turn_deg": 180.00000000000001', '/geometry/scene/turn_deg')):
             with self.subTest(asset=asset, token=token):
                 self.fails(room_bytes.replace(target, token, 1), 'ACOUSTIC_SCHEMA', asset)
+        for token, valid in ((b'[200, 60, 200]', True), (b'[200, 60.0, 200]', True),
+                             (b'[200, 600e-1, 200]', True), (b'[200, 59.999999999999999, 200]', True),
+                             (b'[200, 60.000000000000001, 200]', False), (b'[200, 61, 200]', False),
+                             (b'[120, 150, 200]', False)):
+            with self.subTest(shortest_side_token=token):
+                candidate = room_bytes.replace(b'[4, 3, 5]', token, 1)
+                if valid:
+                    self.passes(candidate)
+                else:
+                    self.fails(candidate, 'ACOUSTIC_GEOMETRY', '/geometry/size_m')
         # Impulse duration, peak_dbfs, rt60 and unnormalized gain bounds.
         wav = io.BytesIO()
         with wave.open(wav, 'wb') as stream:
@@ -974,11 +1004,34 @@ class CommandTests(unittest.TestCase):
                 self.fails(impulse(room=room_ref, times=dict(times, eyring_s=[0] * 6)),
                            'ACOUSTIC_RT60', '/predicted_rt60/eyring_s/0', 'impulse.json')
 
+    def test_eyring_near_one_json_tokens_across_float_cutoff(self):
+        # Just below the float64 rounding-to-1 cutoff, binary rounding shifts 1 - alpha from 6e-17 to ~1.11e-16.
+        raw = json.dumps(table(material(absorption=.5))).encode()
+        volume, area = 200 * 60 * 200, 2 * (200 * 60 + 60 * 200 + 200 * 200)
+        for token, remaining in ((b'0.99999999999999994', 6e-17),
+                                 (b'9.9999999999999994e-1', 6e-17),
+                                 (b'0.999999999999999944', 5.6e-17),
+                                 (b'0.99999999999999995', 5e-17),
+                                 (b'0.9999999999999999', 1e-16),
+                                 (b'0.99999999999999989', 1.1e-16)):
+            with self.subTest(token=token):
+                table_ref = self.write('table.json', raw.replace(b'0.5', token))
+                hall = room(geometry=box((200, 60, 200)), air=None, material_table=table_ref)
+                times = self.passes(hall, 'room.json')['predicted_rt60']
+                expected_eyring = 24 * math.log(10) / 343 * volume / (-area * math.log(remaining))
+                self.assertAlmostEqual(times['eyring_s'][0], expected_eyring, places=12)
+                room_ref = file('room.json', (self.root / 'room.json').read_bytes())
+                self.passes(impulse(room=room_ref, times=dict(times, eyring_s=[expected_eyring] * 6)), 'impulse.json')
+                if token == b'0.99999999999999994':
+                    float_eyring = 24 * math.log(10) / 343 * volume / (-area * math.log1p(-float(token)))
+                    self.fails(impulse(room=room_ref, times=dict(times, eyring_s=[float_eyring] * 6)),
+                               'ACOUSTIC_RT60', '/predicted_rt60/eyring_s/0', 'impulse.json')
+
     def test_eyring_mixed_cube_cli_with_json_tokens(self):
         # Test both 16-nine float (< 1) and 17-nine JSON token (rounds to float 1.0) on one wall.
         base_table = json.dumps(table(material('dead', 1), material('almost', .5))).encode()
         surfaces = dict(dict.fromkeys(SIDES, 'dead'), z_max='almost')
-        for token, expected_reflected in ((b'0.9999999999999999', 1 - .9999999999999999),
+        for token, expected_reflected in ((b'0.9999999999999999', 1e-16),
                                           (b'0.99999999999999999', 1e-17)):
             with self.subTest(token=token):
                 table_ref = self.write('table.json', base_table.replace(b'0.5', token))
@@ -1135,6 +1188,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(report['output_modes'], {name: list(channels) for name, channels in OUTPUT_MODES.items()})
         self.assertEqual(report['constants'], dict(speed_of_sound_m_s=343, head_radius_m=.0875))
         self.assertEqual(report['limits'], LIMITS)
+        self.assertEqual((report['limits']['side_m'], report['limits']['shortest_side_m']), (200, 60))
         self.assertEqual((report['limits']['reflection_order'], report['limits']['ray_count']), (5, 50_000))
         self.assertEqual(report['minimums'], dict(side_m=.1, clearance_m=.01, binaural_source_distance_m=.0975))
         self.assertFalse(set(report['implemented']) & set(report['not_implemented']))
