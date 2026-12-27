@@ -1,10 +1,13 @@
 import io
 import math
 import struct
+import sys
+from pathlib import Path
 import unittest
 import wave
 
-from scripts.audio_soundscape import synthesize_wav
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from audio_soundscape import synthesize_wav
 
 
 class SoundscapeTests(unittest.TestCase):
