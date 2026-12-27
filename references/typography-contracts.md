@@ -209,3 +209,22 @@ A valid record is a consistent request. It does not show that a font can be read
 fits, that a mesh is watertight or that a sign can be made. A font can also be damaged after its
 first bytes. `read_font` in `scripts/typography.py` returns the declared bytes after the checks
 above, with errors that never show a local path.
+
+## Planar cap triangulation
+
+`scripts/typography_caps.py` supplies a standalone standard-library helper,
+`triangulate_rings(rings)`, for future layout work. It accepts unordered,
+unclosed XY rings and returns `(vertices, triangles, boundaries)`. Vertices
+follow input order; each boundary contains indices into those vertices and
+corresponds to the same input ring. Even-odd containment makes filled contours
+counterclockwise and holes clockwise, including islands inside holes. Every
+triangle is counterclockwise. Disconnected contours are supported.
+
+The helper accepts at most 256 total points with finite coordinates in
+[-10000, 10000]. Rings must have at least three points; repeated or collinear
+corners, self-intersections, and rings that touch or cross are refused with
+`ValueError`. Near-collinear corners are allowed when their triangles remain
+representable with positive area. Some valid but numerically degenerate inputs
+can be refused. This cap budget is independent of the larger contract limit
+for points per glyph; callers must handle the smaller limit. The helper does
+not decode fonts, shape text or build meshes.
