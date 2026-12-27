@@ -57,14 +57,16 @@ def _edt(features, np):
     return np.sqrt(squared), nearest_y[np.arange(h)[:, None], nearest_x], nearest_x
 
 
-def _sample(array, x, y, outside, np, links=None):
+def _sample(array, x, y, outside, np, links=None, corners=None, clamp=False):
     """Bilinear sample with a constant outside the canvas."""
     h, w = array.shape[:2]
     x0, y0 = np.floor(x).astype(np.int32), np.floor(y).astype(np.int32)
     dx, dy = x - x0, y - y0
     result = np.zeros(x.shape + array.shape[2:], dtype=np.float64)
-    for ox, oy, weight in ((0, 0, (1-dx)*(1-dy)), (1, 0, dx*(1-dy)),
-                            (0, 1, (1-dx)*dy), (1, 1, dx*dy)):
+    for i, (ox, oy, weight) in enumerate(((0, 0, (1-dx)*(1-dy)), (1, 0, dx*(1-dy)),
+                                           (0, 1, (1-dx)*dy), (1, 1, dx*dy))):
+        if corners is not None:
+            weight = weight * corners[i]
         xx, yy = x0 + ox, y0 + oy
         valid = (xx >= 0) & (xx < w) & (yy >= 0) & (yy < h)
         values = array[np.clip(yy, 0, h-1), np.clip(xx, 0, w-1)]
@@ -77,6 +79,8 @@ def _sample(array, x, y, outside, np, links=None):
                 links[0] |= (dx == 0) | ink
             if oy == 0:
                 links[1] |= (dy == 0) | ink
+        if clamp:
+            valid = np.ones_like(valid)
         if array.ndim == 3:
             valid, weight = valid[..., None], weight[..., None]
         result += np.where(valid, values, outside) * weight
@@ -89,12 +93,12 @@ def _pixel_shift(value):
     return nearest if abs(value - nearest) < 1e-10 else value
 
 
-def _ink_corners(alpha, dx, dy, np):
+def _ink_corners(alpha, mask, dx, dy, np):
     """Return the four contributing ink classes in bilinear sampling order."""
     # Keep transparent, faint and core pixels distinct. At an integral
     # coordinate floor and ceil repeat the only contributing neighbor.
     h, w = alpha.shape
-    ink = (alpha > 0).astype(np.uint8) + (alpha >= 128)
+    ink = (alpha > 0).astype(np.uint8) + mask.astype(np.uint8)
     dx, dy = _pixel_shift(dx), _pixel_shift(dy)
     x0, x1 = math.floor(dx), math.ceil(dx)
     y0, y1 = math.floor(dy), math.ceil(dy)
@@ -334,6 +338,7 @@ def interpolate(a, b, t, align_centroids=True):
         distance = np.zeros((h, w), dtype=float)
         extended = np.zeros_like(blended)
         support = []
+        samples = []
     for data, mask, offset, weight in zip((aa, bb), masks, (-t, 1-t), (1-t, t)):
         dx, dy = offset * motion[0], offset * motion[1]
         x, y = xx + dx, yy + dy
@@ -344,7 +349,8 @@ def interpolate(a, b, t, align_centroids=True):
         blended += weight * _sample(rgba, x, y, 0, np, links)
         if not translated:
             visible = data[:, :, 3] > 0
-            support.append(_ink_corners(data[:, :, 3], dx, dy, np))
+            support.append(_ink_corners(data[:, :, 3], mask, dx, dy, np))
+            original = rgba.copy()
             # Cover every bilinear sampling neighbor, including outside the canvas.
             left, right = max(1, math.ceil(-dx)), max(1, math.ceil(dx))
             top, bottom = max(1, math.ceil(-dy)), max(1, math.ceil(dy))
@@ -360,33 +366,43 @@ def interpolate(a, b, t, align_centroids=True):
             rgba[hidden] = rgba[ny[hidden], nx[hidden]]
             x, y = np.clip(x, 0, w-1), np.clip(y, 0, h-1)
             extended += weight * _sample(rgba, x, y, 0, np)
+            samples.append((original, rgba, xx + dx, yy + dy, weight))
 
     if not translated:
-        # Equal averages can be a coincidence at a single frame. Compare
-        # the contributing corners and leave empty regions to the SDF.
+        # Classify corresponding source pixels before filtering when motion
+        # is integral. A changed neighbor then affects only its own weight.
         first, second = support
-        shared = np.logical_or.reduce(first)
-        for start, end in zip(first, second):
-            shared &= start == end
-        # Fractional centroid motion gives the two filters different
-        # weights along that axis. Only a constant pattern there is aligned.
-        tl, tr, bl, br = first
-        if _pixel_shift(motion[0]) % 1:
-            shared &= (tl == tr) & (bl == br)
-        if _pixel_shift(motion[1]) % 1:
-            shared &= (tl == bl) & (tr == br)
-        blended[~shared] = extended[~shared]
+        coverage = np.clip(distance + .5, 0, 1)
+        if all(_pixel_shift(value) % 1 == 0 for value in motion):
+            matching = tuple((a == b) & (a != 0) for a, b in zip(first, second))
+            changing = tuple(~match for match in matching)
+            blended = np.zeros_like(blended)
+            changed = np.zeros_like(blended)
+            for original, foreground, x, y, weight in samples:
+                blended += weight * _sample(original, x, y, 0, np, corners=matching)
+                changed += weight * _sample(foreground, x, y, 0, np,
+                                            corners=changing, clamp=True)
+            changed *= coverage[..., None]
+            blended += changed
+        else:
+            # Fractional motion gives the two filters different weights.
+            # A constant pattern along that axis is the only aligned one.
+            shared = np.logical_or.reduce(first)
+            for start, end in zip(first, second):
+                shared &= start == end
+            tl, tr, bl, br = first
+            if _pixel_shift(motion[0]) % 1:
+                shared &= (tl == tr) & (bl == br)
+            if _pixel_shift(motion[1]) % 1:
+                shared &= (tl == bl) & (tr == br)
+            extended *= coverage[..., None]
+            blended[~shared] = extended[~shared]
 
     alpha = blended[:, :, 3]
     rgb = blended[:, :, :3]
     np.divide(rgb, alpha[..., None], out=rgb, where=alpha[..., None] > 0)
     output = np.empty((h, w, 4), dtype=np.uint8)
     output[:, :, :3] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
-    if not translated:
-        # Only the changing region gets independent distance coverage.
-        # Quantize shared marks together just as for a pure translation.
-        coverage = np.clip(distance + .5, 0, 1)
-        alpha[~shared] = np.rint(alpha[~shared] * coverage[~shared])
     output[:, :, 3] = _round_alpha(alpha, np, links)
     output[output[:, :, 3] == 0, :3] = 0
     return Image.fromarray(output, 'RGBA')

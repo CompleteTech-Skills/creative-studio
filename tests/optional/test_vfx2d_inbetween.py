@@ -289,7 +289,10 @@ class InbetweenTests(unittest.TestCase):
                 for t in (.499, .5, .501):
                     with self.subTest(pixel=pixel, background=background, ink=ink, t=t):
                         result = vfx2d_inbetween.interpolate(a, b, t)
-                        self.assertEqual(result.getpixel(pixel)[3], 0)
+                        # Corresponding faint background contributes its own
+                        # bilinear weight when the centroid motion is integral.
+                        expected = 1 if start == 3 and background == 1 and ink == 255 else 0
+                        self.assertEqual(result.getpixel(pixel)[3], expected)
 
     def test_changed_mask_still_uses_distance_over_faint_ink(self):
         a = Image.new('RGBA', (7, 1), (40, 50, 60, 1))
@@ -334,6 +337,31 @@ class InbetweenTests(unittest.TestCase):
         b.putpixel((5, 5), (255, 0, 0, 255))
         alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5, align_centroids=False))[:, :, 3]
         self.assertEqual(int(alpha[3:5, 3:5].sum()), 0)
+
+    def test_shared_faint_mark_survives_integer_crossing(self):
+        a = Image.new('RGBA', (10, 1))
+        b = Image.new('RGBA', a.size)
+        for x, alpha in ((3, 255), (5, 96)):
+            a.putpixel((x, 0), (200, 40, 10, alpha))
+        for x, alpha in ((2, 255), (4, 255), (5, 255), (6, 255),
+                         (7, 96), (8, 255)):
+            b.putpixel((x, 0), (200, 40, 10, alpha))
+        for t in (.499, .5, .501):
+            with self.subTest(t=t):
+                alpha = vfx2d_inbetween.interpolate(a, b, t).getpixel((6, 0))[3]
+                self.assertGreaterEqual(alpha, 95)
+                self.assertLessEqual(alpha, 97)
+
+    def test_faint_mask_member_survives_diagonal_shape_change(self):
+        a = Image.new('RGBA', (10, 10))
+        b = Image.new('RGBA', a.size)
+        a.putpixel((2, 2), (200, 40, 10, 96))
+        for x in (1, 5, 9):
+            b.putpixel((x, 5), (200, 40, 10, 255))
+        for first, second in ((a, b), (b, a)):
+            alpha = np.asarray(vfx2d_inbetween.interpolate(first, second, .5))[:, :, 3]
+            self.assertTrue(np.all(alpha[3:5, 3:5] > 0))
+            self.assertEqual(int(alpha[3:5, 3:5].sum()), 176)
 
     def test_invalid_inputs(self):
         a = self.disc(12)
