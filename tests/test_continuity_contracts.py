@@ -1,10 +1,11 @@
 """Executable contract/lifecycle gates, explicitly synthetic and nonvisual."""
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import errno
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -21,6 +22,28 @@ from continuity_test_helpers import pointer, sample, write_assets, review_for
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
+
+
+def assert_sqlite_full(test, error):
+    if hasattr(error, 'sqlite_errorcode'):
+        test.assertEqual(error.sqlite_errorcode, getattr(sqlite3, 'SQLITE_FULL', 13))
+    else:
+        test.assertEqual(str(error), 'database or disk is full')
+
+
+class SQLiteFullAssertionTests(unittest.TestCase):
+    def test_full_error_with_and_without_error_code(self):
+        legacy = sqlite3.OperationalError('database or disk is full')
+        assert_sqlite_full(self, legacy)
+        with self.assertRaises(AssertionError):
+            assert_sqlite_full(self, sqlite3.OperationalError('another database error'))
+
+        coded = sqlite3.OperationalError('database or disk is full')
+        coded.sqlite_errorcode = 13  # SQLITE_FULL
+        assert_sqlite_full(self, coded)
+        coded.sqlite_errorcode = 1  # SQLITE_ERROR
+        with self.assertRaises(AssertionError):
+            assert_sqlite_full(self, coded)
 
 
 def symlink_or_skip(test, link, target, *, directory=False):
@@ -352,6 +375,48 @@ class RegistryTests(unittest.TestCase):
         review=review_for(self.assets,revision,name=f'review{version}')
         self.registry.promote(f'draft{version}',expected_sha256=checksum,review=review,select=select)
         return revision,checksum
+
+    def test_full_legacy_registry_remains_readable(self):
+        self.promote(select=True)
+        expected_history = self.registry.history()
+        expected_identity = self.registry.identity('robot')
+        expected_revision = self.registry.revision('robot-r1')
+        # Freeze the pre-replay schema independently of the constructor under test.
+        # Copy only its original tables, even if setup gains new tables in future.
+        schema = (
+            'CREATE TABLE meta (version TEXT NOT NULL)',
+            'CREATE TABLE identities (id TEXT PRIMARY KEY, document BLOB NOT NULL, hash TEXT NOT NULL, selected TEXT)',
+            'CREATE TABLE drafts (id TEXT PRIMARY KEY, identity_id TEXT NOT NULL REFERENCES identities(id), document BLOB NOT NULL, hash TEXT NOT NULL)',
+            'CREATE TABLE contents (hash TEXT PRIMARY KEY, document BLOB NOT NULL)',
+            'CREATE TABLE revisions (id TEXT PRIMARY KEY, identity_id TEXT NOT NULL REFERENCES identities(id), version TEXT NOT NULL, hash TEXT NOT NULL REFERENCES contents(hash), review BLOB NOT NULL, deprecated INTEGER NOT NULL DEFAULT 0, UNIQUE(identity_id, version))',
+            'CREATE TABLE projects (id TEXT PRIMARY KEY, document BLOB NOT NULL, hash TEXT NOT NULL)',
+            'CREATE TABLE history (sequence INTEGER PRIMARY KEY, action TEXT NOT NULL, subject TEXT NOT NULL, details BLOB NOT NULL)',
+        )
+        path = self.root/'legacy.sqlite'
+        with closing(sqlite3.connect(path)) as legacy:
+            legacy.execute('PRAGMA application_id=1212372017')
+            for statement in schema:
+                legacy.execute(statement)
+            for table in ('meta', 'identities', 'drafts', 'contents', 'revisions', 'projects', 'history'):
+                rows = self.registry.db.execute('SELECT * FROM ' + table).fetchall()
+                if rows:
+                    legacy.executemany('INSERT INTO ' + table + ' VALUES (' + ','.join('?' * len(rows[0])) + ')', rows)
+            legacy.commit()
+            legacy.execute('VACUUM')
+            self.assertEqual(legacy.execute('PRAGMA freelist_count').fetchone()[0], 0)
+        original = path.read_bytes()
+        with patch('continuity_registry.MAX_DB_BYTES', len(original)):
+            with IdentityRegistry(path, asset_root=self.assets) as registry:
+                self.assertEqual(registry.history(), expected_history)
+                self.assertEqual(registry.identity('robot'), expected_identity)
+                self.assertEqual(registry.revision('robot-r1'), expected_revision)
+                # Control: the page limit really prevents adding a table.
+                with self.assertRaises(sqlite3.OperationalError) as error:
+                    with registry._transaction():
+                        registry.db.execute('CREATE TABLE capacity_probe (value TEXT)')
+                assert_sqlite_full(self, error.exception)
+                self.assertFalse(registry.db.in_transaction)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_record_limit_rejects_unknown_sql_identifiers(self):
         for table in ('history', 'identities WHERE 1=0', 'identities; DROP TABLE identities'):
