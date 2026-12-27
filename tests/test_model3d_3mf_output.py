@@ -24,9 +24,9 @@ def fixture():
     points = np.array([[0., 0., 0.], [2., 0., 0.], [0., 3., 0.], [0., 0., 4.]])
     faces = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
     return Geometry([Mesh('one', points, faces, 0, name='Red & part'),
-                     Mesh('two', points + [5, 1, 2], faces, 1, name='Blue')],
+                     Mesh('two', points + [5, 1, 2], faces, 1, name='左側')],
                     [{'name': 'red', 'pbrMetallicRoughness': {'baseColorFactor': [1, 0, 0, 1]}},
-                     {'name': 'blue', 'pbrMetallicRoughness': {'baseColorFactor': [0, 0, 1, 1]}}])
+                     {'name': '青', 'pbrMetallicRoughness': {'baseColorFactor': [0, 0, 1, 1]}}])
 
 
 class Output(unittest.TestCase):
@@ -44,11 +44,13 @@ class Output(unittest.TestCase):
                           [(e.get('Extension'), e.get('ContentType')) for e in types.findall(CT + 'Default')])
             model = ET.fromstring(z.read(rel.get('Target').lstrip('/')))
         self.assertEqual(model.get('unit'), 'millimeter')
+        self.assertEqual(model.get('{http://www.w3.org/XML/1998/namespace}lang'), 'und')
         resources = model.find(CORE + 'resources')
         bases = resources.find(CORE + 'basematerials')
+        self.assertEqual([b.get('name') for b in bases], ['red', '青'])
         self.assertEqual([b.get('displaycolor') for b in bases], ['#FF0000FF', '#0000FFFF'])
         objects = resources.findall(CORE + 'object')
-        self.assertEqual([o.get('name') for o in objects], ['Red & part', 'Blue'])
+        self.assertEqual([o.get('name') for o in objects], ['Red & part', '左側'])
         self.assertEqual([o.get('id') for o in objects], [i.get('objectid') for i in model.find(CORE + 'build')])
         for index, obj in enumerate(objects):
             self.assertEqual(obj.get('pid'), bases.get('id'))

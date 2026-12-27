@@ -215,7 +215,7 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
                 require(size <= budget['file_bytes'] and size + len(_CONTENT) + len(_RELS) <= budget['total_bytes'],
                         'MODEL3D_3MF_LIMIT', 'Model byte budget exceeded.')
                 out.write(data)
-            emit(f'<?xml version="1.0" encoding="UTF-8"?><model xmlns="{_MODEL}" unit="millimeter" xml:lang="en-US"><resources><basematerials id="1">')
+            emit(f'<?xml version="1.0" encoding="UTF-8"?><model xmlns="{_MODEL}" unit="millimeter" xml:lang="und"><resources><basematerials id="1">')
             for name, color in zip(names, colors):
                 emit(f'<base name={name} displaycolor="{color}"/>')
             emit('</basematerials>')
