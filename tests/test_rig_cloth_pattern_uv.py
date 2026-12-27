@@ -1,11 +1,23 @@
 import math
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
-from scripts.cloth_pattern_uv import render_weave, sample_weave
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from cloth_pattern_uv import render_weave, sample_weave
 
 
 class WeaveTests(unittest.TestCase):
+    def test_allocation_check_without_checkout_on_import_path(self):
+        # Delivery discovers tests without adding the checkout root to sys.path.
+        result = subprocess.run(
+            [sys.executable, '-I', str(Path(__file__).resolve()),
+             'WeaveTests.test_reject_invalid_before_allocating'],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_repeat_renders_and_materials(self):
         outputs = []
         for fabric in ('cotton_twill', 'denim', 'knit_rib', 'ripstop_nylon'):
@@ -90,7 +102,7 @@ class WeaveTests(unittest.TestCase):
                     self.assertAlmostEqual(actual / 255, expected, delta=1 / 255)
 
     def test_reject_invalid_before_allocating(self):
-        with patch('scripts.cloth_pattern_uv.Image.new') as allocate:
+        with patch('cloth_pattern_uv.Image.new') as allocate:
             with self.assertRaises(ValueError):
                 render_weave('denim', (10, 10), (float('nan'), 1), 0)
             allocate.assert_not_called()
