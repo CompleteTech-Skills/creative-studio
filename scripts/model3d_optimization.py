@@ -2,7 +2,9 @@
 
 Uses the preserved component-local remesher. Rich vertex attributes require an
 appropriate backend and are rejected, never silently discarded. Measurements are
-sampled surface distances and pixel silhouettes, not Hausdorff or artistic proof.
+bounded spatially indexed surface-to-surface distance bounds over all vertices
+and triangle interiors in both directions, closed-mesh before/after volumes, and
+three-axis pixel silhouettes (not artistic approval).
 """
 from __future__ import annotations
 import copy
@@ -18,7 +20,7 @@ from atomic_publish import _rename_no_replace
 from rig_errors import require
 from rig_models import Geometry, validate_geometry, save_geometry, load_geometry, _portable_vertex_data
 from model3d_topology import topology_report, clean_mesh, orient_mesh, _limits
-from model3d_optimization_remesh import vertex_cluster_remesh
+from model3d_optimization_remesh import vertex_cluster_remesh, closed_mesh_volume, compare_mesh_volumes
 
 
 def mesh_hash(mesh):
@@ -68,39 +70,717 @@ def repair_mesh(mesh, *, policy, limits=None):
                        source_sha256=mesh_hash(mesh),result_sha256=mesh_hash(result))
 
 
-DEFAULT_SAMPLES = 128
-DEFAULT_PAIR_BUDGET = 2_000_000
+DEFAULT_DISTANCE_BUDGET = 50_000_000
+MAX_DISTANCE_BUDGET = 200_000_000
 DEFAULT_PIXEL_BUDGET = 4_000_000
+DISTANCE_RTOL = 1e-3
+DISTANCE_ATOL_SCALE = 1e-7
+_INV_SQRT3 = 1.0 / math.sqrt(3.0)
+_MAX_DISTANCE_SUBDIVISIONS = 200_000
 
 
-def _sample_distance(source,target,samples,pair_budget):
-    # Closest point on triangles, including interiors and clamped edge segments.
-    idx=np.unique(np.linspace(0,len(source.positions)-1,min(samples,len(source.positions)),dtype=int))
-    pairs=len(idx)*len(target.triangles)
-    require(pairs<=pair_budget,'MODEL3D_LOD_METRIC_BUDGET','Distance pair budget exceeded.',
-            expected=pair_budget,observed=pairs,correction='Increase pair_budget or reduce samples.')
-    tri=target.positions[target.triangles];a,b,c=tri[:,0],tri[:,1],tri[:,2]
-    ab=b-a;ac=c-a;n=np.cross(ab,ac);den=np.einsum('ij,ij->i',n,n)
-    require(np.all(den>0) and np.isfinite(den).all(),'MODEL3D_LOD_NUMERIC','Distance metric requires stable triangles.')
-    distances=[]
-    for p in source.positions[idx]:
-        # Work in local offsets. Adding a projection back to a distant
-        # world origin can round the closest point to the sample itself.
-        ap=p-a
-        height=np.einsum('ij,ij->i',ap,n)
-        inside=np.ones(len(tri),dtype=bool)
-        best=np.full(len(tri),np.inf)
-        for x,y in ((a,b),(b,c),(c,a)):
-            edge=y-x
-            delta=p-x
-            # The normal component of delta has no effect on this side test.
-            inside &= np.einsum('ij,ij->i',np.cross(edge,delta),n)>=0
-            d=np.einsum('ij,ij->i',edge,edge)
-            t=np.clip(np.einsum('ij,ij->i',delta,edge)/d,0,1)
-            best=np.minimum(best,np.sum((delta-t[:,None]*edge)**2,axis=1))
-        best[inside]=np.minimum(best[inside],height[inside]**2/den[inside])
-        distances.append(float(np.sqrt(best.min())))
-    return max(distances),len(idx)
+def _morton3d(coords_01):
+    q = np.clip(np.floor(coords_01 * 2097151.0), 0, 2097151).astype(np.uint64)
+    def part1by2(n):
+        n = (n | (n << np.uint64(32))) & np.uint64(0x1f00000000ffff)
+        n = (n | (n << np.uint64(16))) & np.uint64(0x1f0000ff0000ff)
+        n = (n | (n << np.uint64(8)))  & np.uint64(0x100f00f00f00f00f)
+        n = (n | (n << np.uint64(4)))  & np.uint64(0x10c30c30c30c30c3)
+        n = (n | (n << np.uint64(2)))  & np.uint64(0x1249249249249249)
+        return n
+    return (part1by2(q[:, 0]) << np.uint64(2)) | (part1by2(q[:, 1]) << np.uint64(1)) | part1by2(q[:, 2])
+
+
+def _point_tri_d2(p, a, b, c):
+    """Exact squared Euclidean distance from point(s) p to triangle(s) (a, b, c) in local offsets."""
+    ab = b - a
+    ac = c - a
+    ap = p - a
+    d1 = np.einsum('...i,...i->...', ab, ap)
+    d2 = np.einsum('...i,...i->...', ac, ap)
+    bp = p - b
+    d3 = np.einsum('...i,...i->...', ab, bp)
+    d4 = np.einsum('...i,...i->...', ac, bp)
+    cp = p - c
+    d5 = np.einsum('...i,...i->...', ab, cp)
+    d6 = np.einsum('...i,...i->...', ac, cp)
+    vc = d1 * d4 - d3 * d2
+    vb = d5 * d2 - d1 * d6
+    va = d3 * d6 - d5 * d4
+
+    m_a = (d1 <= 0.0) & (d2 <= 0.0)
+    m_b = (~m_a) & (d3 >= 0.0) & (d4 <= d3)
+    m_c = (~m_a) & (~m_b) & (d6 >= 0.0) & (d5 <= d6)
+    m_ab = (~m_a) & (~m_b) & (~m_c) & (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+    m_ac = (~m_a) & (~m_b) & (~m_c) & (~m_ab) & (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+    m_bc = (~m_a) & (~m_b) & (~m_c) & (~m_ab) & (~m_ac) & (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+    m_face = ~(m_a | m_b | m_c | m_ab | m_ac | m_bc)
+
+    v = np.zeros_like(d1)
+    w = np.zeros_like(d1)
+    v = np.where(m_b, 1.0, v)
+    w = np.where(m_c, 1.0, w)
+    den_ab = d1 - d3
+    v = np.where(m_ab, np.clip(np.where(den_ab > 0.0, d1 / np.where(den_ab > 0.0, den_ab, 1.0), 0.0), 0.0, 1.0), v)
+    den_ac = d2 - d6
+    w = np.where(m_ac, np.clip(np.where(den_ac > 0.0, d2 / np.where(den_ac > 0.0, den_ac, 1.0), 0.0), 0.0, 1.0), w)
+    num_bc = d4 - d3
+    den_bc = num_bc + (d5 - d6)
+    t_bc = np.clip(np.where(den_bc > 0.0, num_bc / np.where(den_bc > 0.0, den_bc, 1.0), 0.0), 0.0, 1.0)
+    v = np.where(m_bc, 1.0 - t_bc, v)
+    w = np.where(m_bc, t_bc, w)
+    den_f = va + vb + vc
+    safe_den = np.where(den_f > 0.0, den_f, 1.0)
+    valid_f = m_face & (den_f > 0.0)
+    v = np.where(valid_f, vb / safe_den, v)
+    w = np.where(valid_f, vc / safe_den, w)
+    diff = ap - v[..., None] * ab - w[..., None] * ac
+    return np.einsum('...i,...i->...', diff, diff)
+
+
+class _TriangleBVH:
+    """Deterministic Morton-ordered 4-ary AABB BVH with vectorized batch queries."""
+
+    LEAF_SIZE = 8
+    BRANCH = 4
+
+    def __init__(self, positions, triangles):
+        self.positions = positions
+        self.triangles_orig = triangles
+        tri = positions[triangles]
+        tmin = tri.min(axis=1)
+        tmax = tri.max(axis=1)
+        cen = (tmin + tmax) * 0.5
+        cmin = cen.min(axis=0)
+        cspan = cen.max(axis=0) - cmin
+        safe_span = np.where(cspan > 0.0, cspan, 1.0)
+        morton = _morton3d((cen - cmin) / safe_span)
+        order = np.argsort(morton, kind='mergesort')
+
+        self.cmin = cmin
+        self.safe_span = safe_span
+        self.tri = np.ascontiguousarray(tri[order])
+        self.a = self.tri[:, 0]
+        self.b = self.tri[:, 1]
+        self.c = self.tri[:, 2]
+        self.orig_idx = order
+        self.n_tris = len(tri)
+
+        tmin_s = tmin[order]
+        tmax_s = tmax[order]
+        morton_s = morton[order]
+        leaf = self.LEAF_SIZE
+        n_leaves = (self.n_tris + leaf - 1) // leaf
+        self.n_leaves = n_leaves
+        pad = n_leaves * leaf - self.n_tris
+        if pad:
+            self.pad_a = np.vstack([self.a, np.repeat(self.a[-1:], pad, axis=0)]).reshape(n_leaves, leaf, 3)
+            self.pad_b = np.vstack([self.b, np.repeat(self.b[-1:], pad, axis=0)]).reshape(n_leaves, leaf, 3)
+            self.pad_c = np.vstack([self.c, np.repeat(self.c[-1:], pad, axis=0)]).reshape(n_leaves, leaf, 3)
+            lmin = np.vstack([tmin_s, np.repeat(tmin_s[-1:], pad, axis=0)]).reshape(n_leaves, leaf, 3).min(axis=1)
+            lmax = np.vstack([tmax_s, np.repeat(tmax_s[-1:], pad, axis=0)]).reshape(n_leaves, leaf, 3).max(axis=1)
+            self.leaf_morton_max = np.concatenate([morton_s, np.repeat(morton_s[-1:], pad)]).reshape(n_leaves, leaf)[:, -1]
+        else:
+            self.pad_a = self.a.reshape(n_leaves, leaf, 3)
+            self.pad_b = self.b.reshape(n_leaves, leaf, 3)
+            self.pad_c = self.c.reshape(n_leaves, leaf, 3)
+            lmin = tmin_s.reshape(n_leaves, leaf, 3).min(axis=1)
+            lmax = tmax_s.reshape(n_leaves, leaf, 3).max(axis=1)
+            self.leaf_morton_max = morton_s.reshape(n_leaves, leaf)[:, -1]
+
+        branch = self.BRANCH
+        levels_min = [lmin]
+        levels_max = [lmax]
+        cur_min, cur_max = lmin, lmax
+        while len(cur_min) > 1:
+            n = len(cur_min)
+            n_parent = (n + branch - 1) // branch
+            rem = n_parent * branch - n
+            if rem:
+                cur_min_p = np.vstack([cur_min, np.full((rem, 3), np.inf)])
+                cur_max_p = np.vstack([cur_max, np.full((rem, 3), -np.inf)])
+            else:
+                cur_min_p, cur_max_p = cur_min, cur_max
+            cur_min = cur_min_p.reshape(n_parent, branch, 3).min(axis=1)
+            cur_max = cur_max_p.reshape(n_parent, branch, 3).max(axis=1)
+            levels_min.append(cur_min)
+            levels_max.append(cur_max)
+        self.levels_min = levels_min[::-1]
+        self.levels_max = levels_max[::-1]
+        self._adj_list = None
+
+    def query(self, points, *, budget, used):
+        n_pts = len(points)
+        if n_pts == 0:
+            return np.zeros(0), np.zeros(0, dtype=np.int64), used
+        out_d2 = np.full(n_pts, np.inf)
+        out_tri = np.zeros(n_pts, dtype=np.int64)
+        tests = used
+        branch = self.BRANCH
+        leaf = self.LEAF_SIZE
+        depth = len(self.levels_min) - 1
+        chunk = 4096
+
+        for start in range(0, n_pts, chunk):
+            stop = min(n_pts, start + chunk)
+            pts = points[start:stop]
+            m = len(pts)
+
+            # Greedy root-to-leaf descent gives a tight initial upper bound per point.
+            node = np.zeros(m, dtype=np.int64)
+            for lvl in range(depth):
+                cmin = self.levels_min[lvl + 1]
+                cmax = self.levels_max[lvl + 1]
+                n_c = len(cmin)
+                base = node[:, None] * branch + np.arange(branch)[None, :]
+                valid = base < n_c
+                safe_c = np.where(valid, base, 0)
+                diff = np.maximum(0.0, np.maximum(cmin[safe_c] - pts[:, None, :], pts[:, None, :] - cmax[safe_c]))
+                bd2 = np.einsum('ijk,ijk->ij', diff, diff)
+                bd2 = np.where(valid, bd2, np.inf)
+                node = safe_c[np.arange(m), np.argmin(bd2, axis=1)]
+
+            tests += m * leaf
+            require(tests <= budget, 'MODEL3D_LOD_METRIC_BUDGET', 'Surface distance work budget exceeded.',
+                    expected=budget, observed=tests, correction='Increase distance_budget within its allowed range.')
+            d2_leaf = _point_tri_d2(pts[:, None, :], self.pad_a[node], self.pad_b[node], self.pad_c[node])
+            best_k = np.argmin(d2_leaf, axis=1)
+            best_d2 = d2_leaf[np.arange(m), best_k]
+            best_tri = np.minimum(node * leaf + best_k, self.n_tris - 1)
+
+            pm = _morton3d((pts - self.cmin) / self.safe_span)
+            ml = np.clip(np.searchsorted(self.leaf_morton_max, pm), 0, self.n_leaves - 1)
+            diff_m = ml != node
+            if diff_m.any():
+                idx_m = np.flatnonzero(diff_m)
+                lm = ml[idx_m]
+                tests += len(idx_m) * leaf
+                require(tests <= budget, 'MODEL3D_LOD_METRIC_BUDGET', 'Surface distance work budget exceeded.',
+                        expected=budget, observed=tests, correction='Increase distance_budget within its allowed range.')
+                d2_m = _point_tri_d2(pts[idx_m, None, :], self.pad_a[lm], self.pad_b[lm], self.pad_c[lm])
+                bk = np.argmin(d2_m, axis=1)
+                bd = d2_m[np.arange(len(idx_m)), bk]
+                imp = bd < best_d2[idx_m]
+                if imp.any():
+                    ii = idx_m[imp]
+                    best_d2[ii] = bd[imp]
+                    best_tri[ii] = np.minimum(lm[imp] * leaf + bk[imp], self.n_tris - 1)
+
+            p_idx = np.arange(m, dtype=np.int64)
+            n_idx = np.zeros(m, dtype=np.int64)
+            for lvl in range(depth):
+                if len(p_idx) == 0:
+                    break
+                cmin = self.levels_min[lvl + 1]
+                cmax = self.levels_max[lvl + 1]
+                n_c = len(cmin)
+                children = n_idx[:, None] * branch + np.arange(branch)[None, :]
+                valid = children < n_c
+                pv = np.broadcast_to(p_idx[:, None], children.shape)[valid]
+                cv = children[valid]
+                q = pts[pv]
+                diff = np.maximum(0.0, np.maximum(cmin[cv] - q, q - cmax[cv]))
+                bd2 = np.einsum('ij,ij->i', diff, diff)
+                keep = bd2 <= best_d2[pv] * (1.0 + 1e-12)
+                p_idx = pv[keep]
+                n_idx = cv[keep]
+
+            if len(p_idx):
+                not_done = n_idx != node[p_idx]
+                p_idx = p_idx[not_done]
+                n_idx = n_idx[not_done]
+            leaf_batch = 8192
+            for bstart in range(0, len(p_idx), leaf_batch):
+                bp = p_idx[bstart:bstart + leaf_batch]
+                bn = n_idx[bstart:bstart + leaf_batch]
+                q = pts[bp]
+                diff = np.maximum(0.0, np.maximum(self.levels_min[-1][bn] - q, q - self.levels_max[-1][bn]))
+                bd2 = np.einsum('ij,ij->i', diff, diff)
+                keep = bd2 <= best_d2[bp] * (1.0 + 1e-12)
+                bp, bn = bp[keep], bn[keep]
+                if len(bp) == 0:
+                    continue
+                tests += len(bp) * leaf
+                require(tests <= budget, 'MODEL3D_LOD_METRIC_BUDGET', 'Surface distance work budget exceeded.',
+                        expected=budget, observed=tests, correction='Increase distance_budget within its allowed range.')
+                d2_l = _point_tri_d2(pts[bp, None, :], self.pad_a[bn], self.pad_b[bn], self.pad_c[bn])
+                bk = np.argmin(d2_l, axis=1)
+                bd = d2_l[np.arange(len(bp)), bk]
+                bt = np.minimum(bn * leaf + bk, self.n_tris - 1)
+                imp = bd < best_d2[bp]
+                if imp.any():
+                    bp, bd, bt = bp[imp], bd[imp], bt[imp]
+                    ord_d = np.argsort(-bd, kind='mergesort')
+                    bp, bd, bt = bp[ord_d], bd[ord_d], bt[ord_d]
+                    best_d2[bp] = bd
+                    best_tri[bp] = bt
+
+            out_d2[start:stop] = best_d2
+            out_tri[start:stop] = best_tri
+
+        return np.sqrt(np.maximum(0.0, out_d2)), out_tri, tests
+
+    def _ensure_adjacency(self):
+        if self._adj_list is not None:
+            return
+        tris = np.asarray(self.triangles_orig, dtype=np.int64)
+        nf = len(tris)
+        u = np.concatenate([tris[:, 0], tris[:, 1], tris[:, 2]])
+        v = np.concatenate([tris[:, 1], tris[:, 2], tris[:, 0]])
+        faces = np.tile(np.arange(nf, dtype=np.int64), 3)
+        e0 = np.minimum(u, v)
+        e1 = np.maximum(u, v)
+        fwd = u < v
+        nv = int(len(self.positions))
+        keys = e0 * nv + e1
+        order = np.argsort(keys, kind='mergesort')
+        ks = keys[order]
+        fs = faces[order]
+        fw = fwd[order]
+        same_next = np.empty(len(ks), dtype=bool)
+        same_next[:-1] = ks[:-1] == ks[1:]
+        same_next[-1] = False
+        same_prev = np.empty(len(ks), dtype=bool)
+        same_prev[0] = False
+        same_prev[1:] = same_next[:-1]
+        run2 = same_next & (~same_prev)
+        run2[:-1] &= ~same_next[1:]
+        i0 = np.flatnonzero(run2)
+        i1 = i0 + 1
+        good = (fw[i0] != fw[i1]) & (fs[i0] != fs[i1])
+        f0 = fs[i0[good]].tolist()
+        f1 = fs[i1[good]].tolist()
+        adj = [[] for _ in range(nf)]
+        for a, b in zip(f0, f1):
+            adj[a].append(b)
+            adj[b].append(a)
+        self._adj_list = adj
+        self._pos_list = self.positions.tolist()
+        self._tri_list = tris.tolist()
+        tv = self.positions[tris]
+        un = np.cross(tv[:, 1] - tv[:, 0], tv[:, 2] - tv[:, 0])
+        un_len = np.linalg.norm(un, axis=1)
+        un = np.where(un_len[:, None] > 0.0, un / np.where(un_len > 0.0, un_len, 1.0)[:, None], 0.0)
+        self._tri_n_list = un.tolist()
+        self._orig_idx_list = self.orig_idx.tolist()
+
+    def projection_patch_bound(self, tri_pts_list, seed_sorted_tri, delta, max_patch=512):
+        """Rigorous winding-number upper bound on sup_{p in T} d(p, Q) via orthogonal projection.
+
+        Flood-fills a consistently oriented patch of target faces overlapping T's 2D
+        projection whose vertical distance to T is <= delta (via either face-vertex
+        heights or face-plane height at T's corners). If an interior point of T is
+        covered and no uncanceled patch boundary edge enters the inset triangle T_eps,
+        Green's theorem certifies the entire interior of T within max_d + 4e-11*L.
+        """
+        (v0x, v0y, v0z), (v1x, v1y, v1z), (v2x, v2y, v2z) = tri_pts_list
+        e1x = v1x - v0x; e1y = v1y - v0y; e1z = v1z - v0z
+        l1 = math.sqrt(e1x * e1x + e1y * e1y + e1z * e1z)
+        if l1 == 0.0:
+            return math.inf
+        inv_l1 = 1.0 / l1
+        u1x = e1x * inv_l1; u1y = e1y * inv_l1; u1z = e1z * inv_l1
+        d2x = v2x - v0x; d2y = v2y - v0y; d2z = v2z - v0z
+        nx = e1y * d2z - e1z * d2y
+        ny = e1z * d2x - e1x * d2z
+        nz = e1x * d2y - e1y * d2x
+        nn = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nn == 0.0:
+            return math.inf
+        inv_nn = 1.0 / nn
+        nx *= inv_nn; ny *= inv_nn; nz *= inv_nn
+        u2x = ny * u1z - nz * u1y
+        u2y = nz * u1x - nx * u1z
+        u2z = nx * u1y - ny * u1x
+
+        x2 = d2x * u1x + d2y * u1y + d2z * u1z
+        y2 = d2x * u2x + d2y * u2y + d2z * u2z
+        if y2 <= 0.0:
+            return math.inf
+        area_t = l1 * y2
+        l_max = max(l1, math.hypot(x2, y2), math.hypot(x2 - l1, y2))
+
+        self._ensure_adjacency()
+        pos_l = self._pos_list
+        tri_l = self._tri_list
+        adj_l = self._adj_list
+        tn_l = self._tri_n_list
+        seed = self._orig_idx_list[seed_sorted_tri]
+
+        def eval_face(fi):
+            ia, ib, ic = tri_l[fi]
+            ax, ay, az = pos_l[ia]
+            bx, by, bz = pos_l[ib]
+            cx, cy, cz = pos_l[ic]
+            h0 = abs((ax - v0x) * nx + (ay - v0y) * ny + (az - v0z) * nz)
+            h1 = abs((bx - v0x) * nx + (by - v0y) * ny + (bz - v0z) * nz)
+            h2 = abs((cx - v0x) * nx + (cy - v0y) * ny + (cz - v0z) * nz)
+            best = h0 if h0 >= h1 else h1
+            if h2 > best:
+                best = h2
+            if best > delta:
+                tnx, tny, tnz = tn_l[fi]
+                den = abs(nx * tnx + ny * tny + nz * tnz)
+                if den > 1e-3:
+                    inv_den = (1.0 + 1e-9) / den
+                    k0 = abs((v0x - ax) * tnx + (v0y - ay) * tny + (v0z - az) * tnz)
+                    k1 = abs((v1x - ax) * tnx + (v1y - ay) * tny + (v1z - az) * tnz)
+                    k2 = abs((v2x - ax) * tnx + (v2y - ay) * tny + (v2z - az) * tnz)
+                    b2 = k0 if k0 >= k1 else k1
+                    if k2 > b2:
+                        b2 = k2
+                    b2 *= inv_den
+                    if b2 < best:
+                        best = b2
+            return best, (ax, ay, az, bx, by, bz, cx, cy, cz)
+
+        d_seed, (ax, ay, az, bx, by, bz, cx, cy, cz) = eval_face(seed)
+        if d_seed > delta:
+            return math.inf
+        sx0 = (ax - v0x) * u1x + (ay - v0y) * u1y + (az - v0z) * u1z
+        sy0 = (ax - v0x) * u2x + (ay - v0y) * u2y + (az - v0z) * u2z
+        sx1 = (bx - v0x) * u1x + (by - v0y) * u1y + (bz - v0z) * u1z
+        sy1 = (bx - v0x) * u2x + (by - v0y) * u2y + (bz - v0z) * u2z
+        sx2 = (cx - v0x) * u1x + (cy - v0y) * u1y + (cz - v0z) * u1z
+        sy2 = (cx - v0x) * u2x + (cy - v0y) * u2y + (cz - v0z) * u2z
+        area_s = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+        area_eps = 1e-18 * area_t
+        if abs(area_s) <= area_eps:
+            return math.inf
+        sign_s = 1.0 if area_s > 0.0 else -1.0
+
+        t_xmin = 0.0 if x2 >= 0.0 else x2
+        t_xmax = l1 if l1 >= x2 else x2
+        p1x = (l1 + x2) / 3.0; p1y = y2 / 3.0
+        p2x = 0.31 * l1 + 0.37 * x2; p2y = 0.37 * y2
+
+        def inside(px, py, x0, y0, x1, y1, x2_, y2_):
+            return (sign_s * ((x1 - x0) * (py - y0) - (y1 - y0) * (px - x0)) > 0.0
+                    and sign_s * ((x2_ - x1) * (py - y1) - (y2_ - y1) * (px - x1)) > 0.0
+                    and sign_s * ((x0 - x2_) * (py - y2_) - (y0 - y2_) * (px - x2_)) > 0.0)
+
+        covered = (inside(p1x, p1y, sx0, sy0, sx1, sy1, sx2, sy2)
+                   or inside(p2x, p2y, sx0, sy0, sx1, sy1, sx2, sy2))
+        visited = {seed}
+        stack = [seed]
+        max_d = d_seed
+
+        while stack:
+            fi = stack.pop()
+            for nb in adj_l[fi]:
+                if nb in visited:
+                    continue
+                ia, ib, ic = tri_l[nb]
+                ax, ay, az = pos_l[ia]; bx, by, bz = pos_l[ib]; cx, cy, cz = pos_l[ic]
+                rx0 = (ax - v0x) * u1x + (ay - v0y) * u1y + (az - v0z) * u1z
+                rx1 = (bx - v0x) * u1x + (by - v0y) * u1y + (bz - v0z) * u1z
+                rx2 = (cx - v0x) * u1x + (cy - v0y) * u1y + (cz - v0z) * u1z
+                if (rx0 < t_xmin and rx1 < t_xmin and rx2 < t_xmin) or (rx0 > t_xmax and rx1 > t_xmax and rx2 > t_xmax):
+                    continue
+                ry0 = (ax - v0x) * u2x + (ay - v0y) * u2y + (az - v0z) * u2z
+                ry1 = (bx - v0x) * u2x + (by - v0y) * u2y + (bz - v0z) * u2z
+                ry2 = (cx - v0x) * u2x + (cy - v0y) * u2y + (cz - v0z) * u2z
+                if (ry0 < 0.0 and ry1 < 0.0 and ry2 < 0.0) or (ry0 > y2 and ry1 > y2 and ry2 > y2):
+                    continue
+                na = (rx1 - rx0) * (ry2 - ry0) - (ry1 - ry0) * (rx2 - rx0)
+                if sign_s * na <= area_eps:
+                    continue
+                nd, _ = eval_face(nb)
+                if nd > delta:
+                    continue
+                visited.add(nb)
+                if len(visited) > max_patch:
+                    return math.inf
+                if nd > max_d:
+                    max_d = nd
+                if not covered:
+                    covered = (inside(p1x, p1y, rx0, ry0, rx1, ry1, rx2, ry2)
+                               or inside(p2x, p2y, rx0, ry0, rx1, ry1, rx2, ry2))
+                stack.append(nb)
+
+        if not covered:
+            return math.inf
+
+        half_edges = {}
+        for fi in visited:
+            u, v, w = tri_l[fi]
+            for a, b in ((u, v), (v, w), (w, u)):
+                rev = (b, a)
+                c_rev = half_edges.get(rev, 0)
+                if c_rev > 0:
+                    if c_rev == 1:
+                        del half_edges[rev]
+                    else:
+                        half_edges[rev] = c_rev - 1
+                else:
+                    half_edges[(a, b)] = half_edges.get((a, b), 0) + 1
+
+        eps_t = 1e-11 * area_t
+        ex1 = x2 - l1; ey1 = y2; ex2 = -x2; ey2 = -y2
+        for a, b in half_edges:
+            ax, ay, az = pos_l[a]; bx, by, bz = pos_l[b]
+            px = (ax - v0x) * u1x + (ay - v0y) * u1y + (az - v0z) * u1z
+            py = (ax - v0x) * u2x + (ay - v0y) * u2y + (az - v0z) * u2z
+            qx = (bx - v0x) * u1x + (by - v0y) * u1y + (bz - v0z) * u1z
+            qy = (bx - v0x) * u2x + (by - v0y) * u2y + (bz - v0z) * u2z
+            lo = 0.0; hi = 1.0
+            fp = l1 * py - eps_t; fq = l1 * qy - eps_t; df = fq - fp
+            if df == 0.0:
+                if fp <= 0.0:
+                    continue
+            elif df > 0.0:
+                t = -fp / df
+                if t > lo:
+                    lo = t
+            else:
+                t = -fp / df
+                if t < hi:
+                    hi = t
+            if lo >= hi:
+                continue
+            fp = ex1 * py - ey1 * (px - l1) - eps_t
+            fq = ex1 * qy - ey1 * (qx - l1) - eps_t
+            df = fq - fp
+            if df == 0.0:
+                if fp <= 0.0:
+                    continue
+            elif df > 0.0:
+                t = -fp / df
+                if t > lo:
+                    lo = t
+            else:
+                t = -fp / df
+                if t < hi:
+                    hi = t
+            if lo >= hi:
+                continue
+            fp = ex2 * (py - y2) - ey2 * (px - x2) - eps_t
+            fq = ex2 * (qy - y2) - ey2 * (qx - x2) - eps_t
+            df = fq - fp
+            if df == 0.0:
+                if fp <= 0.0:
+                    continue
+            elif df > 0.0:
+                t = -fp / df
+                if t > lo:
+                    lo = t
+            else:
+                t = -fp / df
+                if t < hi:
+                    hi = t
+            if hi > lo:
+                return math.inf
+
+        return max_d + 4e-11 * l_max
+
+
+def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
+                               init_lower=0.0, stop_above=None,
+                               rtol=DISTANCE_RTOL, atol=DISTANCE_ATOL_SCALE):
+    """Compute guaranteed (lower, upper) bounds on sup_{p in src} d(p, tgt)."""
+    v_dist, v_tri, tests = tgt_bvh.query(src_pos, budget=distance_budget, used=0)
+    lower = max(float(init_lower), float(v_dist.max()))
+    if stop_above is not None and lower > stop_above:
+        return lower, lower, tests
+
+    a_idx, b_idx, c_idx = src_tri[:, 0], src_tri[:, 1], src_tri[:, 2]
+    pts = src_pos[src_tri]
+    vd = np.stack([v_dist[a_idx], v_dist[b_idx], v_dist[c_idx]], axis=1)
+    vt = np.stack([v_tri[a_idx], v_tri[b_idx], v_tri[c_idx]], axis=1)
+
+    def compute_ub(p_tri, d_tri, t_tri):
+        e01 = np.linalg.norm(p_tri[:, 1] - p_tri[:, 0], axis=1)
+        e12 = np.linalg.norm(p_tri[:, 2] - p_tri[:, 1], axis=1)
+        e20 = np.linalg.norm(p_tri[:, 0] - p_tri[:, 2], axis=1)
+        longest = np.maximum(np.maximum(e01, e12), e20)
+        ub_lip = np.minimum(
+            d_tri.max(axis=1) + longest * _INV_SQRT3,
+            np.minimum(
+                d_tri[:, 0] + np.maximum(e01, e20),
+                np.minimum(d_tri[:, 1] + np.maximum(e01, e12),
+                           d_tri[:, 2] + np.maximum(e12, e20)),
+            ),
+        )
+        same = (t_tri[:, 0] == t_tri[:, 1]) & (t_tri[:, 1] == t_tri[:, 2])
+        ub = np.where(same, d_tri.max(axis=1), ub_lip)
+        diff_idx = np.flatnonzero(~same)
+        if len(diff_idx):
+            dp = p_tri[diff_idx]
+            dt = t_tri[diff_idx]
+            best_c = ub[diff_idx].copy()
+            for k in range(3):
+                tk = dt[:, k]
+                ta = tgt_bvh.a[tk][:, None, :]
+                tb = tgt_bvh.b[tk][:, None, :]
+                tc = tgt_bvh.c[tk][:, None, :]
+                d2 = _point_tri_d2(dp, ta, tb, tc)
+                best_c = np.minimum(best_c, np.sqrt(np.maximum(0.0, d2.max(axis=1))))
+            ub[diff_idx] = best_c
+        return ub
+
+    ub = compute_ub(pts, vd, vt)
+    tol = max(rtol * lower, atol)
+    keep = ub > lower + tol
+    pts, vd, vt, ub = pts[keep], vd[keep], vt[keep], ub[keep]
+
+    if len(pts):
+        cen = pts.mean(axis=1)
+        cd, ct, tests = tgt_bvh.query(cen, budget=distance_budget, used=tests)
+        cmax = float(cd.max())
+        if cmax > lower:
+            lower = cmax
+            if stop_above is not None and lower > stop_above:
+                return lower, max(lower, float(ub.max())), tests
+            tol = max(rtol * lower, atol)
+        ta = tgt_bvh.a[ct][:, None, :]
+        tb = tgt_bvh.b[ct][:, None, :]
+        tc = tgt_bvh.c[ct][:, None, :]
+        d2_c = _point_tri_d2(pts, ta, tb, tc)
+        ub_c = np.sqrt(np.maximum(0.0, d2_c.max(axis=1)))
+        rc = np.linalg.norm(pts - cen[:, None, :], axis=2).max(axis=1)
+        ub = np.minimum(ub, np.minimum(ub_c, cd + rc))
+        keep = ub > lower + tol
+        pts, vd, vt, ub, ct = pts[keep], vd[keep], vt[keep], ub[keep], ct[keep]
+
+        if len(pts):
+            thresh = lower + tol
+            surv = np.ones(len(pts), dtype=bool)
+            pts_list = pts.tolist()
+            ct_list = ct.tolist()
+            for idx_i in range(len(pts)):
+                pb = tgt_bvh.projection_patch_bound(pts_list[idx_i], ct_list[idx_i], thresh)
+                if pb <= thresh:
+                    ub[idx_i] = min(ub[idx_i], pb)
+                    surv[idx_i] = False
+            pts, vd, vt, ub = pts[surv], vd[surv], vt[surv], ub[surv]
+
+    subs = 0
+    while len(pts):
+        tol = max(rtol * lower, atol)
+        keep = ub > lower + tol
+        if not keep.any():
+            pts = pts[:0]
+            ub = ub[:0]
+            break
+        pts, vd, vt, ub = pts[keep], vd[keep], vt[keep], ub[keep]
+        if subs >= _MAX_DISTANCE_SUBDIVISIONS:
+            break
+        k_sub = min(len(pts), 4096, _MAX_DISTANCE_SUBDIVISIONS - subs)
+        if k_sub < len(pts):
+            order_ub = np.argsort(-ub, kind='mergesort')
+            part = order_ub[:k_sub]
+            rest = order_ub[k_sub:]
+            p_sub, d_sub, t_sub = pts[part], vd[part], vt[part]
+            p_rem, d_rem, t_rem, ub_rem = pts[rest], vd[rest], vt[rest], ub[rest]
+        else:
+            p_sub, d_sub, t_sub = pts, vd, vt
+            p_rem = d_rem = t_rem = ub_rem = None
+
+        subs += len(p_sub)
+        m01 = 0.5 * (p_sub[:, 0] + p_sub[:, 1])
+        m12 = 0.5 * (p_sub[:, 1] + p_sub[:, 2])
+        m20 = 0.5 * (p_sub[:, 2] + p_sub[:, 0])
+        mids = np.vstack([m01, m12, m20])
+        md, mt, tests = tgt_bvh.query(mids, budget=distance_budget, used=tests)
+        mmax = float(md.max())
+        if mmax > lower:
+            lower = mmax
+            if stop_above is not None and lower > stop_above:
+                upper_now = max(lower, float(ub_rem.max()) if p_rem is not None and len(ub_rem) else lower)
+                return lower, upper_now, tests
+            tol = max(rtol * lower, atol)
+        n = len(p_sub)
+        d01, d12, d20 = md[:n], md[n:2 * n], md[2 * n:]
+        t01, t12, t20 = mt[:n], mt[n:2 * n], mt[2 * n:]
+
+        v0, v1, v2 = p_sub[:, 0], p_sub[:, 1], p_sub[:, 2]
+        c_pts = np.concatenate([
+            np.stack([v0, m01, m20], axis=1),
+            np.stack([m01, v1, m12], axis=1),
+            np.stack([m20, m12, v2], axis=1),
+            np.stack([m01, m12, m20], axis=1),
+        ], axis=0)
+        c_vd = np.concatenate([
+            np.stack([d_sub[:, 0], d01, d20], axis=1),
+            np.stack([d01, d_sub[:, 1], d12], axis=1),
+            np.stack([d20, d12, d_sub[:, 2]], axis=1),
+            np.stack([d01, d12, d20], axis=1),
+        ], axis=0)
+        c_vt = np.concatenate([
+            np.stack([t_sub[:, 0], t01, t20], axis=1),
+            np.stack([t01, t_sub[:, 1], t12], axis=1),
+            np.stack([t20, t12, t_sub[:, 2]], axis=1),
+            np.stack([t01, t12, t20], axis=1),
+        ], axis=0)
+        c_ub = compute_ub(c_pts, c_vd, c_vt)
+        ck = c_ub > lower + tol
+        c_pts, c_vd, c_vt, c_ub = c_pts[ck], c_vd[ck], c_vt[ck], c_ub[ck]
+
+        if p_rem is not None:
+            rk = ub_rem > lower + tol
+            pts = np.concatenate([p_rem[rk], c_pts], axis=0)
+            vd = np.concatenate([d_rem[rk], c_vd], axis=0)
+            vt = np.concatenate([t_rem[rk], c_vt], axis=0)
+            ub = np.concatenate([ub_rem[rk], c_ub], axis=0)
+        else:
+            pts, vd, vt, ub = c_pts, c_vd, c_vt, c_ub
+
+    upper = max(lower, float(ub.max()) if len(ub) else lower)
+    return lower, upper, tests
+
+
+def _surface_distance(source, target, distance_budget, *, stop_above=None):
+    """Symmetric spatially indexed surface-to-surface distance bound in both directions."""
+    # Translate to a common exact minimum corner and apply bit-exact power-of-two scaling
+    # so distance arithmetic is invariant across scales (1e-9..5e9 m) and far from origin.
+    origin = np.minimum(source.positions.min(axis=0), target.positions.min(axis=0))
+    s_local = source.positions - origin
+    t_local = target.positions - origin
+    max_span = float(max(np.max(np.abs(s_local)), np.max(np.abs(t_local))))
+    require(max_span > 0.0 and math.isfinite(max_span),
+            'MODEL3D_LOD_NUMERIC', 'Metrics support finite nonflat geometry in bounded canonical coordinates.')
+    _, exp = math.frexp(max_span)
+    s_pos = np.ldexp(s_local, -exp)
+    t_pos = np.ldexp(t_local, -exp)
+    s_tri = np.asarray(source.triangles, dtype=np.int64)
+    t_tri = np.asarray(target.triangles, dtype=np.int64)
+    for pos, tri in ((s_pos, s_tri), (t_pos, t_tri)):
+        verts = pos[tri]
+        n = np.cross(verts[:, 1] - verts[:, 0], verts[:, 2] - verts[:, 0])
+        den = np.einsum('ij,ij->i', n, n)
+        require(np.all(den > 0.0) and np.isfinite(den).all(),
+                'MODEL3D_LOD_NUMERIC', 'Distance metric requires stable triangles.')
+    stop_scaled = math.ldexp(float(stop_above), -exp) if stop_above is not None else None
+    bvh_target = _TriangleBVH(t_pos, t_tri)
+    fl, fu, ft = _directed_surface_distance(
+        s_pos, s_tri, bvh_target, distance_budget=distance_budget, stop_above=stop_scaled,
+    )
+    if stop_scaled is not None and fl > stop_scaled:
+        scale_val = lambda x: float(math.ldexp(x, exp))
+        return dict(
+            lower_bound=scale_val(fl),
+            upper_bound=scale_val(fu),
+            forward_max=scale_val(fu),
+            reverse_max=None,
+            tests=[ft, 0],
+            tolerance=dict(relative=DISTANCE_RTOL, absolute_m=scale_val(DISTANCE_ATOL_SCALE)),
+        )
+    bvh_source = _TriangleBVH(s_pos, s_tri)
+    rl, ru, rt = _directed_surface_distance(
+        t_pos, t_tri, bvh_source, distance_budget=distance_budget,
+        stop_above=stop_scaled,
+    )
+    scale_val = lambda x: float(math.ldexp(x, exp))
+    lower = max(fl, rl)
+    upper = max(fu, ru)
+    return dict(
+        lower_bound=scale_val(lower),
+        upper_bound=scale_val(upper),
+        forward_max=scale_val(fu),
+        reverse_max=scale_val(ru),
+        tests=[ft, rt],
+        tolerance=dict(relative=DISTANCE_RTOL, absolute_m=scale_val(DISTANCE_ATOL_SCALE)),
+    )
 
 
 def _silhouette(mesh,axes,bounds,resolution,pixel_budget):
@@ -121,18 +801,23 @@ def _silhouette(mesh,axes,bounds,resolution,pixel_budget):
     return mask
 
 
-def compare_meshes(source,target,*,samples=DEFAULT_SAMPLES,resolution=64,pair_budget=DEFAULT_PAIR_BUDGET,pixel_budget=DEFAULT_PIXEL_BUDGET):
-    """Symmetric sampled vertex-to-surface distance; three orthographic pixel IoUs."""
-    require(type(samples) is int and 1<=samples<=1024 and type(resolution) is int and 8<=resolution<=256,
-            'MODEL3D_LOD_METRIC','Metric samples/resolution exceed bounded ranges.')
-    for v in (pair_budget,pixel_budget):require(type(v) is int and 1<=v<=20_000_000,'MODEL3D_LOD_METRIC_BUDGET','Invalid metric work budget.')
+def compare_meshes(source,target,*,resolution=64,distance_budget=DEFAULT_DISTANCE_BUDGET,
+                   pixel_budget=DEFAULT_PIXEL_BUDGET,_stop_above=None):
+    """Symmetric bounded surface-to-surface distance, closed-mesh volume, and three orthographic pixel IoUs."""
+    require(type(resolution) is int and 8<=resolution<=256,
+            'MODEL3D_LOD_METRIC','Metric resolution exceeds bounded range.')
+    require(type(distance_budget) is int and 1<=distance_budget<=MAX_DISTANCE_BUDGET,
+            'MODEL3D_LOD_METRIC_BUDGET','Invalid metric work budget.')
+    require(type(pixel_budget) is int and 1<=pixel_budget<=20_000_000,
+            'MODEL3D_LOD_METRIC_BUDGET','Invalid metric work budget.')
     # Canonical geometry bounds ensure numerically stable metric units and raster indices.
     source,target=copy.copy(source),copy.copy(target)
     for m in (source,target):
         m.positions=np.asarray(m.positions,dtype=np.float64)
-        require(np.max(np.abs(m.positions))<=1e10 and np.min(np.ptp(m.positions,axis=0))>=1e-10,
+        require(np.isfinite(m.positions).all() and np.max(np.abs(m.positions))<=1e10
+                and np.min(np.ptp(m.positions,axis=0))>=1e-10,
                 'MODEL3D_LOD_NUMERIC','Metrics support finite nonflat geometry in bounded canonical coordinates.')
-    forward,n=_sample_distance(source,target,samples,pair_budget);reverse,k=_sample_distance(target,source,samples,pair_budget)
+    dist=_surface_distance(source,target,distance_budget,stop_above=_stop_above)
     views={}
     for label,axes in [('front',(0,1)),('side',(2,1)),('top',(0,2))]:
         points=np.concatenate([source.positions[:,axes],target.positions[:,axes]])
@@ -140,8 +825,26 @@ def compare_meshes(source,target,*,samples=DEFAULT_SAMPLES,resolution=64,pair_bu
         a=_silhouette(source,axes,bounds,resolution,pixel_budget);b=_silhouette(target,axes,bounds,resolution,pixel_budget)
         union=int(np.count_nonzero(a|b));require(union>0,'MODEL3D_LOD_METRIC','Silhouette contains no sampled pixels.')
         views[label]=dict(iou=float(np.count_nonzero(a&b)/union),source_pixels=int(a.sum()),target_pixels=int(b.sum()))
-    return dict(sampled_surface_distance_max=max(forward,reverse),samples=[n,k],silhouettes=views,
-                resolution=resolution,limitations=['Finite vertex samples are not a Hausdorff bound.','Three orthographic pixel views do not establish all-view silhouette or visual approval.'])
+    volume=compare_mesh_volumes(
+        closed_mesh_volume(source.positions,source.triangles),
+        closed_mesh_volume(target.positions,target.triangles),
+    )
+    return dict(
+        surface_distance_max=dist['upper_bound'],
+        surface_distance_lower_bound=dist['lower_bound'],
+        surface_distance_forward_max=dist['forward_max'],
+        surface_distance_reverse_max=dist['reverse_max'],
+        surface_distance_tolerance=dist['tolerance'],
+        distance_tests=dist['tests'],
+        silhouettes=views,
+        resolution=resolution,
+        volume=volume,
+        limitations=[
+            'Surface distance is a bounded spatial-index upper bound over all vertices and triangle interiors in both directions within search tolerance, not visual or artistic approval.',
+            'Three orthographic pixel views do not establish all-view silhouette or visual approval.',
+            'Enclosed volume is reported only for closed manifold consistently wound meshes; open meshes record volume as unavailable.',
+        ],
+    )
 
 
 @dataclass(frozen=True)
@@ -187,13 +890,34 @@ def _verify_geometry(geometry,expected_meshes,report):
     require(matches,'MODEL3D_LOD_CHANGED','Mesh data, part order or material resources differ from measurement.')
 
 
+def _aggregate_volume(parts):
+    vols=[p['comparison']['volume'] for p in parts]
+    if all(v['available'] for v in vols):
+        src=math.fsum(v['source_m3'] for v in vols)
+        tgt=math.fsum(v['target_m3'] for v in vols)
+        delta=tgt-src
+        if math.isfinite(src) and math.isfinite(tgt) and math.isfinite(delta):
+            ratio=(tgt/src) if src>0.0 else None
+            rel=(delta/src) if src>0.0 else None
+            return dict(available=True,closed=True,unit='cubic_meter',
+                        source_m3=float(src),target_m3=float(tgt),delta_m3=float(delta),
+                        relative_change=float(rel) if rel is not None else None,
+                        ratio=float(ratio) if ratio is not None else None)
+    return dict(available=False,closed=False,unit='cubic_meter',
+                source_m3=None,target_m3=None,delta_m3=None,
+                relative_change=None,ratio=None,
+                reason='one or more parts do not have an enclosed volume')
+
+
 def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,max_distance=.1,min_silhouette_iou=.85,
-                  samples=DEFAULT_SAMPLES,pair_budget=DEFAULT_PAIR_BUDGET,pixel_budget=DEFAULT_PIXEL_BUDGET,
+                  distance_budget=DEFAULT_DISTANCE_BUDGET,pixel_budget=DEFAULT_PIXEL_BUDGET,
                   budgets=None,per_part=None,protected_vertices=None,limits=None):
     """Generate LOD0 plus explicit increasing grid sizes. Reject unmet budgets/quality.
 
-    Each distance direction per mesh allows up to samples vertices and pair_budget
-    vertex-triangle comparisons. Each mesh view allows pixel_budget raster tests.
+    Each distance direction per mesh covers all vertices and triangle interiors
+    with a spatially indexed upper bound within distance_budget point-triangle
+    tests. Each mesh view allows pixel_budget raster tests. Closed meshes also
+    record before/after enclosed volume; open meshes mark volume unavailable.
     Mesh/material identities and independent parts remain.
     Simplification supports smooth untextured position-only geometry; NORMAL may
     be replaced only under regenerate_normals=True. UV/hard-edge/morph data reject.
@@ -225,16 +949,16 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
             candidate=copy.deepcopy(m)
             if regenerate_normals and set(candidate.attributes)<={'NORMAL'}:candidate.attributes={}
             reduced=vertex_cluster_remesh(candidate,cell_size=size,source_version=source_version,limits=limits,protected_vertices=protected_vertices.get(m.id,()))
-            comparison=compare_meshes(m,reduced.mesh,samples=samples,pair_budget=pair_budget,pixel_budget=pixel_budget)
-            require(comparison['sampled_surface_distance_max']<=max_distance and all(v['iou']>=min_silhouette_iou for v in comparison['silhouettes'].values()),'MODEL3D_LOD_QUALITY','LOD exceeds explicit measured quality thresholds.',asset=m.id)
+            comparison=compare_meshes(m,reduced.mesh,distance_budget=distance_budget,pixel_budget=pixel_budget,_stop_above=max_distance)
+            require(comparison['surface_distance_max']<=max_distance and all(v['iou']>=min_silhouette_iou for v in comparison['silhouettes'].values()),'MODEL3D_LOD_QUALITY','LOD exceeds explicit measured quality thresholds.',asset=m.id)
             part_budget=per_part.get(m.id,{})
             require(len(reduced.mesh.positions)<=part_budget.get('vertices',limits['vertices']) and len(reduced.mesh.triangles)<=part_budget.get('triangles',limits['triangles']),'MODEL3D_LOD_BUDGET','Part exceeds its budget.',asset=m.id)
             result.meshes[i]=reduced.mesh;parts.append(dict(mesh=m.id,source_sha256=mesh_hash(m),sha256=mesh_hash(reduced.mesh),remesh=reduced.report,comparison=comparison))
         validate_geometry(result,limits)
         require(result.vertex_count<=budgets.get('vertices',limits['vertices']) and result.triangle_count<=budgets.get('triangles',limits['triangles']),'MODEL3D_LOD_BUDGET','LOD exceeds hard asset budget.')
         require(result.triangle_count<levels[-1].triangle_count,'MODEL3D_LOD_REDUCTION','Each requested LOD must actually reduce triangle count; choose different explicit cells.')
-        levels.append(result);reports.append(dict(level=len(levels)-1,cell_size=size,vertices=result.vertex_count,triangles=result.triangle_count,parts=parts))
-    policy=dict(samples=samples,pair_budget=pair_budget,pixel_budget=pixel_budget,
+        levels.append(result);reports.append(dict(level=len(levels)-1,cell_size=size,vertices=result.vertex_count,triangles=result.triangle_count,volume=_aggregate_volume(parts),parts=parts))
+    policy=dict(distance_budget=distance_budget,pixel_budget=pixel_budget,
                 max_distance_m=float(max_distance),min_silhouette_iou=float(min_silhouette_iou),
                 regenerate_normals=regenerate_normals,budgets=dict(budgets),per_part=copy.deepcopy(per_part),
                 protected_vertices={k:list(v) for k,v in protected_vertices.items()},native_limits=dict(limits))
@@ -242,6 +966,7 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
                 source_meshes={m.id:mesh_hash(m) for m in geometry.meshes},policy=policy,
                 **_metadata_hashes(geometry),levels=reports,source_preserved=True,
                 limitations=['Smooth position-only remeshing; no texture/UV/hard-edge/morph simplification.',
+                             'Vertex clustering can lose volume on closed CAD/hard-edge parts with fine fillets; inspect the recorded before/after volume.',
                              'Self-intersection measurements unavailable; source orientation/manifold/boundary gates execute.',
                              'Registry publication and nonmesh dependency invalidation remain with owning lifecycle service.'])
     return LODResult(tuple(levels),report,_receipt(report))
@@ -296,10 +1021,8 @@ def main():
     p.add_argument('--cells',required=True,nargs='+',type=float);p.add_argument('--source-version',required=True)
     p.add_argument('--regenerate-normals',action='store_true');p.add_argument('--max-distance',type=float,default=.1)
     p.add_argument('--min-silhouette-iou',type=float,default=.85);p.add_argument('--format',choices=['glb','gltf','obj'],default='glb')
-    p.add_argument('--samples',type=int,default=DEFAULT_SAMPLES,
-                   help='Distance samples per mesh direction (1–1024, default %(default)s).')
-    p.add_argument('--pair-budget',type=int,default=DEFAULT_PAIR_BUDGET,
-                   help='Vertex-triangle pairs per mesh direction (1–20000000, default %(default)s).')
+    p.add_argument('--distance-budget',type=int,default=DEFAULT_DISTANCE_BUDGET,
+                   help='Point-triangle distance tests per mesh direction (1–200000000, default %(default)s).')
     p.add_argument('--pixel-budget',type=int,default=DEFAULT_PIXEL_BUDGET,
                    help='Raster tests per mesh per view (1–20000000, default %(default)s).')
     a=p.parse_args()
@@ -308,7 +1031,7 @@ def main():
             model=snapshot.model
             _require_unrigged(model)
             result=generate_lods(model.geometry,cell_sizes=a.cells,source_version=a.source_version,
-                samples=a.samples,pair_budget=a.pair_budget,pixel_budget=a.pixel_budget,
+                distance_budget=a.distance_budget,pixel_budget=a.pixel_budget,
                 regenerate_normals=a.regenerate_normals,max_distance=a.max_distance,min_silhouette_iou=a.min_silhouette_iou)
             export_lods(result,a.destination,format=a.format,source_snapshot=snapshot)
         print(json.dumps(result.report,sort_keys=True));return 0

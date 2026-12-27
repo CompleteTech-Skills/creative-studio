@@ -27,6 +27,10 @@ class Remesh(unittest.TestCase):
         source=json.loads(result.source_bytes);np.testing.assert_array_equal(source['triangles'],mesh.triangles)
         self.assertEqual(result.mesh.name,'Semantic ball');self.assertEqual(result.mesh.region,'head')
         self.assertEqual(result.report['components'],1)
+        self.assertTrue(result.report['volume']['available'])
+        self.assertTrue(result.report['volume']['closed'])
+        self.assertGreater(result.report['volume']['source_m3'],0)
+        self.assertLess(result.report['volume']['target_m3'],result.report['volume']['source_m3'])
         np.testing.assert_allclose(np.linalg.norm(result.mesh.attributes['NORMAL'],axis=1),1)
     def test_identical_overlapping_components_never_merge(self):
         mesh=self.sphere();n=len(mesh.positions)
@@ -43,6 +47,8 @@ class Remesh(unittest.TestCase):
         result=vertex_cluster_remesh(mesh,cell_size=.5,source_version='open')
         np.testing.assert_array_equal(result.mesh.positions[:4],positions[:4])
         self.assertEqual(result.report['protected_boundary_vertices'],4)
+        self.assertFalse(result.report['volume']['available'])
+        self.assertFalse(result.report['volume']['closed'])
         self.assertEqual(len(result.mesh.triangles),4)
     def test_subcell_handle_cannot_disappear_from_closed_shell(self):
         # Square tube with a hole through its center, all in one unit cell.

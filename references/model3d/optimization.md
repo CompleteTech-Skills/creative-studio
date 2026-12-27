@@ -17,21 +17,27 @@ exceed an intended runtime budget but must fit native admission limits; every
 reduced level must meet its selected runtime budget. No target-device label
 silently replaces a numeric budget.
 
-For each mesh and level, `samples` (`--samples`, 1 to 1,024, default 128)
-caps the vertices sampled in each direction. Each direction must fit
-`pair_budget` (`--pair-budget`, 1 to 20,000,000, default 2,000,000).
-Multiply the smaller of the sample cap and the available vertex count on
-one mesh by the triangle count on the other. Check both directions.
-With 128 reduced vertices or more, the default reverse pass allows 15,625
-source triangles. For 16,128 source triangles, set `--pair-budget 2064384`
-to keep 128 samples. Lowering the sample count can miss more detail.
+For each mesh and level, surface distance is bounded in both directions
+(source to target and target to source) across all vertices and triangle
+interiors using a deterministic Morton-ordered 4-ary AABB BVH with convexity,
+orthogonal projection-patch, and iterative 1-to-4 subdivision bounds. Because
+every vertex and triangle interior is covered in both directions, small raised
+spikes on unsampled vertices or ridges inside coarse triangles cannot slip past
+`max_distance`. `distance_budget` (`--distance-budget`, 1 to 200,000,000,
+default 50,000,000) caps point-to-triangle distance tests per mesh direction so
+dense meshes up to the native memory limit run with default settings while
+pathological inputs still stay bounded.
 
 The silhouette check also has a work limit. `pixel_budget` (`--pixel-budget`,
 1 to 20,000,000, default 4,000,000) caps raster tests for each mesh in each
 view. The check counts pixels in each triangle's projected bounding box,
 including repeated visits where triangles overlap. Exceeding either work
-limit raises `MODEL3D_LOD_METRIC_BUDGET`. The report records the sample cap
-and both work limits in `policy` and actual sample counts in each comparison.
+limit raises `MODEL3D_LOD_METRIC_BUDGET`. The report records both work limits
+in `policy`, actual distance test counts in `distance_tests`, and the
+symmetric upper bound (`surface_distance_max`), measured lower bound
+(`surface_distance_lower_bound`), per-direction bounds
+(`surface_distance_forward_max`, `surface_distance_reverse_max`), and search
+tolerance (`surface_distance_tolerance`) in each comparison.
 
 Supported simplification is smooth untextured position-only geometry. Existing
 normals require the explicit `regenerate_normals=True` policy. UVs, tangents,
@@ -56,12 +62,33 @@ Hole filling remains the explicitly selected native
 
 Quality reports retain the selected distance/silhouette thresholds, normal
 replacement policy, runtime/per-part budgets, protected indices and native limits.
-They include symmetric sampled vertex-to-triangle surface distances
-and front/side/top pixel silhouette IoUs in one common per-pair viewport. Opposite
-orthographic views have the same silhouette. Sampling and pixel resolution are
-bounded; these measurements are not a continuous Hausdorff bound, all-view
-silhouette guarantee or artistic approval. Metric inputs require nonflat stable
-canonical geometry; unsupported numerical ranges fail with a structured code.
+They include symmetric spatially indexed surface-to-surface distance bounds over
+all vertices and triangle interiors, before/after enclosed volumes for closed
+meshes, and front/side/top pixel silhouette IoUs in one common per-pair viewport.
+Opposite orthographic views have the same silhouette.
+
+For closed, manifold, consistently wound meshes, `comparison.volume` (and
+`remesh.volume`, plus the per-level `volume` summary when all parts are closed)
+records `available: true`, `closed: true`, `unit: "cubic_meter"`,
+`source_m3`, `target_m3`, `delta_m3`, `relative_change`, and `ratio`. Open
+surfaces (or non-manifold / inconsistently wound meshes) record
+`available: false`, `closed: false`, `delta_m3: null`, `relative_change: null`,
+`ratio: null`, and a `reason` string.
+
+**CAD and hard-edge parts:** vertex clustering averages vertices inside each
+grid cell and can lose substantial volume on closed CAD parts with fine convex
+features such as small fillets (for example, a plate with 3 mm fillets can pass
+default distance and silhouette thresholds at coarser cells while losing ~19%
+of its enclosed volume). Always inspect the recorded `volume` fields in
+`lods.json`; for CAD or hard-edge mechanical parts that require tighter volume
+and crease preservation, use a quadric-error / CAD-oriented mesh simplifier
+rather than smooth vertex clustering.
+
+The distance bound is computed within a finite relative/absolute search
+tolerance and pixel resolution is bounded; these measurements are not an
+all-view silhouette guarantee or artistic approval. Metric inputs require
+nonflat stable canonical geometry in `[-1e10, 1e10]` meters; coordinates beyond
+`1e10` meters or unsupported numerical ranges fail with a structured code.
 
 `export_lods` checks the report against the immutable receipt captured at
 generation. It verifies mesh order and fingerprints, materials, samplers and

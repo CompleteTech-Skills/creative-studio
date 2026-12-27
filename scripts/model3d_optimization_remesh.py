@@ -15,8 +15,144 @@ import numpy as np
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
 from rig_geometry import connected_components
-from model3d_topology import _degenerate, _face_vectors, _normals
+from model3d_topology import _degenerate, _exact_closed_volume6, _face_vectors, _normals
 from rig_models import Mesh
+
+
+def closed_mesh_volume(positions, triangles) -> dict:
+    """Measure enclosed volume for a closed, manifold, consistently wound mesh.
+
+    Translates each edge-connected component to a local vertex origin and applies
+    power-of-two scaling with exact floating summation (and rational fallback on
+    near-cancelling sums) so far-from-origin and extreme-scale meshes keep precision.
+    Open, non-manifold or inconsistently wound meshes return available=False.
+    """
+    pos = np.asarray(positions, dtype=np.float64)
+    tris = np.asarray(triangles, dtype=np.int64)
+    nf = len(tris)
+    if nf == 0:
+        return dict(available=False, closed=False, volume_m3=None, reason='mesh has no triangles')
+    if bool(np.any((tris[:, 0] == tris[:, 1]) | (tris[:, 1] == tris[:, 2]) | (tris[:, 2] == tris[:, 0]))):
+        return dict(available=False, closed=False, volume_m3=None,
+                    reason='degenerate face with repeated vertex index')
+    u = np.concatenate([tris[:, 0], tris[:, 1], tris[:, 2]])
+    v = np.concatenate([tris[:, 1], tris[:, 2], tris[:, 0]])
+    faces = np.tile(np.arange(nf, dtype=np.int64), 3)
+    e0 = np.minimum(u, v)
+    e1 = np.maximum(u, v)
+    fwd = u < v
+    nv = int(len(pos))
+    keys = e0 * nv + e1
+    order = np.argsort(keys, kind='mergesort')
+    ks = keys[order]
+    fw = fwd[order]
+    closed_manifold = (
+        len(ks) % 2 == 0
+        and bool(np.all(ks[0::2] == ks[1::2]))
+        and (len(ks) <= 2 or bool(np.all(ks[1:-1:2] != ks[2::2])))
+    )
+    if not (closed_manifold and bool(np.all(fw[0::2] != fw[1::2]))):
+        _, counts = np.unique(ks, return_counts=True)
+        reason = ('open mesh (has boundary edges)' if bool(np.any(counts == 1))
+                  else 'non-manifold or inconsistently wound mesh')
+        return dict(available=False, closed=False, volume_m3=None, reason=reason)
+    # Partition faces into edge-connected components so far-apart shells each use a local origin.
+    f0 = faces[order[0::2]].tolist()
+    f1 = faces[order[1::2]].tolist()
+    parent = list(range(nf))
+    for a, b in zip(f0, f1):
+        ra = a
+        while parent[ra] != ra:
+            parent[ra] = parent[parent[ra]]
+            ra = parent[ra]
+        rb = b
+        while parent[rb] != rb:
+            parent[rb] = parent[parent[rb]]
+            rb = parent[rb]
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+    groups = {}
+    for fi in range(nf):
+        r = fi
+        while parent[r] != r:
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        groups.setdefault(r, []).append(fi)
+    eps = np.finfo(np.float64).eps
+    comp_vols = []
+    for root in sorted(groups):
+        sub_tris = tris[groups[root]]
+        v_ids, inv = np.unique(sub_tris, return_inverse=True)
+        local_tris = inv.reshape(-1, 3)
+        comp_pos = pos[v_ids]
+        with np.errstate(over='ignore', invalid='ignore'):
+            local = comp_pos - comp_pos[0]
+        if not np.isfinite(local).all():
+            return dict(available=False, closed=True, volume_m3=None,
+                        reason='component coordinates exceed float64 range')
+        max_abs = float(np.max(np.abs(local)))
+        if max_abs == 0.0:
+            comp_vols.append(0.0)
+            continue
+        _, exp = math.frexp(max_abs)
+        p = np.ldexp(local, -exp)
+        a, b, c = p[local_tris[:, 0]], p[local_tris[:, 1]], p[local_tris[:, 2]]
+        forward = a * (b[:, [1, 2, 0]] * c[:, [2, 0, 1]])
+        reverse = a * (b[:, [2, 0, 1]] * c[:, [1, 2, 0]])
+        diff = (forward - reverse).sum(axis=1)
+        vol6 = math.fsum(diff.tolist())
+        term_mag = float(np.sum(np.abs(forward)) + np.sum(np.abs(reverse)))
+        if not math.isfinite(vol6) or (abs(vol6) <= 64.0 * eps * term_mag and len(local_tris) <= 50_000):
+            exact6 = _exact_closed_volume6(comp_pos, local_tris)
+            vol_c = float(exact6) / 6.0
+        else:
+            try:
+                vol_c = math.ldexp(vol6 / 6.0, 3 * exp)
+            except OverflowError:
+                return dict(available=False, closed=True, volume_m3=None,
+                            reason='enclosed volume exceeds float64 range')
+        if not math.isfinite(vol_c):
+            return dict(available=False, closed=True, volume_m3=None,
+                        reason='enclosed volume exceeds float64 range')
+        comp_vols.append(vol_c)
+    volume = abs(math.fsum(comp_vols))
+    if not math.isfinite(volume):
+        return dict(available=False, closed=True, volume_m3=None,
+                    reason='enclosed volume exceeds float64 range')
+    return dict(available=True, closed=True, volume_m3=float(volume))
+
+
+def compare_mesh_volumes(source_vol: dict, target_vol: dict) -> dict:
+    """Summarize before/after enclosed volume comparison between two meshes."""
+    if source_vol['available'] and target_vol['available']:
+        src = source_vol['volume_m3']
+        tgt = target_vol['volume_m3']
+        delta = tgt - src
+        if not math.isfinite(delta):
+            return dict(available=False, closed=True, unit='cubic_meter',
+                        source_m3=src, target_m3=tgt, delta_m3=None,
+                        relative_change=None, ratio=None,
+                        reason='volume difference exceeds float64 range')
+        ratio = (tgt / src) if src > 0.0 else None
+        rel = (delta / src) if src > 0.0 else None
+        return dict(available=True, closed=True, unit='cubic_meter',
+                    source_m3=src, target_m3=tgt, delta_m3=float(delta),
+                    relative_change=float(rel) if rel is not None else None,
+                    ratio=float(ratio) if ratio is not None else None)
+    reasons = []
+    if not source_vol['available']:
+        reasons.append(source_vol['reason'])
+    if not target_vol['available']:
+        reasons.append(target_vol['reason'])
+    reason = reasons[0] if len(set(reasons)) == 1 else (
+        f"source: {source_vol.get('reason', 'closed')}; target: {target_vol.get('reason', 'closed')}"
+    )
+    return dict(available=False, closed=False, unit='cubic_meter',
+                source_m3=source_vol['volume_m3'], target_m3=target_vol['volume_m3'],
+                delta_m3=None, relative_change=None, ratio=None, reason=reason)
 
 @dataclass(frozen=True)
 class RemeshResult:
@@ -375,6 +511,7 @@ def vertex_cluster_remesh(mesh: Mesh, *, cell_size, source_version, limits=None,
         delta=v-positions[mapping]
     distance=np.hypot.reduce(delta,axis=1)
     require(np.isfinite(distance).all(),'MODEL3D_REMESH_PARAMETER','Displacement measurement exceeds finite range.')
+    volume=compare_mesh_volumes(closed_mesh_volume(v,f),closed_mesh_volume(positions,triangles))
     report=dict(schema_version=1,kind='hatch-model3d-grid-remesh',algorithm='component-local-vertex-clustering',
         source_version=source_version,source_sha256=hashlib.sha256(payload).hexdigest(),cell_size=float(cell_size),
         source_vertices=len(v),vertices=len(positions),source_triangles=len(f),triangles=len(triangles),
@@ -382,6 +519,7 @@ def vertex_cluster_remesh(mesh: Mesh, *, cell_size, source_version, limits=None,
         bounds=[positions.min(axis=0).tolist(),positions.max(axis=0).tolist()],
         components=len(components),protected_boundary_vertices=len(set(map(int,original_boundary.ravel()))),explicit_protected_vertices=len(set(protected_vertices)),
         max_vertex_displacement=float(distance.max()),rms_vertex_displacement=float(np.hypot.reduce(distance/math.sqrt(len(distance)))),
+        volume=volume,
         boundary_policy='fixed vertices and identical boundary edges',
         limitations=['Position-only smooth profile; no UVs, authored normals, hard edges or morphs.',
                      'Correspondence displacement is not a surface Hausdorff bound or visual approval.',
