@@ -26,9 +26,21 @@ _SCORED_VISEMES = ('viseme-oh', 'viseme-aa', 'viseme-SS', 'viseme-PP')
 def _read_pcm(path, duration_limit):
     try:
         with open(path, 'rb') as handle:
-            require(os.fstat(handle.fileno()).st_size <= _MAX_BYTES,
+            size = os.fstat(handle.fileno()).st_size
+            require(size <= _MAX_BYTES,
                     'RIG_LIPSYNC_AUDIO', 'WAV file exceeds the size limit.')
             with wave.open(handle, 'rb') as source:
+                # wave stops at the PCM payload, but getnframes() rounds down.
+                # Read the selected chunk's exact length and restore the cursor.
+                start = handle.tell()
+                handle.seek(4)
+                riff_end = 8 + int.from_bytes(handle.read(4), 'little')
+                handle.seek(start - 4)
+                data_size = int.from_bytes(handle.read(4), 'little')
+                frame_size = source.getnchannels() * source.getsampwidth()
+                require(data_size == source.getnframes() * frame_size
+                        and start + data_size <= min(riff_end, size),
+                        'RIG_LIPSYNC_AUDIO', 'WAV PCM data is incomplete or outside the container.')
                 return _decode_pcm(source, duration_limit)
     except (wave.Error, EOFError, OSError) as exc:
         raise RigError('RIG_LIPSYNC_AUDIO', 'Cannot read PCM WAV: ' + str(exc)) from exc
@@ -41,7 +53,7 @@ def _decode_pcm(source, duration_limit):
             and 0 < rate <= 192000 and 0 < count <= duration_limit * rate
             and count * channels * width <= _MAX_BYTES,
             'RIG_LIPSYNC_AUDIO', 'WAV must be bounded nonempty mono or stereo PCM.')
-    raw = source.readframes(count + 1)
+    raw = source.readframes(count)
     require(len(raw) == count * channels * width, 'RIG_LIPSYNC_AUDIO', 'WAV PCM data is truncated.')
     if width == 1:
         samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128) / 128
@@ -132,8 +144,11 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
         alpha = 1. if not poses else 1 - math.exp(-(time - previous) / .06)
         state += alpha * (target - state)
         state[state < 1e-5] = 0.
-        strength = min(1., float(state.sum()))
-        amounts = {'viseme-sil': 1 - strength, **dict(zip(_SCORED_VISEMES, map(float, state))),
+        # Normalized scores can sum to a few ulps below full activity.
+        silence = 1. - float(state.sum())
+        if silence <= 8 * math.ulp(1.):
+            silence = 0.
+        amounts = {'viseme-sil': silence, **dict(zip(_SCORED_VISEMES, map(float, state))),
                    'jaw-open': min(1., float(state[0] + state[1]))}
         active = {name for name, targets in bindings.items()
                   if amounts.get(name, 0.) > 0 and any(weight > 0 for _, _, weight in targets)}

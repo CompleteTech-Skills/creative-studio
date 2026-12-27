@@ -100,12 +100,22 @@ class LipSyncTests(unittest.TestCase):
     def test_declared_data_with_partial_stereo_frame_rejected(self):
         self.wav([0, 0, 0, 0], channels=2)
         wav = bytearray(self.path.read_bytes())
-        wav[4:8] = struct.pack('<I', len(wav) - 8 - 2)
-        wav[40:44] = struct.pack('<I', 6)
-        self.path.write_bytes(wav[:-2])
-        with self.assertRaises(RigError) as error:
-            generate_lipsync(self.rig, self.path)
-        self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_AUDIO')
+        for declared, contained, present in ((6, 6, 6), (6, 6, 4), (6, 4, 6), (8, 4, 8)):
+            with self.subTest(declared=declared, contained=contained, present=present):
+                wav[4:8] = struct.pack('<I', 36 + contained)
+                wav[40:44] = struct.pack('<I', declared)
+                self.path.write_bytes(wav[:44 + present])
+                with self.assertRaises(RigError) as error:
+                    generate_lipsync(self.rig, self.path)
+                self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_AUDIO')
+
+    def test_pcm_after_padded_metadata(self):
+        self.wav([0, 0, 0, 0], channels=2)
+        wav = bytearray(self.path.read_bytes())
+        wav[36:36] = b'JUNK' + struct.pack('<I', 3) + b'abc\0'
+        wav[4:8] = struct.pack('<I', len(wav) - 8)
+        self.path.write_bytes(wav)
+        self.assertEqual(generate_lipsync(self.rig, self.path)['duration'], 2 / 8000)
 
     def test_authored_qualified_binding_and_partial_catalog(self):
         mesh = self.rig.geometry.meshes[0]
@@ -150,6 +160,15 @@ class LipSyncTests(unittest.TestCase):
         self.assertEqual(error.exception.report['code'], 'RIG_EXPRESSION_CONFLICT')
         self.wav(np.zeros(1000))
         generate_lipsync(self.rig, self.path)
+
+    def test_full_activity_has_no_silence_conflict(self):
+        self.rig.manifest['facial']['expressions']['viseme-sil'] = dict(
+            schema_version=1, morphs={'viseme_sil': 1.}, bones={}, incompatible=['jaw-open'])
+        self.wav([16384, 16384], rate=100)
+        track, names = self.tracks(generate_lipsync(self.rig, self.path))
+        for row in track['values']:
+            self.assertEqual(row[names['viseme_sil']], 0.)
+            self.assertGreater(row[names['jawOpen']], 0.)
 
     def test_incompatible_controls_cannot_overlap_between_keys(self):
         self.wav([16384, -16384] + [0] * 98, rate=100)
