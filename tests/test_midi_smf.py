@@ -23,7 +23,7 @@ END = b'\x00\xff\x2f\x00'
 class ReaderTests(unittest.TestCase):
     def read(self, data):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'song.mid'
+            path = Path(folder).resolve() / 'song.mid'
             path.write_bytes(data)
             return midi_smf.read_smf(path)
 
@@ -61,16 +61,58 @@ class ReaderTests(unittest.TestCase):
         with mock.patch.object(midi_smf, 'MAX_EVENTS', 2), self.assertRaises(ValueError):
             self.read(smf(b'\x00\xc0\x01' * 3 + END, fmt=0))
 
+    def test_closes_descriptors_on_rejection(self):
+        opened = []
+        native_open = os.open
+
+        def record_open(*args, **kwargs):
+            opened.append(native_open(*args, **kwargs))
+            return opened[-1]
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            path = root / 'song.mid'
+            path.write_bytes(smf(b'\x01' + END[1:], fmt=0))
+            with mock.patch('os.open', record_open):
+                # Windows may reject the directory in os.open itself.
+                with self.assertRaises(ValueError):
+                    midi_smf.read_smf(root)
+                with mock.patch('os.fdopen', side_effect=OSError) as wrap:
+                    with self.assertRaisesRegex(ValueError, 'Cannot read MIDI input'):
+                        midi_smf.read_smf(path)
+                    wrap.assert_called_once()
+            self.assertTrue(opened)
+            for fd in set(opened):
+                with self.subTest(fd=fd), self.assertRaises(OSError):
+                    os.fstat(fd)
+
+    def test_fixtures_under_symlinked_temp_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            link = root / 'alias'
+            target = root / 'temp'
+            target.mkdir()
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('symlinks unavailable')
+            with mock.patch.object(tempfile, 'tempdir', str(link)):
+                seq, _ = self.read(smf(b'\x01' + END[1:], fmt=0))
+                self.assertEqual(seq['length_ticks'], 1)
+                with self.assertRaisesRegex(ValueError, 'Unsupported MIDI division'):
+                    self.read(smf(END, fmt=0, division=961))
+
     def test_symlink(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'song.mid'
-            path.write_bytes(smf(END, fmt=0))
-            link = Path(folder) / 'link.mid'
+            root = Path(folder).resolve()
+            path = root / 'song.mid'
+            path.write_bytes(smf(b'\x01' + END[1:], fmt=0))
+            link = root / 'link.mid'
             try:
                 os.symlink(path, link)
             except (OSError, NotImplementedError):
                 self.skipTest('symlinks unavailable')
-            with self.assertRaises(ValueError) as caught:
+            with self.assertRaisesRegex(ValueError, 'Symlink inputs') as caught:
                 midi_smf.read_smf(link)
             self.assertNotIn(str(path), str(caught.exception))
 
@@ -182,7 +224,7 @@ class EdgeTests(unittest.TestCase):
 
     def test_parent_traversal_after_symlink_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             (root / 'other' / 'sub').mkdir(parents=True)
             (root / 'song.mid').write_bytes(smf(b'\x01' + END[1:], fmt=0))
             (root / 'other' / 'song.mid').write_bytes(smf(b'\x02' + END[1:], fmt=0))
@@ -190,9 +232,9 @@ class EdgeTests(unittest.TestCase):
                 (root / 'link').symlink_to(root / 'other' / 'sub', target_is_directory=True)
             except (OSError, NotImplementedError):
                 self.skipTest('symlinks unavailable')
-            with self.assertRaises(ValueError) as caught:
+            with self.assertRaisesRegex(ValueError, 'Parent traversal') as caught:
                 midi_smf.read_smf(root / 'link' / '..' / 'song.mid')
-            self.assertNotIn(folder, str(caught.exception))
+            self.assertNotIn(str(root), str(caught.exception))
 
     def test_meta_type_must_be_seven_bit(self):
         with self.assertRaises(ValueError) as caught:

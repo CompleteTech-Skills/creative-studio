@@ -27,14 +27,17 @@ def _load(path):
                 _fail('Symlink inputs are not supported.')
         flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         fd = os.open(path, flags)
-        with os.fdopen(fd, 'rb') as stream:
-            info = os.fstat(stream.fileno())
+        try:
+            info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
                 _fail('Input must be a regular file of at most 8 MiB.')
-            data = stream.read(MAX_BYTES + 1)
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                data = stream.read(MAX_BYTES + 1)
             if len(data) > MAX_BYTES:
                 _fail('Input exceeds the byte limit.')
             return data
+        finally:
+            os.close(fd)
     except (OSError, TypeError, RuntimeError, ValueError) as exc:
         if isinstance(exc, ValueError) and str(exc) in ('Symlink inputs are not supported.', 'Parent traversal is not supported.',
                 'Input must be a regular file of at most 8 MiB.', 'Input exceeds the byte limit.'):
