@@ -52,9 +52,17 @@ def register(source, target, *, initial_transform=None, trim_quantile=1.0,
     """
     import numpy as np
 
+    def real_array(value):
+        array = np.asarray(value)
+        if (np.iscomplexobj(array) or
+                (array.dtype.kind == 'O' and
+                 any(isinstance(item, (complex, np.complexfloating)) for item in array.flat))):
+            raise ValueError('complex values are not supported')
+        return np.asarray(array, dtype=np.float64)
+
     def cloud(value, name):
         try:
-            array = np.asarray(value, dtype=np.float64)
+            array = real_array(value)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f'{name} must be a numeric Nx3 array') from exc
         if (array.ndim != 2 or array.shape[1] != 3 or not 3 <= len(array) <= 100000
@@ -82,7 +90,7 @@ def register(source, target, *, initial_transform=None, trim_quantile=1.0,
         transform = np.eye(4)
     else:
         try:
-            transform = np.array(initial_transform, dtype=np.float64, copy=True)
+            transform = real_array(initial_transform).copy()
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError('initial_transform must be a rigid 4x4 matrix') from exc
         if (transform.shape != (4, 4) or not np.isfinite(transform).all()

@@ -65,6 +65,28 @@ class PointCloudICPTests(unittest.TestCase):
         np.testing.assert_array_equal(indices, [0])
         np.testing.assert_array_equal(distances, [1])
 
+    def test_complex_clouds_and_initial_transforms_are_rejected(self):
+        triangle = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+        for imaginary in (0., float('inf')):
+            for object_array in (False, True):
+                cloud = triangle.astype(complex)
+                cloud[0, 0] = complex(0, imaginary)
+                initial = np.eye(4, dtype=complex)
+                initial[0, 3] = complex(0, imaginary)
+                if object_array:
+                    cloud = triangle.astype(object)
+                    initial = np.eye(4).astype(object)
+                    cloud[0, 0] = np.complex128(complex(0, imaginary))
+                    initial[0, 3] = np.complex128(complex(0, imaginary))
+                for source, target, kwargs in ((cloud, triangle, {}),
+                                               (triangle, cloud, {}),
+                                               (triangle, triangle, {'initial_transform': initial})):
+                    with self.subTest(imaginary=imaginary, object_array=object_array,
+                                      complex_input=('transform' if kwargs else
+                                                     'source' if source is cloud else 'target')):
+                        with self.assertRaises(ValueError):
+                            pointcloud_icp.register(source, target, **kwargs)
+
     def test_near_homogeneous_start_does_not_distort_transform(self):
         source = np.array([[x, y, 0.] for x in (-10000., 10000.)
                            for y in (-10000., 10000.)])
