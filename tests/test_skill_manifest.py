@@ -49,15 +49,18 @@ class SkillManifestTests(unittest.TestCase):
     def test_entry_point_has_no_merge_conflicts(self):
         self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
 
-    def test_reference_map_and_readme_link_all_vfx2d_guides(self):
+    def test_reference_map_and_capabilities_link_all_vfx2d_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         links = local_links(reference_map)
-        readme_links = local_links(read('README.md'))
+        self.assertIn('docs/capabilities.md', local_links(read('README.md')))
+        capabilities = read('docs/capabilities.md').splitlines()
         for effect in ('bubbles', 'compositor', 'particles', 'squash'):
             guide = f'references/vfx2d-{effect}.md'
             with self.subTest(guide=guide):
-                self.assertIn(guide, links)
-                self.assertIn(guide, readme_links)
+                self.assertEqual(links.count(guide), 1)
+                rows = [row for row in capabilities if f'`vfx2d_{effect}.py`' in row]
+                self.assertEqual(len(rows), 1)
+                self.assertIn('../' + guide, local_links(rows[0]))
 
     def test_reference_map_links_continuity_replay_guide(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
@@ -78,6 +81,14 @@ class SkillManifestTests(unittest.TestCase):
             for target in links:
                 with self.subTest(document=document, target=target):
                     self.assertTrue((ROOT / document).parent.joinpath(target).is_file())
+
+    def test_foundations_link_cloth_and_render3d_guides_once(self):
+        foundations = self.skill.partition('\n## 3D document foundations\n')[2].partition('\n## ')[0]
+        links = local_links(foundations)
+        for guide in ('references/cloth-pattern-contracts.md', 'references/render3d-archives.md',
+                      'references/render3d-verification.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count(guide), 1)
 
 
 if __name__ == '__main__':
