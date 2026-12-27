@@ -85,6 +85,22 @@ class QuadRecoveryTests(unittest.TestCase):
             with self.assertRaises((ValueError, TypeError)):
                 extract_subd_quad_cage(obj, value)
 
+    def test_distant_unused_vertex_does_not_change_local_geometry(self):
+        for height, expected_faces in ((1, 2), (0, 1)):
+            for distant in (False, True):
+                with self.subTest(height=height, distant=distant):
+                    points = [(0,0,0), (1,0,0), (1,1,height), (0,1,0)]
+                    offset = int(distant)
+                    if distant:
+                        points.insert(0, (0, 0, 2**120))
+                    obj = mesh(points, [(offset, offset+1, offset+2),
+                                        (offset, offset+2, offset+3)])
+                    result = extract_subd_quad_cage(obj)
+                    self.check_cage(obj, result)
+                    self.assertEqual(len(result[0]), expected_faces)
+                    diagonal = (offset, offset+2)
+                    self.assertEqual(diagonal in result[1], height == 1)
+
 
 if __name__ == '__main__':
     unittest.main()

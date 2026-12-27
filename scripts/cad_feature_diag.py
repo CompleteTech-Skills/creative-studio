@@ -8,7 +8,8 @@ from numbers import Real
 
 import numpy as np
 
-from model3d_topology import _check_mesh_arrays, _scaled_positions
+from model3d_topology import _check_mesh_arrays
+from rig_mesh_precision import face_vectors
 
 
 def extract_subd_quad_cage(mesh, coplanar_angle_deg=15.0):
@@ -31,12 +32,12 @@ def extract_subd_quad_cage(mesh, coplanar_angle_deg=15.0):
         raise ValueError('positions must be finite')
     if triangles.size and (np.any(triangles < 0) or np.any(triangles >= len(mesh.positions))):
         raise ValueError('triangle index outside positions')
-    points = _scaled_positions(mesh.positions) if len(mesh.positions) else mesh.positions
     edges = {}
     normals = []
+    crosses, _ = face_vectors(mesh.positions, triangles)
     for index, triangle in enumerate(triangles):
         a, b, c = (int(v) for v in triangle)
-        n = np.cross(points[b] - points[a], points[c] - points[a])
+        n = crosses[index]
         size = np.sqrt(np.dot(n, n))
         normals.append(n / size if size > 0 else None)
         for u, v in ((a, b), (b, c), (c, a)):
@@ -64,7 +65,22 @@ def extract_subd_quad_cage(mesh, coplanar_angle_deg=15.0):
             creases.add(edge)
             continue
         average = normals[i] + normals[j]
-        vectors = [points[loop[(k + 1) % 4]] - points[loop[k]] for k in range(4)]
+        points = mesh.positions[list(loop)]
+        if points.dtype.kind in 'iu':
+            vectors = np.array([[int(points[(k + 1) % 4, j]) - int(points[k, j])
+                                 for j in range(3)] for k in range(4)], dtype=np.longdouble)
+        else:
+            points = points.astype(np.longdouble)
+            with np.errstate(over='ignore', invalid='ignore'):
+                vectors = np.roll(points, -1, axis=0) - points
+            if not np.isfinite(vectors).all():
+                points = points / 2
+                vectors = np.roll(points, -1, axis=0) - points
+        scale = np.max(np.abs(vectors))
+        if scale == 0:
+            creases.add(edge)
+            continue
+        vectors = vectors / scale
         lengths = [np.sqrt(np.dot(v, v)) for v in vectors]
         if min(lengths) == 0:
             creases.add(edge)
