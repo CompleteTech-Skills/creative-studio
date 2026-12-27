@@ -1,6 +1,7 @@
 """Offline nine-slice packing and pixel/metadata checks."""
 import io
 import json
+import os
 import struct
 from pathlib import Path
 import sys
@@ -14,6 +15,11 @@ from PIL.PngImagePlugin import PngInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import vector_nineslice as ns
+
+
+def chunk(kind, data):
+    return (struct.pack('>I', len(data)) + kind + data
+            + struct.pack('>I', zlib.crc32(kind + data)))
 
 
 def frame():
@@ -47,6 +53,62 @@ def gray_profile():
 
 
 class NineSliceTests(unittest.TestCase):
+    def test_css_fills_dialogue_frame_center(self):
+        source = Path(__file__).resolve().parents[1] / 'examples/vector-rig2d/dialogue-frame.svg'
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'pack'
+            meta = ns.pack_nineslice(source, out, margins=(16, 16, 16, 16))
+            for name in [meta['css']['source'], *meta['previews']]:
+                with Image.open(out / name) as image:
+                    self.assertEqual(image.getpixel((image.width // 2, image.height // 2)),
+                                     (27, 42, 65, 255))
+            self.assertIs(meta['css'].get('fill'), True)
+
+    def test_rejects_16bit_gray_ramp_and_truecolor_transparency(self):
+        for color_type, channels, transparent in [(0, 1, False), (0, 1, True), (2, 3, True)]:
+            with self.subTest(color_type=color_type, transparent=transparent), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source = root / 'source.png'
+                header = struct.pack('>IIBBBBB', 5, 5, 16, color_type, 0, 0, 0)
+                row = b'\0' + b''.join(struct.pack('>H', v) * channels
+                                       for v in (32768, 32769, 0, 255, 65535))
+                key = chunk(b'tRNS', struct.pack('>H', 32768) * channels) if transparent else b''
+                source.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + key
+                                   + chunk(b'IDAT', zlib.compress(row * 5)) + chunk(b'IEND', b''))
+                with self.assertRaisesRegex(ValueError, '16-bit'):
+                    ns.pack_nineslice(source, root / 'out', margins=(1, 1, 1, 1))
+                self.assertFalse((root / 'out').exists())
+
+    def test_rejects_cicp_display_p3_before_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source.png'
+            frame().convert('RGB').save(source)
+            data = source.read_bytes()
+            # Insert after IHDR directly because some Pillow versions omit cICP.
+            p3 = chunk(b'cICP', bytes((12, 13, 0, 1)))
+            for preceding in (b'', chunk(b'gAMA', struct.pack('>I', 45455))):
+                with self.subTest(preceding=preceding):
+                    out = root / ('gamma' if preceding else 'alone')
+                    source.write_bytes(data[:33] + preceding + p3 + data[33:])
+                    with self.assertRaisesRegex(ValueError, 'cICP'):
+                        ns.pack_nineslice(source, out)
+                    self.assertFalse(out.exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'Windows normalizes parent segments before lookup')
+    def test_invalid_source_components_before_dotdot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frame().save(root / 'frame.png')
+            (root / 'frame.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>')
+            for name in ('frame.png', 'frame.svg'):
+                for component in ('missing', 'frame.png'):
+                    with self.subTest(name=name, component=component):
+                        out = root / (component + name)
+                        with self.assertRaises(ValueError):
+                            ns.pack_nineslice(root / component / '..' / name, out, margins=(1, 1, 1, 1))
+                        self.assertFalse(out.exists())
+
     def test_unsupported_png_profiles_are_rejected_before_publication(self):
         gray = gray_profile()
         self.assertEqual(ImageCms.ImageCmsProfile(io.BytesIO(gray)).profile.xcolor_space, 'GRAY')
@@ -62,10 +124,6 @@ class NineSliceTests(unittest.TestCase):
                     self.assertEqual({p.name for p in root.iterdir()}, {'source.png'})
 
     def test_corrupt_iccp_and_tagged_16bit_gray_alpha_are_rejected(self):
-        def chunk(kind, data):
-            return (struct.pack('>I', len(data)) + kind + data
-                    + struct.pack('>I', zlib.crc32(kind + data)))
-
         rgb = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
         for depth, color_type, compressed in [(8, 6, b'broken zlib'), (16, 4, zlib.compress(rgb))]:
             with self.subTest(depth=depth), tempfile.TemporaryDirectory() as tmp:

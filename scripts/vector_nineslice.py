@@ -10,9 +10,12 @@ margins. This conservative rule cannot infer artistic intent.
 ICC-tagged PNGs must have RGB pixels (or a palette) and a readable RGB ICC profile;
 ICC-tagged grayscale images and incompatible profiles are rejected.
 PNG gamma, chromaticity and sRGB rendering intent are retained.
+PNG inputs with cICP, 16-bit grayscale without an alpha channel, or 16-bit
+color-key transparency are rejected to avoid changing their appearance.
 
 The destination must be new. The metadata records CSS slices in top, right,
-bottom, left order and Godot/Android values by side name. Preview corners are
+bottom, left order. Append the CSS keyword "fill" when css.fill is true.
+Godot/Android values are recorded by side name. Preview corners are
 copied without resampling; the other five regions use nearest-neighbor scaling.
 """
 from __future__ import annotations
@@ -21,6 +24,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import struct
 import tempfile
 
@@ -59,15 +63,37 @@ def _sides(value, size, name):
     return value
 
 
+def _check_png_encoding(data, info):
+    # Pillow versions differ in which PNG chunks they expose. Walk only
+    # chunk headers before IDAT, where cICP must appear.
+    offset = 8
+    while offset + 12 <= len(data):
+        length, kind = struct.unpack_from('>I4s', data, offset)
+        if kind == b'IDAT':
+            break
+        if kind == b'cICP':
+            raise ValueError('PNG cICP color declarations are not supported.')
+        offset += 12 + length
+
+    # Use IHDR because Pillow can expand gray+alpha to RGBA during decoding.
+    depth, color_type = data[24:26]
+    if depth == 16 and (color_type == 0 or 'transparency' in info):
+        raise ValueError('Unsupported 16-bit grayscale or color-key transparency.')
+
+
 def _load(source):
-    source = Path(source)
+    try:
+        if not stat.S_ISREG(os.lstat(source).st_mode):
+            raise ValueError('Source must be a regular file.')
+        source = Path(source)
+        source = Path(os.path.realpath(source.parent, strict=True)) / source.name
+    except OSError as exc:
+        raise ValueError('Cannot read the source file.') from exc
     if source.suffix.lower() == '.svg':
         image = rasterize(load_svg(source))
     elif source.suffix.lower() == '.png':
-        if source.is_symlink():
-            raise ValueError('Source must be a regular PNG file.')
         try:
-            with open_payload(Path(os.path.realpath(source.parent)), source.name) as (stream, _):
+            with open_payload(source.parent, source.name) as (stream, _):
                 data = stream.read(MAX_BYTES + 1)
             if len(data) > MAX_BYTES:
                 raise ValueError('PNG file exceeds the byte limit.')
@@ -87,6 +113,7 @@ def _load(source):
                     color_type = data[25]
                     if data[12:16] != b'IHDR' or color_type not in (2, 3, 6) or colorspace != 'RGB':
                         raise ValueError('PNG ICC profile must match RGB or palette pixels.')
+                _check_png_encoding(data, png.info)
                 image = png.convert('RGBA')
         except (OSError, UnidentifiedImageError) as exc:
             raise ValueError('Cannot read the PNG.') from exc
@@ -197,7 +224,7 @@ def pack_nineslice(source, destination, *, margins=None, padding=None):
     content = dict(zip(SIDES, padding))
     meta = dict(source_size=list(image.size), margins=named, padding=content,
                 css=dict(source='frame.png', border_image_slice=[margins[i] for i in (1, 2, 3, 0)],
-                         border_image_repeat='stretch'),
+                         fill=True, border_image_repeat='stretch'),
                 godot4=dict(texture='frame.png', texture_margin=named, content_margin=content),
                 ninepatch=dict(file='frame.9.png', stretch=named, padding=content),
                 previews=[f'preview-{w}x{h}.png' for w, h in PREVIEWS])
