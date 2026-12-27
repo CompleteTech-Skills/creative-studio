@@ -1,6 +1,7 @@
 """Subdivision and displacement request contracts; no geometry is executed."""
 from copy import deepcopy
 from functools import lru_cache
+import math
 
 from rig_contracts import obj
 from rig_errors import RigError, finite_json, portable_name, require
@@ -49,6 +50,8 @@ def validate_contract(value):
     except ImportError as exc:
         raise RigError('SUBD_DEPENDENCY', 'Install requirements-rig.txt for validation.', stage=STAGE) from exc
     strict = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: type(item) is int)
+    strict = strict.redefine('number', lambda checker, item: type(item) is int or
+                             (isinstance(item, float) and math.isfinite(item)))
     validator = validators.extend(Draft202012Validator, type_checker=strict)(schemas()[kind + '.schema.json'])
     try:
         error = next(validator.iter_errors(value), None)

@@ -1,4 +1,5 @@
 import copy
+from decimal import Decimal
 import json
 import math
 from pathlib import Path
@@ -26,6 +27,25 @@ def displacement():
 
 
 class ContractTests(unittest.TestCase):
+    def test_number_fields_accept_only_json_numbers(self):
+        class FloatSubclass(float):
+            pass
+
+        for value in (0, 0.5, FloatSubclass(0.5)):
+            contracts.validate_contract(dict(displacement(), scale=value))
+            for field in ('vertex_creases', 'edge_creases'):
+                request = cage()
+                request[field][0]['weight'] = value
+                contracts.validate_contract(request)
+        for value in (Decimal('Infinity'), Decimal('0.5'), True):
+            with self.subTest(field='scale', value=value), self.assertRaises(RigError):
+                contracts.validate_contract(dict(displacement(), scale=value))
+            for field in ('vertex_creases', 'edge_creases'):
+                request = cage()
+                request[field][0]['weight'] = value
+                with self.subTest(field=field, value=value), self.assertRaises(RigError):
+                    contracts.validate_contract(request)
+
     def test_valid_endpoints_and_displacement(self):
         for level in (1, 5):
             contracts.validate_contract(dict(cage(), level=level))
