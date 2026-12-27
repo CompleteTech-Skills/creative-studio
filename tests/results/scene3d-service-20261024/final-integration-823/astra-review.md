@@ -44,7 +44,7 @@ Final Scene59 `91f13a750a639ea446acca63765fe58cd005769d` (including integer-copy
 - `review-scene60-823-native-evidence/`: three actual Blender/browser reports with measured errors and artifact hashes.
 - `review-scene60-823-{nested,depth,integration,round3,reference,resource}.json`: independent results; executable probes retained alongside them.
 
-All paths above are under `/tmp/hatch-fleet`. All six probe JSON files parse successfully, all 18 texture routes meet their expected outcomes, and all three retained native reports explicitly report success. Source and evidence hashes bind this exact tested head.
+All paths above are under `/tmp/xxxxxxxxxxx`. All six probe JSON files parse successfully, all 18 texture routes meet their expected outcomes, and all three retained native reports explicitly report success. Source and evidence hashes bind this exact tested head.
 
 Historical e437 (253/254 with the now resolved integration failure) is preserved in `review-scene60-e437.md` and its original logs/hashes. Its initial reviewer probe mistakenly expected destination project.json itself unchanged; the corrected probe verified the original retained under hash-named history. This final-head probe run passes without that error. Historical e304 scoped PASS, 157-test result and retained native demo remain in `review-scene60-e304.md`; earlier twelve findings/fixes remain in `review-scene60-rounds1-3.md`. Historical passes are separate from this fresh whole-head PASS.
 

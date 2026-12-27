@@ -191,7 +191,9 @@ positive regression constructs a one-frame H.264 fragmented MP4 with a
 and exercises actual strict decode plus Python and CLI verification. A separate
 native control verifies a final `mdat` whose size is zero (extends to EOF).
 The native suite also verifies an FFmpeg export with 4096 per-frame `prft` boxes
-through the CLI and revalidates the resulting receipt. It verifies fragmented
+through the CLI and revalidates the resulting receipt, and
+`test_dash_with_many_producer_reference_time_boxes` verifies a synthetic DASH
+MP4 with 4,320 `prft` and `moof` boxes. It verifies fragmented
 H.264 files without an explicit MP4 version brand and a 4096-segment DASH file
 with a `styp` and `sidx` per segment. A finalized hybrid MP4 without a version
 brand is verified and its receipt revalidated. Older FFmpeg versions exercise
