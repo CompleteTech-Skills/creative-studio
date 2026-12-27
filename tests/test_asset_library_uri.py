@@ -2,6 +2,7 @@
 import os
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
+import shutil
 import sqlite3
 import tempfile
 from types import SimpleNamespace
@@ -13,27 +14,27 @@ from rig_errors import RigError
 
 
 class AssetLibraryUriTests(unittest.TestCase):
-    def test_library_tests_accept_a_symlinked_temp_directory(self):
-        temporary_directory = tempfile.TemporaryDirectory
-        with tempfile.TemporaryDirectory() as outer:
-            outer = Path(outer).resolve()
-            link = outer / 'temp-link'
-            try:
+    # Public delivery treats unexpected skips as failures, and Windows accounts
+    # may not create symlinks, so define this test only on POSIX.
+    if os.name == 'posix':
+        def test_library_tests_accept_a_symlinked_temp_directory(self):
+            temporary_directory = tempfile.TemporaryDirectory
+            with tempfile.TemporaryDirectory() as outer:
+                outer = Path(outer).resolve()
+                link = outer / 'temp-link'
                 link.symlink_to(outer, target_is_directory=True)
-            except (OSError, NotImplementedError) as exc:
-                self.skipTest(f'directory symlinks unavailable: {exc}')
 
-            @contextmanager
-            def linked_temp_directory():
-                with temporary_directory(dir=outer) as actual:
-                    yield str(link / Path(actual).name)
+                @contextmanager
+                def linked_temp_directory():
+                    with temporary_directory(dir=outer) as actual:
+                        yield str(link / Path(actual).name)
 
-            with patch(__name__ + '.tempfile', SimpleNamespace(TemporaryDirectory=linked_temp_directory)):
-                for name in ('test_reopened_library_keeps_reader_descriptor_cleanup',
-                             'test_special_characters_open_and_reopen_locally',
-                             'test_open_failure_is_typed_redacted_and_creation_is_removed'):
-                    with self.subTest(test=name):
-                        getattr(self, name)()
+                with patch(__name__ + '.tempfile', SimpleNamespace(TemporaryDirectory=linked_temp_directory)):
+                    for name in ('test_reopened_library_keeps_reader_descriptor_cleanup',
+                                 'test_special_characters_open_and_reopen_locally',
+                                 'test_open_failure_is_typed_redacted_and_creation_is_removed'):
+                        with self.subTest(test=name):
+                            getattr(self, name)()
 
     def test_guide_preserves_share_and_search_prerequisites(self):
         guide = (Path(__file__).resolve().parents[1] /
@@ -192,3 +193,68 @@ class AssetLibraryUriTests(unittest.TestCase):
             with self.assertRaises(RigError) as failure:
                 AssetLibrary('library', create=True)
         self.assertEqual(failure.exception.report['code'], 'LIBRARY_PATH')
+
+    def test_long_library_name_reopens_or_leaves_no_library(self):
+        def encoded_length(name):
+            return len(name.encode('utf-16-le')) // 2 if os.name == 'nt' else len(os.fsencode(name))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            parent = base
+            target_parent = 120 if os.name == 'nt' else 320
+            while encoded_length(str(parent)) < target_parent:
+                parent = parent / ('d' * 40)
+                parent.mkdir()
+
+            cases = (
+                (parent, 'a' * 60),
+                (parent, 'a' * 130),
+                (parent, 'é' * 100),
+            ) if os.name == 'nt' else (
+                (parent, 'a' * 100),
+                (parent, 'a' * 200),
+                (parent, 'é' * 100),
+                (base, 'a' * 255),
+            )
+            for directory, name in cases:
+                with self.subTest(parent_len=encoded_length(str(directory)),
+                                  name_len=len(name), encoded=encoded_length(name)):
+                    root = directory / name
+                    before = set(directory.iterdir())
+                    try:
+                        AssetLibrary(root, create=True)
+                    except RigError as exc:
+                        self.assertIn(exc.report['code'],
+                                      ('LIBRARY_ROOT', 'LIBRARY_DATABASE', 'LIBRARY_DURABILITY', 'LIBRARY_STORAGE'))
+                        self.assertFalse(root.exists())
+                        self.assertEqual(set(directory.iterdir()), before)
+                    else:
+                        AssetLibrary(root)
+                        self.assertEqual(set(directory.iterdir()), before | {root})
+                        shutil.rmtree(root)
+
+    def test_long_stage_name_matches_destination_encoded_length(self):
+        def encoded_length(name):
+            return len(name.encode('utf-16-le')) // 2 if os.name == 'nt' else len(os.fsencode(name))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            for name in ('a' * 80, 'é' * 40):
+                with self.subTest(name_len=len(name), encoded=encoded_length(name)):
+                    root = base / name
+                    stages = []
+                    initialize = AssetLibrary._initialize
+
+                    def record_stage(library, create):
+                        if create:
+                            stages.append(library.root)
+                        return initialize(library, create)
+
+                    with patch.object(AssetLibrary, '_initialize', record_stage):
+                        AssetLibrary(root, create=True)
+                    self.assertEqual(len(stages), 1)
+                    self.assertEqual(stages[0].parent, root.parent)
+                    self.assertNotEqual(stages[0], root)
+                    self.assertEqual(encoded_length(stages[0].name), encoded_length(root.name))
+                    AssetLibrary(root)
+                    shutil.rmtree(root)

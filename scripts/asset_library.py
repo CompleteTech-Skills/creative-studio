@@ -244,6 +244,14 @@ def sqlite_file_uri(path: PurePath) -> str:
     return uri
 
 
+def _stage_prefix(name: str) -> str:
+    """Pad long stage prefixes so SQLite checks the destination's encoded length."""
+    target = len(name.encode('utf-16-le')) // 2 if os.name == 'nt' else len(os.fsencode(name))
+    prefix = '.library-'
+    # tempfile.mkdtemp appends an 8-character ASCII random suffix.
+    return prefix + 'x' * max(0, target - len(prefix) - 8)
+
+
 class AssetLibrary:
     """Canonical v1 registry; exact references never silently select latest.
 
@@ -259,7 +267,8 @@ class AssetLibrary:
             if create:
                 if destination.exists() or destination.is_symlink():
                     _fail('ROOT', 'Library creation requires a new directory.')
-                self.root = Path(tempfile.mkdtemp(prefix='.library-', dir=destination.parent))
+                self.root = Path(tempfile.mkdtemp(prefix=_stage_prefix(destination.name),
+                                                  dir=destination.parent))
             else:
                 self.root = destination
         except RigError:
