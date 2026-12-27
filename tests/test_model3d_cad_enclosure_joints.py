@@ -47,8 +47,21 @@ class SnapFitTests(unittest.TestCase):
 
     def test_equal_yield_is_accepted(self):
         params = self.parameters()
-        _, result = cantilever_snap_fit(**params)
-        params['yield_strain'] = result['strain']
+        params['tip_width'] = params['root_width']
+        # Independently calculated uniform-beam limit: 1.5*d*t/L**2.
+        params['yield_strain'] = .0075
+        self.assertTrue(cantilever_snap_fit(**params)[1]['within_yield'])
+        params['yield_strain'] = .007499999999999
+        with self.assertRaisesRegex(ValueError, 'strain.*yield'):
+            cantilever_snap_fit(**params)
+
+    def test_tapered_near_yield_is_not_accepted_by_tolerance(self):
+        params = self.parameters()
+        # For tip/root = 1/2, J = ln(4)-1; this is below the true strain.
+        params['yield_strain'] = .006471748623904
+        with self.assertRaisesRegex(ValueError, 'strain.*yield'):
+            cantilever_snap_fit(**params)
+        params['yield_strain'] = .006471748623906
         self.assertTrue(cantilever_snap_fit(**params)[1]['within_yield'])
 
     def test_invalid_dimensions_and_numbers(self):

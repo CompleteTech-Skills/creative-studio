@@ -4,6 +4,7 @@ Coordinates are meters, with the fixed root at x=0, beam thickness along Y,
 width along Z, and the insertion ramp approaching the free end in +X.
 """
 import math
+from decimal import Decimal, localcontext
 
 import numpy as np
 
@@ -29,6 +30,34 @@ def _compliance_integral(taper):
     if taper < 0.1:
         return sum(2 * taper**n / ((n+1)*(n+2)*(n+3)) for n in range(16))
     return (-taper + 1.5*taper*taper - (1-taper)**2 * math.log1p(-taper)) / taper**3
+
+
+def _exceeds_yield_precise(length, root_width, tip_width, thickness, deflection, yield_strain):
+    # Recompute close comparisons from the decimal representations of the inputs,
+    # without magnifying floating-point rounding in the beam formula.
+    with localcontext() as context:
+        context.prec = 60
+        length, root, tip, thickness, deflection, limit = (
+            Decimal(str(value)) for value in
+            (length, root_width, tip_width, thickness, deflection, yield_strain)
+        )
+        taper = 1 - tip / root
+        if tip == root:
+            return 3 * deflection * thickness > 2 * limit * length**2
+        if taper < Decimal('0.1'):
+            integral = Decimal(0)
+            power = Decimal(1)
+            for n in range(100):
+                term = 2 * power / ((n + 1) * (n + 2) * (n + 3))
+                updated = integral + term
+                if updated == integral:
+                    break
+                integral = updated
+                power *= taper
+        else:
+            integral = (-taper + Decimal('1.5') * taper**2
+                        - (1 - taper)**2 * (1 - taper).ln()) / taper**3
+        return deflection * thickness > limit * 2 * length**2 * integral
 
 
 def cantilever_snap_fit(*, length, root_width, tip_width, thickness,
@@ -68,7 +97,11 @@ def cantilever_snap_fit(*, length, root_width, tip_width, thickness,
         raise ValueError('chamfer_length must be less than length')
     taper = 1 - tip_width / root_width
     strain = (deflection / length) * (thickness / length) / (2 * _compliance_integral(taper))
-    if not math.isfinite(strain) or strain > yield_strain:
+    exceeds = strain > yield_strain
+    if math.isfinite(strain) and math.isclose(strain, yield_strain, rel_tol=1e-12):
+        exceeds = _exceeds_yield_precise(length, root_width, tip_width, thickness,
+                                        deflection, yield_strain)
+    if not math.isfinite(strain) or exceeds:
         raise ValueError(f'bending strain {strain:g} exceeds yield strain {yield_strain:g}')
 
     shoulder = length - chamfer_length
