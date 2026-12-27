@@ -14,9 +14,9 @@ interpretation preserves the caller's explicit fallback decision.
 
 The caller writes the returned report with the repository's atomic writer, records its actual hash and byte count as `result.verification.evidence`, and then assigns `result.verification.verifier` from the report and status `passed`. Only then may the caller mark the result complete. Publication and transaction ownership remain with the job controller.
 
-The verifier hashes each image into a private temporary file before decoding it. Each copy retains one block bounded by the image memory budget and 1 MiB. The storage budget separately limits the total captured bytes. Scratch storage exhaustion reports `storage-exhaustion` with a redacted path.
+The verifier hashes each image into a private temporary file before decoding it. Each copy retains one block bounded by the image memory budget and 64 KiB. The storage budget separately limits the total captured bytes. Scratch storage exhaustion reports `storage-exhaustion` with a redacted path.
 
-PNG verification uses a real pypng decoder after signature, chunk CRC/order, bounded zlib expansion and complete-file checks. RGB/RGBA 8- and 16-bit noninterlaced frames are supported; animated PNG, unsupported critical chunks, truncated data and trailing bytes reject. Empty consecutive IDAT chunks after zlib end-of-stream are accepted; any nonempty trailing compressed data rejects. All IDAT chunks must form one consecutive run: an intervening ancillary chunk ends that run, and any later IDAT (including an empty one) rejects. PNG color-key transparency (`tRNS`) is explicitly unsupported and rejects before verification or preview decoding can treat the pixels as opaque; transparent frames must use explicit RGBA samples. Sixteen-bit samples remain sixteen-bit through decoding. EXR verification accepts only format-version-2, single-part, non-deep scanline images, with optional long names. Before constructing the native OpenEXR decoder, it checks the captured file's magic/version/flags and bounded header. Multipart, deep/non-image and all tiled images (including single-level, mipmap and ripmap variants), unknown flags/versions, non-scanline storage attributes and tile descriptions reject. Storage attributes are checked even when the file's flags are inconsistent. Header traversal is capped at the smaller of the caller's memory budget and 1 MiB, with bounded name lengths and attribute sizes; malformed or duplicate attributes reject. The independent OpenEXR decoder then verifies every admitted channel, dimensions, HALF/FLOAT precision, full-resolution sampling and finite pixel values. Both `dataWindow` and `displayWindow` must be exactly `(0, 0)` through `(width - 1, height - 1)` for the requested resolution. Cropped frames, larger display canvases and nonzero origins reject; the preview API therefore never discards supported frame placement. Color outputs require RGB and the requested alpha; depth uses a scalar channel, while normals require vector channels. Pixel statistics retain values above one in HDR images. Missing optional decoders fail explicitly.
+PNG verification uses a real pypng decoder after signature, chunk CRC/order, bounded zlib expansion and complete-file checks. RGB/RGBA 8- and 16-bit noninterlaced frames are supported; animated PNG, unsupported critical chunks, unsupported ancillary chunks (including extension or nested-container layouts such as `oFFs`, `pCAL`, `sCAL`, `sTER` and `eXIf`), misplaced/duplicate/malformed ancillary metadata (such as `gAMA` after `IDAT`, `hIST` without `PLTE`, conflicting `sRGB` and `iCCP`, `tEXt` without a NUL keyword separator, `sPLT` without a complete palette entry or with increasing entry frequencies, `iTXt` with an invalid BCP 47 language tag, `iCCP` whose decompressed payload is not a structurally valid RGB ICC profile matching its declared size within budget, or invalid fields/keywords/UTF-8/zlib payloads in supported core ancillary chunks `cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, `cICP`, `mDCV`, `cLLI`, `bKGD`, `pHYs`, `sPLT`, `tIME`, `tEXt`, `zTXt` and `iTXt`), truncated data and trailing bytes reject. `iTXt` language tags are scanned incrementally in O(1) extra state. Empty consecutive IDAT chunks after zlib end-of-stream are accepted; any nonempty trailing compressed data rejects. All IDAT chunks must form one consecutive run: an intervening ancillary chunk ends that run, and any later IDAT (including an empty one) rejects. PNG color-key transparency (`tRNS`) is explicitly unsupported and rejects before verification or preview decoding can treat the pixels as opaque; transparent frames must use explicit RGBA samples. Sixteen-bit samples remain sixteen-bit through decoding. EXR verification accepts only format-version-2, single-part, non-deep scanline images, with optional long names. Before constructing the native OpenEXR decoder, it checks the captured file's magic/version/flags and bounded header. Multipart, deep/non-image and all tiled images (including single-level, mipmap and ripmap variants), unknown flags/versions, non-scanline storage attributes and tile descriptions reject. Storage attributes are checked even when the file's flags are inconsistent. Header traversal caps encoded bytes and Python header working memory (retained custom names, per-channel metadata, list and duplicate-name set growth before insertion regardless of attribute order, and temporary decode buffers) at the smaller of the caller's memory budget and 1 MiB, caps the total attribute count at 1,024, validates large strings and string vectors incrementally in bounded blocks, and rejects malformed or duplicate attributes. Header-only state (custom attribute names and sets) is released before scanline verification begins, and retained channel metadata storage is deducted from the remaining per-chunk workspace budget. The independent OpenEXR decoder then verifies every admitted channel, dimensions, HALF/FLOAT precision, full-resolution sampling and finite pixel values. Both `dataWindow` and `displayWindow` must be exactly `(0, 0)` through `(width - 1, height - 1)` for the requested resolution. Cropped frames, larger display canvases and nonzero origins reject; the preview API therefore never discards supported frame placement. Color outputs require RGB and the requested alpha; depth uses a scalar channel, while normals require vector channels. Pixel statistics retain values above one in HDR images. Missing optional decoders fail explicitly.
 
 Install optional verifier dependencies alongside the existing 3D dependencies:
 
@@ -66,15 +66,15 @@ unexecuted status does not describe the later local decoder-admission correction
 That correction passed 29 focused verifier tests and all 88 Render3D tests with
 OpenEXR 3.5.4 and pypng 0.20220715.0 on Linux, without skips. These are synthetic
 PNG/EXR decoding and local contract tests, not Blender, GPU or production runs.
-The archive integration uses the replacement verifier from PR #534. Run the
-Render3D test group with `requirements-render3d-test.txt` installed:
-
-```bash
-python -m unittest discover -s tests -p 'test_render3d_*.py'
-```
-
-Issue #93, semantic rendering acceptance and controller-enforced native memory
-limits remain separate work.
+The focused hosted workflow is
+`.github/workflows/render3d-verification.yml`, using
+`requirements-render3d-test.txt` on the repository's Linux workers.
+It requires nonempty suites from `test_render3d_verify.py`,
+`test_render3d_verify_codec_consumption.py` and
+`test_render3d_codec_compatibility.py` with zero skips.
+Only a retained hosted result on the corrected commit can establish that run's
+outcome. This change does not close issue #93, establish broader rendering or
+semantic acceptance, or replace controller-enforced native memory limits.
 
 Image capture accepts active directory capabilities through the existing
 no-follow payload reader. PNG empty trailing IDAT support is preserved. The EXR
@@ -128,7 +128,17 @@ full-resolution sampling, and valid channel metadata. It applies the existing
 four-byte-per-decoded-sample estimate, or the stricter eight-byte preview
 estimate, before native construction. The encoded field layout follows the
 upstream [OpenEXR channel-list layout](https://openexr.com/en/latest/OpenEXRFileLayout.html#attribute-type-layouts).
-Native decoding retains its independent channel checks. The 1 MiB header cap
+Native decoding retains its independent channel checks.
+
+Header names, channel names and string values must be valid UTF-8. Preflight
+checks fixed attribute sizes, vector boundaries, required scanline metadata,
+enumerated values and any declared chunk count. It accepts ordinary string,
+numeric, vector, matrix, box, timecode, keycode and chromaticity metadata.
+Unknown attribute layouts and embedded previews (even under custom names)
+return `unsupported-feature`. OpenEXR 3.5.4 can terminate the process when
+its legacy Python reader converts a preview, even for a valid preview.
+The controller must enforce time limits for decoding, including DWA.
+The 1 MiB header cap
 and complete-file chunk accounting remain in force. These are admission and
 sample-size checks; no native allocator or peak-RSS bound was measured.
 
@@ -186,9 +196,14 @@ acceptance.
 ## Captured PNG extent and result-file materialization
 
 PNG admission updates CRCs incrementally from the chunk type and payload.
-During IDAT admission the input block, bounded inflate output and possible
-unconsumed input suffix share the working budget. Admission releases each
-payload before reading the next. The pixel decoder still uses its own buffers.
+IDAT admission reserves 64 KiB for zlib state, two copies of the bounded
+inflate output including its extra byte, and space for both an input block
+and a possible unconsumed suffix. Input blocks are capped at 64 KiB.
+The verifier releases this inflater before running pypng. Its separate
+decoder estimate includes adjacent compressed chunks, inflated and packed
+data, integer and float64 rows, 16-bit unpacking temporaries, reduction
+scratch and any retained preview. Small images also need decoder workspace,
+so a budget equal to the decoded sample size alone can be insufficient.
 The supported RGB/RGBA profile excludes optional suggested palettes (`PLTE`).
 
 Before reading a PNG chunk payload, the verifier checks its declared length
@@ -281,5 +296,6 @@ layered/custom DWA fixtures. Those custom layouts are not public color/depth
 admission evidence. Bounded refusal controls alter tiny native-writer fixtures
 and assert rejection before native decoder construction; they do not claim
 malformed native decoding. Native positive controls also retain advisory
-Huffman metadata and the DWA deflate AC representation. The Render3D test group
-includes both codec suites and the original verifier tests.
+Huffman metadata and the DWA deflate AC representation. The dedicated workflow
+requires both test modules and the original verifier suite to execute with no
+skips.

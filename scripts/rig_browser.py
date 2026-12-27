@@ -18,6 +18,18 @@ def inspected_bone(skeleton):
     return bones[1 if len(bones)>1 else 0]['id']
 
 
+def _vertex_samples(samples,mesh_id,expected_shape):
+    if not isinstance(samples,dict):return None
+    raw=samples.get(mesh_id)
+    if not isinstance(raw,list) or len(raw)!=expected_shape[0]:return None
+    if not all(isinstance(row,list) and len(row)==expected_shape[1]
+               and all(isinstance(value,(int,float,np.number)) and not isinstance(value,(bool,np.bool_)) for value in row)
+               for row in raw):
+        return None
+    points=np.asarray(raw,dtype=float)
+    return points if points.shape==expected_shape and np.isfinite(points).all() else None
+
+
 def verify_browser(rig,viewer,*,screenshot=None,headless=True):
     from playwright.sync_api import sync_playwright
     from rig_animation import evaluate_animation
@@ -98,18 +110,24 @@ def verify_browser(rig,viewer,*,screenshot=None,headless=True):
                 if(mesh.isMesh&&requests[id])result[id]=requests[id].map(index=>{
                     const point=mesh.position.clone();mesh.getVertexPosition(index,point);
                     mesh.localToWorld(point);return point.toArray();});});return result;}""",indices)
+            require(isinstance(reduced_vertices,dict),
+                    'RIG_BROWSER_REDUCED','Reduced-motion vertex samples are missing or invalid.')
             reduced_pose=(evaluate_animation(rig,rig.clips[reduced],0.)['pose']
                           if reduced_mode=='clip' else neutral_pose(rig.skeleton))
             reduced_native=evaluate_deformation(rig,reduced_pose);reduced_error=0.
             for mesh in rig.geometry.meshes:
-                points=np.asarray(reduced_vertices.get(mesh.id,[]),dtype=float)
                 expected=reduced_native[mesh.id]['positions'][indices[mesh.id]]
-                require(points.shape==expected.shape and np.isfinite(points).all(),
+                points=_vertex_samples(reduced_vertices,mesh.id,expected.shape)
+                require(points is not None,
                         'RIG_BROWSER_REDUCED','Reduced-motion vertex samples are missing or invalid.',asset=mesh.id)
                 reduced_error=max(reduced_error,float(np.linalg.norm(expected-points,axis=1).max()))
             require(reduced_error<=.01,'RIG_BROWSER_REDUCED','Reduced motion did not display the evaluated neutral/rest pose.',observed=reduced_error)
             stopped=page.evaluate('window.hatchReview.time');page.wait_for_timeout(120)
-            require(page.evaluate('window.hatchReview.time')==stopped,'RIG_BROWSER_REDUCED','Reduced motion did not stop playback.')
+            after_stop=page.evaluate('window.hatchReview.time')
+            require(isinstance(stopped,(int,float)) and not isinstance(stopped,bool)
+                    and isinstance(after_stop,(int,float)) and not isinstance(after_stop,bool)
+                    and after_stop==stopped,
+                    'RIG_BROWSER_REDUCED','Reduced motion did not stop playback.')
             page.uncheck('#reduced');page.select_option('#clip',selected)
             page.evaluate('window.hatchReview.evaluate(.65)')
             if screenshot:

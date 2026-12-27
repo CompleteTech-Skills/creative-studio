@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest import mock
 import zlib
@@ -34,10 +35,92 @@ def output(format='png',depth=8,alpha='straight',passes=None):
     return dict(format=format,bit_depth=depth,alpha=alpha,passes=passes or ['combined'],color_space='srgb' if format=='png' else 'linear')
 
 
+def _srgb_icc_profile(*, version=(2, 0x10, 0, 0), profile_class=b'mntr', color_space=b'RGB ',
+                      pcs=b'XYZ ', signature=b'acsp', intent=0, reserved=b'\x00' * 28,
+                      declared_size=None, extra_tags=(), drop_tags=(), dup_tag=False,
+                      misalign_first=False, overflow_first=False, trailing=b''):
+    """Build a genuine ICC v2/v4 RGB profile (or controlled invalid variant)."""
+    def pad4(data):
+        return data + b'\x00' * ((-len(data)) % 4)
+    def xyz_tag(x, y, z):
+        return b'XYZ \x00\x00\x00\x00' + struct.pack('>3i', round(x * 65536), round(y * 65536), round(z * 65536))
+    def text_tag(text):
+        return b'text\x00\x00\x00\x00' + text.encode('ascii') + b'\x00'
+    def desc_tag(text):
+        raw = text.encode('ascii') + b'\x00'
+        return b'desc\x00\x00\x00\x00' + struct.pack('>I', len(raw)) + raw + struct.pack('>IIHB', 0, 0, 0, 0) + b'\x00' * 67
+    shared_trc = pad4(b'curv\x00\x00\x00\x00' + struct.pack('>IH', 1, round(2.2 * 256)))
+    entries = [
+        (b'desc', desc_tag('sRGB')),
+        (b'cprt', text_tag('Public domain')),
+        (b'wtpt', xyz_tag(0.9642, 1.0, 0.8249)),
+        (b'rXYZ', xyz_tag(0.4361, 0.2225, 0.0139)),
+        (b'gXYZ', xyz_tag(0.3851, 0.7169, 0.0971)),
+        (b'bXYZ', xyz_tag(0.1431, 0.0606, 0.7141)),
+        (b'rTRC', shared_trc),
+        (b'gTRC', shared_trc),
+        (b'bTRC', shared_trc),
+    ]
+    entries = [(sig, data) for sig, data in entries if sig not in drop_tags] + list(extra_tags)
+    if dup_tag and entries:
+        entries.append(entries[0])
+    table_end = 132 + len(entries) * 12
+    body = bytearray()
+    table = bytearray()
+    offsets = {}
+    for index, (sig, payload) in enumerate(entries):
+        if payload not in offsets:
+            offsets[payload] = (table_end + len(body), len(payload))
+            body.extend(pad4(payload))
+        off, sz = offsets[payload]
+        if index == 0 and misalign_first:
+            off += 1
+        if index == 0 and overflow_first:
+            sz += 1000
+        table.extend(struct.pack('>4sII', sig, off, sz))
+    actual_size = table_end + len(body)
+    size = actual_size if declared_size is None else declared_size
+    header = struct.pack(
+        '>I4sBBBB4s4s4s6H4s4sI4s4s8sI3i4s16s28s',
+        size, b'\x00' * 4, *version,
+        profile_class, color_space, pcs,
+        2026, 1, 1, 0, 0, 0,
+        signature, b'\x00' * 4, 0, b'\x00' * 4, b'\x00' * 4, b'\x00' * 8,
+        intent, 0x0000f6d6, 0x00010000, 0x0000d32d,
+        b'\x00' * 4, b'\x00' * 16, reserved,
+    )
+    return header + struct.pack('>I', len(entries)) + bytes(table) + bytes(body) + trailing
+
+
+class VerificationIntegration(unittest.TestCase):
+    def test_decoder_runner(self):
+        workflow = (ROOT / '.github/workflows/render3d-verification.yml').read_text()
+        self.assertIn('runs-on: [self-hosted, linux, x64, cs-linux]', workflow)
+
+    def test_verifier_guide_link(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertLess(len(skill), 15000)
+        section = skill.split('## 3D document foundations', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('](references/render3d-verification.md)', section)
+
+    def test_all_scope_environment_documents_render3d_decoders(self):
+        contributing = (ROOT / 'CONTRIBUTING.md').read_text(encoding='utf-8')
+        all_row = next(line for line in contributing.splitlines() if '--test-scope all' in line)
+        self.assertIn('requirements-render3d-test.txt', all_row.split('|')[2])
+        requirements = (ROOT / 'requirements-render3d-test.txt').read_text(encoding='utf-8')
+        self.assertIn('-r requirements-rig-test.txt', requirements)
+        self.assertIn('OpenEXR==', requirements)
+        self.assertIn('pypng==', requirements)
+        readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('requirements-render3d-test.txt', readme)
+        delivery = (ROOT / 'scripts/verify_public_delivery.py').read_text(encoding='utf-8')
+        self.assertNotIn('test_render3d_verify', delivery)
+
+
 class EXREnvelopeAdmission(unittest.TestCase):
     """Header refusals must happen without constructing any native decoder."""
 
-    def reject_before_decoder(self, payload, message, **options):
+    def reject_before_decoder(self, payload, message, *, resolution=None, **options):
         with tempfile.TemporaryDirectory() as temporary:
             path=Path(temporary)/'envelope.exr'
             path.write_bytes(payload)
@@ -46,9 +129,37 @@ class EXREnvelopeAdmission(unittest.TestCase):
                 for decode in (verify_image,decode_image):
                     with self.subTest(decode=decode.__name__):
                         with self.assertRaisesRegex(Render3DError,message):
-                            decode(path,output=output('exr',32),resolution=[3,2],**options)
+                            decode(path,output=output('exr',32),resolution=resolution or [3,2],**options)
                 decoder.InputFile.assert_not_called()
                 decoder.File.assert_not_called()
+
+    def test_unsafe_metadata_never_reaches_native_reader(self):
+        entry = b'\xff\0' + struct.pack('<4i', 2, 0, 1, 1) + b'\0'
+        preview = struct.pack('<II4B', 1, 1, 255, 0, 0, 255)
+        for name, kind, value, message in (
+            (b'channels', b'chlist', entry, 'UTF-8'),
+            (b'\xff', b'int', bytes(4), 'UTF-8'),
+            (b'x', b'\xff', bytes(4), 'UTF-8'),
+            (b'preview', b'preview', preview, 'preview'),
+            (b'other', b'preview', preview, 'preview'),
+            (b'comments', b'string', b'\xc0', 'UTF-8'),
+            (b'views', b'stringvector', struct.pack('<i', 1)+b'\xff', 'UTF-8'),
+            (b'views', b'stringvector', struct.pack('<i', -1), 'metadata'),
+            (b'views', b'stringvector', b'\xff', 'metadata'),
+            (b'x', b'floatvector', bytes(3), 'metadata'),
+            (b'x', b'box2f', bytes(15), 'metadata'),
+            (b'x', b'chlist', entry, 'unsupported'),
+            (b'x', b'unknown', b'', 'unsupported'),
+            (b'lineOrder', b'lineOrder', b'\xff', 'metadata'),
+            (b'pixelAspectRatio', b'int', bytes(4), 'metadata'),
+            (b'x', b'envmap', b'\x02', 'metadata'),
+            (b'x', b'compression', b'\xff', 'metadata'),
+            (b'x', b'keycode', bytes(28), 'metadata'),
+        ):
+            with self.subTest(name=name, kind=kind):
+                payload = (struct.pack('<II', 20000630, 2) + name + b'\0' + kind +
+                           b'\0' + struct.pack('<i', len(value)) + value + b'\0')
+                self.reject_before_decoder(payload, message)
 
     def test_unsupported_flags_and_versions_reject_before_native_constructor(self):
         # Flags from pinned OpenEXR 3.5.4 ImfVersion.h; unknown bits fail closed.
@@ -111,9 +222,25 @@ class EXREnvelopeAdmission(unittest.TestCase):
         for channels,message in cases:
             with self.subTest(message=message):
                 self.reject_before_decoder(envelope(channels),message)
-        # The same bounded header fits; its declared decoded samples do not.
-        self.reject_before_decoder(envelope(b''.join(entry(f'C{n}'.encode()) for n in range(64))+b'\x00'),
-                                   'decoded channels exceed|preview arrays exceed',memory_bytes=1500)
+        # A 64-channel header exceeds a tiny 1500-byte Python header budget before insertion.
+        sixty_four = envelope(b''.join(entry(f'C{n}'.encode()) for n in range(64))+b'\x00')
+        self.reject_before_decoder(sixty_four, 'EXR header exceeds', memory_bytes=1500)
+        # When the bounded header fits in Python memory, declared decoded samples still reject.
+        self.reject_before_decoder(sixty_four, 'decoded channels exceed|preview arrays exceed',
+                                   resolution=[64, 32], memory_bytes=100000)
+
+    def test_exr_header_attribute_cap_and_incremental_utf8_refusal(self):
+        prefix = struct.pack('<II', 20000630, 2)
+        many = b''.join(f'a{index:04x}'.encode('ascii') + b'\x00int\x00' + struct.pack('<ii', 4, index)
+                        for index in range(1025))
+        self.reject_before_decoder(prefix + many + b'\x00', 'attribute count')
+        # Invalid UTF-8 across the 4 KiB incremental block boundary and at string end.
+        for bad in (b'a' * 4095 + b'\xc3\x28' + b'a' * 100, b'a' * 4095 + b'\xe2\x82'):
+            attr = b'comment\x00string\x00' + struct.pack('<i', len(bad)) + bad
+            self.reject_before_decoder(prefix + attr + b'\x00', 'UTF-8')
+            vec = struct.pack('<i', len(bad)) + bad
+            vattr = b'views\x00stringvector\x00' + struct.pack('<i', len(vec)) + vec
+            self.reject_before_decoder(prefix + vattr + b'\x00', 'UTF-8')
 
 
 @unittest.skipUnless(DEPENDENCIES,'optional OpenEXR/pypng decoder packages unavailable')
@@ -130,6 +257,29 @@ class ImageVerification(unittest.TestCase):
         values=channels or dict(R=data,G=data,B=data,A=np.ones((2,3),dtype=dtype))
         with OpenEXR.File(header or {},values) as fixture:
             fixture.write(str(path))
+
+    def test_native_metadata_and_complete_header_refusals(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'metadata.exr'
+            self.exr(path, header={'comments': 'café', 'labels': ['left', 'right'],
+                                   'rate': 24, 'gain': 0.5, 'matrix': np.eye(4, dtype=np.float32)})
+            options = dict(output=output('exr', 32), resolution=[3, 2])
+            self.assertEqual(verify_image(path, **options)['channels']['R']['maximum'], 10)
+            self.assertEqual(decode_image(path, **options)[1]['R'][0, 1], 2)
+            original = path.read_bytes()
+            damaged = original.replace(b'A\0\x02\0\0\0', b'\xff\0\x02\0\0\0', 1)
+            self.assertNotEqual(original, damaged)
+            path.write_bytes(damaged)
+            with mock.patch.object(OpenEXR, 'InputFile') as reader:
+                with self.assertRaisesRegex(Render3DError, 'UTF-8'):
+                    verify_image(path, **options)
+                reader.assert_not_called()
+            self.exr(path, header={'preview': OpenEXR.PreviewImage(1, 1)})
+            with mock.patch.object(OpenEXR, 'InputFile') as reader:
+                with self.assertRaises(Render3DError) as error:
+                    decode_image(path, **options)
+                self.assertEqual(error.exception.report['category'], 'unsupported-feature')
+                reader.assert_not_called()
 
     def test_unverified_compressions_reject_actual_files_before_decoder(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -213,8 +363,14 @@ class ImageVerification(unittest.TestCase):
             path = Path(temporary) / 'one-pixel.png'
             with path.open('wb') as stream:
                 png.Writer(1, 1, greyscale=False, alpha=True).write(stream, [[31, 63, 95, 255]])
+            # Keep the source larger than the working budget even with
+            # space reserved for zlib and decoder scratch.
+            budget = 256 * 1024
+            text = b'tEXtComment\0' + b'a' * (budget - 12)
+            chunk = struct.pack('>I', len(text) - 4) + text + struct.pack('>I', zlib.crc32(text))
+            original = path.read_bytes()
+            path.write_bytes(original[:33] + chunk * 2 + original[33:])
             source = path.read_bytes()
-            budget = 32
             self.assertGreater(len(source), budget)
             with mock.patch.object(render3d_verify, '_image_source', observed_source):
                 report = verify_image(path, output=output(), resolution=[1, 1], memory_bytes=budget)
@@ -343,9 +499,11 @@ class ImageVerification(unittest.TestCase):
                 self.assertEqual(report['sha256'],hashlib.sha256(path.read_bytes()).hexdigest())
 
 
-    @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS system temporary paths')
-    def test_macos_temporary_paths_verify_without_following_nested_symlinks(self):
-        for directory in (None, '/tmp'):
+    @unittest.skipIf(sys.platform == 'win32', 'POSIX no-follow directory walk')
+    def test_temporary_paths_verify_without_following_nested_symlinks(self):
+        # On macOS also exercise the standard /tmp alias explicitly.
+        directories = (None, '/tmp') if sys.platform == 'darwin' else (None,)
+        for directory in directories:
             with self.subTest(directory=directory), tempfile.TemporaryDirectory(dir=directory) as temporary:
                 workspace = Path(temporary)
                 fixture = workspace / 'fixture'
@@ -434,6 +592,319 @@ class ImageVerification(unittest.TestCase):
                         with self.subTest(depth=depth,alpha=alpha,decode=decode.__name__):
                             with self.assertRaisesRegex(Render3DError,'PNG color-key transparency is unsupported'):
                                 decode(path,output=output(depth=depth,alpha=alpha),resolution=[3,2])
+
+    def test_png_ancillary_chunk_order_multiplicity_and_length(self):
+        def chunk(kind, payload):
+            return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff)
+
+        gama = chunk(b'gAMA', struct.pack('>I', 45455))
+        srgb = chunk(b'sRGB', b'\x00')
+        iccp = chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile()))
+        phys = chunk(b'pHYs', struct.pack('>IIB', 2835, 2835, 1))
+        time_chunk = chunk(b'tIME', struct.pack('>HBBBBB', 2026, 1, 1, 0, 0, 0))
+        with tempfile.TemporaryDirectory() as temporary:
+            for depth in (8, 16):
+                path = Path(temporary) / f'rgb-{depth}.png'
+                self.png(path, depth, alpha=False)
+                original = path.read_bytes()
+                opts = dict(output=output(depth=depth, alpha='opaque'), resolution=[3, 2])
+                # Legal pre-IDAT gAMA and post-IDAT tIME pass through both APIs.
+                for label, payload in (
+                    ('pre-idat-gama', original[:33] + gama + original[33:]),
+                    ('post-idat-time', original[:-12] + time_chunk + original[-12:]),
+                ):
+                    path.write_bytes(payload)
+                    for decode in (verify_image, decode_image):
+                        with self.subTest(depth=depth, case=label, decode=decode.__name__):
+                            decoded = decode(path, **opts)
+                            report = decoded[0] if decode is decode_image else decoded
+                            self.assertEqual(set(report['channels']), set('RGB'))
+                # Late gAMA and other pre-IDAT chunks after IDAT must reject.
+                invalid = (
+                    ('late-gama', original[:-12] + gama + original[-12:], 'corrupt-output', 'precede IDAT'),
+                    ('late-srgb', original[:-12] + srgb + original[-12:], 'corrupt-output', 'precede IDAT'),
+                    ('late-phys', original[:-12] + phys + original[-12:], 'corrupt-output', 'precede IDAT'),
+                    ('duplicate-gama', original[:33] + gama + gama + original[33:], 'corrupt-output', 'Duplicate PNG ancillary'),
+                    ('duplicate-time', original[:33] + time_chunk + original[33:-12] + time_chunk + original[-12:], 'corrupt-output', 'Duplicate PNG ancillary'),
+                    ('srgb-and-iccp', original[:33] + srgb + iccp + original[33:], 'corrupt-output', 'both sRGB and iCCP'),
+                    ('short-gama', original[:33] + chunk(b'gAMA', b'\x00\x00\x00') + original[33:], 'corrupt-output', 'ancillary chunk length'),
+                    ('wrong-sbit-rgb', original[:33] + chunk(b'sBIT', b'\x08\x08\x08\x08') + original[33:], 'corrupt-output', 'ancillary chunk length'),
+                    ('short-text', original[:33] + chunk(b'tEXt', b'x') + original[33:], 'corrupt-output', 'ancillary chunk length'),
+                    ('hist-without-plte', original[:33] + chunk(b'hIST', b'\x00\x01') + original[33:], 'corrupt-output', 'hIST'),
+                    ('unknown-ancillary', original[:33] + chunk(b'abCd', b'1234') + original[33:], 'unsupported-feature', 'Unsupported ancillary'),
+                    ('invalid-reserved-bit', original[:33] + chunk(b'tExt', b'a\x00b') + original[33:], 'corrupt-output', 'Invalid PNG chunk type'),
+                )
+                for label, payload, category, message in invalid:
+                    path.write_bytes(payload)
+                    for decode in (verify_image, decode_image):
+                        with self.subTest(depth=depth, case=label, decode=decode.__name__):
+                            with self.assertRaisesRegex(Render3DError, message) as caught:
+                                decode(path, **opts)
+                            self.assertEqual(caught.exception.report['category'], category)
+                            self.assertEqual(caught.exception.report['path'], 'image')
+
+    def test_png_ancillary_payload_fields_and_entry_sizes(self):
+        def chunk(kind, payload):
+            return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            for depth in (8, 16):
+                path = Path(temporary) / f'ancillary-{depth}.png'
+                self.png(path, depth, alpha=False)
+                original = path.read_bytes()
+                opts = dict(output=output(depth=depth, alpha='opaque'), resolution=[3, 2])
+                pre = lambda *chunks: original[:33] + b''.join(chunks) + original[33:]
+                post = lambda *chunks: original[:-12] + b''.join(chunks) + original[-12:]
+
+                valid_icc = _srgb_icc_profile()
+                valid_icc_v4 = _srgb_icc_profile(version=(4, 0x40, 0, 0))
+                valid_icc_lut = _srgb_icc_profile(
+                    profile_class=b'prtr',
+                    pcs=b'Lab ',
+                    drop_tags=(b'rXYZ', b'gXYZ', b'bXYZ', b'rTRC', b'gTRC', b'bTRC'),
+                    extra_tags=((b'A2B0', b'mft2\x00\x00\x00\x00' + b'\x00' * 16),),
+                )
+
+                # Valid payloads across supported core ancillary chunks must pass both APIs.
+                valid_cases = (
+                    ('valid-text-empty', post(chunk(b'tEXt', b'Author\x00'))),
+                    ('valid-text-post', post(chunk(b'tEXt', b'Comment\x00render'))),
+                    ('valid-ztxt', post(chunk(b'zTXt', b'Comment\x00\x00' + zlib.compress(b'compressed')))),
+                    ('valid-itxt-plain', post(chunk(b'iTXt', b'Title\x00\x00\x00en-US\x00Titre\x00caf\xc3\xa9'))),
+                    ('valid-itxt-compressed', post(chunk(b'iTXt', b'Title\x00\x01\x00en\x00\x00' + zlib.compress('café'.encode('utf-8'))))),
+                    ('valid-itxt-bcp47-tags', post(
+                        chunk(b'iTXt', b'A\x00\x00\x00\x00\x00empty'),
+                        chunk(b'iTXt', b'B\x00\x00\x00zh-Hans-CN\x00\x00script-region'),
+                        chunk(b'iTXt', b'C\x00\x00\x00es-419\x00\x00numeric-region'),
+                        chunk(b'iTXt', b'D\x00\x00\x00zh-cmn-Hans-CN\x00\x00extlang'),
+                        chunk(b'iTXt', b'E\x00\x00\x00sl-rozaj-biske-1994\x00\x00variants'),
+                        chunk(b'iTXt', b'F\x00\x00\x00en-US-u-ca-gregory-x-priv\x00\x00ext-priv'),
+                        chunk(b'iTXt', b'G\x00\x00\x00x-klingon\x00\x00privateuse'),
+                        chunk(b'iTXt', b'H\x00\x00\x00i-default\x00\x00irregular'),
+                        chunk(b'iTXt', b'I\x00\x00\x00en-GB-oed\x00\x00irregular2'),
+                        chunk(b'iTXt', b'J\x00\x00\x00no-bok\x00\x00regular'),
+                    )),
+                    ('valid-iccp', pre(chunk(b'iCCP', b'sRGB\x00\x00' + zlib.compress(valid_icc)))),
+                    ('valid-iccp-v4', pre(chunk(b'iCCP', b'sRGBv4\x00\x00' + zlib.compress(valid_icc_v4)))),
+                    ('valid-iccp-lut', pre(chunk(b'iCCP', b'rgbLUT\x00\x00' + zlib.compress(valid_icc_lut)))),
+                    ('valid-splt-8-and-16', pre(
+                        chunk(b'sPLT', b'p8-dec\x00\x08' + b'\xff\x00\x00\xff\x00\x0a' + b'\x00\xff\x00\xff\x00\x05' + b'\x00\x00\xff\xff\x00\x05' + b'\x00\x00\x00\xff\x00\x00'),
+                        chunk(b'sPLT', b'p8-zeros\x00\x08' + b'\xff\x00\x00\xff\x00\x00' * 3),
+                        chunk(b'sPLT', b'p16-dec\x00\x10' + (b'\x00' * 8 + b'\xff\xff') + (b'\x00' * 8 + b'\x00\x05') + (b'\x00' * 8 + b'\x00\x05') + (b'\x00' * 8 + b'\x00\x00')),
+                        chunk(b'sPLT', b'p16-zeros\x00\x10' + b'\x00' * 30),
+                    )),
+                    ('valid-chrm-sbit-bkgd-cicp-mdcv-clli-time', pre(
+                        chunk(b'cHRM', struct.pack('>8I', 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000)),
+                        chunk(b'sBIT', bytes((depth, depth, depth))),
+                        chunk(b'bKGD', struct.pack('>3H', 0, (1 << depth) - 1, 1)),
+                        chunk(b'cICP', bytes((1, 13, 0, 1))),
+                        chunk(b'mDCV', struct.pack('>8H2I', 34000, 16000, 13250, 34500, 7500, 3000, 15635, 16450, 10000000, 50)),
+                        chunk(b'cLLI', struct.pack('>2I', 10000000, 4000000)),
+                    )[:-12] + chunk(b'tIME', struct.pack('>HBBBBB', 2024, 2, 29, 23, 59, 60)) + original[-12:]),
+                )
+                for label, payload in valid_cases:
+                    path.write_bytes(payload)
+                    for decode in (verify_image, decode_image):
+                        with self.subTest(depth=depth, case=label, decode=decode.__name__):
+                            decoded = decode(path, **opts)
+                            report = decoded[0] if decode is decode_image else decoded
+                            self.assertEqual(set(report['channels']), set('RGB'))
+
+                # Malformed ancillary payloads (including tEXt without NUL and
+                # 3-byte sPLT without an entry) must reject in both APIs.
+                invalid_cases = (
+                    ('text-no-nul-post', post(chunk(b'tEXt', b'ab')), 'corrupt-output'),
+                    ('text-no-nul-pre', pre(chunk(b'tEXt', b'ab')), 'corrupt-output'),
+                    ('text-empty-keyword', post(chunk(b'tEXt', b'\x00value')), 'corrupt-output'),
+                    ('text-leading-space-keyword', post(chunk(b'tEXt', b' Key\x00value')), 'corrupt-output'),
+                    ('text-double-space-keyword', post(chunk(b'tEXt', b'A  B\x00value')), 'corrupt-output'),
+                    ('text-long-keyword', post(chunk(b'tEXt', b'k' * 80 + b'\x00v')), 'corrupt-output'),
+                    ('text-nul-in-value', post(chunk(b'tEXt', b'Key\x00a\x00b')), 'corrupt-output'),
+                    ('splt-three-bytes', pre(chunk(b'sPLT', b'a\x00\x08')), 'corrupt-output'),
+                    ('splt-no-entry-16', pre(chunk(b'sPLT', b'a\x00\x10' + b'\x00' * 6)), 'corrupt-output'),
+                    ('splt-partial-entry-8', pre(chunk(b'sPLT', b'a\x00\x08' + b'\x00' * 7)), 'corrupt-output'),
+                    ('splt-bad-depth', pre(chunk(b'sPLT', b'a\x00\x04' + b'\x00' * 6)), 'corrupt-output'),
+                    ('splt-no-nul', pre(chunk(b'sPLT', b'abcdefghi')), 'corrupt-output'),
+                    ('splt-duplicate-name', pre(
+                        chunk(b'sPLT', b'dup\x00\x08' + b'\x00' * 6),
+                        chunk(b'sPLT', b'dup\x00\x08' + b'\x00' * 6),
+                    ), 'corrupt-output'),
+                    ('splt-8-increasing', pre(
+                        chunk(b'sPLT', b'inc8\x00\x08' + b'\xff\x00\x00\xff\x00\x01' + b'\x00\xff\x00\xff\x00\x02'),
+                    ), 'corrupt-output'),
+                    ('splt-8-zero-then-one', pre(
+                        chunk(b'sPLT', b'inc8z\x00\x08' + b'\xff\x00\x00\xff\x00\x00' + b'\x00\xff\x00\xff\x00\x01'),
+                    ), 'corrupt-output'),
+                    ('splt-8-late-increase', pre(
+                        chunk(b'sPLT', b'inc8l\x00\x08' + b'\xff\x00\x00\xff\x00\x0a' + b'\x00\xff\x00\xff\x00\x05' + b'\x00\x00\xff\xff\x00\x06'),
+                    ), 'corrupt-output'),
+                    ('splt-16-increasing', pre(
+                        chunk(b'sPLT', b'inc16\x00\x10' + (b'\x00' * 8 + b'\x00\x01') + (b'\x00' * 8 + b'\x00\x02')),
+                    ), 'corrupt-output'),
+                    ('splt-16-zero-then-one', pre(
+                        chunk(b'sPLT', b'inc16z\x00\x10' + (b'\x00' * 8 + b'\x00\x00') + (b'\x00' * 8 + b'\x00\x01')),
+                    ), 'corrupt-output'),
+                    ('splt-16-late-increase', pre(
+                        chunk(b'sPLT', b'inc16l\x00\x10' + (b'\x00' * 8 + b'\x00\x0a') + (b'\x00' * 8 + b'\x00\x05') + (b'\x00' * 8 + b'\x00\x06')),
+                    ), 'corrupt-output'),
+                    ('ztxt-no-nul', post(chunk(b'zTXt', b'abcd')), 'corrupt-output'),
+                    ('ztxt-bad-method', post(chunk(b'zTXt', b'a\x00\x01' + zlib.compress(b'x'))), 'corrupt-output'),
+                    ('ztxt-corrupt-zlib', post(chunk(b'zTXt', b'a\x00\x00notzlib')), 'corrupt-output'),
+                    ('ztxt-trailing-zlib', post(chunk(b'zTXt', b'a\x00\x00' + zlib.compress(b'x') + b'z')), 'corrupt-output'),
+                    ('ztxt-nul-in-text', post(chunk(b'zTXt', b'a\x00\x00' + zlib.compress(b'a\x00b'))), 'corrupt-output'),
+                    ('itxt-no-nuls', post(chunk(b'iTXt', b'abcdef')), 'corrupt-output'),
+                    ('itxt-bad-flag', post(chunk(b'iTXt', b'a\x00\x02\x00\x00\x00')), 'corrupt-output'),
+                    ('itxt-bad-method', post(chunk(b'iTXt', b'a\x00\x01\x01\x00\x00' + zlib.compress(b'x'))), 'corrupt-output'),
+                    ('itxt-bad-lang', post(chunk(b'iTXt', b'a\x00\x00\x00-en\x00\x00x')), 'corrupt-output'),
+                    ('itxt-numeric-primary-lang', post(chunk(b'iTXt', b'a\x00\x00\x00123\x00\x00x')), 'corrupt-output'),
+                    ('itxt-numeric-primary-subtag', post(chunk(b'iTXt', b'a\x00\x00\x00123-en\x00\x00x')), 'corrupt-output'),
+                    ('itxt-trailing-newline-lang', post(chunk(b'iTXt', b'a\x00\x00\x00en\n\x00\x00x')), 'corrupt-output'),
+                    ('itxt-bare-x-lang', post(chunk(b'iTXt', b'a\x00\x00\x00x\x00\x00x')), 'corrupt-output'),
+                    ('itxt-single-letter-lang', post(chunk(b'iTXt', b'a\x00\x00\x00a\x00\x00x')), 'corrupt-output'),
+                    ('itxt-trailing-dash-lang', post(chunk(b'iTXt', b'a\x00\x00\x00en-\x00\x00x')), 'corrupt-output'),
+                    ('itxt-double-dash-lang', post(chunk(b'iTXt', b'a\x00\x00\x00en--US\x00\x00x')), 'corrupt-output'),
+                    ('itxt-empty-ext-lang', post(chunk(b'iTXt', b'a\x00\x00\x00en-u\x00\x00x')), 'corrupt-output'),
+                    ('itxt-dup-singleton-lang', post(chunk(b'iTXt', b'a\x00\x00\x00en-u-ca-U-nu\x00\x00x')), 'corrupt-output'),
+                    ('itxt-region-before-script', post(chunk(b'iTXt', b'a\x00\x00\x00en-US-Latn\x00\x00x')), 'corrupt-output'),
+                    ('itxt-bad-utf8-plain', post(chunk(b'iTXt', b'a\x00\x00\x00\x00\x00\xff')), 'corrupt-output'),
+                    ('itxt-bad-utf8-compressed', post(chunk(b'iTXt', b'a\x00\x01\x00\x00\x00' + zlib.compress(b'\xff'))), 'corrupt-output'),
+                    ('iccp-bad-method', pre(chunk(b'iCCP', b's\x00\x01' + zlib.compress(valid_icc))), 'corrupt-output'),
+                    ('iccp-empty-profile', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(b''))), 'corrupt-output'),
+                    ('iccp-seven-byte-profile', pre(chunk(b'iCCP', b'sRGB\x00\x00' + zlib.compress(b'profile'))), 'corrupt-output'),
+                    ('iccp-gray-profile', pre(chunk(b'iCCP', b'g\x00\x00' + zlib.compress(_srgb_icc_profile(color_space=b'GRAY')))), 'corrupt-output'),
+                    ('iccp-cmyk-profile', pre(chunk(b'iCCP', b'c\x00\x00' + zlib.compress(_srgb_icc_profile(color_space=b'CMYK')))), 'corrupt-output'),
+                    ('iccp-bad-signature', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(signature=b'xxxx')))), 'corrupt-output'),
+                    ('iccp-bad-version', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(version=(3, 0, 0, 0))))), 'corrupt-output'),
+                    ('iccp-bad-class', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(profile_class=b'link')))), 'corrupt-output'),
+                    ('iccp-bad-pcs', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(pcs=b'RGB ')))), 'corrupt-output'),
+                    ('iccp-bad-intent', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(intent=4)))), 'corrupt-output'),
+                    ('iccp-nonzero-reserved', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(reserved=b'\x01' + b'\x00' * 27)))), 'corrupt-output'),
+                    ('iccp-size-mismatch-short', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(declared_size=len(valid_icc) + 4)))), 'corrupt-output'),
+                    ('iccp-size-mismatch-trailing', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(trailing=b'\x00\x00\x00\x00')))), 'corrupt-output'),
+                    ('iccp-dup-tag', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(dup_tag=True)))), 'corrupt-output'),
+                    ('iccp-misaligned-tag', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(misalign_first=True)))), 'corrupt-output'),
+                    ('iccp-overflow-tag', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(overflow_first=True)))), 'corrupt-output'),
+                    ('iccp-missing-required-tag', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(_srgb_icc_profile(drop_tags=(b'wtpt',))))), 'corrupt-output'),
+                    ('iccp-corrupt-zlib', pre(chunk(b'iCCP', b's\x00\x00garbage')), 'corrupt-output'),
+                    ('gama-zero', pre(chunk(b'gAMA', struct.pack('>I', 0))), 'corrupt-output'),
+                    ('chrm-zero-wy', pre(chunk(b'cHRM', struct.pack('>8I', 31270, 0, 64000, 33000, 30000, 60000, 15000, 6000))), 'corrupt-output'),
+                    ('srgb-bad-intent', pre(chunk(b'sRGB', b'\x04')), 'corrupt-output'),
+                    ('sbit-zero', pre(chunk(b'sBIT', bytes((0, depth, depth)))), 'corrupt-output'),
+                    ('sbit-exceeds-depth', pre(chunk(b'sBIT', bytes((depth + 1, depth, depth)))), 'corrupt-output'),
+                    ('phys-bad-unit', pre(chunk(b'pHYs', struct.pack('>IIB', 2835, 2835, 2))), 'corrupt-output'),
+                    ('cicp-bad-matrix', pre(chunk(b'cICP', bytes((1, 13, 1, 1)))), 'corrupt-output'),
+                    ('cicp-bad-range', pre(chunk(b'cICP', bytes((1, 13, 0, 2)))), 'corrupt-output'),
+                    ('mdcv-bad-luminance', pre(chunk(b'mDCV', struct.pack('>8H2I', 34000, 16000, 13250, 34500, 7500, 3000, 15635, 16450, 10, 50))), 'corrupt-output'),
+                    ('clli-fall-gt-cll', pre(chunk(b'cLLI', struct.pack('>2I', 100, 200))), 'corrupt-output'),
+                    ('time-bad-month', post(chunk(b'tIME', struct.pack('>HBBBBB', 2026, 13, 1, 0, 0, 0))), 'corrupt-output'),
+                    ('time-nonleap-feb29', post(chunk(b'tIME', struct.pack('>HBBBBB', 2026, 2, 29, 0, 0, 0))), 'corrupt-output'),
+                    ('time-bad-second', post(chunk(b'tIME', struct.pack('>HBBBBB', 2026, 1, 1, 0, 0, 61))), 'corrupt-output'),
+                    ('unsupported-exif', post(chunk(b'eXIf', b'II*\x00\x08\x00\x00\x00')), 'unsupported-feature'),
+                    ('unsupported-offs', pre(chunk(b'oFFs', struct.pack('>iiB', 0, 0, 0))), 'unsupported-feature'),
+                    ('unsupported-pcal', pre(chunk(b'pCAL', b'a\x00' + b'\x00' * 13)), 'unsupported-feature'),
+                    ('unsupported-scal', pre(chunk(b'sCAL', b'\x011\x001')), 'unsupported-feature'),
+                    ('unsupported-ster', pre(chunk(b'sTER', b'\x00')), 'unsupported-feature'),
+                )
+                if depth == 8:
+                    invalid_cases += (('bkgd-exceeds-8bit', pre(chunk(b'bKGD', struct.pack('>3H', 256, 0, 0))), 'corrupt-output'),)
+                for label, payload, category in invalid_cases:
+                    path.write_bytes(payload)
+                    for decode in (verify_image, decode_image):
+                        with self.subTest(depth=depth, case=label, decode=decode.__name__):
+                            with self.assertRaises(Render3DError) as caught:
+                                decode(path, **opts)
+                            self.assertEqual(caught.exception.report['category'], category)
+                            self.assertEqual(caught.exception.report['path'], 'image')
+
+                # Decompression bombs in zTXt and iCCP must reject within memory_bytes.
+                iccp_bomb = pre(chunk(b'iCCP', b'sRGB\x00\x00' + zlib.compress(
+                    _srgb_icc_profile(declared_size=512 * 1024, trailing=b'\x00' * (512 * 1024 - len(valid_icc))))))
+                for label, bomb in (
+                    ('ztxt-bomb', post(chunk(b'zTXt', b'Comment\x00\x00' + zlib.compress(b'a' * (512 * 1024))))),
+                    ('iccp-bomb', iccp_bomb),
+                ):
+                    path.write_bytes(bomb)
+                    for decode in (verify_image, decode_image):
+                        with self.subTest(depth=depth, case=label, decode=decode.__name__):
+                            with self.assertRaises(Render3DError) as caught:
+                                decode(path, memory_bytes=256 * 1024, **opts)
+                            self.assertEqual(caught.exception.report['category'], 'system-memory')
+                            self.assertEqual(caught.exception.report['path'], 'image')
+
+            # Long private-use BCP 47 iTXt tag (~98 KiB) must validate in bounded memory.
+            long_path = Path(temporary) / 'itxt-long-private.png'
+            self.png(long_path, 8, alpha=False)
+            original = long_path.read_bytes()
+            long_tag = b'x' + b'-a' * 50000
+            long_png = original[:33] + chunk(b'iTXt', b'Title\x00\x00\x00' + long_tag + b'\x00\x00ok') + original[33:]
+            long_path.write_bytes(long_png)
+            budget = 256 * 1024
+            opts = dict(output=output(depth=8, alpha='opaque'), resolution=[3, 2], memory_bytes=budget)
+            for decode in (verify_image, decode_image):
+                decode(long_path, **opts)
+                tracemalloc.start()
+                try:
+                    baseline, _ = tracemalloc.get_traced_memory()
+                    decoded = decode(long_path, **opts)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                report = decoded[0] if decode is decode_image else decoded
+                self.assertEqual(set(report['channels']), set('RGB'))
+                self.assertLessEqual(peak - baseline, budget)
+
+    def test_policy_and_option_errors_preserve_sanitized_diagnostic_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / 'private-policy-dir'
+            folder.mkdir()
+            rgb = folder / 'private-rgb.png'
+            self.png(rgb, alpha=False)
+            rgba = folder / 'private-rgba.png'
+            self.png(rgba, alpha=True)
+            depth_exr = folder / 'private-depth.exr'
+            self.exr(depth_exr, channels={'Z': np.full((2, 3), -1.0, dtype=np.float32)})
+            normal_exr = folder / 'private-normal.exr'
+            self.exr(normal_exr, channels={name: np.full((2, 3), 2.0, dtype=np.float32) for name in 'RGB'})
+            cases = (
+                ('rgb-missing-alpha', rgb, dict(output=output(alpha='straight'), resolution=[3, 2]), 'corrupt-output'),
+                ('opaque-transparent', rgba, dict(output=output(alpha='opaque'), resolution=[3, 2]), 'corrupt-output'),
+                ('negative-depth', depth_exr, dict(output=output('exr', 32, passes=['depth']), resolution=[3, 2], pass_name='depth'), 'corrupt-output'),
+                ('out-of-range-normal', normal_exr, dict(output=output('exr', 32, passes=['normal']), resolution=[3, 2], pass_name='normal'), 'corrupt-output'),
+                ('invalid-pass-option', rgb, dict(output=output(), resolution=[3, 2], pass_name='depth'), 'invalid-input'),
+                ('invalid-budget-option', rgb, dict(output=output(), resolution=[3, 2], max_bytes=0), 'invalid-input'),
+            )
+            for label, path, kwargs, category in cases:
+                for decode in (verify_image, decode_image):
+                    with self.subTest(case=label, decode=decode.__name__):
+                        with self.assertRaises(Render3DError) as caught:
+                            decode(path, **kwargs)
+                        report = caught.exception.report
+                        self.assertEqual(report['category'], category)
+                        self.assertEqual(report['path'], 'image')
+                        self.assertNotIn('private-', json.dumps(report))
+
+            # Full-result post-decode failure must report the canonical frame path.
+            request, result, root, snapshot, backend = self.scene_result(Path(temporary))
+            second = root / 'frames/000001.png'
+            self.png(second, alpha=False)
+            second_bytes = second.read_bytes()
+            bad_result = deepcopy(result)
+            bad_result['images'][1]['file'].update(
+                bytes=len(second_bytes),
+                sha256=hashlib.sha256(second_bytes).hexdigest(),
+            )
+            with self.assertRaises(Render3DError) as caught:
+                verify_result(request, bad_result, root, snapshot_root=snapshot, expected_backend=backend)
+            self.assertEqual(caught.exception.report['category'], 'corrupt-output')
+            self.assertEqual(caught.exception.report['path'], 'frames/000001.png')
+
+            # Declaration mismatch also identifies the canonical frame path.
+            mismatch = deepcopy(result)
+            mismatch['images'][1]['bit_depth'] = 16
+            with self.assertRaises(Render3DError) as caught:
+                verify_result(request, mismatch, root, snapshot_root=snapshot, expected_backend=backend)
+            self.assertEqual(caught.exception.report['category'], 'corrupt-output')
+            self.assertEqual(caught.exception.report['path'], 'frames/000001.png')
 
     def test_exr_requires_matching_zero_origin_data_and_display_windows(self):
         def window(x,y,width=3,height=2):
@@ -1065,9 +1536,11 @@ class ImageVerification(unittest.TestCase):
 
         # A real one-pixel RGBA stream with ordinary PNG text chunks exactly
         # as large as the admitted pixel budget, followed by a stored zlib block.
-        memory_bytes = 32
-        text = b'Comment\x00' + b'a' * 24
+        memory_bytes = 512 * 1024
+        text = b'Comment\x00' + b'a' * (memory_bytes - 8)
         image_data = zlib.compress(bytes((0, 255, 128, 64, 255)), level=0)
+        # Empty stored blocks force multiple bounded IDAT reads.
+        image_data = image_data[:2] + b'\0\0\0\xff\xff' * 14000 + image_data[2:]
         header = struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0)
         image = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'tEXt', text) * 2
                  + chunk(b'IDAT', image_data) + chunk(b'IEND', b''))

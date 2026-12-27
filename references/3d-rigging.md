@@ -115,6 +115,8 @@ Provide landmarks with `auto --landmarks landmarks.json`:
 
 Semantic mesh region IDs can come from imported `hatchRegion` extras or a `weights --regions` JSON mapping of mesh ID to allowed deform-bone IDs. These are explicit 3D annotations. A 2D mask or image decomposition does not supply hidden 3D geometry, depth, a joint position or approval.
 
+glTF allows any JSON value in `extras`. Where a file has text, a list, `null` or a number in the place of a Hatch record (`hatchSource`, `hatchRig`, `hatchBone`) or of the whole `extras`, the import goes on as if that record were not there. Bones, meshes and morph targets without a name then get a generic one. A model is a test fixture when `hatchSource` or `hatchRig` is an object that says so, whatever the other one holds.
+
 The primary weight method diffuses segment-distance seeds over actual mesh adjacency, then prunes and normalizes influences. Segmented regions constrain candidate bones. Rigid weighting serves mechanical parts. Large or unsuitable diffusion workloads use a recorded bounded distance fallback. Manual vertex locks survive regeneration. Four influences are the portable viewer profile; native data and glTF also support an explicitly configured eight-influence profile, which requires a compatible external consumer.
 
 ## Correct and version a rig
@@ -168,7 +170,7 @@ Animation clips contain real translation/rotation/scale/morph channels, ordered 
 
 `animate --file clip.json` imports the native contract, or accepts `{id, keyframes:[{time,pose}], fps, loop, contacts, events}` authoring data. `animation-import --source file.glb` imports compatible named channels. `animation-bake --clip NAME` evaluates controls into ordinary channels. Unconstrained STEP/cubic clips retain exact interpolation. Constrained STEP clips require explicit stepped authoring instead of silently becoming linear. Baked continuous channels are resampled at the declared FPS; comparisons measure the approximation.
 
-The Python API supports masked pose layers, additive rest-relative deltas, morph mixing and aligned crossfades. Embedded root motion can accumulate between loops. World-space foot/paw contacts re-solve IK through stance intervals; contact and release events remain in the native clip. An exported GLB contains the resulting baked motion, not live contact solvers.
+The Python API supports masked pose layers, additive rest-relative deltas, morph mixing and aligned crossfades. Embedded root motion can accumulate between loops. World-space foot/paw contacts re-solve IK through stance intervals; contact and release events remain in the native clip. Each contact takes the chain's stored pole along with the character: the pole keeps its rest-pose place relative to the skeleton root through the root's travel, turn and scale, so knees and elbows keep their bend while joint and target positions remain representable. When the chain starts at the skeleton root, the pole follows only root translation, because the solver turns that root as part of the limb. A clip that leaves the root at rest uses the stored pole unchanged. Travel or turning keyed on another bone, such as the pelvis, does not move the pole. Clips made before contacts carried the pole keep their foot and hand targets, but a knee or elbow can shift by a few centimeters while the root is away from rest. Regenerate exports and build a fresh review viewer before comparing them with live playback; an unchanged rig hash does not mark older baked motion as stale. A direct `solve_ik` call still reads the stored pole, and an explicit `pole=`, as a fixed world point. To match live contacts, pass `contact_pose=pose` using the pose before any contacts were solved. This keeps small pole offsets relative to the root during the solve. An exported GLB contains the resulting baked motion, not live contact solvers.
 
 ```bash
 python scripts/rig.py retarget --source output/source-character --run-dir output/target-character --clip walk
@@ -209,6 +211,8 @@ Blender export imports the real animated GLB, retains editable armatures/vertex 
 The independent checks have separate scopes: Khronos validates glTF semantics; Blender verifies editability and independently evaluated deformation; Three.js loads the file and evaluates real skinned vertices while browser automation exercises playback/overlays. A successful self-import alone is not independent evidence.
 
 `profiles/rig-export.schema.json` is the strict version-1 contract for the receipts returned by `export_gltf` and `export_blender`. Native GLB/glTF receipts retain the output/rig hashes, mesh and channel counts, and `independently_verified: false`; a later independent validator has its own report. The native `joints` count includes every exported skeleton bone/node, including a nondeforming root; it can exceed the union of glTF `skins[].joints`. Blender receipts retain their existing application, armature, action, sample, command and hash fields, and add `schema_version: 1` and `format: "blend"`. The Blender `bones` count measures the actual imported armature. A reopened Blender receipt must contain the numerical comparison and round-trip file evidence. The Python `verify=False` option produces a creation-only receipt with `reopened: false` and no reopen comparison fields. `independent: true` identifies the external Blender reader and does not override that distinction. Schema conformance alone does not establish artifact integrity or artistic approval. Frame manifests and portable archive inventories keep their separate existing contracts.
+
+Native `.glb` exports from `export_gltf` (the default for `rig.py export`) and `export_geometry` can exceed the import size limits because other programs can read the output. When a file is over the default import limit of 256 MiB, or its JSON is over 32 MiB, the native export receipt gains `warnings` with the code that import would report, the size and the limit. The field is absent otherwise. `rig.py import` and `create_run` never accept more than 256 MiB, so use smaller images or split the model to import it as a run again. Python callers that only need to read the file can pass `load_character_model` a higher `source_bytes`, as in `limits={**DEFAULT_LIMITS, 'source_bytes': 400_000_000}`. The JSON limit is fixed.
 
 ## Review UI and visual acceptance
 
@@ -405,8 +409,48 @@ direction must exceed `1e-9` meters. An explicitly changed pole reorients a clos
 seed's existing shape, including backfolded multisegment chains with degenerate
 neighbor axes. At the equal-length two-segment fold, either solver can also
 construct the elbow along that pole from an open seed.
+For two-segment chains, the matching bend direction is taken from the first joint's measured
+perpendicular to the root-to-endpoint direction whenever that perpendicular
+exceeds its own first-order rounding, `64*eps*dot(abs(b), s)*(1 + |first segment|/reach)`,
+where `b` is that perpendicular's unit direction and each component of `s` is
+the largest absolute corresponding coordinate of the root, first joint and
+endpoint. Projecting component-wise coordinate uncertainty along the measured
+bend prevents a large transverse world translation from concealing a resolved
+bend in the other coordinates; the reach factor accounts for endpoint-direction
+conditioning. Otherwise the previous degenerate fallback is kept. A valid chain whose
+segments exceed the `1e-8` meter validity threshold can have a shorter
+perpendicular, which the solver's absolute `1e-8` meter cutoff replaced by an
+arbitrary axis. Matching poles are unchanged whenever that perpendicular exceeds
+`1e-8` meters; below it, a resolved perpendicular is now used even when shorter
+than the `1e-10` floor of ordinary direction normalisation. Chains with more
+than two segments retain the previous matching pole: FABRIK steers each joint
+around its own neighbor axis, which can differ from the root-to-endpoint axis.
 Runtime segment-length checks, joint limits, endpoint orientation, actual
 residuals and bounded convergence reporting remain authoritative.
+
+For nonclosed FABRIK chains with a short intermediate neighbor axis, a target
+and pole exactly matching the seed can retain that seed when its interior pole
+projections agree within a floating-point uncertainty bound. The bound tracks
+rounding in each coordinate through the matching pole's projection and
+normalization. The alignment test measures the scalar triple product of the
+neighbor axis, joint offset and pole offset, with roundoff bounded by the
+magnitudes of its individual products. It repeats the test with projected
+offsets from both neighbors to reduce cancellation. It also checks the supplied
+pole with an integer-scaled determinant of the four original points. This
+combines each point's contributions before bounding its rounding error and
+allows for cancellation of the two adjacent segments once per axis. Uncertainty
+in the first bend alone cannot mask a later mismatch.
+
+FABRIK runs normally if a joint or pole projection is poorly resolved, if
+the projected pole could fall below the solver's cutoff, or if the target or
+pole was edited. This can move the seed even for equal folds. Otherwise the
+solver tries constraints and endpoint orientation on a copy of the seed.
+It keeps the result only if it converges. A failed trial, including a pose
+error during orientation evaluation, leaves the full iteration budget for a
+normal solve from the original seed.
+
+The single-pole contract for unequal nested folds remains an owner design
+decision. This safeguard does not guarantee preservation for those cases.
 
 Twelve independent boundary tests exercise ordinary near-folded matching,
 small segments at large world translations, both explicit backfolded pole

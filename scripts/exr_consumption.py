@@ -70,6 +70,8 @@ class _Bits:
 
 # zlib inflate allocates a 32 KiB window and about 7 KiB of state per decoder.
 ZLIB_DECODER_STATE = 64 * 1024
+# Non-zlib chunk codecs retain Python cursor/bit-reader state alongside payload.
+CHUNK_SCRATCH = 4096
 
 
 def _inflate(data, expected, memory_bytes):
@@ -251,6 +253,9 @@ def verify_chunk(data, compression, width, height, channels, memory_bytes):
     if len(data) == raw:
         return  # Every legacy codec uses this full-size raw fallback.
     _check(len(data) > 0 and compression != 0)
+    if compression in (1, 4, 6, 7):
+        require(len(data) + CHUNK_SCRATCH <= memory_bytes,
+                'system-memory', 'EXR compressed chunk exceeds its working budget.')
     if compression == 1:
         _rle(data, raw)
     elif compression in (2, 3):

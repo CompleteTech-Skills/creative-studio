@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "kind": "pbr-material-preset",
+  "id": "reference_silver_polished",
+  "version": "1.0.0",
+  "name": "Polished silver (reference)",
+  "category": "metals",
+  "base_color_space": "linear-srgb",
+  "base_color_linear": [
+    0.9892,
+    0.984,
+    0.9778
+  ],
+  "metallic": 1,
+  "roughness": 0.1,
+  "ior": null,
+  "specular_ior_level": 0.5,
+  "subsurface": null,
+  "transmission": null,
+  "clearcoat": null,
+  "sheen": null,
+  "anisotropy": null,
+  "density_kg_m3": 10500,
+  "texture_recipe": null,
+  "agx_luminance_range": [
+    0.984,
+    0.985
+  ],
+  "evidence": {
+    "base_color_linear": {
+      "basis": "derived",
+      "references": [
+        "johnson-christy-1972"
+      ],
+      "note": "Normal-incidence reflectance from the measured n and k, weighted by the CIE 1931 2 degree observer and D65 from 380 to 780 nm in 5 nm steps, then converted to linear sRGB. Measured on evaporated films, so without tarnish or polishing marks."
+    },
+    "metallic": {
+      "basis": "convention",
+      "references": [],
+      "note": "A bare conductor."
+    },
+    "roughness": {
+      "basis": "estimated",
+      "references": [],
+      "note": "Chosen for a hand-polished surface. No measurement was used."
+    },
+    "specular_ior_level": {
+      "basis": "convention",
+      "references": [],
+      "note": "0.5 leaves the reflectance to the index of refraction."
+    },
+    "density_kg_m3": {
+      "basis": "published",
+      "references": [
+        "nist-star-silver"
+      ],
+      "note": "Listed as 10.5 g/cm3."
+    }
+  },
+  "references": [
+    {
+      "id": "johnson-christy-1972",
+      "citation": "P. B. Johnson and R. W. Christy, Optical constants of the noble metals, Phys. Rev. B 6, 4370-4379 (1972)",
+      "url": "https://doi.org/10.1103/PhysRevB.6.4370"
+    },
+    {
+      "id": "nist-star-silver",
+      "citation": "NIST STAR database, Composition of SILVER (material 47)",
+      "url": "https://physics.nist.gov/cgi-bin/Star/compos.pl?matno=047"
+    }
+  ]
+}

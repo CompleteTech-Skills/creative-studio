@@ -1,0 +1,153 @@
+{
+  "schema_version": 1,
+  "kind": "vector-puppet-rig",
+  "id": "mascot",
+  "version": "1.0.0",
+  "coordinates": {"x": "right", "y": "down", "unit": "svg-user-unit", "matrix": "svg-abcdef"},
+  "source": null,
+  "view_box": [0, 0, 200, 240],
+  "bones": [
+    {
+      "id": "body",
+      "parent": null,
+      "svg_id": "body",
+      "matrix": [1, 0, 0, 1, 0, 0],
+      "pivot": [100, 200],
+      "pivot_source": "authored"
+    },
+    {
+      "id": "head",
+      "parent": "body",
+      "svg_id": "head",
+      "matrix": [1, 0, 0, 1, 0, 0],
+      "pivot": [100, 100],
+      "pivot_source": "svg-attribute"
+    },
+    {
+      "id": "arm",
+      "parent": "body",
+      "svg_id": "arm",
+      "matrix": [0.866025, 0.5, -0.5, 0.866025, 140, 120],
+      "pivot": [0, 0],
+      "pivot_source": "svg-attribute"
+    }
+  ],
+  "paths": [
+    {
+      "id": "torso",
+      "bone": "body",
+      "svg_id": "torso",
+      "outline": [
+        {
+          "closed": true,
+          "vertices": [
+            {"point": [100, 95], "handle_in": [75.147, 95], "handle_out": [124.853, 95], "mode": "smooth"},
+            {"point": [145, 150], "handle_in": [145, 119.624], "handle_out": [145, 180.376], "mode": "smooth"},
+            {"point": [100, 205], "handle_in": [124.853, 205], "handle_out": [75.147, 205], "mode": "smooth"},
+            {"point": [55, 150], "handle_in": [55, 180.376], "handle_out": [55, 119.624], "mode": "smooth"}
+          ]
+        }
+      ],
+      "fill": {"color": "#3a7bd5", "opacity": 1, "rule": "nonzero"},
+      "stroke": {
+        "color": "#1b2a41",
+        "opacity": 1,
+        "width": 4,
+        "width_mode": "uniform",
+        "cap": "round",
+        "join": "round",
+        "miter_limit": 4
+      }
+    },
+    {
+      "id": "face",
+      "bone": "head",
+      "svg_id": "face",
+      "outline": [
+        {
+          "closed": true,
+          "vertices": [
+            {"point": [100, 15], "handle_in": [72.386, 15], "handle_out": [127.614, 15], "mode": "smooth"},
+            {"point": [150, 60], "handle_in": [150, 35.147], "handle_out": [150, 84.853], "mode": "smooth"},
+            {"point": [100, 105], "handle_in": [127.614, 105], "handle_out": [72.386, 105], "mode": "smooth"},
+            {"point": [50, 60], "handle_in": [50, 84.853], "handle_out": [50, 35.147], "mode": "smooth"}
+          ]
+        }
+      ],
+      "fill": {"color": "#f6c177", "opacity": 1, "rule": "nonzero"},
+      "stroke": {
+        "color": "#1b2a41",
+        "opacity": 1,
+        "width": 4,
+        "width_mode": "uniform",
+        "cap": "round",
+        "join": "round",
+        "miter_limit": 4
+      }
+    },
+    {
+      "id": "mouth",
+      "bone": "head",
+      "svg_id": "mouth",
+      "outline": [
+        {
+          "closed": false,
+          "vertices": [
+            {"point": [88, 72], "handle_in": [88, 72], "handle_out": [94, 76], "mode": "corner"},
+            {"point": [100, 76], "handle_in": [96, 76], "handle_out": [104, 76], "mode": "smooth"},
+            {"point": [112, 72], "handle_in": [106, 76], "handle_out": [112, 72], "mode": "corner"}
+          ]
+        }
+      ],
+      "fill": null,
+      "stroke": {
+        "color": "#1b2a41",
+        "opacity": 1,
+        "width": 3,
+        "width_mode": "fixed",
+        "cap": "round",
+        "join": "round",
+        "miter_limit": 4
+      }
+    },
+    {
+      "id": "sleeve",
+      "bone": "arm",
+      "svg_id": "sleeve",
+      "outline": [
+        {
+          "closed": true,
+          "vertices": [
+            {"point": [0, -8], "handle_in": [0, -8], "handle_out": [0, -8], "mode": "corner"},
+            {"point": [50, -6], "handle_in": [50, -6], "handle_out": [50, -6], "mode": "corner"},
+            {"point": [50, 6], "handle_in": [50, 6], "handle_out": [50, 6], "mode": "corner"},
+            {"point": [0, 8], "handle_in": [0, 8], "handle_out": [0, 8], "mode": "corner"}
+          ]
+        }
+      ],
+      "fill": {"color": "#3a7bd5", "opacity": 1, "rule": "nonzero"},
+      "stroke": null
+    }
+  ],
+  "shape_keys": [
+    {
+      "id": "smile",
+      "targets": [
+        {
+          "path": "mouth",
+          "outline": [
+            {
+              "closed": false,
+              "vertices": [
+                {"point": [84, 70], "handle_in": [84, 70], "handle_out": [88, 80], "mode": "corner"},
+                {"point": [100, 84], "handle_in": [92, 84], "handle_out": [108, 84], "mode": "smooth"},
+                {"point": [116, 70], "handle_in": [112, 80], "handle_out": [116, 70], "mode": "corner"}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "omitted_features": []
+}

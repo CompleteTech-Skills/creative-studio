@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import stat
 import struct
+import zlib
 import sys,json,tempfile,unittest,zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -575,9 +576,11 @@ class ArchiveProvenance(DeliveryFixture):
         self.assertEqual(identity['bytes'], moved.stat().st_size)
         self.assertEqual(restore_render(moved, self.root / 'restored')['decoded_frames'], 2)
 
-    @unittest.skipUnless(os.name == 'posix', 'POSIX directory descriptor publication')
     def test_publication_uses_the_held_stage_and_destination_parent(self):
         self.archive_delivery()
+        if os.name == 'nt':
+            self.check_windows_publication_holds_both_directories_during_rename()
+            return
         rename = module._rename_no_replace
         for kind in ('archive', 'restore'):
             with self.subTest(kind=kind):
@@ -623,10 +626,8 @@ class ArchiveProvenance(DeliveryFixture):
                     self.assertEqual(receipt['decoded_frames'], 2)
                     self.assertEqual((published / 'result.json').read_bytes(), self.result_path.read_bytes())
 
-    @unittest.skipUnless(os.name == 'nt', 'Windows handle publication')
-    def test_windows_publication_holds_both_directories_during_rename(self):
+    def check_windows_publication_holds_both_directories_during_rename(self):
         import atomic_windows
-        self.archive_delivery()
         for kind in ('archive', 'restore'):
             with self.subTest(kind=kind):
                 parent = self.root / kind
@@ -916,6 +917,43 @@ class Archives(DeliveryFixture):
             self.assertEqual((delivery/'frames/000000.png').read_bytes(),(root/'restored/frames/000000.png').read_bytes())
             self.assertEqual((snapshot/'snapshot.json').read_bytes(),(root/'restored/snapshot/snapshot.json').read_bytes())
             with self.assertRaises(Render3DError):restore_render(root/'film.zip',root/'restored')
+
+    def test_archive_and_restore_recheck_png_chunk_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            request, delivery, snapshot = self.delivery(root)
+            result = json.loads((delivery / 'result.json').read_bytes())
+            report = json.loads((delivery / 'verification.json').read_bytes())
+            reference = result['images'][0]['file']
+            frame = delivery / reference['path']
+            # Earlier verifiers accepted gAMA after IDAT. Keep every receipt
+            # consistent so that only fresh PNG verification can reject it.
+            data = frame.read_bytes()
+            gamma = b'gAMA' + struct.pack('>I', 45455)
+            chunk = struct.pack('>I', 4) + gamma + struct.pack('>I', zlib.crc32(gamma))
+            frame.write_bytes(data[:-12] + chunk + data[-12:])
+            reference.update(bytes=frame.stat().st_size, sha256=sha256(frame))
+            report['images'][0].update(reference)
+            report['output_bytes'] += len(chunk)
+            for ref, document in ((result['manifest'], {'images': result['images']}),
+                                  (result['verification']['evidence'], report)):
+                path = delivery / ref['path']
+                atomic_json(path, document)
+                ref.update(bytes=path.stat().st_size, sha256=sha256(path))
+            atomic_json(delivery / 'result.json', result)
+
+            with self.subTest(operation='archive'):
+                with self.assertRaisesRegex(Render3DError, 'must precede IDAT') as caught:
+                    archive_render(delivery, root / 'film.zip', request=request, snapshot_root=snapshot)
+                self.assertEqual(caught.exception.report['path'], reference['path'])
+                self.assertFalse((root / 'film.zip').exists())
+            with patch.object(module, 'verify_delivery'):
+                archive_render(delivery, root / 'legacy.zip', request=request, snapshot_root=snapshot)
+            with self.subTest(operation='restore'):
+                with self.assertRaisesRegex(Render3DError, 'must precede IDAT') as caught:
+                    restore_render(root / 'legacy.zip', root / 'restored')
+                self.assertEqual(caught.exception.report['path'], reference['path'])
+                self.assertFalse((root / 'restored').exists())
 
     def test_unlisted_traversal_and_tampering_fail_before_publication(self):
         with tempfile.TemporaryDirectory() as temporary:
