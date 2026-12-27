@@ -392,6 +392,31 @@ class DopesheetTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual({p: p.read_bytes() for p in base.iterdir()}, original)
 
+    def test_production_placement_cuts_use_shot_origin_with_or_without_clips(self):
+        placements = [
+            {'clip': 'walk@1', 'start_frame': 2, 'end_frame': 8,
+             'transition': {'kind': 'cut', 'frames': 0}},
+            {'clip': 'walk@1', 'start_frame': 8, 'end_frame': 14,
+             'transition': {'kind': 'interpolate', 'frames': 2}},
+            {'clip': 'walk@1', 'start_frame': 14, 'end_frame': 20,
+             'transition': {'kind': 'cut', 'frames': 0}},
+        ]
+        scene = {'shots': [
+            {'id': 'intro', 'duration_frames': 144},
+            {'id': 'exchange', 'duration_frames': 168},
+            {'id': 'departure', 'duration_frames': 20,
+             'instances': [{'id': 'Milo', 'clips': placements}]},
+        ]}
+        clip = {'id': 'walk', 'version': '1', 'duration_frames': 3, 'mode': 'loop',
+                'tracks': {'root': {'keys': [{'frame': 0}]}}}
+        for clips in ([], [clip]):
+            with self.subTest(loaded=bool(clips)):
+                root = ET.fromstring(ds.to_svg(ds.from_production([scene], clips)))
+                cuts = {lane.find('{*}text').text:
+                        [mark.get('data-frame') for mark in lane.findall("{*}line[@data-kind='cut']")]
+                        for lane in root.findall('{*}g')}
+                self.assertEqual(cuts, {'Cuts': ['144', '312'], 'Milo': ['314', '326']})
+
     def test_production_overlap_gap_cuts_and_escaping(self):
         scene = {'shots': [
             {'id': 'one', 'duration_frames': 20, 'instances': [

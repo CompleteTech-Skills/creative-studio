@@ -120,6 +120,8 @@ def from_production(scenes, clips=()):
             for placement in instance.get('clips', []):
                 start, end = placement['start_frame'], placement['end_frame']
                 add(lane, 'clip', origin + start, origin + end, placement['clip'])
+                if placement.get('transition', {}).get('kind') == 'cut':
+                    add(lane, 'cut', origin + start, label=placement['clip'])
                 clip = lookup.get(placement['clip'])
                 if not clip:
                     continue

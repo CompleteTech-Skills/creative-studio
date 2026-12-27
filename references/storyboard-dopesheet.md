@@ -27,7 +27,9 @@ Production shots are concatenated in scene/project order, while placements,
 instance keys, ownership changes and clip-local keys, events and contact
 intervals are offset from their respective shot and placement origins. Looped
 production clips repeat their supplied local marks and intervals within each
-placement. Shot boundaries are cuts. Animation3D sequence placement and shot
+placement. Shot boundaries appear on the Cuts lane. An explicit placement cut
+appears on the instance lane at the placement start, even in a standalone scene.
+Animation3D sequence placement and shot
 positions are already sequence-relative. The chart groups enabled
 placements by actor and layer, or by layer alone when the actor is absent.
 Overlapping placements in the same group use additional numbered rows.
