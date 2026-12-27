@@ -115,25 +115,30 @@ def interpolate(a, b, t, align_centroids=True):
     translated = (align_centroids and (y1-y0, x1-x0) == (v1-v0, u1-u0)
                   and np.array_equal(masks[0][y0:y1, x0:x1], masks[1][v0:v1, u0:u1]))
 
-    fields, colors, centers = [], [], []
-    for data, mask in zip((aa, bb), masks):
-        ys, xs = np.nonzero(mask)
-        centers.append((xs.mean(), ys.mean()))
-        # Padding supplies a background for shapes touching the canvas border.
-        padded = np.pad(mask, 1)
+    centers = [(np.nonzero(mask)[1].mean(), np.nonzero(mask)[0].mean()) for mask in masks]
+    target = tuple((1-t)*centers[0][i] + t*centers[1][i] for i in (0, 1))
+    fields, colors, offsets = [], [], []
+    for data, mask, center in zip((aa, bb), masks, centers):
+        dx, dy = (center[0]-target[0], center[1]-target[1]) if align_centroids else (0, 0)
+        # Cover every bilinear sampling neighbor, including outside the canvas.
+        # The shifts are bounded by the canvas dimensions.
+        left, right = max(1, math.ceil(-dx)), max(1, math.ceil(dx))
+        top, bottom = max(1, math.ceil(-dy)), max(1, math.ceil(dy))
+        padded = np.pad(mask, ((top, bottom), (left, right)))
         inside, _, _ = _edt(~padded, np)
         outside, ny, nx = _edt(padded, np)
         fields.append(inside - outside)
+        offsets.append((left, top))
         # Extend visible colors to transparent pixels without using hidden RGB.
-        ny, nx = ny[1:-1, 1:-1] - 1, nx[1:-1, 1:-1] - 1
+        ny = ny[top:top+h, left:left+w] - top
+        nx = nx[top:top+h, left:left+w] - left
         visible = data[:, :, 3] > 0
         colors.append(np.where(visible[:, :, None], data[:, :, :3], data[ny, nx, :3]).astype(float))
     yy, xx = np.indices((h, w), dtype=float)
-    target = tuple((1-t)*centers[0][i] + t*centers[1][i] for i in (0, 1))
     sampled_fields, sampled_colors, sampled_alpha = [], [], []
-    for field, color, center, data in zip(fields, colors, centers, (aa, bb)):
+    for field, color, center, data, (left, top) in zip(fields, colors, centers, (aa, bb), offsets):
         dx, dy = (center[0]-target[0], center[1]-target[1]) if align_centroids else (0, 0)
-        sampled_fields.append(_sample(field, xx+dx+1, yy+dy+1, -math.hypot(w, h), np))
+        sampled_fields.append(_sample(field, xx+dx+left, yy+dy+top, 0, np))
         if translated:
             sampled_alpha.append(_sample(data[:, :, 3], xx+dx, yy+dy, 0, np) / 255)
         # Clamp color samples at the canvas edge; alpha controls visibility.
@@ -144,6 +149,15 @@ def interpolate(a, b, t, align_centroids=True):
     rgb = (1-t)*sampled_colors[0] + t*sampled_colors[1]
     output = np.empty((h, w, 4), dtype=np.uint8)
     output[:, :, :3] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
-    output[:, :, 3] = np.rint(alpha * 255).astype(np.uint8)
+    if translated:
+        # Largest remainders preserve the rounded total; stable order breaks ties.
+        values = np.clip(alpha * 255, 0, 255)
+        rounded = np.floor(values)
+        count = int(np.rint(values.sum()) - rounded.sum())
+        order = np.argsort(-(values - rounded).ravel(), kind='stable')
+        rounded.flat[order[:count]] += 1
+        output[:, :, 3] = rounded.astype(np.uint8)
+    else:
+        output[:, :, 3] = np.rint(alpha * 255).astype(np.uint8)
     output[output[:, :, 3] == 0, :3] = 0
     return Image.fromarray(output, 'RGBA')

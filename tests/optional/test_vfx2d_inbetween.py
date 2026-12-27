@@ -74,6 +74,26 @@ class InbetweenTests(unittest.TestCase):
         self.assertAlmostEqual(int(alpha.sum()), 255, delta=2)
         self.assertTrue(np.all(alpha[3:5, 3:5] > 0))
 
+    def test_edge_pixel_to_larger_shape_is_symmetric(self):
+        a = Image.new('RGBA', (16, 9))
+        b = Image.new('RGBA', (16, 9))
+        a.putpixel((0, 4), (255, 0, 0, 255))
+        ImageDraw.Draw(b).rectangle((6, 0, 14, 8), fill=(255, 0, 0, 255))
+        alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[:, :, 3]
+        self.assertEqual(int(alpha[4, 3]), 255)
+        self.assertEqual(int(alpha[4, 7]), 255)
+
+    def test_diagonal_faint_translation_preserves_total_alpha(self):
+        for value in (1, 2):
+            with self.subTest(alpha=value):
+                a = Image.new('RGBA', (8, 8))
+                b = Image.new('RGBA', (8, 8))
+                a.putpixel((2, 2), (200, 20, 10, value))
+                b.putpixel((5, 5), (200, 20, 10, value))
+                result = vfx2d_inbetween.interpolate(a, b, .5)
+                self.assertEqual(int(np.asarray(result)[:, :, 3].sum()), value)
+                self.assertEqual(result.tobytes(), vfx2d_inbetween.interpolate(a, b, .5).tobytes())
+
     def test_translated_strokes_and_faint_pixels_preserve_alpha(self):
         for value in (96, 255):
             with self.subTest(alpha=value):
