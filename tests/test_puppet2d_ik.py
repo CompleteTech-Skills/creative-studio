@@ -117,6 +117,15 @@ class PlanarIKTests(unittest.TestCase):
                 result = solve_fabrik(chain, chain[0])
                 self.assert_pose(result, [100, 100, 100, 150], chain[0], 1e-5)
 
+    def test_fabrik_rotated_straight_seed_rounding(self):
+        for dx, dy, origin in ((2930, 7700, (0, 0)),
+                               (-7700, 2930, (100000, -200000))):
+            with self.subTest(direction=(dx, dy), origin=origin):
+                chain = [(origin[0] + dx*i, origin[1] + dy*i) for i in range(5)]
+                target = (origin[0] + 3.5*dx, origin[1] + 3.5*dy)
+                result = solve_fabrik(chain, target)
+                self.assert_pose(result, [math.hypot(dx, dy)]*4, target, 1e-5)
+
     def test_relative_limits_and_unreachable_pin(self):
         chain = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
         limits = [(0, 0)] * 3

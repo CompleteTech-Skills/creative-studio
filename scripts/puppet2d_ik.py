@@ -149,15 +149,23 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
     def lateral_offset(p):
         return (p[1]-root[1])*ux - (p[0]-root[0])*uy
 
-    if all(abs(lateral_offset(p)) < 1e-12 for p in points[1:-1]):
+    def lateral_roundoff(p):
+        # Subtraction of world coordinates and the two products in the cross
+        # product can each contribute rounding at their respective scales.
+        return 4 * sum(math.ulp(v) for v in
+                       (p[0], p[1], root[0], root[1],
+                        p[0]-root[0], p[1]-root[1]))
+
+    if all(abs(lateral_offset(p)) <= lateral_roundoff(p) for p in points[1:-1]):
         # Keep the last joint on its previous side of the root-to-tip line.
         # When the tip lands on that joint, the backward fallback already
         # preserves the old link direction if it points off axis.
         tip_offset = lateral_offset(points[-1])
         scale = sum(lengths)*0.01
-        if tip_offset > 1e-12:
+        tip_roundoff = lateral_roundoff(points[-1])
+        if tip_offset > tip_roundoff:
             scale = -scale
-        if target == points[-2] and abs(tip_offset) > 1e-12:
+        if target == points[-2] and abs(tip_offset) > tip_roundoff:
             scale = 0.0
         points = [p if i in (0, len(points)-1) else
                   (p[0]-uy*scale*math.sin(math.pi*i/len(lengths)),
