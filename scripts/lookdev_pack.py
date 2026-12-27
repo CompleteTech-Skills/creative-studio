@@ -6,6 +6,7 @@ Inputs must be PNG, JPEG or WebP. PNG inputs with compressed text or ICC metadat
 are rejected to bound memory.
 """
 import argparse
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -205,7 +206,8 @@ def execute(args):
     paths = ({name: getattr(args, name) for name in ('occlusion', 'roughness', 'metallic')}
              if args.command == 'pack-orm' else {'normal': args.input})
     payloads, width, height = read_inputs(paths, limits, args.max_resolution)
-    decoded = {role: decode_texture(data, role=role, encoding='data', limits=limits)
+    decoded = {role: decode_texture(data, role=role, encoding='data',
+                                    limits=replace(limits, encoded_bytes=len(data)))
                for role, data in payloads.items()}
     sources = {role: {'sha256': digest(data)} for role, data in payloads.items()}
     if args.command == 'pack-orm':

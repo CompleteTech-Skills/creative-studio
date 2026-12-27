@@ -181,6 +181,24 @@ class PackTests(unittest.TestCase):
                     src.write_bytes(original[:position] + chunk(b'aaAa', b'') * 10000 + original[position:])
                     self.assert_metadata_limit(src, 256 * 1024)
 
+    def test_jpeg_with_aggregate_encoded_limit_above_one_gib(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.jpg'
+            Image.new('RGB', (1, 1), (60, 90, 120)).save(src)
+            with Image.open(src) as image:
+                red, green, blue = image.getpixel((0, 0))
+            for command, expected in (
+                (('pack-orm', '--roughness', src), (255, red, 0, 255)),
+                (('convert-normal', '--input', src, '--direction', 'directx-to-opengl'),
+                 (red, 255 - green, blue, 255)),
+            ):
+                with self.subTest(command=command[0]):
+                    out = Path(tmp) / (command[0] + '.png')
+                    result = run(*command, '--max-encoded-bytes', '1073741825', '--output', out)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    with Image.open(out) as image:
+                        self.assertEqual(image.getpixel((0, 0)), expected)
+
     def test_jpeg_segments_before_image_open(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'source.jpg'
