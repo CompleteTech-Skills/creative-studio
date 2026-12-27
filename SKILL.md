@@ -82,7 +82,7 @@ Cleanup affects only exact run-owned files. Preview it first. Keep repair archiv
 
 Read [3D foundations](references/3d-foundations.md) before authoring separately versioned 3D documents. Each bounded foundation validates its own contracts; none is a complete generator, editor, scheduler or renderer.
 
-- **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md).
+- **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md) and [pose editing](references/3d-animation-poses.md).
 - **Scenes:** `python scripts/scene3d_contracts.py PROJECT_ROOT` and `python scripts/scene3d_edit.py`; see [Scene3D contracts](references/scene3d-contracts.md) and [service](references/scene3d-service.md).
 - **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`; see [Model3D contracts](references/model3d-contracts.md), [mesh foundation](references/model3d/mesh-foundation.md), [PLY Python interface](references/model3d/ply.md), and [collider vertex limit prerequisite and status](references/model3d/collider-vertex-limit-status.md).
 - **Cinematics:** `python scripts/cinematics3d_contracts.py --validate FILE`; see [cinematic contracts](references/cinematics3d-contracts.md).
