@@ -41,7 +41,7 @@ def _epoch():
 def _inventory(root, names, max_members, max_bytes):
     if not isinstance(max_members, int) or not isinstance(max_bytes, int) or max_members < 0 or max_bytes < 0:
         raise ValueError('limits must be nonnegative integers')
-    if root.is_symlink() or not root.is_dir():
+    if root.is_symlink() or getattr(root, 'is_junction', lambda: False)() or not root.is_dir():
         raise ValueError('root must be a directory, not a link')
     entries, seen, components = [], set(), {}
     total = 0
@@ -53,7 +53,8 @@ def _inventory(root, names, max_members, max_bytes):
         parts = name.split('/')
         if any(not p or p in ('.', '..') or ':' in p or any(ord(c) < 32 for c in p) for p in parts):
             raise ValueError('member must be a portable relative path')
-        reserved = {'CON', 'PRN', 'AUX', 'NUL', *(f'{prefix}{n}' for prefix in ('COM', 'LPT') for n in range(1, 10))}
+        reserved = {'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$',
+                    *(f'{prefix}{n}' for prefix in ('COM', 'LPT') for n in '123456789¹²³')}
         if any(p[-1] in ' .' or any(c in '<>"|?*' for c in p) or p.split('.')[0].upper() in reserved for p in parts):
             raise ValueError('member name is not portable')
         normalized = [unicodedata.normalize('NFC', p) for p in parts]
@@ -72,10 +73,12 @@ def _inventory(root, names, max_members, max_bytes):
         for part in parts:
             path = path / part
             info = path.lstat()
-            if stat.S_ISLNK(info.st_mode):
+            if stat.S_ISLNK(info.st_mode) or getattr(path, 'is_junction', lambda: False)():
                 raise ValueError('links are not allowed')
         if not stat.S_ISREG(info.st_mode):
             raise ValueError('members must be regular files')
+        if info.st_nlink != 1:
+            raise ValueError('links are not allowed')
         total += info.st_size
         if total > max_bytes:
             raise ValueError('archive byte limit exceeded')
@@ -102,7 +105,13 @@ def pack(root, names, destination, format, *, max_members=DEFAULT_MAX_MEMBERS, m
     root, destination = Path(root), Path(destination)
     epoch = _epoch()
     entries = _inventory(root, names, max_members, max_bytes)
-    if any(path.resolve() == destination.resolve() for _, path, _ in entries):
+    try:
+        destination_info = destination.stat()
+    except FileNotFoundError:
+        destination_info = None
+    if any(path.resolve() == destination.resolve() or
+           (destination_info is not None and os.path.samestat(info, destination_info))
+           for _, path, info in entries):
         raise ValueError('destination is an inventory member')
     zip_epoch = max(epoch if epoch is not None else 315532800, 315532800)
     date = datetime.datetime.fromtimestamp(zip_epoch, datetime.timezone.utc)

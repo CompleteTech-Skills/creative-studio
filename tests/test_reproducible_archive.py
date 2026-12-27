@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -99,10 +100,67 @@ class ReproducibleArchiveTests(unittest.TestCase):
         root.mkdir()
         (root / 'é').write_bytes(b'x')
         (root / 'e\u0301').write_bytes(b'y')
-        if len(list(root.iterdir())) != 2:
-            self.skipTest('filesystem normalizes Unicode names')
         with self.assertRaises(ValueError):
             archive.pack(root, ['é', 'e\u0301'], self.base / 'bad.zip', 'zip')
+
+
+    def test_reserved_device_names_in_all_components(self):
+        root = self.tree('a')
+        for stem in ('COM¹', 'COM²', 'COM³', 'LPT¹', 'LPT²', 'LPT³', 'CONIN$', 'CONOUT$'):
+            for name in (stem + '.txt', stem.lower() + '.data/file.txt'):
+                for kind in ('zip', 'tar.gz'):
+                    with self.subTest(name=name, kind=kind), self.assertRaisesRegex(ValueError, 'not portable'):
+                        archive.pack(root, [name], self.base / 'bad', kind)
+
+    def test_rejects_hard_links(self):
+        root = self.tree('a')
+        os.link(root / 'run.sh', root / 'other')
+        for names in (['run.sh'], ['other'], ['run.sh', 'other']):
+            for kind in ('zip', 'tar.gz'):
+                with self.subTest(names=names, kind=kind), self.assertRaisesRegex(ValueError, 'links'):
+                    archive.pack(root, names, self.base / 'bad', kind)
+        self.assertEqual((root / 'run.sh').read_bytes(), b'#!/bin/sh\n')
+
+    def test_destination_file_identity(self):
+        root = self.tree('a')
+        source = root / 'run.sh'
+        dest = root / 'RUN.SH'
+        # On case-sensitive volumes, simulate the stat result of an alias.
+        if not dest.exists():
+            dest.write_bytes(b'destination')
+            real_stat = Path.stat
+            def alias_stat(path, *args, **kwargs):
+                return real_stat(source if path == dest else path, *args, **kwargs)
+            patch = mock.patch.object(Path, 'stat', alias_stat)
+        else:
+            patch = mock.patch.dict(os.environ, {})
+        with patch:
+            for kind in ('zip', 'tar.gz'):
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'destination'):
+                    archive.pack(root, ['run.sh'], dest, kind)
+        self.assertEqual(source.read_bytes(), b'#!/bin/sh\n')
+
+    def test_junction_detection_at_root_and_in_path(self):
+        root = self.tree('a')
+        for junction, name in ((root, 'run.sh'), (root / 'dir', 'dir/café.txt')):
+            with self.subTest(junction=junction), mock.patch.object(
+                Path, 'is_junction', lambda path: path == junction, create=True
+            ), self.assertRaisesRegex(ValueError, 'link'):
+                archive.pack(root, [name], self.base / 'bad', 'zip')
+
+    def test_junctions_rejected_at_root_and_in_path(self):
+        if os.name != 'nt':
+            return
+        outside = self.tree('outside')
+        root = self.base / 'root'
+        root.mkdir()
+        for junction in (self.base / 'junction-root', root / 'junction'):
+            subprocess.run(['cmd', '/c', 'mklink', '/J', str(junction), str(outside)],
+                           check=True, capture_output=True)
+        for kind in ('zip', 'tar.gz'):
+            for base, name in ((self.base / 'junction-root', 'run.sh'), (root, 'junction/run.sh')):
+                with self.subTest(base=base, kind=kind), self.assertRaisesRegex(ValueError, 'link'):
+                    archive.pack(base, [name], self.base / 'bad', kind)
 
 
 if __name__ == '__main__':
