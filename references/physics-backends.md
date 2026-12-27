@@ -221,7 +221,9 @@ An observer keeps the slot occupied until live members of the worker's process
 group have exited, including helpers that closed the inherited lock descriptor.
 New commands receive `PHYSICS_BUSY` during that wait. Launch and execution share
 a deadline, and discovery within a simulation or replay also counts against the
-operation deadline. Importing the adapters leaves signal handling to the caller.
+operation deadline. Blender version discovery has a 30-second cold-start allowance;
+a shorter remaining operation deadline takes precedence. A discovery timeout reports
+the effective allowance and keeps the `PHYSICS_TIMEOUT` code. Importing the adapters leaves signal handling to the caller.
 See `scripts/physics_worker_guard.py`.
 
 A child that leaves the worker's process group holds the slot for as long as it

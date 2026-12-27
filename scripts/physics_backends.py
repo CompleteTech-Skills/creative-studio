@@ -62,6 +62,7 @@ LEGACY_WORKERS = {
     'blender':'bb5acec20ceb5210c48e29c1dc7f0247c82264d133c84b158ac867f68e58d7d5',
     'pybullet':'93536f325e1eac20343f8a99eca629a57b9dee8b00bc2dcbf7b8fa688f89fca0',
 }
+BLENDER_DISCOVERY_TIMEOUT = 30.0
 SUPPORTED_BLENDER = (4, 5, 3)
 SUPPORTED_BLENDER_BUILD = '67807e1800cc'
 SUPPORTED_CATEGORIES = ('rigid-body',)
@@ -1270,8 +1271,19 @@ class BlenderBackend:
                 payload_hash.update(chunk)
         with _temporary_workspace(prefix='hatch-physics-version-') as root:
             # Bounded file capture and no inherited Python/add-on environment.
-            _run_process([self.executable, '--version'], root, timeout=10, deadline=deadline, cancel_token=cancel_token,
-                         memory_bytes=2*1024**3, output_bytes=MAX_LOG_BYTES, label='version')
+            allowance = BLENDER_DISCOVERY_TIMEOUT
+            if deadline is not None:
+                allowance = max(0.0, min(allowance, deadline - time.monotonic()))
+            try:
+                _run_process([self.executable, '--version'], root, timeout=BLENDER_DISCOVERY_TIMEOUT,
+                             deadline=deadline, cancel_token=cancel_token,
+                             memory_bytes=2*1024**3, output_bytes=MAX_LOG_BYTES, label='version')
+            except BackendError as exc:
+                if exc.report['code'] == 'PHYSICS_TIMEOUT':
+                    message = f'Blender did not report its version within the effective allowance of {allowance:.2f} seconds.'
+                    exc.args = (message,)
+                    exc.report['message'] = message
+                raise
             text = (root/'version-stdout.log').read_text('utf-8', errors='replace')
         match = re.search(r'^Blender (\d+)\.(\d+)\.(\d+)', text)
         if not match or tuple(map(int, match.groups())) != SUPPORTED_BLENDER or not re.search(r'build hash:\s*'+SUPPORTED_BLENDER_BUILD+r'\b',text):
