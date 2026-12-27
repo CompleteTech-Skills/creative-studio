@@ -386,6 +386,89 @@ JobManager(sys.argv[1]).run('exit', Exit())
         self.assertEqual(result['receipt']['sha256'], sha256(b'a').hexdigest())
         self.assertEqual((self.adapter.destination / result['receipt']['file']).read_bytes(), b'a')
 
+    def test_reused_adapter_dictionaries_keep_saved_stage_and_verify_inputs(self):
+        from copy import deepcopy
+        from hashlib import sha256
+
+        sha_a = sha256(b'alpha').hexdigest()
+        sha_b = sha256(b'beta').hexdigest()
+        expected_staged = {'path': 'a.txt', 'sha256': sha_a, 'meta': {'file': 'a.txt'}}
+        expected_verified = {'path': 'b.txt', 'sha256': sha_a, 'bytes': len(b'alpha'),
+                             'meta': {'checked': 'a.txt'}}
+
+        class ReusingAdapter(FileAdapter):
+            def __init__(self, destination, *, fail_after_publish=False):
+                super().__init__(destination)
+                self.working = {}
+                self.seen = {}
+                self.fail_after_publish = fail_after_publish
+
+            def stage(self, context):
+                self.calls.append('stage')
+                (context.stage_dir / 'a.txt').write_bytes(b'alpha')
+                (context.stage_dir / 'b.txt').write_bytes(b'beta')
+                self.working.clear()
+                self.working.update({'path': 'a.txt', 'sha256': sha_a, 'meta': {'file': 'a.txt'}})
+                return self.working
+
+            def verify(self, context, staged):
+                self.calls.append('verify')
+                self.seen['verify_staged'] = deepcopy(staged)
+                data = (context.stage_dir / staged['path']).read_bytes()
+                assert sha256(data).hexdigest() == staged['sha256']
+                staged['path'] = 'mutated-arg.txt'
+                staged['meta']['file'] = 'mutated-arg.txt'
+                self.working.clear()
+                self.working.update({'path': 'b.txt', 'sha256': sha_a, 'bytes': len(data),
+                                     'meta': {'checked': 'a.txt'}})
+                return self.working
+
+            def recover(self, context, staged, verified):
+                self.seen['recover'] = (deepcopy(staged), deepcopy(verified))
+                staged['path'] = 'mutated-recover.txt'
+                verified['sha256'] = sha_b
+                verified['meta']['checked'] = 'b.txt'
+                self.working['path'] = 'b.txt'
+                self.working['sha256'] = sha_b
+                self.working['bytes'] = len(b'beta')
+                self.working.setdefault('meta', {})['checked'] = 'b.txt'
+                return super().recover(context, self.seen['recover'][0], self.seen['recover'][1])
+
+            def publish(self, context, staged, verified):
+                self.seen['publish'] = (deepcopy(staged), deepcopy(verified))
+                receipt = super().publish(context, staged, verified)
+                if self.fail_after_publish:
+                    raise RuntimeError('lost receipt after publish')
+                return receipt
+
+        self.manager.submit('import', {'text': 'alpha'}, key='reuse-publish')
+        direct = ReusingAdapter(self.adapter.destination)
+        result = self.manager.run('reuse-publish', direct)
+        self.assertEqual(result['status'], 'published')
+        self.assertEqual(direct.seen['verify_staged'], expected_staged)
+        self.assertEqual(direct.seen['recover'], (expected_staged, expected_verified))
+        self.assertEqual(direct.seen['publish'], (expected_staged, expected_verified))
+        self.assertEqual(result['staged']['data'], expected_staged)
+        self.assertEqual(result['verified'], expected_verified)
+        self.assertEqual(result['receipt']['sha256'], sha_a)
+        self.assertEqual((self.adapter.destination / result['receipt']['file']).read_bytes(), b'alpha')
+
+        self.manager.submit('import', {'text': 'alpha'}, key='reuse-recover')
+        interrupted = ReusingAdapter(self.adapter.destination, fail_after_publish=True)
+        self.error('ASSET_JOB_ADAPTER', lambda: self.manager.run('reuse-recover', interrupted))
+        self.assertEqual(interrupted.seen['publish'], (expected_staged, expected_verified))
+
+        reopened = JobManager(self.manager.root)
+        reopened.resume('reuse-recover')
+        observer = ReusingAdapter(self.adapter.destination)
+        recovered = reopened.run('reuse-recover', observer)
+        self.assertEqual(recovered['status'], 'published')
+        self.assertEqual(observer.calls, ['recover'])
+        self.assertEqual(observer.seen['recover'], (expected_staged, expected_verified))
+        self.assertEqual(observer.seen['recover'], interrupted.seen['publish'])
+        self.assertEqual(recovered['receipt']['sha256'], sha_a)
+        self.assertEqual((self.adapter.destination / recovered['receipt']['file']).read_bytes(), b'alpha')
+
     def test_recovery_cannot_change_verified_bytes(self):
         class Changed(FileAdapter):
             def recover(self, context, staged, verified):

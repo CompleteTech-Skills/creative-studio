@@ -702,7 +702,7 @@ class JobManager:
                     data = adapter.stage(context)
                     if not isinstance(data, dict): fail('ADAPTER', 'Stage must return a JSON object.')
                     staged = dict(data=data, inventory=self._inventory(identifier))
-                    self._transition(identifier, 'staged', staged=staged)
+                    staged = self._transition(identifier, 'staged', staged=staged)['staged']
                 elif staged['inventory'] != self._inventory(identifier):
                     fail('CHANGED', 'Retained staging inventory changed; do not replay or publish this job.')
                 context.check_cancelled()
@@ -712,7 +712,7 @@ class JobManager:
                     if not isinstance(verified, dict): fail('ADAPTER', 'Verification must return a JSON object.')
                     if staged['inventory'] != self._inventory(identifier):
                         fail('CHANGED', 'Staged output changed during verification; result discarded.')
-                    self._transition(identifier, 'verified', verified=verified)
+                    verified = self._transition(identifier, 'verified', verified=verified)['verified']
                 if staged['inventory'] != self._inventory(identifier):
                     fail('CHANGED', 'Verification changed staged output; publication is refused.')
                 context.check_cancelled()
