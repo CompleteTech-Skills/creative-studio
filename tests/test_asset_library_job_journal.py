@@ -364,6 +364,28 @@ JobManager(sys.argv[1]).run('exit', Exit())
                 self.test_scan_error_and_unencodable_names()
         self.assertEqual(caught.exception.errno, errno.EACCES)
 
+    def test_resume_reverifies_restored_bytes_after_verifier_mutation(self):
+        from hashlib import sha256
+
+        class Changed(FileAdapter):
+            def verify(self, context, staged):
+                (context.stage_dir / staged['path']).write_bytes(b'b')
+                return {'sha256': sha256(b'b').hexdigest(), 'bytes': 1}
+
+        self.manager.submit('import', {'text': 'a'}, key='restore')
+        changed = Changed(self.adapter.destination)
+        self.error('ASSET_JOB_CHANGED', lambda: self.manager.run('restore', changed))
+        self.assertFalse(self.adapter.destination.exists())
+        failed = self.manager.status('restore')
+
+        (self.root / 'jobs/staging/restore/exact.txt').write_bytes(b'a')
+        self.manager.resume('restore')
+        result = self.manager.run('restore', self.adapter)
+        self.assertEqual(self.adapter.calls, ['verify', 'recover', 'publish'])
+        self.assertIsNone(failed['verified'])
+        self.assertEqual(result['receipt']['sha256'], sha256(b'a').hexdigest())
+        self.assertEqual((self.adapter.destination / result['receipt']['file']).read_bytes(), b'a')
+
     def test_recovery_cannot_change_verified_bytes(self):
         class Changed(FileAdapter):
             def recover(self, context, staged, verified):

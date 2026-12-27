@@ -710,6 +710,8 @@ class JobManager:
                 if verified is None:
                     verified = adapter.verify(context, deepcopy(staged['data']))
                     if not isinstance(verified, dict): fail('ADAPTER', 'Verification must return a JSON object.')
+                    if staged['inventory'] != self._inventory(identifier):
+                        fail('CHANGED', 'Staged output changed during verification; result discarded.')
                     self._transition(identifier, 'verified', verified=verified)
                 if staged['inventory'] != self._inventory(identifier):
                     fail('CHANGED', 'Verification changed staged output; publication is refused.')
