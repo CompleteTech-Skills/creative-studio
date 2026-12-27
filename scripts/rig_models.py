@@ -275,6 +275,8 @@ def validate_geometry(geometry: Geometry, limits: dict | None = None) -> None:
                 'RIG_VERTICES', 'Mesh positions must be nonempty finite Nx3 arrays.', asset=mesh.id)
         require(f.ndim == 2 and f.shape[1] == 3 and len(f) > 0 and f.dtype.kind in 'iu'
                 and f.min() >= 0 and f.max() < len(v), 'RIG_TRIANGLES', 'Triangle indices are invalid.', asset=mesh.id)
+        require('TEXCOORD_1' not in mesh.attributes or 'TEXCOORD_0' in mesh.attributes,
+                'RIG_ATTRIBUTE', f'Mesh {mesh.id} has TEXCOORD_1 but is missing TEXCOORD_0.', asset=mesh.id)
         material = _material_index(mesh.material, len(geometry.materials), mesh.id, code='RIG_MATERIAL')
         for coord in bindings[material]:
             require(coord in (0, 1) and 'TEXCOORD_' + str(coord) in mesh.attributes, 'RIG_TEXTURE_UV',
