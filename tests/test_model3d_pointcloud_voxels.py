@@ -121,3 +121,48 @@ class VoxelTests(unittest.TestCase):
         second = voxel_downsample(first, 1)
         np.testing.assert_array_equal(first.positions, [[9.5, 0, 0], [10, 0, 0]])
         np.testing.assert_array_equal(second.positions, first.positions)
+
+    def test_centroid_large_offset_both_orders(self):
+        low = 2**30
+        high = low + 1/1024
+        for xs in ([low] * 8192 + [high] * 8192,
+                   [high] * 8192 + [low] * 8192):
+            source = cloud([[x, 0, 0] for x in xs])
+            result = voxel_downsample(source, 1/512)
+            np.testing.assert_allclose(result.positions, [[low + 1/2048, 0, 0]],
+                                       rtol=0, atol=0)
+
+    def test_subnormal_opposite_normals_cancel(self):
+        source = cloud([[0, 0, 0], [0, 0, 0]],
+                       NORMAL=[[5e-324, 5e-324, 0], [-1, -1, 0]])
+        with self.assertRaisesRegex(ValueError, 'cancel'):
+            voxel_downsample(source, 1)
+
+    def test_validation_does_not_materialize_unbounded_inputs(self):
+        class ManyAttributes(dict):
+            def __iter__(self):
+                raise AssertionError('must reject by length before iterating')
+
+        source = cloud([[0, 0, 0]])
+        source.attributes = ManyAttributes({str(i): source.positions for i in range(10000)})
+        with self.assertRaisesRegex(ValueError, 'unsupported'):
+            voxel_downsample(source, 1, max_scratch_bytes=67072)
+
+        class UnboundedArray:
+            def __len__(self):
+                return 1
+
+            def __array__(self, *args, **kwargs):
+                raise AssertionError('must reject before conversion')
+
+        source.attributes = {}
+        source.positions = UnboundedArray()
+        with self.assertRaises(ValueError):
+            voxel_downsample(source, 1, max_scratch_bytes=67072)
+        source.positions = np.zeros((1, 3))
+        source.attributes = {'NORMAL': UnboundedArray()}
+        with self.assertRaises(ValueError):
+            voxel_downsample(source, 1, max_scratch_bytes=67072)
+        source.attributes = {'COLOR_0': [[0, 0, 0, UnboundedArray()]]}
+        with self.assertRaises(ValueError):
+            voxel_downsample(source, 1, max_scratch_bytes=67072)
