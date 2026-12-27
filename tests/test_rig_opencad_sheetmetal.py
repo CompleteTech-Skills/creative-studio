@@ -67,6 +67,25 @@ class SheetMetalTests(unittest.TestCase):
         self.assertEqual(flat.length_mm, 20)
         self.assertEqual(flat.bends, ())
 
+    def test_setbacks_must_leave_straight_material(self):
+        for scale in (1e-6, 1, 1e6):
+            for location in ('first', 'middle', 'last'):
+                for extra, valid in ((0, False), (1e-8, True)):
+                    with self.subTest(scale=scale, location=location, extra=extra):
+                        end = 3 * scale * (1 + extra)
+                        middle = 6 * scale * (1 + extra)
+                        flanges = (
+                            Flange(end if location == 'first' else 20 * scale, 90, 'up'),
+                            Flange(middle if location == 'middle' else 20 * scale, 90, 'down'),
+                            Flange(end if location == 'last' else 20 * scale),
+                        )
+                        spec = SheetMetalSpec(scale, 2 * scale, 5 * scale, flanges)
+                        if valid:
+                            self.assertGreater(unfold(spec).length_mm, 0)
+                        else:
+                            with self.assertRaises(ValueError):
+                                unfold(spec)
+
 
 if __name__ == '__main__':
     unittest.main()

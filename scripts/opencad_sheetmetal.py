@@ -62,7 +62,8 @@ def _number(value, name):
 def unfold(spec: SheetMetalSpec) -> FlatPattern:
     """Return the cut rectangle and bend centerlines, with per-bend values.
 
-    A flange must have positive straight material after both adjacent setbacks.
+    A flange must have positive straight material after both adjacent setbacks,
+    beyond a relative tolerance of 1e-12 for floating-point rounding.
     A zero inside radius is allowed; K is the neutral-axis fraction of thickness.
     """
     thickness = _number(spec.thickness_mm, 'thickness')
@@ -102,8 +103,10 @@ def unfold(spec: SheetMetalSpec) -> FlatPattern:
     for index, length in enumerate(lengths):
         previous = joints[index - 1][2] if index else 0
         following = joints[index][2] if index < len(joints) else 0
-        straight = length - previous - following
-        if not math.isfinite(straight) or straight <= 0:
+        setbacks = previous + following
+        straight = length - setbacks
+        if (not math.isfinite(straight) or straight <= 0 or
+                (setbacks > 0 and math.isclose(length, setbacks, rel_tol=1e-12))):
             raise ValueError('flange is too short for adjacent bend setbacks')
         position += straight
         if index < len(joints):
