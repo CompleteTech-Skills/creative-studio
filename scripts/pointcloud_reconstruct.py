@@ -1,0 +1,100 @@
+"""Bounded moving-least-squares signed distance field for oriented points.
+
+``evaluate_mls_field`` samples an inclusive, axis-aligned uniform grid in
+input coordinates. Normals are normalized; their direction determines the
+sign. A compact radius query selects points and a Gaussian weights their
+signed tangent-plane distances. Samples without neighbors are NaN, including
+outside the scanned surface; zero is reserved for an actual field value.
+This stage neither estimates normals nor produces a mesh.
+"""
+from collections import Counter
+from itertools import product
+import math
+import operator
+
+import numpy as np
+
+MAX_POINTS = 200_000
+MAX_AXIS = 128
+MAX_WORK = 10_000_000
+_OFFSETS = tuple(product((-1, 0, 1), repeat=3))
+
+
+def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_WORK):
+    """Return float64 values indexed [x, y, z]; unsupported values are NaN.
+
+    ``bounds`` is (minimum, maximum), each a 3-vector; ``shape`` contains
+    three counts, each 1..128. A singleton axis samples its minimum. Radius is
+    positive, in the same units as points. The preflight work limit counts
+    every candidate point in the 27 neighboring bins, including candidates
+    outside the spherical cutoff. It cannot be raised above MAX_WORK.
+    """
+    try:
+        shape = tuple(operator.index(x) for x in shape)
+        max_work = operator.index(max_work)
+    except (TypeError, ValueError):
+        raise ValueError('shape and max_work must be integers') from None
+    if (len(shape) != 3 or any(x < 1 or x > MAX_AXIS for x in shape)
+            or max_work < 1 or max_work > MAX_WORK):
+        raise ValueError('grid shape or work limit out of bounds')
+    try:
+        radius = float(radius)
+        points = np.asarray(points, dtype=np.float64)
+        normals = np.asarray(normals, dtype=np.float64)
+        bounds = np.asarray(bounds, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError('expected numeric points, normals, bounds and radius') from None
+    if (not math.isfinite(radius) or radius <= 0 or points.ndim != 2
+            or points.shape[1:] != (3,) or not 1 <= len(points) <= MAX_POINTS
+            or normals.shape != points.shape or bounds.shape != (2, 3)
+            or not np.isfinite(points).all() or not np.isfinite(normals).all()
+            or not np.isfinite(bounds).all() or np.any(bounds[1] < bounds[0])):
+        raise ValueError('invalid oriented points, bounds or radius')
+    # Scaling first avoids overflow and underflow when normalizing normals.
+    scale = np.max(np.abs(normals), axis=1)
+    if np.any(scale == 0):
+        raise ValueError('normals must be nonzero')
+    normals = normals / scale[:, None]
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
+
+    # Binning relative to the lower grid corner avoids huge absolute keys.
+    # Reject unrepresentable coordinate/radius ratios before integer conversion.
+    with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+        point_bins = (points - bounds[0]) / radius
+        grid_extent = (bounds[1] - bounds[0]) / radius
+    if (not np.isfinite(point_bins).all() or not np.isfinite(grid_extent).all()
+            or np.any(np.abs(point_bins) > 1e12) or np.any(grid_extent > 1e12)):
+        raise ValueError('coordinate range is too large relative to radius')
+    bins = {}
+    for i, key in enumerate(np.floor(point_bins).astype(np.int64)):
+        bins.setdefault(tuple(key), []).append(i)
+    axes = [np.linspace(bounds[0, i], bounds[1, i], shape[i]) for i in range(3)]
+    # Generate bin keys using the exact coordinates that evaluation will use.
+    axis_bins = [np.floor((axis - bounds[0, i]) / radius).astype(np.int64)
+                 for i, axis in enumerate(axes)]
+    axis_counts = [Counter(axis) for axis in axis_bins]
+    work = 0
+    for (x, nx), (y, ny), (z, nz) in product(*(c.items() for c in axis_counts)):
+        candidates = sum(len(bins.get((x+dx, y+dy, z+dz), ())) for dx, dy, dz in _OFFSETS)
+        work += nx * ny * nz * candidates
+        if work > max_work:
+            raise ValueError('field evaluation exceeds work budget')
+
+    field = np.full(shape, np.nan, dtype=np.float64)
+    for index in np.ndindex(shape):
+        key = tuple(axis_bins[i][index[i]] for i in range(3))
+        candidates = []
+        for dx, dy, dz in _OFFSETS:
+            candidates.extend(bins.get((key[0]+dx, key[1]+dy, key[2]+dz), ()))
+        if not candidates:
+            continue
+        position = np.array([axes[i][index[i]] for i in range(3)])
+        delta = (position - points[candidates]) / radius
+        distance2 = np.einsum('ij,ij->i', delta, delta)
+        inside = distance2 <= 1.0
+        if not np.any(inside):
+            continue
+        weights = np.exp(-4.0 * distance2[inside])
+        signed = np.einsum('ij,ij->i', delta[inside], normals[np.asarray(candidates)[inside]])
+        field[index] = radius * (np.dot(weights, signed) / weights.sum())
+    return field

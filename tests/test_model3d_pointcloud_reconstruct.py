@@ -1,0 +1,61 @@
+"""Tests for the bounded oriented-point MLS field."""
+from pathlib import Path
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from pointcloud_reconstruct import evaluate_mls_field, MAX_POINTS
+
+
+class FieldTests(unittest.TestCase):
+    def test_plane_offsets_and_unsupported(self):
+        points = np.array([[x, y, 0.] for x in (-.5, 0, .5) for y in (-.5, 0, .5)])
+        normals = np.tile([0., 0., 4.], (len(points), 1))
+        field = evaluate_mls_field(points, normals, ((0, 0, -.5), (2, 0, .5)), (3, 1, 3), .8)
+        np.testing.assert_allclose(field[0, 0], [-.5, 0, .5], atol=1e-14)
+        self.assertTrue(np.isnan(field[2]).all())
+        self.assertEqual(field[0, 0, 1], 0)
+
+    def test_sphere_sign_error_flip_and_repeat(self):
+        n = 800
+        z = 1 - 2 * (np.arange(n) + .5) / n
+        theta = np.arange(n) * (np.pi * (3 - np.sqrt(5)))
+        points = np.column_stack((np.sqrt(1-z*z)*np.cos(theta), np.sqrt(1-z*z)*np.sin(theta), z))
+        bounds = ((.8, 0, 0), (1.2, 0, 0))
+        args = (points, points, bounds, (5, 1, 1), .35)
+        field = evaluate_mls_field(*args)
+        self.assertTrue(np.isfinite(field).all())
+        self.assertLess(field[0, 0, 0], 0)
+        self.assertGreater(field[-1, 0, 0], 0)
+        np.testing.assert_allclose(field[:, 0, 0], np.linspace(-.2, .2, 5), atol=.04)
+        np.testing.assert_array_equal(field, evaluate_mls_field(*args))
+        np.testing.assert_allclose(evaluate_mls_field(points, -points, bounds, (5, 1, 1), .35), -field)
+
+    def test_input_limits(self):
+        p = np.array([[0., 0., 0.]])
+        n = np.array([[0., 0., 1.]])
+        def call(points=p, normals=n, bounds=((0, 0, 0), (1, 1, 1)), shape=(2, 2, 2), radius=1., **kw):
+            return evaluate_mls_field(points, normals, bounds, shape, radius, **kw)
+        for kwargs in (dict(points=[]), dict(points=np.full((MAX_POINTS+1, 3), 0.)),
+                       dict(normals=[[0, 0, 0]]), dict(normals=[[0, np.nan, 1]]),
+                       dict(points=[[np.inf, 0, 0]]), dict(shape=(129, 1, 1)),
+                       dict(shape=(2, 0, 1)), dict(shape=(2.5, 1, 1)),
+                       dict(radius=0), dict(radius=np.inf),
+                       dict(bounds=((0, 0, 0), (1, np.nan, 1))),
+                       dict(bounds=((1, 0, 0), (0, 0, 0))), dict(max_work=1)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                call(**kwargs)
+
+    def test_radius_cutoff_and_budget_counts_candidates(self):
+        p = np.array([[0., 0., 0.], [.9, .9, .9]])
+        n = np.array([[0., 0., 1.], [0., 0., -1.]])
+        field = evaluate_mls_field(p, n, ((0, 0, 0), (0, 0, 0)), (1, 1, 1), 1.)
+        self.assertEqual(field[0, 0, 0], 0.)
+        with self.assertRaises(ValueError):
+            evaluate_mls_field(p, n, ((0, 0, 0), (0, 0, 0)), (1, 1, 1), 1., max_work=1)
+
+
+if __name__ == '__main__':
+    unittest.main()
