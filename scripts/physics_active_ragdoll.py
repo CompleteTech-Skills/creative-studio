@@ -98,6 +98,9 @@ def track_joint(targets, initial_rotation, initial_angular_velocity, config):
         magnitude = math.hypot(*torque)
         if magnitude > config.max_torque:
             torque = (torque / magnitude) * config.max_torque
+            # Component rounding can put the scaled vector back above the cap.
+            while math.hypot(*torque) > config.max_torque:
+                torque = np.array([math.nextafter(component, 0.0) for component in torque])
             saturated[i] = True
         omega = omega + torque * (config.dt / config.inertia)
         if not np.isfinite(omega).all() or np.max(np.abs(omega)) > 1e6:

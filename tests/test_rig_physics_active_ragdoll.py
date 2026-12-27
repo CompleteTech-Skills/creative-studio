@@ -1,3 +1,4 @@
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -9,6 +10,13 @@ from physics_active_ragdoll import PDConfig, track_joint
 
 
 class ActiveRagdollTests(unittest.TestCase):
+    def test_subnormal_cap_limits_three_axis_torque(self):
+        cap = 5e-324
+        cfg = PDConfig(0, 1, cap, 1, .01, 1)
+        result = track_joint([[0, 0, 0, 1]], [0, 0, 0, 1], [1, 1, 1], cfg)
+        self.assertTrue(result['saturated'][0])
+        self.assertLessEqual(math.hypot(*result['torques'][0]), cap)
+
     def test_subnormal_cap_limits_large_requested_torque(self):
         cap = 3e-312
         cfg = PDConfig(0, 1e6, cap, 1, .01, 1)
