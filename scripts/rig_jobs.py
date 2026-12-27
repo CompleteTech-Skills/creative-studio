@@ -1,6 +1,7 @@
 """Transactional local rig runs, immutable revisions and bounded resumable steps."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 import shutil
@@ -26,6 +27,53 @@ def next_version(version):
     a, b, c = map(int, version.split('.'));return f'{a}.{b}.{c+1}'
 
 
+def _prepare_revision(root, stage, rig, manifest, old, bump):
+    staged_files = {}
+
+    def stage_blob(name, payload):
+        path = safe_path(stage, name)
+        atomic_bytes(path, payload)
+        staged_files[name] = path
+        return path
+
+    manifest['geometry'] = save_geometry(root, rig.geometry, manifest['limits'], stage_blob=stage_blob)
+    if old:
+        manifest['geometry']['version']=(next_version(old['geometry']['version']) if
+            manifest['geometry']['data']['sha256']!=old['geometry']['data']['sha256'] else old['geometry']['version'])
+    manifest['skins'] = [save_weights(root, w, manifest['version'], stage_blob=stage_blob)
+                         for _, w in sorted(rig.weights.items())]
+    manifest['animations'] = []
+    for key, clip in sorted(rig.clips.items()):
+        require(key == clip['id'], 'RIG_ANIMATION_ID', 'Clip dictionary key differs from its identifier.')
+        validate_contract(clip, 'AnimationClip')
+        digest = object_hash(clip);name = f'animations/{slug(key)}-{digest}.json'
+        target = safe_path(root, name)
+        if not target.exists():
+            target = stage_blob(name, encode_json(clip))
+        manifest['animations'].append(dict(id=key, version=clip['version'], path=name, sha256=sha256(target)))
+    validate_contract(manifest, 'Rig')
+    payload = encode_json(manifest)
+    if old:
+        old_signature = rig_signature(old)
+        # Restored fixture marks can change the signed geometry even without edits.
+        if not bump and (old['review']['status'] == 'approved' or manifest['review']['status'] == 'approved'):
+            require(rig_signature(manifest) == old_signature, 'RIG_STALE_REVIEW',
+                    'Changes to an approved rig require a new revision and review.')
+        # Charge the proposed bytes, including restored mesh marks, before replacing the active run.
+        _preflight_load(root, manifest, effective_limits(manifest['limits'], None), verify_source=True,
+                        captured_manifest_bytes=len(payload), staged_files=staged_files)
+        snapshot = f'rig/revisions/{old["revision"]:06d}-{old_signature}.json'
+        target = safe_path(root, snapshot)
+        if target.exists():require(read_json(target) == old, 'RIG_REVISION_COLLISION', 'Immutable revision was modified.')
+        else:
+            stage_blob(snapshot, encode_json(old))
+        for name, source in staged_files.items():
+            target = safe_path(root, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _rename_no_replace(source, target)
+    return payload
+
+
 def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
     """Write immutable blobs first and atomically promote the one active manifest last."""
     require(rig.root is not None, 'RIG_RUN', 'The rig needs a run directory.')
@@ -41,34 +89,10 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
         manifest['review'] = dict(status='pending', receipts=[]);manifest['validation'] = []
         manifest['provenance'] = provenance(operation, {'previous': rig_signature(old)},
                                             [*old['provenance']['ancestry'], rig_signature(old)][-1000:])
-    manifest['geometry'] = save_geometry(root, rig.geometry, manifest['limits'])
-    if old:
-        manifest['geometry']['version']=(next_version(old['geometry']['version']) if
-            manifest['geometry']['data']['sha256']!=old['geometry']['data']['sha256'] else old['geometry']['version'])
-    manifest['skins'] = [save_weights(root, w, manifest['version']) for _, w in sorted(rig.weights.items())]
-    manifest['animations'] = []
-    for key, clip in sorted(rig.clips.items()):
-        require(key == clip['id'], 'RIG_ANIMATION_ID', 'Clip dictionary key differs from its identifier.')
-        validate_contract(clip, 'AnimationClip')
-        digest = object_hash(clip);name = f'animations/{slug(key)}-{digest}.json'
-        target = safe_path(root, name)
-        if not target.exists():atomic_json(target, clip)
-        manifest['animations'].append(dict(id=key, version=clip['version'], path=name, sha256=sha256(target)))
-    validate_contract(manifest, 'Rig')
-    payload = encode_json(manifest)
-    if old:
-        old_signature = rig_signature(old)
-        # Restored fixture marks can change the signed geometry even without edits.
-        if not bump and (old['review']['status'] == 'approved' or manifest['review']['status'] == 'approved'):
-            require(rig_signature(manifest) == old_signature, 'RIG_STALE_REVIEW',
-                    'Changes to an approved rig require a new revision and review.')
-        # Charge the proposed bytes, including restored mesh marks, before replacing the active run.
-        _preflight_load(root, manifest, effective_limits(manifest['limits'], None), verify_source=True,
-                        captured_manifest_bytes=len(payload))
-        snapshot = f'rig/revisions/{old["revision"]:06d}-{old_signature}.json'
-        target = safe_path(root, snapshot)
-        if target.exists():require(read_json(target) == old, 'RIG_REVISION_COLLISION', 'Immutable revision was modified.')
-        else:atomic_json(target, old)
+    # Imports already have a private run. For edits, keep proposed files outside
+    # the entire tree that package_rig inventories until all checks pass.
+    with (tempfile.TemporaryDirectory(prefix='.rig-save-', dir=root.parent) if old else nullcontext(root)) as stage:
+        payload = _prepare_revision(root, Path(stage), rig, manifest, old, bump)
     atomic_bytes(root/'rig.json', payload)
     rig.manifest = manifest
     if (root/'job.json').exists():

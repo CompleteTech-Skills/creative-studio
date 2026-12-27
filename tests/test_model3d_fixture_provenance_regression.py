@@ -21,17 +21,22 @@ from model3d_mesh_asset import build_asset
 from model3d_mesh_import import import_canonical, import_mesh
 from model3d_primitives import primitive
 from model3d_topology import clean_mesh, shade_mesh, subdivide_mesh
-from rig_errors import RigError, atomic_json
+from rig_errors import RigError, atomic_json, sha256
 from rig_gltf import export_geometry, export_gltf
 from rig_import import load_character_model
 from rig_jobs import create_run, save_rig
 from rig_models import Geometry, load_geometry, load_rig, save_geometry
 from rig_obj import FIXTURE_COMMENT, import_obj
+from rig_package import package_rig
 from rig_retarget import retarget_animation
 from test_model3d_mesh_asset import provenance, record, source
 
 FORMATS = ('glb', 'gltf', 'obj')
 TRIANGLE = 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n'
+
+
+def run_files(root):
+    return {p.relative_to(root).as_posix(): sha256(p) for p in root.rglob('*') if p.is_file()}
 
 
 def marked(path):
@@ -411,17 +416,14 @@ class FixtureProvenanceRegression(unittest.TestCase):
             with self.subTest(fixture=fixture):
                 rig = create_run(path, self.root / f'run-{fixture}', fixture=fixture)
 
-                def files():
-                    return {p: p.read_bytes() for p in rig.root.rglob('*') if p.is_file()}
-
-                before = files()
+                before = run_files(rig.root)
                 rig.manifest['source']['fixture'] = not fixture
                 for mesh in rig.geometry.meshes:
                     mesh.fixture = not fixture
                 with self.assertRaises(RigError) as caught:
                     save_rig(rig)
                 self.assertEqual(caught.exception.report['code'], 'RIG_IDENTITY_CHANGED')
-                self.assertEqual(files(), before)
+                self.assertEqual(run_files(rig.root), before)
                 reopened = load_rig(rig.root)
                 self.assertIs(reopened.manifest['source']['fixture'], fixture)
                 self.assertIs(reopened.geometry.fixture, fixture)
@@ -456,6 +458,8 @@ class FixtureProvenanceRegression(unittest.TestCase):
 
         rig = create_run(self.source('plain.glb', fixture=False), self.root / 'legacy', fixture=True)
         marked_bytes = expanded_bytes(rig.manifest['geometry'])
+        # A legacy run has never stored the marked bundle.
+        (rig.root / rig.manifest['geometry']['data']['path']).unlink()
         for mesh in rig.geometry.meshes:
             mesh.fixture = False
         rig.manifest['geometry'] = save_geometry(rig.root, rig.geometry)
@@ -474,8 +478,7 @@ class FixtureProvenanceRegression(unittest.TestCase):
 
     def test_save_legacy_fixture_at_expanded_archive_limit(self):
         rig, marked_bytes = self.legacy_fixture_at_archive_limit()
-        before = (rig.root / 'rig.json').read_bytes()
-        job = (rig.root / 'job.json').read_bytes()
+        before = run_files(rig.root)
         for bump in (True, False):
             with self.subTest(bump=bump):
                 with self.assertRaises(RigError) as caught:
@@ -484,8 +487,7 @@ class FixtureProvenanceRegression(unittest.TestCase):
                 self.assertEqual(report['code'], 'RIG_LIMIT_BINARY')
                 self.assertEqual(report['expected'], rig.manifest['limits']['archive_bytes'])
                 self.assertEqual(report['observed'], marked_bytes)
-                self.assertEqual((rig.root / 'rig.json').read_bytes(), before)
-                self.assertEqual((rig.root / 'job.json').read_bytes(), job)
+                self.assertEqual(run_files(rig.root), before)
                 reopened = load_rig(rig.root)
                 self.assertEqual(reopened.manifest, rig.manifest)
                 self.assertTrue(reopened.geometry.fixture)
@@ -510,7 +512,7 @@ class FixtureProvenanceRegression(unittest.TestCase):
         self.assertEqual(updated.resource_usage['input_bytes'], rig.manifest['limits']['dependency_bytes'])
 
     def approved_fixture(self, *, legacy=False):
-        from rig_errors import sha256, timestamp
+        from rig_errors import timestamp
         from rig_models import rig_signature
         from rig_review import apply_review
         from rig_test_helpers import fixture
@@ -561,15 +563,41 @@ class FixtureProvenanceRegression(unittest.TestCase):
         save_rig(rig, bump=False)
         reopened = load_rig(rig.root)
         self.assertEqual(reopened.manifest['review']['status'], 'approved')
+        before = run_files(rig.root)
         reopened.clips['bend']['fps'] += 1
         with self.assertRaises(RigError) as caught:
             save_rig(reopened, bump=False)
         self.assertEqual(caught.exception.report['code'], 'RIG_STALE_REVIEW')
         self.assertEqual(load_rig(rig.root).manifest, rig.manifest)
+        package = self.root / 'approved.zip'
+        package_rig(rig.root, package)
+        with zipfile.ZipFile(package) as archive:
+            self.assertCountEqual(archive.namelist(), [*before, 'inventory.json'])
+            bend = next(clip for clip in rig.manifest['animations'] if clip['id'] == 'bend')
+            self.assertEqual(json.loads(archive.read(bend['path'])), rig.clips['bend'])
+        self.assertEqual(run_files(rig.root), before)
+
+    def test_clip_limit_rejection_leaves_no_new_geometry_weights_or_animations(self):
+        rig = self.approved_fixture()
+        before = run_files(rig.root)
+        rig.geometry.meshes[0].name = 'edited strip'
+        rig.weights['strip'].locked = np.array([0], dtype=np.uint32)
+        rig.manifest['limits']['fps'] = 12
+        rig.clips['bend']['fps'] = 13
+        with self.assertRaises(RigError) as caught:
+            save_rig(rig)
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_ANIMATION')
+        self.assertEqual(run_files(rig.root), before)
+
+        rig.manifest['limits']['fps'] = 13
+        save_rig(rig)
+        updated = load_rig(rig.root)
+        self.assertEqual(updated.geometry.meshes[0].name, 'edited strip')
+        self.assertEqual(updated.weights['strip'].locked.tolist(), [0])
+        self.assertEqual(updated.clips['bend']['fps'], 13)
 
     def test_marked_glb_export_keeps_fixture_mark_and_size_warnings(self):
         from rig_contracts import DEFAULT_LIMITS
-        from rig_errors import sha256
         geometry = primitive('box').geometry()
         geometry.mark_fixture()
         baseline = self.root / 'baseline.glb'

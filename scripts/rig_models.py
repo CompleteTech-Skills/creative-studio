@@ -361,12 +361,14 @@ def _read_bundle(path: Path, limits: dict, budget=None, kind=None, expected_hash
     return metadata, arrays
 
 
-def _store(root: Path, folder: str, payload: bytes) -> dict:
+def _store(root: Path, folder: str, payload: bytes, stage_blob=None) -> dict:
     digest = hashlib.sha256(payload).hexdigest()
     name = folder + '/' + digest + '.npz'
     target = safe_path(root, name)
     if target.exists():
         require(sha256(target) == digest, 'RIG_HASH', 'Content-addressed data was modified.', asset=name)
+    elif stage_blob is not None:
+        stage_blob(name, payload)
     else:
         atomic_bytes(target, payload)
     return dict(path=name, sha256=digest)
@@ -404,7 +406,7 @@ def _portable_vertex_data(values: np.ndarray, asset: str) -> np.ndarray:
     return stored
 
 
-def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
+def save_geometry(root: Path, geometry: Geometry, limits=None, *, stage_blob=None) -> dict:
     """Store portable geometry, raising RIG_GEOMETRY_PRECISION for unsafe narrowing."""
     validate_geometry(geometry, limits)
     arrays, meshes = {}, []
@@ -435,7 +437,8 @@ def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
         images.append(dict(name=image.name, mime_type=image.mime_type, data=name))
     metadata = dict(schema_version=1, meshes=meshes, materials=geometry.materials, images=images,
                     textures=geometry.textures, samplers=geometry.samplers, extensions_used=geometry.extensions_used)
-    return dict(schema_version=1, version='1.0.0', data=_store(Path(root), 'geometry', _binary_bundle(metadata, arrays)),
+    data = _store(Path(root), 'geometry', _binary_bundle(metadata, arrays), stage_blob)
+    return dict(schema_version=1, version='1.0.0', data=data,
                 meshes=[m.id for m in geometry.meshes], vertices=geometry.vertex_count, triangles=geometry.triangle_count)
 
 
@@ -469,12 +472,12 @@ def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max
         return value
 
 
-def save_weights(root: Path, weights: SkinWeights, version='1.0.0') -> dict:
+def save_weights(root: Path, weights: SkinWeights, version='1.0.0', *, stage_blob=None) -> dict:
     metadata = dict(schema_version=1, mesh=weights.mesh, joints=weights.joints)
     arrays = dict(indices=np.asarray(weights.indices, dtype='<u2'), weights=np.asarray(weights.weights, dtype='<f8'),
                   inverse_bind=np.asarray(weights.inverse_bind, dtype='<f8'), locked=np.asarray(weights.locked, dtype='<u4'))
     return dict(schema_version=1, id=weights.mesh+'-skin', version=version, mesh=weights.mesh, joints=weights.joints,
-                data=_store(Path(root), 'rig/weights', _binary_bundle(metadata, arrays)), method=weights.method,
+                data=_store(Path(root), 'rig/weights', _binary_bundle(metadata, arrays), stage_blob), method=weights.method,
                 locked_vertices=weights.locked.tolist(), fallback_reason=weights.fallback_reason)
 
 
@@ -564,8 +567,14 @@ def _check_clip_load_limits(clip, limits, keyframes):
 
 
 def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_targets=None,
-                    captured_manifest_bytes=None, inspect_admission=None):
+                    captured_manifest_bytes=None, inspect_admission=None, staged_files=None):
     from rig_load_limits import LoadBudget, scan_bundle, read_bundle_member
+
+    def blob_path(name):
+        if staged_files is not None and name in staged_files:
+            return staged_files[name]
+        return safe_path(root, name, exists=True)
+
     budget = LoadBudget(limits)
     budget.charge_json(root / 'rig.json', captured_size=captured_manifest_bytes)
     budget.json(safe_path(root, 'identity.json', exists=True),
@@ -580,7 +589,7 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
     require(len(manifest['animations']) <= limits['clips'], 'RIG_LIMIT_CLIPS', 'Animation count exceeds the load budget.')
     inventory = {}
     for descriptor, kind in [(manifest['geometry'], 'geometry')] + [(d, 'skin') for d in manifest['skins']]:
-        path = safe_path(root, descriptor['data']['path'], exists=True)
+        path = blob_path(descriptor['data']['path'])
         meta, headers, _ = scan_bundle(path, limits, budget, descriptor['data']['sha256'], kind)
         shape = _check_load_headers(meta, headers, limits, kind, descriptor, max_total_morph_targets)
         if inspect_admission is not None:
@@ -598,7 +607,7 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
                 inventory['skin_joints'] = inventory.get('skin_joints', 0) + len(meta['joints'])
     keyframes = channels = 0
     for descriptor in manifest['animations']:
-        clip = validate_contract(budget.json(safe_path(root, descriptor['path'], exists=True),
+        clip = validate_contract(budget.json(blob_path(descriptor['path']),
                                  expected_hash=descriptor['sha256']), 'AnimationClip')
         keyframes = _check_clip_load_limits(clip, limits, keyframes)
         if inspect_admission is not None:
