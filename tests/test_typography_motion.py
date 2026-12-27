@@ -59,6 +59,13 @@ class TitleMotionTests(unittest.TestCase):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 render_frame(size, self.glyphs, 0, self.reveal)
 
+    def test_rounded_bar_has_exact_straight_edges(self):
+        bar = Bar((8, 4, 27, 27), (10, 20, 30, 255), radius=4)
+        alpha = render_frame((32, 32), [], 0, bars=[bar]).getchannel('A')
+        for i in range(32):
+            self.assertEqual(alpha.getpixel((i, 16)), 255 if 8 <= i <= 27 else 0, i)
+            self.assertEqual(alpha.getpixel((16, i)), 255 if 4 <= i <= 27 else 0, i)
+
     def test_square_bar_uses_inclusive_far_edges(self):
         for rect, size in [((0, 0, 9, 9), (10, 10)),
                            ((-2, -3, 9, 9), (10, 10)),

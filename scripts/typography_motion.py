@@ -98,7 +98,8 @@ def render_frame(size, glyphs, frame, reveal=Reveal(), *, bars=()):
                     (right + 1) * factor - 1, (bottom + 1) * factor - 1)
             ImageDraw.Draw(mask).rounded_rectangle(rect,
                                                    radius=bar.radius * factor, fill=255)
-            mask = mask.resize(size, Image.Resampling.LANCZOS)
+            # Average only this pixel's samples to keep straight edges sharp.
+            mask = mask.resize(size, Image.Resampling.BOX)
         _paint(canvas, mask, bar.color)
     for index, glyph in enumerate(glyphs):
         scale, opacity = sample_glyph(frame, index, reveal)
