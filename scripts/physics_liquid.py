@@ -125,8 +125,10 @@ def verify_cache(root, *, expected_world_sha256=None):
             world=world,settings=settings,meshes=meshes,worker_sha256=core.digest(worker),
             world_sha256=manifest['world_sha256'],settings_sha256=manifest['settings_sha256'])
         core.require(job==core.canonical(expected) and reader.read('worker.py')==worker,'PHYSICS_CACHE_CORRUPT','Liquid worker or source job differs.')
+        d=world['components'][0]
         replay=core.parse(reader.read('replay-report.json',1024*1024))
         core.require(type(replay) is dict and replay.get('mode')=='reopen' and
+            replay.get('job_sha256')==core.digest(job) and replay.get('domain_name')==d['id'] and
             replay.get('blend_sha256')==expected['expected_blend_sha256'] and
             core.canonical(replay.get('frames'))==core.canonical(list(range(world['frame_range']['end']))),
             'PHYSICS_CACHE_CORRUPT','Liquid replay binding differs.')
@@ -136,7 +138,6 @@ def verify_cache(root, *, expected_world_sha256=None):
             report.get('settings_sha256')==manifest['settings_sha256'] and report.get('native_bake') is True and
             type(report.get('version')) is str and 'Blender '+report['version']==backend_info['application_version'],
             'PHYSICS_CACHE_CORRUPT','Liquid worker report identity differs.')
-        d=world['components'][0]
         observed=dict(gravity=[_native_float(v) for v in world['gravity']],
             fps=world['fps']['numerator'],fps_base=_native_float(world['fps']['denominator']),
             render_samples=settings['render_samples'],
@@ -182,6 +183,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         core.require(cancel_token is None or not cancel_token.is_set(),
             'PHYSICS_CANCELLED','Liquid simulation cancelled.',category='timeout')
 
+    started=time.monotonic()
     check_cancelled()
     world,settings=admit(world,settings)
     core.require(os.name=='posix' and hasattr(os,'O_NOFOLLOW'),'PHYSICS_PLATFORM_UNSUPPORTED',
@@ -192,6 +194,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
     core._paths(source_payloads)
     core.path_name(project_manifest)
     budgets=world['budgets']
+    deadline=started+min(180,budgets['timeout_seconds'])
     limit=_storage_limit(budgets)
     input_bytes=sum(map(len,source_payloads.values()))
     staged=input_bytes
@@ -213,7 +216,10 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         staged+=len(payload)
 
     try:
-        backend=core.BlenderBackend(executable);identity=backend._discover()
+        backend=core.BlenderBackend(executable)
+        identity=backend._discover(deadline=deadline,cancel_token=cancel_token)
+        check_cancelled()
+        core._remaining(deadline)
         identity={**identity,'solver_name':SOLVER_NAME,'solver_version':SOLVER_VERSION}
         for name,payload in source_payloads.items():
             core.path_name(name);core.require(type(payload) is bytes,'PHYSICS_INPUTS','Source payload must be bytes.')
@@ -228,13 +234,12 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         write_artifact('liquid-job.json',core.canonical(job))
         command=[backend.executable,'--background','--factory-startup','--disable-autoexec','--threads',str(min(2,world['budgets']['cpu_workers'])),
             '--python-exit-code','2','--python',str(stage/'worker.py'),'--',str(stage/'liquid-job.json')]
-        deadline=time.monotonic()+min(180,world['budgets']['timeout_seconds'])
         resources=[]
         for mode in ['simulate','reopen']:
             if mode=='reopen':
                 job.update(mode=mode,expected_blend_sha256=core.digest((stage/'scene.blend').read_bytes()))
                 write_artifact('liquid-job.json',core.canonical(job),replace=True)
-            resources.append(core._run_process(command,stage,timeout=core._remaining(deadline),
+            resources.append(core._run_process(command,stage,deadline=deadline,
                 memory_bytes=min(2*1024**3,world['budgets']['memory_bytes']),
                 output_bytes=limit,cancel_token=cancel_token,label=mode))
         with core._Reader(stage) as reader:verify_geometry(reader,world)
@@ -249,6 +254,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         core._write(stage/'liquid-cache.json',manifest_bytes)
         result=verify_cache(stage,expected_world_sha256=job['world_sha256'])
         check_cancelled()
+        core._remaining(deadline)
         core._publish(stage,destination)
         return result
     finally:

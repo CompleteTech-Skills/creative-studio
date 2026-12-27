@@ -99,6 +99,7 @@ def main():
         render(scene,root,settings,'replay-')
         (root/'replay-mesh-samples.json').write_bytes(canonical(dict(samples=samples)))
         (root/'replay-report.json').write_bytes(canonical(dict(mode='reopen',blend_sha256=job['expected_blend_sha256'],
+            job_sha256=hashlib.sha256(canonical(job)).hexdigest(),domain_name=domain.name,
             frames=list(range(frames)),version=bpy.app.version_string,build=bpy.app.build_hash.decode())))
         return
     if job['mode']!='simulate' or job['expected_blend_sha256'] is not None:raise ValueError('Invalid liquid operation.')

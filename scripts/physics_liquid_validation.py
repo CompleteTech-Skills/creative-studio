@@ -153,11 +153,20 @@ def verify_geometry(reader,world,*,require_replay=True):
             core.require(replay[frame]==sample,'PHYSICS_CACHE_CORRUPT','Reopening the native cache changed liquid geometry.')
         data=reader.read(f'cache/data/fluid_data_{frame+1:04d}.vdb',core.MAX_CACHE_BYTES)
         validate_vdb(data)
+        # Compare all samples above, but only face vertices describe the surface.
+        triangles=mesh['triangles']
+        evaluated=sample['vertices']
+        used={index for face in triangles for index in face}
+        if len(used)!=len(vertices):
+            remap={old:new for new,old in enumerate(sorted(used))}
+            vertices=[vertices[i] for i in remap]
+            evaluated=[evaluated[i] for i in remap]
+            triangles=[[remap[i] for i in face] for face in triangles]
         # Gzip headers and compression can vary for identical surfaces.
-        geometry_sha256=_surface_digest(vertices,mesh['triangles'])
-        evaluated_digests.add(_surface_digest(sample['vertices'],sample['triangles']))
+        geometry_sha256=_surface_digest(vertices,triangles)
+        evaluated_digests.add(_surface_digest(evaluated,triangles))
         reports.append(dict(frame=frame,mesh_sha256=core.digest(payload),geometry_sha256=geometry_sha256,
-            native_vertex_error=error,**measurements(vertices,mesh['triangles'])))
+            native_vertex_error=error,**measurements(vertices,triangles)))
     core.require(any(r['vertex_count']>8 for r in reports),'PHYSICS_OUTPUT_MISSING','Native liquid never produced a nontrivial surface.')
     core.require(len({r['geometry_sha256'] for r in reports})>1,'PHYSICS_OUTPUT_MISSING','Native liquid mesh did not evolve.')
     core.require(len(evaluated_digests)>1,

@@ -200,6 +200,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             meshes=meshes,worker_sha256=core.digest(worker),world_sha256=world_hash,settings_sha256=settings_hash)
         core._write(root/'liquid-job.json',core.canonical(job))
         core._write(root/'replay-report.json',core.canonical(dict(mode='reopen',blend_sha256=core.digest(blend),
+            job_sha256=core.digest(core.canonical(job)),domain_name=world['components'][0]['id'],
             frames=[0,1,2],version='4.5.3 LTS',build=core.SUPPORTED_BLENDER_BUILD)))
         backend=dict(id='blender',adapter_version=core.ADAPTER_VERSION,application_version='Blender 4.5.3 LTS',
             platform='linux',executable_sha256=core.digest(b'fixture'),
@@ -252,6 +253,60 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         with self.assertRaisesRegex(core.BackendError,pattern):
             verify_cache(root)
 
+    def test_liquid_guide_link_and_skill_size(self):
+        skill=(Path(core.__file__).parents[1]/'SKILL.md').read_text(encoding='utf-8')
+        self.assertIn('](references/physics-liquid.md)',skill.split('## 3D document foundations')[1])
+        self.assertLess(len(skill),15000)
+
+    def _refresh_replay_job(self,root):
+        path=root/'replay-report.json'
+        replay=core.parse(path.read_bytes())
+        replay['job_sha256']=core.digest((root/'liquid-job.json').read_bytes())
+        path.write_bytes(core.canonical(replay))
+
+    def test_reopen_worker_records_canonical_job_and_object_name(self):
+        with self._cache() as (root,manifest):
+            path=root/'liquid-job.json'
+            job=path.read_bytes()
+            path.write_bytes(job+b'\n')
+            bpy=Mock()
+            requested=core.parse(job)['world']['components'][0]['id']
+            bpy.data.objects={requested:SimpleNamespace(name='observed-domain')}
+            bpy.app.version_string='4.5.3 LTS'
+            bpy.app.build_hash=core.SUPPORTED_BLENDER_BUILD.encode()
+            with patch.dict(sys.modules,bpy=bpy,mathutils=Mock()),patch.object(sys,'argv',['worker','--',str(path)]):
+                main=runpy.run_path(str(root/'worker.py'))['main']
+                with patch.dict(main.__globals__,sample=Mock(return_value=[]),render=Mock()):
+                    main()
+            replay=core.parse((root/'replay-report.json').read_bytes())
+            self.assertEqual(replay['job_sha256'],core.digest(job))
+            self.assertEqual(replay['domain_name'],'observed-domain')
+
+    def test_renamed_domain_rejects_stale_replay(self):
+        with self._cache() as (root,manifest):
+            path=root/'world.json'
+            world=core.parse(path.read_bytes())
+            world['components'][0]['id']='water'
+            path.write_bytes(core.canonical(world))
+            manifest['world_sha256']=core.digest(path.read_bytes())
+            for name in ('liquid-job.json','liquid-report.json'):
+                path=root/name
+                record=core.parse(path.read_bytes())
+                if name=='liquid-job.json':record['world']=world
+                record['world_sha256']=manifest['world_sha256']
+                path.write_bytes(core.canonical(record))
+            self._reject(root,manifest,'replay binding')
+            self._refresh_replay_job(root)
+            self._reject(root,manifest,'replay binding')
+
+    def test_stale_reopen_job_with_matching_domain(self):
+        with self._cache() as (root,manifest):
+            path=root/'replay-report.json'
+            replay=core.parse(path.read_bytes())
+            replay['job_sha256']='0'*64
+            path.write_bytes(core.canonical(replay))
+            self._reject(root,manifest,'replay binding')
+
     def test_rehashed_source_settings_must_match_native_observations(self):
         for field,value in [('collision_distance',.5),('initial_velocity',[1,2,3]),
                             ('flow_behavior','GEOMETRY'),('emission_end_frame',1)]:
@@ -267,6 +322,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                     if name=='liquid-job.json':record['settings']=settings
                     record['settings_sha256']=manifest['settings_sha256']
                     path.write_bytes(core.canonical(record))
+                self._refresh_replay_job(root)
                 self._reject(root,manifest,'native setting')
 
     def test_rehashed_world_and_render_settings_must_match_native_observations(self):
@@ -290,6 +346,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                     if name=='liquid-job.json':record['world']=world
                     record['world_sha256']=manifest['world_sha256']
                     path.write_bytes(core.canonical(record))
+                self._refresh_replay_job(root)
                 self._reject(root,manifest,'native setting.*'+field)
         with self.subTest(field='render_samples'),self._cache() as (root,manifest):
             path=root/'liquid-settings.json'
@@ -303,6 +360,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 if name=='liquid-job.json':record['settings']=settings
                 record['settings_sha256']=manifest['settings_sha256']
                 path.write_bytes(core.canonical(record))
+            self._refresh_replay_job(root)
             self._reject(root,manifest,'native setting.*render_samples')
 
     def test_small_positive_viscosity_requires_exact_native_float(self):
@@ -399,6 +457,37 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 simulate(world,payloads,Path(name)/'out',settings=settings,cancel_token=token)
             self.assertEqual(error.exception.report['code'],'PHYSICS_CANCELLED')
             self.assertEqual(list(Path(name).iterdir()),[])
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_shared_deadline_covers_discovery_and_verification(self):
+        world,payloads,settings=build_liquid_inputs()
+        world['budgets']['timeout_seconds']=60
+        token=Event()
+        for expiry in ('discovery','verification'):
+            with self.subTest(expiry=expiry),tempfile.TemporaryDirectory() as name, \
+                    patch('physics_liquid.time.monotonic',return_value=100) as clock:
+                def discover(**kwargs):
+                    clock.return_value=160 if expiry=='discovery' else 105
+                    return {}
+                def process(command,stage,*,label,**kwargs):
+                    if label=='simulate':core._write(stage/'scene.blend',b'placeholder')
+                    clock.return_value+=25
+                    return {}
+                def verify(stage,**kwargs):
+                    clock.return_value+=6
+                    return {}
+                with patch.object(core.BlenderBackend,'_discover',side_effect=discover) as probe, \
+                        patch.object(core,'_run_process',side_effect=process) as run, \
+                        patch('physics_liquid.verify_geometry'),patch('physics_liquid.verify_cache',verify), \
+                        self.assertRaises(core.BackendError) as error:
+                    simulate(world,payloads,Path(name)/'out',settings=settings,cancel_token=token)
+                self.assertEqual(error.exception.report['code'],'PHYSICS_TIMEOUT')
+                probe.assert_called_once_with(deadline=160,cancel_token=token)
+                self.assertEqual(run.call_count,0 if expiry=='discovery' else 2)
+                for call in run.call_args_list:
+                    self.assertEqual(call.kwargs['deadline'],160)
+                    self.assertIs(call.kwargs['cancel_token'],token)
+                self.assertEqual(list(Path(name).iterdir()),[])
 
     @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
     def test_cancelled_during_cache_verification_discards_stage(self):

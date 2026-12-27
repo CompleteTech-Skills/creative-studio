@@ -40,7 +40,7 @@ def vdb_container():
 def verify_pair(first,second,data=None,*,domain=None,evaluated=None):
     """Exercise geometry validation with two encoded surfaces and optional independent samples."""
     domain=domain or dict(size=[1,1,1],transform=dict(translation=[0,0,0]))
-    world=dict(frame_range=dict(end=2),components=[domain],budgets=dict(vertices=9,triangles=3))
+    world=dict(frame_range=dict(end=2),components=[domain],budgets=dict(vertices=10,triangles=3))
     files={};samples=[]
     for i,payload in enumerate((first,second)):
         mesh=decode_bobj(payload)
@@ -72,6 +72,20 @@ class NativeLiquidMeshTests(unittest.TestCase):
             start,end=verify_pair(first,change)
             self.assertEqual(start['mesh_sha256'],core.digest(first))
             self.assertNotEqual(start['geometry_sha256'],end['geometry_sha256'])
+
+    def test_loose_vertices_do_not_count_or_prove_motion(self):
+        vertices=[[x,y,0] for x in range(3) for y in range(3)]
+        face=[[0,1,3]]
+        with self.assertRaisesRegex(core.BackendError,'nontrivial surface'):
+            verify_pair(encoded(vertices,face),encoded(vertices[:-1]+[[2,2,1]],face))
+        faces=face+[[2,4,8],[5,6,7]]
+        first=encoded(vertices+[[4,4,4]],faces)
+        with self.assertRaisesRegex(core.BackendError,'Native liquid mesh did not evolve'):
+            verify_pair(first,encoded(vertices+[[5,5,5]],faces))
+        fixed=[[x,z,-y] for x,y,z in vertices]
+        second=encoded([[1e-6,0,0]]+vertices[1:]+[[5,5,5]],faces)
+        with self.assertRaisesRegex(core.BackendError,'Evaluated liquid mesh did not evolve'):
+            verify_pair(first,second,evaluated=[fixed+[[4,4,-4]],fixed+[[5,5,-5]]])
 
     def test_frozen_surface_reordering_is_not_motion(self):
         vertices=[[x,y,0] for x in range(3) for y in range(3)]
