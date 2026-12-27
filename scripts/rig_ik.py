@@ -148,25 +148,26 @@ def _fold_symmetry_candidates(parent_axes, root, seed, source, direction, direct
         yield from _fold_parent_axis_turns(parent_axes, permuted, axis, direction, direction_tolerance, bounds)
 
 
-def _fold_finite_twists(parts, column_scales):
-    """Sample each arc between world entries crossing the finite range."""
-    maximum = np.finfo(float).max
+def _fold_finite_twists(turn_parts, frames):
+    """Split arcs wherever any rigidly moved FK entry reaches the float limit."""
+    # Work in units of the float limit, so even the difference between
+    # opposite near-maximum positions fits. Only positions use the pivot.
+    with np.errstate(under='ignore'):
+        columns = np.hstack([frame[:3] for frame in frames]) / np.finfo(float).max
+        pivot = columns[:, 3:4].copy()
+        columns[:, 3::4] -= pivot
+        constant, cosine, sine = (part @ columns for part in turn_parts)
+        constant[:, 3::4] += pivot
     boundaries = set()
-    for j, scale in enumerate(column_scales):
-        # A rotated column can grow to at most sqrt(3) times its largest entry.
-        if scale < maximum / 2:
+    for a, b, c in zip(constant.flat, cosine.flat, sine.flat):
+        radius = math.hypot(b, c)
+        if not radius:
             continue
-        limit = maximum / scale
-        for a, b, c in zip(*(part[:, j] for part in parts)):
-            # Solve a + b cos(t) + c sin(t) = +/- limit in scaled units.
-            radius = math.hypot(b, c)
-            if not radius:
-                continue
-            for level in (-limit, limit):
-                if abs(level - a) <= radius:
-                    center = math.atan2(c, b)
-                    offset = math.acos((level - a) / radius)
-                    boundaries.update(((center - offset) % math.tau, (center + offset) % math.tau))
+        for level in (-1., 1.):
+            if abs(level - a) <= radius:
+                center = math.atan2(c, b)
+                offset = math.acos((level - a) / radius)
+                boundaries.update(((center - offset) % math.tau, (center + offset) % math.tau))
     if boundaries:
         ordered = sorted(boundaries)
         for start, end in zip(ordered, [*ordered[1:], ordered[0] + math.tau]):
@@ -174,7 +175,7 @@ def _fold_finite_twists(parts, column_scales):
         yield from ordered
 
 
-def _fold_root_transform(parent, root, seed, source, target, target_resolution):
+def _fold_root_transform(parent, frames, descendants, seed, source, target, target_resolution):
     """Choose a rigid pole turn that is representable as local TRS.
 
     Pole direction fixes the swing, but leaves a twist about that direction.
@@ -194,6 +195,7 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     identity = np.eye(3)
     # Cancel root column magnitudes before solving for the world turn. Local
     # bone scales can span many orders even when the parent is well-conditioned.
+    root = frames[0][:3, :3]
     column_scales = np.max(np.abs(root), axis=0)
     require(np.all(column_scales > 0), 'RIG_SINGULAR_TRANSFORM',
             'Closed-chain pole steering needs an invertible root transform.')
@@ -250,7 +252,9 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
         # The normalized turn can be finite while the actual FK product
         # overflows. Reject that twist before it can end the search.
         with np.errstate(over='ignore', invalid='ignore'):
-            if not np.isfinite(fk_parent @ local).all():
+            candidate = fk_parent @ local
+            candidate[:3, 3] = frames[0][:3, 3]
+            if not np.isfinite(candidate).all():
                 return math.inf
         local_frame = local[:3, :3]
         local_scale = np.asarray(oriented['scale'])
@@ -268,6 +272,15 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
         if np.linalg.det(turn) > 0 and np.max(np.abs(turn.T @ turn - identity)) <= roundoff:
             axis = turn @ source
             if pole_matches(axis):
+                # A finite root can still overflow a descendant, including
+                # branches outside the chain. Replay FK in hierarchy order.
+                products = [candidate]
+                with np.errstate(over='ignore', invalid='ignore'):
+                    for parent_index, transform in descendants:
+                        product_world = products[parent_index] @ transform
+                        if not np.isfinite(product_world).all():
+                            return math.inf
+                        products.append(product_world)
                 return np.max(np.abs(axis - direction))
         return math.inf
 
@@ -307,7 +320,8 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     perpendicular = np.eye(3) - parallel
     x, y, z = direction
     cross = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
-    world_parts = tuple(part @ swing @ scaled_root for part in (parallel, perpendicular, cross))
+    turn_parts = tuple(part @ swing for part in (parallel, perpendicular, cross))
+    world_parts = tuple(part @ scaled_root for part in turn_parts)
     constant, cosine, sine = (np.linalg.solve(relative_parent, part) for part in world_parts)
     # Independent column rescaling leaves the dot-product roots unchanged.
     bound = np.maximum.reduce([np.max(np.abs(part), axis=0) for part in (constant, cosine, sine)])
@@ -316,7 +330,7 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     constant, cosine, sine = (part / bound for part in (constant, cosine, sine))
     # For uniform parents every twist preserves orthogonality, so the
     # polynomial roots alone need not sample any finite arc.
-    candidates = list(_fold_finite_twists(world_parts, column_scales))
+    candidates = list(_fold_finite_twists(turn_parts, frames))
     roots = [math.pi]  # The half-angle substitution omits this point.
     for i, j in ((0, 1), (0, 2), (1, 2)):
         c0 = constant[:, i] @ constant[:, j] + .5 * (
@@ -975,22 +989,34 @@ def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
         # Rotate the closed seed coherently at its root. Reconstructing every
         # joint from translated world points loses small segments at large
         # origins and changes the seed's internal frames and blended geometry.
-        world = _solve_fk(skeleton, result, frame)
+        world = seed_world if frame is None else evaluate_fk(skeleton, result)
         root = names[0]
-        bone = next(bone for bone in skeleton['bones'] if bone['id'] == root)
+        bones = {bone['id']: bone for bone in skeleton['bones']}
+        # evaluate_fk inserts parents before children. Cache the unchanged
+        # local products once for all trial twists, using absolute FK origins.
+        indices = {root: 0}
+        descendants = []
+        for name in world:
+            parent = bones[name]['parent']
+            if parent in indices:
+                indices[name] = len(indices)
+                local = {**bones[name]['rest'], **result['bones'].get(name, {})}
+                descendants.append((indices[parent], transform_matrix(local)))
+        frames = [world[name] for name in indices]
+        bone = bones[root]
         parent = bone['parent']
         seed = {**bone['rest'], **result['bones'].get(root, {})}
         # Form the first segment before adding the translated world origin.
         # Its native local offset is available exactly; subtracting rounded
         # world points would discard that information at distant origins.
-        first = next(bone for bone in skeleton['bones'] if bone['id'] == names[1])
+        first = bones[names[1]]
         first_seed = {**first['rest'], **result['bones'].get(names[1], {})}
         source = world[root][:3, :3] @ vector(first_seed['translation'])
         target_resolution = np.array([math.ulp(float(origin[i])) + math.ulp(float(pole[i]))
                                       for i in range(3)])
         try:
             oriented = _fold_root_transform(world[parent][:3, :3] if parent else np.eye(3),
-                                            world[root][:3, :3], seed, source, pole_delta,
+                                            frames, descendants, seed, source, pole_delta,
                                             target_resolution)
         except np.linalg.LinAlgError as exc:
             raise RigError('RIG_SINGULAR_TRANSFORM',
