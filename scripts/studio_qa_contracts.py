@@ -54,7 +54,7 @@ RUBRIC_SCHEMA = {
         'evidence_scope': {'enum': ['fixture_gate', 'production_visual_review']},
         'rules': {'type': 'array', 'minItems': 1, 'maxItems': 256, 'items': {'oneOf': [
             _object({'id': {'type': 'string', 'minLength': 1, 'maxLength': 128,
-                            'pattern': '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$'},
+                            'pattern': r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*(?![\s\S])'},
                      'rule': {'const': name}, 'threshold': threshold})
             for name, threshold in THRESHOLDS.items()
         ]}},

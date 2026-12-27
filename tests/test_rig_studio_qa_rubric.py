@@ -62,6 +62,11 @@ class RubricTests(unittest.TestCase):
             result = run(json.dumps(rubric()).encode())
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)['status'], 'valid')
+            data = rubric()
+            data['rules'][1]['id'] = 'alpha\n'
+            result = run(json.dumps(data).encode())
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(json.loads(result.stdout)['error']['code'], 'STUDIO_QA_SCHEMA')
             for content in (b'{"value": NaN}', b'{"x": 1, "x": 2}', b'1e999', b' ' * (self.contracts.MAX_BYTES + 1), b'{'):
                 result = run(content)
                 self.assertNotEqual(result.returncode, 0)
