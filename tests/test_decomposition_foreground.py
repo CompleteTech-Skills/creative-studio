@@ -506,8 +506,11 @@ class ForegroundContracts(unittest.TestCase):
 
     def test_native_evidence_in_either_copy_requires_selection_without_files(self):
         for evidence in ({'identity_method': fg.SELECTION_IDENTITY},
+                         {'identity_method': fg.SELECTION_IDENTITY, 'receipt': 'studio/brush.json'},
                          {'receipt': fg.RETAINED_RECEIPT},
                          {'receipt_sha256': '0' * 64, 'selected_ids': ['candidate-1']},
+                         {'receipt': None, 'receipt_sha256': '0' * 64, 'selected_ids': ['candidate-1']},
+                         {'receipt': '', 'receipt_sha256': '0' * 64, 'selected_ids': ['candidate-1']},
                          {'receipt_sha256': '0' * 64, 'selected_ids': ['hair', f'candidate-{fg.MAX_CANDIDATES}']}):
             native = {'extensions': {'foreground_analysis': evidence}}
             manual = {'extensions': {'foreground_analysis': {'method': 'hand-painted'}}}
@@ -522,18 +525,24 @@ class ForegroundContracts(unittest.TestCase):
                 self.assertFalse(fg.is_native_selection({'receipt_sha256': '0' * 64, 'selected_ids': ids}))
 
     def test_manual_foreground_extension_survives_edit_and_zip(self):
-        home = Path(self.temp.name)
+        for identifier in ('hair', 'candidate-1'):
+            with self.subTest(identifier=identifier):
+                self.check_manual_foreground_round_trip(identifier)
+
+    def check_manual_foreground_round_trip(self, identifier):
+        home = Path(self.temp.name) / identifier
+        home.mkdir()
         run = home / 'manual'
         source = self.root / 'source/original.png'
         studio = {'method': 'hand-painted', 'receipt': 'studio/brush.json',
-                  'receipt_sha256': '0' * 64, 'selected_ids': ['hair']}
+                  'receipt_sha256': '0' * 64, 'selected_ids': [identifier]}
         annotation = {'schema_version': 1, 'source_sha256': sha(source), 'author': 'Fixture',
                       'note': 'Manual alpha', 'components': [],
                       'extensions': {'foreground_analysis': studio}}
         with patch.object(review, 'check_foreground_review_size') as check_size:
             create_decomposition(source, run, annotations=annotation, background='alpha')
             self.assertEqual(load_decomposition(run)['extensions']['foreground_analysis'], studio)
-            edited = {**studio, 'method': 'retouched', 'selected_ids': ['hair', 'hat']}
+            edited = {**studio, 'method': 'retouched', 'selected_ids': [identifier, 'hat']}
             annotation['extensions']['foreground_analysis'] = edited
             corrected = rebuild_from_annotation(run, annotation)
             self.assertNotIn('selection_receipt_sha256', corrected['foreground'])

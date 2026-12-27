@@ -594,10 +594,13 @@ SELECTION['properties']['identity_method'] = {'const': SELECTION_IDENTITY}
 def is_native_selection(record):
     if not isinstance(record, dict):
         return False
-    if record.get('identity_method') == SELECTION_IDENTITY or record.get('receipt') == RETAINED_RECEIPT:
+    if record.get('identity_method') == SELECTION_IDENTITY:
         return True
-    # Applications also store receipt digests and IDs here. A partial
-    # historical record needs at least one native candidate to identify it.
+    receipt = record.get('receipt')
+    if isinstance(receipt, str) and receipt.strip():
+        return receipt == RETAINED_RECEIPT
+    # Other applications can use the same candidate IDs. Fall back to the
+    # digest and IDs only for historical records missing a receipt path.
     identifiers = record.get('selected_ids')
     return ('receipt_sha256' in record and isinstance(identifiers, list) and
             any(isinstance(item, str) and item in CANDIDATE_IDS for item in identifiers))
