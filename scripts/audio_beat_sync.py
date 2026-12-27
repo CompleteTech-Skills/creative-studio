@@ -85,7 +85,6 @@ def estimate_beats(path):
             chosen.append(int(idx))
     # Refine to the first significant sample in the local transient, using the
     # original origin (the STFT was padded by one frame).
-    amplitude = np.max(np.abs(signal), axis=1)
     times = []
     centers = [idx * _HOP - _FRAME + _FRAME // 2 for idx in sorted(chosen)]
     for i, center in enumerate(centers):
@@ -94,11 +93,14 @@ def estimate_beats(path):
             left = max(left, (centers[i - 1] + center) // 2)
         if i + 1 < len(centers):
             right = min(right, (center + centers[i + 1]) // 2)
-        segment = amplitude[left:right]
+        segment = signal[left:right]
         if not len(segment):
             continue
-        threshold = max(segment.max() * 0.05, 1e-6)
-        above = np.flatnonzero(segment >= threshold)
+        # Remove each channel’s local DC offset before combining magnitudes.
+        baseline = np.median(segment, axis=0)
+        amplitude = np.max(np.abs(segment - baseline), axis=1)
+        threshold = max(amplitude.max() * 0.05, 1e-6)
+        above = np.flatnonzero(amplitude >= threshold)
         if len(above):
             times.append((left + int(above[0])) / rate)
     if len(times) < 3:

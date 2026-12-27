@@ -54,6 +54,24 @@ class BeatSyncTests(unittest.TestCase):
                 self.assertEqual(len(result['beat_times_s']), len(times))
                 np.testing.assert_allclose(result['beat_times_s'], times, atol=0.015)
 
+    def test_dc_offsets_preserve_click_times(self):
+        rate = 16384
+        clicks = np.arange(rate // 2, rate * 11, rate // 2)
+        track = np.zeros(rate * 11, dtype=np.int16)
+        track[clicks] = 20000
+        constant = np.full_like(track, 2000)
+        for name, samples in [
+            ('constant channel', np.column_stack((constant, track))),
+            ('opposite offsets', np.column_stack((track - 3000, constant))),
+            ('mono offset', track + 2000),
+        ]:
+            with self.subTest(case=name):
+                result = estimate_beats(self.write_wav(samples, rate))
+                self.assertEqual(result['status'], 'ok')
+                self.assertAlmostEqual(result['bpm'], 120, delta=1)
+                np.testing.assert_allclose(result['beat_times_s'], clicks / rate,
+                                           rtol=0, atol=0.015)
+
     def test_half_tempo_autocorrelation_peak(self):
         rate = 32000
         clicks = 4384 + 16000 * np.arange(20)
