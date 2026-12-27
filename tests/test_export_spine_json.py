@@ -608,6 +608,83 @@ class AnimationTests(SpineCase):
             timeline = document['animations'][record['id']]['events']
             self.assertEqual([key['name'] for key in timeline], [event['id'] for event in record['events']])
 
+    def test_report_images_span_all_parts_and_drawings(self):
+        part_count, drawing_count = 17, 245
+        expected_images = part_count * (1 + drawing_count)
+        self.assertGreater(expected_images, 4096)
+
+        source = self.home / 'many-parts.png'
+        Image.new('RGBA', (part_count, 2), '#4488cc').save(source)
+        names = [f'part-{index:02d}' for index in range(part_count)]
+        annotation = {
+            'schema_version': 1, 'source_sha256': file_sha(source), 'author': 'a', 'note': 'n',
+            'components': [{
+                'id': name, 'name': name, 'category': 'part', 'parent_id': None if index == 0 else names[0],
+                'z_index': index, 'pivot': [index, 0],
+                'mask': {'runs': [[0, index, index + 1], [1, index, index + 1]]},
+            } for index, name in enumerate(names)]}
+        run = self.home / 'many-run'
+        create_decomposition(source, run, annotations=annotation, origin='Exporter test input',
+                             fixture=True, background='keep')
+
+        project_dir = self.home / 'many-project'
+        (project_dir / 'art').mkdir(parents=True)
+        alt = project_dir / 'art' / 'alt.png'
+        Image.new('RGBA', (1, 2), '#cc4488').save(alt)
+        provenance = fixture_provenance()
+        alt_image = {'path': 'art/alt.png', 'sha256': file_sha(alt), 'size': [1, 2], 'provenance': provenance}
+        drawing_ids = [f'd-{index:03d}' for index in range(drawing_count)]
+        drawings = {name: {'viewpoint': 'front', 'costume': 'default', 'image': alt_image, 'alpha': 'straight'}
+                    for name in drawing_ids}
+        root_anchors = {f'to-{name}': [0, 0] for name in names[1:]}
+        components = [{
+            'id': name, 'role': 'other', 'parent': None if index == 0 else names[0],
+            'parent_anchor': None if index == 0 else f'to-{name}', 'pivot': [0, 0],
+            'offset': [0, 0] if index == 0 else [index, 0], 'anchors': root_anchors if index == 0 else {},
+            'z': index, 'drawings': drawings, 'default_drawing': drawing_ids[0], 'mask': None, 'visible': True,
+        } for index, name in enumerate(names)]
+        cast = {'schema_version': 1, 'kind': 'cast', 'id': 'cast', 'version': '1.0.0', 'fixture': True, 'props': [],
+                'characters': [{
+                    'id': 'many', 'version': '1.0.0', 'name': 'Many', 'dimensions': {'width': part_count, 'height': 2},
+                    'relative_scale': 1, 'views': ['front'], 'components': components, 'capabilities': {},
+                    'identity': {'proportions': {}, 'palette': {}, 'materials': [], 'markings': [], 'asymmetries': [],
+                                 'allowed_facings': ['front'], 'forbid_mirror': True},
+                    'costumes': [{'id': 'default', 'differences': [], 'drawings': {}}], 'provenance': provenance}]}
+        drawing_track = keys('step', *((frame, name) for frame, name in enumerate(drawing_ids)))
+        record = clip('cycle', drawing_count, 'once', 'hold',
+                      {'body': {name: {'drawing': drawing_track} for name in names}}, character='many@1.0.0')
+        scene = {'schema_version': 1, 'kind': 'scene', 'id': 'scene', 'version': '1.0.0', 'continuity': [], 'shots': [{
+            'id': 'shot', 'duration_frames': 1, 'cast_scale': 1, 'instances': [], 'props': [], 'interactions': [],
+            'layers': [], 'camera': {'position': track([0, 0]), 'zoom': track(1),
+                                     'bounds': {'max_pan_per_frame': 1, 'min_zoom': 1, 'max_zoom': 1}},
+            'audio': [], 'lighting': {'direction': 'ambient', 'color_treatment': 'none'},
+            'explicit_requirements': [], 'inferred_choices': []}]}
+        project = {'schema_version': 1, 'kind': 'project', 'id': 'many-project', 'version': '1.0.0', 'fixture': True,
+                   'render': {'width': 32, 'height': 32, 'fps': {'numerator': 24, 'denominator': 1}, 'color_space': 'srgb',
+                              'alpha': 'straight', 'resampling': 'bilinear', 'background': '#00000000'},
+                   'limits': {'max_frames': drawing_count, 'max_assets': 64, 'max_source_pixels': 100000,
+                              'max_work_bytes': 256 * 1024 * 1024, 'max_generation_calls': 0},
+                   'cast': write_json(project_dir / 'cast.json', cast),
+                   'scenes': [write_json(project_dir / 'scene.json', scene)],
+                   'clips': [write_json(project_dir / 'clip-0.json', record)]}
+        write_json(project_dir / 'project.json', project)
+
+        code, stdout, stderr = self.command('--project', project_dir, '--character', 'many@1.0.0', source=run)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)['images'], expected_images)
+        document, report = self.read()
+        schema = spine_contracts.schemas()['spine-loss-report.schema.json']
+        self.assertEqual(spine_contracts.MAX_IMAGES, 256 * 257)
+        self.assertEqual(schema['properties']['images']['maxItems'], spine_contracts.MAX_IMAGES)
+        self.assertEqual(len(report['images']), expected_images)
+        self.assertEqual(sum(len(slot) for slot in document['skins'][0]['attachments'].values()), expected_images)
+        Draft202012Validator(spine_contracts.schemas()['spine-skeleton.schema.json']).validate(document)
+        Draft202012Validator(schema).validate(report)
+        expected_paths = ({f'images/{name}.png' for name in names} |
+                          {f'images/{name}/{drawing}.png' for name in names for drawing in drawing_ids})
+        self.assertEqual({item['path'] for item in report['images']}, expected_paths)
+        self.assertEqual({f'images/{path}' for path in tree(self.out / 'images')}, expected_paths)
+
     def test_clip_selection_requires_valid_scenes(self):
         project = build_project(self.home / 'project', self.run_dir)
         scene = json.loads((project / 'scene.json').read_bytes())

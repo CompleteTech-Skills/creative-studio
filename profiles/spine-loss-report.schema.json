@@ -228,7 +228,7 @@
         ]
       },
       "minItems": 1,
-      "maxItems": 4096
+      "maxItems": 65792
     },
     "features": {
       "type": "array",

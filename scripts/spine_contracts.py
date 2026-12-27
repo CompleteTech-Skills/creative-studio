@@ -20,6 +20,8 @@ MAX_PARTS = 256
 MAX_CLIPS = 256
 # Production allows 2,048 events per clip, all potentially distinct across clips.
 MAX_EVENT_NAMES = MAX_CLIPS * 2048
+# Each part can export one setup crop plus up to 256 production drawings.
+MAX_IMAGES = MAX_PARTS * 257
 MAX_KEYS = 18001
 
 
@@ -81,7 +83,7 @@ def _definitions():
         'production': _nullable(_obj({'project': NAME, 'project_sha256': DIGEST, 'fixture': {'type': 'boolean'},
                                       'character': NAME, 'costume': NAME,
                                       'fps': _obj({'numerator': COUNT, 'denominator': COUNT}), 'clips': _arr(clip, 1)})),
-        'target': FILE, 'images': _arr(FILE, 1),
+        'target': FILE, 'images': _arr(FILE, 1, MAX_IMAGES),
         'features': _arr({'anyOf': [_obj(kept), _obj(lost)]}, 1),
         'extensions': _arr(_obj({'namespace': NAME, 'payload': FILE}), 0, 32)}, ['extensions'])
     return {SKELETON: skeleton, REPORT: report}
