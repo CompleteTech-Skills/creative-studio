@@ -12,7 +12,7 @@ import unittest
 import zlib
 from unittest import mock
 
-from PIL import ExifTags, Image
+from PIL import ExifTags, Image, PngImagePlugin
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'storyboard_sheet.py'
 
@@ -44,6 +44,64 @@ class StoryboardTest(unittest.TestCase):
         self.manifest.write_text(json.dumps({'fps': {'numerator': 24000, 'denominator': 1001},
                                              'shots': self.shots}), encoding='utf-8')
 
+    def embedded_png(self, out):
+        html = (out / 'storyboard.html').read_text(encoding='utf-8')
+        encoded = html.split('data:image/png;base64,')[1].split('"')[0]
+        return base64.b64decode(encoded, validate=True)
+
+    def test_deck_excludes_private_data(self):
+        from test_silent_video_frame_color import chunk, chunk_kinds
+
+        self.shots = self.shots[:1]
+        self.write()
+        path = self.root / 'frame.png'
+        notes = PngImagePlugin.PngInfo()
+        notes.add_text('Comment', 'private production note')
+        for orientation in (1, 6):
+            with self.subTest(orientation=orientation):
+                exif = Image.Exif()
+                exif[ExifTags.Base.Orientation] = orientation
+                exif[ExifTags.Base.ImageDescription] = 'private description'
+                Image.new('RGBA', (40, 20), (12, 34, 56, 78)).save(path, pnginfo=notes, exif=exif)
+                with path.open('ab') as stream:
+                    stream.write(b'private trailer')
+                out = self.root / str(orientation)
+                self.module.export(*self.parse(), out, '2x2')
+                png = self.embedded_png(out)
+                self.assertTrue(png.endswith(chunk(b'IEND', b'')))
+                self.assertEqual(set(chunk_kinds(png)), {b'IHDR', b'IDAT', b'IEND'})
+                with Image.open(io.BytesIO(png)) as embedded:
+                    self.assertEqual(embedded.getpixel((0, 0)), (12, 34, 56, 78))
+
+    def test_low_depth_grayscale_transparency(self):
+        from test_silent_video_frame_color import chunk, numbers, tagged
+
+        self.shots = self.shots[:1]
+        self.write()
+        for depth in (2, 4):
+            for orientation in (1, 2):
+                with self.subTest(depth=depth, orientation=orientation):
+                    header = numbers(2, 1) + bytes((depth, 0, 0, 0, 0))
+                    # Pack transparent sample 1 followed by opaque sample 2.
+                    row = bytes((0, (1 << (8 - depth)) | (2 << (8 - 2 * depth))))
+                    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
+                           chunk(b'IDAT', zlib.compress(row)) + chunk(b'IEND', b''))
+                    exif = Image.Exif()
+                    exif[ExifTags.Base.Orientation] = orientation
+                    (self.root / 'frame.png').write_bytes(tagged(
+                        png, (b'tRNS', b'\x00\x01'), (b'eXIf', exif.tobytes()[6:])))
+                    out = self.root / f'{depth}-{orientation}'
+                    self.module.export(*self.parse(), out, '2x2')
+                    key = orientation - 1
+                    gray = 510 // ((1 << depth) - 1)
+                    with Image.open(out / 'page-001.png') as page:
+                        self.assertEqual(page.getpixel((459 + key, 276)), (255,) * 3)
+                        self.assertEqual(page.getpixel((460 - key, 276)), (gray,) * 3)
+                    with Image.open(io.BytesIO(self.embedded_png(out))) as embedded:
+                        rgba = embedded.convert('RGBA')
+                        self.assertEqual(rgba.getpixel((key, 0))[3], 0)
+                        self.assertEqual(rgba.getpixel((1 - key, 0)), (gray,) * 3 + (255,))
+
     def test_reader_and_export(self):
         module = self.module
         panels, fps = self.parse()
@@ -57,7 +115,10 @@ class StoryboardTest(unittest.TestCase):
         self.assertEqual([text.index(s['id']) for s in self.shots], sorted(text.index(s['id']) for s in self.shots))
         self.assertIn('&lt;Hello &amp; goodbye&gt;', text)
         self.assertIn('1.001', text)
-        self.assertIn(base64.b64encode((self.root / 'frame.png').read_bytes()).decode(), text)
+        self.assertEqual(text.count('data:image/png;base64,'), len(panels))
+        with Image.open(io.BytesIO(self.embedded_png(out))) as embedded:
+            self.assertEqual(embedded.size, (40, 20))
+            self.assertEqual(embedded.convert('RGBA').getpixel((0, 0)), (255, 0, 0, 255))
         self.assertIn('@media print', text)
         for layout in ('3x2', '3x3'):
             target = self.root / layout
@@ -128,9 +189,7 @@ class StoryboardTest(unittest.TestCase):
                 panels, fps = self.parse()
                 out = self.root / mode
                 self.module.export(panels, fps, out, '2x2')
-                html = (out / 'storyboard.html').read_text(encoding='utf-8')
-                encoded = html.split('data:image/png;base64,')[1].split('"')[0]
-                with Image.open(io.BytesIO(base64.b64decode(encoded))) as embedded:
+                with Image.open(io.BytesIO(self.embedded_png(out))) as embedded:
                     self.assertEqual(embedded.info['icc_profile'], profile)
                     self.assertEqual(embedded.convert('RGBA').getpixel((0, 0)), (128, 128, 128, alpha))
                 # Linear 128 maps to sRGB 188 before compositing over white.
@@ -171,12 +230,11 @@ class StoryboardTest(unittest.TestCase):
                 panels, fps = self.parse()
                 out = self.root / str(orientation)
                 self.module.export(panels, fps, out, '2x2')
-                html = (out / 'storyboard.html').read_text(encoding='utf-8')
-                encoded = html.split('data:image/png;base64,')[1].split('"')[0]
-                with Image.open(io.BytesIO(base64.b64decode(encoded))) as embedded:
+                with Image.open(io.BytesIO(self.embedded_png(out))) as embedded:
                     embedded.load()
                     self.assertEqual(embedded.size, size)
                     self.assertEqual(embedded.getexif().get(ExifTags.Base.Orientation, 1), 1)
+                    embedded = embedded.convert('RGB')
                     w, h = size
                     corners = ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))
                     self.assertEqual([embedded.getpixel(pt) for pt in corners], [colors[i] for i in order])

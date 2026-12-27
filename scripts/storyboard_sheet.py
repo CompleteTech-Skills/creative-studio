@@ -18,6 +18,8 @@ Grayscale PNGs without an alpha channel must use at most 8 bits per sample.
 For 16-bit RGB PNGs, use an alpha channel instead of a tRNS transparency key.
 Use sRGB or untagged PNGs, or RGB and palette PNGs with a valid RGB ICC
 profile. Sheets convert profiled colors to sRGB before compositing.
+The deck re-encodes oriented pixels and retains only the RGB ICC profile
+when present. Remove private information from profiles before sharing.
 Captions must use characters supported by Pillow's built-in default font.
 """
 import argparse
@@ -319,15 +321,22 @@ def export(panels, fps, destination, layout):
             x = margin + (i % cols) * (cell_w + gap)
             y = margin + (i // cols) * (cell_h + gap)
             draw.rectangle((x, y, x + cell_w, y + cell_h), outline='#333333', width=2)
-            png = panel.png
-            with Image.open(io.BytesIO(png)) as source:
+            with Image.open(io.BytesIO(panel.png)) as source:
                 source.load()  # PNG orientation metadata can follow the pixel data.
                 if source.getexif().get(ExifTags.Base.Orientation) in range(2, 9):
                     ImageOps.exif_transpose(source, in_place=True)
-                    buffer = io.BytesIO()
-                    source.save(buffer, format='PNG')
-                    png = buffer.getvalue()
+                # Pillow expands 2- and 4-bit grayscale to L but leaves tRNS
+                # in the original sample range. IHDR bit depth is byte 24.
+                depth = panel.png[24]
+                if source.mode == 'L' and depth in (2, 4) and 'transparency' in source.info:
+                    source.info['transparency'] *= 255 // ((1 << depth) - 1)
                 frame = source.convert('RGBA')
+                # Encode full-size pixels before the sheet's sRGB conversion.
+                # Do not copy source metadata, unused palette entries or trailing data.
+                frame.info.clear()
+                with io.BytesIO() as buffer:
+                    frame.save(buffer, format='PNG', icc_profile=source.info.get('icc_profile'))
+                    encoded = base64.b64encode(buffer.getbuffer()).decode('ascii')
                 transform = _icc_transform(source)
                 if transform is not None:
                     ImageCms.applyTransform(frame, transform, inPlace=True)
@@ -336,7 +345,6 @@ def export(panels, fps, destination, layout):
                                    y + 12 + (image_h - frame.height) // 2), frame)
             for index, line in enumerate(lines):
                 draw.text((x + 12, y + image_h + 22 + index * line_h), line, font=font, fill='#111111')
-            encoded = base64.b64encode(png).decode('ascii')
             cards.append('<article><img alt="Keyframe" src="data:image/png;base64,' + encoded + '"><p>' + html.escape(caption) + '</p></article>')
         page.save(destination / f'page-{start // per_page + 1:03d}.png', dpi=(300, 300))
         html_pages.append('<section class="page">' + ''.join(cards) + '</section>')
