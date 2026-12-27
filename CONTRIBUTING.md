@@ -100,15 +100,22 @@ solver behavior, external interoperability or artistic acceptance.
 
 Keep historical logs and receipts bound to their original revisions. New
 evidence supplements them; it does not rewrite an earlier failure or approval.
-The one exception is local path text, which #1158 replaced in place. Its
-[receipt](tests/results/local-path-scrub-20261225/receipt.json) lists each
-changed file with its checksum before and after.
+For historical path redactions, see the [local path receipt](tests/results/local-path-scrub-20261225/receipt.json)
+for #1158 and the [folder name receipt](tests/results/evidence-path-sanitization-1185.json)
+for #1185. Where the two overlap, #1185 identifies the current copy.
 Use repository-relative paths in new evidence. For paths outside the repository,
 use a placeholder such as `<local-work-dir>/inputs/example.json`. Pull request
 CI checks added text lines for absolute home-directory paths, including any
 added lines in existing receipts.
-The tests also scan every tracked text file. Run
-`python scripts/check_evidence_paths.py --tracked HEAD` to check a commit first.
+The tests also scan every tracked text file for local paths. Run
+`python scripts/check_evidence_paths.py --tracked HEAD` to check a commit.
+
+The evidence path guard also supports `python scripts/check_evidence_paths.py --tracked`
+to scan tracked working-tree files for restricted folder names, including raw binary
+content and ZIP, TAR and gzip members. It checks symbolic link targets as text
+and scans submodule entries by name. Zstandard-compressed Blender data needs a
+separate decompression check; the standard-library guard cannot inspect it.
+
 The existing workflow files define independent 2D, rig/native and Model3D gates.
 Preserve optional dependency isolation and all applicable integration gates.
 Use PRs for substantial documentation or implementation changes. Check the
