@@ -25,7 +25,7 @@ class DuckingTests(unittest.TestCase):
         gains = [output[i][0] / effects[i][0] for i in range(2001, 2999) if abs(effects[i][0]) > .1]
         self.assertTrue(all(a <= b for a, b in zip(gains, gains[1:])))
         self.assertGreater(gains[-1], .999)
-        self.assertLess(state, 0.0001)
+        self.assertLess(state[0], 0.0001)
 
     def test_silence_zero_attenuation_and_blocks(self):
         dialogue = [[0.4] if i % 91 < 55 else [0.0] for i in range(1000)]
@@ -42,12 +42,49 @@ class DuckingTests(unittest.TestCase):
         kwargs['duck_db'] = 0
         self.assertEqual(duck_effects(dialogue, effects, **kwargs)[0], effects)
 
+    def test_sine_rms_threshold_and_irregular_blocks(self):
+        rate = 48000
+        count = rate // 2
+        dialogue = [[.15 * math.sin(2 * math.pi * 1000 * i / rate)]
+                    for i in range(count)]
+        effects = [[1.0, -.5] for _ in dialogue]
+        kwargs = dict(sample_rate=rate, attack_ms=20, release_ms=20,
+                      duck_db=12, threshold=.1)
+        whole, final = duck_effects(dialogue, effects, **kwargs)
+        self.assertAlmostEqual(20 * math.log10(whole[-1][0]), -12, delta=.1)
+        parts, state = [], 0.0
+        boundaries = [0, 1, 17, 48, 1001, 8753, count]
+        for start, end in zip(boundaries, boundaries[1:]):
+            block, state = duck_effects(dialogue[start:end], effects[start:end],
+                                        state=state, **kwargs)
+            parts.extend(block)
+        self.assertEqual(parts, whole)
+        self.assertEqual(state, final)
+        quiet = [[sample[0] * .5] for sample in dialogue]
+        out, _ = duck_effects(quiet, effects, **kwargs)
+        self.assertEqual(out[-1], effects[-1])
+
+    def test_detector_state_survives_empty_blocks_and_recovers(self):
+        kwargs = dict(sample_rate=48000, attack_ms=20, release_ms=20,
+                      duck_db=12, threshold=.1)
+        voice = [[.15 * math.sin(2 * math.pi * 1000 * i / 48000)]
+                 for i in range(12000)]
+        _, state = duck_effects(voice, [[1.0]] * len(voice), **kwargs)
+        empty, resumed = duck_effects([], [], state=state, **kwargs)
+        self.assertEqual(empty, [])
+        self.assertEqual(resumed, state)
+        output, _ = duck_effects([[0.0]] * 12000, [[1.0]] * 12000,
+                                 state=resumed, **kwargs)
+        self.assertGreater(output[-1][0], .999)
+
     def test_invalid_inputs(self):
         args = ([[.5]], [[.5, -.5]], 1000)
         for kwargs in ({'sample_rate': 0}, {'sample_rate': float('nan')},
                        {'attack_ms': 0}, {'release_ms': -1}, {'attack_ms': float('inf')},
                        {'duck_db': -1}, {'duck_db': float('nan')}, {'threshold': -1},
-                       {'threshold': float('inf')}, {'state': -1}, {'state': float('nan')}):
+                       {'threshold': float('inf')}, {'state': -1}, {'state': float('nan')},
+                       {'state': (0.5, -1)}, {'state': (2, 0)},
+                       {'state': (0, float('inf'))}, {'state': (0,)}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 if 'sample_rate' in kwargs:
                     duck_effects(*args[:2], **kwargs)
@@ -67,8 +104,11 @@ class DuckingTests(unittest.TestCase):
                                      attack_ms=20, release_ms=100, duck_db=12)
             gains = [frame[0] for frame in output]
             self.assertTrue(all(a >= b for a, b in zip(gains, gains[1:])))
+            # Detector crosses .05 after the mean-square average rises above it.
+            crossing = next(i for i, gain in enumerate(gains) if gain < 1)
+            index = crossing + rate // 50 - 1
             expected = 1 - (1 - 10 ** (-12 / 20)) * (1 - math.exp(-1))
-            self.assertAlmostEqual(gains[rate // 50 - 1], expected, places=12)
+            self.assertAlmostEqual(gains[index], expected, places=12)
 
     def test_empty_block_preserves_state(self):
         self.assertEqual(duck_effects([], [], 48000, state=.25), ([], .25))
