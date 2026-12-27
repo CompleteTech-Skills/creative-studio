@@ -111,6 +111,20 @@ class ContractTests(unittest.TestCase):
 
     # Shape
 
+    def test_tree_and_wind_formats_are_disjoint(self):
+        for full, standalone in ((tree(), standalone_tree()), (wind(), standalone_wind())):
+            schema = schemas()[full['kind'] + '.schema.json']
+            validator = Draft202012Validator(schema)
+            for record in (full, standalone):
+                with self.subTest(kind=record['kind'], fields=list(record)):
+                    self.assertTrue(validator.is_valid(record))
+                    self.assertIs(validate_contract(record), record)
+            for mixed in (dict(full, units=standalone['units']), dict(standalone, id='plant'),
+                          dict(standalone, extensions=[]), {**full, **standalone}):
+                with self.subTest(fields=list(mixed)):
+                    self.assertFalse(validator.is_valid(mixed))
+                    self.rejects(mixed, 'BOTANY_SCHEMA')
+
     def test_valid_records_are_returned_unchanged(self):
         for name, value in RECORDS.items():
             with self.subTest(record=name):
@@ -450,7 +464,8 @@ class ContractTests(unittest.TestCase):
     def test_solver_conventions_in_guide_and_field_descriptions(self):
         guide = (ROOT / 'references/botany-contracts.md').read_text(encoding='utf-8')
         guide = ' '.join(guide.replace('`', '').split())
-        fields = {name.split('.')[0]: schema['properties'] for name, schema in schemas().items()}
+        fields = {name.split('.')[0]: schema.get('else', schema)['properties']
+                  for name, schema in schemas().items()}
 
         def check(field, *terms):
             for term in terms:
@@ -482,7 +497,7 @@ class ContractTests(unittest.TestCase):
                 Draft202012Validator.check_schema(schema)
                 self.assertEqual(generated[ROOT / 'profiles' / name], schema)
                 self.assertEqual(json.loads((ROOT / 'profiles' / name).read_text(encoding='utf-8')), schema)
-        for part in ('properties', '$defs'):
+        for part in ('then', 'else', '$defs'):
             schemas()['botany-tree-spec.schema.json'][part].clear()
             self.assertTrue(schemas()['botany-tree-spec.schema.json'][part])
 
@@ -554,6 +569,21 @@ class CommandTests(unittest.TestCase):
             with self.subTest(data=data), mock.patch.object(botany, 'open_payload', opened):
                 error = self.fails(record, ['BOTANY_SIZE'], '/target/file')
                 self.assertEqual((error['expected'], error['observed']), (info.st_size, len(data)))
+
+    def test_standalone_records_keep_their_cli_result_and_numeric_rules(self):
+        for sample in (standalone_tree(), standalone_wind()):
+            result = self.run_cli('validate', '--file', self.write(dict(sample, schema_version=1.0)))
+            self.assertEqual(result, dict(ok=True, kind=sample['kind'], schema_version=1))
+        for sample in (tree(), wind(), leaf(), vine()):
+            self.fails(self.write(dict(sample, schema_version=1.0)), ['BOTANY_SCHEMA'], '/schema_version')
+        self.fails(self.write(dict(standalone_wind(), direction=[.999995, 0])), ['BOTANY_DIRECTION'], '/direction')
+        self.assertTrue(self.run_cli('validate', '--file', self.write(wind(direction_xz=[.999995, 0])))['ok'])
+
+    def test_plant_bounds_check_both_the_token_and_the_float(self):
+        sample = json.dumps(tree()).replace('"radius_exponent": 2.2', '"radius_exponent": 3.0000000000000001')
+        self.fails(self.write(sample.encode()), ['BOTANY_SCHEMA'], '/radius_exponent')
+        sample = json.dumps(wind(gusts=[gust(), gust(2, .1)])).replace('"share": 0.1', '"share": 1e-400')
+        self.fails(self.write(sample.encode()), ['BOTANY_SCHEMA'], '/gusts/1/share')
 
     def test_examples(self):
         answers = {}
@@ -696,6 +726,9 @@ class CommandTests(unittest.TestCase):
                         height_m=150, length_m=1000, extensions=32, file_bytes=256 * 1024**2, total_bytes=1024**3,
                         record_bytes=1024**2),
             tolerances=dict(unit=1e-5, thinnest_twig_per_height=1e-5, keys_per_cycle=8),
+            standalone=dict(contracts=['botany-tree-spec', 'botany-wind-spec'],
+                            limits=dict(depth=12, max_segments=25000, harmonics=64, record_bytes=1024**2),
+                            wind_direction='unit vector [X, Z]', phase_units='radians', tolerances=dict(unit=1e-6)),
             implemented=['strict-contract-validation', 'hash-bound-payload-verification'],
             not_implemented=['tree-growth', 'bark-meshes', 'leaf-textures', 'crowns', 'vine-growth', 'wind-animation',
                              'blender-scatter'],
@@ -707,6 +740,134 @@ class CommandTests(unittest.TestCase):
         result = subprocess.run([sys.executable, '-c', code, str(EXAMPLES / 'vine.json')], cwd=ROOT / 'scripts',
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+def standalone_tree():
+    return dict(schema_version=1, kind='botany-tree-spec', seed=42, preset='bonsai', depth=12,
+                max_segments=25000, stem_radius_m=0.2, radius_exponent=2.0, apical_dominance=0.5,
+                gravitropism=0.0, phototropism=0.5, phyllotaxis='fibonacci', units='m')
+
+
+def standalone_wind():
+    return dict(schema_version=1, kind='botany-wind-spec', loop_period_s=2.0,
+                direction=[0.6, 0.8], harmonics=[dict(multiplier=1, amplitude=0.5, phase=0.0)],
+                phase_weights=dict(trunk=0.1, branch=0.5, leaf=1.0), units='s')
+
+
+class StandaloneContractTests(unittest.TestCase):
+    def test_cli_integer_number_tokens(self):
+        cases = [
+            (standalone_tree(), '"depth": 12', '"depth": 12.0', True),
+            (standalone_tree(), '"seed": 42', '"seed": 4.2e1', True),
+            (standalone_tree(), '"schema_version": 1', '"schema_version": 1.0', True),
+            (standalone_wind(), '"multiplier": 1', '"multiplier": 1.0', True),
+            (standalone_tree(), '"depth": 12', '"depth": 12.0000000000000001', False),
+            (standalone_wind(), '"multiplier": 1', '"multiplier": 1.0000000000000001', False),
+            (standalone_tree(), '"seed": 42', '"seed": 1e-999999999999999999999', False),
+            (standalone_tree(), '"depth": 12', '"depth": true', False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'spec.json'
+            for value, old, new, valid in cases:
+                with self.subTest(number=new):
+                    source = json.dumps(value)
+                    self.assertIn(old, source)
+                    source = source.replace(old, new)
+                    if valid or new.endswith('true'):
+                        schema = schemas()[value['kind'] + '.schema.json']
+                        self.assertEqual(Draft202012Validator(schema).is_valid(json.loads(source)), valid)
+                    path.write_text(source, encoding='utf-8')
+                    result = subprocess.run([sys.executable, str(ROOT / 'scripts/botany.py'),
+                                             'validate', '--file', str(path)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0 if valid else 2, result.stderr)
+                    self.assertEqual(json.loads(result.stdout if valid else result.stderr)['ok'], valid)
+
+    def test_schemas_and_boundaries(self):
+        for schema in schemas().values():
+            Draft202012Validator.check_schema(schema)
+        for value in (standalone_tree(), standalone_wind()):
+            self.assertEqual(validate_contract(value), value)
+        for field, values in {'depth': [0, 13, 1.5, True], 'max_segments': [0, 25001],
+                              'stem_radius_m': [0, -1], 'radius_exponent': [1.49, 3.01],
+                              'preset': ['unknown'], 'phyllotaxis': ['spiral'], 'units': ['cm']}.items():
+            for invalid in values:
+                item = standalone_tree(); item[field] = invalid
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(ValueError):
+                    validate_contract(item)
+        for field, invalid in [('loop_period_s', 0), ('direction', [0, 0]), ('direction', [1, 1]),
+                               ('direction', [1, 0, 0]), ('units', None), ('harmonics', []),
+                               ('harmonics', [dict(multiplier=0, amplitude=1, phase=0)]),
+                               ('harmonics', [dict(multiplier=1.5, amplitude=1, phase=0)]),
+                               ('harmonics', [dict(multiplier=1, amplitude=-1, phase=0)])]:
+            item = standalone_wind(); item[field] = invalid
+            with self.subTest(field=field, invalid=invalid), self.assertRaises(ValueError):
+                validate_contract(item)
+        for sample in (standalone_tree(), standalone_wind()):
+            del sample['units']
+            with self.assertRaises(ValueError): validate_contract(sample)
+        validate_contract(dict(standalone_tree(), depth=1, max_segments=1, radius_exponent=1.5))
+        validate_contract(dict(standalone_tree(), radius_exponent=3.0))
+
+    def test_standalone_harmonic_limit_and_phase_units(self):
+        harmonic = dict(multiplier=1, amplitude=1, phase=-math.pi)
+        sample = dict(standalone_wind(), harmonics=[harmonic] * 64)
+        validate_contract(sample)
+        sample['harmonics'].append(harmonic)
+        with self.assertRaises(RigError) as failure:
+            validate_contract(sample)
+        self.assertEqual(failure.exception.report['asset'], '/harmonics')
+
+    def test_cli_exact_decimal_bounds(self):
+        cases = [
+            (standalone_tree(), '"radius_exponent": 2.0', '"radius_exponent": 3.0000000000000001', False),
+            (standalone_tree(), '"radius_exponent": 2.0', '"radius_exponent": 1.4999999999999999', False),
+            (standalone_tree(), '"radius_exponent": 2.0', '"radius_exponent": 1.5', True),
+            (standalone_tree(), '"radius_exponent": 2.0', '"radius_exponent": 3.0', True),
+            (standalone_tree(), '"stem_radius_m": 0.2', '"stem_radius_m": 1e-400', True),
+            (standalone_wind(), '"amplitude": 0.5', '"amplitude": -1e-400', False),
+            (standalone_wind(), '"amplitude": 0.5', '"amplitude": -1e-999999999999999999999', False),
+            (standalone_wind(), '"amplitude": 0.5', '"amplitude": 0.0', True),
+            (standalone_wind(), '"loop_period_s": 2.0', '"loop_period_s": 0.0', False),
+            (standalone_wind(), '"loop_period_s": 2.0', '"loop_period_s": 1e-400', True),
+            (standalone_wind(), '"trunk": 0.1', '"trunk": 1.0000000000000001', False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'spec.json'
+            for value, old, new, valid in cases:
+                with self.subTest(number=new):
+                    source = json.dumps(value)
+                    self.assertIn(old, source)
+                    path.write_text(source.replace(old, new), encoding='utf-8')
+                    result = subprocess.run([sys.executable, str(ROOT / 'scripts/botany.py'),
+                                             'validate', '--file', str(path)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0 if valid else 2, result.stderr)
+                    self.assertEqual(json.loads(result.stdout if valid else result.stderr)['ok'], valid)
+
+    def test_cli_and_no_optional_graphics_or_numerics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'spec.json'
+            for name in ('numpy', 'scipy', 'PIL', 'bpy', 'trimesh'):
+                (Path(tmp) / (name + '.py')).write_text('raise RuntimeError("unexpected import")')
+            env = dict(os.environ, PYTHONPATH=tmp)
+            def run(*args):
+                return subprocess.run([sys.executable, str(ROOT / 'scripts/botany.py'), *args],
+                                      capture_output=True, text=True, env=env)
+            result = run('capabilities')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            capabilities = json.loads(result.stdout)
+            self.assertEqual(set(capabilities['contracts']), {TREE, WIND, LEAF, VINE})
+            self.assertEqual(set(capabilities['standalone']['contracts']), {TREE, WIND})
+            for value in (standalone_tree(), standalone_wind()):
+                path.write_text(json.dumps(value))
+                result = run('validate', '--file', str(path))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)['ok'])
+            path.write_text('{')
+            result = run('validate', '--file', str(path))
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(json.loads(result.stderr)['ok'])
 
 
 if __name__ == '__main__':

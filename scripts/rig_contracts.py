@@ -232,7 +232,10 @@ def definitions() -> dict:
     verification_fields = dict(max_vertex_error_m=error_distance, max_joint_error_m=error_distance,
                                compared_vertices=count, tolerance_m=positive,
                                roundtrip_path=text, roundtrip_sha256=digest)
-    blender_export = obj({**blender_fields, **verification_fields}, list(blender_fields))
+    # Blender files can exceed the 32-bit GLB container limit.
+    blender_size = dict(type='integer', minimum=1)
+    blender_warnings = arr(obj(dict(code=text, message=text, expected=blender_size, observed=blender_size)), 1, 16)
+    blender_export = obj({**blender_fields, **verification_fields, 'warnings': blender_warnings}, list(blender_fields))
     blender_export['allOf'] = [{
         'if': {'properties': {'reopened': {'const': True}}},
         'then': {'required': list(verification_fields)},

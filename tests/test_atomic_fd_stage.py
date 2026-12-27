@@ -49,6 +49,7 @@ class DescriptorStageTests(unittest.TestCase):
             with atomic.pinned_directory_fd(source) as parent:
                 source.rename(root / 'original'); source.mkdir()
                 self.write(parent, 'owned')
+                self.assertEqual(os.listdir(parent), ['owned'])
             self.assertEqual((root / 'original/owned').read_bytes(), b'owned bytes')
             self.assertEqual(list(source.iterdir()), [])
             with self.assertRaises(OSError): os.fstat(parent)

@@ -6,9 +6,11 @@ and internal consistency. It grows no plant, paints no leaf and moves nothing.
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from functools import lru_cache
 import math
+import operator
 import unicodedata
 
 from model3d_contracts import IDENTIFIER_PATTERN, LIMITS as MODEL3D_LIMITS, schemas as model3d_schemas
@@ -42,6 +44,33 @@ THINNEST_PER_HEIGHT = 1e-5
 KEYS_PER_CYCLE = 8
 # Allows directions and shares that are rounded to six decimals.
 UNIT_TOLERANCE = 1e-5
+
+# The standalone v1 records share the tree and wind kind names but use explicit units.
+MAX_RECORD_BYTES = 1024**2
+STANDALONE_LIMITS = dict(depth=LIMITS['recursion_depth'], max_segments=LIMITS['segments'],
+                         harmonics=64, record_bytes=MAX_RECORD_BYTES)
+STANDALONE_UNIT_TOLERANCE = 1e-6
+
+
+class JsonFloat(float):
+    """Retain a JSON number's spelling for exact schema comparisons."""
+    def __new__(cls, token):
+        value = super().__new__(cls, token)
+        value.token = token
+        return value
+
+
+def _decimal(value):
+    token = value.token if isinstance(value, JsonFloat) else str(value)
+    try:
+        return Decimal(token)
+    except InvalidOperation:
+        # A finite float with an exponent too small for Decimal is effectively
+        # infinitesimal for every bound in these schemas; retain its sign.
+        mantissa = token.lower().split('e', 1)[0]
+        if not any(ch in '123456789' for ch in mantissa):
+            return Decimal(0)
+        return Decimal('-1e-1000') if token.startswith('-') else Decimal('1e-1000')
 
 
 def _nullable(schema):
@@ -200,14 +229,45 @@ def _definitions():
     return dict(file=file, documents={TREE: tree, LEAF: leaf, VINE: vine, WIND: wind})
 
 
+def _standalone_documents():
+    """Keep the original, self-contained tree and wind inputs separate from plant documents."""
+    unit_interval = dict(type='number', minimum=0, maximum=1)
+    bias = dict(type='number', minimum=-1, maximum=1)
+    common = dict(schema_version=dict(type='integer', const=1))
+    tree = obj(dict(
+        common, kind={'const': TREE}, seed=dict(type='integer', minimum=0, maximum=2**32 - 1),
+        preset=dict(enum=list(PRESETS)), depth=dict(type='integer', minimum=1, maximum=STANDALONE_LIMITS['depth']),
+        max_segments=dict(type='integer', minimum=1, maximum=STANDALONE_LIMITS['max_segments']),
+        stem_radius_m=dict(type='number', exclusiveMinimum=0),
+        radius_exponent=dict(type='number', minimum=1.5, maximum=3),
+        apical_dominance=unit_interval, gravitropism=bias, phototropism=bias,
+        phyllotaxis=dict(enum=list(PHYLLOTAXIS)), units={'const': 'm'}))
+    harmonic = obj(dict(multiplier=dict(type='integer', minimum=1), amplitude=dict(type='number', minimum=0),
+                        phase=dict(type='number', description='Phase in radians.')))
+    wind = obj(dict(
+        common, kind={'const': WIND}, loop_period_s=dict(type='number', exclusiveMinimum=0),
+        direction=_list(bias, 2, 2, 'Horizontal unit vector [X, Z].'),
+        harmonics=_list(harmonic, 1, STANDALONE_LIMITS['harmonics']),
+        phase_weights=obj(dict(trunk=unit_interval, branch=unit_interval, leaf=unit_interval)),
+        units={'const': 's'}))
+    return {TREE: tree, WIND: wind}
+
+
 def schemas():
     """Fresh Draft 2020-12 schemas; callers cannot mutate the canonical definitions."""
     definitions = _definitions()
-    return {kind + '.schema.json': {
-        '$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': f'Hatch {kind} v1',
-        'description': 'Structural validation only; runtime also checks values against each other, budgets and paths.',
-        '$defs': {'file': deepcopy(definitions['file'])}, **deepcopy(document)}
-        for kind, document in definitions['documents'].items()}
+    standalone = _standalone_documents()
+    result = {}
+    for kind, document in definitions['documents'].items():
+        # Both branches are closed objects. Select before validation so errors point to
+        # the offending field instead of reporting a failed oneOf at the document root.
+        if kind in standalone:
+            document = {'if': {'required': ['units']}, 'then': standalone[kind], 'else': document}
+        result[kind + '.schema.json'] = {
+            '$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': f'Hatch {kind} v1',
+            'description': 'Structural validation only; runtime also checks values against each other, budgets and paths.',
+            '$defs': {'file': deepcopy(definitions['file'])}, **deepcopy(document)}
+    return result
 
 
 def file_references(value):
@@ -344,18 +404,40 @@ def _files(value):
            expected=LIMITS['total_bytes'], observed=total)
 
 
-def _check_schema(value, kind):
+def _check_schema(value, kind, standalone):
     try:
-        from jsonschema import Draft202012Validator, validators
+        from jsonschema import Draft202012Validator, ValidationError, validators
     except ImportError as exc:
         raise RigError('BOTANY_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
                        stage=STAGE) from exc
-    # JSON Schema calls 12.0 an integer, but it cannot be used as a count.
-    strict = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: type(item) is int)
-    validator = validators.extend(Draft202012Validator, type_checker=strict)(schemas()[kind + '.schema.json'])
+
+    def integer(checker, item):
+        if type(item) is int:
+            return True
+        # Only standalone records accept integral decimal tokens for counts.
+        if standalone and isinstance(item, float):
+            number = _decimal(item)
+            return number == number.to_integral_value()
+        return False
+
+    def bound(comparison):
+        def check(validator, limit, instance, schema):
+            if not validator.is_type(instance, 'number'):
+                return
+            # Plant solvers also need a usable float (a positive share cannot round to zero).
+            if comparison(_decimal(instance), _decimal(limit)) or (not standalone and comparison(instance, limit)):
+                yield ValidationError('This number is outside its allowed range.')
+        return check
+
+    bounds = {name: bound(comparison) for name, comparison in (
+        ('minimum', operator.lt), ('maximum', operator.gt),
+        ('exclusiveMinimum', operator.le), ('exclusiveMaximum', operator.ge))}
+    types = Draft202012Validator.TYPE_CHECKER.redefine('integer', integer)
+    validator = validators.extend(Draft202012Validator, validators=bounds, type_checker=types)(
+        schemas()[kind + '.schema.json'])
     try:
         error = next(validator.iter_errors(value), None)
-    except ValueError:
+    except (ValueError, OverflowError):
         # Python refuses to print an integer of more than 4300 digits in the library's message.
         raise RigError('BOTANY_SCHEMA', 'A number is far outside its allowed range.', stage=STAGE) from None
     if error is None:
@@ -379,7 +461,13 @@ def validate_contract(value):
     kind = value.get('kind') if is_object else None
     _check(kind in KINDS, 'KIND', 'Expected a versioned plant document.',
            '/kind' if is_object else '/', expected=list(KINDS))
-    _check_schema(value, kind)
+    standalone = kind in (TREE, WIND) and 'units' in value
+    _check_schema(value, kind, standalone)
+    if standalone:
+        if kind == WIND:
+            _check(abs(math.hypot(*value['direction']) - 1) <= STANDALONE_UNIT_TOLERANCE, 'DIRECTION',
+                   'Wind direction must be a unit horizontal vector.', '/direction')
+        return value
     _SEMANTICS[kind](value)
     _files(value)
     return value

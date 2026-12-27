@@ -26,9 +26,26 @@ unknown field name or a local path.
 
 Definitions live in `scripts/botany_contracts.py`. `python scripts/generate_schemas.py` writes the
 matching files in `profiles/`, and CI runs it with `--check`. Each field's meaning is in its schema.
-Every field is required except `extensions`, and a part that does not apply is null. Whole numbers
-must be written without a decimal point. Field names end in their unit: `_m` meters, `_deg`
-degrees, `_s` seconds. Directions must have length 1, within 0.00001, so write six decimals.
+
+### Standalone tree and wind inputs
+
+The validator also accepts the original standalone version 1 records under the same tree and
+wind kinds. The presence of `units` selects this format. Both schemas reject mixed records.
+
+- A standalone tree uses `units` of `"m"`, `depth`, `stem_radius_m` and a phyllotaxis name.
+- A standalone wind uses `units` of `"s"`, up to 64 `harmonics` with `phase` in radians, and
+  `phase_weights`. The horizontal `direction` must have length 1 within 0.000001.
+
+Standalone inputs accept integral decimals such as `12.0` for counts. They have no `id`,
+`version` or `extensions`. Successful validation returns `ok`, `schema_version` and `kind`.
+See `standalone` in the capabilities output for their limits.
+
+### Plant documents
+
+The examples and the rest of this guide describe the format with `id` and `version`.
+Every field is required except `extensions`, and a part that does not apply is null. Write integer
+fields without a decimal point or exponent. Field suffixes give units in meters (`_m`), degrees
+(`_deg`) or seconds (`_s`). Directions must have length 1 within 0.00001, so write six decimals.
 
 Version 1 can grow only by optional fields, whose absence means "not stated". A field that needs
 another axis or reference says so itself.

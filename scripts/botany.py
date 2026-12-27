@@ -9,12 +9,11 @@ import os
 from pathlib import Path
 import sys
 
-from botany_contracts import (AXES, KEYS_PER_CYCLE, KINDS, LIMITS, PHYLLOTAXIS, PRESETS, SILHOUETTES, STAGE,
+from botany_contracts import (AXES, JsonFloat, KEYS_PER_CYCLE, KINDS, LIMITS, MAX_RECORD_BYTES, PHYLLOTAXIS,
+                              PRESETS, SILHOUETTES, STAGE, STANDALONE_LIMITS, STANDALONE_UNIT_TOLERANCE, TREE, WIND,
                               TEXTURE_SIZES, THINNEST_PER_HEIGHT, UNIT_TOLERANCE, VERSION, file_references,
                               validate_contract)
 from rig_errors import RigError, decode_json, open_payload, require
-
-MAX_RECORD_BYTES = 1024**2
 
 
 def capabilities():
@@ -24,6 +23,9 @@ def capabilities():
                 texture_sizes_px=list(TEXTURE_SIZES), limits=dict(LIMITS, record_bytes=MAX_RECORD_BYTES),
                 tolerances=dict(unit=UNIT_TOLERANCE, thinnest_twig_per_height=THINNEST_PER_HEIGHT,
                                 keys_per_cycle=KEYS_PER_CYCLE),
+                standalone=dict(contracts=[TREE, WIND], limits=STANDALONE_LIMITS,
+                                wind_direction='unit vector [X, Z]', phase_units='radians',
+                                tolerances=dict(unit=STANDALONE_UNIT_TOLERANCE)),
                 implemented=['strict-contract-validation', 'hash-bound-payload-verification'],
                 not_implemented=['tree-growth', 'bark-meshes', 'leaf-textures', 'crowns', 'vine-growth',
                                  'wind-animation', 'blender-scatter'],
@@ -65,7 +67,7 @@ def _read_record(folder, name):
         require(len(payload) <= MAX_RECORD_BYTES, 'BOTANY_LIMIT', 'The JSON record is too large.', stage=STAGE,
                 asset='--file', expected=MAX_RECORD_BYTES)
     try:
-        return decode_json(payload)
+        return decode_json(payload, parse_float=JsonFloat)
     except RigError as exc:
         # The shared message for a repeated key contains that key.
         code, message = exc.report['code'], exc.report['message']
@@ -98,6 +100,8 @@ def validate_file(path, root=None):
     require(name not in ('', '.', '..'), 'BOTANY_IO', 'Expected a file name.', stage=STAGE, asset='--file')
     folder = _folder(parent or '.', '--file')
     value = validate_contract(_read_record(folder, name))
+    if 'units' in value:
+        return dict(ok=True, schema_version=1, kind=value['kind'])
     files = {record['path']: (where, record) for where, record in reversed(file_references(value))}
     if files and root is not None:
         folder = _folder(root, '--root')
