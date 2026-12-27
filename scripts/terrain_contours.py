@@ -88,6 +88,9 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
     for index in range(first + 1, last + 1):
         if level_at(index) <= level_at(index - 1):
             raise ValueError('Contour levels must be strictly increasing')
+    center = (n - 1) / 2
+    xs = [(i - center) * terrain.width / (n - 1) for i in range(n)]
+    zs = [(i - center) * terrain.depth / (n - 1) for i in range(n)]
     result = []
     for index in range(first, last + 1):
         level = index * contour_interval_m
@@ -101,17 +104,29 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
                     a, b = edge, (edge + 1) % 4
                     if (values[a] >= level) == (values[b] >= level):
                         continue
+                    # Start at the nearer height so a tiny offset never
+                    # has to survive rounding a fraction close to one.
+                    if abs(values[b] - level) < abs(values[a] - level):
+                        a, b = b, a
                     va, vb = vertices[a], vertices[b]
+                    ax, az = xs[va[0]], zs[va[1]]
                     if values[a] == level:
                         key = ('v', *va)
-                        point = va
-                    elif values[b] == level:
-                        key = ('v', *vb)
-                        point = vb
+                        point = (ax, az)
                     else:
                         key = ('e', *sorted((va, vb)))
-                        t = (level - values[a]) / (values[b] - values[a])
-                        point = (va[0] + t * (vb[0] - va[0]), va[1] + t * (vb[1] - va[1]))
+                        bx, bz = xs[vb[0]], zs[vb[1]]
+                        delta = values[b] - values[a]
+                        if (ax != bx and ax == -bx) or (az != bz and az == -bz):
+                            # On even grids the origin bisects an edge. Sum
+                            # the height residual before dividing to retain
+                            # crossings just off that midpoint.
+                            t = math.fsum((level, level, -values[a], -values[b])) / delta
+                            point = (bx * t if ax != bx else ax,
+                                     bz * t if az != bz else az)
+                        else:
+                            t = (level - values[a]) / delta
+                            point = (ax + t * (bx - ax), az + t * (bz - az))
                     nodes.setdefault(key, point)
                     crossings[edge] = key
                 if len(crossings) == 2:
@@ -146,10 +161,7 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
                     current = nxt
                     if current == start or len(adjacency[current]) != 1:
                         break
-                points = [[nodes[k][0] * terrain.width / (n - 1) - terrain.width / 2,
-                           level,
-                           nodes[k][1] * terrain.depth / (n - 1) - terrain.depth / 2]
-                          for k in path]
+                points = [[nodes[k][0], level, nodes[k][1]] for k in path]
                 result.append({'level': level, 'major': index % major_every == 0, 'points': points})
     return result
 
@@ -157,7 +169,7 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
 def render_svg(terrain, contours):
     """Render extracted contours as major and minor SVG groups in meters."""
     root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg',
-                      viewBox=f'0 0 {terrain.width} {terrain.depth}')
+                      viewBox=f'{-terrain.width / 2} {-terrain.depth / 2} {terrain.width} {terrain.depth}')
     for major, name, width in ((False, 'minor', 0.04), (True, 'major', 0.1)):
         group = ET.SubElement(root, 'g', id=name, fill='none', stroke='#222222',
                               **{'stroke-width': str(width)})
@@ -165,7 +177,7 @@ def render_svg(terrain, contours):
             if contour['major'] != major:
                 continue
             points = contour['points']
-            commands = [f'{"M" if i == 0 else "L"} {x + terrain.width / 2} {z + terrain.depth / 2}'
+            commands = [f'{"M" if i == 0 else "L"} {x} {z}'
                         for i, (x, _, z) in enumerate(points)]
             if len(points) > 2 and points[0] == points[-1]:
                 commands[-1] = 'Z'

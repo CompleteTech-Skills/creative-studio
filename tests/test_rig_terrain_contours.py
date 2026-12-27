@@ -83,6 +83,35 @@ class TerrainContoursTest(unittest.TestCase):
             group = root.find(f"{{*}}g[@id='{name}']")
             self.assertEqual([float(p.get('data-elevation')) for p in group], expected)
 
+    def test_crossing_just_off_even_grid_midpoint(self):
+        terrain = Heightfield(width=2, depth=4, resolution=2, elevation=2,
+                              heights=[[-1, 1 + 2**-52]] * 2)
+        line, = extract_contours(terrain, 2)
+        self.assertEqual(line['points'], [[-2**-53, 0, -2], [-2**-53, 0, 2]])
+
+    def test_tiny_centered_rings_survive_extraction_and_svg(self):
+        epsilon = 2**-52
+        radius = epsilon / 5
+        expected = {(-radius, 0), (radius, 0), (0, -radius), (0, radius)}
+        for sign in (1, -1):
+            heights = [[-4 * sign] * 3 for _ in range(3)]
+            heights[1][1] = sign * (1 + epsilon)
+            terrain = Heightfield(width=2, depth=2, resolution=3, elevation=4,
+                                  heights=heights)
+            contours = extract_contours(terrain, 1)
+            ring, = [c for c in contours if c['level'] == sign]
+            points = ring['points']
+            with self.subTest(level=sign, output='meters'):
+                self.assertEqual(len(points), 5)
+                self.assertEqual(points[0], points[-1])
+                self.assertEqual({(x, z) for x, _, z in points}, expected)
+            with self.subTest(level=sign, output='svg'):
+                root = ET.fromstring(render_svg(terrain, [ring]))
+                tokens = root.find('.//{*}path').get('d').split()
+                self.assertEqual(tokens[::3], ['M', 'L', 'L', 'L', 'Z'])
+                self.assertEqual({(float(x), float(z))
+                                  for x, z in zip(tokens[1::3], tokens[2::3])}, expected)
+
     def test_svg_preserves_narrow_ridge_and_bounds(self):
         peak = 1 + 2**-42
         terrain = Heightfield(width=2, depth=peak, resolution=3, elevation=2,
@@ -90,8 +119,8 @@ class TerrainContoursTest(unittest.TestCase):
         contours = extract_contours(terrain, 1)
         root = ET.fromstring(render_svg(terrain, contours))
         xs = [float(p.get('d').split()[1]) for p in root.findall('.//{*}path')]
-        self.assertEqual(xs, [c['points'][0][0] + 1 for c in contours])
-        self.assertEqual(float(root.get('viewBox').split()[-1]), peak)
+        self.assertEqual(xs, [c['points'][0][0] for c in contours])
+        self.assertEqual(list(map(float, root.get('viewBox').split())), [-1, -peak / 2, 2, peak])
 
     def test_cone_rings_and_svg(self):
         n = 41
