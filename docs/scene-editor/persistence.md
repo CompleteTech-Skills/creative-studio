@@ -42,7 +42,9 @@ lack these fields cannot be verified and are refused. The API still uses the
 canonical inventory hash for `sha256` and exact file reads.
 
 An OS lock serializes writers. Each writer checks the opened directory identity
-and repository metadata under the lock. Reopen the project after replacement.
+and repository metadata under the lock. Reads check both before and after
+loading data. The viewer checks again before returning a preview, including
+a cache hit. Reopen the project after replacement.
 The expected revision and inventory hash (optional in Python, required over HTTP)
 are checked under that lock. A stale client gets `EDITOR3D_STALE`; no automatic
 rebase or overwrite occurs. Repeating the same transaction identifier with the
@@ -117,8 +119,12 @@ checkpoint rather than a second mutable source of scene truth.
 
 `save_as(new_directory)`, `archive(new_zip)` and
 `EditorRepository.restore_archive(zip, new_directory)` preserve all retained
-revisions, source geometry, native references, history and checkpoints. Archive
-entries have exact byte sizes/hashes, portable names, normalized-name collision
+revisions, source geometry, native references, history and checkpoints.
+Save As checks the destination again after creating its parent and pins that
+parent through publication. On POSIX the private staging helper leaves an
+empty `.editor-copy-*` wrapper beside the copy.
+
+Archive entries have exact byte sizes and hashes, portable names, normalized-name collision
 checks, bounded count/expansion and no links. Restoration checks each actual byte
 again and validates every native revision before exclusive publication. It
 cannot overwrite an existing destination. Neither export nor restoration follows
@@ -201,6 +207,10 @@ The preview bridge identifies each native asset by its complete reference:
 `[id, version, path, sha256]`. Browser lookup uses that same tuple; an asset ID
 alone is insufficient when a restored project contains multiple revisions.
 Geometry instance budgets count only nodes bound to that exact reference.
+The 192 MiB encoded preview limit counts each copy of a GLB or texture in the
+response, even when several manifests share one native file. If the full
+preview exceeds the limit the viewer still returns the saved revision and
+history controls.
 `test_distinct_asset_versions_keep_geometry_and_instance_budgets` verifies two
 validated native versions retain their different geometry and budget counts;
 `test_two_native_asset_versions_render_distinct_meshes` checks their actual

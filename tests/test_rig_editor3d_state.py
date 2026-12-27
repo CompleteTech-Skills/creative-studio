@@ -54,6 +54,9 @@ class EditorNativeStateTests(unittest.TestCase):
             free.update(id='free', name='Free mesh', parent=None)
             free['transform']['translation'] = [-2, 0, 0]
             document['nodes'].append(free)
+        elif mode in ('ring-toward', 'ring-away'):
+            mesh['parent'] = None
+            mesh['transform']['rotation'] = ([.5, .5, .5, .5] if mode == 'ring-toward' else [-.5, -.5, .5, .5])
         elif mode in ('local-free', 'local-grid', 'local-plane'):
             root['transform']['scale'] = [2, 1, 1]
             mesh['transform']['rotation'] = [0, 0, math.sin(math.pi / 8), math.cos(math.pi / 8)]
@@ -590,6 +593,37 @@ class EditorNativeStateTests(unittest.TestCase):
             reopened = EditorRepository(repository.root).snapshot()
             world = SceneGraph(reopened['scene']).evaluate_base('mesh')['world_matrix']
             np.testing.assert_allclose(np.asarray(world)[:3, 3], expected, atol=1e-7)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_local_ring_facing_camera_rotates_about_selected_axis_and_reopens(self):
+        for mode in ('ring-toward', 'ring-away'):
+            with self.subTest(mode=mode), self.open_editor(mode) as (page, repository):
+                world = SceneGraph(repository.snapshot()['scene']).evaluate_base('mesh')['world_matrix']
+                expected = np.array(world, dtype=float)
+                expected[:3, :3] = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]) @ expected[:3, :3]
+                page.select_option('#view', 'front')
+                page.select_option('#tool', 'rotate')
+                page.select_option('#space', 'local')
+                preview = page.evaluate("""() => {
+                    const {gizmo, camera} = hatchEditor;
+                    gizmo.axis = 'Y';
+                    gizmo.getHelper().updateMatrixWorld(true);
+                    const origin = gizmo.worldPosition.clone();
+                    const at = (x, y) => origin.clone().add({x, y, z: 0}).project(camera);
+                    gizmo.pointerDown({...at(1, 0), button: 0});
+                    for (const point of [at(1, 1), at(0, 1)]) {
+                        gizmo.pointerMove({...point, button: -1});
+                        gizmo.getHelper().updateMatrixWorld(true);
+                    }
+                    const matrix = gizmo.object.matrixWorld.toArray();
+                    gizmo.pointerUp({button: 0});
+                    return matrix;
+                }""")
+                np.testing.assert_allclose(np.reshape(preview, (4, 4)).T, expected, atol=1e-7)
+                page.wait_for_function('() => hatchEditor.snapshot.revision === 1')
+                saved = EditorRepository(repository.root).snapshot()
+                reopened = SceneGraph(saved['scene']).evaluate_base('mesh')['world_matrix']
+                np.testing.assert_allclose(reopened, expected, atol=1e-7)
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_world_rotation_under_scaled_parent_rejects_shear_and_reopens_rigid(self):

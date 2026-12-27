@@ -15,6 +15,22 @@ from rig_contracts import DEFAULT_LIMITS
 from rig_errors import decode_json, require, safe_path, RigError
 
 
+def base64_size(size):
+    return 4 * ((size + 2) // 3)
+
+
+def preview_resources(geometry, remaining):
+    """Count each texture reference, including repeats, before encoding images."""
+    images = [geometry.images[texture['source']] for texture in geometry.textures]
+    prefixes = ['data:' + image.mime_type + ';base64,' for image in images]
+    size = len(json.dumps(dict(materials=geometry.materials, images=prefixes),
+                          separators=(',', ':'), allow_nan=False))
+    size += sum(base64_size(len(image.data)) for image in images)
+    require(size <= remaining, 'EDITOR3D_VIEW_LIMIT', 'Material resources exceed the projected payload budget.')
+    return [prefix + base64.b64encode(image.data).decode('ascii')
+            for prefix, image in zip(prefixes, images)], size
+
+
 def _require_projectable_material(material):
     """Reject material behavior the component renderer cannot reproduce exactly."""
     pbr = material.get('pbrMetallicRoughness', {})
@@ -131,12 +147,7 @@ def project_components(root, snapshot, *, max_vertices, max_resource_bytes, max_
                         return graph.evaluate_base(identifier)
                 sampled = evaluate_imported_vertices(ComponentView(), imported, manifest_path.parent)['nodes']
                 sampled_vertices += planned
-                images = []
-                for texture in rig.geometry.textures:
-                    image = rig.geometry.images[texture['source']]
-                    images.append('data:'+image.mime_type+';base64,'+base64.b64encode(image.data).decode('ascii'))
-                encoded_resources = len(json.dumps(dict(materials=rig.geometry.materials, images=images),
-                    separators=(',', ':'), allow_nan=False).encode('utf-8'))
+                images, encoded_resources = preview_resources(rig.geometry, max_resource_bytes - resource_bytes)
                 cache[key] = (rig.geometry, sampled, images, encoded_resources, source_world)
             if isinstance(cache[key], dict):
                 raise RigError('EDITOR3D_VIEW_COMPONENT', cache[key]['error'])

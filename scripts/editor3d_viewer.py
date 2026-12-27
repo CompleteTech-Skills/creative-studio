@@ -28,6 +28,7 @@ from rig_errors import RigError, decode_json, require, safe_path
 
 MAX_BODY = 4 * 1024 * 1024
 MAX_PREVIEW_BYTES = 64 * 1024 * 1024
+MAX_ENCODED_PREVIEW_BYTES = 3 * MAX_PREVIEW_BYTES
 MAX_PREVIEW_VERTICES = 500_000
 MAX_PREVIEW_DECODED_VERTICES = 500_000
 MAX_COMPONENT_RESOURCE_BYTES = 64 * 1024 * 1024
@@ -52,6 +53,7 @@ def asset_identity(reference):
 
 def preview_snapshot(repository, snapshot):
     """Bind a real viewport payload to an immutable native repository snapshot."""
+    from editor3d_components import base64_size, preview_resources, project_components
     from rig_import import load_character_model
     from rig_contracts import DEFAULT_LIMITS
     result = dict(snapshot)
@@ -63,6 +65,9 @@ def preview_snapshot(repository, snapshot):
             'WebGL preview exposure is supported from -20 to +20 stops.')
     require(len(scene['nodes']) <= 1000, 'EDITOR3D_VIEW_LIMIT',
             'The interactive preview supports at most 1,000 scene nodes.')
+    # Inventory counts unique paths. The response repeats resources for each
+    # referenced manifest, so reserve their encoded bytes separately.
+    remaining = MAX_ENCODED_PREVIEW_BYTES
     projected_vertices = 0
     decoded_vertices = 0
     inventory = snapshot['inventory']
@@ -116,27 +121,30 @@ def preview_snapshot(repository, snapshot):
                     # dependencies require conversion by the authoritative importer.
                     require(len(imported.source_files) == 1, 'EDITOR3D_VIEW_DEPENDENCY',
                             'Embed external GLB resources before browser preview.')
-                    assets[identifier] = dict(format='glb', data=base64.b64encode(path.read_bytes()).decode('ascii'))
-                else:
-                    geometry = imported.geometry
-                    images = []
-                    for texture in geometry.textures:
-                        image = geometry.images[texture['source']]
-                        images.append('data:' + image.mime_type + ';base64,' + base64.b64encode(image.data).decode('ascii'))
-                    meshes = []
-                    for mesh in geometry.meshes:
-                        meshes.append(dict(id=mesh.id, name=mesh.name, positions=mesh.positions.tolist(),
-                            triangles=mesh.triangles.tolist(), material=mesh.material,
-                            normals=mesh.attributes.get('NORMAL').tolist() if 'NORMAL' in mesh.attributes else None,
-                            uv=mesh.attributes.get('TEXCOORD_0').tolist() if 'TEXCOORD_0' in mesh.attributes else None))
-                    assets[identifier] = dict(format='geometry', meshes=meshes,
-                                             materials=geometry.materials, images=images)
-                projected_vertices += instance_vertices
             except (RigError, ValueError, OSError) as error:
                 assets[identifier] = dict(format='unavailable', message=_public_error(error)['message'])
-        from editor3d_components import project_components
+                continue
+
+            if path.suffix.lower() == '.glb':
+                remaining -= base64_size(inventory[document['content']['path']]['bytes'])
+                require(remaining >= 0, 'EDITOR3D_VIEW_LIMIT', 'Encoded preview exceeds its budget.')
+                assets[identifier] = dict(format='glb', data=base64.b64encode(path.read_bytes()).decode('ascii'))
+            else:
+                geometry = imported.geometry
+                images, size = preview_resources(geometry, remaining)
+                remaining -= size
+                meshes = []
+                for mesh in geometry.meshes:
+                    meshes.append(dict(id=mesh.id, name=mesh.name, positions=mesh.positions.tolist(),
+                        triangles=mesh.triangles.tolist(), material=mesh.material,
+                        normals=mesh.attributes.get('NORMAL').tolist() if 'NORMAL' in mesh.attributes else None,
+                        uv=mesh.attributes.get('TEXCOORD_0').tolist() if 'TEXCOORD_0' in mesh.attributes else None))
+                assets[identifier] = dict(format='geometry', meshes=meshes,
+                                         materials=geometry.materials, images=images)
+            projected_vertices += instance_vertices
         components, _ = project_components(root, snapshot, max_vertices=MAX_PREVIEW_VERTICES-projected_vertices,
-            max_resource_bytes=MAX_COMPONENT_RESOURCE_BYTES, max_decoded_vertices=MAX_PREVIEW_DECODED_VERTICES-decoded_vertices)
+            max_resource_bytes=min(remaining, MAX_COMPONENT_RESOURCE_BYTES),
+            max_decoded_vertices=MAX_PREVIEW_DECODED_VERTICES-decoded_vertices)
         from editor3d_state import project_editor_state
         try:
             result['viewport_state'] = project_editor_state(snapshot, root)
@@ -147,8 +155,13 @@ def preview_snapshot(repository, snapshot):
     result['viewport_assets'] = assets
     result['preview'] = dict(backend='three-0.180.0', offline_render=False,
                              source_sha256=snapshot['sha256'])
-    encoded = json.dumps(result, allow_nan=False, separators=(',', ':')).encode()
-    require(len(encoded) <= MAX_PREVIEW_BYTES * 3, 'EDITOR3D_VIEW_LIMIT', 'Encoded preview exceeds its budget.')
+    # Count the complete compact ASCII JSON without building a second response.
+    encoder = json.JSONEncoder(allow_nan=False, separators=(',', ':'))
+    size = 0
+    for chunk in encoder.iterencode(result):
+        size += len(chunk)
+        if size > MAX_ENCODED_PREVIEW_BYTES:
+            raise RigError('EDITOR3D_VIEW_LIMIT', 'Encoded preview exceeds its budget.')
     return result
 
 
@@ -220,6 +233,7 @@ class EditorServer(HTTPServer):
         key = (snapshot['revision'], snapshot['sha256'])
         with self.cache_lock:
             if key in self.cache:
+                self.repository.check_identity()
                 return self.cache[key]
             try:
                 preview = preview_snapshot(self.repository, snapshot)
@@ -233,11 +247,13 @@ class EditorServer(HTTPServer):
                     diagnostic = dict(code=report['code'], message=report['message'])
                 else:
                     diagnostic = dict(code='EDITOR3D_VIEW_PROJECTION', message='Could not build the WebGL preview.')
+                self.repository.check_identity()
                 return dict(revision=snapshot['revision'], sha256=snapshot['sha256'],
                             undo_available=snapshot.get('undo_available', False),
                             redo_available=snapshot.get('redo_available', False),
                             viewport_state=dict(schema_version=1, available=False, revision=snapshot['revision'],
                                                 sha256=snapshot['sha256'], error=diagnostic))
+            self.repository.check_identity()
             if preview['viewport_state']['available']:
                 self.cache[key] = preview
                 while len(self.cache) > 2:
@@ -304,7 +320,7 @@ class EditorHandler(BaseHTTPRequestHandler):
 
     def respond(self, status, payload, media='application/json'):
         if not isinstance(payload, bytes):
-            payload = json.dumps(payload, allow_nan=False).encode()
+            payload = json.dumps(payload, allow_nan=False, separators=(',', ':')).encode()
         self.send_response(status)
         self.send_header('Content-Type', media)
         self.send_header('Content-Length', str(len(payload)))

@@ -845,6 +845,43 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
         self.assertFalse((self.root / 'absent').exists())
         self.assertEqual(self.repo._all_files(), untouched)
 
+    def test_save_as_rechecks_created_parent_before_staging(self):
+        parent = self.root.resolve() / 'exports'
+        original = Path.mkdir
+        before = set(self.repo.root.iterdir())
+
+        def redirect(target, *args, **kwargs):
+            if target == parent:
+                if os.name == 'nt':
+                    subprocess.run(['cmd', '/d', '/c', 'mklink', '/J', str(parent), str(self.repo.root)],
+                                   check=True, capture_output=True)
+                else:
+                    parent.symlink_to(self.repo.root, target_is_directory=True)
+            return original(target, *args, **kwargs)
+
+        with patch.object(Path, 'mkdir', autospec=True, side_effect=redirect), self.assertRaises(RigError) as caught:
+            self.repo.save_as(parent / 'copy')
+        self.assertEqual(caught.exception.report['code'], 'EDITOR3D_DESTINATION')
+        self.assertEqual(set(self.repo.root.iterdir()), before)
+
+    @unittest.skipUnless(os.name == 'posix', 'Windows pins directory names against rename.')
+    def test_save_as_keeps_copy_in_pinned_parent_during_publication(self):
+        import editor3d_repository as module
+        parent = self.root.resolve() / 'exports'
+        parent.mkdir()
+        admitted = self.root / 'admitted'
+        rename = module._rename_no_replace
+
+        def redirect(*args, **kwargs):
+            parent.rename(admitted)
+            parent.symlink_to(self.repo.root, target_is_directory=True)
+            return rename(*args, **kwargs)
+
+        with patch.object(module, '_rename_no_replace', side_effect=redirect), self.assertRaises(RigError):
+            self.repo.save_as(parent / 'copy')
+        self.assertFalse((self.repo.root / 'copy').exists())
+        self.assertEqual(EditorRepository(admitted / 'copy').snapshot(), self.repo.snapshot())
+
     def test_save_as_and_archive_restore_preserve_all_revisions_and_bytes(self):
         self.repo.apply(0,self.move(4),'edit');self.repo.undo(1,'undo')
         clone=self.repo.save_as(self.root/'copy')
@@ -1119,6 +1156,39 @@ repo.transact_native(0, 'setup', {}, lambda *args: None)
             repo.discard_incomplete('setup', 0)
             self.assertFalse(stage.exists())
             repo.apply(0, self.move(), 'retry')
+
+    def test_readers_refuse_replaced_root_or_project_identity(self):
+        root = self.repo.root
+        initial = self.repo.begin_drag(0)
+        root.rename(self.root / 'original')
+        replacement = EditorRepository.create(self.source, root)
+        metadata = root / 'repository.json'
+        metadata.write_bytes((self.root / 'original/repository.json').read_bytes())
+        for kind in ('directory', 'metadata'):
+            if kind == 'metadata':
+                self.repo = EditorRepository(root)
+                self.repo.begin_drag(0)
+                metadata.write_text(json.dumps(dict(replacement._metadata, id='changed')))
+            for action in (self.repo.snapshot, self.repo.history, self.repo.recovery,
+                           lambda: self.repo.native_snapshot(0, initial['sha256']),
+                           lambda: self.repo.read_file('triangle.obj', initial['sha256']),
+                           lambda: self.repo.preview_drag(self.move())):
+                with self.subTest(kind=kind, action=action):
+                    with self.assertRaises(RigError) as caught:
+                        action()
+                    self.assertEqual(caught.exception.report['code'], 'EDITOR3D_PATH')
+
+    def test_snapshot_rechecks_identity_after_reading_the_bundle(self):
+        load = self.repo._bundle
+
+        def replace_metadata(record):
+            bundle = load(record)
+            (self.repo.root / 'repository.json').write_text(json.dumps(dict(self.repo._metadata, id='changed')))
+            return bundle
+
+        with patch.object(self.repo, '_bundle', side_effect=replace_metadata), self.assertRaises(RigError) as caught:
+            self.repo.snapshot()
+        self.assertEqual(caught.exception.report['code'], 'EDITOR3D_PATH')
 
     def test_writer_refuses_replaced_root_or_project_identity(self):
         original = self.repo.snapshot()

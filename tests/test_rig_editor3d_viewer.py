@@ -27,6 +27,9 @@ class NativeReadRepository:
             json.dumps(self.value['project'], sort_keys=True).encode()).hexdigest(),
             scene=next(d for d in self.value['documents'].values() if d.get('kind') == 'scene3d-scene'))
 
+    def check_identity(self):
+        """This fixture has no mutable repository metadata."""
+
     def snapshot(self):
         return self.value
 
@@ -36,7 +39,7 @@ class NativeReadRepository:
         return (self.root / path).read_bytes()
 
 
-def versioned_repository(root, *, extra_first_instance=False):
+def versioned_repository(root, *, extra_first_instance=False, shared_glb=None):
     """Load two validated immutable revisions of one real native mesh."""
     from copy import deepcopy
     from scene3d_example import build_example
@@ -55,6 +58,12 @@ def versioned_repository(root, *, extra_first_instance=False):
     asset['meshes'] = [dict(asset['content'])]
     asset['resources']['bytes'] = len(geometry)
     asset['bounds']['maximum'][0] = 2
+    if shared_glb is not None:
+        (root / 'shared.glb').write_bytes(shared_glb)
+        shared = dict(path='shared.glb', sha256=hashlib.sha256(shared_glb).hexdigest())
+        asset.update(content=shared, source=shared, meshes=[shared])
+        asset['resources']['bytes'] = len(shared_glb)
+        write('triangle.json', dict(asset, version='1.0.0'))
     write('triangle2.json', asset)
     reference = dict(id='triangle', version='2.0.0', path='triangle2.json',
                      sha256=hashlib.sha256((root / 'triangle2.json').read_bytes()).hexdigest(), kind='scene3d-asset')
@@ -209,6 +218,19 @@ class EditorViewportTests(unittest.TestCase):
             preview_snapshot(self.repository, self.repository.snapshot())
         self.assertEqual(caught.exception.report['code'], 'EDITOR3D_VIEW_HASH')
 
+    def test_repeated_textures_are_charged_before_base64_encoding(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from editor3d_components import preview_resources
+        image = SimpleNamespace(mime_type='image/png', data=b'1234')
+        geometry = SimpleNamespace(materials=[], images=[image], textures=[{'source': 0}] * 2)
+        images, size = preview_resources(geometry, 1024)
+        self.assertEqual(size, len(json.dumps(dict(materials=[], images=images), separators=(',', ':'))))
+        with patch('editor3d_components.base64.b64encode') as encode, self.assertRaises(RigError) as error:
+            preview_resources(geometry, size - 1)
+        self.assertEqual(error.exception.report['code'], 'EDITOR3D_VIEW_LIMIT')
+        encode.assert_not_called()
+
     def test_preview_size_is_bounded_before_any_read(self):
         value = self.repository.snapshot()
         next(iter(value['inventory'].values()))['bytes'] = 65 * 1024 * 1024
@@ -275,6 +297,28 @@ class EditorHttpTests(unittest.TestCase):
                 elif route == 'undo':
                     repository.undo(1, 'back')
 
+    def test_snapshot_rejects_replacement_on_reload_and_cache_hit(self):
+        from editor3d_repository import EditorRepository
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / 'saved'
+            repo = EditorRepository.create(ROOT / 'examples/scene3d-contracts', root)
+            self.server.repository = repo
+            original = repo.snapshot()
+            with self.fetch('/api/snapshot') as response:
+                self.assertTrue(json.load(response)['viewport_state']['available'])
+            root.rename(base / 'original')
+            source = versioned_repository(base / 'native')
+            replacement = EditorRepository.create(source.root, root)
+            self.assertNotEqual(original['sha256'], replacement.snapshot()['sha256'])
+            with self.assertRaises(HTTPError) as caught:
+                self.fetch('/api/snapshot')
+            self.assertEqual(json.load(caught.exception)['error']['code'], 'EDITOR3D_PATH')
+            with self.assertRaises(RigError) as cached:
+                self.server.snapshot(original)
+            self.assertEqual(cached.exception.report['code'], 'EDITOR3D_PATH')
+
     def test_snapshot_keeps_native_io_paths_private(self):
         from editor3d_repository import EditorRepository
         from tempfile import TemporaryDirectory
@@ -309,6 +353,38 @@ class EditorHttpTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 self.assertIn("object-src 'none'", response.headers['Content-Security-Policy'])
                 self.assertEqual(response.headers['X-Content-Type-Options'], 'nosniff')
+
+    def test_shared_glb_budget_stops_encoding_and_acknowledges_saved_revision(self):
+        import base64
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from editor3d_repository import EditorRepository
+
+        with TemporaryDirectory() as directory:
+            payload = (ROOT / 'examples/rig-3d/demo-humanoid-input.glb').read_bytes()
+            source = versioned_repository(Path(directory) / 'source', shared_glb=payload)
+            repo = EditorRepository.create(source.root, Path(directory) / 'saved')
+            self.server.repository = repo
+            body = dict(expected_revision=0, expected_sha256=repo.snapshot()['sha256'], transaction_id='edit',
+                        commands=dict(schema_version=1, commands=[dict(operation='configure-world',
+                            parameters=dict(properties=dict(exposure=1)))]))
+            # Both manifests point at one native file. Only one encoded copy fits.
+            with patch('editor3d_viewer.MAX_ENCODED_PREVIEW_BYTES', 2 * len(payload)), \
+                 patch('editor3d_viewer.base64.b64encode', wraps=base64.b64encode) as encode:
+                with self.fetch('/api/commands', headers={'Content-Type': 'application/json'},
+                                data=json.dumps(body).encode()) as response:
+                    edited = json.load(response)
+                self.assertEqual(encode.call_count, 1)
+                self.assertEqual(edited['viewport_state']['error']['code'], 'EDITOR3D_VIEW_LIMIT')
+                self.assertTrue(edited['undo_available'])
+                saved = EditorRepository(repo.root).snapshot()
+                self.assertEqual((edited['revision'], edited['sha256']), (1, saved['sha256']))
+                with self.fetch('/api/snapshot') as response:
+                    self.assertEqual(json.load(response), edited)
+            with self.fetch('/api/snapshot') as response:
+                assets = json.load(response)['viewport_assets']
+            self.assertEqual(len(assets), 2)
+            self.assertTrue(all(asset['format'] == 'glb' for asset in assets.values()))
 
     def test_saved_edit_acknowledged_when_exposure_exceeds_preview_range(self):
         from tempfile import TemporaryDirectory

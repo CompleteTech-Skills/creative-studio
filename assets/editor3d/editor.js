@@ -245,11 +245,28 @@ function worldRotationDelta(primary, start) {
     .multiply(new THREE.Matrix4().makeRotationFromQuaternion(rotation))
     .multiply(new THREE.Matrix4().makeTranslation(pivot.negate()));
 }
+function applyLocalRing(primary, start) {
+  if (gizmo.mode !== "rotate" || gizmo.space !== "local" || !["X", "Y", "Z"].includes(gizmo.axis)) return;
+  const axis = new THREE.Vector3();
+  axis[gizmo.axis.toLowerCase()] = 1;
+  const worldAxis = axis.clone().applyQuaternion(gizmo.worldQuaternionStart);
+  const facing = worldAxis.dot(gizmo.eye);
+  if (worldAxis.cross(gizmo.eye).lengthSq() > 1e-20) return;
+
+  // TransformControls substitutes the world eye for a parallel ring. Measure
+  // on the original plane even if roundoff changes that branch on later moves.
+  const cross = gizmo.pointStart.clone().cross(gizmo.pointEnd);
+  let angle = Math.atan2(cross.dot(gizmo.eye), gizmo.pointStart.dot(gizmo.pointEnd));
+  if (gizmo.rotationSnap) angle = Math.round(angle / gizmo.rotationSnap) * gizmo.rotationSnap;
+  primary.quaternion.fromArray(start.local.rotation)
+    .multiply(new THREE.Quaternion().setFromAxisAngle(axis, facing < 0 ? -angle : angle)).normalize();
+}
 function dragTransforms(current) {
   const primary = objects.get(current.primary);
   if (!primary || (current.primaryObject && primary !== current.primaryObject)) return null;
-  primary.updateMatrixWorld(true);
   const start = current.records.get(current.primary);
+  applyLocalRing(primary, start);
+  primary.updateMatrixWorld(true);
   const worldRotation = gizmo.mode === "rotate" &&
     (gizmo.space === "world" || gizmo.axis === "E" || gizmo.axis === "XYZE");
   const delta = worldRotation ? worldRotationDelta(primary, start) :

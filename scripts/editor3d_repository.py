@@ -27,7 +27,7 @@ import unicodedata
 import zipfile
 
 from atomic_publish import (_rename_no_replace, pinned_directory, pinned_directory_fd,
-                            private_stage_fd_supported, private_stage_supported,
+                            private_stage_fd, private_stage_fd_supported, private_stage_supported,
                             publish_verified_file, VerifiedFileCleanupError, windows_private_stage_supported)
 from rig_errors import (RigError, decode_json, directory_capability, finite_json,
                         job_lock, portable_name, safe_path, timestamp, open_payload)
@@ -228,6 +228,18 @@ def _repository_io(function):
         except OSError as exc:
             code = 'EDITOR3D_ARCHIVE' if function.__name__ in ('archive', 'restore_archive') else 'EDITOR3D_FILE'
             raise RigError(code, 'Could not access repository files.', stage='editor3d-repository') from exc
+    return checked
+
+
+def _repository_read(function):
+    """Check both sides of an unlocked read, including long native verification."""
+    @_repository_io
+    @wraps(function)
+    def checked(self, *args, **kwargs):
+        self.check_identity()
+        result = function(self, *args, **kwargs)
+        self.check_identity()
+        return result
     return checked
 
 
@@ -725,7 +737,7 @@ class EditorRepository:
     def _history_at(self, revision):
         return _replay_history((self._record(i) for i in range(revision + 1)), self.limits['max_history'])
 
-    @_repository_io
+    @_repository_read
     def snapshot(self, revision=None):
         head = self._head(verify_history=True)
         record = self._committed_record(head['revision'] if revision is None else revision, head)
@@ -737,7 +749,7 @@ class EditorRepository:
                     scene=deepcopy(bundle['documents'][record['scene_path']]), scene_path=record['scene_path'],
                     undo_available=bool(head['undo']), redo_available=bool(head['redo']))
 
-    @_repository_io
+    @_repository_read
     def native_snapshot(self, revision, expected_sha256):
         """Verified immutable source reference for native render/import owners.
 
@@ -750,7 +762,7 @@ class EditorRepository:
         return dict(root=self._native_root(revision), revision=revision, sha256=expected_sha256,
                     scene_path=record['scene_path'], inventory=deepcopy(record['inventory']))
 
-    @_repository_io
+    @_repository_read
     def read_file(self, path, snapshot_sha256):
         _require(isinstance(snapshot_sha256, str) and re.fullmatch('[0-9a-f]{64}', snapshot_sha256), 'HASH', 'Use an exact snapshot digest.')
         head = self._head()
@@ -943,7 +955,7 @@ class EditorRepository:
     def restore_revision(self, revision, expected_revision, transaction_id, *, expected_sha256=None):
         return self._restore(expected_revision, transaction_id, 'restore', revision, expected_sha256)
 
-    @_repository_io
+    @_repository_read
     def history(self):
         head = self._head(verify_history=True)
         return [{key: value for key, value in self._record(n).items() if key != 'inventory'}
@@ -990,7 +1002,7 @@ class EditorRepository:
                      'RECOVERY', 'Invalid journal head.')
         return item
 
-    @_repository_io
+    @_repository_read
     def recovery(self):
         """Report interrupted attempts without applying or discarding evidence."""
         head = self._head(); result=[]
@@ -1208,7 +1220,7 @@ class EditorRepository:
             self._drag = dict(revision=snapshot['revision'], sha256=snapshot['sha256'], commands=None)
         return snapshot
 
-    @_repository_io
+    @_repository_read
     def preview_drag(self, commands):
         _require(self._drag is not None, 'DRAG', 'Begin a drag before preview.')
         _require(len(_bytes(commands)) <= MAX_COMMAND_BYTES, 'LIMIT', 'Drag commands exceed the bound.')
@@ -1261,15 +1273,20 @@ class EditorRepository:
     @contextmanager
     def _writer(self):
         with job_lock(self.root):
-            self._check_root()
-            metadata = _read_json(safe_path(self.root, 'repository.json', exists=True))
-            _require(metadata == self._metadata, 'PATH', 'Repository changed. Reopen the project.')
+            self.check_identity()
             _clear_interrupted_writes(self.root)
             journal = safe_path(self.root, 'journal')
             if journal.exists():
                 _require(not getattr(journal, 'is_junction', lambda: False)(), 'PATH', 'Invalid journal directory.')
                 _clear_interrupted_writes(journal)
             yield
+
+    @_repository_io
+    def check_identity(self):
+        """Reject a replacement even when the caller already has a cached snapshot."""
+        self._check_root()
+        metadata = _read_json(safe_path(self.root, 'repository.json', exists=True))
+        _require(metadata == self._metadata, 'PATH', 'Repository changed. Reopen the project.')
 
     def _check_root(self):
         _require(_directory_identity(self.root) == self._root_identity,
@@ -1381,24 +1398,82 @@ class EditorRepository:
         destination = Path(destination).absolute()
         _require(not destination.is_symlink(), 'DESTINATION', 'Save As needs a new destination.')
         destination = destination.resolve()
-        _require(not destination.exists() and not destination.is_relative_to(self.root),
-                 'DESTINATION', 'Save As needs a new destination outside the repository.')
+        _require(not destination.exists() and not destination.is_relative_to(self.root) and
+                 '\\' not in destination.name, 'DESTINATION', 'Save As needs a new destination outside the repository.')
         with self._writer():
+            files = self._all_files()
             self._verify_all()
             _require(not self.recovery(), 'RECOVERY', 'Resolve interrupted transactions before Save As.')
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix='.editor-copy-', dir=destination.parent) as temporary:
-                stage = Path(temporary) / 'repository'; stage.mkdir()
-                for name, record in self._all_files().items():
-                    target = stage / name; target.parent.mkdir(parents=True, exist_ok=True)
-                    with target.open('xb') as output:
-                        output.write(_regular_bytes(self.root, name, record, self.limits['max_file_bytes']))
-                        output.flush(); os.fsync(output.fileno())
-                EditorRepository(stage)._verify_all()
-                _sync_directory_tree(stage)
-                _rename_no_replace(stage, destination)
-                _sync_directory(destination.parent)
-        return EditorRepository(destination)
+            parent = destination.parent.resolve(strict=True)
+            destination = parent / destination.name
+            _require(not destination.exists() and not destination.is_symlink() and
+                     not destination.is_relative_to(self.root),
+                     'DESTINATION', 'Save As needs a new destination outside the repository.')
+            identity = _directory_identity(parent)
+            if os.name == 'nt':
+                self._copy_windows(destination, identity, files)
+            else:
+                self._copy_at(destination, identity, files)
+            self._check_copy_parent(parent, identity)
+            return EditorRepository(destination)
+
+    def _copy_windows(self, destination, identity, files):
+        from atomic_windows import pinned_directory as pin, validate_destination
+        try:
+            validate_destination(destination)
+            with pin(destination.parent) as parent:
+                self._check_copy_parent(parent.path, identity)
+                with tempfile.TemporaryDirectory(prefix='.editor-copy-', dir=parent.path) as temporary:
+                    stage = Path(temporary) / 'repository'
+                    _materialize_inventory(self.root, stage, files, self.limits)
+                    EditorRepository(stage)._verify_all()
+                    _rename_no_replace(stage, destination)
+        except RigError:
+            raise
+        except ValueError as exc:
+            raise RigError('EDITOR3D_DESTINATION', 'Cannot pin the Save As destination.') from exc
+
+    def _check_copy_parent(self, parent, identity):
+        _require(_directory_identity(parent) == identity and parent.resolve(strict=True) == parent,
+                 'DESTINATION', 'Save As destination parent changed.')
+        # A case-insensitive filesystem may preserve an alternate spelling.
+        _require(not any(path.samefile(self.root) for path in (parent, *parent.parents)),
+                 'DESTINATION', 'Save As needs a new destination outside the repository.')
+
+    def _copy_at(self, destination, identity, files):
+        # A POSIX directory may move while open. Use the held directories for
+        # every write, cleanup and rename, including on systems without procfs.
+        from scene3d_snapshot import _stage_directory
+
+        def walk_error(error):
+            raise error
+
+        with pinned_directory_fd(destination.parent) as parent:
+            held = os.fstat(parent)
+            _require((held.st_dev, held.st_ino) == identity, 'DESTINATION', 'Save As destination parent changed.')
+            self._check_copy_parent(destination.parent, identity)
+            with private_stage_fd(parent, prefix='.editor-copy-') as private:
+                os.mkdir('repository', mode=0o700, dir_fd=private)
+                with _stage_directory(private, ('repository',)) as stage:
+                    for name, record in files.items():
+                        *parts, leaf = name.split('/')
+                        with _stage_directory(stage, parts, create=True) as directory:
+                            fd = os.open(leaf, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+                            with os.fdopen(fd, 'w+b') as output:
+                                output.write(_regular_bytes(self.root, name, record, self.limits['max_file_bytes']))
+                                output.flush()
+                                os.fsync(fd)
+                                output.seek(0)
+                                _require(hashlib.file_digest(output, 'sha256').hexdigest() == record['sha256'],
+                                         'HASH', 'Save As copy differs from the verified repository.')
+                    for _, _, _, directory in os.fwalk('.', topdown=False, onerror=walk_error, dir_fd=stage):
+                        os.fsync(directory)
+                    self._check_copy_parent(destination.parent, identity)
+                    _require(os.path.samestat(os.fstat(stage), os.stat('repository', dir_fd=private, follow_symlinks=False)),
+                             'PATH', 'Save As stage changed.')
+                    _rename_no_replace('repository', destination.name, source_dir_fd=private, destination_dir_fd=parent)
+                    os.fsync(parent)
 
     def _all_files(self):
         files={}
