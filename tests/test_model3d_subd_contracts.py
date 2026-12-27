@@ -364,6 +364,13 @@ class ContractTests(unittest.TestCase):
             validate_contract(value)
         for corners in (55, 56, 61, 62):
             self.rejects(edit(value, 'result/face_corners', corners), 'TOPOLOGY', '/result')
+        # Three pentagons fit by size, but nine copies would use just 45 corners.
+        for length in (5, 6):
+            value = report([tuple(range(length))] * 6 + [tuple(range(length, 15))] * 3)
+            self.assertEqual(value['result']['face_corners'], 45 + 3 * length)
+            validate_contract(value)
+        for corners in (61, 62):
+            self.rejects(edit(value, 'result/face_corners', corners), 'TOPOLOGY', '/result')
         # Eight faces limit even long cycles to two, including equal copy counts.
         large = report([tuple(range(10))] * 4 + [tuple(range(10, 30))] * 4)
         validate_contract(large)
@@ -402,6 +409,24 @@ class ContractTests(unittest.TestCase):
         self.rejects(surface(faces, edge_creases=triangle), 'CREASE')
         quad = [dict(vertices=list(pair), weight=.5) for pair in sides_of(faces[:1])]
         validate_contract(surface(faces, edge_creases=quad))
+
+    def test_complete_crease_loops_share_the_boundary(self):
+        for lengths, invalid in (((5, 5, 5), 22), ((3, 5, 7, 15), 45)):
+            loops = []
+            start = 0
+            for size in lengths:
+                loops.append(tuple(range(start, start + size)))
+                start += size
+            creases = [dict(vertices=list(pair), weight=1) for pair in sides_of(loops)]
+            # Exactly two loops have one face. Every other loop has two.
+            value = surface(loops + loops[2:], edge_creases=creases)
+            validate_contract(value)
+            validate_contract(surface(loops + loops[1:-1], edge_creases=creases))
+            self.rejects(edit(value, 'cage/face_corners', invalid), 'CREASE', '/edge_creases')
+            # Leaving one edge unmarked still forces that last loop.
+            value['edge_creases'].pop()
+            validate_contract(value)
+            self.rejects(edit(value, 'cage/face_corners', invalid), 'CREASE', '/edge_creases')
 
     def test_full_crease_graph_cannot_pinch_a_manifold(self):
         # The same counts fit two neighbouring quads, but a bridge
@@ -732,6 +757,14 @@ class ContractTests(unittest.TestCase):
         self.rejects(edit(single, 'result/interior_valence4_ratio', 1), 'TOPOLOGY', '/result/interior_valence4_ratio')
         crowded = dict(interior_valence4_vertices=23, singularity_poles=3, interior_valence4_ratio=23 / 26)
         self.rejects(report(result=dict(count(subdivide(CUBE)), **crowded)), 'TOPOLOGY')
+
+    def test_doubled_triangles_enclose_zero_volume(self):
+        for faces in ([(0, 1, 2), (0, 2, 1)], [(0, 1, 2), (0, 2, 1), (3, 4, 5), (3, 5, 4)]):
+            value = report(faces)
+            validate_contract(value)
+            validate_contract(edit(value, 'result/signed_volume_m3', 0))
+            for volume in (-1, 1, decode_json('1e-400', preserve_decimals=True)):
+                self.rejects(edit(value, 'result/signed_volume_m3', volume), 'TOPOLOGY', '/result/signed_volume_m3')
 
     def test_triangle_volume_requires_degree_two_poles_in_triples(self):
         audit = dict(output=None, target_faces=None, symmetry_axis=None, preserve_sharp=None)

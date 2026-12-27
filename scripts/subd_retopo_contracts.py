@@ -214,19 +214,22 @@ def _ngon_multi_fits(vertices, ngons, extra):
     k_lo = max(2, (vertices - extra // 3 + 4) // 5)
     if k_lo > max_k:
         return False
-    if max_k == 2:
+    # The most extra corners come from putting all surplus copies on
+    # the longest cycle. This upper bound decreases with the cycle count.
+    if extra > (ngons - 3 * k_lo + 3) * (vertices - 5 * k_lo):
+        return False
+    if max_k == 2 or extra > (ngons - 6) * (vertices - 15):
         # Reserve five vertices and three copies per cycle. The remaining
         # extra corners are the dot product of the two surplus allocations.
         small, large = sorted((vertices - 10, ngons - 6))
         target = extra - 3 * (vertices - 10)
-        # Either fewer than 15 vertices or fewer than nine copies fit.
         for first in range(small // 2 + 1):
             rest = target - first * large
             step = small - 2 * first
             if rest == 0 or (0 < rest <= step * large and rest % step == 0):
                 return True
         return False
-    return extra <= (ngons - 3 * k_lo + 3) * (vertices - 5 * k_lo)
+    return True
 
 
 def _pure_multi_fits(multi, triangles, quads, ngons, extra):
@@ -433,6 +436,35 @@ def _crease_components(adjacent, check_cut=False):
     return components
 
 
+def _loops_fit(lengths, count, target):
+    """Can exactly count loops supply target edges?"""
+    if not 0 <= count <= len(lengths):
+        return False
+    if count > len(lengths) // 2:
+        count, target = len(lengths) - count, sum(lengths) - target
+    if not count:
+        return target == 0
+    lengths.sort(reverse=True)
+    low, high = sum(lengths[-count:]), sum(lengths[:count])
+    if not low < target < high:
+        return target in (low, high)
+    # Bit s of reachable[k] marks a sum of s edges from k loops. Process
+    # repeated lengths in binary batches so even many short loops stay cheap.
+    reachable = [1] + [0] * count
+    mask = (1 << (target + 1)) - 1
+    used = 0
+    for length, copies in Counter(lengths).items():
+        batch = 1
+        while copies:
+            take = min(batch, copies)
+            for k in range(min(count, used + take), take - 1, -1):
+                reachable[k] |= (reachable[k - take] << (take * length)) & mask
+            used += take
+            copies -= take
+            batch *= 2
+    return bool(reachable[count] >> target)
+
+
 def _creases_fit(cage, pairs, degree):
     vertices, edges, faces, corners = (int(cage[name]) for name in ('vertices', 'edges', 'faces', 'face_corners'))
     boundary = 2 * edges - corners
@@ -494,9 +526,8 @@ def _creases_fit(cage, pairs, degree):
         max_open = min(boundary // 3, faces)
         return euler <= min(max_components + max_closed, 2 * max_closed + max_open)
     # When E = V every vertex has degree two, so each closed cycle of creases is a full component.
-    seen, cycles, cycle_vertices = set(), 0, 0
+    seen, loops = set(), []
     excess = 0
-    all_even = True
     for start in adjacent:
         if start in seen:
             continue
@@ -521,17 +552,25 @@ def _creases_fit(cage, pairs, degree):
             # must leave zero vertices or enough for another cycle.
             if not any(count == size or count >= size + 3 for count in (boundary, vertices - boundary)):
                 return False
-            all_even = all_even and size % 2 == 0
-            cycles += 1
-            cycle_vertices += size
-    rest = vertices - cycle_vertices
-    if (not rest and all_even and corners % 2) or 0 < rest < 3:
+            loops.append(size)
+    cycles = len(loops)
+    rest = vertices - sum(loops)
+    if 0 < rest < 3:
         return False
     # Each component uses one face, plus another for each closed surface.
     interior = vertices - boundary
     fewest = max(cycles + int(rest > 0), faces - interior // 3, (faces + int(boundary > 0) + 1) // 2)
     most = min((vertices - excess) // 3, (faces + boundary // 3) // 2, faces - int(interior > 0))
-    return fewest <= most
+    if fewest > most:
+        return False
+    if rest:
+        if most > cycles + 1:
+            return True
+        # All remaining vertices must form one more loop.
+        loops.append(rest)
+    # Doubling every loop would give two faces each. Each single
+    # loop removes one face and contributes its length to the border.
+    return _loops_fit(loops, 2 * len(loops) - faces, boundary)
 
 
 def _is_graphical(runs):
@@ -806,6 +845,10 @@ def _result(value):
         pole_ends = 2 * edges - 4 * regular
         forced_twos = max(0, 3 * poles - pole_ends)
         if value['signed_volume_m3'] is not None:
+            # With no surplus edges every component is two oppositely
+            # wound triangles on the same three points.
+            check(edges != vertices or _exact(value['signed_volume_m3']) == 0,
+                  'Doubled triangles enclose zero volume.', '/signed_volume_m3')
             check(_triangle_volume_fits(vertices, poles, pole_ends, forced_twos),
                   'Degree-two vertices must form isolated triangles for a volume.', '/signed_volume_m3')
         if vertices - forced_twos < 4:
