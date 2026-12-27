@@ -3,6 +3,9 @@
 ``render(path, beats=..., shots=..., fps=Fraction(24), width=..., height=...)``
 returns (UTF-8 SVG bytes, PNG bytes). Beat times and (time, name) shot
 boundaries are in seconds; Fraction values preserve exact rational timing.
+Times and FPS accept ints, floats, Fractions and numeric strings. Strings
+and decimal exponent magnitudes are limited to 128 characters and 128
+respectively. Reduced numerators and denominators are limited to 256 bits.
 All channels contribute to each column's minimum and maximum. The ruler's
 frame labels round the exact frame position to the nearest integer.
 Shot names use two rows with pointers at the marker positions. If both
@@ -13,7 +16,6 @@ from fractions import Fraction
 from html import escape
 from itertools import islice
 import io
-import math
 import wave
 
 from PIL import Image, ImageDraw
@@ -29,13 +31,23 @@ SHOT_COLOR = (177, 39, 52)
 
 def _fraction(value):
     try:
-        if isinstance(value, float):
-            if not math.isfinite(value):
-                raise ValueError('time must be finite')
+        if type(value) is float:
             value = str(value)
-        return Fraction(value)
+        if type(value) is str:
+            if len(value) > 128:
+                raise ValueError('numeric string too long')
+            # Fraction expands decimal exponents before reducing the ratio.
+            _, separator, exponent = value.lower().partition('e')
+            if separator and abs(int(exponent)) > 128:
+                raise ValueError('decimal exponent too large')
+        elif type(value) not in (int, Fraction):
+            raise TypeError('unsupported timing value')
+        number = Fraction(value)
     except (TypeError, ValueError, ZeroDivisionError, OverflowError) as exc:
         raise ValueError('expected a finite rational number') from exc
+    if number.numerator.bit_length() > 256 or number.denominator.bit_length() > 256:
+        raise ValueError('timing ratio too large')
+    return number
 
 
 def _read_pcm(path):
@@ -108,15 +120,11 @@ def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240
         cap = ' stroke-linecap="square"' if y1 == y2 else ''
         elements.append(f'<line class="{kind}" x1="{x}" y1="{y1}" x2="{x}" y2="{y2}" stroke="{color_hex}"{cap}/>')
 
-    def text(x, y, value):
-        draw.text((x, y), value, fill=(0, 0, 0))
-        elements.append(f'<text x="{x}" y="{y + 10}" font-size="10">{escape(value)}</text>')
+    def text_width(label):
+        box = draw.textbbox((0, 0), label)
+        return max(0, box[2]) - min(0, box[0])
 
     def fit(value, limit):
-        def text_width(label):
-            box = draw.textbbox((0, 0), label)
-            return max(0, box[2]) - min(0, box[0])
-
         if text_width(value) > limit:
             while value and text_width(value + '...') > limit:
                 value = value[:-1]
@@ -194,10 +202,18 @@ def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240
     for time, _ in shots:
         line('shot', xpos(time), 70, 85, SHOT_COLOR)
     shot_labels()
-    for time in (Fraction(0), duration):
-        x = xpos(time)
-        text(max(0, x - (40 if time else 0)), height - 35, f'{float(time):.3f} s')
-        text(max(0, x - (40 if time else 0)), height - 20, f'{round(time * fps)} frames')
+
+    def ruler_row(y, start, end):
+        start_width, end_width = text_width(start), text_width(end)
+        end_x = min(right - end_width // 2, width - end_width - 2)
+        start_x = min(left - start_width // 2, end_x - start_width - 6)
+        label('ruler', start_x, y, start, start_width)
+        label('ruler', end_x, y, end, end_width)
+
+    # Even one sample at the maximum rate spans more than two microseconds.
+    precision = 6 if duration < Fraction(1, 1000) else 3
+    ruler_row(height - 35, f'{0:.{precision}f} s', f'{float(duration):.{precision}f} s')
+    ruler_row(height - 20, '0 frames', f'{round(duration * fps)} frames')
     elements.append('</svg>')
     output = io.BytesIO()
     image.save(output, format='PNG', optimize=False)

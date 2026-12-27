@@ -6,6 +6,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import wave
 import xml.etree.ElementTree as ET
 
@@ -170,6 +171,53 @@ class TimelineTests(unittest.TestCase):
                 lines = root.findall('.//{http://www.w3.org/2000/svg}line[@class="wave"]')
                 self.assertTrue(any(int(e.attrib['y1']) < 100 for e in lines))
                 self.assertTrue(any(int(e.attrib['y2']) > 150 for e in lines))
+
+    def test_limits_before_fraction_expansion(self):
+        for value in ('1e-10000', '1E+1_000', '0' * 150 + '1'):
+            with self.subTest(value=value), patch.object(viz, 'Fraction', wraps=Fraction) as convert:
+                with self.assertRaises(ValueError):
+                    viz._fraction(value)
+                convert.assert_not_called()
+
+    def test_bounded_timing_inputs(self):
+        self.make_wav([0] * 100)
+        for value in ('1e-10000', '1E-1_000', '0' * 150 + '1', '1e-100',
+                      Fraction(1, 1 << 512), Fraction(1 << 512, (1 << 512) + 1)):
+            for options in ({'beats': [value]}, {'shots': [(value, 'cut')]}, {'fps': value}):
+                with self.subTest(options=options), self.assertRaises(ValueError):
+                    viz.render(self.wav, **options)
+        self.assertEqual(
+            viz.render(self.wav, beats=['1e-2'], shots=[('5E-1', 'cut')], fps='30000/1001'),
+            viz.render(self.wav, beats=[0.01], shots=[(0.5, 'cut')], fps=Fraction(30000, 1001)))
+
+    def test_ruler_extremes_at_minimum_width(self):
+        for count, rate, fps, seconds, frames in (
+                (12, 48000, 24, '0.000250 s', '0 frames'),
+                (1, 384000, 24, '0.000003 s', '0 frames'),
+                (4000000, 1, 1000, '4000000.000 s', '4000000000 frames')):
+            with self.subTest(count=count):
+                with wave.open(str(self.wav), 'wb') as out:
+                    out.setnchannels(1)
+                    out.setsampwidth(1)
+                    out.setframerate(rate)
+                    out.writeframes(bytes(count))
+                svg, png = viz.render(self.wav, fps=fps, width=200, height=160)
+                labels = ET.fromstring(svg).findall('.//{*}text')
+                image = Image.open(io.BytesIO(png))
+                for y, end in ((135, seconds), (150, frames)):
+                    start_label, end_label = [e for e in labels if int(e.get('y')) == y]
+                    self.assertEqual(end_label.text, end)
+                    self.assertEqual(float(start_label.text.split()[0]), 0)
+                    boundary = 0
+                    for label in (start_label, end_label):
+                        x = int(label.get('x'))
+                        self.assertGreaterEqual(x, boundary)
+                        length = int(label.get('textLength'))
+                        self.assertGreaterEqual(length, ImageDraw.Draw(image).textbbox(
+                            (0, 0), label.text)[2])
+                        self.assertLessEqual(x + length, 200)
+                        self.assert_label_pixels(image, label)
+                        boundary = x + length + 1
 
     def test_truncated_audio_and_oversized_header(self):
         self.make_wav([0] * 100)
