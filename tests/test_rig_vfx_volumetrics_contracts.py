@@ -100,6 +100,33 @@ class Contracts(unittest.TestCase):
                 with self.subTest(field=field, number=number), self.assertRaises(RigError):
                     validate_contract(record)
 
+    def test_cli_integer_precision(self):
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'vfx_volumetrics.py'
+        cloud = json.dumps(CLOUD)
+        splash = json.dumps(SPLASH)
+        cases = [
+            (cloud.replace('"schema_version": 1', '"schema_version": 1.0000000000000001'), '/schema_version'),
+            (cloud.replace('[2, 2, 2]', '[0.99999999999999999, 2, 2]'), '/dimensions/0'),
+            (cloud.replace('"seed": 4', '"seed": 9007199254740993.0'), '/seed'),
+            (splash.replace('"frame": 1', '"frame": 1.0000000000000001'), '/frames/0/frame'),
+            (splash.replace('"frame": 1', '"frame": 1e-400'), '/frames/0/frame'),
+            (cloud.replace('"seed": 4', '"seed": 9007199254740992.0'), None),
+            (cloud.replace('"seed": 4', '"seed": 9007199254740993'), None),
+            (splash.replace('"frame": 1', '"frame": 10e-1'), None),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'spec.json'
+            for payload, asset in cases:
+                with self.subTest(payload=payload):
+                    path.write_text(payload, encoding='utf-8')
+                    result = subprocess.run([sys.executable, str(script), 'validate', '--file', str(path)],
+                                            capture_output=True, text=True)
+                    if asset is None:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 2, result.stdout)
+                        self.assertEqual(json.loads(result.stderr)['error']['asset'], asset)
+
     def test_cli(self):
         script = Path(__file__).resolve().parents[1] / 'scripts' / 'vfx_volumetrics.py'
         result = subprocess.run([sys.executable, str(script), 'capabilities'], capture_output=True, text=True)

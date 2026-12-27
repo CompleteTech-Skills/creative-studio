@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from rig_errors import RigError, require
+from rig_errors import RigError, decode_json, require
 from vfx_volumetrics_contracts import DEFAULT_LIMITS, KINDS, STAGE, VERSION, validate_contract
 
 
@@ -23,17 +23,10 @@ def validate_file(path):
     require(len(payload) <= DEFAULT_LIMITS['input_bytes'], 'VFX_VOLUMETRICS_LIMIT',
             'Input exceeds the byte limit.', stage=STAGE)
 
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            require(key not in result, 'VFX_VOLUMETRICS_JSON', 'Duplicate JSON field.', stage=STAGE)
-            result[key] = value
-        return result
-
     try:
-        value = json.loads(payload, object_pairs_hook=pairs,
-                           parse_constant=lambda _: (_ for _ in ()).throw(ValueError('non-finite number')))
-    except (ValueError, UnicodeError, RecursionError) as exc:
+        # Keep rounded floats distinct from exact integers through preflight and schema checks.
+        value = decode_json(payload, max_bytes=DEFAULT_LIMITS['input_bytes'], mark_rounded_integers=True)
+    except RigError as exc:
         raise RigError('VFX_VOLUMETRICS_JSON', 'Invalid JSON.', stage=STAGE) from exc
     validate_contract(value)
     return dict(ok=True, schema_version=1, kind=value['kind'], contract_valid=True,
