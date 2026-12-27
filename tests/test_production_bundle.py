@@ -18,6 +18,7 @@ import production_sources as sources
 import production_workflow as workflow
 import portable_runs
 from production_fixture import build_fixture_project
+from symlink_fixtures import require_symlinks, symlink_or_skip
 
 
 class ProductionBundleTests(unittest.TestCase):
@@ -118,7 +119,7 @@ class ProductionBundleTests(unittest.TestCase):
         part = self.parts / original['parts'][0]['path']
         outside = self.home / 'outside'
         part.rename(outside)
-        part.symlink_to(outside)
+        symlink_or_skip(self, part, outside)
         with self.assertRaisesRegex(ValueError, 'outside|symlink'):
             bundle.verify_bundle(self.index)
 
@@ -229,7 +230,7 @@ class ProductionBundleTests(unittest.TestCase):
     def test_bundle_creation_rejects_a_dangling_destination_without_following_it(self):
         destination = self.home / 'already-present-link'
         missing_target = self.home / 'unrelated-target'
-        destination.symlink_to(missing_target, target_is_directory=True)
+        symlink_or_skip(self, destination, missing_target, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, 'must not exist'):
             bundle.create_bundle(self.archive, destination)
         self.assertTrue(destination.is_symlink())
@@ -237,6 +238,7 @@ class ProductionBundleTests(unittest.TestCase):
         self.assertFalse(list(self.home.glob('.hatch-production-parts-*')))
 
     def test_bundle_creation_preserves_a_destination_link_racing_normalization(self):
+        require_symlinks(self, self.home)
         destination = self.home / 'racing-normalization'
         missing_target = self.home / 'unrequested-normalization-parent' / 'target'
         original_check = Path.is_symlink
@@ -259,6 +261,7 @@ class ProductionBundleTests(unittest.TestCase):
         self.assertFalse(list(self.home.glob('.hatch-production-parts-*')))
 
     def test_bundle_creation_preserves_a_destination_link_racing_publication_lock(self):
+        require_symlinks(self, self.home)
         destination = self.home / 'racing-lock'
         missing_target = self.home / 'unrequested-lock-parent' / 'target'
         original_ownership = workflow.hatch.ownership
@@ -283,7 +286,7 @@ class ProductionBundleTests(unittest.TestCase):
         parent = self.home / 'actual-parent'
         parent.mkdir()
         alias = self.home / 'parent-alias'
-        alias.symlink_to(parent, target_is_directory=True)
+        symlink_or_skip(self, alias, parent, target_is_directory=True)
         linked_parent = alias.readlink()
         destination = alias / 'new-parts'
         result = bundle.create_bundle(self.archive, destination, part_size=1024)
