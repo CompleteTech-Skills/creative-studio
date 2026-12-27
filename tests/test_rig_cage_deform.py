@@ -23,6 +23,52 @@ def box():
 
 
 class CageTests(unittest.TestCase):
+    def test_close_controls_and_midpoint_follow_both_ends(self):
+        cage = tetra()
+        cage.positions[2] = [1, 5e-13, 0]
+        points = np.vstack((cage.positions[1], cage.positions[2],
+                            (cage.positions[1] + cage.positions[2]) / 2))
+        target = mesh(points, [])
+        binding = bind_cage(target, cage)
+        np.testing.assert_allclose(binding.weights, [[0,1,0,0], [0,0,1,0],
+                                                     [0,.5,.5,0]], atol=1e-12)
+        for control in (1, 2):
+            moved = cage.positions.copy()
+            moved[control, 2] += 1
+            expected = points.copy()
+            expected[:, 2] = [control == 1, control == 2, .5]
+            np.testing.assert_allclose(deform_with_cage(target, binding, moved).positions,
+                                       expected, atol=1e-15)
+
+    def test_normals_keep_direction_at_small_scales_and_collapse(self):
+        cage = tetra()
+        target = mesh(cage.positions[:3], [[0,1,2]])
+        binding = bind_cage(target, cage)
+        for scale in (1, 1e-7, 1e-100):
+            result = deform_with_cage(target, binding, cage.positions * scale)
+            np.testing.assert_allclose(result.attributes['NORMAL'],
+                                       np.tile([0,0,1], (3,1)), atol=1e-12)
+        result = deform_with_cage(target, binding, np.zeros_like(cage.positions))
+        np.testing.assert_allclose(result.attributes['NORMAL'], np.tile([0,1,0], (3,1)))
+
+    def test_deformation_invalidates_morph_normals(self):
+        from rig_facial import create_morph_target
+        cage = tetra()
+        target = mesh([[.1,.1,.1], [.3,.1,.1], [.1,.3,.1]], [[0,1,2]])
+        target.attributes['NORMAL'] = np.tile([0.,0.,1.], (3,1))
+        delta = np.zeros((3, 3)); delta[2, 2] = .2
+        target = create_morph_target(target, 'shape', deltas=delta)
+        target.morph_defaults['shape'] = 1
+        original = deepcopy(target)
+        matrix = np.array([[0,0,1], [0,1,0], [-1,0,0]])
+        result = deform_with_cage(target, bind_cage(target, cage), cage.positions @ matrix.T)
+        np.testing.assert_allclose(result.attributes['NORMAL'], np.tile([1,0,0], (3,1)), atol=1e-12)
+        self.assertNotIn('NORMAL', result.morphs['shape'])
+        np.testing.assert_array_equal(result.morphs['shape']['POSITION'], delta)
+        self.assertEqual(result.morph_defaults['shape'], 1)
+        np.testing.assert_array_equal(target.morphs['shape']['NORMAL'], original.morphs['shape']['NORMAL'])
+        np.testing.assert_array_equal(target.attributes['NORMAL'], original.attributes['NORMAL'])
+
     def test_thin_face_barycentric_reconstruction(self):
         cage = tetra()
         cage.positions[2] = [1, 1e-9, 0]

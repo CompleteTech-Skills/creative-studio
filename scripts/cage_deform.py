@@ -68,9 +68,12 @@ def _cage(cage):
 def _coordinates(x, q, t):
     delta = q - x
     d = np.linalg.norm(delta, axis=1)
-    near = np.flatnonzero(d < 1e-12)
-    if len(near):
-        w = np.zeros(len(q)); w[near[0]] = 1
+    nearest = np.argmin(d)
+    separation = np.linalg.norm(q - q[nearest], axis=1)
+    separation[nearest] = np.inf
+    # A tolerance must not swallow another control or the edge between them.
+    if d[nearest] == 0 or d[nearest] < min(1e-12, separation.min() * .25):
+        w = np.zeros(len(q)); w[nearest] = 1
         return w
     # Surface points are handled directly with triangle barycentric coordinates,
     # including edges shared by two faces.
@@ -138,7 +141,7 @@ def bind_cage(target_mesh, cage_mesh):
 
 
 def deform_with_cage(target_mesh, weights, deformed_cage_positions):
-    """Return a copy with deformed positions and recomputed vertex normals."""
+    """Return a copy with new normals; invalidate stale tangent and morph directions."""
     target = _positions(target_mesh.positions)
     t = _triangles(target_mesh.triangles, len(target))
     cage = _positions(deformed_cage_positions)
@@ -149,8 +152,16 @@ def deform_with_cage(target_mesh, weights, deformed_cage_positions):
         raise ValueError('nonfinite deformed positions')
     result = deepcopy(target_mesh)
     result.positions = positions
-    result.attributes['NORMAL'] = vertex_normals(positions, t)
+    if len(positions):
+        local = positions - positions[0]
+        scale = np.max(np.abs(local))
+        if scale > 0 and np.isfinite(scale):
+            local = local / scale
+    else:
+        local = positions
+    result.attributes['NORMAL'] = vertex_normals(local, t)
     result.attributes.pop('TANGENT', None)
     for morph in result.morphs.values():
         morph.pop('TANGENT', None)
+        morph.pop('NORMAL', None)
     return result
