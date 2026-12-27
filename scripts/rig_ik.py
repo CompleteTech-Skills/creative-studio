@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from itertools import permutations, product
+from itertools import combinations, permutations, product
 import math
 import numpy as np
 from rig_contracts import validate_contract
@@ -148,16 +148,33 @@ def _fold_symmetry_candidates(parent_axes, root, seed, source, direction, direct
         yield from _fold_parent_axis_turns(parent_axes, permuted, axis, direction, direction_tolerance, bounds)
 
 
-def _fold_finite_twists(turn_parts, frames, pivot):
-    """Split arcs wherever any rigidly moved FK entry reaches the float limit."""
+def _fold_partial_products(left, right):
+    """Intermediate terms of a matrix product with one twist-dependent factor."""
+    # Matrix kernels can accumulate the dot products in different orders.
+    # Each product or partial sum uses a proper subset of at most four terms.
+    terms = [left[..., :, k:k+1] * right[..., k:k+1, :] for k in range(left.shape[-1])]
+    for count in range(1, len(terms)):
+        for subset in combinations(terms, count):
+            yield sum(subset)
+
+
+def _fold_finite_twists(turn_parts, frames, pivot, descendants, relative_parent, local_parts):
+    """Split arcs at float limits of completed FK entries and intermediate sums."""
     # Work in units of the float limit, so even the difference between
     # opposite near-maximum positions fits. Only positions use the pivot.
     with np.errstate(under='ignore'):
-        columns = np.hstack([frame[:3] for frame in frames]) / np.finfo(float).max
-        columns[:, 3::4] -= columns[:, 3:4].copy()
-        pivot = pivot[:, None] / np.finfo(float).max
-        constant, cosine, sine = (part @ columns for part in turn_parts)
-        constant[:, 3::4] += pivot
+        columns = np.stack(frames)[:, :3] / np.finfo(float).max
+        columns[:, :, 3] -= columns[0, :, 3].copy()
+        # Each frame has constant, cosine and sine matrices for the turn.
+        world = np.asarray(turn_parts) @ columns[:, None]
+        world[:, 0, :, 3] += pivot / np.finfo(float).max
+        limits = list(world)
+        # At the root the local transform varies. Below it the parent
+        # varies, including its absolute position in the fourth column.
+        limits.extend(_fold_partial_products(relative_parent, local_parts))
+        for parent_index, transform in descendants:
+            limits.extend(_fold_partial_products(world[parent_index], transform))
+        constant, cosine, sine = np.concatenate(limits, axis=2)
     boundaries = set()
     for a, b, c in zip(constant.flat, cosine.flat, sine.flat):
         radius = math.hypot(b, c)
@@ -332,7 +349,11 @@ def _fold_root_transform(parent, frames, pivot, descendants, seed, source, targe
         constant, cosine, sine = np.ldexp(mantissa / scale, exponent - largest)
     # For uniform parents every twist preserves orthogonality, so the
     # polynomial roots alone need not sample any finite arc.
-    candidates = list(_fold_finite_twists(turn_parts, frames, pivot))
+    # Parent column scales cancel against the rows of the local solution
+    # in each FK product. Restore only the root column scales in limit units.
+    local_parts = _fold_scale_columns(solved, column_scales, np.finfo(float).max)
+    candidates = list(_fold_finite_twists(turn_parts, frames, pivot, descendants,
+                                          relative_parent, local_parts))
     roots = [math.pi]  # The half-angle substitution omits this point.
     for i, j in ((0, 1), (0, 2), (1, 2)):
         c0 = constant[:, i] @ constant[:, j] + .5 * (

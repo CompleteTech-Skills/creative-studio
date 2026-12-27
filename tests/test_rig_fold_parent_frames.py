@@ -7,7 +7,7 @@ import numpy as np
 
 from rig_animation import clip_from_poses, evaluate_animation
 from rig_errors import RigError
-from rig_ik import _fold_axis_permutations, solve_ik, validate_chain
+from rig_ik import _fold_axis_permutations, _fold_finite_twists, solve_ik, validate_chain
 from rig_math import qmatrix, qmul
 from rig_skeleton import evaluate_fk, neutral_pose
 from rig_skinning import evaluate_deformation
@@ -176,6 +176,57 @@ class FoldParentFrameTests(unittest.TestCase):
         self.assertAlmostEqual(math.hypot(*(world['branch'][:3, 3] / 1e308)), 2.)
         np.testing.assert_allclose(world['b2'][:3, 3], [0., 1., 0.], rtol=0, atol=1e-12)
         np.testing.assert_allclose(world['b3'][:3, 3], 0., rtol=0, atol=1e-12)
+
+    def test_fold_twist_splits_at_parent_product_limit(self):
+        # A 45-degree twist fits in world space, but the first product
+        # of the tilted parent and local X column overflows until about
+        # 46 degrees. The completed column then overflows near 51 degrees.
+        tilt = math.radians(7.5)
+        parent = qmatrix(quaternion([0., 1., 0.], tilt))
+        turns = np.array([np.diag([0., 1., 0.]), np.diag([1., 0., 1.]),
+                          [[0., 0., 1.], [0., 0., 0.], [-1., 0., 0.]]])
+        # Store the seed at 45 degrees about Z so it fits before the swing.
+        swing = qmatrix(quaternion([0., 0., 1.], -math.pi / 4))
+        frame = np.eye(4)
+        frame[:3, :3] = swing.T * 1e308 * [2.3, 1., 1.]
+        local = (parent.T @ turns) * (1e308 / np.finfo(float).max) * [2.3, 1., 1.]
+        angles = _fold_finite_twists(turns @ swing, [frame], np.zeros(3), [], parent, local)
+        limit = np.finfo(float).max / 1e308 / 2.3
+        start = tilt + math.acos(limit / math.cos(tilt))
+        end = math.asin(limit)
+        self.assertTrue(any(start + 1e-12 < angle < end - 1e-12 for angle in angles))
+
+    def test_fold_twist_avoids_overflow_before_branch_cancellation(self):
+        # The branch moves -X then +2X. At the shortest swing, FK forms
+        # 2e308 before adding the parent position. Rotating the branch
+        # splits that displacement across two individually finite products.
+        for angle in (0., math.pi / 4):
+            with self.subTest(angle=angle):
+                skeleton, pose, declaration = self.closed_parent_case(
+                    'two-bone', [1e308] * 3, [0., 0., 0., 1.],
+                    quaternion([0., 0., 1.], math.pi / 4), [0., 1e-308, 0.])
+                for name, parent in (('branch', 'b1'), ('tip', 'branch')):
+                    skeleton['bones'].append(dict(skeleton['bones'][-1], id=name, parent=parent))
+                pose['bones']['branch'] = dict(translation=[-1., 0., 0.],
+                                               rotation=quaternion([0., 0., 1.], angle))
+                pose['bones']['tip'] = dict(translation=[2 * math.cos(angle), -2 * math.sin(angle), 0.])
+                witness = deepcopy(pose)
+                witness['bones']['b1']['rotation'] = quaternion([0., 1., 0.], math.pi / 4)
+                expected = evaluate_fk(skeleton, witness)
+                pole = expected['b2'][:3, 3]
+                np.testing.assert_allclose(pole, [0., 1., 0.], rtol=0, atol=1e-12)
+                np.testing.assert_allclose(expected['b3'][:3, 3], 0., rtol=0, atol=1e-12)
+
+                result = solve_ik(skeleton, pose, declaration, np.zeros(3), pole=pole)
+                self.assertTrue(result.converged, result.report())
+                world = evaluate_fk(skeleton, result.pose)
+                for name in ('b2', 'b3'):
+                    np.testing.assert_allclose(world[name][:3, 3], expected[name][:3, 3],
+                                               rtol=0, atol=1e-12)
+                for name, sign in (('branch', -1.), ('tip', 1.)):
+                    self.assertTrue(np.isfinite(world[name]).all())
+                    np.testing.assert_allclose(world[name][:3, 3] / 1e308,
+                                               sign * (world['b1'][:3, 0] / 1e308), rtol=0, atol=1e-12)
 
     def test_polynomial_pole_search_keeps_frame_scale(self):
         skeleton, pose, declaration = self.closed_parent_case(
