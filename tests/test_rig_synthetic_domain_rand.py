@@ -95,6 +95,23 @@ class SamplingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'coincides with target'):
             self.sample(2)
 
+    def test_unrepresentable_placement_bounds(self):
+        cases = [
+            ([0, 1e9, 0], [1, 1e9, 1], [1, 1e-9, 1]),
+            ([1e9, 0, 0], [1e9 + 1, 0, 1], [1e-9, 1, 1]),
+            ([0, 0, 1e9], [1, 0, 1e9 + 1], [1, 1, 1e-9]),
+            ([0, 1e308, 0], [1, 1e308, 1], [1, 1e308, 1]),
+        ]
+        for minimum, maximum, size in cases:
+            with self.subTest(minimum=minimum, size=size):
+                spec = copy.deepcopy(self.spec)
+                spec['tabletop'] = {'min': minimum, 'max': maximum}
+                spec['hero'] = {'min': [-2, -2, -2], 'max': [-1, -1, -1]}
+                count = 1 if size[1] == 1e308 else 2
+                spec['distractors'] = [{'id': str(i), 'size': size} for i in range(count)]
+                with self.assertRaisesRegex(ValueError, 'could not place distractor'):
+                    sampler.sample_frame(spec, seed=1, frame_index=0, max_attempts=4)
+
     def test_impossible_and_invalid(self):
         spec = copy.deepcopy(self.spec)
         spec['distractors'] = [{'id': 'huge', 'size': [10, 1, 10]}]

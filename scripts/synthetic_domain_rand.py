@@ -93,6 +93,9 @@ def sample_frame(spec, *, seed, frame_index, max_attempts=1000):
             z = rng.uniform(table_min[2], table_max[2] - size[2])
             minimum = [x, table_min[1], z]
             maximum = [x + size[0], table_min[1] + size[1], z + size[2]]
+            if any(not math.isfinite(a) or not math.isfinite(b) or a >= b
+                   for a, b in zip(minimum, maximum)):
+                continue
             box = (minimum, maximum)
             if not any(_overlap(box, other) for other in boxes):
                 boxes.append(box)
