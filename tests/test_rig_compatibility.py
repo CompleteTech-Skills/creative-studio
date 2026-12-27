@@ -1,5 +1,6 @@
 import hashlib
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import unittest
@@ -13,6 +14,15 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_schema_math_includes_material_and_track_contracts_once(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for filename in (
+            'test_rig_pbr_library_contracts.py',
+            'test_rig_scene3d_track_conversion.py',
+            'test_animation3d_poses.py',
+        ):
+            self.assertEqual(groups['schema-math'].count(filename), 1, filename)
+
     def test_rig_test_requirements_include_xml_parser_for_2d_discovery(self):
         requirements=(ROOT/'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
         self.assertIn('defusedxml==0.7.1', requirements)

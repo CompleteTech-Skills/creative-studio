@@ -198,11 +198,13 @@ class RestoreErrorTests(unittest.TestCase):
             bundle = package.read(manifest['geometry']['data']['path'])
         with zipfile.ZipFile(io.BytesIO(bundle)) as native:
             metadata = json.loads(native.read('metadata.json'))
-        metadata['schema_version'] = 999
+        wrong_version = json.dumps(dict(metadata, schema_version=999)).encode('utf-8')
+        metadata['meshes'][0]['attributes'] = []
 
         cases = (
             ('malformed', b'{', 'RIG_JSON'),
-            ('version', json.dumps(metadata).encode('utf-8'), 'RIG_BINARY_VERSION'),
+            ('version', wrong_version, 'RIG_BINARY_VERSION'),
+            ('attributes', json.dumps(metadata).encode('utf-8'), 'RIG_BINARY'),
         )
         for name, contents, code in cases:
             with self.subTest(metadata=name):

@@ -332,7 +332,7 @@ def _read_bundle(path: Path, limits: dict, budget=None, kind=None, expected_hash
                  max_total_morph_targets=None) -> tuple[dict, dict]:
     from rig_load_limits import LoadBudget, scan_bundle, read_bundle_member
     budget = budget if budget is not None else LoadBudget(limits)
-    metadata, headers, snapshot = scan_bundle(path, limits, budget, expected_hash)
+    metadata, headers, snapshot = scan_bundle(path, limits, budget, expected_hash, kind)
     _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_morph_targets)
     arrays = {}
     try:
@@ -429,7 +429,11 @@ def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max
     limits = merge_limits(limits)
     path = safe_path(root, descriptor['data']['path'], exists=True)
     with bundle_admission(limits, budget) as admission:
-        meta, arrays = _read_bundle(path, limits, admission, 'geometry', descriptor['data']['sha256'], descriptor,
+        effective = dict(limits, memory_bytes=admission.limits['memory_bytes'],
+                         archive_bytes=admission.limits['archive_bytes'],
+                         archive_files=admission.limits['archive_files'],
+                         dependency_bytes=admission.limits['dependency_bytes'])
+        meta, arrays = _read_bundle(path, effective, admission, 'geometry', descriptor['data']['sha256'], descriptor,
                                     max_total_morph_targets)
         require(meta.get('schema_version') == 1, 'RIG_BINARY_VERSION', 'Unsupported geometry data version.')
         meshes = [Mesh(m['id'], arrays[m['positions']], arrays[m['triangles']], m['material'],
@@ -444,7 +448,7 @@ def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max
                 encoded_images[image['data']] = arrays[image['data']].tobytes()
         images = [TextureImage(i['name'], i['mime_type'], encoded_images[i['data']]) for i in meta['images']]
         value = Geometry(meshes, meta['materials'], images, meta['textures'], meta['samplers'], meta['extensions_used'])
-        validate_geometry(value, limits)
+        validate_geometry(value, effective)
         require(value.vertex_count == descriptor['vertices'] and value.triangle_count == descriptor['triangles']
                 and [m.id for m in meshes] == descriptor['meshes'], 'RIG_GEOMETRY', 'Geometry inventory mismatch.')
         return value
@@ -463,7 +467,11 @@ def load_weights(root: Path, descriptor: dict, limits=None, *, budget=None) -> S
     limits = merge_limits(limits)
     path = safe_path(root, descriptor['data']['path'], exists=True)
     with bundle_admission(limits, budget) as admission:
-        meta, arrays = _read_bundle(path, limits, admission, 'skin', descriptor['data']['sha256'], descriptor)
+        effective = dict(limits, memory_bytes=admission.limits['memory_bytes'],
+                         archive_bytes=admission.limits['archive_bytes'],
+                         archive_files=admission.limits['archive_files'],
+                         dependency_bytes=admission.limits['dependency_bytes'])
+        meta, arrays = _read_bundle(path, effective, admission, 'skin', descriptor['data']['sha256'], descriptor)
         require(meta == dict(schema_version=1, mesh=descriptor['mesh'], joints=descriptor['joints']),
                 'RIG_SKIN', 'Skin metadata differs from the rig.')
         require(set(arrays) == {'indices', 'weights', 'inverse_bind', 'locked'}, 'RIG_SKIN', 'Skin arrays are incomplete.')
@@ -485,8 +493,13 @@ def _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_m
             meshes = metadata['meshes']
             require(isinstance(meshes, list) and 0 < len(meshes) <= 4096,
                     'RIG_GEOMETRY', 'Expected 1–4096 native mesh primitives.')
-            vertices = triangles = total_morph_targets = 0
+            vertices = triangles = total_morph_targets = allocation = 0
             mesh_vertices = []
+
+            def array_size(name):
+                shape, dtype = headers[name][:2]
+                return math.prod(shape) * dtype.itemsize
+
             for mesh in meshes:
                 v = headers[mesh['positions']][0]
                 t = headers[mesh['triangles']][0]
@@ -495,6 +508,9 @@ def _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_m
                 vertices += v[0]
                 mesh_vertices.append(v[0])
                 triangles += t[0]
+                allocation += array_size(mesh['positions']) + array_size(mesh['triangles'])
+                allocation += sum(array_size(name) for name in mesh['attributes'].values())
+                allocation += sum(array_size(name) for fields in mesh['morphs'].values() for name in fields.values())
                 require(isinstance(mesh['morphs'], dict) and len(mesh['morphs']) <= limits['morphs'],
                         'RIG_LIMIT_MORPHS', 'Morph target count exceeds the load budget.')
                 total_morph_targets += len(mesh['morphs'])
@@ -503,6 +519,10 @@ def _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_m
                         expected=max_total_morph_targets, observed=total_morph_targets)
             require(vertices <= limits['vertices'], 'RIG_LIMIT_VERTICES', 'Actual native vertex count exceeds the load budget.')
             require(triangles <= limits['triangles'], 'RIG_LIMIT_TRIANGLES', 'Actual native triangle count exceeds the load budget.')
+            allocation += sum(array_size(image['data']) for image in metadata.get('images', []))
+            require(allocation * 4 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
+                    'Estimated geometry processing allocation exceeds the memory budget.',
+                    expected=limits['memory_bytes'], observed=allocation * 4)
             return tuple(mesh_vertices), triangles
         elif kind == 'skin':
             require(len(metadata['joints']) <= limits['bones'], 'RIG_LIMIT_BONES', 'Native skin joint count exceeds the load budget.')
@@ -546,7 +566,7 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
     inventory = {}
     for descriptor, kind in [(manifest['geometry'], 'geometry')] + [(d, 'skin') for d in manifest['skins']]:
         path = safe_path(root, descriptor['data']['path'], exists=True)
-        meta, headers, _ = scan_bundle(path, limits, budget, descriptor['data']['sha256'])
+        meta, headers, _ = scan_bundle(path, limits, budget, descriptor['data']['sha256'], kind)
         shape = _check_load_headers(meta, headers, limits, kind, descriptor, max_total_morph_targets)
         if inspect_admission is not None:
             if kind == 'geometry':
