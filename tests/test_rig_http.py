@@ -156,8 +156,9 @@ class RigHttpTests(unittest.TestCase):
         # This historical wiring fixture omits envelope/target fields. Full
         # HTTP requests below exercise the unmocked native binding checks.
         with patch('rig_corrections.validate_correction_binding'), \
-             patch('rig_corrections.apply_rig_corrections',return_value=(self.rig,{})) as apply:
+             patch('rig_corrections._apply_rig_corrections',return_value=(self.rig,{})) as apply:
             handler._dispatch()
+            apply.assert_called_once()
             edits=apply.call_args.args[1]['edits']
             resolve=apply.call_args.kwargs['resolve_template']
             self.assertEqual(resolve(edits[0]['value']['template']),str((ROOT/'custom.json').resolve()))

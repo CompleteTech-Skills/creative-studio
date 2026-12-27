@@ -1181,6 +1181,10 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(report['constants'], dict(middle_c=60, a4=69, stolen_voice_fade_s=.005))
         self.assertEqual(report['limits']['events'], 50_000)
         self.assertIn('synthesis', report['not_implemented'])
+        self.assertIn('piano-roll-svg-python', report['implemented'])
+        self.assertIn('piano-roll-png-pillow-python', report['implemented'])
+        self.assertIn('piano-roll-cli', report['not_implemented'])
+        self.assertNotIn('piano-rolls', report['not_implemented'])
 
     def test_silent_video_stays_without_audio(self):
         for name in ('midi_contracts', 'midi_seq'):
