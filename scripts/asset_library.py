@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import sys
@@ -50,7 +51,40 @@ class AssetResolver(Protocol):
 
 
 def _fail(code: str, message: str, path: str | Path | None = None) -> NoReturn:
-    raise RigError('LIBRARY_' + code, message, asset=str(path) if path else None)
+    """Report a logical path as it is, but only the name of a host path."""
+    asset = path.name if isinstance(path, Path) else path
+    raise RigError('LIBRARY_' + code, message, asset=asset or None)
+
+
+def _os_reason(exc: Exception) -> str:
+    """Describe a host failure without its text, which can hold a local path."""
+    number = exc.errno if isinstance(exc, OSError) else None
+    return os.strerror(number) if type(number) is int else type(exc).__name__
+
+
+def _os_fail(code: str, message: str, exc: Exception) -> NoReturn:
+    # No cause: a chained traceback would print the original host path.
+    raise RigError('LIBRARY_' + code, message + ': ' + _os_reason(exc)) from None
+
+
+def _sqlite_reason(exc: sqlite3.Error) -> str:
+    name = getattr(exc, 'sqlite_errorname', '')
+    return name if isinstance(name, str) and re.fullmatch(r'SQLITE_[A-Z0-9_]+', name) else 'SQLite error'
+
+
+def _lstat(path: Path, code: str, message: str) -> os.stat_result:
+    try:
+        return path.lstat()
+    except (OSError, ValueError) as exc:  # ValueError: not a valid host path.
+        _os_fail(code, message, exc)
+
+
+@contextmanager
+def _typed_io(message: str) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        _os_fail('STORAGE', message, exc)
 
 
 def _bounded_integer(value: int | float, minimum: int, maximum: int, *,
@@ -90,7 +124,7 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
     for component in (path, *path.parents):
         info = component.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
-            _fail('SYMLINK', 'Source paths cannot contain symlinks or reparse points.')
+            _fail('SYMLINK', 'Source paths cannot contain symlinks or reparse points.', path)
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     if sys.platform != 'win32' and os.name == 'posix':
         # Walk using retained directory descriptors so a concurrently replaced
@@ -124,39 +158,44 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
             buffer = ctypes.create_unicode_buffer(32768)
             length = operation(handle, buffer, len(buffer), 0)
             if not length or length >= len(buffer):
-                _fail('PATH', 'Cannot verify the canonical source handle location.')
+                _fail('PATH', 'Cannot verify the canonical source handle location.', path)
             actual = buffer.value
             if actual.startswith('\\\\?\\UNC\\'):
                 actual = '\\\\' + actual[8:]
             elif actual.startswith('\\\\?\\'):
                 actual = actual[4:]
             if os.path.normcase(actual) != os.path.normcase(os.path.abspath(path)):
-                _fail('PATH', 'Source was redirected or does not use its canonical long path.')
+                _fail('PATH', 'Source was redirected or does not use its canonical long path.', path)
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or not minimum <= before.st_size <= limit:
-            _fail('PAYLOAD', 'Expected a nonempty bounded regular file.')
+            _fail('PAYLOAD', 'Expected a nonempty bounded regular file.', path)
         payload = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
     if (len(payload) != before.st_size or len(payload) > limit or
         (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
         (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
-        _fail('CHANGED', 'Source changed during bounded reading.')
+        _fail('CHANGED', 'Source changed during bounded reading.', path)
     return payload
 
 
 def read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
                       *, allow_empty: bool = False) -> bytes:
     """Read bounded regular bytes; empty-file admission is explicit and opt-in."""
+    resolved = None
     try:
-        return _read_source_bytes(path, limit, allow_empty=allow_empty)
+        resolved = Path(path)
+        return _read_source_bytes(resolved, limit, allow_empty=allow_empty)
     except RigError:
         raise
-    except (OSError, TypeError, ValueError):
-        raise RigError('LIBRARY_SOURCE', 'Cannot safely read the source file.') from None
+    except (OSError, TypeError, ValueError) as exc:
+        name = resolved.name if resolved is not None else ''
+        # No cause: a chained traceback would print the original host path.
+        raise RigError('LIBRARY_SOURCE', 'Cannot safely read the source file: ' + _os_reason(exc),
+                       asset=name or None) from None
 
 
-def detect_format(payload: bytes) -> tuple[AssetFormat, str]:
-    """Header recognition, not a geometric/semantic format validator."""
+def detect_format(payload: bytes, *, allow_indented_obj: bool = False) -> tuple[AssetFormat, str]:
+    """Recognize headers using the historical default and an explicit OBJ profile."""
     if payload.startswith(b'glTF'): return 'glb', 'model/gltf-binary'
     if payload.startswith(b'\x89PNG\r\n\x1a\n'): return 'png', 'image/png'
     if payload.startswith(b'\xff\xd8\xff'): return 'jpeg', 'image/jpeg'
@@ -172,15 +211,23 @@ def detect_format(payload: bytes) -> tuple[AssetFormat, str]:
         lines = payload.decode('utf-8').splitlines()
         if any(line.startswith('v ') for line in lines) and any(line.startswith('f ') for line in lines):
             return 'obj', 'model/obj'
+        if allow_indented_obj:
+            needed = {'v', 'f'}
+            for line in lines:
+                fields = line.split(maxsplit=1)
+                if len(fields) == 2:
+                    needed.discard(fields[0])
+                    if not needed:
+                        return 'obj', 'model/obj'
     except UnicodeError: pass
     return 'binary', 'application/octet-stream'
 
 
 def file_record(source: _SourcePath, path: str, role: str = 'source',
-                required: bool = True) -> AssetFile:
+                required: bool = True, *, allow_indented_obj: bool = False) -> AssetFile:
     portable_path(path)
     payload = read_source_bytes(source, MAX_FILE_BYTES)
-    fmt, mime = detect_format(payload)
+    fmt, mime = detect_format(payload, allow_indented_obj=allow_indented_obj)
     return AssetFile(path=path, role=role, sha256=hashlib.sha256(payload).hexdigest(),
                      bytes=len(payload), format=fmt, mime_type=mime, required=required)
 
@@ -194,19 +241,25 @@ class AssetLibrary:
     retain exact bytes until explicit upgrade. The caller owns the private root.
     """
     def __init__(self, root: _SourcePath, *, create: bool = False) -> None:
-        self.root = Path(root).absolute()
-        if create:
-            self.root.mkdir(mode=0o700, parents=False, exist_ok=False)
-        info = self.root.lstat()
-        if not stat.S_ISDIR(info.st_mode) or self.root.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400:
+        try:
+            self.root = Path(root).absolute()
+            if create:
+                self.root.mkdir(mode=0o700, parents=False, exist_ok=False)
+        except (OSError, ValueError) as exc:
+            _os_fail('ROOT', 'Library root could not be ' + ('created' if create else 'located'), exc)
+        info = _lstat(self.root, 'ROOT', 'Library root is missing or unreadable')
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('ROOT', 'Library root must be an owned private directory.')
         if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('ROOT', 'Library root must be owned by this user with mode 0700.')
         self._root_identity = (info.st_dev, info.st_ino)
         self.database = self.root / 'library.sqlite3'
         if create:
-            fd = os.open(self.database, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-            os.close(fd)
+            try:
+                fd = os.open(self.database, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+                os.close(fd)
+            except OSError as exc:
+                _os_fail('DATABASE', 'Library database could not be created', exc)
             with self._connect(initial=True) as db:
                 db.executescript(INDEX_SCHEMA)
         with self._connect() as db:
@@ -216,10 +269,12 @@ class AssetLibrary:
             durable_required = self._durable_flag(db)
         from asset_library_storage import Storage
         self.storage: Storage | None
+        with _typed_io('Canonical storage marker is unreadable'):
+            published = not create and (self.root / 'records' / 'READY').exists()
         if create:
             self.storage = Storage(self, create=True)
             self.storage.ready()
-        elif (self.root / 'records' / 'READY').exists():
+        elif published:
             self.storage = Storage(self)
             self.storage.validate_ready()
         else:
@@ -233,20 +288,23 @@ class AssetLibrary:
 
     @contextmanager
     def _connect(self, initial: bool = False) -> Iterator[sqlite3.Connection]:
-        info = self.root.lstat()
+        info = _lstat(self.root, 'ROOT', 'Library directory is missing or unreadable')
         if ((info.st_dev, info.st_ino) != self._root_identity or not stat.S_ISDIR(info.st_mode) or
-            self.root.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400):
+            stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400):
             _fail('ROOT', 'Library directory was replaced.')
         if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('ROOT', 'Library directory no longer has private ownership.')
-        info = self.database.lstat()
+        info = _lstat(self.database, 'DATABASE', 'Library database is missing or unreadable')
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('DATABASE', 'Library database must be a regular unlinked-owned file.')
         if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('DATABASE', 'Library database must remain private to its owner.')
         # mode=rw prevents accidental recreation of a removed library database.
         uri = self.database.as_uri() + '?mode=rw'
-        db = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            db = sqlite3.connect(uri, uri=True, timeout=5)
+        except sqlite3.Error as exc:
+            raise RigError('LIBRARY_DATABASE', 'Library database could not be opened: ' + _sqlite_reason(exc)) from None
         try:
             db.execute('PRAGMA trusted_schema=OFF')
             db.execute('PRAGMA foreign_keys=ON')
@@ -322,7 +380,10 @@ class AssetLibrary:
                                                          code='LIMIT', label='File byte count'))
             if len(payload) != f['bytes'] or hashlib.sha256(payload).hexdigest() != f['sha256']:
                 _fail('HASH', 'Payload hash/size differs from the declared exact bytes.', f['path'])
-            if detect_format(payload) != (f['format'], f['mime_type']):
+            # Explicit OBJ records support the normalized adapter's full whitespace
+            # grammar. Other exact records keep their historical header classification.
+            header = detect_format(payload, allow_indented_obj=f['format'] == 'obj')
+            if header != (f['format'], f['mime_type']):
                 _fail('FORMAT', 'Payload header does not match the recorded format.', f['path'])
             payloads[f['sha256']] = payload
         identity, version = manifest['identity']['id'], manifest['version']
@@ -566,6 +627,7 @@ class AssetLibrary:
         return self.storage_status()
 
     @classmethod
+    @_typed_io('Library index could not be rebuilt')
     def rebuild_index(cls, root):
         """Restore a missing SQLite index from verified immutable records.
 
@@ -576,8 +638,8 @@ class AssetLibrary:
         from atomic_publish import _rename_no_replace
         from asset_library_storage import Storage, _sync_directory
         root = Path(root).absolute()
-        info = root.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or root.is_symlink() or
+        info = _lstat(root, 'ROOT', 'Library root is missing or unreadable')
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or
                 getattr(info, 'st_file_attributes', 0) & 0x400 or
                 (os.name != 'nt' and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
             _fail('ROOT', 'Index recovery requires an existing private owned library root.')
@@ -598,12 +660,15 @@ class AssetLibrary:
         temporary = Path(name)
         try:
             from contextlib import closing
-            with closing(sqlite3.connect(temporary)) as db:
-                with db:
-                    db.executescript(INDEX_SCHEMA)
-                    result = storage.rebuild(db)
-                    db.execute('CREATE TABLE durability(canonical INTEGER NOT NULL)')
-                    db.execute('INSERT INTO durability VALUES(1)')
+            try:
+                with closing(sqlite3.connect(temporary)) as db:
+                    with db:
+                        db.executescript(INDEX_SCHEMA)
+                        result = storage.rebuild(db)
+                        db.execute('CREATE TABLE durability(canonical INTEGER NOT NULL)')
+                        db.execute('INSERT INTO durability VALUES(1)')
+            except sqlite3.Error as exc:
+                raise RigError('LIBRARY_STORAGE', 'Library index could not be rebuilt: ' + _sqlite_reason(exc)) from None
             # Windows FlushFileBuffers requires a descriptor opened for writes.
             # SQLite is closed before syncing the complete staged index.
             with temporary.open('r+b') as stream:
@@ -611,17 +676,23 @@ class AssetLibrary:
             _rename_no_replace(temporary, destination)
             _sync_directory(root)
         finally:
-            if temporary.exists():
-                temporary.unlink()
+            failed = sys.exc_info()[0] is not None
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                if not failed:
+                    raise
         return result
 
     def _storage_status_locked(self):
         if not self.storage:
             return dict(durable=False, state='legacy-sqlite', migration='upgrade_storage')
         manifests, blobs, annotations, snapshot = self.storage.materialize()
+        with _typed_io('Canonical staging inventory could not be scanned'):
+            abandoned = len(list((self.storage.root / 'staging').iterdir()))
         return dict(durable=True, snapshot=snapshot, versions=len(manifests),
                     blobs=len(blobs), bytes=sum(map(len, blobs.values())),
-                    abandoned_staging=len(list((self.storage.root / 'staging').iterdir())))
+                    abandoned_staging=abandoned)
 
     def storage_status(self):
         with self._connect() as db:
@@ -686,6 +757,7 @@ class AssetLibrary:
                 _fail('DURABILITY', 'Legacy library requires explicit upgrade before garbage collection.')
             return self.storage.apply_gc(db, plan)
 
+    @_typed_io('Library backup could not be completed')
     def backup(self, destination):
         """Publish a complete portable private library at a new destination."""
         import shutil
@@ -699,9 +771,14 @@ class AssetLibrary:
                 if not self.storage:
                     _fail('DURABILITY', 'Upgrade legacy storage before making a canonical backup.')
                 destination = Path(destination).absolute()
+                if '\0' in str(destination):
+                    _os_fail('PATH', 'Backup destination is invalid', ValueError())
                 if destination.exists() or destination.is_symlink():
                     _fail('EXISTS', 'Backup requires a new destination.')
-                parent = destination.parent.resolve(strict=True)
+                try:
+                    parent = destination.parent.resolve(strict=True)
+                except (OSError, RuntimeError) as exc:  # RuntimeError: a symlink loop before Python 3.13.
+                    _os_fail('PATH', 'Backup parent directory is missing or unreadable', exc)
                 destination = parent / destination.name
                 manifests, blobs, annotations, snapshot = self.storage.materialize(db=db)
                 versions = {(a, v): digest for a, v, digest in db.execute('SELECT id,version,sha256 FROM versions')}
@@ -734,8 +811,13 @@ class AssetLibrary:
             _sync_directory(parent)
             return receipt
         finally:
-            if stage is not None and stage.exists():
-                shutil.rmtree(stage)
+            failed = sys.exc_info()[0] is not None
+            try:
+                if stage is not None and stage.exists():
+                    shutil.rmtree(stage)
+            except OSError:
+                if not failed:
+                    raise
 
     def recover_blob(self, digest, payload, *, expected_bytes):
         """Repair only a referenced damaged index blob using its exact identity."""

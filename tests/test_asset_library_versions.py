@@ -794,6 +794,22 @@ class CheckedVersionTests(VersionFixture):
             with self.subTest(kind=kind), self.assertRaisesRegex(RigError, 'fixture'):
                 migration.preview(manifest, sources, native_path='native.json')
 
+    def test_migration_payload_error_names_only_the_source_file(self):
+        manifest, sources = self.native_package((ROOT / 'profiles/codex-v1.json').read_bytes())
+        migration = LegacyMigration(self.library)
+        plan = migration.preview(manifest, sources, native_path='native.json')
+        private = self.root / 'private-marker'
+        private.mkdir()
+        path = private / 'truncated.json'
+        path.write_bytes(b'')
+        sources['native.json'] = path
+        with self.assertRaises(RigError) as caught:
+            migration.apply(plan, sources)
+        report = caught.exception.report
+        self.assertEqual(report['code'], 'LIBRARY_PAYLOAD')
+        self.assertEqual(report['asset'], path.name)
+        self.assertNotIn(private.name, json.dumps(report))
+
     def test_missing_and_linked_sources_do_not_disclose_private_paths(self):
         manifest, sources = self.native_package((ROOT / 'profiles/codex-v1.json').read_bytes())
         migration = LegacyMigration(self.library)
@@ -814,6 +830,7 @@ class CheckedVersionTests(VersionFixture):
                            lambda: migration.apply(plan, broken)):
                 with self.assertRaises(RigError) as caught:
                     action()
+                self.assertEqual(caught.exception.report['asset'], path.name)
                 self.assertNotIn(private.name, str(caught.exception))
                 self.assertNotIn(private.name, json.dumps(caught.exception.report))
 
