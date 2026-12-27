@@ -24,9 +24,13 @@ def _identifier(layer_id, used):
         slug = ('layer-' + slug)[:75]
     candidate = slug
     if candidate in used:
-        candidate = slug[:75] + '-' + hashlib.sha256(layer_id.encode('utf-8')).hexdigest()[:16]
-        if candidate in used:
-            raise ValueError('SVG layer identifiers cannot be made unique')
+        hashed = slug + '-' + hashlib.sha256(layer_id.encode('utf-8')).hexdigest()[:16]
+        candidate = hashed
+        counter = 0
+        while candidate in used:
+            counter += 1
+            suffix = f'-{counter}'
+            candidate = hashed[:96 - len(suffix)] + suffix
     used.add(candidate)
     return candidate
 
@@ -60,7 +64,7 @@ def convert_svg(source, run_dir, *, width=None, height=None, dpi=None,
         mask = binary(rendered.getchannel('A'))
         bounds = mask.getbbox()
         if bounds is None:
-            raise ValueError('SVG visible layer has no rendered pixels: ' + layer.id)
+            raise ValueError(f'SVG visible layer {index + 1} has no rendered pixels')
         pivot = None
         if layer.node and layer.node.transform_origin is not None:
             point = _apply(viewport, _apply(layer.node.matrix, layer.node.transform_origin))

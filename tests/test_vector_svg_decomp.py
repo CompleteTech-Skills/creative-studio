@@ -12,7 +12,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from character_decomposition import load_decomposition, recompose, validate_decomposition
 from vector_svg import load_svg, rasterize
-from vector_svg_decomp import _component_name, convert_svg
+from vector_svg_decomp import _component_name, _identifier, convert_svg
 
 
 class SvgDecompositionTests(unittest.TestCase):
@@ -85,12 +85,41 @@ class SvgDecompositionTests(unittest.TestCase):
             self.assertEqual(mask.getpixel((5, 5)), 0)
         self.assertEqual(recompose(target).tobytes(), rasterize(load_svg(source)).tobytes())
 
+    def test_identifier_collision_with_existing_hash_suffix(self):
+        ids = ['a-b', 'a-b-648fa9b31bc7ff7e', 'a_b']
+        source = self.write_svg(''.join(
+            f'<rect id="{value}" x="{5 * index}" width="3" height="3"/>'
+            for index, value in enumerate(ids)))
+        for target in ('first', 'second'):
+            result = convert_svg(source, self.root / target)
+            self.assertEqual([c['id'] for c in result['components']], ids[:2] + [ids[1] + '-1'])
+
+    def test_long_identifier_retries_fit_slug_limit(self):
+        slug = 'a' * 75
+        layer_id = slug + '_extra'
+        hashed = slug + '-' + hashlib.sha256(layer_id.encode()).hexdigest()[:16]
+        used = {slug, hashed}
+        used.update(f'{hashed}-{i}' for i in range(1, 100))
+        identifier = _identifier(layer_id, used)
+        self.assertEqual(identifier, hashed + '-100')
+        self.assertLessEqual(len(identifier), 96)
+
+    def test_empty_layer_error_omits_private_id(self):
+        private_id = 'private/artwork/draft.svg'
+        source = self.write_svg('<rect width="3" height="3"/>'
+                                f'<g id="{private_id}"/>')
+        with self.assertRaises(ValueError) as error:
+            convert_svg(source, self.root / 'empty')
+        self.assertNotIn(private_id, str(error.exception))
+        self.assertIn('layer 2 has no rendered pixels', str(error.exception))
+
     def test_reserved_identifier_and_prefixed_collision(self):
-        for ids in [('AUX', 'layer-aux'), ('layer-aux', 'AUX')]:
+        for index, ids in enumerate([('AUX', 'layer-aux'), ('layer-aux', 'AUX')]):
             with self.subTest(ids=ids):
                 source = self.write_svg(f'<rect id="{ids[0]}" width="3" height="3"/>'
                                         f'<rect id="{ids[1]}" x="10" width="3" height="3"/>')
-                result = convert_svg(source, self.root / ids[0])
+                result = convert_svg(source, self.root / f'case-{index}')
+                self.assertTrue((self.root / f'case-{index}').is_dir())
                 identifiers = [c['id'] for c in result['components']]
                 self.assertEqual(len(set(identifiers)), 2)
                 self.assertTrue(all(identifier.startswith('layer-aux') for identifier in identifiers))
