@@ -30,9 +30,11 @@ def png(path, values, mode=None):
     Image.fromarray(np.array(values, dtype=np.uint8), mode=mode).save(path)
 
 
+def chunk(kind, payload):
+    return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff)
+
+
 def png16(path, values, color_type):
-    def chunk(kind, payload):
-        return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff)
     array = np.array(values, dtype='>u2')
     height, width = array.shape[:2]
     raw = b''.join(b'\x00' + row.tobytes() for row in array)
@@ -47,9 +49,6 @@ def run(*args):
 
 class PackTests(unittest.TestCase):
     def test_compressed_png_metadata_rejected_before_decoding(self):
-        def chunk(kind, payload):
-            return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff)
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); src = root/'source.png'; out = root/'out.png'
             png(src, [[[10, 20, 30]]], mode='RGB')
@@ -72,6 +71,68 @@ class PackTests(unittest.TestCase):
             src.write_bytes(original[:33] + text + original[33:])
             result = run('convert-normal', '--input', src, '--direction', 'directx-to-opengl', '--output', out)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_text_budget_before_image_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.png'
+            png(src, [[[10, 20, 30]]])
+            original = src.read_bytes()
+            mixed = b'x' * (256 * 1024) + '😀'.encode()
+            for metadata in (chunk(b'iTXt', b'comment\0\0\0\0\0' + mixed),
+                             chunk(b'tEXt', b'comment\0' + b'x' * (256 * 1024))):
+                for position in (33, len(original) - 12):
+                    src.write_bytes(original[:position] + metadata + original[position:])
+                    with (self.subTest(kind=metadata[4:8], position=position),
+                          mock.patch.object(Image, 'open', wraps=Image.open) as opened):
+                        with self.assertRaises(RigError) as caught:
+                            lookdev_pack.read_inputs({'roughness': src}, Limits(working_bytes=600 * 1024), 16384)
+                        self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
+                        opened.assert_not_called()
+
+    def test_text_budget_accumulates_across_maps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.png'
+            png(src, [[42]])
+            original = src.read_bytes()
+            text = chunk(b'iTXt', b'comment\0\0\0\0\0' + b'x' * 4096)
+            src.write_bytes(original[:33] + text + original[33:])
+            limits = Limits(working_bytes=96 * 1024)
+            lookdev_pack.read_inputs({'roughness': src}, limits, 16384)
+            with self.assertRaises(RigError) as caught:
+                lookdev_pack.read_inputs({'roughness': src, 'metallic': src}, limits, 16384)
+            self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
+
+    def test_orm_rejects_low_depth_grayscale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'gray.png'
+            for depth in (1, 2, 4):
+                with self.subTest(depth=depth):
+                    out = Path(tmp) / f'out-{depth}.png'
+                    header = struct.pack('>IIBBBBB', 1, 1, depth, 0, 0, 0, 0)
+                    raw = bytes([0, 1 << (8 - depth)])
+                    src.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+                                    + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+                    result = run('pack-orm', '--roughness', src, '--output', out)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(json.loads(result.stderr)['error']['code'], 'TEXTURE_FORMAT')
+                    self.assertFalse(out.exists())
+
+    def test_orm_requires_red_or_grayscale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.jpg'
+            out = Path(tmp) / 'out.png'
+            Image.new('CMYK', (1, 1), (10, 20, 30, 40)).save(src)
+            result = run('pack-orm', '--roughness', src, '--output', out)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stderr)['error']['code'], 'TEXTURE_FORMAT')
+            self.assertFalse(out.exists())
+
+            rgb = Path(tmp) / 'rgb.png'
+            png(rgb, [[[19, 83, 201]]])
+            result = run('pack-orm', '--roughness', rgb, '--output', out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with Image.open(out) as image:
+                self.assertEqual(image.getpixel((0, 0)), (255, 19, 0, 255))
 
     def test_normal_rejects_cmyk_jpeg(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -20,10 +20,14 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def reject_compressed_png_metadata(data):
-    """Keep Pillow from expanding ancillary chunks outside the working budget."""
+def png_text_cost(data):
+    """Check source depth and estimate text allocations before Pillow opens a PNG."""
     if not data.startswith(b'\x89PNG\r\n\x1a\n'):
-        return
+        return 0
+    require(len(data) >= 33 and data[8:16] == b'\x00\x00\x00\x0dIHDR',
+            'TEXTURE_DECODE', 'Invalid PNG header.')
+    require(data[24] == 8, 'TEXTURE_FORMAT', 'PNG inputs require 8-bit samples.')
+    cost = 0
     offset = 8
     while offset < len(data):
         require(offset + 12 <= len(data), 'TEXTURE_DECODE', 'Invalid PNG chunk.')
@@ -40,9 +44,14 @@ def reject_compressed_png_metadata(data):
                     'TEXTURE_DECODE', 'Invalid PNG international text chunk.')
             require(data[separator + 1] == 0, 'TEXTURE_LIMIT',
                     'Compressed PNG metadata is not permitted within the working budget.')
+        if kind in (b'tEXt', b'iTXt'):
+            # Allow for chunk reads and splits, decoded strings and Pillow's
+            # string subclass (up to four bytes per character), plus objects.
+            cost += 16 * size + 1024
         offset = end
         if kind == b'IEND':
             break
+    return cost
 
 
 def read_inputs(paths, limits, max_resolution):
@@ -53,6 +62,7 @@ def read_inputs(paths, limits, max_resolution):
     payloads = {}
     dimensions = None
     total = 0
+    text_cost = 0
     count = len(selected)
     # Every valid input is at least 1x1; once the first image header is read, all
     # inputs must share those dimensions. Covers resident decoded arrays, the
@@ -62,7 +72,7 @@ def read_inputs(paths, limits, max_resolution):
     for role, path in selected:
         remaining_encoded = limits.encoded_bytes - total
         require(remaining_encoded > 0, 'TEXTURE_LIMIT', 'Aggregate encoded inputs exceed byte limit.')
-        remaining_working = (limits.working_bytes - pixel_cost - 2 * total) // 2
+        remaining_working = (limits.working_bytes - pixel_cost - text_cost - 2 * total) // 2
         require(remaining_working > 0, 'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
         read_limit = min(remaining_encoded, remaining_working)
         with open(path, 'rb') as stream:
@@ -71,9 +81,10 @@ def read_inputs(paths, limits, max_resolution):
         require(len(data) <= limits.encoded_bytes, 'TEXTURE_LIMIT', 'Input exceeds encoded byte limit.')
         total += len(data)
         require(total <= limits.encoded_bytes, 'TEXTURE_LIMIT', 'Aggregate encoded inputs exceed byte limit.')
-        require(pixel_cost + 2 * total <= limits.working_bytes,
+        require(len(data) <= remaining_working, 'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
+        text_cost += png_text_cost(data)
+        require(pixel_cost + text_cost + 2 * total <= limits.working_bytes,
                 'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
-        reject_compressed_png_metadata(data)
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter('error', Image.DecompressionBombWarning)
@@ -82,6 +93,9 @@ def read_inputs(paths, limits, max_resolution):
                     if role == 'normal':
                         require(image.mode in ('RGB', 'RGBA'), 'TEXTURE_FORMAT',
                                 'Normal conversion requires an RGB or RGBA input.')
+                    else:
+                        require(image.mode != 'CMYK', 'TEXTURE_FORMAT',
+                                'ORM packing cannot copy red samples from CMYK inputs.')
         except RigError:
             raise
         except (Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
@@ -93,7 +107,7 @@ def read_inputs(paths, limits, max_resolution):
         if dimensions is None:
             dimensions = (width, height)
             pixel_cost = width * height * (160 * count + 128)
-            require(pixel_cost + 2 * total <= limits.working_bytes,
+            require(pixel_cost + text_cost + 2 * total <= limits.working_bytes,
                     'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
         else:
             require((width, height) == dimensions, 'TEXTURE_PACK', 'Input maps must have matching dimensions.')
