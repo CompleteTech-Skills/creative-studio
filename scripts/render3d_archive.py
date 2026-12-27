@@ -63,13 +63,49 @@ def _publication():
         raise
 
 
+def _document(operation, value, kind):
+    # Contract validation can quote rejected values, and load can include
+    # the private staging path. Only the contract name is caller-independent.
+    try:
+        return operation(value, kind)
+    except Render3DError as exc:
+        raise Render3DError(exc.report['category'], f'{kind} does not satisfy its contract.') from None
+
+
+def _diagnostic_path(path):
+    if path in ('', 'request.json', 'result.json', 'snapshot.json', 'snapshot/snapshot.json'):
+        return path
+    from render3d_verify import _image_identity
+    return path if _image_identity(path) == path else ''
+
+
 def _translate(function):
     @wraps(function)
-    def call(*args,**kwargs):
-        try:return function(*args,**kwargs)
-        except (Render3DError, RenderPublicationCleanupError):raise
-        except (OSError,ValueError,RigError,zipfile.BadZipFile,NotImplementedError,struct.error) as exc:
-            raise Render3DError('invalid-input',str(exc)) from exc
+    def call(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except RenderPublicationCleanupError:
+            raise
+        except Render3DError as exc:
+            report = exc.report
+            error = Render3DError(report['category'], report['message'], path=_diagnostic_path(report['path']))
+        except FileNotFoundError:
+            error = Render3DError('missing-asset', 'Archive input or directory is missing.')
+        except OSError as exc:
+            if exc.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', errno.ENOSPC)):
+                error = Render3DError('storage-exhaustion', 'Archive storage is exhausted.')
+            else:
+                error = Render3DError('invalid-input', 'Archive file operation failed.')
+        except RigError as exc:
+            message = ('Archive path is unsafe or nonportable.' if exc.report['code'] == 'RIG_PATH'
+                       else 'Archive document or payload is invalid.')
+            error = Render3DError('invalid-input', message)
+        except (zipfile.BadZipFile, NotImplementedError, struct.error):
+            error = Render3DError('invalid-input', 'Invalid or unsupported ZIP archive.')
+        except (ValueError, TypeError, OverflowError):
+            error = Render3DError('invalid-input', 'Invalid archive input.')
+        # Raise outside the handler so even __context__ omits private details.
+        raise error from None
     return call
 
 
@@ -279,12 +315,12 @@ def verify_delivery(root, inventory):
 
     for name in ('request.json', 'result.json', 'snapshot/snapshot.json'):
         check_name(name)
-    request = load(safe_path(root, 'request.json', exists=True), 'RenderRequest')
-    result = load(safe_path(root, 'result.json', exists=True), 'RenderResult')
+    request = _document(load, safe_path(root, 'request.json', exists=True), 'RenderRequest')
+    result = _document(load, safe_path(root, 'result.json', exists=True), 'RenderResult')
     require(result['status']=='complete','incomplete-output','Only completed deliveries can be archived.')
     require(request['snapshot']['path'] in ('snapshot.json', 'snapshot/snapshot.json'),
             'invalid-input', 'Request must reference the archived snapshot.json.')
-    snapshot = load(safe_path(root, 'snapshot/snapshot.json', exists=True), 'RenderSnapshot')
+    snapshot = _document(load, safe_path(root, 'snapshot/snapshot.json', exists=True), 'RenderSnapshot')
     for item in snapshot['files']:
         check_name('snapshot/' + item['path'])
     for image in result['images']:
@@ -422,10 +458,10 @@ def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
           _archive_workspace(held_parent, roots) as payload):
         _stage_payload(source, payload, reserve_snapshot=snapshot is not None, delivery=True)
         if request is not None:
-            validate(request, 'RenderRequest')
+            _document(validate, request, 'RenderRequest')
             request_path = payload / 'request.json'
             if request_path.exists():
-                require(object_hash(load(request_path, 'RenderRequest')) == object_hash(request),
+                require(object_hash(_document(load, request_path, 'RenderRequest')) == object_hash(request),
                         'stale-asset', 'Supplied request differs.')
             else:
                 atomic_json(request_path, request)
@@ -470,13 +506,24 @@ def _archive_limit():
 
 
 @contextmanager
+def _archive_source(path):
+    with _pin_parent(path.parent) as parent:
+        if os.name == 'nt':
+            # The parent pin leaves the ZIP name replaceable. Check the
+            # opened handle against that name before reading any bytes.
+            with open_payload(parent.path, path.name) as (source, _):
+                yield source
+        else:
+            with open_regular(path.name, _archive_limit(), dir_fd=parent) as source:
+                yield source
+
+
+@contextmanager
 def _capture_archive(path):
     # The caller can still write through another descriptor to the same inode.
     # Only the private copy is passed to the ZIP preflight and parser.
     with tempfile.TemporaryFile() as frozen:
-        with (_pin_parent(path.parent) as parent,
-              open_regular(path if os.name == 'nt' else path.name, _archive_limit(),
-                           dir_fd=None if os.name == 'nt' else parent) as source):
+        with _archive_source(path) as source:
             size = os.fstat(source.fileno()).st_size
             require(size <= _archive_limit(), 'storage-exhaustion', 'Archive exceeds byte budget.')
             remaining = size

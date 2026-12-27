@@ -1,5 +1,6 @@
 """Real pixel/closure archive roundtrip and hostile container tests."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack, nullcontext
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -50,6 +51,76 @@ class ArchiveProvenance(DeliveryFixture):
 
     def archive_delivery(self):
         archive_render(self.delivery_root, self.archive, request=self.request, snapshot_root=self.snapshot)
+
+    def assert_private_error(self, marker, operation, *, category='invalid-input'):
+        with self.assertRaises(Render3DError) as caught:
+            operation()
+        error = caught.exception
+        self.assertNotIn(marker, json.dumps(error.report))
+        self.assertNotIn(marker, str(error))
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        self.assertTrue(error.__suppress_context__)
+        self.assertEqual(error.report['category'], category)
+
+    def test_private_missing_archive_and_source_paths(self):
+        missing = self.root / 'private-folder' / 'private-file.zip'
+        for operation in (archive_render, restore_render):
+            with self.subTest(operation=operation):
+                self.assert_private_error('private-', lambda: operation(missing, self.archive),
+                                          category='missing-asset')
+                self.assertFalse(self.archive.exists())
+
+    def test_private_storage_and_zip_errors(self):
+        marker = 'private-detail'
+        self.archive.write_bytes(b'zip')
+        destination = self.root / 'restored'
+        for error, category in ((OSError(errno.ENOSPC, marker), 'storage-exhaustion'),
+                                (zipfile.BadZipFile(marker), 'invalid-input')):
+            with self.subTest(error=error), patch.object(module, '_preflight_archive', side_effect=error):
+                self.assert_private_error(marker, lambda: restore_render(self.archive, destination),
+                                          category=category)
+                self.assertFalse(destination.exists())
+
+    def test_private_supplied_request(self):
+        marker = 'private-request!'
+        self.request['id'] = marker
+        self.assert_private_error(marker, self.archive_delivery)
+        self.assertFalse(self.archive.exists())
+
+    def test_private_document_in_delivery_and_zip(self):
+        marker = 'private-result!'
+        self.result['status'] = marker
+        atomic_json(self.result_path, self.result)
+        with self.subTest(operation='create'):
+            self.assert_private_error(marker, self.archive_delivery)
+            self.assertFalse(self.archive.exists())
+        with patch.object(module, 'verify_delivery'):
+            self.archive_delivery()
+        destination = self.root / 'restored'
+        self.assert_private_error(marker, lambda: restore_render(self.archive, destination))
+        self.assertFalse(destination.exists())
+
+    def test_private_member_and_reference_names(self):
+        marker = 'private-log'
+        for name in (marker + '?.txt', marker + '.txt'):
+            with self.subTest(name=name):
+                self.result['logs'] = [dict(self.result['manifest'], path=name)]
+                atomic_json(self.result_path, self.result)
+                self.assert_private_error(marker, self.archive_delivery)
+                self.assertFalse(self.archive.exists())
+
+    def test_private_inventory_keys_and_zip_names(self):
+        marker = 'private-member'
+        destination = self.root / 'restored'
+        for name in ('inventory.json', 'payload/' + marker + '?'):
+            with self.subTest(name=name):
+                with zipfile.ZipFile(self.archive, 'w') as archive:
+                    archive.writestr('inventory.json', '{"private-member":1,"private-member":2}')
+                    if name != 'inventory.json':
+                        archive.writestr(name, b'')
+                self.assert_private_error(marker, lambda: restore_render(self.archive, destination))
+                self.assertFalse(destination.exists())
 
     def test_snapshot_alias_check_does_not_expand_every_path_prefix(self):
         # Snapshot validation runs before its records can be compared to the
@@ -652,6 +723,46 @@ class ArchiveProvenance(DeliveryFixture):
                     else:
                         self.assertEqual(restore_render(self.archive, destination)['decoded_frames'], 2)
                 publish.assert_called_once()
+
+    def test_windows_capture_rejects_redirected_zip_handle(self):
+        self.archive_delivery()
+        other = self.root / 'other.zip'
+        self.archive.rename(other)
+        self.archive.write_bytes(b'original')
+        destination = self.root / 'restored'
+        replacement = self.enterContext(other.open('rb', buffering=0))
+        capture, native_open = module._capture_archive, os.open
+        redirected = []
+
+        def redirect(path, flags, *args, **kwargs):
+            # Model a leaf symlink substituted just for the open call. The
+            # name looks ordinary both before and after the redirected open.
+            if path == self.archive:
+                redirected.append(path)
+                return os.dup(replacement.fileno())
+            return native_open(path, flags, *args, **kwargs)
+
+        @contextmanager
+        def windows_capture(path):
+            with ExitStack() as stack:
+                if os.name != 'nt':
+                    # Exercise Windows reader selection without Windows APIs.
+                    stack.enter_context(patch.object(module, 'os', SimpleNamespace(name='nt', fstat=os.fstat)))
+                    pin = nullcontext(SimpleNamespace(path=path.parent))
+                    stack.enter_context(patch.object(module, '_pin_parent', return_value=pin))
+                stack.enter_context(patch.object(os, 'open', redirect))
+                with capture(path) as stream:
+                    stack.close()
+                    yield stream
+
+        with patch.object(module, '_capture_archive', windows_capture), \
+                patch.object(module, '_preflight_archive', wraps=module._preflight_archive) as preflight:
+            with self.assertRaises(Render3DError):
+                restore_render(self.archive, destination)
+            self.assertEqual(redirected, [self.archive])
+            self.assertEqual(replacement.tell(), 0)
+            preflight.assert_not_called()
+        self.assertFalse(destination.exists())
 
     def test_restore_parses_the_same_bytes_that_passed_preflight(self):
         self.archive_delivery()
